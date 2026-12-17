@@ -108,6 +108,98 @@ impl RuleId {
     pub fn is_allow(self) -> bool {
         (self as u16) < RuleId::DeferAlwaysUserTool as u16
     }
+
+    /// The id with this u16 discriminant, or None when out of range. The wasm
+    /// `rule_names` export (piece 3d) hands the raw u16s to the JS loader; this
+    /// is the host-side mirror of that mapping, and the test below keeps the
+    /// two in sync.
+    pub fn from_u16(value: u16) -> Option<RuleId> {
+        Some(match value {
+            0 => RuleId::AllowBashEscalationInsideHome,
+            1 => RuleId::AllowEscalationInsideHome,
+            2 => RuleId::AllowWrite,
+            3 => RuleId::AllowEdit,
+            4 => RuleId::AllowApplyPatch,
+            5 => RuleId::AllowRead,
+            6 => RuleId::AllowGrep,
+            7 => RuleId::AllowGlob,
+            8 => RuleId::AllowWebFetch,
+            9 => RuleId::AllowWebSearch,
+            10 => RuleId::AllowBash,
+            11 => RuleId::DeferAlwaysUserTool,
+            12 => RuleId::DeferArgumentsUnresolvable,
+            13 => RuleId::DeferSensitivePath,
+            14 => RuleId::DeferEscalationMode,
+            15 => RuleId::DeferEscalationTargetUnknown,
+            16 => RuleId::DeferEscalationOutsideHome,
+            17 => RuleId::DeferUnknownTool,
+            18 => RuleId::DeferBashUnparseable,
+            19 => RuleId::DeferBashRmRecursiveForce,
+            20 => RuleId::DeferBashGitPushForce,
+            21 => RuleId::DeferBashGitResetHard,
+            22 => RuleId::DeferBashDd,
+            23 => RuleId::DeferBashMkfs,
+            24 => RuleId::DeferBashChmodChownROutsideHome,
+            25 => RuleId::DeferBashPipeToShell,
+            26 => RuleId::DeferBashSudo,
+            27 => RuleId::DeferBashSensitivePath,
+            _ => return None,
+        })
+    }
+}
+
+/// Every rule name in `RuleId` discriminant order (0..=27) — the table the
+/// wasm `rule_names` export (piece 3d) NUL-joins and hands to the JS loader
+/// once at load, so JS can map the u16 of a verdict back to the rule string.
+/// The test below checks every entry against [`RuleId::as_str`], so the table
+/// cannot drift from the enum.
+pub const RULE_NAMES: [&str; 28] = [
+    "allow.bash-escalation-inside-home",
+    "allow.escalation-inside-home",
+    "allow.write",
+    "allow.edit",
+    "allow.apply_patch",
+    "allow.read",
+    "allow.grep",
+    "allow.glob",
+    "allow.web_fetch",
+    "allow.web_search",
+    "allow.bash",
+    "defer.always-user-tool",
+    "defer.arguments-unresolvable",
+    "defer.sensitive-path",
+    "defer.escalation-mode",
+    "defer.escalation-target-unknown",
+    "defer.escalation-outside-home",
+    "defer.unknown-tool",
+    "defer.bash-unparseable",
+    "defer.bash.rm-recursive-force",
+    "defer.bash.git-push-force",
+    "defer.bash.git-reset-hard",
+    "defer.bash.dd",
+    "defer.bash.mkfs",
+    "defer.bash.chmod-chown-R-outside-home",
+    "defer.bash.pipe-to-shell",
+    "defer.bash.sudo",
+    "defer.bash.sensitive-path",
+];
+
+#[cfg(test)]
+mod rule_names_tests {
+    use super::{RuleId, RULE_NAMES};
+
+    #[test]
+    fn rule_names_match_the_enum_in_order() {
+        assert_eq!(RULE_NAMES.len(), 28);
+        for (id, name) in RULE_NAMES.iter().enumerate() {
+            let id = u16::try_from(id).expect("28 ids fit in a u16");
+            let rule = RuleId::from_u16(id).expect("every index 0..28 is a valid RuleId");
+            assert_eq!(rule.as_str(), *name, "RULE_NAMES[{id}] drifted from RuleId");
+            assert_eq!(rule as u16, id, "RULE_NAMES index is not the discriminant");
+        }
+        assert!(RuleId::from_u16(28).is_none());
+        assert!(RuleId::from_u16(u16::MAX).is_none());
+    }
 }
 
 /// The fast judge's answer: one rule id. `decision()` maps it to the JS
