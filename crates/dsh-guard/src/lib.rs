@@ -19,6 +19,11 @@
 pub mod posix_path;
 pub mod rules;
 
+// The wasm32 C ABI (piece 3b): compiled only for the wasm target, so the
+// host build keeps the pure-Rust API and `cargo test` is unaffected.
+#[cfg(target_arch = "wasm32")]
+mod wasm;
+
 #[cfg(test)]
 mod tests;
 
@@ -86,7 +91,10 @@ impl Verdict {
 
 /// The target paths a file tool's arguments name, or None for other tools.
 /// (index.js:193 targetPathsOf)
-fn target_paths_of(tool_name: &str, args: &serde_json::Value) -> Option<Vec<String>> {
+///
+/// Public so the wasm32 C ABI module (piece 3b) can rebuild the `target`
+/// string exactly like index.js:63-66 does.
+pub fn target_paths_of(tool_name: &str, args: &serde_json::Value) -> Option<Vec<String>> {
     if !args.is_object() {
         return None;
     }

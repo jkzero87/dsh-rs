@@ -1,3 +1,26 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+
+# Release profile tuning for shipped size (dsh-rs piece 3b).
+#
+# dsh-guard's wasm32 cdylib is committed into the dsh-auto-approve JS plugin,
+# so its size matters. `lto`, `codegen-units` and `strip` are compile-time
+# levers with no runtime behavior change, so they are safe for every crate in
+# the workspace (dsh-logs, dsh-protocol are release CLI binaries; they just get
+# smaller and better-optimized). The crate-specific `opt-level = "s"` below
+# stays scoped to dsh-guard only.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+# wasm has no useful unwinding; abort drops the landing pads of every function
+# (the single biggest size lever here). No crate in this workspace catches
+# panics (no `catch_unwind`), so a panic is fatal either way — behavior is
+# unchanged for the release CLI binaries.
+panic = "abort"
+
+# Crate-local: optimize dsh-guard for size (its wasm is the shipped artifact).
+# `lto` may not be set in a package profile, hence the top-level block above.
+[profile.release.package.dsh-guard]
+opt-level = "s"

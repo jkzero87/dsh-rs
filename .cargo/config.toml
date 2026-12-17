@@ -1,0 +1,9 @@
+# Build settings for the wasm32 cdylib of dsh-guard (the artifact shipped to the
+# dsh-auto-approve JS plugin). Scoped to the wasm target only, so host builds of
+# every crate in the workspace are untouched.
+#
+# --strip-all drops the linker's name/debug sections (~158 KB here); exports and
+# code are unaffected. panic=abort is already the wasm norm (see top-level
+# [profile.release] in Cargo.toml).
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=--strip-all"]
