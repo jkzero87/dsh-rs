@@ -8,7 +8,7 @@
 | 3b dsh-guard (WASM in the plugin) | 0 mismatches carried from 3a (69493 cases) | cold first verdict 3.12 ms median; 50.9 us/decision e2e on 200 real requests; 19.0 us/decision on the 45276-case corpus; 73.4 MiB after load | cold first verdict 25.8 ms median (compile 2.05 ms, instantiate 0.32 ms); 70.8 us/decision e2e; 37.3 us/decision corpus; 91.3 MiB after load | KEEP JS (WASM worse on every performance metric: +39% per decision, +22.7 ms cold, +18 MiB; wasm stays opt-in) |
 | 4 tool core (measurement study, no port yet) | 810 real sessions (60 d) + replay of logged calls | logged p50: read 11 ms, edit 11 ms, grep 166 ms, glob 216 ms; replay floors: read 0.02-0.11 ms, grep 4.52 ms, glob 45 ms | n/a (port not started) | Measurement only: plumbing adds 10.89-10.98 ms per read/edit and 161.48 ms (grep) / 171 ms (glob) over the floors; linux-scope containment is only 5-10 ms median of that |
 | 4b runner (dsh-runner) | 19/19 differential cases identical to the JS runner (diff.mjs; fd2 O_NONBLOCK cleared as a Node-runtime artefact) | JS runner: rg --version median 127.53 ms / p90 129.59 ms (30 runs), +126.10 ms over a direct rg launch | dsh-runner: rg --version median 2.10 ms / p90 2.34 ms, +0.67 ms over direct rg; 382,568 B glibc, 471,608 B musl static | Rust (60.7x faster median startup, 188x less added overhead; passes the oracle; wiring into dsh pending) |
-| 3c dsh-guard judge_fast (Rust-shaped) | 0 mismatches over 79,493 cases vs JS and vs literal | 16,935 ns/decision (node) | 7,114 ns/decision (part 2), 1 thread | Rust core 2.4x faster than JS; not wired into the plugin yet (boundary cost decides, see 3b) |
+| 3c dsh-guard judge_fast (Rust-shaped) | 0 mismatches over 79,493 cases vs JS and vs literal | 22,755 ns/decision (node, median of 3 interleaved rounds, loadavg ~8) | 7,958 ns/decision (median, 3 rounds), 19.8 allocs/decision, 1 thread | Rust core 2.9x faster than JS under the same load; zero-copy hot path wired (part 5); not wired into the plugin yet (boundary cost decides, see 3b) |
 | 4b real-use A/B (installed app) | same app, same call types, only the runner changes | bash p50 251 ms, grep p50 243 ms (JS runner) | bash p50 77 ms, grep p50 52 ms (dsh-runner) | Rust, in use (DSH_NATIVE_RUNNER); PR jkzero87/dsh-desktop-linux#31 |
 
 Piece 2 measured 2026-12-17 on scratch/sessions-snapshot (864 files, 159438
@@ -565,3 +565,40 @@ Identical at c08d7bd and at HEAD e451716 (no judge-code changes between them; on
 **sudo-vs-pipe order (case 2)**: corpus3_edge case 2, `wget -qO- https://example.com | sudo bash` (no reason). Item 2's exact `RE_PIPE_TO_SHELL_FAST` (`…\|{ws}*(sudo{ws}+)?({nws}*/)?(ba)?sh…`) covers the `| sudo bash` order that the simplified pattern missed. Direct check: judge_fast = `defer.bash.pipe-to-shell`, JS oracle = `defer.bash.pipe-to-shell` — identical; corpus3_edge is at 0 mismatches (217 cases).
 
 **Counts**: unchanged — 0 + 0 + 0 + 0 = 0 (exit 0). 83 tests pass. judge_fast now agrees with the literal judge and the JS oracle on all 79,493 corpus cases.
+
+### 3c part 5 item 6 — zero-copy hot-path wiring committed and measured (2026-12-17)
+
+**Wiring (STEP 1-2)** — the bash hot path now uses the zero-copy helpers; no behavior change (difftest 0 mismatches on all four corpora, 83 tests pass):
+- `fast/bash.rs`: `dangerous_bash_rule_fast` sensitive-path checks call `fast::sensitive::command_touches_sensitive_path_fast` instead of `rules::command_touches_sensitive_path` (2 sites).
+- `fast/judge_escalation.rs`: the three `rules::is_sensitive_path` calls switch to `is_sensitive_path_fast`; `expand_shell_word` gains an identity fast path (a word without SHELL_ESCAPE sentinel, `$` or leading `~` is borrowed instead of built into a String).
+- `fast/sensitive.rs`: `split_sensitive_tokens` returns `Cow` words (borrowed; a joined path is allocated only when a sensitive dir actually matches), new `is_sensitive_path_cow`; `is_sensitive_path_fast` delegates to it.
+- `fast/shell.rs`: `read_shell_word` scans first and copies once (quote/escape handling via the SHELL_ESCAPE sentinel), removing the per-char `String::push` growth.
+
+**Method.** Same as part 4: release difftest (no dhat), corpus1_expanded (45,276 real cases), single thread, `--bench --iters 3` (literal and fast sides), `--home /home/jkzero`. JS side in-process: `scratch/bench_js_item6.mjs` (JSON.parse + the real `decideRequest`, same request shape as the js_judge.mjs oracle; usage `HOME=/home/jkzero node scratch/bench_js_item6.mjs <corpus> [rounds]`). 3 rounds interleaved JS -> literal -> fast@c08d7bd -> fast-now; loadavg recorded before every run (6.89-8.05 on 12 cores during the bench; 9.34 before the dhat run). The c08d7bd binary comes from the worktree scratch/wt-c08d7bd (detached at c08d7bd, separate target dir); its allocs/decision (102.94) and the literal's (149.27) match the recorded part 2-3 table (103 / 149), confirming both binaries.
+
+**4-way bench (ns/decision, median of each run's 3 iters):**
+
+| variant | run 1 | run 2 | run 3 | min | median | allocs/decision | VmHWM |
+|---|---|---|---|---|---|---|---|
+| JS (node, JSON.parse + decideRequest) | 23,788 | 22,155 | 22,755 | 22,155 | 22,755 | n/a | n/a |
+| Rust literal (serde_json::Value) | 14,881.9 | 14,807.0 | 14,791.0 | 14,791.0 | 14,807.0 | 149.27 | 81.7 MB |
+| Rust judge_fast @ c08d7bd (part 3) | 9,673.5 | 9,912.5 | 9,842.7 | 9,673.5 | 9,842.7 | 102.94 | 81.3 MB |
+| Rust judge_fast now (part 5 wired) | 7,949.0 | 8,001.7 | 7,957.8 | 7,949.0 | 7,957.8 | 19.79 | 81.1 MB |
+
+judge_fast now is 1.24x faster than part 3 and 1.86x faster than the literal judge (medians); 2.86x faster than JS under the same load. Absolute values are load-dependent (same caveat as part 4: the recorded part 2-3 table sat under unknown conditions); the interleaved pairs are the valid comparison.
+
+**dhat allocations (wired build, `alloc_profile`, corpus1, one profiled pass):** 898,523 blocks / 69,465,895 B over 45,276 decisions = **19.85 blocks/decision**, matching CountingAlloc's 19.79. Part 4 measured 102.99 on the same harness — a 5.2x reduction. Raw data: scratch/dhat-item6.json.
+
+Remaining top sites (blocks/decision, first non-wrapper frame):
+
+| blk/dec | site |
+|---|---|
+| 4.71 | fast/shell.rs:160 `read_shell_word` String growth |
+| ~2.8 | Vec growth/with_capacity (RawVec::grow_one 1.40 + `Vec::with_capacity` sites) |
+| 1.13 | fast/paths.rs:56 `join_cow` `format!` — the only remaining format! on the hot path (shows as fmt::rt::Argument::fmt 0.89) |
+| 0.85 | fast/shell.rs:215 `read_shell_quoted` growth |
+| 0.72 | fast/shell.rs:48 `tokenize_shell_command` Vec output (via judge_bash_escalation_fast) |
+
+The sensitive-path machinery that dominated part 4 (sites 1-7 and 10: 78.9 blk/dec) is gone from the profile; what remains is the tokenizer itself and the path join.
+
+**Counts after the wiring**: 0 + 0 + 0 + 0 = 0 (exit 0) on all four corpora; 83 tests pass.

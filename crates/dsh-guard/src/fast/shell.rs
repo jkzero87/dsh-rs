@@ -64,10 +64,10 @@ pub fn tokenize_shell_command(command: &str) -> Option<Vec<Vec<ShellToken<'_>>>>
             return None;
         }
         if c == '>' || c == '<' {
-            i = read_redirect(bytes, i, &mut segments)?;
+            i = read_redirect(command, i, &mut segments)?;
             continue;
         }
-        let (raw, end) = read_shell_word(bytes, i)?;
+        let (raw, end) = read_shell_word(command, i)?;
         segments.last_mut()?.push(ShellToken::Word(raw));
         i = end;
     }
@@ -77,10 +77,11 @@ pub fn tokenize_shell_command(command: &str) -> Option<Vec<Vec<ShellToken<'_>>>>
 /// Read a redirection operator and its target at `start`, pushing a Redirect
 /// token. Returns the index after the target. (rules.js:503-514)
 fn read_redirect<'a>(
-    bytes: &'a [u8],
+    s: &'a str,
     start: usize,
     segments: &mut Vec<Vec<ShellToken<'a>>>,
 ) -> Option<usize> {
+    let bytes = s.as_bytes();
     let mut op_len = 1;
     let mut i = start + 1;
     while i < bytes.len() && bytes[i] == bytes[start] && op_len < 3 {
@@ -100,7 +101,7 @@ fn read_redirect<'a>(
     while i < bytes.len() && is_shell_whitespace(bytes[i] as char) {
         i += 1; // `> file` and `>file`.
     }
-    let (target, end) = read_shell_word(bytes, i)?;
+    let (target, end) = read_shell_word(s, i)?;
     segments.last_mut()?.push(ShellToken::Redirect(target));
     Some(end)
 }
@@ -109,18 +110,24 @@ fn read_redirect<'a>(
 /// None when it cannot be read (unbalanced quote, `$(`, subshell). Escaped
 /// characters are stored as SHELL_ESCAPE + the escaped character. (rules.js:529)
 fn read_shell_word<'a>(
-    bytes: &'a [u8],
+    s: &'a str,
     start: usize,
 ) -> Option<(Cow<'a, str>, usize)> {
+    let bytes = s.as_bytes();
     let mut i = start;
     let mut raw = String::new();
     let mut started = false;
+    // When the word carries no quote, escape or `$`, it is a plain slice of
+    // the input: remember that and borrow instead of building a String. (The
+    // loop only stops on ASCII bytes, so `start`/`i` are char boundaries.)
+    let mut plain = true;
     while i < bytes.len() {
         let c = bytes[i] as char;
         if is_shell_whitespace(c) {
             break;
         }
         if c == '\'' || c == '"' {
+            plain = false;
             let (text, end) = read_shell_quoted(bytes, i)?;
             raw.push_str(&text);
             i = end;
@@ -131,6 +138,7 @@ fn read_shell_word<'a>(
             if i + 1 >= bytes.len() {
                 return None;
             }
+            plain = false;
             raw.push(SHELL_ESCAPE);
             raw.push(bytes[i + 1] as char);
             i += 2;
@@ -146,12 +154,18 @@ fn read_shell_word<'a>(
         if c == '$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
             return None; // command substitution.
         }
+        if c == '$' {
+            plain = false;
+        }
         raw.push(c);
         i += 1;
         started = true;
     }
     if !started {
         return None;
+    }
+    if plain {
+        return Some((Cow::Borrowed(&s[start..i]), i));
     }
     Some((Cow::Owned(raw), i))
 }

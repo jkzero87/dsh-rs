@@ -17,8 +17,8 @@
 //!     patterns on the same segment); we gate with `contains("git")` and only
 //!     run the segment loop when the whole-command RegexSet shows both
 //!     patterns are present somewhere.
-//!   - `sensitive-path` uses `crate::rules::command_touches_sensitive_path`
-//!     (the literal implementation, already optimized in 3a).
+//!   - `sensitive-path` uses `crate::fast::sensitive::command_touches_sensitive_path_fast`
+//!     (the zero-copy port of the literal implementation, piece 3c part 5).
 //!
 //! The JS order (rules.js:85-128, first match wins):
 //!   1. rm-recursive-force
@@ -36,7 +36,7 @@
 
 use std::sync::LazyLock;
 use regex::{Regex, RegexSet};
-use crate::rules::command_touches_sensitive_path;
+use crate::fast::sensitive::command_touches_sensitive_path_fast;
 use crate::fast::RuleId;
 
 /// The pure-regex patterns in JS order (rules.js:85-128), except rm and
@@ -95,7 +95,7 @@ pub fn dangerous_bash_rule_fast(command: &str, home: &str) -> Option<RuleId> {
             return Some(rule);
         }
         // sensitive-path: check even when RegexSet is skipped.
-        if command_touches_sensitive_path(command, home) {
+        if command_touches_sensitive_path_fast(command, home) {
             return Some(RuleId::DeferBashSensitivePath);
         }
         return None;
@@ -138,8 +138,8 @@ pub fn dangerous_bash_rule_fast(command: &str, home: &str) -> Option<RuleId> {
         return Some(RuleId::DeferBashSudo);
     }
 
-    // sensitive-path: use the literal implementation.
-    if command_touches_sensitive_path(command, home) {
+    // sensitive-path: zero-copy helper (same decisions as the literal one).
+    if command_touches_sensitive_path_fast(command, home) {
         return Some(RuleId::DeferBashSensitivePath);
     }
 

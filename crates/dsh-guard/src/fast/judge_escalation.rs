@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 
 use crate::fast::paths::{is_inside_home, normalize_cow};
+use crate::fast::sensitive::is_sensitive_path_fast;
 use crate::fast::shell::{tokenize_shell_command, ShellToken, SHELL_ESCAPE};
 
 
@@ -116,7 +117,7 @@ fn judge_path_value(value: &str, base_dir: Option<&str>, home: &str) -> Result<(
     if !is_path_like_token(value) {
         return Ok(());
     }
-    if crate::rules::is_sensitive_path(value, home) {
+    if is_sensitive_path_fast(value, home) {
         return Err("defer.bash.sensitive-path");
     }
     if is_harmless_dev_path(value) {
@@ -137,7 +138,7 @@ fn judge_path_value(value: &str, base_dir: Option<&str>, home: &str) -> Result<(
         return Err("defer.escalation-target-unknown");
     };
     let resolved = crate::posix_path::resolve(base, value);
-    if crate::rules::is_sensitive_path(&resolved, home) {
+    if is_sensitive_path_fast(&resolved, home) {
         return Err("defer.bash.sensitive-path");
     }
     if is_inside_home(&resolved, home) {
@@ -162,7 +163,7 @@ fn judge_cwd_target(value: &str, base_dir: Option<&str>, home: &str) -> Result<S
         // way the literal isInsideHome resolves before its prefix check.
         normalize_cow(value).into_owned()
     };
-    if crate::rules::is_sensitive_path(&target, home) {
+    if is_sensitive_path_fast(&target, home) {
         return Err("defer.bash.sensitive-path");
     }
     if !is_inside_home(&target, home) {
@@ -177,6 +178,12 @@ fn expand_shell_word<'a>(
     vars: &[Var<'a>],
     home: &'a str,
 ) -> Option<Cow<'a, str>> {
+    // Identity fast path: no SHELL_ESCAPE sentinel, no `$` expansion and no
+    // leading `~` (which substitutes home) — the word expands to itself, so
+    // borrow the input instead of building a String.
+    if !raw.contains(SHELL_ESCAPE) && !raw.contains('$') && !raw.starts_with('~') {
+        return Some(Cow::Borrowed(raw));
+    }
     let mut out = String::new();
     let bytes = raw.as_bytes();
     let mut i = 0;

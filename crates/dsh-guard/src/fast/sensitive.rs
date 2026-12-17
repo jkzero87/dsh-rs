@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 
-use crate::fast::paths::{basename_cow, resolve_path_cow};
+use crate::fast::paths::{basename_cow, normalize_cow, resolve_path_cow};
 use crate::rules::SENSITIVE_HOME_DIRS;
 
 /// True when the lowercased basename matches any sensitive matcher.
@@ -30,6 +30,37 @@ fn lower_basename(p: &str) -> Cow<'_, str> {
     }
 }
 
+/// True when `resolved` is `join(home, dir)` or lives under it, comparing
+/// slices instead of building the prefix string.
+///
+/// Equivalent to the literal check `resolved == prefix ||
+/// resolved.starts_with(&format!("{prefix}/"))` with
+/// `prefix = join(&[home, dir])`: when `home` is already normal,
+/// `normalize_cow` borrows it and `join(home, dir)` is exactly
+/// `home + "/" + dir`, so the slice compare below decides it with no
+/// allocation. When home itself needs normalizing (rare), fall back to the
+/// literal allocating comparison so the semantics stay identical.
+fn under_sensitive_dir(resolved: &str, home: &str, dir: &str) -> bool {
+    match normalize_cow(home) {
+        Cow::Borrowed(_) => {
+            let Some(rest) = resolved.strip_prefix(home) else {
+                return false;
+            };
+            let Some(rest) = rest.strip_prefix('/') else {
+                return false;
+            };
+            let Some(after) = rest.strip_prefix(dir) else {
+                return false;
+            };
+            after.is_empty() || after.starts_with('/')
+        }
+        Cow::Owned(_) => {
+            let prefix = crate::posix_path::join(&[home, dir]);
+            resolved == prefix || resolved.starts_with(&format!("{prefix}/"))
+        }
+    }
+}
+
 /// True for paths under a sensitive $HOME directory or with a sensitive
 /// basename. (rules.js:197-217)
 pub fn is_sensitive_path_fast(target: &str, home: &str) -> bool {
@@ -39,22 +70,22 @@ pub fn is_sensitive_path_fast(target: &str, home: &str) -> bool {
     let resolved = resolve_path_cow(target, home);
     if let Some(resolved) = &resolved {
         for dir in SENSITIVE_HOME_DIRS {
-            let prefix = crate::posix_path::join(&[home, dir]);
-            if resolved == &prefix || resolved.starts_with(&format!("{prefix}/")) {
+            if under_sensitive_dir(resolved, home, dir) {
                 return true;
             }
         }
     }
-    // The basename matchers run over the raw target and the normalized path.
-    let mut candidates = vec![Cow::Borrowed(target)];
+    // The basename matchers run over the raw target and the normalized path
+    // (same order as the literal `candidates` vec, without building it).
+    if sensitive_basename(&lower_basename(target)) {
+        return true;
+    }
     if let Some(resolved) = &resolved {
-        if resolved != target {
-            candidates.push(resolved.clone());
+        if resolved != target && sensitive_basename(&lower_basename(resolved)) {
+            return true;
         }
     }
-    candidates
-        .iter()
-        .any(|candidate| sensitive_basename(&lower_basename(candidate)))
+    false
 }
 
 /// True when a bash command references a sensitive path. (rules.js:244-254)
@@ -78,12 +109,24 @@ pub fn command_touches_sensitive_path_fast(command: &str, home: &str) -> bool {
         })
 }
 
+/// True when `c` is one of JavaScript's `\s` code points (the exact class of
+/// `RE_SENSITIVE_SPLIT` in rules.rs, which differs from Rust's
+/// `char::is_whitespace`: JS splits on U+FEFF and not on U+0085).
+fn is_js_split_ws(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | ' ' | '\u{A0}' | '\u{FEFF}'
+            | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{2028}' | '\u{2029}'
+            | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
 /// Split a command into tokens on `[\s;|&()'"`<>]+`, like the JS
 /// `String.split` in rules.js:246. Returns an iterator of `&str` slices.
 fn split_sensitive_tokens<'a>(command: &'a str) -> impl Iterator<Item = &'a str> {
     command
         .split(|c: char| {
-            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '\'' | '"' | '`' | '<' | '>')
+            is_js_split_ws(c) || matches!(c, ';' | '|' | '&' | '(' | ')' | '\'' | '"' | '`' | '<' | '>')
         })
         .filter(|t| !t.is_empty())
 }
