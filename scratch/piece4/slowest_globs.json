@@ -1,0 +1,62 @@
+[
+  {
+    "call_id": "call_81d39d4fbd714a2997b2faca",
+    "logged_ms": 2590,
+    "direct_ms": 679,
+    "pattern": "**/linux-profile-smoke.mjs",
+    "path": "(session cwd)",
+    "cwd": "/home/jkzero/deepseek-harness",
+    "files_found": 1,
+    "walked_node_modules": false,
+    "walked_target": false,
+    "result_has_node_modules_or_target": false
+  },
+  {
+    "call_id": "call_7b93ed4a29d64074b446458c",
+    "logged_ms": 2590,
+    "direct_ms": 7,
+    "pattern": "scratch/*",
+    "path": "(session cwd)",
+    "cwd": "/home/jkzero/deepseek-harness",
+    "files_found": 159,
+    "walked_node_modules": false,
+    "walked_target": false,
+    "result_has_node_modules_or_target": false
+  },
+  {
+    "call_id": "call_f802a1cc6aee4df9b0f56669",
+    "logged_ms": 887,
+    "direct_ms": 706,
+    "pattern": "apps/desktop/**/cordis*.yml",
+    "path": "/home/jkzero/deepseek-harness",
+    "cwd": "/home/jkzero/deepseek-harness",
+    "files_found": 44,
+    "walked_node_modules": true,
+    "walked_target": false,
+    "result_has_node_modules_or_target": true
+  },
+  {
+    "call_id": "call_10c845f1f473495bb8603ba8",
+    "logged_ms": 823,
+    "direct_ms": 676,
+    "pattern": "**/*.AppImage",
+    "path": "(session cwd)",
+    "cwd": "/home/jkzero/deepseek-harness",
+    "files_found": 5,
+    "walked_node_modules": false,
+    "walked_target": false,
+    "result_has_node_modules_or_target": false
+  },
+  {
+    "call_id": "call_daaf39fca12c477f8d833e9f",
+    "logged_ms": 770,
+    "direct_ms": 681,
+    "pattern": "linux-port/**/*smoke*",
+    "path": "(session cwd)",
+    "cwd": "/home/jkzero/deepseek-harness",
+    "files_found": 0,
+    "walked_node_modules": false,
+    "walked_target": false,
+    "result_has_node_modules_or_target": false
+  }
+]
