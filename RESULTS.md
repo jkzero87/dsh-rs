@@ -491,3 +491,36 @@ ns/decision. Under the host load during this measurement (loadavg ~7 on 12 cores
 - New fast/judge_escalation.rs: `judge_bash_escalation_fast`, `expand_shell_word`, `judge_path_value`, `judge_cwd_target`, `lookup_shell_var`, `parse_assignment` and helpers; its `escalation_mode_fast` is test-only (the hot path still calls judge.rs's unchanged copy).
 - New fast/sensitive.rs: `is_sensitive_path_fast`, `command_touches_sensitive_path_fast` (no hot-path caller), `patch_file_paths_fast`, `split_sensitive_tokens`, `lower_basename`, `sensitive_basename`.
 - fast/mod.rs: module declarations only.
+
+## 3c part 5 (pre-work audit) — judge_fast was never diffed against JS
+
+**Date**: 2026-12-17. Found while gating 3c part 5 (zero-copy hot path wiring) on "difftest 0 mismatches on all four corpora".
+
+**Finding: the parts 2-3 "0 mismatches" claims cover the literal judge only.** `difftest` never compared `judge_fast` against JS or against the literal judge:
+
+- The comparison loop runs `crate::judge` (the literal) against the JS oracle (`difftest.rs:179` `rust_verdicts.push((judge(&request), ...))`, oracle at `:183`).
+- `judge_fast` appears in difftest in only two places, neither of which compares verdicts: `--dump-verdicts` (`difftest.rs:154-171`, writes `scratch/bench3c/rust_fast_verdicts.jsonl` and exits) and `--bench --fast-only` (`difftest.rs:281`, timing/allocs only).
+- `tests.rs` has 0 references to `judge_fast`: the 81 unit tests never exercise it.
+- The recorded "Correctness check" commands (`scratch/bench3c/RESULTS.md` §8.6) are plain difftest runs = literal vs JS. (§8.5's list also omitted corpus2_adversarial.)
+
+**Measured baseline (2026-12-17)** — judge_fast vs the JS oracle, per case, HOME=/home/jkzero, same method as difftest:
+
+| Corpus | Cases | Mismatches | Groups |
+|---|---|---|---|
+| corpus1_expanded | 45,276 | 620 | 8 |
+| corpus2_adversarial | 24,000 | 2,403 | 9 |
+| corpus3_edge | 217 | 14 | 8 |
+| corpus4_tiny | 10,000 | 0 | 0 |
+| **Total** | 79,493 | **3,037** | 25 |
+
+Identical at c08d7bd and at HEAD e451716 (no judge-code changes between them; only alloc_profile + Cargo.toml). Grouped report with 2 example cases per group: `scratch/divergence-report-3c5.txt`. Literal vs JS difftest re-run the same day: 0 mismatches on all four corpora.
+
+**Plan**: fix judge_fast group by group (difftest after each group), commit the divergence fix separately from the part-5 zero-copy wiring, then finish part 5.
+
+### 3c part 5 item 1 — the gate exists (2026-12-17)
+
+**Harness.** `difftest` main mode is now three-way: per corpus it runs the JS oracle, the literal `judge` and `judge_fast` on every case, compares literal-vs-JS and fast-vs-JS (outcome + rule), prints per-corpus counts, a `(JS rule -> fast rule)` group tally sorted by size, samples up to `--report`, totals across corpora, and exits 1 on any mismatch. `--corpus` is repeatable; `--bench` / `--dump-verdicts` keep the single-corpus behavior. `judge_fast` in the main loop receives the same arguments the listener would resolve (no callId leaves the JS judge with undefined args; mirrored as None) — verified to reproduce exactly the 3,037 baseline. `tests.rs` gains `judge_fast_agrees_with_the_literal_judge_on_every_case`: all 83 literal-judge cases from the file replayed through `judge_fast` (cases whose literal test only demanded "no panic" are cross-checked fast == literal). The test is expected to fail until the groups below are fixed; it fails first at `write-relative-no-cwd` (fast: outside-home, literal: target-unknown).
+
+**Re-verification after the harness change**: literal 0 mismatches on all four corpora; judge_fast 620 + 2,403 + 14 + 0 = 3,037; exit 1 (`scratch/dt-part5-item1.txt`). Groups identical to the audit (top: 1,926 outside-home -> allow.bash-escalation-inside-home).
+
+**Invalidated numbers.** The judge_fast speed entries in this file — 7,114 / 7,064 ns/decision (part 2, lines 11 and 393) and 8,879 ns/decision (part 3, lines 444-445), and the allocation counts 117 / 102.94 per decision — were measured against the claim "same decisions as the literal judge". That claim is false: judge_fast diverges from JS on 3,037 of 79,493 cases. Every timing and allocation number for judge_fast in the tables above is therefore INVALID as a comparison with the JS judge or the literal judge; they measured a non-equivalent judge. They will be re-measured (dhat allocs + 4-way interleaved bench: JS / literal / judge_fast@c08d7bd / judge_fast now) at item 6, only after judge_fast reaches 0 mismatches on all four corpora. The tables themselves are left as-is (append-only rule); this note is the correction.

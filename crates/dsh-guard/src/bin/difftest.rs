@@ -1,18 +1,25 @@
 //! difftest — differential test of the Rust judge against the JS judge.
 //!
-//! Feeds the same request cases to both judges and compares the outcome and
+//! Feeds the same request cases to three judges and compares outcome and
 //! rule:
-//!   - Rust side: [`dsh_guard::judge`] in this process.
 //!   - JS side: the real `decideRequest` of the dsh-auto-approve plugin, via
 //!     the `scratch/js_judge.mjs` oracle (a node child process reading JSONL
 //!     on stdin and writing one JSONL answer per case on stdout).
+//!   - Rust literal side: [`dsh_guard::judge`] in this process.
+//!   - Rust fast side: [`dsh_guard::fast::judge_fast`] in this process, with
+//!     the same arguments the listener would resolve (no callId leaves the
+//!     JS judge with undefined args, mirrored here as None).
 //!
-//! Both sides see the same $HOME (the oracle child runs with HOME set), the
-//! same tool/arguments/cwd/reason. A mismatch prints the case and exits 1.
+//! All sides see the same $HOME (the oracle child runs with HOME set), the
+//! same tool/arguments/cwd/reason. Any literal-vs-JS or judge_fast-vs-JS
+//! mismatch prints the case and exits 1; judge_fast mismatches are also
+//! tallied per (JS rule -> fast rule) group, per corpus and in total.
 //!
 //! Usage:
-//!   difftest --corpus <cases.jsonl> [--oracle <js_judge.mjs>] [--home <dir>]
-//!            [--report <n>]
+//!   difftest --corpus <cases.jsonl> [--corpus <cases.jsonl> ...]
+//!            [--oracle <js_judge.mjs>] [--home <dir>] [--report <n>]
+//!
+//! `--bench` and `--dump-verdicts` operate on a single corpus as before.
 //!
 //! Each corpus line is one case:
 //!   {"tool":...,"callId":...|null,"argsRaw":...|null,"cwd":...|null,
@@ -74,7 +81,7 @@ struct Case {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let mut corpus = None;
+    let mut corpus_paths: Vec<String> = Vec::new();
     let mut oracle = None;
     let mut home = String::from("/home/jkzero");
     let mut report = 20usize;
@@ -86,7 +93,11 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--corpus" => {
-                corpus = args.get(i + 1).cloned();
+                corpus_paths.push(
+                    args.get(i + 1)
+                        .cloned()
+                        .expect("--corpus needs a value"),
+                );
                 i += 2;
             }
             "--oracle" => {
@@ -129,124 +140,239 @@ fn main() {
             }
         }
     }
-    let corpus = corpus.expect("usage: difftest --corpus <cases.jsonl> [--oracle <path>] [--home <dir>] [--report <n>]");
     let oracle = oracle.unwrap_or_else(|| "scratch/js_judge.mjs".to_string());
 
-    // Read the corpus, keeping the raw lines for the oracle.
-    let text = std::fs::read_to_string(&corpus)
-        .unwrap_or_else(|e| panic!("cannot read corpus {corpus}: {e}"));
-    let raw_lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    eprintln!("corpus: {} cases from {corpus}", raw_lines.len());
+    if bench || dump_verdicts {
+        // Bench and dump modes work on a single corpus, as before.
+        let corpus = corpus_paths
+            .first()
+            .cloned()
+            .expect("usage: difftest --corpus <cases.jsonl> [--bench | --dump-verdicts]");
+        let (text, cases) = load_corpus(&corpus);
+        let raw_lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        eprintln!("corpus: {} cases from {corpus}", raw_lines.len());
+        if bench {
+            bench_loop(&cases, &home, iters, fast_only);
+        } else {
+            dump_verdicts_loop(&cases, &home);
+        }
+        return;
+    }
 
-    let mut cases: Vec<Case> = Vec::with_capacity(raw_lines.len());
-    for (idx, raw) in raw_lines.iter().enumerate() {
+    if corpus_paths.is_empty() {
+        eprintln!(
+            "usage: difftest --corpus <cases.jsonl> [--corpus <cases.jsonl> ...] [--oracle <path>] [--home <dir>] [--report <n>]"
+        );
+        std::process::exit(2);
+    }
+
+    let mut total_cases = 0usize;
+    let mut total_literal_mm = 0usize;
+    let mut total_fast_mm = 0usize;
+    let mut total_thrown = 0usize;
+    let mut all_groups: std::collections::BTreeMap<(String, String), usize> = Default::default();
+
+    for corpus in &corpus_paths {
+        // Read the corpus, keeping the raw lines for the oracle.
+        let (text, cases) = load_corpus(corpus);
+        let raw_lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        eprintln!("corpus: {} cases from {corpus}", raw_lines.len());
+
+        // Rust side: the literal judge and judge_fast on every case.
+        let mut rust_verdicts: Vec<(Verdict, Case)> = Vec::with_capacity(raw_lines.len());
+        let mut fast_verdicts: Vec<(String, String)> = Vec::with_capacity(raw_lines.len());
+        for case in &cases {
+            let request = build_request(case, &home);
+            rust_verdicts.push((judge(&request), case.clone()));
+            // judge_fast sees the same arguments the listener would resolve:
+            // no callId (or no argsRaw) leaves the JS judge with undefined.
+            let raw_args = match (&case.call_id, &case.args_raw) {
+                (Some(_), Some(raw)) => Some(raw.as_str()),
+                _ => None,
+            };
+            let fv = judge_fast(
+                &case.tool,
+                raw_args,
+                case.reason.as_deref(),
+                case.cwd.as_deref(),
+                &home,
+            );
+            fast_verdicts.push((fv.decision().to_string(), fv.rule_str().to_string()));
+        }
+
+        // JS side: run the oracle over the same lines.
+        let answers = run_oracle(&oracle, &home, &raw_lines);
+        if answers.len() != raw_lines.len() {
+            eprintln!(
+                "ORACLE COUNT MISMATCH: corpus {} cases, oracle answered {}",
+                raw_lines.len(),
+                answers.len()
+            );
+            std::process::exit(1);
+        }
+
+        // Compare both Rust judges against the JS oracle.
+        let mut literal_mm = 0usize;
+        let mut fast_mm = 0usize;
+        let mut thrown = 0usize;
+        let mut shown = 0usize;
+        let mut fast_shown = 0usize;
+        let mut rule_tally: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut groups: std::collections::BTreeMap<(String, String), usize> = Default::default();
+        for (idx, (((rust_v, case), fast_v), answer)) in rust_verdicts
+            .iter()
+            .zip(fast_verdicts.iter())
+            .zip(answers.iter())
+            .enumerate()
+        {
+            let rust_outcome = rust_v.decision();
+            let rust_rule = rust_v.rule();
+            *rule_tally.entry(rust_rule.to_string()).or_default() += 1;
+            let (fast_outcome, fast_rule) = (fast_v.0.as_str(), fast_v.1.as_str());
+            let js = match answer {
+                Ok(js) => js,
+                Err(e) => {
+                    eprintln!("case {idx}: oracle line invalid: {e}");
+                    literal_mm += 1;
+                    fast_mm += 1;
+                    continue;
+                }
+            };
+            if let Some(msg) = js.get("threw").and_then(Value::as_str) {
+                thrown += 1;
+                if shown < report {
+                    shown += 1;
+                    println!(
+                        "MISMATCH(case {idx}, kind {:?}) JS threw (listener would log error.internal): {msg}\n  case: {}\n  rust: {rust_outcome} {rust_rule}",
+                        case.kind,
+                        raw_lines[idx],
+                    );
+                }
+                literal_mm += 1;
+                *groups
+                    .entry(("(oracle threw)".to_string(), fast_rule.to_string()))
+                    .or_default() += 1;
+                continue;
+            }
+            let js_outcome = js.get("outcome").and_then(Value::as_str).unwrap_or("?");
+            let js_rule = js.get("rule").and_then(Value::as_str).unwrap_or("?");
+            if js_outcome != rust_outcome || js_rule != rust_rule {
+                literal_mm += 1;
+                if shown < report {
+                    shown += 1;
+                    println!(
+                        "MISMATCH(case {idx}, kind {:?})\n  case: {}\n  rust: {rust_outcome} {rust_rule}\n  js:   {js_outcome} {js_rule}",
+                        case.kind,
+                        raw_lines[idx],
+                    );
+                }
+            }
+            if js_outcome != fast_outcome || js_rule != fast_rule {
+                fast_mm += 1;
+                *groups
+                    .entry((js_rule.to_string(), fast_rule.to_string()))
+                    .or_default() += 1;
+                if fast_shown < report {
+                    fast_shown += 1;
+                    println!(
+                        "FAST MISMATCH(case {idx}, kind {:?})\n  case: {}\n  fast: {fast_outcome} {fast_rule}\n  js:   {js_outcome} {js_rule}",
+                        case.kind,
+                        raw_lines[idx],
+                    );
+                }
+            }
+        }
+
+        println!(
+            "corpus {corpus}: cases: {}, literal mismatches: {}, judge_fast mismatches: {} (JS throws: {}), reported: literal {shown}, fast {fast_shown}",
+            raw_lines.len(),
+            literal_mm,
+            fast_mm,
+            thrown,
+        );
+        println!("rule distribution (rust literal side):");
+        for (rule, count) in &rule_tally {
+            println!("  {count:>7}  {rule}");
+        }
+        print_groups(
+            &groups,
+            "judge_fast mismatch groups (JS rule -> fast rule):",
+        );
+        for (key, count) in &groups {
+            *all_groups.entry(key.clone()).or_default() += count;
+        }
+        total_cases += raw_lines.len();
+        total_literal_mm += literal_mm;
+        total_fast_mm += fast_mm;
+        total_thrown += thrown;
+    }
+
+    println!(
+        "TOTAL: {} corpora, {} cases, literal mismatches: {}, judge_fast mismatches: {}, JS throws: {}",
+        corpus_paths.len(),
+        total_cases,
+        total_literal_mm,
+        total_fast_mm,
+        total_thrown
+    );
+    print_groups(
+        &all_groups,
+        "judge_fast mismatch groups across corpora (JS rule -> fast rule):",
+    );
+    if total_literal_mm > 0 || total_fast_mm > 0 {
+        std::process::exit(1);
+    }
+}
+
+/// Read a corpus file: raw text (for the oracle) plus parsed cases.
+fn load_corpus(corpus: &str) -> (String, Vec<Case>) {
+    let text = std::fs::read_to_string(corpus)
+        .unwrap_or_else(|e| panic!("cannot read corpus {corpus}: {e}"));
+    let mut cases = Vec::new();
+    for (idx, raw) in text.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate() {
         cases.push(
             serde_json::from_str(raw)
                 .unwrap_or_else(|e| panic!("corpus line {idx} is not valid case JSON: {e}")),
         );
     }
+    (text, cases)
+}
 
-    if bench {
-        bench_loop(&cases, &home, iters, fast_only);
-        return;
-    }
-
-    if dump_verdicts {
-        // Dump judge_fast verdicts as JSONL (outcome + rule) for JS mismatch check.
-        let mut out = String::new();
-        for case in &cases {
-            let v = judge_fast(
-                &case.tool,
-                case.args_raw.as_deref(),
-                case.reason.as_deref(),
-                case.cwd.as_deref(),
-                &home,
-            );
-            let decision = v.decision();
-            let rule = v.rule_str();
-            out.push_str(&format!("{{\"outcome\":\"{}\",\"rule\":\"{}\"}}\n", decision, rule));
-        }
-        std::fs::write("scratch/bench3c/rust_fast_verdicts.jsonl", out)
-            .expect("cannot write verdicts file");
-        eprintln!("dumped {} verdicts to scratch/bench3c/rust_fast_verdicts.jsonl", cases.len());
-        return;
-    }
-
-    // Rust side: judge every case.
-    let mut rust_verdicts: Vec<(Verdict, Case)> = Vec::with_capacity(raw_lines.len());
-    for case in &cases {
-        let request = build_request(case, &home);
-        rust_verdicts.push((judge(&request), case.clone()));
-    }
-
-    // JS side: run the oracle over the same lines.
-    let answers = run_oracle(&oracle, &home, &raw_lines);
-    if answers.len() != raw_lines.len() {
-        eprintln!(
-            "ORACLE COUNT MISMATCH: corpus {} cases, oracle answered {}",
-            raw_lines.len(),
-            answers.len()
+/// Dump judge_fast verdicts as JSONL (outcome + rule) for JS mismatch check.
+fn dump_verdicts_loop(cases: &[Case], home: &str) {
+    let mut out = String::new();
+    for case in cases {
+        let v = judge_fast(
+            &case.tool,
+            case.args_raw.as_deref(),
+            case.reason.as_deref(),
+            case.cwd.as_deref(),
+            home,
         );
-        std::process::exit(1);
+        out.push_str(&format!(
+            "{{\"outcome\":\"{}\",\"rule\":\"{}\"}}\n",
+            v.decision(),
+            v.rule_str()
+        ));
     }
-
-    // Compare.
-    let mut mismatches = 0usize;
-    let mut thrown = 0usize;
-    let mut shown = 0usize;
-    let mut rule_tally: std::collections::BTreeMap<String, usize> = Default::default();
-    for (idx, ((rust_v, case), answer)) in rust_verdicts.iter().zip(answers.iter()).enumerate() {
-        let rust_outcome = rust_v.decision();
-        let rust_rule = rust_v.rule();
-        *rule_tally.entry(rust_rule.to_string()).or_default() += 1;
-        let js = match answer {
-            Ok(js) => js,
-            Err(e) => {
-                eprintln!("case {idx}: oracle line invalid: {e}");
-                mismatches += 1;
-                continue;
-            }
-        };
-        if let Some(msg) = js.get("threw").and_then(Value::as_str) {
-            thrown += 1;
-            if shown < report {
-                shown += 1;
-                println!(
-                    "MISMATCH(case {idx}, kind {:?}) JS threw (listener would log error.internal): {msg}\n  case: {}\n  rust: {rust_outcome} {rust_rule}",
-                    case.kind,
-                    raw_lines[idx],
-                );
-            }
-            mismatches += 1;
-            continue;
-        }
-        let js_outcome = js.get("outcome").and_then(Value::as_str).unwrap_or("?");
-        let js_rule = js.get("rule").and_then(Value::as_str).unwrap_or("?");
-        if js_outcome != rust_outcome || js_rule != rust_rule {
-            mismatches += 1;
-            if shown < report {
-                shown += 1;
-                println!(
-                    "MISMATCH(case {idx}, kind {:?})\n  case: {}\n  rust: {rust_outcome} {rust_rule}\n  js:   {js_outcome} {js_rule}",
-                    case.kind,
-                    raw_lines[idx],
-                );
-            }
-        }
-    }
-
-    println!(
-        "cases: {}, mismatches: {} (JS throws: {}), reported: {shown}",
-        raw_lines.len(),
-        mismatches,
-        thrown
+    std::fs::write("scratch/bench3c/rust_fast_verdicts.jsonl", out)
+        .expect("cannot write verdicts file");
+    eprintln!(
+        "dumped {} verdicts to scratch/bench3c/rust_fast_verdicts.jsonl",
+        cases.len()
     );
-    println!("rule distribution (rust side):");
-    for (rule, count) in &rule_tally {
-        println!("  {count:>7}  {rule}");
+}
+
+/// Print a (JS rule -> fast rule) group tally, biggest group first.
+fn print_groups(groups: &std::collections::BTreeMap<(String, String), usize>, label: &str) {
+    if groups.is_empty() {
+        return;
     }
-    if mismatches > 0 {
-        std::process::exit(1);
+    let mut sorted: Vec<(&(String, String), &usize)> = groups.iter().collect();
+    sorted.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+    println!("{label}");
+    for ((js_rule, fast_rule), count) in sorted {
+        println!("  {count:>7}  {js_rule} -> {fast_rule}");
     }
 }
 
