@@ -6,6 +6,7 @@
 | 2b dsh-protocol read path | fast-check vs lossless: 158571 compared, 0 mismatches | 2.78 s, 222 MiB (node parse-only, 1 thr) | 1.03 s, 4.5 MiB (fast, 1 thr); 0.17 s, 15 MiB (12 thr, note) | Rust (single-thread beat Node on time and RAM: 1.03 s vs 2.78 s, 4.5 vs 222 MiB) |
 | 3a dsh-guard (judge) | 65493/65493 cases identical (45276 real + 20000 adversarial + 217 edge; oracle = the real decideRequest in node); 35 ported unit tests pass | 1.16 s min of 3 (25.6 us/decision; 21.0 us net of a 0.21 s IO-only noop), 95.2 MiB (node) | 6.86 s min of 3 for 452760 decisions (15.1 us/decision), 79.8 MiB with the 37 MiB corpus resident, 8.4 MiB on a small corpus | Rust (1.4x faster per decision net of node IO; 6.4x on simple commands; lower peak RSS) |
 | 3b dsh-guard (WASM in the plugin) | 0 mismatches carried from 3a (69493 cases) | cold first verdict 3.12 ms median; 50.9 us/decision e2e on 200 real requests; 19.0 us/decision on the 45276-case corpus; 73.4 MiB after load | cold first verdict 25.8 ms median (compile 2.05 ms, instantiate 0.32 ms); 70.8 us/decision e2e; 37.3 us/decision corpus; 91.3 MiB after load | KEEP JS (WASM worse on every performance metric: +39% per decision, +22.7 ms cold, +18 MiB; wasm stays opt-in) |
+| 4 tool core (measurement study, no port yet) | 810 real sessions (60 d) + replay of logged calls | logged p50: read 11 ms, edit 11 ms, grep 166 ms, glob 216 ms; replay floors: read 0.02-0.11 ms, grep 4.52 ms, glob 45 ms | n/a (port not started) | Measurement only: plumbing adds 10.89-10.98 ms per read/edit and 161.48 ms (grep) / 171 ms (glob) over the floors; linux-scope containment is only 5-10 ms median of that |
 
 Piece 2 measured 2026-12-17 on scratch/sessions-snapshot (864 files, 159438
 lines), 3 runs each, /usr/bin/time -v; wall times are medians of 3 (min within
@@ -132,3 +133,82 @@ DSH_AUTO_APPROVE_WASM_PATH override (test-only) and the fallback scenarios
 point it at a missing path and a corrupt copy in a temp dir
 (local-llm-lab 1409bd2). Full suite, plain parallel node --test: 56/56 pass
 with the default js engine and with DSH_AUTO_APPROVE_ENGINE=wasm.
+
+Piece 4 (measurement study, 2026-12-17): before porting the tool core,
+measure where tool time actually goes. Four steps; every number comes from
+the scripts and data files under scratch/piece4/ named in each step.
+
+Step A — real durations from session logs. New `dsh-logs tool-times` binary
+(crates/dsh-logs/src/main.rs): reads session.v4.jsonl.zstd logs and writes
+per-call ms plus approval wait (scratch/tool_times.csv, 19511 calls: bash
+14809, read 2199, edit 1681, write 472, grep 242, apply_patch 77, glob 31).
+
+Step B — replay: how much of the logged time is the tool's own work. The
+logged grep/glob/read calls were re-run directly against the same fixtures
+(scratch/piece4/tables.md, built from rg_replay.csv, read_replay.csv,
+read_floor.csv; medians of 3 runs):
+
+| tool | n | logged p50 | replay p50 | overhead p50 |
+|------|---|-----------|-----------|--------------|
+| grep | 232 | 166 ms | 4.52 ms | 161.48 ms |
+| glob | 30 | 216 ms | 45 ms | 171 ms |
+| read (node core) | 2109 | 11 ms | 0.11 ms | 10.89 ms |
+| read (rust floor) | 2109 | 11 ms | 0.02 ms | 10.98 ms |
+
+The 5 slowest glob calls (770-2590 ms logged) replay directly in 7-706 ms
+(tables.md, second table): for `**` patterns that walk big trees the walk is
+the cost (~700 ms direct, one of them walks node_modules), while a simple
+pattern like `scratch/*` costs 7 ms direct but 2590 ms logged — there the
+whole gap is plumbing.
+
+Step C — which containment mode the app uses, and what it costs. Juan's app
+spawns subprocesses in `linux-scope` mode: selectContainmentMode('ordinary')
+(packages/subprocess/subprocess-local/src/index.ts:213) returns linux-scope
+when the user-manager probe passes (probe = `systemd-run --user --scope ...
+systemctl --user show ... ActiveState`, linux-scope.ts:126-155; selection in
+linux-scope-selector.ts). The journal showed 2942 `dsh-subprocess-*.scope`
+units started in the previous day and no weaker-containment warnings
+(systemd 259.9). The exact launch path was benchmarked — same systemd-run
+flags as dsh (linux-scope.ts:546-564), detached, samples validated
+(scratch/piece4/scope_bench.csv, 30 interleaved rounds per cell, 0 retries):
+
+| payload | variant | median | p90 |
+|---------|---------|--------|-----|
+| rg --version | direct node spawn | 1.59 ms | 1.69 ms |
+| rg --version | via systemd-run scope | 6.60 ms | 6.82 ms |
+| real grep (11 matches) | direct node spawn | 9.28 ms | 9.65 ms |
+| real grep | via systemd-run scope | 19.55 ms | 27.24 ms |
+
+Containment adds 5.0 ms median for a trivial payload (1.59 -> 6.60 ms); for a
+real grep it adds 10.3 ms median in a bimodal distribution (min 9.13 ms,
+max 28.71 ms). Isolated warm scope runs measured 8.77 ms median, the same
+band as direct runs (9.28 ms), and the first launch after idle pays 15-20 ms
+(scratch/piece4/scope_bench_notes.md). So containment is real but small:
+single-digit-to-teens ms of the 166 ms grep tool time.
+
+Step D — call-to-result gaps over 60 days of logs. 810 sessions (file mtime
+>= 2026-10-18) scanned; tool/call matched to the first tool/result by
+callId (toolCallId lives at data.message.toolCallId); approval waits
+separated with approval/asked + approval/decided (scratch/piece4/tool_gaps.mjs
+-> tool_gaps.csv):
+
+| tool | n | p50 | p90 | notes |
+|------|---|-----|-----|-------|
+| read | 2210 | 11 ms | 24 ms | no approvals; 3 outliers >1 s (system load, small files) |
+| edit, no approval | 1594 | 11 ms | 20 ms | max 109 ms |
+| edit, approval wait | 101 | 3424 ms | 54852 ms | max 515887 ms: human decision time, not tool time |
+| grep | 242 | 167 ms | 216 ms | matches step B's logged 166 ms |
+
+Cross-check: the step A Rust binary (earlier snapshot of the same logs) gives
+read 11/24, edit 11/34 overall (11/20 without approvals), grep 166/216 — the
+two independent implementations agree within 1 ms.
+
+Conclusion. The tool algorithms are not the bottleneck: floors are 0.02 ms
+(read), 4.52 ms (grep), 45 ms (glob). dsh plumbing adds 161.48 ms per grep
+call and 171 ms per glob call over the replay floors, and 10.89-10.98 ms per
+read; of the grep overhead, step C measured containment (linux-scope) at
+5-10 ms median, leaving the bulk unattributed (node tool host, result
+handling, logging — where a later step should look). Approval waits on
+escalated edits (median 3424 ms) dominate wall time when they fire, but that
+is human time. A Rust tool core has the step-B logged-minus-floor gaps as
+headroom to win.

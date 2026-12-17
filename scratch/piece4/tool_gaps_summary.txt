@@ -1,0 +1,8 @@
+read ALL: n=2210 p50=11 p90=24 p99=57 min=4 max=16724 mean=29.5
+read no-approval: n=2210 p50=11 p90=24 p99=57 min=4 max=16724 mean=29.5
+edit ALL: n=1695 p50=11 p90=34 p99=18531 min=4 max=515906 mean=1489.4
+edit no-approval: n=1594 p50=11 p90=20 p99=37 min=4 max=109 mean=13.0
+edit approval-wait (101 calls): n=101 p50=3424 p90=54852 p99=508143 min=13 max=515887 mean=24773.7
+grep ALL: n=242 p50=167 p90=216 p99=368 min=16 max=715 mean=166.6
+grep no-approval: n=242 p50=167 p90=216 p99=368 min=16 max=715 mean=166.6
+callsSeen=22501 resultsSeen=23469 noResult=0 files=810

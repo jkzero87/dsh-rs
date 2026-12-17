@@ -16,7 +16,7 @@ If it is really worse (measured, not estimated), the TypeScript piece stays and 
 | 1 | dsh-logs: session log reader | local-llm-lab tools/token_stats.py | CLI | byte-identical CSV | done |
 | 2 | dsh-protocol: typed session events | packages/session | crate | parse + re-serialize every real log with no change | done |
 | 3 | dsh-guard: auto-approve judge | local-llm-lab plugins/dsh-auto-approve | WASM in the plugin | 33 JS tests + log replay + differential fuzzing vs JS | 3a done (Rust judge crate, 33 tests ported, 65493 differential cases 0 mismatches, measured faster); 3b done (WASM in the plugin, benchmarked: slower per decision, colder start, more RAM — KEEP JS as default, wasm stays opt-in) |
-| 4 | Tool core: edit, read, apply_patch, grep, glob | packages/fs, packages/util/file-operations | napi-rs addon | replay of every real tool call from session logs on fixtures | todo |
+| 4 | Tool core: edit, read, apply_patch, grep, glob | packages/fs, packages/util/file-operations | napi-rs addon | replay of every real tool call from session logs on fixtures | measurement done (A: dsh-logs tool-times; B: replay floors vs logged; C: linux-scope overhead; D: 60d call/result gaps — see RESULTS.md); port pending |
 | 5 | landlock-run (C to Rust) | native/system/packages/entry/src/main.c | static binary | launcher.test.js + docs/cli-contract.md | todo |
 | 6 | LLM client: streaming parser | packages/llm | crate | recorded Basalt streams produce the same events | todo |
 | 7 | Agent loop + compaction + session writer: headless dsh-rs exec | packages/core, packages/session, packages/compaction | CLI | the same real tasks run on both: outcome, time, tokens | todo |
