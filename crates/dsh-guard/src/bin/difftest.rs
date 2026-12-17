@@ -24,12 +24,37 @@
 use std::io::{BufRead, BufReader, Write};
 use std::time::Instant;
 use std::process::{Command, Stdio};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use dsh_guard::{Request, Verdict, escalation_mode, judge};
 use dsh_guard::fast::judge_fast;
+
+/// Counting allocator: wraps the system allocator and counts allocations.
+/// Only used in bench mode to measure allocations per decision.
+struct CountingAlloc;
+
+static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout)
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        System.realloc(ptr, layout, new_size)
+    }
+}
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +80,7 @@ fn main() {
     let mut report = 20usize;
     let mut bench = false;
     let mut fast_only = false;
+    let mut dump_verdicts = false;
     let mut iters = 10usize;
     let mut i = 1;
     while i < args.len() {
@@ -84,6 +110,10 @@ fn main() {
             }
             "--fast-only" => {
                 fast_only = true;
+                i += 1;
+            }
+            "--dump-verdicts" => {
+                dump_verdicts = true;
                 i += 1;
             }
             "--iters" => {
@@ -118,6 +148,27 @@ fn main() {
 
     if bench {
         bench_loop(&cases, &home, iters, fast_only);
+        return;
+    }
+
+    if dump_verdicts {
+        // Dump judge_fast verdicts as JSONL (outcome + rule) for JS mismatch check.
+        let mut out = String::new();
+        for case in &cases {
+            let v = judge_fast(
+                &case.tool,
+                case.args_raw.as_deref(),
+                case.reason.as_deref(),
+                case.cwd.as_deref(),
+                &home,
+            );
+            let decision = v.decision();
+            let rule = v.rule_str();
+            out.push_str(&format!("{{\"outcome\":\"{}\",\"rule\":\"{}\"}}\n", decision, rule));
+        }
+        std::fs::write("scratch/bench3c/rust_fast_verdicts.jsonl", out)
+            .expect("cannot write verdicts file");
+        eprintln!("dumped {} verdicts to scratch/bench3c/rust_fast_verdicts.jsonl", cases.len());
         return;
     }
 
@@ -221,6 +272,8 @@ fn build_request(case: &Case, home: &str) -> Request {
 /// (VmHWM from /proc/self/status).
 fn bench_loop(cases: &[Case], home: &str, iters: usize, fast_only: bool) {
     let mut sink = 0u64;
+    // Reset allocation counter before the timed loop.
+    ALLOC_COUNT.store(0, Ordering::Relaxed);
     let start = Instant::now();
     for _ in 0..iters {
         for case in cases {
@@ -242,14 +295,17 @@ fn bench_loop(cases: &[Case], home: &str, iters: usize, fast_only: bool) {
     }
     let elapsed = start.elapsed();
     let total = cases.len() * iters;
+    let allocs = ALLOC_COUNT.load(Ordering::Relaxed);
+    let allocs_per_decision = allocs as f64 / total as f64;
     let mode = if fast_only { "fast" } else { "literal" };
     println!(
-        "bench ({mode}): {} cases x {} iters = {} decisions in {:.3}s ({:.1} ns/decision), sink {sink}",
+        "bench ({mode}): {} cases x {} iters = {} decisions in {:.3}s ({:.1} ns/decision), {} allocs/decision, sink {sink}",
         cases.len(),
         iters,
         total,
         elapsed.as_secs_f64(),
         elapsed.as_nanos() as f64 / total as f64,
+        allocs_per_decision,
     );
     println!("VmHWM: {}", vm_hwm());
 }

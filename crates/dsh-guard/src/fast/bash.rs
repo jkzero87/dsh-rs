@@ -46,20 +46,20 @@ static RE_DANGEROUS_BASH: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new(&[
         // 0: git-push-cmd (pattern for "git push")
         r#"(^|[\s;|&])git\s+push(\s|$)"#,
-        // 1: git-push-flag (--force or -f)
-        r#"(--force|-f)(\s|$)"#,
+        // 1: git-push-flag (--force, --force-with-lease, or -f)
+        r#"(--force(-with-lease)?|-f)(\s|$)"#,
         // 2: git-reset-cmd (pattern for "git reset")
         r#"(^|[\s;|&])git\s+reset(\s|$)"#,
         // 3: git-reset-hard (--hard)
         r#"--hard(\s|$)"#,
-        // 4: dd (if=/dev/... of=/dev/...)
-        r#"\bdd\b.*\bif=/dev/\S+\b.*\bof=/dev/\S+\b"#,
+        // 4: dd
+        r#"(^|\s)dd(\s|$)"#,
         // 5: mkfs
-        r#"\bmkfs(\.[a-z0-9]+)?\b"#,
+        r"\bmkfs(\.[a-z0-9]+)?\b",
         // 6: pipe-to-shell (curl|wget ... | sh|bash|zsh)
-        r#"\b(curl|wget)\b[^|]*\|\s*(sh|bash|zsh)\b"#,
-        // 7: sudo
-        r#"\bsudo\b"#,
+        r"\b(curl|wget)\b[^|]*\|\s*(sh|bash|zsh)\b",
+        // 7: sudo (JS pattern: /(^|\s)sudo(\s|$)/ — sudo as a standalone word)
+        r#"(^|\s)sudo(\s|$)"#,
     ])
     .unwrap()
 });
@@ -71,8 +71,15 @@ pub fn dangerous_bash_rule_fast(command: &str, home: &str) -> Option<RuleId> {
     // All eight patterns require at least one of these substrings.
     if !command.contains("git") && !command.contains("dd") && !command.contains("mkfs")
         && !command.contains("curl") && !command.contains("wget") && !command.contains("sudo") {
-        // Still check rm and chmod (token-based, not in RegexSet).
-        return check_token_based_rules(command, home);
+        // Still check rm, chmod (token-based), and sensitive-path.
+        if let Some(rule) = check_token_based_rules(command, home) {
+            return Some(rule);
+        }
+        // sensitive-path: check even when RegexSet is skipped.
+        if command_touches_sensitive_path(command, home) {
+            return Some(RuleId::DeferBashSensitivePath);
+        }
+        return None;
     }
 
     // Run the RegexSet once on the whole command.

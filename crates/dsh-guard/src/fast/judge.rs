@@ -32,7 +32,7 @@ use crate::fast::bash::dangerous_bash_rule_fast;
 use crate::fast::{FastVerdict, RuleId};
 use crate::rules::{
     ALWAYS_USER_TOOLS, ALLOW_ONCE_TOOLS, PATH_TOOLS, USER_ESCALATION_MODE, is_inside_home,
-    is_sensitive_path, judge_bash_escalation, patch_file_paths, resolve_path,
+    is_outside_home, is_sensitive_path, judge_bash_escalation, patch_file_paths, resolve_path,
 };
 use regex::Regex;
 use std::sync::LazyLock;
@@ -104,7 +104,16 @@ pub fn judge_fast(
         }
     }
 
-    // 4. Escalation check (all tools).
+    // 4. Sensitive paths (step 1c in JS: before escalation check).
+    if PATH_TOOLS.contains(&tool_name) {
+        if let Some(paths) = target_paths_fast(tool_name, &args, home) {
+            if paths.iter().any(|p| is_sensitive_path(p, home)) {
+                return FastVerdict::new(RuleId::DeferSensitivePath);
+            }
+        }
+    }
+
+    // 5. Escalation check (all tools, step 1d/2 in JS).
     let escalation_mode = escalation_mode_fast(reason);
     if let Some(mode) = escalation_mode {
         if mode != USER_ESCALATION_MODE {
@@ -116,34 +125,49 @@ pub fn judge_fast(
             // judge_bash_escalation checks the command's targets against home.
             match judge_bash_escalation(command, cwd, home) {
                 Ok(()) => return FastVerdict::new(RuleId::AllowBashEscalationInsideHome),
-                Err(_) => return FastVerdict::new(RuleId::DeferEscalationOutsideHome),
+                Err(rule_str) => {
+                    // Map the error rule string to the corresponding RuleId.
+                    let rule = match rule_str {
+                        "defer.bash-unparseable" => RuleId::DeferBashUnparseable,
+                        "defer.escalation-target-unknown" => RuleId::DeferEscalationTargetUnknown,
+                        "defer.bash.sensitive-path" => RuleId::DeferBashSensitivePath,
+                        "defer.escalation-outside-home" => RuleId::DeferEscalationOutsideHome,
+                        _ => unreachable!("unknown judge_bash_escalation error: {}", rule_str),
+                    };
+                    return FastVerdict::new(rule);
+                }
             }
         } else if let Some(paths) = target_paths_fast(tool_name, &args, home) {
             // Check if all paths are inside home.
             if paths.iter().all(|p| is_inside_home(p, home)) {
                 return FastVerdict::new(RuleId::AllowEscalationInsideHome);
-            } else {
+            } else if paths.iter().any(|p| is_outside_home(p, home)) {
                 return FastVerdict::new(RuleId::DeferEscalationOutsideHome);
+            } else {
+                // Paths that are neither inside nor outside home (e.g., relative
+                // paths that resolvePath returns undefined for).
+                return FastVerdict::new(RuleId::DeferEscalationTargetUnknown);
             }
         } else {
             return FastVerdict::new(RuleId::DeferEscalationTargetUnknown);
         }
     }
 
-    // 5. Path tools: check sensitive paths.
-    if PATH_TOOLS.contains(&tool_name) {
-        if let Some(paths) = target_paths_fast(tool_name, &args, home) {
-            if paths.iter().any(|p| is_sensitive_path(p, home)) {
-                return FastVerdict::new(RuleId::DeferSensitivePath);
-            }
-        }
-    }
-
     // 6. Allowed-once tools: check if paths are resolvable.
     if ALLOW_ONCE_TOOLS.contains(&tool_name) {
         if PATH_TOOLS.contains(&tool_name) {
-            // Path tools: need resolvable paths.
-            if target_paths_fast(tool_name, &args, home).is_none() {
+            // Path tools: JS targetPathsOf returns [args.file_path] for any
+            // non-empty string (including relative paths). The judge then
+            // checks isSensitivePath, which for relative paths checks basename
+            // only (no resolution). So a relative path is NOT "unresolvable" —
+            // it is allowed. Only missing file_path (or empty string) is
+            // unresolvable.
+            let has_paths = match tool_name {
+                "write" | "edit" | "read" => args.file_path.is_some(),
+                "apply_patch" => args.input.is_some(),
+                _ => false,
+            };
+            if !has_paths {
                 return FastVerdict::new(RuleId::DeferArgumentsUnresolvable);
             }
         }
@@ -183,8 +207,11 @@ fn target_paths_fast<'a>(
         "apply_patch" => {
             let input = args.input.as_deref()?;
             let paths = patch_file_paths(input)?;
-            let resolved: Vec<String> = paths.iter().filter_map(|p| resolve_path(p, home)).collect();
-            Some(resolved)
+            // JS patchFilePaths returns raw paths (including relative). The
+            // escalation check then runs isInsideHome/isOutsideHome on them,
+            // which return false for relative paths (resolvePath returns
+            // undefined). So we must NOT resolve here — pass the raw paths.
+            Some(paths)
         }
         _ => None,
     }
@@ -233,5 +260,27 @@ mod tests {
         assert_eq!(escalation_mode_fast(Some("escalate sandbox to readonly: ...")), Some("readonly"));
         assert_eq!(escalation_mode_fast(Some("not an escalation")), None);
         assert_eq!(escalation_mode_fast(None), None);
+    }
+}
+
+#[cfg(test)]
+mod relative_path_tests {
+    use super::*;
+
+    #[test]
+    fn read_with_relative_path_allows() {
+        // JS targetPathsOf returns [args.file_path] for any non-empty string,
+        // including relative paths. The judge then checks isSensitivePath,
+        // which for relative paths checks basename only (no resolution).
+        // So a relative path is NOT "unresolvable" — it is allowed.
+        let v = judge_fast(
+            "read",
+            Some(r#"{"file_path":"plugin/dsh-biblioteca-cue/lib/cue.js"}"#),
+            None,
+            Some("/home/jkzero/test"),
+            "/home/jkzero",
+        );
+        assert_eq!(v.rule, RuleId::AllowRead);
+        assert_eq!(v.decision(), "allowed-once");
     }
 }
