@@ -91,3 +91,14 @@ All four corpora: **0 mismatches** (decision + rule).
 - Wire `judge_fast` into the plugin (replace `judge` calls with `judge_fast` where appropriate).
 - Measure allocation counts per decision (currently only measuring time + peak RSS).
 - Benchmark on other corpora (corpus2_adversarial, corpus4_tiny) to verify speedup consistency.
+
+## 4b — Native runner: dsh-runner
+
+### Real use A/B (installed app, 2026-12-17)
+
+Measured in the installed desktop app via its .desktop entry, same session type, nearest-rank percentiles, approval_wait = 0. Sessions: session-e5f0665c (JS runner) and session-df5a8888 (native runner).
+
+| Command | JS runner p50 | Native runner p50 |
+|---|---|---|
+| bash | 251 ms | 77 ms |
+| grep | 243 ms | 52 ms |
