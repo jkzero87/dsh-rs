@@ -15,6 +15,7 @@
 
 use rayon::prelude::*;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -47,9 +48,14 @@ impl Stats {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) != Some("usage") {
-        die("usage: dsh-logs usage [--days N] [--dir PATH] [--out FILE]");
+    match args.first().map(String::as_str) {
+        Some("usage") => usage_main(&args),
+        Some("tool-times") => tool_times_main(&args),
+        _ => die("usage: dsh-logs usage [--days N] [--dir PATH] [--out FILE]\n   or: dsh-logs tool-times [--days N] [--dir PATH] [--out FILE]"),
     }
+}
+
+fn usage_main(args: &[String]) {
     let mut days: i64 = 60;
     let mut dir: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
@@ -547,4 +553,364 @@ fn push_row(out: &mut String, fields: &[String]) {
         }
     }
     out.push_str("\r\n");
+}
+
+// ---------------------------------------------------------------------------
+// tool-times (piece 4 step A): per-tool call durations from session logs.
+//
+// Event kinds (typed equivalents in dsh-protocol/src/lib.rs):
+//  - "tool/call":       {"type":"tool/call","seq":N,"time":<epoch ms>,
+//                        "data":{"turn":..,"step":..,"callId":"..","name":"..",...}}
+//  - "tool/result":     {"type":"tool/result","seq":M,"time":<epoch ms>,
+//                        "data":{"message":{"toolCallId":"..","isError":bool,...},...}}
+//  - "approval/asked":  {"type":"approval/asked","time":<epoch ms>,
+//                        "data":{"id":"..","toolName":"..","callId":"..",...}}
+//  - "approval/decided":{"type":"approval/decided","time":<epoch ms>,
+//                        "data":{"id":"..","outcome":".."}}
+//
+// duration = tool/result.time - tool/call.time, matched by callId.
+// A call is EXCLUDED when an approval/asked with the same callId falls
+// between the call and its result; its wait = approval/decided.time -
+// approval/asked.time (or result.time - asked.time when undecided).
+// ---------------------------------------------------------------------------
+
+const TOOL_TIMES_TOOLS: [&str; 7] = ["read", "edit", "write", "apply_patch", "grep", "glob", "bash"];
+
+fn tool_times_main(args: &[String]) {
+    let mut days: i64 = 60;
+    let mut dir: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = Some(PathBuf::from("scratch/tool_times.csv"));
+
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        let (key, inline): (String, Option<String>) = match a.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (a.clone(), None),
+        };
+        let value = match inline {
+            Some(v) => v,
+            None => match it.next() {
+                Some(v) => v.clone(),
+                None => die(&format!("{key} needs a value")),
+            },
+        };
+        match key.as_str() {
+            "--days" => days = value.parse().unwrap_or_else(|_| die(&format!("invalid --days: {value}"))),
+            "--dir" => dir = Some(PathBuf::from(value)),
+            "--out" => out = Some(PathBuf::from(value)),
+            _ => die(&format!("unknown argument: {a}")),
+        }
+    }
+
+    let dir = dir.unwrap_or_else(|| {
+        let home = std::env::var_os("HOME").expect("HOME not set");
+        Path::new(&home).join(".local/share/deepseek-harness/sessions")
+    });
+    if !dir.is_dir() {
+        die(&format!("not a directory: {}", dir.display()));
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64;
+    let cutoff_ms = now_ms - days as i64 * 86_400_000;
+
+    let files = find_files(&dir);
+    let bad_lines = AtomicU64::new(0);
+    let dup_results = AtomicU64::new(0);
+    let per_file: Vec<(String, Vec<ToolRow>, u64, Vec<String>)> = files
+        .par_iter()
+        .map(|p| process_tool_times(p, cutoff_ms, &bad_lines, &dup_results))
+        .collect();
+
+    let mut rows: Vec<ToolRow> = Vec::new();
+    let mut no_result = 0u64;
+    let mut no_result_ids: Vec<String> = Vec::new();
+    for (_session, mut fr, nr, ids) in per_file {
+        rows.append(&mut fr);
+        no_result += nr;
+        no_result_ids.extend(ids);
+    }
+    rows.sort_by(|a, b| a.ms_key.cmp(&b.ms_key).then(a.session.cmp(&b.session)));
+
+    // CSV: session, tool, call_id, ms, approval_wait, error
+    let mut csv = String::new();
+    csv.push_str("session,tool,call_id,ms,approval_wait,error\r\n");
+    for r in &rows {
+        push_row(
+            &mut csv,
+            &[
+                r.session.clone(),
+                r.tool.clone(),
+                r.call_id.clone(),
+                r.ms.to_string(),
+                r.approval_wait.to_string(),
+                if r.error { "1" } else { "0" }.to_string(),
+            ],
+        );
+    }
+    match &out {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            fs::write(path, csv.as_bytes())
+                .unwrap_or_else(|e| die(&format!("write {}: {e}", path.display())));
+            eprintln!("wrote {} ({} rows)", path.display(), rows.len());
+        }
+        None => {
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            lock.write_all(csv.as_bytes()).expect("write stdout");
+        }
+    }
+
+    eprintln!(
+        "scanned {} files under {} (events with time >= {cutoff_ms}); bad lines: {}; calls without result: {}; duplicate result events: {}",
+        files.len(),
+        dir.display(),
+        bad_lines.load(Ordering::Relaxed),
+        no_result,
+        dup_results.load(Ordering::Relaxed)
+    );
+    for id in &no_result_ids {
+        eprintln!("no result: {id}");
+    }
+
+    // Per-tool table over included rows (approval_wait == 0).
+    println!(
+        "{:<12} {:>6} {:>16} {:>8} {:>8} {:>8} {:>9} {:>7}",
+        "tool", "count", "excl_approval", "p50", "p90", "p99", "max", "errors"
+    );
+    for tool in TOOL_TIMES_TOOLS {
+        let mut durs: Vec<i64> = rows
+            .iter()
+            .filter(|r| r.tool == tool && r.approval_wait == 0)
+            .map(|r| r.ms)
+            .collect();
+        durs.sort_unstable();
+        let excluded = rows.iter().filter(|r| r.tool == tool && r.approval_wait > 0).count();
+        let errors = rows
+            .iter()
+            .filter(|r| r.tool == tool && r.approval_wait == 0 && r.error)
+            .count();
+        if durs.is_empty() {
+            println!(
+                "{tool:<12} {:>6} {:>16} {:>8} {:>8} {:>8} {:>9} {:>7}",
+                0, excluded, "-", "-", "-", "-", "-"
+            );
+            continue;
+        }
+        println!(
+            "{tool:<12} {:>6} {:>16} {:>8} {:>8} {:>8} {:>9} {:>7}",
+            durs.len(),
+            excluded,
+            percentile(&durs, 50.0),
+            percentile(&durs, 90.0),
+            percentile(&durs, 99.0),
+            durs[durs.len() - 1],
+            errors
+        );
+    }
+    let excl_total = rows.iter().filter(|r| r.approval_wait > 0).count();
+    println!(
+        "totals: {} measured calls ({} excluded for approval wait), {} calls without result",
+        rows.len(),
+        excl_total,
+        no_result
+    );
+}
+
+struct ToolRow {
+    session: String,
+    tool: String,
+    call_id: String,
+    /// result.time - call.time, ms.
+    ms: i64,
+    /// ms the call waited on an approval (0 = none in between). Rows with
+    /// approval_wait > 0 are excluded from the statistics table.
+    approval_wait: i64,
+    error: bool,
+    /// sort key = call time, so rows come out in chronological order
+    ms_key: i64,
+}
+
+/// Nearest-rank percentile: rank = ceil(p/100 * n), 1-based.
+fn percentile(sorted: &[i64], p: f64) -> i64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let rank = (p / 100.0 * sorted.len() as f64).ceil() as usize;
+    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+/// One session log -> measured rows for tool calls inside the window.
+/// Returns (session id, rows, calls-without-result count, no-result ids).
+fn process_tool_times(
+    path: &Path,
+    cutoff_ms: i64,
+    bad_lines: &AtomicU64,
+    dup_results: &AtomicU64,
+) -> (String, Vec<ToolRow>, u64, Vec<String>) {
+    let fallback_session = path
+        .parent()
+        .and_then(|d| d.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return (fallback_session, Vec::new(), 0, Vec::new()),
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() || magic != ZSTD_MAGIC {
+        return (fallback_session, Vec::new(), 0, Vec::new());
+    }
+    file.rewind().ok();
+    let dec = match zstd::stream::read::Decoder::new(file) {
+        Ok(d) => d,
+        Err(_) => return (fallback_session, Vec::new(), 0, Vec::new()),
+    };
+    let mut reader = BufReader::new(dec);
+
+    let mut session = fallback_session;
+    // Measured calls in scan order: (callId, call time ms, tool name).
+    let mut calls: Vec<(String, i64, String)> = Vec::new();
+    // callId -> (result time ms, is error).
+    let mut results: HashMap<String, (i64, bool)> = HashMap::new();
+    // callId -> asked approvals: (approval id, asked time ms).
+    let mut asked_by_call: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    let mut decided: HashMap<String, i64> = HashMap::new();
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break, // decompression failed mid-stream; keep what we have
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let ev: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                bad_lines.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+        };
+        let Some(obj) = ev.as_object() else {
+            bad_lines.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let t = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let time = obj.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
+        let data = obj.get("data");
+        match t {
+            "session" => {
+                if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                    if !id.is_empty() {
+                        session = id.to_string();
+                    }
+                }
+            }
+            "tool/call" => {
+                let Some(data) = data else { continue };
+                let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if !TOOL_TIMES_TOOLS.contains(&name) || time < cutoff_ms {
+                    continue;
+                }
+                let call_id = data.get("callId").and_then(|v| v.as_str()).unwrap_or("");
+                if call_id.is_empty() {
+                    continue;
+                }
+                calls.push((call_id.to_string(), time, name.to_string()));
+            }
+            "tool/result" => {
+                let Some(data) = data else { continue };
+                let msg = data.get("message");
+                let call_id = msg
+                    .and_then(|m| m.get("toolCallId"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        msg.and_then(|m| m.get("source"))
+                            .and_then(|s| s.get("callId"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("");
+                if call_id.is_empty() {
+                    continue;
+                }
+                let is_error = msg
+                    .and_then(|m| m.get("isError"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || data.get("error").is_some();
+                // Keep the FIRST result per callId: compaction can re-emit a
+                // shadowed tool/result later with a fresh timestamp (see
+                // compaction/prune), and the original is the true completion.
+                if let std::collections::hash_map::Entry::Vacant(e) = results.entry(call_id.to_string()) {
+                    e.insert((time, is_error));
+                } else {
+                    dup_results.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            "approval/asked" => {
+                let Some(data) = data else { continue };
+                let call_id = data.get("callId").and_then(|v| v.as_str()).unwrap_or("");
+                if call_id.is_empty() {
+                    continue;
+                }
+                let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                asked_by_call
+                    .entry(call_id.to_string())
+                    .or_default()
+                    .push((id, time));
+            }
+            "approval/decided" => {
+                let Some(data) = data else { continue };
+                let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if id.is_empty() {
+                    continue;
+                }
+                decided.entry(id.to_string()).or_insert(time);
+            }
+            _ => {}
+        }
+    }
+
+    let mut rows: Vec<ToolRow> = Vec::with_capacity(calls.len());
+    let mut no_result = 0u64;
+    let mut no_result_ids: Vec<String> = Vec::new();
+    for (call_id, call_time, name) in &calls {
+        let Some(&(result_time, is_error)) = results.get(call_id) else {
+            no_result += 1;
+            no_result_ids.push(format!("{session} {name} {call_id} (call time {call_time})"));
+            continue;
+        };
+        // Approval wait: an approval/asked for this callId between call and result.
+        let mut approval_wait = 0i64;
+        if let Some(items) = asked_by_call.get(call_id) {
+            if let Some((aid, asked_time)) = items.iter().find(|(_, t)| *t >= *call_time && *t <= result_time) {
+                approval_wait = decided
+                    .get(aid)
+                    .map(|d| d - asked_time)
+                    .unwrap_or(result_time - asked_time);
+            }
+        }
+        rows.push(ToolRow {
+            session: session.clone(),
+            tool: name.clone(),
+            call_id: call_id.clone(),
+            ms: result_time - *call_time,
+            approval_wait,
+            error: is_error,
+            ms_key: *call_time,
+        });
+    }
+    (session, rows, no_result, no_result_ids)
 }
