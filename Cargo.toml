@@ -24,3 +24,7 @@ panic = "abort"
 # `lto` may not be set in a package profile, hence the top-level block above.
 [profile.release.package.dsh-guard]
 opt-level = "s"
+# Line debug info for dhat's backtraces in the alloc_profile bench (3c part
+# 4). Codegen is unchanged and the top-level `strip = true` still strips the
+# wasm artifact, so the shipped size does not change.
+debug = 1

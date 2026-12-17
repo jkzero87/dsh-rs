@@ -8,8 +8,14 @@ description = "Rust port of the dsh-auto-approve judge (approval/request decisio
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+# Optional heap profiler for the alloc_profile bench binary (3c part 4).
+# Only pulled in with --features dhat-heap; normal builds are unaffected.
+dhat = { version = "0.3", optional = true }
 
 [dev-dependencies]
+
+[features]
+dhat-heap = ["dep:dhat"]
 
 [lib]
 # rlib for the host (tests, difftest); cdylib so the crate can be built as a
@@ -19,3 +25,10 @@ crate-type = ["rlib", "cdylib"]
 [[bin]]
 name = "difftest"
 path = "src/bin/difftest.rs"
+
+# Heap-allocation profile of judge_fast (3c part 4). Built only with
+# --features dhat-heap, because dhat must own the global allocator.
+[[bin]]
+name = "alloc_profile"
+path = "src/bin/alloc_profile.rs"
+required-features = ["dhat-heap"]

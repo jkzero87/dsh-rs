@@ -445,3 +445,49 @@ Measured in the installed desktop app via its .desktop entry, same session type,
 | Rust judge_fast, part 3 zero-copy tokenizer (c08d7bd) | 8,879 | not measured | 103 | 0 |
 
 Wasm artifact: 1,459,898 B (3b) -> 1,166,193 B without fancy-regex; 851,562 B without the regex unicode feature, which today breaks tests (\u{...} escapes in JS_WS). Open: part 3 is slower than part 2 and still allocates ~100 times per decision; the allocation sites are not yet measured.
+
+## 3c part 4 — where the allocations are
+
+**Method.** dhat 0.3.3 heap profiler as an optional dependency of dsh-guard behind the `dhat-heap` feature; new bin `crates/dsh-guard/src/bin/alloc_profile.rs` (built only with the feature, since dhat must own the global allocator). It loads `scratch/corpus1_expanded.jsonl` as raw strings, parses the four fields `judge_fast` reads outside the profiler window, then runs `judge_fast` exactly once per case (45,276 decisions) under `dhat::Profiler` — every counted block is therefore a `judge_fast` allocation, not corpus loading. `debug = 1` was added to the dsh-guard release profile for backtrace line numbers (no codegen change; `strip = true` keeps the wasm artifact as-is). Split runs use `--tool bash` / `--not-tool bash`.
+
+**Totals.** 4,662,785 blocks (196,949,235 bytes) = **102.99 blocks/decision**, matching the CountingAlloc figure (102.94). The top 10 sites cover 86.0% of blocks.
+
+| # | blocks | blk/dec | site (crates/dsh-guard/src/…) | allocation |
+|---|---|---|---|---|
+| 1 | 843,881 | 18.64 | posix_path.rs:45 | `normalize_impl`: `String::from(root)` — normalized output |
+| 2 | 607,768 | 13.42 | rules.rs:306 | `is_sensitive_path`: `format!("{prefix}/")` per SENSITIVE_HOME_DIR |
+| 3 | 546,929 | 12.08 | posix_path.rs:42 | `normalize_impl`: segment Vec growth (`stack.push`) |
+| 4 | 419,976 | 9.28 | posix_path.rs:46 | `normalize_impl`: `out.push_str(&stack.join("/"))` |
+| 5 | 354,598 | 7.83 | posix_path.rs:60 | `join`: non-empty-parts `Vec<&str>` collect |
+| 6 | 354,598 | 7.83 | posix_path.rs:64 | `join`: `nonempty.join("/")` handed to `normalize_impl` |
+| 7 | 292,338 | 6.46 | rules.rs:314 | `is_sensitive_path`: `vec![target.to_string()]` candidates |
+| 8 | 226,484 | 5.00 | fast/shell.rs:145 | `read_shell_word`: `raw.push(c)` growth |
+| 9 | 208,387 | 4.60 | fast/judge_escalation.rs:197 | `expand_shell_word`: `out.push(c)` growth |
+| 10 | 154,219 | 3.41 | rules.rs:322 | `is_sensitive_path` closure: `basename(candidate).to_lowercase()` |
+
+Sites 1–7 and 10 are the sensitive-path machinery: 78.9 blocks/decision, 77% of the total. The bash hot path still calls the old allocating rules.rs functions: `dangerous_bash_rule_fast` -> `rules::command_touches_sensitive_path` (bash.rs:79,123) and `judge_bash_escalation_fast` -> `rules::is_sensitive_path` (judge_escalation.rs:94,111,134), which resolve the target path, join `$HOME`+dir for every sensitive dir, format a `{prefix}/` string per dir, and lowercase basenames of a candidate Vec. The zero-alloc `sensitive.rs` variants are used only by the PATH_TOOLS branch (`is_sensitive_path_fast`); `command_touches_sensitive_path_fast` has no hot-path caller at all (tests only). The tokenizer adds ~10 blocks/decision on bash commands (String growth in `read_shell_word`/`expand_shell_word`).
+
+**Split by tool** (one profiled run each, same build):
+
+| group | decisions | blocks | blocks/decision |
+|---|---|---|---|
+| bash | 29,564 | 4,357,712 | 147.40 |
+| non-bash | 15,712 | 305,279 | 19.43 |
+
+The two sums exceed the full-corpus total by 206 blocks: the one-time lazy regex/RegexSet initialization is counted once per process. rules.rs:306/314, shell.rs and judge_escalation.rs are essentially bash-only; non-bash decisions go through `sensitive.rs` and are dominated by `normalize_impl`/`join` (12.9 blocks/decision combined) plus `is_sensitive_path_fast` (4.6).
+
+**Part 3 vs part 2 — regression did not reproduce under current load.** Two git worktrees at 25a5d4c and c08d7bd, identical Cargo.toml/Cargo.lock, release difftest (no dhat), same corpus, `--bench --fast-only --iters 3`, single thread, 3 runs each interleaved (plus 3 confirmation pairs). The runs' allocs/decision match the recorded table exactly (116.74 vs 117; 102.94 vs 103), confirming the binaries.
+
+| commit | run 1 | run 2 | run 3 | min | median |
+|---|---|---|---|---|---|
+| 25a5d4c (part 2) | 10,873.4 | 10,561.5 | 10,598.8 | 10,561.5 | 10,598.8 |
+| c08d7bd (part 3) | 10,299.2 | 9,627.3 | 9,834.9 | 9,627.3 | 9,834.9 |
+
+ns/decision. Under the host load during this measurement (loadavg ~7 on 12 cores) part 3 was faster in all 6 pairs, and a main-tree control binary (identical fast/ code to c08d7bd) matched part 3 (10,178.8 / 9,885.2). All absolute values sit ~35–50% above the recorded table (7,114 / 8,879), measured earlier today under unknown conditions. The recorded +25% part-3 regression does not reproduce here; one unverified hypothesis is that under CPU/memory contention the allocation-heavier part 2 (116.7 allocs/decision) degrades more than part 3 (102.9). Whether part 3 is slower on a quiet machine remains open; the allocation profile above is load-independent.
+
+**Functions c08d7bd changed on the hot path** (`git diff 25a5d4c c08d7bd`: 6 files, +815/−16):
+- Modified: `judge_fast` (judge.rs — sensitive-path and bash-escalation calls switched to `_fast` variants), `target_paths_fast` (judge.rs — now returns `Vec<&str>`, no `resolve_path`/`patch_file_paths`), `is_inside_home` (fast/paths.rs — `format!("{}/", home)` -> `strip_prefix` + boundary check).
+- New fast/shell.rs: `tokenize_shell_command`, `read_shell_word`, `read_shell_quoted`, `read_redirect`, `is_shell_whitespace`.
+- New fast/judge_escalation.rs: `judge_bash_escalation_fast`, `expand_shell_word`, `judge_path_value`, `judge_cwd_target`, `lookup_shell_var`, `parse_assignment` and helpers; its `escalation_mode_fast` is test-only (the hot path still calls judge.rs's unchanged copy).
+- New fast/sensitive.rs: `is_sensitive_path_fast`, `command_touches_sensitive_path_fast` (no hot-path caller), `patch_file_paths_fast`, `split_sensitive_tokens`, `lower_basename`, `sensitive_basename`.
+- fast/mod.rs: module declarations only.
