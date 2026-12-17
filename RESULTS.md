@@ -9,6 +9,7 @@
 | 4 tool core (measurement study, no port yet) | 810 real sessions (60 d) + replay of logged calls | logged p50: read 11 ms, edit 11 ms, grep 166 ms, glob 216 ms; replay floors: read 0.02-0.11 ms, grep 4.52 ms, glob 45 ms | n/a (port not started) | Measurement only: plumbing adds 10.89-10.98 ms per read/edit and 161.48 ms (grep) / 171 ms (glob) over the floors; linux-scope containment is only 5-10 ms median of that |
 | 4b runner (dsh-runner) | 19/19 differential cases identical to the JS runner (diff.mjs; fd2 O_NONBLOCK cleared as a Node-runtime artefact) | JS runner: rg --version median 127.53 ms / p90 129.59 ms (30 runs), +126.10 ms over a direct rg launch | dsh-runner: rg --version median 2.10 ms / p90 2.34 ms, +0.67 ms over direct rg; 382,568 B glibc, 471,608 B musl static | Rust (60.7x faster median startup, 188x less added overhead; passes the oracle; wiring into dsh pending) |
 | 3c dsh-guard judge_fast (Rust-shaped) | 0 mismatches over 79,493 cases vs JS and vs literal | 22,755 ns/decision (node, median of 3 interleaved rounds, loadavg ~8) | 7,958 ns/decision (median, 3 rounds), 19.8 allocs/decision, 1 thread | Rust core 2.9x faster than JS under the same load; zero-copy hot path wired (part 5); not wired into the plugin yet (boundary cost decides, see 3b) |
+| 3d dsh-guard judge_fast in the plugin (wasm-fast engine) | 0 verdict (outcome + rule) mismatches and 0 target diffs over 79,493 cases through decideRequest (js vs wasm-fast); plugin suite 59/59 under js, wasm-fast and wasm | cold first verdict 4.777 ms median; 60.679 us/decision e2e on 200 real requests; 20.811 us/decision on the 45276-case corpus; 73.7 MiB after load | cold 12.578 ms median (compile 1.388, instantiate 0.587); 114.882 us/decision e2e; 19.286 us/decision corpus; 78.3 MiB after load | KEEP JS (correctness 0/79,493 but worse than JS on the measured protocol: e2e +89%, cold +163%; beats the 3b engine on every metric; opt-in via DSH_AUTO_APPROVE_ENGINE=wasm-fast) |
 | 4b real-use A/B (installed app) | same app, same call types, only the runner changes | bash p50 251 ms, grep p50 243 ms (JS runner) | bash p50 77 ms, grep p50 52 ms (dsh-runner) | Rust, in use (DSH_NATIVE_RUNNER); PR jkzero87/dsh-desktop-linux#31 |
 
 Piece 2 measured 2026-12-17 on scratch/sessions-snapshot (864 files, 159438
@@ -602,3 +603,61 @@ Remaining top sites (blocks/decision, first non-wrapper frame):
 The sensitive-path machinery that dominated part 4 (sites 1-7 and 10: 78.9 blk/dec) is gone from the profile; what remains is the tokenizer itself and the path join.
 
 **Counts after the wiring**: 0 + 0 + 0 + 0 = 0 (exit 0) on all four corpora; 83 tests pass.
+
+## 3d — judge_fast in the plugin (the wasm-fast engine)
+
+Piece 3c left judge_fast (7,958 ns/decision vs 22,755 ns for JS) unwired
+because the 3b boundary — JSON in, JSON out, alloc per call — lost to JS even
+with a faster core. 3d wires the same core behind a thin ABI and measures
+1v1 inside the real plugin.
+
+**The boundary** (dsh-rs `fc58989`, plugin `4e2e7f9`): the five request
+strings (tool, raw `arguments` text, reason, session cwd, $HOME) are written
+with `TextEncoder.encodeInto` into one JS-owned scratch buffer the loader
+allocates once (64 KiB, grow-only); `dsh_guard_judge_fast_raw` returns one u32
+(RuleId u16 + allow bit; `0xffffffff` = error sentinel); `dsh_guard_rule_names`
+hands the 28-name table over once at load. No JSON crosses the boundary, no
+per-call alloc/dealloc; `target` stays in JS via the same raw-text field scan
+the Rust judge uses. Artifact 1,206,202 B (3b: 1,459,898 B); 84/84 host tests.
+Engine selected by `DSH_AUTO_APPROVE_ENGINE=wasm-fast`; default js unchanged;
+any load/runtime error falls back to the JS judge with one log line (3 new
+tests, temp `DSH_AUTO_APPROVE_WASM_FAST_PATH`; suite 59/59 under js, wasm-fast
+and wasm).
+
+**Correctness**: the 4 corpora (79,493 cases: 45,276 real + 24,000 adversarial
++ 217 edge + 10,000 tiny) through `decideRequest` on both engines
+(scratch/difftest_3d.out): 0 verdict (outcome + rule) mismatches, 0 `target`
+diffs, 0 JS throws.
+
+**Performance**: bench_3b.mjs extended with the third engine; 4 interleaved
+rounds per mode (js / wasm / wasm-fast inside each round), one fresh node
+process per run, /usr/bin/time -v; loadavg 7.88–12.32 across the window
+(scratch/bench3d/loadavg.log). Min/median of 4 (scratch/collect_3d.out):
+
+| metric | js | wasm (3b) | wasm-fast (3d) |
+|---|---|---|---|
+| (a) cold: start → first verdict (ms) | 3.804 / 4.777 | 39.621 / 44.275 | 9.659 / 12.578 |
+| (a) cold: compile + instantiate (ms, median) | n/a | 0.799 + 0.623 | 1.388 + 0.587 |
+| (b) corpus throughput (µs/decision) | 20.681 / 20.811 | 39.067 / 39.960 | 19.259 / 19.286 |
+| (c) e2e, 200 real requests (µs/decision) | 57.740 / 60.679 | 82.142 / 85.892 | 105.313 / 114.882 |
+| (d) RSS after load (KiB) | 75,356 / 75,482 | 93,588 / 93,806 | 79,932 / 80,214 |
+| (d) RSS after full corpus (KiB) | 200,704 / 201,598 | 210,632 / 212,356 | 205,604 / 206,082 |
+
+The e2e window (199 warm decisions after one warm-up) sits inside the wasm
+warm-up: a fresh-process probe cycling the same 200 requests 3x measures
+~50–75 µs/decision in the first ~100 requests and 21–26 µs from ~request 200
+on; a 1-event stub session shows the same curve, so it is wasm/V8 tier-up,
+not the session scan. The js numbers are stable across fresh runs under the
+same protocol. Numbers above are the fixed protocol's; the probe is recorded
+as method, not as a result.
+
+**Verdict (PLAN.md rule, on (c) + (a))**: correctness matches (0/79,493).
+Performance on the measured protocol is worse than JS: e2e median 114.882 vs
+60.679 µs (+89%), cold median 12.578 vs 4.777 ms (+163%). The TypeScript
+piece stays; wasm-fast stays opt-in behind `DSH_AUTO_APPROVE_ENGINE=wasm-fast`.
+Against the 3b engine the thin boundary wins everywhere it was measured: cold
+12.6 vs 44.3 ms (0.28x), corpus throughput 19.3 vs 40.0 µs (−52%), RSS after
+load 78.3 vs 91.6 MiB — the JSON-in/JSON-out loss is gone — but the rule is
+applied against JS, and JS wins on (a) and (c) as measured. Throughput is the
+one metric where wasm-fast leads JS (19.286 vs 20.811 µs median, −7%); it is
+not one of the two metrics the rule is applied on.
