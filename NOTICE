@@ -1,0 +1,9 @@
+# Notices
+
+This project rewrites or derives code from the following projects. Code derived from or rewritten after them keeps their license notices.
+
+DeepSeek Harness (dsh) is licensed under the MIT License, Copyright 2026 DeepSeek. Pieces rewritten after dsh's TypeScript or Python sources (such as dsh-logs, after local-llm-lab's tools/token_stats.py) honor that license.
+
+OpenAI codex-rs contains apply-patch code licensed under the Apache License 2.0. Any Rust tool code derived from or rewritten after packages/fs/fs-patch keeps the Apache-2.0 notice.
+
+node-addon-landlock-run is licensed under the BSD 3-Clause License, Copyright (c) 2026 node-addon-landlock-run contributors. Any rewrite of landlock-run (native/system/packages/entry/src/main.c) keeps that notice.

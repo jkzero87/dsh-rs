@@ -1,0 +1,550 @@
+//! dsh-logs usage — reproduces the per-session numbers of
+//! ~/local-llm-lab/tools/token_stats.py, but decompresses session logs
+//! in-process (zstd crate) and in parallel (rayon) instead of spawning one
+//! `zstd` subprocess per file.
+//!
+//! Command: dsh-logs usage [--days N] [--dir PATH] [--out FILE]
+//!  - default dir: ~/.local/share/deepseek-harness/sessions
+//!  - default --days: 60
+//!  - default out: stdout
+//!
+//! CSV columns, order and row order match token_stats.py exactly:
+//! sessions in window sorted by total tokens (input+output) descending,
+//! ties broken by sorted file path (Python's stable sort over the sorted
+//! glob result); then unusable files as extra rows with skipped=1.
+
+use rayon::prelude::*;
+use serde_json::Value;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+struct Stats {
+    path: String, // kept for tie-breaking sort (matches Python's sorted glob)
+    id: String,
+    cwd: Option<String>,
+    created: Option<f64>, // epoch seconds, UTC
+    turns: u64,
+    steps: u64,
+    tool_calls: u64,
+    input: u64,
+    cached: u64,
+    uncached: u64,
+    output: u64,
+    peak_input: u64,
+    compactions: u64,
+}
+
+impl Stats {
+    fn total(&self) -> u64 {
+        self.input + self.output
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) != Some("usage") {
+        die("usage: dsh-logs usage [--days N] [--dir PATH] [--out FILE]");
+    }
+    let mut days: i64 = 60;
+    let mut dir: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        let (key, inline): (String, Option<String>) = match a.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (a.clone(), None),
+        };
+        let value = match inline {
+            Some(v) => v,
+            None => match it.next() {
+                Some(v) => v.clone(),
+                None => die(&format!("{key} needs a value")),
+            },
+        };
+        match key.as_str() {
+            "--days" => days = value.parse().unwrap_or_else(|_| die(&format!("invalid --days: {value}"))),
+            "--dir" => dir = Some(PathBuf::from(value)),
+            "--out" => out = Some(PathBuf::from(value)),
+            _ => die(&format!("unknown argument: {a}")),
+        }
+    }
+
+    run(days, dir, out);
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("dsh-logs: {msg}");
+    std::process::exit(2);
+}
+
+fn run(days: i64, dir: Option<PathBuf>, out: Option<PathBuf>) {
+    let dir = dir.unwrap_or_else(|| {
+        let home = std::env::var_os("HOME").expect("HOME not set");
+        Path::new(&home).join(".local/share/deepseek-harness/sessions")
+    });
+    if !dir.is_dir() {
+        die(&format!("not a directory: {}", dir.display()));
+    }
+
+    let files = find_files(&dir);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64();
+    let cutoff = now - days as f64 * 86400.0;
+
+    let bad_lines = AtomicU64::new(0);
+    let results: Vec<Option<Stats>> = files
+        .par_iter()
+        .map(|p| process_file(p, &bad_lines))
+        .collect();
+
+    let mut sessions: Vec<Stats> = Vec::new();
+    let mut skipped: Vec<PathBuf> = Vec::new();
+    for (p, r) in files.into_iter().zip(results) {
+        match r {
+            Some(st) => {
+                if st.created.is_some_and(|c| c >= cutoff) {
+                    sessions.push(st);
+                }
+            }
+            None => skipped.push(p),
+        }
+    }
+
+    // Python: sorted(sessions, key=-total) over a list built in sorted-path
+    // order; stable sort => ties keep path order.
+    sessions.sort_by(|a, b| b.total().cmp(&a.total()).then_with(|| a.path.cmp(&b.path)));
+
+    let mut csv = String::new();
+    csv.push_str("session_id,project,created,turns,steps,tool_calls,input_tokens,cached_input_tokens,uncached_input_tokens,output_tokens,peak_input_tokens,compactions,skipped\r\n");
+    for s in &sessions {
+        push_row(
+            &mut csv,
+            &[
+                s.id.clone(),
+                s.cwd.clone().unwrap_or_default(),
+                s.created.map(date_str).unwrap_or_default(),
+                s.turns.to_string(),
+                s.steps.to_string(),
+                s.tool_calls.to_string(),
+                s.input.to_string(),
+                s.cached.to_string(),
+                s.uncached.to_string(),
+                s.output.to_string(),
+                s.peak_input.to_string(),
+                s.compactions.to_string(),
+                String::new(),
+            ],
+        );
+    }
+    for p in &skipped {
+        let name = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut row = vec![name];
+        row.extend(std::iter::repeat_n(String::new(), 11));
+        row.push("1".to_string());
+        push_row(&mut csv, &row);
+    }
+
+    match out {
+        Some(path) => {
+            fs::write(&path, csv.as_bytes())
+                .unwrap_or_else(|e| die(&format!("write {}: {e}", path.display())));
+        }
+        None => {
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            lock.write_all(csv.as_bytes()).expect("write stdout");
+        }
+    }
+
+    eprintln!("skipped lines: {}", bad_lines.load(Ordering::Relaxed));
+}
+
+/// Glob equivalent of sessions/*/*/session*.jsonl* (Python glob: `*` does not
+/// cross `/`; dot-files are not matched by default).
+fn find_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let top = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return out,
+    };
+    for sub in top.flatten() {
+        let is_dir = sub.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        // glob level 2: sessions/*/*/
+        let subs = match fs::read_dir(sub.path()) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for sess in subs.flatten() {
+            let is_dir = sess.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if !is_dir {
+                continue;
+            }
+            let files = match fs::read_dir(sess.path()) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            for f in files.flatten() {
+                let name = f.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if name.starts_with("session") && name.contains(".jsonl") {
+                    out.push(f.path());
+                }
+            }
+        }
+    }
+    // Python sorts the globbed path strings; mirror that exactly.
+    out.sort_by_key(|p| p.to_string_lossy().into_owned());
+    out
+}
+
+/// Decompress one session file in-process and accumulate per-session stats.
+/// Returns None when the file is unusable (no zstd frame, decompression
+/// error) — the Python script's equivalent is a nonzero `zstd -dc` exit.
+fn process_file(path: &Path, bad_lines: &AtomicU64) -> Option<Stats> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).ok()?;
+    if magic != ZSTD_MAGIC {
+        return None;
+    }
+    file.rewind().ok()?;
+
+    let dec = zstd::stream::read::Decoder::new(file).ok()?;
+    let mut reader = BufReader::new(dec);
+
+    let mut st = Stats {
+        path: path.to_string_lossy().into_owned(),
+        id: path
+            .parent()
+            .and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        cwd: None,
+        created: None,
+        turns: 0,
+        steps: 0,
+        tool_calls: 0,
+        input: 0,
+        cached: 0,
+        uncached: 0,
+        output: 0,
+        peak_input: 0,
+        compactions: 0,
+    };
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return None, // decompression failed mid-stream
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let ev: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                bad_lines.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+        };
+        // Python would crash on a valid-JSON non-object line; count it instead.
+        let Some(obj) = ev.as_object() else {
+            bad_lines.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let t = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match t {
+            "session" => {
+                if let Some(cwd) = obj.get("cwd").and_then(|v| v.as_str()) {
+                    st.cwd = Some(cwd.to_string());
+                }
+                if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                    if !id.is_empty() {
+                        st.id = id.to_string();
+                    }
+                }
+                st.created = parse_created(obj.get("createdAt"));
+            }
+            "turn/start" => st.turns += 1,
+            "step/start" => st.steps += 1,
+            "tool/call" => st.tool_calls += 1,
+            "compaction/summary" => st.compactions += 1,
+            "assistant/message" => {
+                if let Some(u) = obj.get("data").and_then(|d| d.get("usage")) {
+                    if let Some(u) = u.as_object() {
+                        let unc = tok_num(u.get("inputTokens"));
+                        let ct = tok_num(u.get("cacheReadTokens"));
+                        let ot = tok_num(u.get("outputTokens"));
+                        st.cached += ct;
+                        st.uncached += unc;
+                        st.input += unc + ct;
+                        st.output += ot;
+                        if unc + ct > st.peak_input {
+                            st.peak_input = unc + ct;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if st.created.is_none() {
+        // fallback: file mtime (token_stats.py lines 87-89)
+        if let Ok(md) = fs::metadata(path) {
+            if let Ok(m) = md.modified() {
+                st.created = Some(
+                    m.duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0),
+                );
+            }
+        }
+    }
+    Some(st)
+}
+
+/// `u.get(field) or 0` for token counts: missing/null/non-number -> 0.
+fn tok_num(v: Option<&Value>) -> u64 {
+    match v {
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                i.max(0) as u64
+            } else if let Some(f) = n.as_f64() {
+                if f.fract() == 0.0 && f >= 0.0 {
+                    f as u64
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// createdAt handling mirrors token_stats.py lines 55-64:
+/// number -> epoch seconds or millis (>1e11 => millis);
+/// string -> ISO 8601 parse; anything else / parse failure -> None
+/// (caller falls back to file mtime).
+fn parse_created(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => {
+            let f = n.as_f64()?;
+            Some(if f > 1e11 { f / 1000.0 } else { f })
+        }
+        Value::String(s) => parse_iso_epoch(s),
+        _ => None,
+    }
+}
+
+/// Minimal RFC 3339-ish parser: YYYY-MM-DD[T| ]HH:MM:SS[.frac](Z|z|±HH[:]MM).
+/// Returns epoch seconds, or None on any format/range problem (Python then
+/// falls back to mtime, same here).
+fn parse_iso_epoch(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    fn two(a: u8, b: u8) -> Option<u32> {
+        if a.is_ascii_digit() && b.is_ascii_digit() {
+            Some(((a - b'0') as u32) * 10 + (b - b'0') as u32)
+        } else {
+            None
+        }
+    }
+    fn four(a: &[u8]) -> Option<u32> {
+        if a.iter().all(|c| c.is_ascii_digit()) {
+            Some(
+                ((a[0] - b'0') as u32) * 1000
+                    + ((a[1] - b'0') as u32) * 100
+                    + ((a[2] - b'0') as u32) * 10
+                    + ((a[3] - b'0') as u32),
+            )
+        } else {
+            None
+        }
+    }
+    if b[4] != b'-' || b[7] != b'-' || !(b[10] == b'T' || b[10] == b't' || b[10] == b' ') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year = four(&b[0..4])? as i64;
+    let month = two(b[5], b[6])?;
+    let day = two(b[8], b[9])?;
+    let hour = two(b[11], b[12])?;
+    let min = two(b[14], b[15])?;
+    let sec = two(b[17], b[18])?;
+    if month == 0
+        || month > 12
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || min > 59
+        || sec > 59
+    {
+        return None;
+    }
+    let mut i = 19usize;
+    let mut frac: f64 = 0.0;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        let mut scale = 10f64;
+        let mut acc = 0f64;
+        for &c in &b[start..i] {
+            acc += (c - b'0') as f64;
+            acc /= scale;
+            scale *= 10.0;
+        }
+        frac = acc;
+    }
+    let mut offset_secs: i64 = 0;
+    if i < b.len() {
+        match b[i] {
+            b'Z' | b'z' => {
+                i += 1;
+                if i != b.len() {
+                    return None;
+                }
+            }
+            b'+' | b'-' => {
+                let sign = if b[i] == b'-' { -1i64 } else { 1i64 };
+                i += 1;
+                if i + 2 > b.len() {
+                    return None;
+                }
+                let oh = two(b[i], b[i + 1])?;
+                i += 2;
+                let mut om = 0u32;
+                if i < b.len() {
+                    if b[i] == b':' {
+                        i += 1;
+                    }
+                    if i + 2 > b.len() {
+                        return None;
+                    }
+                    om = two(b[i], b[i + 1])?;
+                    i += 2;
+                }
+                if oh > 23 || om > 59 {
+                    return None;
+                }
+                offset_secs = sign * (oh as i64 * 3600 + om as i64 * 60);
+                if i != b.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let days = days_from_civil(year, month, day);
+    Some(
+        days as f64 * 86400.0
+            + hour as f64 * 3600.0
+            + min as f64 * 60.0
+            + sec as f64
+            + frac
+            - offset_secs as f64,
+    )
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64; // [0, 399]
+    let mp = u64::from(if m > 2 { m - 3 } else { m + 9 }); // [0, 11]
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146097 + doe as i64 - 719468
+}
+
+/// Inverse of days_from_civil: (y, m, d) for a day count since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+/// Python's `created.date()` -> "YYYY-MM-DD" in UTC.
+fn date_str(epoch: f64) -> String {
+    let days = (epoch / 86400.0).floor() as i64;
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// csv.writer QUOTE_MINIMAL semantics; CRLF line endings (csv default).
+fn push_row(out: &mut String, fields: &[String]) {
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if f.contains([',', '"', '\n', '\r']) {
+            out.push('"');
+            for c in f.chars() {
+                if c == '"' {
+                    out.push('"');
+                }
+                out.push(c);
+            }
+            out.push('"');
+        } else {
+            out.push_str(f);
+        }
+    }
+    out.push_str("\r\n");
+}
