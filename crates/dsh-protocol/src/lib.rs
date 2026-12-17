@@ -6,10 +6,12 @@
 //! packages/session/session-persistence-jsonl/src/format.ts); the files are
 //! zstd-compressed on disk, this crate deals with the decoded lines.
 //!
-//! The public API is two functions:
+//! The public API is two functions, plus a read-only fast path:
 //!
 //! - [`parse_line`]: one line -> [`Record`] (header, event, or raw passthrough)
 //! - [`to_line`]: a [`Record`] -> one line, byte-identical to the input
+//! - [`fast::parse_fast`]: one line -> [`fast::FastEvent`], borrowing only the
+//!   fields dsh needs when it opens a session (see the [`fast`] module)
 //!
 //! Byte fidelity comes from keeping the original key order of every object
 //! (a `keys` skeleton on each typed struct, extras in an ordered map) and
@@ -20,6 +22,8 @@
 //! line is ever lost or altered. Event types without a typed variant become
 //! [`EventData::Unknown`] and round-trip the same way; unknown types never
 //! fail.
+
+pub mod fast;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
