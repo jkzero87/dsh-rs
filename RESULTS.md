@@ -135,7 +135,7 @@ point it at a missing path and a corrupt copy in a temp dir
 with the default js engine and with DSH_AUTO_APPROVE_ENGINE=wasm.
 
 Piece 4 (measurement study, 2026-12-17): before porting the tool core,
-measure where tool time actually goes. Four steps; every number comes from
+measure where tool time actually goes. Five steps; every number comes from
 the scripts and data files under scratch/piece4/ named in each step.
 
 Step A — real durations from session logs. New `dsh-logs tool-times` binary
@@ -203,12 +203,89 @@ Cross-check: the step A Rust binary (earlier snapshot of the same logs) gives
 read 11/24, edit 11/34 overall (11/20 without approvals), grep 166/216 — the
 two independent implementations agree within 1 ms.
 
+Step E — spawn-chain breakdown: where the per-spawn time goes. Every
+subprocess in linux-scope mode — grep, glob and bash alike (the bash tool
+spawns through the same subprocess service, bash-local/src/index.ts:264) —
+goes through the same chain: systemd-run scope → runner.js on
+Electron-as-Node → execve of the target (linux-scope.ts:546-565,693-701;
+runner-launch.ts:29-41). The runner does not stay alive as the target's
+parent: it execve's the target (spawn-runner.ts:133-144; probe: spawned pid
+94785, target printed `target-pid=94785`, scratch/piece4/exec_probe.mjs),
+and systemd-run --scope exec's its invocation the same way (child pid 94827
+= target pid 94827, chain_probe.mjs), so the host's direct child is the
+target itself. The 50 ms systemctl poll loop (waitForExit,
+linux-scope.ts:56,519-537: first check immediate, 50 ms between checks,
+interval doubling once established) is not on any tool-result path: the grep
+tool awaits only `handle.done` (tool-fs-search/src/search-core.ts:327), and
+`done` resolves from the direct child's exit plus pipe drain
+(subprocess-local/src/spawn.ts:397-424); scope polling only releases the
+live-set entry in the background (index.ts:236-238) and is awaited at dispose
+(index.ts:135-149) or by the workspace-files API
+(packages/api/workspace-files/src/search.ts:96 via readRipgrepLines).
+
+The chain was benchmarked cell by cell — 9 cells, 3 warmup + 30 measured
+rounds, cell order rotated each round, every sample validated (exit 0 +
+stdout marker), 0 retries (scratch/piece4/step_d_bench.mjs →
+step_d_spawn.csv; payload = the app's rg `--version`, from
+resources/app.asar.unpacked/):
+
+| cell | median | p90 |
+|------|--------|-----|
+| rg --version, direct spawn | 1.77 ms | 1.98 ms |
+| electron floor: app execPath `-e 0` (ELECTRON_RUN_AS_NODE=1) | 38.19 ms | 38.62 ms |
+| node floor: system node v24.24.0 `-e 0` | 20.66 ms | 22.15 ms |
+| systemctl --user show, one property | 7.75 ms | 7.94 ms |
+| systemctl --user show, dsh's three rangeActive properties | 7.32 ms | 7.62 ms |
+| runner + /bin/true (no systemd) | 109.78 ms | 111.00 ms |
+| runner + rg --version (no systemd) | 109.70 ms | 111.27 ms |
+| systemd-run scope + rg --version (no runner) | 18.08 ms | 23.90 ms |
+| full chain: systemd-run + runner + rg --version | 115.78 ms | 117.44 ms |
+
+Decomposition of the 115.78 ms full chain:
+
+| component | ms | how measured |
+|-----------|----|--------------|
+| Electron-as-Node runtime startup | 38.19 | floor cell |
+| runner module-graph load + launch-request + execve | 71.59 | runner-true − floor (109.78 − 38.19) |
+| systemd-run scope launch | 6.08 | full-chain − runner-rg (115.78 − 109.70) |
+| rg --version itself | 1.77 | direct cell |
+| sum | 117.63 | vs 115.78 measured, within noise |
+
+The target payload barely matters (runner-rg 109.70 ≈ runner-true 109.78):
+the cost is the runner process, not what it execs. The scope-rg cell (18.08
+ms) reads higher than step C's isolated 6.60 ms because the rotated order
+launches scopes right after heavy cells (step C's notes recorded this state
+dependence); the in-chain delta, 6.08 ms, is the consistent containment
+figure and matches step C's 5.0 ms.
+
+Arithmetic against the logged overheads: spawn overhead = full-chain −
+rg-direct = 115.78 − 1.77 = 114.01 ms, so of step B's 161.48 ms grep
+overhead, ~114 ms is the launch chain and ~47 ms (161.48 − 114.01) is
+host-side per-call work outside the spawn (tool dispatch, result collection,
+logging — not measured here). Of the 114 ms, ~110 ms is the Electron runner
+process (38 ms runtime floor + ~72 ms module load); containment is ~6 ms;
+one systemctl show is 7.3-7.8 ms and polling is off the result path, so it
+adds 0 ms to tool latency. bash (logged p50 198 ms, n=14372 without
+approvals, scratch/tool_times.csv) spawns through the same chain, so ~114 ms
+of its median is the same spawn overhead; the rest is command execution plus
+host-side work.
+
+Verdict on the hypothesis: the per-spawn Node/Electron runner process is
+confirmed as the dominant cost (~110 of ~114 ms). Candidate piece 4b:
+replace the JS runner with a native launcher — the rg-direct cell shows a
+static binary starts in ~1.8 ms, so a native launcher would be an estimated
+~2 ms on top of the ~6 ms scope, cutting the per-spawn chain from ~116 ms to
+~10 ms before heavy payloads (estimate from the cells above, not a
+measurement). The launcher would still need the launch-request protocol
+(runner-protocol.ts:105-150: cwd/env JSON consumed once, 0600, unlink).
+
 Conclusion. The tool algorithms are not the bottleneck: floors are 0.02 ms
 (read), 4.52 ms (grep), 45 ms (glob). dsh plumbing adds 161.48 ms per grep
 call and 171 ms per glob call over the replay floors, and 10.89-10.98 ms per
 read; of the grep overhead, step C measured containment (linux-scope) at
-5-10 ms median, leaving the bulk unattributed (node tool host, result
-handling, logging — where a later step should look). Approval waits on
+5-10 ms median and step E attributed ~114 ms to the per-spawn launch chain
+(~110 ms of it the Electron runner process itself), leaving ~47 ms to
+host-side plumbing (result handling, logging). Approval waits on
 escalated edits (median 3424 ms) dominate wall time when they fire, but that
 is human time. A Rust tool core has the step-B logged-minus-floor gaps as
 headroom to win.
