@@ -1,0 +1,11 @@
+[package]
+name = "dsh-protocol"
+version = "0.1.0"
+edition = "2024"
+description = "Typed DeepSeek Harness session events with byte-identical round-trip"
+
+[dependencies]
+rayon = "1.12.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision"] }
+zstd = "0.14.5"
