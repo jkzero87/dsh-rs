@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use crate::fast::paths::is_inside_home;
+use crate::fast::paths::{is_inside_home, normalize_cow};
 use crate::fast::shell::{tokenize_shell_command, ShellToken, SHELL_ESCAPE};
 
 
@@ -98,7 +98,11 @@ fn judge_path_value(value: &str, base_dir: Option<&str>, home: &str) -> Result<(
         return Ok(());
     }
     if value.starts_with('/') {
-        return if is_inside_home(value, home) {
+        // Normalize before the containment check: the literal isInsideHome
+        // resolves (normalizes `.`/`..`) first, so `/home/x/../../etc/y` is
+        // outside $HOME even though it prefix-matches the raw home string.
+        let normalized = normalize_cow(value);
+        return if is_inside_home(&normalized, home) {
             Ok(())
         } else {
             Err("defer.escalation-outside-home")
@@ -129,7 +133,9 @@ fn judge_cwd_target(value: &str, base_dir: Option<&str>, home: &str) -> Result<S
         };
         crate::posix_path::resolve(base, value)
     } else {
-        value.to_string()
+        // Normalize: `cd /home/x/../../etc` must be judged as /etc, the same
+        // way the literal isInsideHome resolves before its prefix check.
+        normalize_cow(value).into_owned()
     };
     if crate::rules::is_sensitive_path(&target, home) {
         return Err("defer.bash.sensitive-path");

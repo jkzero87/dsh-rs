@@ -32,12 +32,13 @@ use crate::fast::bash::dangerous_bash_rule_fast;
 use crate::fast::{FastVerdict, RuleId};
 use crate::fast::judge_escalation::judge_bash_escalation_fast;
 use crate::fast::sensitive::{is_sensitive_path_fast, patch_file_paths_fast};
-use crate::fast::paths::{is_inside_home, is_outside_home};
+use crate::fast::paths::{is_inside_home, is_outside_home, resolve_path_cow};
 use crate::rules::{
     ALWAYS_USER_TOOLS, ALLOW_ONCE_TOOLS, PATH_TOOLS, USER_ESCALATION_MODE,
 };
 use regex::Regex;
 use std::sync::LazyLock;
+use std::borrow::Cow;
 
 /// Escalation reason regex: plain capture, no lookahead (manual check below).
 static RE_ESCALATION_REASON_FAST: LazyLock<Regex> = LazyLock::new(|| {
@@ -140,14 +141,24 @@ pub fn judge_fast(
                 }
             }
         } else if let Some(paths) = target_paths_fast(tool_name, &args, home) {
-            // Check if all paths are inside home.
-            if paths.iter().all(|p| is_inside_home(p, home)) {
+            // Resolve before the containment checks, exactly like the literal
+            // judge: isInsideHome/isOutsideHome resolve each target first
+            // (`~` expansion, `.`/`..` normalization). A raw prefix match
+            // would call `/home/x/../../etc/y` inside home; an unresolvable
+            // relative target is neither inside nor outside → target-unknown.
+            let resolved: Vec<Option<Cow<str>>> =
+                paths.iter().map(|p| resolve_path_cow(p, home)).collect();
+            if resolved
+                .iter()
+                .all(|r| r.as_deref().is_some_and(|r| is_inside_home(r, home)))
+            {
                 return FastVerdict::new(RuleId::AllowEscalationInsideHome);
-            } else if paths.iter().any(|p| is_outside_home(p, home)) {
+            } else if resolved
+                .iter()
+                .any(|r| r.as_deref().is_some_and(|r| is_outside_home(r, home)))
+            {
                 return FastVerdict::new(RuleId::DeferEscalationOutsideHome);
             } else {
-                // Paths that are neither inside nor outside home (e.g., relative
-                // paths that resolvePath returns undefined for).
                 return FastVerdict::new(RuleId::DeferEscalationTargetUnknown);
             }
         } else {
@@ -158,17 +169,11 @@ pub fn judge_fast(
     // 6. Allowed-once tools: check if paths are resolvable.
     if ALLOW_ONCE_TOOLS.contains(&tool_name) {
         if PATH_TOOLS.contains(&tool_name) {
-            // Path tools: JS targetPathsOf returns [args.file_path] for any
-            // non-empty string (including relative paths). The judge then
-            // checks isSensitivePath, which for relative paths checks basename
-            // only (no resolution). So a relative path is NOT "unresolvable" —
-            // it is allowed. Only missing file_path (or empty string) is
-            // unresolvable.
-            let has_paths = match tool_name {
-                "write" | "edit" | "read" => args.file_path.is_some(),
-                "apply_patch" => args.input.is_some(),
-                _ => false,
-            };
+            // Mirror target_paths_of: write/edit/read need a non-empty
+            // file_path; apply_patch needs an input carrying at least one
+            // non-empty Add/Update/Delete/Move header. A relative path is
+            // still a target (not "unresolvable"); missing/empty is not.
+            let has_paths = target_paths_fast(tool_name, &args, home).is_some();
             if !has_paths {
                 return FastVerdict::new(RuleId::DeferArgumentsUnresolvable);
             }
@@ -202,7 +207,11 @@ fn target_paths_fast<'a>(
 ) -> Option<Vec<&'a str>> {
     match tool_name {
         "write" | "edit" | "read" => {
+            // target_paths_of (lib.rs): an empty file_path names no target.
             let p = args.file_path.as_deref()?;
+            if p.is_empty() {
+                return None;
+            }
             Some(vec![p])
         }
         "apply_patch" => {

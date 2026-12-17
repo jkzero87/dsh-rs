@@ -35,13 +35,14 @@
 //! RegexSet results and pre-filters to skip work.
 
 use std::sync::LazyLock;
-use regex::RegexSet;
+use regex::{Regex, RegexSet};
 use crate::rules::command_touches_sensitive_path;
 use crate::fast::RuleId;
 
-/// The eight pure-regex patterns in JS order (rules.js:85-128).
-/// Index 0-7 correspond to the rules in JS order, except rm and chmod which
-/// are token-based and handled separately.
+/// The pure-regex patterns in JS order (rules.js:85-128), except rm and
+/// chmod (token-based, handled separately) and pipe-to-shell (needs an
+/// interpolated JS whitespace class, so it is the separate
+/// `RE_PIPE_TO_SHELL_FAST` regex below).
 static RE_DANGEROUS_BASH: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new(&[
         // 0: git-push-cmd (pattern for "git push")
@@ -56,11 +57,29 @@ static RE_DANGEROUS_BASH: LazyLock<RegexSet> = LazyLock::new(|| {
         r#"(^|\s)dd(\s|$)"#,
         // 5: mkfs
         r"\bmkfs(\.[a-z0-9]+)?\b",
-        // 6: pipe-to-shell (curl|wget ... | sh|bash|zsh)
-        r"\b(curl|wget)\b[^|]*\|\s*(sh|bash|zsh)\b",
-        // 7: sudo (JS pattern: /(^|\s)sudo(\s|$)/ — sudo as a standalone word)
+        // 6: sudo (JS pattern: /(^|\s)sudo(\s|$)/ — sudo as a standalone word)
         r#"(^|\s)sudo(\s|$)"#,
     ])
+    .unwrap()
+});
+
+/// JavaScript's `\s` (byte-identical to rules.rs JS_WS) and `\S`.
+const JS_WS_BASH: &str =
+    r"[\t\n\v\f\r \u{A0}\u{FEFF}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}]";
+const JS_NWS_BASH: &str =
+    r"[^\t\n\v\f\r\u{A0}\u{FEFF}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}]";
+
+/// rules.js:120 — pipe-to-shell, the exact JS pattern: curl/wget anywhere,
+/// then any characters (including further pipes and newlines), then `|`,
+/// optional `sudo`, an optional non-whitespace path prefix (`/bin/`), and
+/// `sh` or `bash` as a trailing word. The simplified form missed `| /bin/sh`
+/// and `| sudo sh`.
+static RE_PIPE_TO_SHELL_FAST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(^|{ws})(curl|wget)\b[\s\S]*\|{ws}*(sudo{ws}+)?({nws}*/)?(ba)?sh({ws}|$)",
+        ws = JS_WS_BASH,
+        nws = JS_NWS_BASH
+    ))
     .unwrap()
 });
 
@@ -112,10 +131,10 @@ pub fn dangerous_bash_rule_fast(command: &str, home: &str) -> Option<RuleId> {
     if matches.matched(5) {
         return Some(RuleId::DeferBashMkfs);
     }
-    if matches.matched(6) {
+    if RE_PIPE_TO_SHELL_FAST.is_match(command) {
         return Some(RuleId::DeferBashPipeToShell);
     }
-    if matches.matched(7) {
+    if matches.matched(6) {
         return Some(RuleId::DeferBashSudo);
     }
 
