@@ -20,7 +20,6 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
 
 use crate::posix_path::{basename, join, resolve};
@@ -133,12 +132,12 @@ pub fn dangerous_bash_rule(command: &str, home: &str) -> Option<&'static str> {
 // COMPILED PATTERNS.
 // ---------------------------------------------------------------------------
 
-/// The reason prefix an escalation ask carries (rules.js:139). The JS pattern
-/// uses a lookahead `(?=[\s:]|$)`, which the `regex` crate cannot express —
-/// this is the one pattern compiled with fancy-regex.
-static RE_ESCALATION_REASON: LazyLock<FancyRegex> = LazyLock::new(|| {
-    FancyRegex::new(&format!(r"^escalate sandbox to ([a-z\-]+)(?=[{ws}:]|$)", ws = JS_WS))
-        .expect("ESCALATION_REASON pattern compiles")
+/// The reason prefix an escalation ask carries (rules.js:139). Uses plain
+/// capture + manual lookahead check (the `regex` crate cannot express the
+/// lookahead `(?=[\s:]|$)`, but the capture class `[a-z\-]` is disjoint from
+/// the lookahead class `[\s:]`, so greedy capture + manual check is exact).
+static RE_ESCALATION_REASON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^escalate sandbox to ([a-z\-]+)").expect("ESCALATION_REASON pattern compiles")
 });
 
 /// Split a command into pipeline/chain segments (rules.js:151).
@@ -233,8 +232,22 @@ pub const SHELL_ESCAPE: char = '\u{0}';
 /// (JS: a non-string reason) is not an escalation ask.
 pub fn escalation_mode(reason: Option<&str>) -> Option<String> {
     let reason = reason?;
-    let caps = RE_ESCALATION_REASON.captures(reason).ok()??;
-    caps.get(1).map(|m| m.as_str().to_string())
+    let caps = RE_ESCALATION_REASON.captures(reason)?;
+    let mode = caps.get(1)?;
+    let after = &reason[mode.end()..];
+    // Manual lookahead: next char must be JS_WS, ':', or end.
+    match after.chars().next() {
+        None => Some(mode.as_str().to_string()),
+        Some(':') => Some(mode.as_str().to_string()),
+        Some(c) if is_js_whitespace(c) => Some(mode.as_str().to_string()),
+        Some(_) => None,
+    }
+}
+
+/// Check if a char is JS whitespace (rules.js:136 `JS_WS`).
+fn is_js_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{a0}' | '\u{feff}')
+        || matches!(c as u32, 0x1680 | 0x2000 | 0x2001 | 0x2002 | 0x2003 | 0x2004 | 0x2005 | 0x2006 | 0x2007 | 0x2008 | 0x2009 | 0x200a | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000)
 }
 
 /// Expand a leading `~` to $HOME. Absolute paths are normalized (`.` and `..`
@@ -771,7 +784,7 @@ fn is_shell_whitespace(c: char) -> bool {
 /// True when any segment runs `rm` with both recursive and force flags
 /// (`-rf`, `-fr`, `-r -f`, combined short flags, `--recursive --force`).
 /// (rules.js:598)
-fn match_rm_recursive_force(command: &str) -> bool {
+pub fn match_rm_recursive_force(command: &str) -> bool {
     for segment in segments(command) {
         let tokens: Vec<&str> = RE_WS_SPLIT.split(segment).collect();
         let Some(at) = tokens.iter().position(|t| *t == "rm") else {
@@ -812,7 +825,7 @@ fn match_rm_recursive_force(command: &str) -> bool {
 /// True when any segment runs `chmod -R` or `chown -R` with an absolute target
 /// outside $HOME. Relative targets (a project directory) are assumed to stay
 /// inside the workspace and do not match. (rules.js:629)
-fn match_recursive_chmod_chown_outside_home(command: &str, home: &str) -> bool {
+pub fn match_recursive_chmod_chown_outside_home(command: &str, home: &str) -> bool {
     for segment in segments(command) {
         let tokens: Vec<&str> = RE_WS_SPLIT.split(segment).collect();
         let Some(at) = tokens

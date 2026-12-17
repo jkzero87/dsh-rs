@@ -16,6 +16,7 @@
 //! treated as unresolvable → `defer.arguments-unresolvable`. No real tool call
 //! carries `null` arguments.
 
+pub mod fast;
 pub mod posix_path;
 pub mod rules;
 

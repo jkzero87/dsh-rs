@@ -5,10 +5,7 @@ edition = "2024"
 description = "Rust port of the dsh-auto-approve judge (approval/request decision logic)"
 
 [dependencies]
-# fancy-regex only for the one pattern the `regex` crate cannot express:
-# ESCALATION_REASON uses a lookahead (rules.js:139). Everything else uses `regex`.
-fancy-regex = "0.14"
-regex = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 

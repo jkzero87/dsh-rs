@@ -29,6 +29,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use dsh_guard::{Request, Verdict, escalation_mode, judge};
+use dsh_guard::fast::judge_fast;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +54,7 @@ fn main() {
     let mut home = String::from("/home/jkzero");
     let mut report = 20usize;
     let mut bench = false;
+    let mut fast_only = false;
     let mut iters = 10usize;
     let mut i = 1;
     while i < args.len() {
@@ -78,6 +80,10 @@ fn main() {
             }
             "--bench" => {
                 bench = true;
+                i += 1;
+            }
+            "--fast-only" => {
+                fast_only = true;
                 i += 1;
             }
             "--iters" => {
@@ -111,7 +117,7 @@ fn main() {
     }
 
     if bench {
-        bench_loop(&cases, &home, iters);
+        bench_loop(&cases, &home, iters, fast_only);
         return;
     }
 
@@ -213,20 +219,32 @@ fn build_request(case: &Case, home: &str) -> Request {
 /// Benchmark mode: run the whole judge path (case → Request → judge) `iters`
 /// times over the corpus and report wall time, per-case time and peak RSS
 /// (VmHWM from /proc/self/status).
-fn bench_loop(cases: &[Case], home: &str, iters: usize) {
+fn bench_loop(cases: &[Case], home: &str, iters: usize, fast_only: bool) {
     let mut sink = 0u64;
     let start = Instant::now();
     for _ in 0..iters {
         for case in cases {
-            let request = build_request(case, home);
-            let verdict = judge(&request);
-            sink = sink.wrapping_add(verdict.rule().len() as u64);
+            if fast_only {
+                let verdict = judge_fast(
+                    &case.tool,
+                    case.args_raw.as_deref(),
+                    case.reason.as_deref(),
+                    case.cwd.as_deref(),
+                    home,
+                );
+                sink = sink.wrapping_add(verdict.rule_str().len() as u64);
+            } else {
+                let request = build_request(case, home);
+                let verdict = judge(&request);
+                sink = sink.wrapping_add(verdict.rule().len() as u64);
+            }
         }
     }
     let elapsed = start.elapsed();
     let total = cases.len() * iters;
+    let mode = if fast_only { "fast" } else { "literal" };
     println!(
-        "bench: {} cases x {} iters = {} decisions in {:.3}s ({:.1} ns/decision), sink {sink}",
+        "bench ({mode}): {} cases x {} iters = {} decisions in {:.3}s ({:.1} ns/decision), sink {sink}",
         cases.len(),
         iters,
         total,
