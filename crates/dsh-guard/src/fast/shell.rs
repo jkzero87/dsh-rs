@@ -87,7 +87,11 @@ fn read_redirect<'a>(
         op_len += 1;
         i += 1;
     }
-    if op_len >= 2 {
+    // Only heredocs/herestrings (`<<`, `<<<`) are unparseable — the operator
+    // is a run of one character, so `op_len >= 2` with a leading `<` is
+    // exactly the literal's `op.starts_with("<<")` (rules.rs tokenizer).
+    // `>>` (append) and `<<`-free `>` forms are ordinary redirects.
+    if op_len >= 2 && bytes[start] == b'<' {
         return None; // heredoc: body not parsed.
     }
     if i < bytes.len() && bytes[i] == b'&' {
@@ -252,5 +256,14 @@ mod tests {
     fn redirect_token() {
         let segs = tokenize_shell_command("echo hi > out.txt").unwrap();
         assert!(matches!(&segs[0][2], ShellToken::Redirect(w) if w.as_ref() == "out.txt"));
+    }
+
+    #[test]
+    fn append_redirect_is_not_a_heredoc() {
+        // `>>` appends; only `<<`/`<<<` heredocs are unparseable.
+        let segs = tokenize_shell_command("ls >> file").unwrap();
+        assert!(matches!(&segs[0][1], ShellToken::Redirect(w) if w.as_ref() == "file"));
+        assert!(tokenize_shell_command("cat << EOF").is_none());
+        assert!(tokenize_shell_command("cat <<< x").is_none());
     }
 }

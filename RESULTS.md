@@ -537,3 +537,13 @@ Identical at c08d7bd and at HEAD e451716 (no judge-code changes between them; on
 **Counts**: judge_fast vs JS, HOME=/home/jkzero — before 620 + 2,403 + 14 + 0 = 3,037; after **169 + 181 + 1 + 0 = 351** (exit 1). Literal vs JS: still 0 on all four corpora. The `judge_fast_agrees_with_the_literal_judge_on_every_case` gate test now passes (82 tests).
 
 **Remaining 351** (7 groups): 247 `… -> defer.bash-unparseable` (`>>`-redirect tokenizer bug, item 3); 93 `… -> defer.bash.sensitive-path` (sensitive-path group, item 5); 11 `allow.bash-escalation-inside-home -> defer.escalation-outside-home` (investigate in item 4).
+
+### 3c part 5 item 3 — `>>` was rejected as a heredoc (2026-12-17)
+
+**Bug**: `fast/shell.rs` `read_redirect` returned `None` for every redirect operator with `op_len >= 2`, commented "heredoc: body not parsed" — but `>>` is an *append* redirect; only `<<`/`<<<` are heredocs. The literal tokenizer (rules.rs) rejects only `op.starts_with("<<")`. Every command containing `>>` (`echo RC=$? >> file`, `printf ... >> docs/decisions.md`, `ls >> file`, …) came back `defer.bash-unparseable` from judge_fast while the JS oracle judged it normally.
+
+**Fix**: reject only `op_len >= 2 && bytes[start] == b'<'` — the operator is a run of one character, so that is exactly the literal's `starts_with("<<")`. Unit test `append_redirect_is_not_a_heredoc`: `>>` parses as a Redirect token; `<<`/`<<<` stay unparseable.
+
+**Counts**: before 169 + 181 + 1 + 0 = 351; after **64 + 41 + 0 + 0 = 105** (exit 1, `scratch/dt-part5-item3.txt`). Literal vs JS: still 0 on all four corpora. All 247 `-> defer.bash-unparseable` cases are fixed; corpus3_edge is at 0. Tests: 83 passed (82 + the new one).
+
+**Remaining 105** (4 groups): 94 sensitive-path (`allow.bash-escalation-inside-home -> defer.bash.sensitive-path` 80, `outside-home ->` 8, `target-unknown ->` 6) — item 5; and 11 `allow.bash-escalation-inside-home -> defer.escalation-outside-home` — item 4.
