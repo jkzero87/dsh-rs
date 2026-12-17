@@ -547,3 +547,13 @@ Identical at c08d7bd and at HEAD e451716 (no judge-code changes between them; on
 **Counts**: before 169 + 181 + 1 + 0 = 351; after **64 + 41 + 0 + 0 = 105** (exit 1, `scratch/dt-part5-item3.txt`). Literal vs JS: still 0 on all four corpora. All 247 `-> defer.bash-unparseable` cases are fixed; corpus3_edge is at 0. Tests: 83 passed (82 + the new one).
 
 **Remaining 105** (4 groups): 94 sensitive-path (`allow.bash-escalation-inside-home -> defer.bash.sensitive-path` 80, `outside-home ->` 8, `target-unknown ->` 6) — item 5; and 11 `allow.bash-escalation-inside-home -> defer.escalation-outside-home` — item 4.
+
+### 3c part 5 item 4 — path-like tokens: the extension must be at the END (2026-12-17)
+
+**Bug**: `fast/judge_escalation.rs` `is_path_like_token` diverged from the literal in two ways. (1) `has_extension` accepted ANY dot in the basename (`rfind('.') > 0`, dotfiles excluded), while the literal `RE_EXTENSION` is `\.[A-Za-z0-9]+$` — the extension must run to the END of the basename (and a leading-dot basename like `.hidden` DOES count). (2) The scheme exclusion was `value.contains("://")` (anywhere in the word), while the literal `RE_SCHEME` is `^[A-Za-z][A-Za-z0-9+.\-]*://` (prefix only; the literal checks it before the `/`-prefix rule, so `/x://y` is path-like).
+
+**Effect**: a quoted word containing a mid-word dot — `con.execute(...)`, `json.dumps(...)`, `resolver.ts:764` (corpus2 `escaping-path` cases) — was path-like for judge_fast but not for the literal/JS. The fast judge then resolved it against the session cwd; the embedded `../../../../etc/passwd` escaped to `/etc/...`, where the sensitive-path check fired first (`defer.bash.sensitive-path`, 94 cases: 80 + 8 + 6) or the containment check did (`defer.escalation-outside-home`, 11 cases). The literal skipped the word entirely → `allow.bash-escalation-inside-home`.
+
+**Fix**: `has_scheme_prefix` (byte scan, exact `RE_SCHEME` semantics) replaces `contains("://")`; `has_extension` now requires `.ext` at the end of the basename (exact `RE_EXTENSION` semantics, dotfiles included). Four new assertions in `path_like_detection`.
+
+**Counts**: before 64 + 41 + 0 + 0 = 105; after **0 + 0 + 0 + 0 = 0** (exit 0, `scratch/dt-part5-item4.txt`). Literal vs JS: still 0 on all four corpora. Tests: 83 passed, including the gate test. **This one fix also cleared the 94 sensitive-path cases assigned to item 5 — they shared this root cause** (the resolved `/etc/passwd…` word tripped the sensitive check before the outside-home check); and the sudo-vs-pipe order case 2 (item 5, second half) was already fixed by item 2's exact `RE_PIPE_TO_SHELL_FAST`, confirmed by 0 mismatches everywhere.

@@ -64,7 +64,7 @@ fn is_path_like_token(value: &str) -> bool {
     if value.is_empty() {
         return false;
     }
-    if value.contains("://") {
+    if has_scheme_prefix(value) {
         return false;
     }
     if value.starts_with('/')
@@ -78,11 +78,36 @@ fn is_path_like_token(value: &str) -> bool {
     value.contains('/') && has_extension(base)
 }
 
-/// True when `base` has a file extension (`.ext` at the end, not a dotfile).
+/// True when `value` starts with `scheme://` (rules.rs RE_SCHEME:
+/// `^[A-Za-z][A-Za-z0-9+.\-]*://`). The literal rejects scheme URLs before
+/// the prefix checks, so `/x://y` IS path-like (starts with `/`) while
+/// `x://y` is not.
+fn has_scheme_prefix(value: &str) -> bool {
+    let b = value.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len()
+        && (b[i].is_ascii_alphanumeric() || b[i] == b'+' || b[i] == b'.' || b[i] == b'-')
+    {
+        i += 1;
+    }
+    value[i..].starts_with("://")
+}
+
+/// True when `base` has a file extension: `.ext` at the END of the basename
+/// (rules.rs RE_EXTENSION: `\.[A-Za-z0-9]+$`). A dot anywhere else — like the
+/// `.` in `con.execute(...)` inside a quoted word — does NOT make a token
+/// path-like; judging one resolves its embedded `..` segments and can escape
+/// $HOME (differential corpus 2, escaping-path cases).
 fn has_extension(base: &str) -> bool {
     match base.rfind('.') {
-        Some(i) if i > 0 => true,
-        _ => false,
+        Some(i) => {
+            let rest = &base[i + 1..];
+            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+        }
+        None => false,
     }
 }
 
@@ -316,6 +341,14 @@ mod tests {
         assert!(is_path_like_token("dir/file.txt"));
         assert!(!is_path_like_token("scheme://host/path"));
         assert!(!is_path_like_token("plain"));
+        // The extension must be at the END of the basename (RE_EXTENSION
+        // `\.[A-Za-z0-9]+$`): a dot anywhere else does not make a token
+        // path-like (corpus 2 escaping-path: `con.execute(...)` inside a
+        // quoted word resolved its embedded `..` and escaped $HOME).
+        assert!(!is_path_like_token("dir/con.execute(x) note"));
+        assert!(is_path_like_token("dir/.hidden"));
+        assert!(is_path_like_token("/x://y"));
+        assert!(!is_path_like_token("x://y.txt"));
     }
 
     #[test]
