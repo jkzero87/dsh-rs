@@ -237,8 +237,11 @@ pub fn escalation_mode(reason: Option<&str>) -> Option<String> {
     caps.get(1).map(|m| m.as_str().to_string())
 }
 
-/// Expand a leading `~` to $HOME. Absolute paths pass through; relative paths
-/// resolve to None (unresolvable without a cwd). (rules.js:170)
+/// Expand a leading `~` to $HOME. Absolute paths are normalized (`.` and `..`
+/// resolve, like Node's `path.resolve`: `/home/x/./../y/../../etc/z` reads as
+/// `/etc/z`), so a `..` segment cannot smuggle a target outside $HOME past
+/// the containment checks; relative paths resolve to None (unresolvable
+/// without a cwd). (rules.js:170)
 pub fn resolve_path(target: &str, home: &str) -> Option<String> {
     if target.is_empty() {
         return None;
@@ -250,7 +253,10 @@ pub fn resolve_path(target: &str, home: &str) -> Option<String> {
         return Some(join(&[home, rest]));
     }
     if target.starts_with('/') {
-        return Some(target.to_string());
+        // An absolute target replaces the base entirely; `resolve` rebuilds
+        // it segment by segment, normalizing `.` and `..` and dropping a
+        // trailing slash — the same as Node's `path.resolve(target)`.
+        return Some(resolve(home, target));
     }
     None
 }
@@ -280,15 +286,27 @@ pub fn is_sensitive_path(target: &str, home: &str) -> bool {
     if target.trim().is_empty() {
         return false;
     }
-    if let Some(resolved) = resolve_path(target, home) {
+    let resolved = resolve_path(target, home);
+    if let Some(resolved) = &resolved {
         for dir in SENSITIVE_HOME_DIRS {
             let prefix = join(&[home, dir]);
-            if resolved == prefix || resolved.starts_with(&format!("{prefix}/")) {
+            if resolved == &prefix || resolved.starts_with(&format!("{prefix}/")) {
                 return true;
             }
         }
     }
-    sensitive_basename(&basename(target).to_lowercase())
+    // The basename matchers run over the raw target and the normalized path:
+    // `.` and `..` segments can hide a sensitive basename from a raw-only
+    // check, and normalization can reveal one.
+    let mut candidates = vec![target.to_string()];
+    if let Some(resolved) = &resolved {
+        if resolved != target {
+            candidates.push(resolved.clone());
+        }
+    }
+    candidates
+        .iter()
+        .any(|candidate| sensitive_basename(&basename(candidate).to_lowercase()))
 }
 
 /// The file paths an apply_patch `input` touches (Add/Update/Delete/Move

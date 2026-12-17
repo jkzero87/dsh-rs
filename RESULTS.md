@@ -31,13 +31,34 @@ arguments literally "null" gives defer.arguments-unresolvable in Rust where the
 JS judge throws a TypeError the listener logs as error.internal — both are
 no-decision, and no real tool call carries null arguments. JS quirks ported
 faithfully rather than fixed: absolute paths are not normalized (so
-/home/x/../../etc passes isInsideHome), `~` expands only at position 0, and
-the bash tokenizer rejects backticks, $(), parentheses, heredocs and unbalanced
-quotes. Performance: 3 runs each side on corpus1_expanded (37 MiB, 45276
-cases); JS wall 1.21/1.18/1.16 s, max RSS 95.2/95.6/97.2 MiB; a no-op node
-readline pass costs 0.21 s (68.2 MiB), so net judging is 21.0 us/decision.
-Rust judged 452760 decisions (10 iterations) in 7.04/6.91/6.86 s = 15.1
-us/decision including per-decision case JSON parsing; peak RSS 79.8 MiB, most
-of which is the resident corpus (8.4 MiB VmHWM on a small corpus). Raw outputs:
+/home/x/../../etc passes isInsideHome) [since fixed — see the follow-up note
+below], `~` expands only at position 0, and the bash tokenizer rejects
+backticks, $(), parentheses, heredocs and unbalanced quotes. Performance: 3
+runs each side on corpus1_expanded (37 MiB, 45276 cases); JS wall
+1.21/1.18/1.16 s, max RSS 95.2/95.6/97.2 MiB; a no-op node readline pass costs
+0.21 s (68.2 MiB), so net judging is 21.0 us/decision. Rust judged 452760
+decisions (10 iterations) in 7.04/6.91/6.86 s = 15.1 us/decision including
+per-decision case JSON parsing; peak RSS 79.8 MiB, most of which is the
+resident corpus (8.4 MiB VmHWM on a small corpus). Raw outputs:
 scratch/bench_js_run*.txt, scratch/bench_rust_run*.txt,
 scratch/bench_*_time*.txt. Piece 3b (WASM inside the plugin) is not started.
+
+3a follow-up, same day: the port found a `..` escape in the JS judge —
+absolute targets were compared as raw strings, so /home/jkzero/../../etc
+read as inside $HOME and a danger-full-access escalation was allowed once
+(the first quirk above, measured as faithful, is really a bug). Fixed in
+both judges: resolve_path normalizes absolute targets (JS path.resolve;
+Rust posix_path::resolve — `.`/`..` resolve, trailing slash dropped), and
+is_sensitive_path runs the basename matchers over the raw and the
+normalized path. Verification: the 4 repro cases (2 bash + 2 write escapes,
+plus a control) flip to defer.escalation-outside-home on both sides; JS
+suite 34/34, Rust suite 36/36 (1 new ported test); difftest 0 mismatches
+over 69493 cases (45276 real + 24000 adversarial — the corpus grew by 4000
+with two dotdot-escape mutations — + 217 edge); 0 of the 45276 real-corpus
+verdicts changed against the run above. Commits: local-llm-lab 4beec40
+(JS judge), this commit (Rust mirror). Symlink measurement over the allowed
+real-corpus cases (measurement only, no behavior change): of 38398
+path-like tokens existing on disk, 891 realpath outside $HOME and 0 are
+symlink escapes (resolved inside $HOME, realpath outside) — all 891 were
+already outside at resolution time (system paths, and relative `..` in
+plain non-escalated commands).

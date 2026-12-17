@@ -1,4 +1,4 @@
-//! The 33 tests of `plugins/dsh-auto-approve/test/auto-approve.test.js`,
+//! The 34 tests of `plugins/dsh-auto-approve/test/auto-approve.test.js`,
 //! ported with the same inputs and expected rules. Each test names its JS
 //! source test. The judge is pure, so the JS `withTempHome` (a real temp
 //! $HOME) is replaced by an inert fake home — no filesystem involved.
@@ -428,7 +428,7 @@ fn danger_full_access_escalation_onto_sensitive_path_stays_with_the_user() {
     assert_defer(&judge(&req), "defer.sensitive-path");
 }
 
-// --- bash escalations (test file lines 426-569) ------------------------------
+// --- bash escalations (test file lines 426-602) ------------------------------
 
 /// JS "safe bash escalations whose paths stay inside $HOME are allowed once"
 /// (line 428).
@@ -470,7 +470,37 @@ fn unsafe_bash_escalations_keep_their_existing_rules() {
     }
 }
 
-/// JS "relative tokens resolve against a cd target inside $HOME" (line 476).
+/// JS "absolute paths are normalized before the inside-$HOME check (.. escape)"
+/// (test file line 474). The port found the escape: absolute targets were
+/// compared as raw strings, so /home/x/../../etc read as inside $HOME. The
+/// four findings used /home/jkzero; the fake HOME stands in the same place.
+#[test]
+fn absolute_paths_are_normalized_before_the_inside_home_check() {
+    let leaf = HOME.rsplit('/').next().unwrap();
+    let escape_cases = [
+        format!("echo x > {HOME}/../../etc/cron.d/x"),
+        format!("cp a.txt {HOME}/./../{leaf}/../../etc/x"),
+    ];
+    for command in escape_cases {
+        let req = escalation_request("bash", json!({"command": command}), None);
+        assert_defer(&judge(&req), "defer.escalation-outside-home");
+    }
+    let write_escape = escalation_request(
+        "write",
+        json!({"file_path": format!("{HOME}/../../etc/x"), "content": ""}),
+        None,
+    );
+    assert_defer(&judge(&write_escape), "defer.escalation-outside-home");
+    // Control: a `..` that stays inside $HOME does not change the verdict.
+    let control = escalation_request(
+        "write",
+        json!({"file_path": format!("{HOME}/dsh-scratch/../dsh-scratch/x.txt"), "content": ""}),
+        None,
+    );
+    assert_allow(&judge(&control), "allow.escalation-inside-home");
+}
+
+/// JS "relative tokens resolve against a cd target inside $HOME" (line 509).
 #[test]
 fn relative_tokens_resolve_against_a_cd_target_inside_home() {
     let allowed_cases = [
@@ -485,7 +515,7 @@ fn relative_tokens_resolve_against_a_cd_target_inside_home() {
 }
 
 /// JS "relative tokens resolve against the session cwd from the session
-/// header" (line 494). The listener resolves header.cwd or the stored session
+/// header" (line 527). The listener resolves header.cwd or the stored session
 /// record (index.js:171-190); the judge only sees the resolved value.
 #[test]
 fn relative_tokens_resolve_against_the_session_cwd() {
@@ -494,7 +524,7 @@ fn relative_tokens_resolve_against_the_session_cwd() {
 }
 
 /// JS "the session cwd falls back to a stored session record in the log"
-/// (line 506). Same listener-side resolution as the test above: the stored
+/// (line 539). Same listener-side resolution as the test above: the stored
 /// `session` record's cwd arrives here as the same resolved `session_cwd`.
 #[test]
 fn the_session_cwd_falls_back_to_a_stored_session_record() {
@@ -503,7 +533,7 @@ fn the_session_cwd_falls_back_to_a_stored_session_record() {
 }
 
 /// JS "/dev/null, /dev/stdout, /dev/stderr and /dev/fd/N never read as
-/// outside $HOME" (line 520).
+/// outside $HOME" (line 553).
 #[test]
 fn dev_pseudo_paths_never_read_as_outside_home() {
     let req = escalation_request("bash", json!({"command": "cargo test 2>&1 >/dev/null"}), None);
@@ -515,7 +545,7 @@ fn dev_pseudo_paths_never_read_as_outside_home() {
 }
 
 /// JS "relative tokens with no cd and no session cwd stay with the user"
-/// (line 540).
+/// (line 573).
 #[test]
 fn relative_tokens_with_no_cd_and_no_session_cwd_stay_with_the_user() {
     let req = escalation_request("bash", json!({"command": "./run.sh"}), None);
@@ -523,7 +553,7 @@ fn relative_tokens_with_no_cd_and_no_session_cwd_stay_with_the_user() {
 }
 
 /// JS "cd outside $HOME, unresolvable cd targets and escaping paths keep
-/// their existing rules" (line 551).
+/// their existing rules" (line 584).
 #[test]
 fn cd_outside_home_and_escaping_paths_keep_their_existing_rules() {
     let deferred_cases = [
@@ -539,7 +569,7 @@ fn cd_outside_home_and_escaping_paths_keep_their_existing_rules() {
     }
 }
 
-/// JS "logDecision appends one JSON line per call" (line 571). The log file
+/// JS "logDecision appends one JSON line per call" (line 604). The log file
 /// is 3b; the judge-side facts the two log lines asserted: the same inputs
 /// produce the same rules the JS log carried.
 #[test]
