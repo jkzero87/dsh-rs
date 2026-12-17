@@ -9,7 +9,7 @@
 | 4 tool core (measurement study, no port yet) | 810 real sessions (60 d) + replay of logged calls | logged p50: read 11 ms, edit 11 ms, grep 166 ms, glob 216 ms; replay floors: read 0.02-0.11 ms, grep 4.52 ms, glob 45 ms | n/a (port not started) | Measurement only: plumbing adds 10.89-10.98 ms per read/edit and 161.48 ms (grep) / 171 ms (glob) over the floors; linux-scope containment is only 5-10 ms median of that |
 | 4b runner (dsh-runner) | 19/19 differential cases identical to the JS runner (diff.mjs; fd2 O_NONBLOCK cleared as a Node-runtime artefact) | JS runner: rg --version median 127.53 ms / p90 129.59 ms (30 runs), +126.10 ms over a direct rg launch | dsh-runner: rg --version median 2.10 ms / p90 2.34 ms, +0.67 ms over direct rg; 382,568 B glibc, 471,608 B musl static | Rust (60.7x faster median startup, 188x less added overhead; passes the oracle; wiring into dsh pending) |
 | 3c dsh-guard judge_fast (Rust-shaped) | 0 mismatches over 79,493 cases vs JS and vs literal | 22,755 ns/decision (node, median of 3 interleaved rounds, loadavg ~8) | 7,958 ns/decision (median, 3 rounds), 19.8 allocs/decision, 1 thread | Rust core 2.9x faster than JS under the same load; zero-copy hot path wired (part 5); not wired into the plugin yet (boundary cost decides, see 3b) |
-| 3d dsh-guard judge_fast in the plugin (wasm-fast engine) | 0 verdict (outcome + rule) mismatches and 0 target diffs over 79,493 cases through decideRequest (js vs wasm-fast); plugin suite 59/59 under js, wasm-fast and wasm | cold first verdict 4.777 ms median; 60.679 us/decision e2e on 200 real requests; 20.811 us/decision on the 45276-case corpus; 73.7 MiB after load | cold 12.578 ms median (compile 1.388, instantiate 0.587); 114.882 us/decision e2e; 19.286 us/decision corpus; 78.3 MiB after load | KEEP JS (correctness 0/79,493 but worse than JS on the measured protocol: e2e +89%, cold +163%; beats the 3b engine on every metric; opt-in via DSH_AUTO_APPROVE_ENGINE=wasm-fast) |
+| 3d dsh-guard judge_fast in the plugin (wasm-fast engine) | 0 verdict (outcome + rule) mismatches and 0 target diffs over 79,493 cases through decideRequest (js vs wasm-fast); plugin suite 59/59 under js, wasm-fast and wasm | cold first verdict 4.777 ms median; 60.679 us/decision e2e on 200 real requests; 20.811 us/decision on the 45276-case corpus; 73.7 MiB after load | cold 12.578 ms median (compile 1.388, instantiate 0.587); 114.882 us/decision e2e; 19.286 us/decision corpus; 78.3 MiB after load | KEEP JS (correctness 0/79,493 but worse than JS on the measured protocol: e2e +89%, cold +163%; beats the 3b engine on every metric; opt-in via DSH_AUTO_APPROVE_ENGINE=wasm-fast; 3e: warm-up measured — 5-cycle e2e-warm (min/median of 4) + --no-liftoff eager opt-in: steady state (cycle 5) 21.624 vs 37.332 us/decision but cold 51.714 vs 4.151 ms — KEEP JS confirmed) |
 | 4b real-use A/B (installed app) | same app, same call types, only the runner changes | bash p50 251 ms, grep p50 243 ms (JS runner) | bash p50 77 ms, grep p50 52 ms (dsh-runner) | Rust, in use (DSH_NATIVE_RUNNER); PR jkzero87/dsh-desktop-linux#31 |
 
 Piece 2 measured 2026-12-17 on scratch/sessions-snapshot (864 files, 159438
@@ -661,3 +661,67 @@ load 78.3 vs 91.6 MiB — the JSON-in/JSON-out loss is gone — but the rule is
 applied against JS, and JS wins on (a) and (c) as measured. Throughput is the
 one metric where wasm-fast leads JS (19.286 vs 20.811 µs median, −7%); it is
 not one of the two metrics the rule is applied on.
+
+## 3e — warm-up and steady state
+
+3d's e2e window (199 warm decisions in a fresh process) sits inside V8's
+wasm warm-up: Liftoff baseline code runs until tier-up to TurboFan, and the
+JS engine JIT-warms too, so its steady state was never measured. 3e measures
+both: mode `e2e-warm` (bench_3b.mjs) runs the 200 real requests
+(session_3b_fixture.json) 5 times in a row in ONE fresh node process, each
+cycle timed separately — cycle 1 carries the engine load and the warm-up,
+cycle 5 is the steady state of a long-lived app process. 4 interleaved rounds
+per engine (js / wasm-fast / wasm-fast-eager inside each round), loadavg
+12.94–13.63 across the window (scratch/bench3e/loadavg.log, 20 runs).
+
+**The eager flag**: `DSH_AUTO_APPROVE_WASM_EAGER=1` in lib/wasm-fast-judge.js
+(plugin repo) calls `setFlagsFromString('--no-liftoff')` (via
+`require('node:v8')`) at module load, before the first `WebAssembly.Module`
+compile, so V8 skips the Liftoff baseline tier and compiles straight with
+TurboFan. The flag exists in this node v24.24.0 (`node --v8-options` lists
+`--liftoff`, default true; `setFlagsFromString` accepts `--no-liftoff` — an
+unrecognized flag prints "Error: unrecognized flag" to stderr, which this one
+does not). `--wasm-dynamic-tiering=false` was not needed.
+
+**e2e-warm, µs/decision (min / median of 4 rounds)**:
+
+| cycle | js | wasm-fast | wasm-fast-eager |
+|---|---|---|---|
+| 1 (load + warm-up) | 67.330 / 74.111 | 155.051 / 171.250 | 2031.548 / 2172.886 |
+| 2 | 43.075 / 49.027 | 48.153 / 58.823 | 34.653 / 42.982 |
+| 3 | 20.636 / 20.937 | 25.449 / 26.866 | 22.310 / 24.617 |
+| 4 | 27.610 / 30.302 | 42.328 / 45.404 | 39.755 / 41.480 |
+| 5 (steady state) | 30.988 / 37.332 | 21.705 / 22.254 | 20.487 / 21.624 |
+
+**Cold start → first verdict (ms, min / median of 4, same window)**: js
+3.727 / 4.151; wasm-fast-eager 50.101 / 51.714 (3d's plain wasm-fast:
+9.659 / 12.578).
+
+**Correctness with the eager flag**: plugin suite 59/59
+(`DSH_AUTO_APPROVE_ENGINE=wasm-fast DSH_AUTO_APPROVE_WASM_EAGER=1 npm test`);
+corpus1_expanded (45,276 cases) through `decideRequest`, js vs
+wasm-fast-eager: 0 changed verdicts (scratch/3e_js_corpus1_expanded.jsonl vs
+scratch/3e_eager_corpus1_expanded.jsonl, compare_verdicts.mjs).
+
+**Verdict (PLAN.md rule, real workload = long-lived app process: cold start
+once per app start + steady state)**:
+
+- Cold start once per app start: **worse** — eager 51.714 vs js 4.151 ms
+  median (+1146%); `--no-liftoff` moves the compilation cost to start-up and
+  to the first call of every function: cycle 1 runs 2172.886 vs 74.111 µs
+  median (js) and 171.250 (wasm-fast).
+- Steady state (cycle 5): **better** — eager 21.624 vs js 37.332 µs/decision
+  median (−42%). Caveat, stated plainly: JS fluctuates 20.937–37.332 µs over
+  cycles 3–5, so against JS's best cycle the eager number is **equal**
+  (21.624 vs 20.937, within ±5%); the −42% is real on the fixed protocol
+  (cycle 5) but not robust across JS's own variance.
+- eager vs plain wasm-fast: steady state **equal** (21.624 vs 22.254 µs,
+  −2.8%); cold **worse** (51.714 vs 12.578 ms). Skipping Liftoff buys no
+  steady state beyond V8's natural tier-up — dynamic tiering already reaches
+  it by cycle 2–3 — and only shifts the compile cost to start-up.
+
+**Overall: KEEP JS.** The default engine is unchanged; wasm-fast and the
+eager variant stay opt-in experiments, and the eager flag is not recommended:
+it loses the cold-start metric by 12x and does not improve the steady state
+over plain wasm-fast. The 3d "KEEP JS" verdict stands, now with the warm-up
+window separated from the steady state.
