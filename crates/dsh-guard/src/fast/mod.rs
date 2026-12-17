@@ -22,7 +22,10 @@
 pub mod args;
 pub mod bash;
 pub mod judge;
+pub mod judge_escalation;
+pub mod sensitive;
 pub mod paths;
+pub mod shell;
 
 pub use judge::judge_fast;
 

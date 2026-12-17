@@ -30,9 +30,11 @@
 use crate::fast::args::parse_fast_args;
 use crate::fast::bash::dangerous_bash_rule_fast;
 use crate::fast::{FastVerdict, RuleId};
+use crate::fast::judge_escalation::judge_bash_escalation_fast;
+use crate::fast::sensitive::{is_sensitive_path_fast, patch_file_paths_fast};
+use crate::fast::paths::{is_inside_home, is_outside_home};
 use crate::rules::{
-    ALWAYS_USER_TOOLS, ALLOW_ONCE_TOOLS, PATH_TOOLS, USER_ESCALATION_MODE, is_inside_home,
-    is_outside_home, is_sensitive_path, judge_bash_escalation, patch_file_paths, resolve_path,
+    ALWAYS_USER_TOOLS, ALLOW_ONCE_TOOLS, PATH_TOOLS, USER_ESCALATION_MODE,
 };
 use regex::Regex;
 use std::sync::LazyLock;
@@ -107,7 +109,7 @@ pub fn judge_fast(
     // 4. Sensitive paths (step 1c in JS: before escalation check).
     if PATH_TOOLS.contains(&tool_name) {
         if let Some(paths) = target_paths_fast(tool_name, &args, home) {
-            if paths.iter().any(|p| is_sensitive_path(p, home)) {
+            if paths.iter().any(|p| is_sensitive_path_fast(p, home)) {
                 return FastVerdict::new(RuleId::DeferSensitivePath);
             }
         }
@@ -123,7 +125,7 @@ pub fn judge_fast(
         if tool_name == "bash" {
             let command = args.command.as_deref().unwrap_or("");
             // judge_bash_escalation checks the command's targets against home.
-            match judge_bash_escalation(command, cwd, home) {
+            match judge_bash_escalation_fast(command, cwd, home) {
                 Ok(()) => return FastVerdict::new(RuleId::AllowBashEscalationInsideHome),
                 Err(rule_str) => {
                     // Map the error rule string to the corresponding RuleId.
@@ -195,22 +197,17 @@ pub fn judge_fast(
 /// Returns `None` when paths are unresolvable.
 fn target_paths_fast<'a>(
     tool_name: &str,
-    args: &crate::fast::args::FastArgs<'a>,
-    home: &str,
-) -> Option<Vec<String>> {
+    args: &'a crate::fast::args::FastArgs<'a>,
+    _home: &'a str,
+) -> Option<Vec<&'a str>> {
     match tool_name {
         "write" | "edit" | "read" => {
             let p = args.file_path.as_deref()?;
-            let resolved = resolve_path(p, home)?;
-            Some(vec![resolved])
+            Some(vec![p])
         }
         "apply_patch" => {
             let input = args.input.as_deref()?;
-            let paths = patch_file_paths(input)?;
-            // JS patchFilePaths returns raw paths (including relative). The
-            // escalation check then runs isInsideHome/isOutsideHome on them,
-            // which return false for relative paths (resolvePath returns
-            // undefined). So we must NOT resolve here — pass the raw paths.
+            let paths = patch_file_paths_fast(input)?;
             Some(paths)
         }
         _ => None,

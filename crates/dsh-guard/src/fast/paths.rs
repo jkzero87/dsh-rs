@@ -11,7 +11,6 @@
 //! never allocates.
 
 use std::borrow::Cow;
-use std::path::Path;
 
 /// Normalize a path like `path.posix.normalize`, returning `Cow::Borrowed`
 /// when the input is already normal.
@@ -60,8 +59,11 @@ pub fn join_cow<'a>(base: &'a str, rest: &'a str) -> Cow<'a, str> {
 }
 
 /// Check if a resolved path is inside home (rules.js:173-177 `isInsideHome`).
+///
+/// Uses `strip_prefix` + a boundary check instead of `format!("{}/", home)` so
+/// the hot path never allocates the home prefix string.
 pub fn is_inside_home(resolved: &str, home: &str) -> bool {
-    resolved == home || resolved.starts_with(&format!("{}/", home))
+    resolved == home || resolved.strip_prefix(home).map_or(false, |rest| rest.starts_with('/'))
 }
 
 /// Check if a resolved path is outside home (rules.js:180-183 `isOutsideHome`).
