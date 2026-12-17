@@ -7,6 +7,7 @@
 | 3a dsh-guard (judge) | 65493/65493 cases identical (45276 real + 20000 adversarial + 217 edge; oracle = the real decideRequest in node); 35 ported unit tests pass | 1.16 s min of 3 (25.6 us/decision; 21.0 us net of a 0.21 s IO-only noop), 95.2 MiB (node) | 6.86 s min of 3 for 452760 decisions (15.1 us/decision), 79.8 MiB with the 37 MiB corpus resident, 8.4 MiB on a small corpus | Rust (1.4x faster per decision net of node IO; 6.4x on simple commands; lower peak RSS) |
 | 3b dsh-guard (WASM in the plugin) | 0 mismatches carried from 3a (69493 cases) | cold first verdict 3.12 ms median; 50.9 us/decision e2e on 200 real requests; 19.0 us/decision on the 45276-case corpus; 73.4 MiB after load | cold first verdict 25.8 ms median (compile 2.05 ms, instantiate 0.32 ms); 70.8 us/decision e2e; 37.3 us/decision corpus; 91.3 MiB after load | KEEP JS (WASM worse on every performance metric: +39% per decision, +22.7 ms cold, +18 MiB; wasm stays opt-in) |
 | 4 tool core (measurement study, no port yet) | 810 real sessions (60 d) + replay of logged calls | logged p50: read 11 ms, edit 11 ms, grep 166 ms, glob 216 ms; replay floors: read 0.02-0.11 ms, grep 4.52 ms, glob 45 ms | n/a (port not started) | Measurement only: plumbing adds 10.89-10.98 ms per read/edit and 161.48 ms (grep) / 171 ms (glob) over the floors; linux-scope containment is only 5-10 ms median of that |
+| 4b runner (dsh-runner) | 19/19 differential cases identical to the JS runner (diff.mjs; fd2 O_NONBLOCK cleared as a Node-runtime artefact) | JS runner: rg --version median 127.53 ms / p90 129.59 ms (30 runs), +126.10 ms over a direct rg launch | dsh-runner: rg --version median 2.10 ms / p90 2.34 ms, +0.67 ms over direct rg; 382,568 B glibc, 471,608 B musl static | Rust (60.7x faster median startup, 188x less added overhead; passes the oracle; wiring into dsh pending) |
 
 Piece 2 measured 2026-12-17 on scratch/sessions-snapshot (864 files, 159438
 lines), 3 runs each, /usr/bin/time -v; wall times are medians of 3 (min within
@@ -289,3 +290,60 @@ host-side plumbing (result handling, logging). Approval waits on
 escalated edits (median 3424 ms) dominate wall time when they fire, but that
 is human time. A Rust tool core has the step-B logged-minus-floor gaps as
 headroom to win.
+
+Piece 4b (Rust runner, measured 2026-12-17, node v24.24.0): step E put ~110 ms
+of the ~114 ms per-spawn chain in the JS runner process itself. Piece 4b
+replaces that process with a native launcher. crates/dsh-runner implements the
+launch-request contract (docs/runner-contract.md, mirroring runner-protocol.ts:
+read the cwd/env JSON once from the DSH_SUBPROCESS_RUNNER path, 0600, unlink;
+exec the target after `--`; clear O_NONBLOCK only on the pipeFds; the same
+startup-error codes and exit conventions as the JS runner).
+
+Correctness — differential matrix vs the JS oracle. scratch/runner4b/diff.mjs
+runs 19 cases through both runners — absolute, relative and bare-name exec;
+EACCES dir then good; EACCES only; missing program; program is a directory;
+no-shebang ENOEXEC fallback; missing cwd; missing request; extra key; bad JSON;
+missing delimiter; pipeFds nonblock cleared and kept; control fd7; env
+replacement; default PATH with no PATH env; bad locator — and compares exit
+code, signal, requestConsumed, stdout, stderr and the raw startup error.
+compare.mjs normalises volatile tokens (socket inode, /proc PID, `ls -l`
+timestamp, mkdtemp suffix) plus one runtime artefact: libuv sets O_NONBLOCK on
+the Node runner's stderr, so the probe shows flags 04002 on fd2 for the JS
+oracle and 02 for the Rust binary. That bit belongs to the Node runtime, not to
+runner behaviour, so it is cleared on fd2 in both outputs; fd1 is never
+normalised, so the clear-only-on-pipeFds rule is verified bit-for-bit. Result:
+19/19 cases match (scratch/runner4b/comparison.md, oracle.json vs rust.json).
+
+Performance — runner startup on the app's ripgrep. timing.mjs execs rg
+--version (ripgrep 15.0.0) through each runner, 30 runs, wall-clock from spawn
+to close (timing-results.json):
+
+| cell | median | p90 |
+|------|--------|-----|
+| JS runner + rg --version | 127.53 ms | 129.59 ms |
+| Rust runner + rg --version | 2.10 ms | 2.34 ms |
+| rg --version direct (baseline, no runner) | 1.43 ms | 1.53 ms |
+
+Over a direct rg launch the Rust runner adds 0.67 ms and the JS runner adds
+126.10 ms: a 60.7x median gap, 188x on added overhead. That is the ~110 ms
+step E attributed to the runner process, now measured away — the per-spawn
+launch chain drops from ~116 ms to ~2 ms before heavy payloads, matching step
+E's estimate. diff.mjs's per-case medians (10 runs) put the JS runner at
+40.6-54.5 ms and the Rust runner at 1.4-2.1 ms on the 11 cases that end before
+exec and 9.0-9.5 ms on the 8 cases whose target is the shell probe; per-case
+speedups are 23-31x and 5.5-6.0x respectively (comparison.md). diff.mjs reads
+the JS startup lower than the standalone loop and step E; the cause of the gap
+was not pinned down, but the Rust runner is ~2 ms under every measurement, so
+the verdict does not depend on which JS figure applies.
+
+Binary size (release: LTO fat, codegen-units 1, stripped): glibc
+(x86_64-unknown-linux-gnu) 382,568 bytes, dynamically linked; musl
+(x86_64-unknown-linux-musl) 471,608 bytes, statically linked. Both exec targets
+correctly (spot check: /bin/true exits 0, a missing program exits 127, matching
+the oracle's missing-program case).
+
+Verdict: the Rust runner replaces the JS runner. It matches the oracle on all
+19 differential cases and starts ~60x faster (2.10 ms vs 127.53 ms; 0.67 ms vs
+126.10 ms of added overhead over rg). Remaining work is integration: point
+dsh's subprocess service at dsh-runner instead of runner.js behind the same
+interface, with the JS runner as fallback.

@@ -1,0 +1,16 @@
+[package]
+name = "dsh-runner"
+version = "0.1.0"
+edition = "2024"
+description = "Linux subprocess runner for dsh-rs piece 4b (docs/runner-contract.md)"
+
+[dependencies]
+# preserve_order keeps JSON document order for request.env, which the runner
+# must preserve when building the target envp (indexmap is already in the
+# workspace lock graph).
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+libc = "0.2.191"
+
+[[bin]]
+name = "dsh-runner"
+path = "src/main.rs"
