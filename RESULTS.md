@@ -768,3 +768,23 @@ Findings:
 - A real task using grep, read and bash ran with 0 approval/request frames: under the sdk profile's workspace-write sandbox, in-sandbox tools need no approval.
 - Token usage arrives in every assistant/message event (`usage`: inputTokens, outputTokens, totalTokens, cacheReadTokens). Step 1: 9,009 input, no cache, 152 output. Step 2: 65 new input, 9,160 from cache, 68 output. Step 3: 847 new, 9,292 from cache, 1,767 output. Basalt's prompt cache works across steps: each step reads only what is new, and step 3's time went to writing.
 - The task itself found a real bug in dsh-drive: file_uri left `:` `@` `!` `$` `&` `'` `(` `)` `*` `+` `,` `;` `=` unescaped, while Python's as_uri escapes every byte except ASCII letters, digits and `_.-~/`. Fixed, with tests against Python's outputs.
+
+## Piece 6 — Model client: Basalt stream parser and live client (2026-12-17)
+
+Oracle: tools/llm_record_proxy.py sat between dsh and Basalt and saved every request body and every streamed response byte for byte (3 model steps of one real task). crates/dsh-llm turns each raw SSE stream into the assistant message dsh recorded for that step.
+
+| Check | Result |
+|---|---|
+| Replay of the 3 recorded streams vs dsh's assistant/message events (content blocks, stopReason, usage) | 3/3 identical |
+| Same streams fed in 1, 2, 7, 64 and 4096-byte pieces | identical to the whole-stream parse |
+| dsh-llm-call: a recorded dsh request sent to Basalt with std only (TcpStream), read-until-EOF (Basalt answers HTTP/1.0) | same stopReason, block types and tool name as dsh's step; tool arguments valid JSON |
+| dsh-llm-call through the record proxy (Transfer-Encoding: chunked) | same shape; chunked decoder exercised live |
+
+Design lessons:
+- The first version was a literal port: every delta rebuilt the whole accumulated text (format!/clone), so work grew with the square of the response length. The Rust-shaped version keeps an enum of blocks, appends with push_str and builds serde_json values once, at the end.
+- Two smaller ones found in review: feed() re-searched the buffered partial line from its start on every call (quadratic for tiny pieces), and copied each line only to end a borrow. Fixed by remembering how far the buffer was searched and by taking the buffer out of the struct while processing lines.
+
+Findings about the model server:
+- Usage mapping verified on all 3 steps: inputTokens = prompt_tokens - cached_tokens, outputTokens = completion_tokens, totalTokens = prompt_tokens + completion_tokens, cacheReadTokens = cached_tokens when positive.
+- Basalt adds a timings chunk per request. Step 1: decode 194.6 tok/s, prefill 2,936 tok/s, 87 of 111 drafted tokens accepted.
+- A request with no prompt-cache hit pays the whole prefill. Step 1 of every new dsh session read 9,009 tokens with 0 cached (about 3.1 s of its 3.7 s). The same step-2 request replayed without dsh's session routing got 0 cached and took 4.1 s, against 0.6 s inside dsh's session. Open question: whether dsh's system prompt changes between sessions and so prevents Basalt from reusing it.

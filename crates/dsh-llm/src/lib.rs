@@ -64,6 +64,9 @@ enum Block {
 pub struct StreamParser {
     /// Bytes of the current, possibly incomplete line.
     line: Vec<u8>,
+    /// Bytes of `line` already searched for `'\n'`; the search resumes here
+    /// so buffered partial lines are not re-scanned on every feed.
+    scanned: usize,
     /// True once `data: [DONE]` was seen; later bytes are ignored.
     done: bool,
     /// Content blocks in the order they first appeared.
@@ -87,6 +90,7 @@ impl StreamParser {
     pub fn new() -> Self {
         StreamParser {
             line: Vec::new(),
+            scanned: 0,
             done: false,
             blocks: Vec::new(),
             text_positions: BTreeMap::new(),
@@ -102,23 +106,33 @@ impl StreamParser {
             return Ok(());
         }
         self.line.extend_from_slice(bytes);
+        // Take the buffer out of the struct so complete lines can be
+        // processed as slices of it, without copying each line out.
+        let mut buf = std::mem::take(&mut self.line);
+        // Only scan the bytes added since the last feed: `scanned`
+        // remembers how far the buffered partial line was searched.
+        let mut scan = self.scanned;
         let mut start = 0;
-        while let Some(offset) = self.line[start..].iter().position(|&b| b == b'\n') {
-            let end = start + offset;
-            // Copy the complete line out so the buffer borrow ends here.
-            let mut line = self.line[start..end].to_vec();
-            if line.ends_with(b"\r") {
-                line.pop();
-            }
-            self.process_line(&line)?;
+        while let Some(offset) = buf[scan..].iter().position(|&b| b == b'\n') {
+            let newline = scan + offset;
+            let end = if buf[..newline].ends_with(b"\r") {
+                newline - 1
+            } else {
+                newline
+            };
+            self.process_line(&buf[start..end])?;
             if self.done {
                 // "data: [DONE]" ends the stream; later bytes are ignored.
-                self.line.clear();
                 return Ok(());
             }
-            start = end + 1;
+            start = newline + 1;
+            scan = start;
         }
-        self.line.drain(..start);
+        // Drop the consumed prefix (keeping the allocation); the partial
+        // line that remains has been searched up to its end.
+        buf.drain(..start);
+        self.scanned = buf.len();
+        self.line = buf;
         Ok(())
     }
 
