@@ -72,18 +72,18 @@ fn patch_text(base_url: &str) -> String {
     )
 }
 
-/// PATCH with `base_url` rewritten plus one row appended: an
-/// `@deepseek-ai/dsh-agent-preset` declaration for the main agent's preset
-/// (`id: main`) whose `toolFilter.allow` keeps only the comma-separated
-/// `tools` names. Same YAML style as the existing PATCH rows.
-fn patch_text_with_tools(base_url: &str, tools: &str) -> String {
-    let names: Vec<&str> = tools.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-    let allow = names.join(", ");
-    format!(
-        "{}- insert:\n    - id: agent-preset-main\n      name: '@deepseek-ai/dsh-agent-preset'\n      config:\n        id: main\n        plugins: []\n        toolFilter:\n          allow: [ {} ]\n",
-        patch_text(base_url),
-        allow
-    )
+/// PATCH with `base_url` rewritten plus one patch operation appended per
+/// comma-separated row id: `- id: <row>` with `disabled: true`. That is the
+/// shape a bundle patch uses to disable an existing row of another bundle
+/// (e.g. web-app's `- id: workflow-ptc` / `disabled: true`). Same YAML style
+/// as the existing PATCH rows.
+fn patch_text_with_disabled_rows(base_url: &str, rows: &str) -> String {
+    let ids: Vec<&str> = rows.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let mut out = patch_text(base_url);
+    for id in ids {
+        out.push_str(&format!("- id: {id}\n  disabled: true\n"));
+    }
+    out
 }
 
 fn main() {
@@ -217,7 +217,7 @@ struct Args {
     home: PathBuf,
     timeout: i64,
     base_url: String,
-    tools: Option<String>,
+    disable_rows: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -229,7 +229,7 @@ fn parse_args() -> Result<Args, String> {
         home: repo.join("scratch").join("sdk-home"),
         timeout: 600,
         base_url: "http://127.0.0.1:8094/v1".to_string(),
-        tools: None,
+        disable_rows: None,
     };
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mut i = 0;
@@ -260,11 +260,11 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| format!("argument --timeout: invalid int value: '{value}'"))?;
             }
             "--base-url" => args.base_url = value,
-            "--tools" => {
+            "--disable-rows" => {
                 if value.trim().is_empty() {
-                    return Err("argument --tools: expected a non-empty comma-separated tool list".to_string());
+                    return Err("argument --disable-rows: expected a non-empty comma-separated row id list".to_string());
                 }
-                args.tools = Some(value);
+                args.disable_rows = Some(value);
             }
             other => return Err(format!("unrecognized arguments: {other}")),
         }
@@ -591,8 +591,8 @@ fn run() -> i32 {
         return 1;
     }
     let patch_path = args.home.join("probe-basalt.patch.yml");
-    let patch = match &args.tools {
-        Some(tools) => patch_text_with_tools(&args.base_url, tools),
+    let patch = match &args.disable_rows {
+        Some(rows) => patch_text_with_disabled_rows(&args.base_url, rows),
         None => patch_text(&args.base_url),
     };
     if let Err(e) = std::fs::write(&patch_path, &patch) {
@@ -808,20 +808,20 @@ mod tests {
     }
 
     #[test]
-    fn patch_with_tools_adds_tool_filter() {
-        let out = super::patch_text_with_tools("http://127.0.0.1:8095/v1", "read,edit,grep,glob,bash");
+    fn patch_with_disable_rows_marks_rows_disabled() {
+        let out = super::patch_text_with_disabled_rows("http://127.0.0.1:8095/v1", "tool-todo, tool-skill,tool-web");
         // The base rewrite is kept.
         assert!(out.contains("        baseURL: http://127.0.0.1:8095/v1\n"), "{out}");
-        // One preset row is added, in the same style as the existing PATCH rows.
+        // One disable operation per row id, in the bundle-patch style.
         assert!(out.ends_with(
-            "- insert:\n    - id: agent-preset-main\n      name: '@deepseek-ai/dsh-agent-preset'\n      config:\n        id: main\n        plugins: []\n        toolFilter:\n          allow: [ read, edit, grep, glob, bash ]\n"
+            "- id: tool-todo\n  disabled: true\n- id: tool-skill\n  disabled: true\n- id: tool-web\n  disabled: true\n"
         ), "{out}");
-        // Without tools the PATCH stays byte-identical: the tools patch is the
-        // default patch plus exactly the added row.
+        // Without disable-rows the PATCH stays byte-identical: the disable
+        // patch is the default patch plus exactly the appended operations.
         let base = super::patch_text("http://127.0.0.1:8095/v1");
-        assert!(!base.contains("toolFilter"), "{base}");
+        assert!(!base.contains("disabled"), "{base}");
         assert!(out.starts_with(&base), "{out}");
         assert_eq!(out.strip_prefix(&base).unwrap(),
-            "- insert:\n    - id: agent-preset-main\n      name: '@deepseek-ai/dsh-agent-preset'\n      config:\n        id: main\n        plugins: []\n        toolFilter:\n          allow: [ read, edit, grep, glob, bash ]\n");
+            "- id: tool-todo\n  disabled: true\n- id: tool-skill\n  disabled: true\n- id: tool-web\n  disabled: true\n");
     }
 }
