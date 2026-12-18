@@ -63,6 +63,15 @@ const PATCH: &str = r#"- id: llm-pi-ai
     reasoningEffort: high
 "#;
 
+/// PATCH with the provider line "        baseURL: http://127.0.0.1:8094/v1"
+/// rewritten to point at `base_url`. The PATCH constant itself is untouched.
+fn patch_text(base_url: &str) -> String {
+    PATCH.replace(
+        "        baseURL: http://127.0.0.1:8094/v1\n",
+        &format!("        baseURL: {base_url}\n"),
+    )
+}
+
 fn main() {
     std::process::exit(run());
 }
@@ -193,6 +202,7 @@ struct Args {
     out: PathBuf,
     home: PathBuf,
     timeout: i64,
+    base_url: String,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -203,6 +213,7 @@ fn parse_args() -> Result<Args, String> {
         out: repo.join("scratch").join("sdk-drive-frames.jsonl"),
         home: repo.join("scratch").join("sdk-home"),
         timeout: 600,
+        base_url: "http://127.0.0.1:8094/v1".to_string(),
     };
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mut i = 0;
@@ -232,6 +243,7 @@ fn parse_args() -> Result<Args, String> {
                     .parse::<i64>()
                     .map_err(|_| format!("argument --timeout: invalid int value: '{value}'"))?;
             }
+            "--base-url" => args.base_url = value,
             other => return Err(format!("unrecognized arguments: {other}")),
         }
         i += 1;
@@ -557,7 +569,7 @@ fn run() -> i32 {
         return 1;
     }
     let patch_path = args.home.join("probe-basalt.patch.yml");
-    if let Err(e) = std::fs::write(&patch_path, PATCH) {
+    if let Err(e) = std::fs::write(&patch_path, patch_text(&args.base_url)) {
         eprintln!("ERROR: cannot write {}: {e}", patch_path.display());
         return 1;
     }
@@ -759,5 +771,13 @@ mod tests {
         for (path, expected) in cases {
             assert_eq!(file_uri(Path::new(path)), expected, "path {path}");
         }
+    }
+
+    #[test]
+    fn patch_with_default_base_url_is_unchanged() {
+        assert_eq!(super::patch_text("http://127.0.0.1:8094/v1"), super::PATCH);
+        let custom = super::patch_text("http://127.0.0.1:8095/v1");
+        assert!(custom.contains("        baseURL: http://127.0.0.1:8095/v1\n"));
+        assert_eq!(custom.matches("baseURL:").count(), 1);
     }
 }
