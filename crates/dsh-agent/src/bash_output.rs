@@ -66,7 +66,7 @@ pub fn render_bash(r: &BashResult) -> String {
 
     // a/b. stdout text first; stderr only behind its marker when not empty.
     push_stream(&mut out, &r.stdout);
-    if !r.stderr.text.is_empty() {
+    if !r.stderr.text.is_empty() || r.stderr.truncated {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }

@@ -804,3 +804,38 @@ Design lesson: the first version passed the environment as bwrap --setenv argume
 | "sleep 300 & echo started" | returned in 19 ms with "started"; the background sleep dies with the sandbox (bwrap is PID 1 of the namespace) |
 | Whole dsh-exec call running "true", 20 runs | median 22.0 ms, p90 27.0 ms (dsh's bash tool: 74.9 ms p50 execute window; boundaries are not identical: dsh adds Node, plugins and output collection) |
 | Leftover scope units after the checks | none |
+
+## Piece 8 step 5 — bash and read result formatting (2026-12-18)
+
+Ported dsh's two result formatters to Rust (`crates/dsh-agent/src/bash_output.rs` `render_bash`, `crates/dsh-agent/src/read_output.rs` `render_read`) and diffed them against dsh's own code: the oracle imports the real `packages/fs/tool-fs/src/read-render.ts` (`buildWindow`+`formatReadOutput`) and `packages/shell/tool-bash/src/render.ts` (`renderResult`). Node imported the `.ts` files directly; no tsx fallback was needed. 8296 cases: 2296 real files + 3000 adversarial + 3000 bash.
+
+| Group | Cases | Differences before the fix | Differences after the fix |
+|---|---|---|---|
+| real | 2296 | 0 | 0 |
+| adversarial | 3000 | 0 | 0 |
+| bash | 3000 | 238 | 0 |
+
+The 238 bash differences before the fix were one bug: dsh prints the `[stderr]` section when stderr has text **or** was truncated, but `render_bash` checked only the text, so a truncated empty stderr dropped the whole section. Fixed by adding `|| r.stderr.truncated` to the condition. Test-first: `bash_truncated_stderr_without_text` failed with the bug present (18 passed; 1 failed) and passed after the fix (19 passed).
+
+Second change (no behavior change): `render_read` reserved `text.len() + 256` for the output String — the whole file — while the window holds at most `MAX_BYTES` of text plus a short "{n}: " prefix per line. It now reserves `rest.len().min(MAX_BYTES) + limit.min(total) * 8 + real_path.len() + 256`.
+
+Bench, 3 alternating runs, `bench` over the 2296 real cases; µs/read; peak RSS and wall from /usr/bin/time:
+
+| Side | Run | first µs/read | warm median µs/read | peak RSS KiB | wall s |
+|---|---|---|---|---|---|
+| dsh (node) | 1 | 68.97 | 53.03 | 313372 | 1.81 |
+| dsh (node) | 2 | 63.01 | 52.44 | 312500 | 1.76 |
+| dsh (node) | 3 | 59.55 | 51.55 | 310820 | 1.73 |
+| dsh median | — | 63.01 | 52.44 | 312500 | — |
+| Rust | 1 | 5.43 | 6.04 | 165944 | 0.36 |
+| Rust | 2 | 5.92 | 5.96 | 165692 | 0.37 |
+| Rust | 3 | 5.74 | 5.74 | 165796 | 0.35 |
+| Rust median | — | 5.74 | 5.96 | 165796 | — |
+
+Decision (rule fixed before seeing the numbers): keep Rust — its median of the 3 runs is better than dsh on first round (5.74 vs 63.01 µs/read), warm median (5.96 vs 52.44 µs/read) and peak RSS (165796 vs 312500 KiB).
+
+Notes:
+- The 18 hand-written tests passed with the bug present; the comparison against dsh's code found it.
+- The measurement covers UTF-8 decoding plus formatting, in memory, with no disk access. Peak RSS includes the loaded files on both sides.
+- It is microseconds against a model step of about 0.8 s: a correct building block, not a speedup the user can feel.
+- A cut emoji becomes U+FFFD in Rust; dsh keeps half of it. The comparison normalizes dsh's side (`.toWellFormed()`).

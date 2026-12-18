@@ -260,6 +260,29 @@ fn bash_truncated_stdout() {
 }
 
 #[test]
+fn bash_truncated_stderr_without_text() {
+    // dsh prints the stderr section when stderr has text OR was truncated.
+    // Here stderr is empty but truncated, so the marker and the truncation
+    // note must still appear.
+    let result = BashResult {
+        stdout: empty_stream(),
+        stderr: Stream {
+            text: "",
+            truncated: true,
+            spill_path: Some("/tmp/spill.txt"),
+        },
+        exit: Exit::Code(1),
+        timed_out_ms: None,
+        stopped: None,
+    };
+    assert_same(
+        "[stderr]\n[output truncated; full output: /tmp/spill.txt]\n[exit code: 1]",
+        &render_bash(&result),
+        "truncated stderr without text",
+    );
+}
+
+#[test]
 fn read_empty_file() {
     let rendered = render_read("/p", "/p", "", None, None).expect("empty file reads");
     assert_same(

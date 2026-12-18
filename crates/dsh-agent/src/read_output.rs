@@ -142,7 +142,10 @@ pub fn render_read(
         + memchr_iter(b'\n', rest.as_bytes()).count()
         + usize::from(!rest.is_empty() && !rest.ends_with('\n'));
 
-    let mut out = String::with_capacity(text.len() + 256);
+    // Reserve for the output, not for the file: the window holds at most
+    // MAX_BYTES of text plus a short "{n}: " prefix per line.
+    let window = rest.len().min(MAX_BYTES) + limit.min(total) * 8;
+    let mut out = String::with_capacity(window + real_path.len() + 256);
     out.push_str("<path>");
     out.push_str(real_path);
     out.push_str("</path>\n<type>file</type>\n<content>\n");
