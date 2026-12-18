@@ -16,10 +16,13 @@
 //!
 //! Linux only: the scope, `bwrap` and the user manager are Linux facilities.
 
-use std::io::Read;
+use std::fs;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Everything needed to run one command inside the sandbox.
@@ -127,8 +130,10 @@ pub struct ExecResult {
     pub exit_code: Option<i32>,
     /// Terminating signal, or `None` when it exited normally.
     pub signal: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
+    /// Captured stdout, bounded by [`Captured`].
+    pub stdout: Captured,
+    /// Captured stderr, bounded by [`Captured`].
+    pub stderr: Captured,
     /// True when the timeout fired and the scope was killed.
     pub timed_out: bool,
 }
@@ -173,15 +178,149 @@ fn kill_scope(unit: &str, signal: &str) {
     }
 }
 
-fn spawn_reader<T>(mut stream: T) -> mpsc::Receiver<Result<Vec<u8>, String>>
+/// The in-memory cap for one output stream: the last KEEP bytes are kept,
+/// and a stream longer than that is truncated.
+const KEEP: usize = 64_000;
+/// How much the reader reads at a time.
+const CHUNK: usize = 64 * 1024;
+/// Beyond this total, the spill file is deleted and the stream stays
+/// truncated with no spill path.
+const SPILL_MAX: u64 = 64 * 1024 * 1024;
+
+/// One captured output stream: `text` holds the kept bytes (the last KEEP
+/// bytes of the stream), `truncated` says the stream was longer than KEEP,
+/// and `spill_path` is the file holding the full output when one could be
+/// written.
+pub struct Captured {
+    pub text: String,
+    pub truncated: bool,
+    pub spill_path: Option<PathBuf>,
+}
+
+/// The spill directory: one per process under `std::env::temp_dir()`,
+/// mode 0700.
+fn spill_dir() -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("dsh-rs-exec-spill-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        dir
+    })
+    .clone()
+}
+
+/// Open a new spill file with `create_new` and mode 0600 in the per-process
+/// spill directory.
+fn open_spill_file() -> std::io::Result<(fs::File, PathBuf)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = format!(
+        "spill-{}-{}.log",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let path = spill_dir().join(name);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    Ok((file, path))
+}
+
+/// Delete the spill file and forget it: the stream stays truncated with no
+/// spill path.
+fn end_spill(file: &mut Option<fs::File>, spill_path: &mut Option<PathBuf>) {
+    if let Some(path) = spill_path.take() {
+        let _ = fs::remove_file(&path);
+    }
+    *file = None;
+}
+
+/// Read one pipe to the end and capture it: the last KEEP bytes stay in
+/// memory, the full output is spilled to a file once the total first passes
+/// KEEP (and up to SPILL_MAX), and any file error ends the spill without
+/// ever stopping the drain.
+fn spawn_reader<T>(mut stream: T) -> mpsc::Receiver<Result<Captured, String>>
 where
     T: Read + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stream.read_to_end(&mut bytes).map_err(|error| error.to_string());
-        let _ = tx.send(result.map(|_| bytes));
+        let mut keep: Vec<u8> = Vec::new();
+        let mut prefix: Vec<u8> = Vec::new();
+        let mut total: u64 = 0;
+        let mut file: Option<fs::File> = None;
+        let mut spill_path: Option<PathBuf> = None;
+        let mut spill_dead = false;
+        let mut buf = vec![0u8; CHUNK];
+        let result = loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    let data = &buf[..n];
+                    total += n as u64;
+                    keep.extend_from_slice(data);
+                    if keep.len() > 2 * KEEP {
+                        let excess = keep.len() - KEEP;
+                        keep.drain(..excess);
+                    }
+                    if spill_dead {
+                        continue;
+                    }
+                    if file.is_none() {
+                        // Before the spill opens, keep everything read so the
+                        // spill file can hold the full output from the start.
+                        prefix.extend_from_slice(data);
+                    }
+                    if file.is_some() {
+                        // Spilling already: write the chunk unless the cap passed.
+                        let failed = total > SPILL_MAX
+                            || file.as_mut().expect("checked above").write_all(data).is_err();
+                        if failed {
+                            end_spill(&mut file, &mut spill_path);
+                            spill_dead = true;
+                        }
+                    } else if total > SPILL_MAX {
+                        spill_dead = true;
+                    } else if total > KEEP as u64 {
+                        // First time over the cap: open the file and write
+                        // everything read so far (prefix includes this chunk).
+                        match open_spill_file() {
+                            Ok((mut opened, path)) => {
+                                match opened.write_all(&prefix) {
+                                    Ok(()) => {
+                                        spill_path = Some(path);
+                                        file = Some(opened);
+                                    }
+                                    Err(_) => {
+                                        let _ = fs::remove_file(&path);
+                                        spill_dead = true;
+                                    }
+                                }
+                            }
+                            Err(_) => spill_dead = true,
+                        }
+                        prefix.clear();
+                    }
+                }
+                Err(error) => break Err(error.to_string()),
+            }
+        };
+        match result {
+            Ok(()) => {
+                let _ = tx.send(Ok(Captured {
+                    text: String::from_utf8_lossy(&keep).into_owned(),
+                    truncated: total > KEEP as u64,
+                    spill_path,
+                }));
+            }
+            Err(error) => {
+                let _ = tx.send(Err(error));
+            }
+        }
     });
     rx
 }
@@ -275,12 +414,12 @@ pub fn run(spec: &ExecSpec) -> Result<ExecResult, String> {
     };
 
     let stdout = match stdout_rx.recv() {
-        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(Ok(captured)) => captured,
         Ok(Err(error)) => return Err(format!("stdout reader: {error}")),
         Err(error) => return Err(format!("stdout reader: {error}")),
     };
     let stderr = match stderr_rx.recv() {
-        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(Ok(captured)) => captured,
         Ok(Err(error)) => return Err(format!("stderr reader: {error}")),
         Err(error) => return Err(format!("stderr reader: {error}")),
     };

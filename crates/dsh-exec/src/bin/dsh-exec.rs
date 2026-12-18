@@ -76,8 +76,8 @@ fn main_inner() -> Result<ExitCode, String> {
                 serde_json::json!({
                     "exit_code": result.exit_code,
                     "signal": result.signal,
-                    "stdout": result.stdout,
-                    "stderr": result.stderr,
+                    "stdout": result.stdout.text,
+                    "stderr": result.stderr.text,
                     "timed_out": result.timed_out,
                 })
             );

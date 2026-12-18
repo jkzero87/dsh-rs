@@ -865,3 +865,15 @@ Notes:
 - The model replies and the tool results are recorded. No live model and no real tool ran in this step.
 - Node's number is JSON.stringify only, a lower bound for dsh.
 - It is milliseconds per session against about 0.8 s per model step: the gain is that the cost stops growing with the square of the conversation, not a speedup the user can feel.
+
+## Piece 8 step 7 — real read and bash tools (2026-12-18)
+
+The agent's real tools (`crates/dsh-agent/src/local_tools.rs`): `read` resolves a path against the working directory, classifies failures for the model (not found, permission denied, not a regular file, binary file, invalid UTF-8 text), drops a leading BOM and renders with `render_read`; `bash` validates command, description, timeoutMs (default 120000 ms, max 600000), rejects run_in_background and sandbox_permissions as not available yet, resolves workdir against cwd and runs in dsh's sandbox via `dsh_exec::run`, rendered with `render_bash`. Any failure is the text "Error: {message}".
+
+Bounded output in dsh-exec: `ExecResult.stdout` and `ExecResult.stderr` are now `Captured { text, truncated, spill_path }`. The reader keeps the last 64000 bytes in memory (trimmed at twice that), and once the total first passes 64000 the full output is spilled to a 0600 file in a per-process 0700 directory under temp_dir(); over 64 MiB or on any file error the file is deleted and the stream stays truncated without a spill path. The pipe is always drained. `dsh-exec` prints `result.stdout.text`, so its JSON does not change.
+
+Tests: local_tools 3 passed + 3 ignored live tests passed with `-- --ignored` (they need the systemd user manager and bwrap; run with wider sandbox access, the sandbox blocks the user bus); dsh-exec 4 passed; dsh-agent + dsh-exec + dsh-llm together: 45 passed, 0 failed, 3 ignored. Clippy clean with `-D warnings`.
+
+Known gaps: no background jobs (dsh moves a timed-out command to the background, this kills it with the scope), no approvals, no sandbox-denied marker.
+
+No benchmark was run here: the real measurement is the same task on dsh and on dsh-rs.

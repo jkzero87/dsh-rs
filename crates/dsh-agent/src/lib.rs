@@ -11,6 +11,7 @@
 pub mod agent_loop;
 pub mod bash_output;
 pub mod conversation;
+pub mod local_tools;
 pub mod read_output;
 
 /// The parts of a request head that stay fixed within a conversation.

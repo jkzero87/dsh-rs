@@ -5,6 +5,7 @@ edition = "2024"
 description = "Builds dsh's first model request byte for byte (piece 8 step 3)"
 
 [dependencies]
+dsh-exec = { path = "../dsh-exec" }
 dsh-llm = { path = "../dsh-llm" }
 memchr = "2"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
