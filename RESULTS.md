@@ -1251,6 +1251,86 @@ mid-call interrupt, reported in step 12); `session.status` carries only
 `idle` and `running`; the event envelope is the session-log event object
 unchanged.
 
+## Piece 8 step 14 — runtime context and AGENTS.md from the real system (2026-12-18)
+
+The opening conversation stopped reading the recorded fixture. What message
+2 of the fixture carried is now built from the machine at open time: the
+working directory (JSON-quoted), the workspace-write policy sentence naming
+the session workspace (the same directory), and the ask approval sentence —
+nothing else, matching the recording exactly (the recorded message carries
+no platform, shell, git or date values, and dsh's "additional writable
+directories" line was empty in the recording, so dsh-rs does not emit it).
+The body is escaped against a literal closing tag and framed as
+`<system-reminder>` exactly as before; `live::runtime_context` returns the
+text and no longer returns a Result.
+
+`crates/dsh-agent/src/instructions.rs` ports dsh's agent-instructions
+package (packages/core/instructions): at open, the loader probes the
+user-global homes (`$DSH_HOME` else `~/.dsh`, and `$DSH_AGENTS_HOME` else
+`~/.agents`) and the project chain. The project root is the first ancestor
+holding a `.git` marker (directory or file), else the cwd; the chain runs
+root → cwd, base names first (`AGENTS.md`, `CLAUDE.md`) then local names
+(`AGENTS.local.md`, `CLAUDE.local.md`), and user-global files come before
+the project chain. A file over the 1 MiB per-file cap is ignored before
+reading (probe is `fs::metadata`, size only); a non-NotFound probe error
+propagates, as dsh's does. The rendered text is capped at 65536 bytes:
+full text first, then the broadest files omitted one by one, then the most
+specific file truncated to fit by binary search on a code point boundary,
+then the compact intro, then a frameless marker fallback. The marker reads
+`Workspace instruction budget N bytes: omitted X; truncated Y from X to Y
+bytes`, the intro and the section heading (`Instructions from: {display}`)
+are dsh's exact strings, and a user-global file displays as
+`$DSH_HOME/AGENTS.md` (or `~/.dsh/AGENTS.md` when the default home is
+used). Identical trimmed content in the same group loads once.
+
+`opening_conversation` now returns the opening texts and the conversation:
+task, then the instructions message when any file loaded, then the runtime
+context, then the time line — the order of dsh's snapshot oracle (task,
+agent-instructions, runtime-context). The fixture is test-only now: the
+`include_str!` of it is gone from src, and no source path keeps a recorded
+value.
+
+Tests (crates/dsh-agent/tests/instructions.rs, 5): the rendered runtime
+context reproduces fixture message 2 byte for byte with the recording's own
+directory injected (extracted from the fixture, not hardcoded); a git repo
+loads the root file from a subdirectory while a plain folder loads only the
+cwd file; cwd and parent files both load broadest-first; with no file
+anywhere the opening is exactly the three pre-feature messages and the
+request is byte-identical to one built without the feature (the test pins
+`DSH_HOME`/`DSH_AGENTS_HOME` to an empty dir, as the dsh snapshot harness
+does); over-cap files are ignored, at-cap and over-budget files are
+truncated with dsh's marker wording, two over-budget files omit-and-truncate
+in one marker, and a multi-byte file is never cut mid-character. The serve
+tests pin `DSH_HOME`/`DSH_AGENTS_HOME` to one empty dir before spawning, so
+their event sequences never depend on the machine's real `~/.dsh`.
+`cargo test --workspace`: 196 passed, 0 failed, 3 ignored (the pre-existing
+systemd ones); clippy clean with 0 warnings on all targets.
+
+Live check (`dsh-rs exec --cwd ~/local-llm-lab`, read-only task asking what
+the repo is for, which branch, and which project rules were given): exit 0
+in 3 steps, 18831 prompt tokens; the answer quoted the base `$DSH_HOME`
+rules (never push/commit without an ask, temp files in scratch/, cite only
+opened URLs) and the project AGENTS.md rules (manos venv for pytest,
+`grep -rn` instead of rg, the two known bwrap test failures). `git status
+-sb` in ~/local-llm-lab identical before and after (`## main...origin/main`
+plus the one untracked note file).
+
+Divergences from dsh, reported as asked:
+
+1. No additional writable roots in the runtime context: dsh can list
+   sandbox extras (on Windows); the recording carried none and dsh-rs emits
+   the fixed workspace-write sentence only.
+2. No subagent identity section: dsh-rs has no subagents.
+3. No sandbox or approval switching mid-session: the context is built once
+   at open from the effective mode; dsh re-renders it when the mode changes.
+4. Dedup compares trimmed content directly instead of hashing (SHA-1) it:
+   same result at these file sizes, one fewer dependency surface.
+5. No mid-session instruction reload: instructions load once at open; dsh
+   watches the files and can re-inject them.
+6. The serve tests need the home pinning above: dsh's snapshot harness pins
+   the same variables for the same reason; without it the event sequences
+   depend on `~/.dsh/AGENTS.md` existing on the machine.
+
 ## Piece 10 pre-test: GPUI (2026-12-18)
 
 Short test to decide the piece 10 desktop toolkit: does GPUI + GPUI Kit work

@@ -203,6 +203,30 @@ fn workspace(name: &str) -> PathBuf {
     dir.canonicalize().expect("real path")
 }
 
+/// The instruction loader reads the user-global AGENTS.md from the harness
+/// home (`$DSH_HOME` or `~/.dsh`) and the shared agents root. Pin both to
+/// one empty directory before any server starts, so the tests' event
+/// sequences never depend on the machine's real home files — the dsh
+/// snapshot harness pins the same environment for the same reason.
+fn pin_empty_instructions_home() {
+    use std::sync::OnceLock;
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let home = HOME.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("instructions-empty-home");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("empty instructions home");
+        dir
+    });
+    // Every test pins the same value, so a concurrent read sees either the
+    // pinned home or nothing yet set, never a half-state.
+    unsafe {
+        std::env::set_var("DSH_HOME", home);
+        std::env::set_var("DSH_AGENTS_HOME", home);
+    }
+}
+
 /// A unique /tmp path: outside $HOME, so the judge defers the ask.
 fn tmp_target(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -300,6 +324,7 @@ impl Server {
 /// script hands out one turn per prompt; the sessions land under
 /// `sessions_root`.
 fn spawn_server(script: Vec<Turn>, sessions_root: PathBuf) -> Server {
+    pin_empty_instructions_home();
     let (client_end, server_in) = Chan::pair();
     let (server_out, client_read_end) = Chan::pair();
 

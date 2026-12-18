@@ -1,8 +1,9 @@
 //! The live-run parts shared by `dsh-rs exec` and `dsh-rs serve` (piece 8
-//! step 13): the three opening user messages, the model and tool wrappers
-//! with their step state and totals, and the Bogota clock. `exec` builds one
-//! run in the process; `serve` builds one per prompt, per session. Neither
-//! entry point copies the other's code.
+//! step 13): the opening user messages (the task, the workspace instructions
+//! baseline when any file loads, the runtime context, the time line), the
+//! model and tool wrappers with their step state and totals, and the Bogota
+//! clock. `exec` builds one run in the process; `serve` builds one per
+//! prompt, per session. Neither entry point copies the other's code.
 //!
 //! The wrappers carry an interrupt flag (`Arc<AtomicBool>`): `exec` passes a
 //! flag that is never set; `serve` sets it when stdin closes, and then the
@@ -20,6 +21,8 @@ use dsh_llm::Turn;
 
 use crate::agent_loop::{Model, ToolOutcome, Tools};
 use crate::conversation::Conversation;
+use crate::escalation;
+use crate::instructions;
 use crate::local_tools::LocalTools;
 use crate::{Message, RequestHead, ToolCall, time_line};
 
@@ -31,11 +34,6 @@ pub const DEFAULT_MAX_STEPS: u32 = 50;
 /// The reasoning effort both entry points default to (initialize may
 /// override it for a serve session).
 pub const DEFAULT_EFFORT: &str = "low";
-
-/// The recorded request the runtime-context text is taken from (message 2).
-const FIXTURE_REQUEST: &str = include_str!("../tests/fixtures/minimal-001-request.json");
-/// The working directory baked into that recording; only this is replaced.
-const FIXTURE_DIR: &str = "/home/jkzero/dsh-rs";
 
 /// What one step cost: the model call and the tools it ran.
 #[derive(Default)]
@@ -211,9 +209,11 @@ pub fn log_step(step: u32, shared: &Rc<RefCell<StepState>>) {
     }
 }
 
-/// The opening conversation of a new session: dsh's three user messages
-/// (task, runtime context, time line) after the developer one. Returns the
-/// conversation and the three messages as text, which is what the session
+/// The opening conversation of a new session: dsh's user messages after the
+/// developer one — the task, then the workspace instructions baseline when
+/// any AGENTS.md-class file loads (dsh folds it right after the claimed
+/// batch), then the runtime context, then the time line. Returns the
+/// conversation and the opening messages as text, which is what the session
 /// log records as `user/message` at the first step. `exec` calls this once
 /// for its task; `serve` calls it for the first prompt of every session.
 pub fn opening_conversation(
@@ -221,29 +221,94 @@ pub fn opening_conversation(
     cwd: &Path,
     task: &str,
 ) -> Result<(Conversation, Vec<String>), String> {
-    let context = runtime_context(cwd)?;
+    let context = runtime_context(cwd);
     let (year, month, day, hour, minute, second) = bogota_now_civil();
     // Colombia does not observe daylight saving: the offset is -05:00 all
     // year, so the local time is the UTC time minus 5 hours.
     let timestamp =
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}-05:00");
     let timeline_text = time_line(1, 1, &timestamp, "America/Bogota");
+    let instructions_text = instructions::load_baseline(cwd)?;
     let mut conversation = Conversation::new(head);
     conversation.push(&Message::User(task.to_string()));
+    let mut opening = vec![task.to_string()];
+    if let Some(text) = instructions_text {
+        conversation.push(&Message::User(text.clone()));
+        opening.push(text);
+    }
     conversation.push(&Message::User(context.clone()));
     conversation.push(&Message::User(timeline_text.clone()));
-    Ok((conversation, vec![task.to_string(), context, timeline_text]))
+    opening.push(context);
+    opening.push(timeline_text);
+    Ok((conversation, opening))
 }
 
-/// The runtime context of the recording (message 2 of the fixture request),
-/// with only the working directory replaced by `cwd`.
-pub fn runtime_context(cwd: &Path) -> Result<String, String> {
-    let request: serde_json::Value = serde_json::from_str(FIXTURE_REQUEST)
-        .map_err(|e| format!("parsing the recorded request fixture: {e}"))?;
-    let context = request["messages"][2]["content"]
-        .as_str()
-        .ok_or("fixture message 2 has no text content")?;
-    Ok(context.replace(FIXTURE_DIR, &cwd.to_string_lossy()))
+/// The runtime context of the session: the three sections dsh's
+/// runtime-context service snapshots, built from the real system in dsh's
+/// order — the working directory, the file policy, the approval policy —
+/// joined as dsh joins them and framed as dsh frames them. dsh-rs runs one
+/// sandbox mode (`workspace-write`, the escalation module's effective mode)
+/// and one approval policy (`ask`), and it has no additional writable roots,
+/// so the policy section carries no extra grant and the approval sentence is
+/// always the ask one.
+pub fn runtime_context(cwd: &Path) -> String {
+    let directory = crate::json_string(&cwd.to_string_lossy());
+    let working_directory = format!("Current working directory: {directory}.");
+    let file_policy = format!(
+        "Current DSH file policy: {mode}. Any available operation enforced by the DSH file sandbox may modify files under the session workspace: {directory}. Some platform temporary areas may also be writable.",
+        mode = escalation::EFFECTIVE_MODE
+    );
+    let approval_policy = "Approval prompts are enabled in this session: operations that require approval may ask through the configured answerers; without an available answerer, the request fails closed.";
+    let body = [working_directory, file_policy, approval_policy.to_string()].join("\n\n");
+    let body = escape_context_body(&body);
+    format!(
+        "<system-reminder>\nThe following information describes your current session:\n\n{body}\n</system-reminder>"
+    )
+}
+
+/// dsh's context escaping: a literal closing tag inside the body is escaped
+/// by a backslash after the `<` (the regex `/<\/system-reminder\s*>/gi`:
+/// case-insensitive, whitespace allowed before the `>`).
+fn escape_context_body(body: &str) -> String {
+    let mut result = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(open) = rest.find('<') {
+        result.push_str(&rest[..open]);
+        let after = &rest[open..];
+        match closing_tag_len(after) {
+            Some(len) => {
+                result.push_str("<\\");
+                result.push_str(&after[..len]);
+                rest = &after[len..];
+            }
+            None => {
+                result.push('<');
+                rest = &after[1..];
+            }
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+/// The length of a case-insensitive `</system-reminder`, optional whitespace,
+/// and `>` at the start of `text`, or None when it does not start one.
+fn closing_tag_len(text: &str) -> Option<usize> {
+    const TAG: &str = "</system-reminder";
+    let lower = text.to_ascii_lowercase();
+    if !lower.starts_with(TAG) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut end = TAG.len();
+    while end < bytes.len() && matches!(bytes[end], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+        end += 1;
+    }
+    if end < bytes.len() && bytes[end] == b'>' {
+        Some(end + 1)
+    } else {
+        None
+    }
 }
 
 /// The current local time (America/Bogota, UTC-5 all year) as a civil date

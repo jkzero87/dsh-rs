@@ -13,6 +13,7 @@ pub mod approval;
 pub mod bash_output;
 pub mod conversation;
 pub mod escalation;
+pub mod instructions;
 pub mod live;
 pub mod local_tools;
 pub mod read_output;
