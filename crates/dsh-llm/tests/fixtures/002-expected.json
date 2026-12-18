@@ -1,0 +1,21 @@
+{
+  "content": [
+    {
+      "type": "reasoning",
+      "text": "Let's read the function."
+    },
+    {
+      "type": "tool-call",
+      "id": "call_eb39808ac53d4ee2a07af59c",
+      "name": "read",
+      "arguments": "{\"file_path\":\"crates/dsh-driver/src/main.rs\",\"offset\":160,\"limit\":40}"
+    }
+  ],
+  "stopReason": "toolUse",
+  "usage": {
+    "inputTokens": 82,
+    "outputTokens": 66,
+    "totalTokens": 9279,
+    "cacheReadTokens": 9131
+  }
+}

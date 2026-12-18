@@ -1,0 +1,26 @@
+{
+  "content": [
+    {
+      "type": "reasoning",
+      "text": "Let's read the file and run the Python command."
+    },
+    {
+      "type": "tool-call",
+      "id": "call_25d59adae81c425dbd791aa5",
+      "name": "grep",
+      "arguments": "{\"pattern\":\"fn file_uri\",\"path\":\"crates/dsh-driver/src/main.rs\"}"
+    },
+    {
+      "type": "tool-call",
+      "id": "call_5403cd2baca0422296dda4af",
+      "name": "bash",
+      "arguments": "{\"description\":\"Print Python Path.as_uri() result\",\"command\":\"python3 -c \\\"from pathlib import Path; print(Path('/tmp/a:b@c d').as_uri())\\\"\"}"
+    }
+  ],
+  "stopReason": "toolUse",
+  "usage": {
+    "inputTokens": 9009,
+    "outputTokens": 123,
+    "totalTokens": 9132
+  }
+}
