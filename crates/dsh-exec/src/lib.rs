@@ -18,7 +18,7 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,7 +30,8 @@ pub struct ExecSpec {
     pub cwd: PathBuf,
     /// Extra directories the target may write to (`bwrap --bind R R` each).
     pub writable_roots: Vec<PathBuf>,
-    /// Environment given to the target, one `--setenv K V` pair each.
+    /// Environment given to the target, passed through the spawn environment
+    /// (never on argv: other processes read /proc/<pid>/cmdline).
     pub env: Vec<(String, String)>,
     /// Wall-clock budget before the scope is killed (SIGTERM, then SIGKILL).
     pub timeout: Duration,
@@ -79,8 +80,9 @@ pub fn target_env(parent: impl Iterator<Item = (String, String)>) -> Vec<(String
 /// The full argv for one scoped launch, in dsh's order: the `systemd-run`
 /// scope flags (systemd here is 259, so `--expand-environment=no` is always
 /// passed), then `bwrap` with the read-only profile plus one `--bind R R` per
-/// writable root, then the literal environment (`--clearenv` plus `--setenv`
-/// per pair), the working directory, and finally `bash -c <command>`. Pure.
+/// writable root, the working directory, and finally `bash -c <command>`. The
+/// target environment is not on argv; `run` passes it through the spawn
+/// environment instead. Pure.
 pub fn build_argv(spec: &ExecSpec, unit: &str) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "systemd-run".to_string(),
@@ -109,12 +111,6 @@ pub fn build_argv(spec: &ExecSpec, unit: &str) -> Vec<String> {
         argv.push("--bind".to_string());
         argv.push(root.clone());
         argv.push(root);
-    }
-    argv.push("--clearenv".to_string());
-    for (name, value) in &spec.env {
-        argv.push("--setenv".to_string());
-        argv.push(name.clone());
-        argv.push(value.clone());
     }
     argv.push("--chdir".to_string());
     argv.push(spec.cwd.to_string_lossy().into_owned());
@@ -177,15 +173,15 @@ fn kill_scope(unit: &str, signal: &str) {
     }
 }
 
-fn spawn_reader<T>(mut stream: T) -> mpsc::Receiver<Result<String, String>>
+fn spawn_reader<T>(mut stream: T) -> mpsc::Receiver<Result<Vec<u8>, String>>
 where
     T: Read + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut text = String::new();
-        let result = stream.read_to_string(&mut text).map_err(|error| error.to_string());
-        let _ = tx.send(result.map(|_| text));
+        let mut bytes = Vec::new();
+        let result = stream.read_to_end(&mut bytes).map_err(|error| error.to_string());
+        let _ = tx.send(result.map(|_| bytes));
     });
     rx
 }
@@ -201,19 +197,30 @@ pub fn unit_name() -> Result<String, String> {
 }
 
 /// Run one command inside the sandbox and collect its outcome. `systemd-run`
-/// keeps the parent environment (it needs the user bus); the target gets only
-/// what `--clearenv`/`--setenv` give it. On timeout the scope is killed with
-/// SIGTERM, waited on up to 3 s, then SIGKILL.
+/// is spawned with `.env_clear()` plus exactly `spec.env` (which already
+/// contains XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS, so the user bus is
+/// reachable) and `.current_dir(&spec.cwd)`; systemd-run passes that
+/// environment on to bwrap and bash. The environment never appears on any
+/// command line, because other processes can read argv via
+/// /proc/<pid>/cmdline. A waiter thread owns the child, calls `child.wait()`
+/// and reports the status on an mpsc channel; the main thread enforces
+/// `spec.timeout` with `recv_timeout`. On timeout: kill the scope with
+/// SIGTERM and wait up to 3 s, then SIGKILL and wait up to 5 s, then SIGKILL
+/// the `systemd-run` process directly and `recv()` the status.
 pub fn run(spec: &ExecSpec) -> Result<ExecResult, String> {
     let unit = unit_name()?;
     let argv = build_argv(spec, &unit);
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
+        .env_clear()
+        .envs(spec.env.iter().map(|(name, value)| (name, value)))
+        .current_dir(&spec.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("spawn {}: {error}", argv[0]))?;
+    let pid = child.id();
     let stdout_rx = spawn_reader(
         child
             .stdout
@@ -226,29 +233,54 @@ pub fn run(spec: &ExecSpec) -> Result<ExecResult, String> {
             .take()
             .ok_or_else(|| "missing stderr pipe".to_string())?,
     );
+    let (status_tx, status_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = status_tx.send(child.wait());
+    });
 
-    let deadline = Instant::now() + spec.timeout;
     let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => return Err(format!("wait: {error}")),
+    let status = match status_rx.recv_timeout(spec.timeout) {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => return Err(format!("wait: {error}")),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err("waiter thread ended without a status".to_string())
         }
-        if Instant::now() >= deadline {
+        Err(mpsc::RecvTimeoutError::Timeout) => {
             timed_out = true;
-            break kill_then_wait(&mut child, &unit)?;
+            kill_scope(&unit, "SIGTERM");
+            match status_rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(Ok(status)) => status,
+                Ok(Err(error)) => return Err(format!("wait: {error}")),
+                Err(_) => {
+                    kill_scope(&unit, "SIGKILL");
+                    match status_rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(Ok(status)) => status,
+                        Ok(Err(error)) => return Err(format!("wait: {error}")),
+                        Err(_) => {
+                            let pid_arg = pid.to_string();
+                            let _ = Command::new("kill")
+                                .args(["-KILL", pid_arg.as_str()])
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                            status_rx
+                                .recv()
+                                .map_err(|error| format!("wait: {error}"))?
+                                .map_err(|error| format!("wait: {error}"))?
+                        }
+                    }
+                }
+            }
         }
-        std::thread::sleep(Duration::from_millis(10));
     };
 
     let stdout = match stdout_rx.recv() {
-        Ok(Ok(text)) => text,
+        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
         Ok(Err(error)) => return Err(format!("stdout reader: {error}")),
         Err(error) => return Err(format!("stdout reader: {error}")),
     };
     let stderr = match stderr_rx.recv() {
-        Ok(Ok(text)) => text,
+        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
         Ok(Err(error)) => return Err(format!("stderr reader: {error}")),
         Err(error) => return Err(format!("stderr reader: {error}")),
     };
@@ -259,23 +291,6 @@ pub fn run(spec: &ExecSpec) -> Result<ExecResult, String> {
         stderr,
         timed_out,
     })
-}
-
-/// SIGTERM the scope, wait up to 3 s, then SIGKILL, and reap the direct child.
-fn kill_then_wait(child: &mut Child, unit: &str) -> Result<ExitStatus, String> {
-    kill_scope(unit, "SIGTERM");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Ok(status);
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    kill_scope(unit, "SIGKILL");
-    child.wait().map_err(|error| format!("wait after SIGKILL: {error}"))
 }
 
 #[cfg(unix)]

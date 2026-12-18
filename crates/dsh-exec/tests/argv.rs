@@ -52,13 +52,6 @@ fn build_argv_matches_the_exact_expected_argv() {
         "--bind",
         "/tmp/work",
         "/tmp/work",
-        "--clearenv",
-        "--setenv",
-        "FOO",
-        "bar",
-        "--setenv",
-        "TERM",
-        "dumb",
         "--chdir",
         "/home/jkzero/dsh-rs",
         "--",
@@ -70,6 +63,24 @@ fn build_argv_matches_the_exact_expected_argv() {
     .map(String::from)
     .collect();
     assert_eq!(argv, expected);
+}
+
+#[test]
+fn build_argv_contains_no_env_values() {
+    let spec = spec(
+        "true",
+        &[],
+        &[("SECRET_LIKE_VALUE_NAME_X", "v4lu3-zz")],
+    );
+    let argv = build_argv(&spec, "dsh-rs-exec-123-456");
+    assert!(
+        !argv.iter().any(|element| element == "v4lu3-zz"),
+        "env values must never appear on argv (other processes read /proc/<pid>/cmdline)"
+    );
+    assert!(
+        !argv.iter().any(|element| element == "--setenv"),
+        "--setenv must never appear on argv"
+    );
 }
 
 #[test]
