@@ -1,0 +1,8 @@
+[package]
+name = "dsh-agent"
+version = "0.1.0"
+edition = "2024"
+description = "Builds dsh's first model request byte for byte (piece 8 step 3)"
+
+[dependencies]
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
