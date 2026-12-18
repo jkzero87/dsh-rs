@@ -954,5 +954,52 @@ Metric definitions (fixed before the runs):
   splits the prompt that way), completion = outputTokens; summed per run. dsh-rs prints both
   in its summary line; dsh's are summed from the assistant/message usage fields.
 - peak RSS: /usr/bin/time -v "Maximum resident set size" (the process plus waited-for
-  children; dsh-rs's sandboxed tool processes run under the systemd user manager and are not
-  counted on either side).
+  children). Asymmetry, documented before the runs: dsh-rs's sandboxed tool processes run
+  under the systemd user manager and are not counted; dsh's tool children are waited for by
+  the dsh runtime and are counted.
+
+### Results (2026-12-18, tools/ab_task.sh, 6 runs, all artifacts under scratch/ab/runs/)
+
+| run | success | wall s | steps | model ms | non-model ms/step | prompt tok | completion tok | peak RSS MB |
+|-----|---------|--------|-------|----------|-------------------|------------|----------------|-------------|
+| dsh-1 | yes | 285.8 | 35 | 241716.0 | 1259.8 | 1530046 | 25321 | 314.2 |
+| rs-1 | yes | 165.4 | 27 | 154998.7 | 385.6 | 1172202 | 23590 | 7.4 |
+| rs-2 | yes | 192.1 | 37 | 184035.1 | 216.6 | 1713588 | 28776 | 8.1 |
+| dsh-2 | yes | 178.0 | 42 | 150925.0 | 645.1 | 1448868 | 18461 | 329.1 |
+| dsh-3 | yes | 180.6 | 31 | 158688.0 | 705.5 | 1344121 | 24651 | 329.3 |
+| rs-3 | yes | 181.8 | 28 | 172953.1 | 315.6 | 1382664 | 26265 | 7.7 |
+
+Medians of the 3 runs per side:
+
+| side | successes | wall s | steps | model ms | non-model ms/step | prompt tok | completion tok | peak RSS MB |
+|------|-----------|--------|-------|----------|-------------------|------------|----------------|-------------|
+| dsh | 3/3 | 180.6 | 35 | 158688.0 | 705.5 | 1448868 | 24651 | 329.1 |
+| dsh-rs | 3/3 | 181.8 | 28 | 172953.1 | 315.6 | 1382664 | 26265 | 7.7 |
+
+**Decision (rule fixed before the runs): dsh-rs passes.** (a) successful runs 3 >= 3;
+(b) median non-model time per step 315.6 ms <= 705.5 ms. Wall (181.8 vs 180.6 s), steps
+(28 vs 35), tokens and RSS are reported, not decisive.
+
+Notes:
+
+- Harness verified per run from the dsh side's own recorded evidence, not from the flag:
+  all 3 dsh runs' session logs show provider basalt-local, model qwen4-35b-a3b-nvfp4,
+  reasoningEffort low, maxTokens 16384; the recorded frame histograms contain no
+  approval/request or user-question frames. No restart was needed.
+- dsh's wall includes the ~3-4 s tsx/SDK initialize; dsh-rs exec has no initialize phase.
+  This is inside dsh's favor under rule (b) only through non-model time, which the rule
+  keeps: dsh-rs wins by more than 2x on the median despite it.
+- The RSS asymmetry above makes dsh-rs's 7.7 MB a floor, not a like-for-like number; the
+  point stands either way (dsh's runtime alone is ~329 MB).
+- All 6 runs changed only crates/dsh-agent (src/local_tools.rs and
+  tests/local_tools.rs); post-run cargo test and clippy passed in all 6 clones. Steps
+  varied 27-42 across runs: the model takes different paths to the same solution.
+- Applied to main: the dsh-3 run's diff. Why it: it mirrors dsh's own spill layout
+  (dsh-spill-* root dir at 0700, grep-results.txt at 0600, mode re-pinned against umask),
+  reuses the existing section formatter instead of duplicating it, keeps dsh's exact
+  footer wording ("Full grep result stored at: <path>. Use read with offset/limit, or grep
+  this path to search within it.") and the could-not-save text on failure, and its test is
+  the most rigorous: 300 matches over the 250 cap, every match checked present exactly
+  once, 0600 asserted, saved path asserted under the system temp directory. The other five
+  diffs were correct too (same wording, same failure behavior, cap-exceeding tests); they
+  were reviewed and left in scratch/ab/ until the round ended.

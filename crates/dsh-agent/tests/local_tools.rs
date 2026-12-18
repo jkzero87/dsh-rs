@@ -6,7 +6,8 @@ use dsh_agent::ToolCall;
 use dsh_agent::local_tools::LocalTools;
 use serde_json::{Value, json};
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 /// A fresh directory under target/, unique per test.
 fn workspace(name: &str) -> PathBuf {
@@ -34,6 +35,25 @@ fn grep(tools: &mut LocalTools, arguments: Value) -> String {
 
 fn glob(tools: &mut LocalTools, arguments: Value) -> String {
     call(tools, "glob", arguments)
+}
+
+/// The saved complete-result path from a capped grep footer, and the cleanup
+/// that removes the saved file and its private directory afterwards.
+fn spilled_path(result: &str) -> PathBuf {
+    let after = result
+        .split_once("(Full grep result stored at: ")
+        .unwrap_or_else(|| panic!("no spill footer: {result}"))
+        .1;
+    let path = after
+        .split_once(". Use read with offset/limit")
+        .expect("retrieval hint")
+        .0;
+    PathBuf::from(path)
+}
+
+fn remove_spill(saved: &Path) {
+    fs::remove_file(saved).expect("remove the saved result");
+    let _ = fs::remove_dir(saved.parent().expect("the spill directory"));
 }
 
 #[test]
@@ -236,13 +256,61 @@ fn grep_caps_matches_and_line_previews() {
         capped.starts_with("Found 250 of 300 matches\n\nmany.txt\nLine 1: hit 0\n"),
         "{capped}"
     );
+    // An over-cap result spills the complete matches and reports the path.
     assert!(
-        capped.ends_with("(The complete result could not be saved; narrow pattern, path, or include to see more.)"),
+        capped.ends_with(". Use read with offset/limit, or grep this path to search within it.)"),
         "{capped}"
     );
+    assert!(capped.contains("(Full grep result stored at: "), "{capped}");
+    remove_spill(&spilled_path(&capped));
 
     let long = grep(&mut tools, json!({ "pattern": "tail" }));
     assert!(long.contains(" (line truncated)"), "long lines are previewed: {long}");
+}
+
+#[test]
+fn grep_over_the_cap_saves_every_match_to_a_private_file() {
+    let dir = workspace("grep-spill");
+    let lines: Vec<String> = (0..300).map(|n| format!("hit {n}")).collect();
+    fs::write(dir.join("many.txt"), format!("{}\n", lines.join("\n"))).expect("write");
+    let mut tools = LocalTools::new(dir);
+
+    let result = grep(&mut tools, json!({ "pattern": "hit" }));
+    assert!(
+        result.starts_with("Found 250 of 300 matches\n"),
+        "the inline result stays capped: {result}"
+    );
+    let saved = spilled_path(&result);
+
+    // The saved file sits under the system temp directory and holds every
+    // match, not just the inline cap's worth.
+    assert!(saved.starts_with(std::env::temp_dir()), "{saved:?} is under the temp dir");
+    let content = fs::read_to_string(&saved).expect("the saved file");
+    assert!(
+        content.starts_with("Found 300 matches\n\nmany.txt\nLine 1: hit 0\n"),
+        "{content}"
+    );
+    // No trailing newline after the last entry, so the entries are checked
+    // without one; the exact count below pins that nothing is dropped or
+    // duplicated.
+    for n in 0..300 {
+        assert!(
+            content.contains(&format!("Line {}: hit {n}", n + 1)),
+            "match {n} is missing from the saved file"
+        );
+    }
+    assert_eq!(
+        content.matches("Line ").count(),
+        300,
+        "every match appears exactly once"
+    );
+
+    // The file is private: an exclusive owner-only (0600) write, as dsh's
+    // spill store does.
+    let mode = fs::metadata(&saved).expect("metadata").mode();
+    assert_eq!(mode & 0o777, 0o600, "the saved file is 0600");
+
+    remove_spill(&saved);
 }
 
 #[test]

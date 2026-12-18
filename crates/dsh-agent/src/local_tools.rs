@@ -17,17 +17,21 @@
 //! - `edit`/`write` containment is a self-check against the working
 //!   directory, not an OS sandbox, and writes are direct, not staged
 //!   publishes.
-//! - an oversized `grep`/`glob` result reports it could not be saved; dsh
-//!   spills the complete result to a file the model can read back.
+//! - an oversized `glob` result reports it could not be saved; dsh spills
+//!   the complete result to a file the model can read back. An oversized
+//!   `grep` result saves the complete matches to a private (0600) file under
+//!   the system temp directory and reports the path, as dsh's spill does;
+//!   when that save fails the result keeps the could-not-be-saved footer.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{ErrorKind, Read};
-use std::os::unix::fs::MetadataExt;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -52,6 +56,19 @@ const GREP_MAX_MATCHES: usize = 250;
 const GREP_MAX_LINE_BYTES: usize = 2_000;
 /// The cap on paths one `glob` call lists (dsh's cap).
 const GLOB_MAX_RESULTS: usize = 100;
+/// The prefix of the private directory that holds one saved grep result
+/// (dsh's spill root prefix).
+const SPILL_DIR_PREFIX: &str = "dsh-spill-";
+/// The file name of one saved complete grep result (dsh's suggested name).
+const GREP_SPILL_NAME: &str = "grep-results.txt";
+/// The retrieval hint that follows a saved grep result's locator, exactly as
+/// dsh's spill reference carries it.
+const GREP_SPILL_RETRIEVAL_HINT: &str =
+    "Use read with offset/limit, or grep this path to search within it.";
+/// The footer dsh's grep tool shows when the complete result could not be
+/// saved.
+const GREP_SPILL_FAILED: &str =
+    "The complete result could not be saved; narrow pattern, path, or include to see more.";
 /// The version-control directories `glob` results never include.
 const GLOB_VCS_EXCLUDES: [&str; 6] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
 /// The note appended when ripgrep reported an error for part of a search.
@@ -333,26 +350,21 @@ impl LocalTools {
             Ok(partial) => partial,
             Err(message) => return format!("Error: {message}"),
         };
-        // Keep the first matches, grouped by file in first-seen order.
+        // Keep the first matches, grouped by file in first-seen order; the
+        // complete list backs the spill file when the result is capped.
         let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+        let mut all_sections: Vec<(String, Vec<String>)> = Vec::new();
         let mut kept = 0;
-        let mut truncated = false;
         for found in &matches {
-            if kept >= GREP_MAX_MATCHES {
-                truncated = true;
-                break;
-            }
             let relative = self.to_workdir_relative(&found.path);
             let text = format!("Line {}: {}", found.line_number, preview_line(&found.line));
-            match sections
-                .iter_mut()
-                .find(|(path, _)| *path == relative)
-            {
-                Some((_, lines)) => lines.push(text),
-                None => sections.push((relative, vec![text])),
+            push_section_line(&mut all_sections, &relative, &text);
+            if kept < GREP_MAX_MATCHES {
+                push_section_line(&mut sections, &relative, &text);
+                kept += 1;
             }
-            kept += 1;
         }
+        let truncated = seen > GREP_MAX_MATCHES;
         let mut result = if kept == 0 {
             "No matches found".to_string()
         } else {
@@ -363,16 +375,26 @@ impl LocalTools {
             } else {
                 format!("Found {kept} matches")
             };
-            let body = sections
-                .iter()
-                .map(|(path, lines)| format!("{path}\n{}", lines.join("\n")))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let full = format!("{header}\n\n{body}");
+            let full = format!("{}\n\n{}", header, format_grep_sections(&sections));
             if truncated {
-                format!(
-                    "{full}\n\n(The complete result could not be saved; narrow pattern, path, or include to see more.)"
-                )
+                // The spill artifact holds the COMPLETE result: preview each
+                // line, but keep every match (no inline cap), as dsh's
+                // over-cap post-execute spill does.
+                let noun = if seen == 1 { "match" } else { "matches" };
+                let complete = format!(
+                    "Found {seen} {noun}\n\n{}",
+                    format_grep_sections(&all_sections)
+                );
+                let recovery = match save_complete_grep_result(&complete) {
+                    Some(path) => format!(
+                        "Full grep result stored at: {}. {GREP_SPILL_RETRIEVAL_HINT}",
+                        path.display()
+                    ),
+                    // A failed save keeps the current text: the model still
+                    // sees the inline matches and the could-not-save note.
+                    None => GREP_SPILL_FAILED.to_string(),
+                };
+                format!("{full}\n\n({recovery})")
             } else {
                 full
             }
@@ -1022,6 +1044,79 @@ fn preview_line(line: &str) -> String {
         end -= 1;
     }
     format!("{} (line truncated)", &line[..end])
+}
+
+/// Render grouped match sections as dsh's `formatGrepMatches`: one section
+/// per file, `Line {n}: {text}` entries joined by newlines, sections joined
+/// by a blank line.
+fn format_grep_sections(sections: &[(String, Vec<String>)]) -> String {
+    sections
+        .iter()
+        .map(|(path, lines)| format!("{path}\n{}", lines.join("\n")))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Append one rendered line to its file's section, creating the section on
+/// first sight, so files keep their first-seen order as dsh does.
+fn push_section_line(sections: &mut Vec<(String, Vec<String>)>, path: &str, text: &str) {
+    match sections
+        .iter_mut()
+        .find(|(existing, _)| existing == path)
+    {
+        Some((_, lines)) => lines.push(text.to_string()),
+        None => sections.push((path.to_string(), vec![text.to_string()])),
+    }
+}
+
+/// Save one complete formatted grep result to a private file under the
+/// system temp directory, as dsh's spill store does: a private (0700)
+/// directory with an unpredictable name, then one exclusive owner-only
+/// (0600) file inside it. `None` on any failure — the caller keeps the
+/// inline result and reports that the complete result could not be saved;
+/// a spill failure never turns a successful search into an error.
+fn save_complete_grep_result(content: &str) -> Option<PathBuf> {
+    let base = std::env::temp_dir();
+    let dir = loop {
+        let dir = base.join(format!("{SPILL_DIR_PREFIX}{:016x}", spill_nonce()));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&dir) {
+            Ok(()) => break dir,
+            // A name collision retries with a fresh nonce, as mkdtemp does.
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    };
+    let path = dir.join(format!("{:012x}-{GREP_SPILL_NAME}", spill_nonce()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut file = match options.open(&path) {
+        Ok(file) => file,
+        Err(_) => return None,
+    };
+    if file.write_all(content.as_bytes()).is_err() {
+        return None;
+    }
+    // The create mode is masked by umask; pin 0600 so the saved result
+    // stays owner-only whatever the umask is.
+    if fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).is_err() {
+        return None;
+    }
+    Some(path)
+}
+
+/// A fresh nonce for one spill name: the nanosecond clock, the process id,
+/// and a per-process counter mixed together, so names are unpredictable and
+/// never collide within one process.
+fn spill_nonce() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    let counter = NEXT.fetch_add(1, Ordering::Relaxed);
+    nanos ^ ((std::process::id() as u64) << 24) ^ counter.rotate_left(40)
 }
 
 /// The `include` filter must be one positive glob, as in dsh.
