@@ -877,3 +877,17 @@ Tests: local_tools 3 passed + 3 ignored live tests passed with `-- --ignored` (t
 Known gaps: no background jobs (dsh moves a timed-out command to the background, this kills it with the scope), no approvals, no sandbox-denied marker.
 
 No benchmark was run here: the real measurement is the same task on dsh and on dsh-rs.
+
+## Piece 8 step 8 — dsh-rs exec: first live task (2026-12-18)
+
+The HTTP client moved from the `dsh-llm-call` binary into the `dsh_llm::client` module (`crates/dsh-llm/src/client.rs`): POST a request body to Basalt's `/chat/completions`, stream the reply into `StreamParser`, return the `Turn` with status and timing; the API key is read inside the module and never printed. The binary keeps its behavior (same output, same exit codes) and now uses the module; the agent crate drives the same code.
+
+The new binary `dsh-rs` (`crates/dsh-agent/src/bin/dsh-rs.rs`) runs a real task: `dsh-rs exec [--cwd DIR] [--effort low] [--max-steps 50] [--base-url URL] "TASK"` opens a `Conversation` with dsh's three user messages (task; the runtime context taken from message 2 of the recorded fixture with only the directory replaced; a time line sampled now, UTC-5 since Colombia has no DST), model `qwen4-35b-a3b-nvfp4`, `max_completion_tokens` 16384, and runs `agent_loop::run` with the live model and `LocalTools`. stderr gets one line per step (step number, first tool call with the first 100 characters of its arguments, model ms, tool ms); stdout gets only the final text; exit code 0 only for `Stop::Finished`.
+
+`local_tools.rs`: a `timeoutMs` above 600000 is now lowered to 600000, as dsh does (bash-local caps `request.timeoutMs` at `maxTimeoutMs`), not rejected; `timeoutMs: 0` stays an error.
+
+Tests: `cargo test -p dsh-agent -p dsh-llm` 41 passed, 0 failed, 3 ignored (the ignored ones need the systemd user manager); clippy clean with `-D warnings` on all targets.
+
+First real run (`exec --cwd ~/dsh-rs`, task: whether `kill_scope`'s 5 s cap matches dsh's `SYSTEMCTL_TIMEOUT_MS`): 5 steps, exit code 0, and the correct answer — yes, both are 5 seconds. The model's first step called `grep`, which `LocalTools` does not implement yet; it got the "not available" text and switched to `bash`, so the loop carried on. Known gaps unchanged: no background jobs, no approvals, and the model only has working `read` and `bash` tools although the schemas advertise more.
+
+No benchmark was run here: this is the first live task, the measurement comes with the dsh vs dsh-rs comparison.

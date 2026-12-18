@@ -10,6 +10,11 @@
 //!
 //! `parse_stream` remains the one-shot entry point: `new()` + `feed(raw)` +
 //! `finish()`.
+//!
+//! [`client`] is the HTTP side of one call (piece 8, step 8): POST a request
+//! body to Basalt and stream the reply into this parser, returning a [`Turn`].
+
+pub mod client;
 
 use std::collections::BTreeMap;
 

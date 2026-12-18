@@ -142,12 +142,10 @@ impl LocalTools {
                             "Error: invalid arguments: invalid timeoutMs: expected a positive number, got {shown}"
                         )
                     }
-                    Some(ms) if ms > MAX_TIMEOUT_MS => {
-                        return format!(
-                            "Error: invalid arguments: invalid timeoutMs: {ms} exceeds the maximum of {MAX_TIMEOUT_MS}"
-                        )
-                    }
-                    Some(ms) => ms,
+                    // Above the maximum is lowered to the maximum, as in
+                    // dsh (bash-local caps request.timeoutMs at
+                    // maxTimeoutMs, 600000 by default), not an error.
+                    Some(ms) => ms.min(MAX_TIMEOUT_MS),
                 }
             }
         };
