@@ -1250,3 +1250,68 @@ Matches, listed so the comparison is complete: unknown methods answer
 mid-call interrupt, reported in step 12); `session.status` carries only
 `idle` and `running`; the event envelope is the session-log event object
 unchanged.
+
+## Piece 10 pre-test: GPUI (2026-12-18)
+
+Short test to decide the piece 10 desktop toolkit: does GPUI + GPUI Kit work
+on this PC (Ubuntu, GNOME 50.1, Wayland; monitors on the Ryzen 5 5600G iGPU,
+RTX 5060 Ti reserved for the model server)? Verdict rule fixed before the
+test: GPUI passes if it draws on the AMD GPU, idle CPU is under 2% of one
+core, scrolling is smooth, and it survives the screen lock; otherwise Tauri.
+
+Setup: gpui-kit cloned at commit `638956c74a9d2bb2c1a65542a58cf256be295728`
+(2026-12-19 00:00:41 +0700), which pins `gpui = "=0.3.0"`. The
+`example-markdown` example opens a "Markdown Editor" window with a built-in
+336-line fixture.
+
+Environment and build facts:
+
+- Session: Wayland, GNOME Shell 50.1, Mesa 26.2.4, rustc 1.95.0 default.
+- GPUs: AMD Cezanne iGPU [1002:1638] (monitors) and RTX 5060 Ti [10de:2d04]
+  (model server).
+- GPUI Kit needs Rust 1.100 or newer: gpui-macros 0.3.0 uses
+  `str::trim_prefix`, stabilized in Rust 1.100.0 (2026-11-12); on the
+  default 1.95.0 the build fails. Rust 1.100.0 was installed side by side
+  (`rustup toolchain install 1.100.0 --profile minimal`, Juan's exception),
+  used only via `cargo +1.100.0`, and left installed. Default `rustc`
+  still reports 1.95.0 in this repo.
+- Two system packages were needed (installed with Juan's approval,
+  simulation first, 0 removals): `libgtk-3-dev` (3.24.52) and
+  `libxkbcommon-x11-dev` (1.13.1). The example needs libgtk-3-dev because
+  it depends on the story crate (`example-markdown` ->
+  `gpui-component-story` -> `gtk` -> `gdk-pixbuf-sys`); `cargo tree -i gtk`
+  confirms gpui-kit and gpui-component alone do NOT pull GTK.
+- Clean release build (`cargo +1.100.0 build --release -p
+  example-markdown`, target/ wiped first): 424.21 s, target/ = 3.1G,
+  binary 103 MB.
+
+Measurements (Wayland mode, window left idle, nothing touched):
+
+| Metric | Value | Source |
+|---|---|---|
+| PSS / RSS at idle | 155,970 kB / 238,892 kB | /proc/PID/smaps_rollup |
+| Idle CPU over 30 s | 0.000% of one core (93 -> 93 jiffies) | /proc/PID/stat |
+| CPU over 10 s after screen lock | 0.000% of one core | /proc/PID/stat |
+| NVIDIA memory before / after | 15193 MiB / 15193 MiB (unchanged) | nvidia-smi |
+| NVIDIA compute apps | only Basalt (PID 11491, 15132 MiB); example absent | nvidia-smi |
+| Render node fds | AMD renderD129: 4 (surface+device); NVIDIA renderD128: 2 (enumeration only) | /proc/PID/fd |
+
+Adapter: the window drew on the AMD iGPU. Caveat: gpui's "Selected GPU
+adapter" line uses `log::info!` and the example installs no logger (no
+tracing-log bridge in the tree), so it never reaches the log file; the
+adapter was recorded from the render-node fds and the untouched NVIDIA
+memory instead. For reference, gpui_renderer_wgpu 0.3.0 selects the adapter
+with the `GPUI_DEVICE_ID` environment variable (PCI device ID;
+wgpu_context.rs); its default sort prefers integrated GPUs. Step 7 (forced
+AMD re-run) was not needed, and step 10 (X11 mode) was not triggered.
+
+Juan's four answers with the window open: (a) fast scroll of a long markdown
+file: smooth; (b) text: sharp; (c) menus opened and hovered: no crash;
+(d) Super+L lock, 15 s, unlock: window still responds. The known bug of a
+thread stuck at 100% after lock did not reproduce (0.000% CPU over 10 s).
+
+Verdict: GPUI passes all four criteria on this PC (AMD GPU, idle CPU well
+under 2%, smooth scrolling, survives screen lock, Wayland mode). Chosen for
+piece 10: GPUI + GPUI Kit. Fallback if a later finding invalidates this:
+Tauri. Cleanup verified: window closed, scratch/gpui-test deleted, no
+example-markdown process left.
