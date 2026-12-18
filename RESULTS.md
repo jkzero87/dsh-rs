@@ -908,3 +908,51 @@ Tests: `cargo test -p dsh-agent --test local_tools` 10 passed, 0 failed, 3 ignor
 Known gaps: no approvals for edit/write (dsh asks before editing outside the workspace; dsh-rs has no approval mechanism yet), and over-cap grep/glob results are truncated with a note instead of staged to disk.
 
 No benchmark was run here: the measurement comes with the dsh vs dsh-rs comparison.
+
+## Piece 8 step 10 — A/B on one real task: dsh vs dsh-rs, 3 runs each (2026-12-18)
+
+### Decision rule (fixed before any run)
+
+The task is tools/ab_task.txt, identical for both sides. Setup: 6 clones of this repo at the
+same commit under scratch/ab/ (dsh-1..3, rs-1..3); one untimed short warm-up per side; both
+drivers built once from the main repo (release) and used for every run: `dsh-drive` (dsh
+side) and `dsh-rs exec` (Rust side). Both sides use model qwen4-35b-a3b-nvfp4 at reasoning
+effort low. For dsh this is verified per run from the run's own recorded evidence, not from
+the flag passed: the session log's `request/header` event (provider, model,
+reasoningEffort, maxTokens) and the recorded frames (a method histogram; an
+approval/request or user-question frame means the harness is broken). Runs are strictly one
+at a time, interleaved: dsh-1, rs-1, rs-2, dsh-2, dsh-3, rs-3. 8-minute timeout per run; a
+timeout is a failed run and is never rerun. Each run is wrapped in /usr/bin/time -v; stdout,
+stderr and events are saved per run under scratch/ab/runs/<label>/. After each run, outside
+the timing, in that clone: `cargo test -p dsh-agent` must pass, `cargo clippy -p dsh-agent
+--all-targets -- -D warnings` must pass, and the clone must have changes (`git diff` not
+empty, or new untracked files — a solution may add a new test file; both are recorded per
+run). If the harness itself is broken (wrong directory, approval prompt, wrong effort), the
+round is stopped, fixed and all 6 runs restarted; no run is ever discarded because its
+result is bad.
+
+A run is successful if and only if those three checks pass.
+
+**dsh-rs passes if (a) its successful runs >= dsh's, and (b) its median non-model time per
+step <= dsh's. Wall time, steps, tokens and RSS are reported, not decisive (3 runs are
+noisy).**
+
+Metric definitions (fixed before the runs):
+
+- wall: /usr/bin/time -v wall clock of the driver process. dsh's wall includes the ~3-4 s
+  SDK initialize (tsx cold start); dsh-rs exec has none. Reported, not part of the rule.
+- steps: number of model calls (dsh: `step/start` events in the session log; dsh-rs: the
+  summary line's steps).
+- model ms, summed over steps: dsh-rs reports it (summary line: sum of the per-call HTTP
+  timings, `stats.total_ms`). dsh has no such counter; its model time is taken from the run's
+  own session log: per step, (time of the last stream entry of its assistant/message event)
+  minus (time of the step/start event), summed over steps. If a side's model time cannot be
+  measured this way for a run, that side's median is "not measured" and rule (b) is not
+  applied.
+- non-model ms per step = (wall − model ms) / steps; the median is over the 3 runs of a side.
+- tokens: prompt = inputTokens + cacheReadTokens (Basalt's raw prompt_tokens; dsh's usage
+  splits the prompt that way), completion = outputTokens; summed per run. dsh-rs prints both
+  in its summary line; dsh's are summed from the assistant/message usage fields.
+- peak RSS: /usr/bin/time -v "Maximum resident set size" (the process plus waited-for
+  children; dsh-rs's sandboxed tool processes run under the systemd user manager and are not
+  counted on either side).
