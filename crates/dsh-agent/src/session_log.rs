@@ -1,0 +1,655 @@
+//! The session writer (piece 8 step 11): one dsh-format line per event, so
+//! a dsh-rs run leaves a session log the dsh readers understand.
+//!
+//! Format: dsh's `session.v4.jsonl`, written through the typed records of
+//! [`dsh_protocol`] (reuse, never a second format definition): build the
+//! typed struct, set its key skeleton to dsh's key order, [`to_line`] writes
+//! it. One `write_all` per line, in append mode, so a killed run leaves a
+//! log whose last line is complete. The file is plain (dsh's compression
+//! `none`); no zstd here.
+//!
+//! Layout: `<root>/<projectKey(cwd)>/session-<uuid>/session.v4.jsonl`,
+//! where `<root>` defaults to `~/.local/share/dsh-rs/sessions` and
+//! `projectKey`/`encodeSegment` port dsh's `format.ts` exactly, so a
+//! `/home/jkzero/dsh-rs` run lands in `--home-jkzero-dsh-rs--` like dsh's
+//! own. The root is refused when it sits inside `~/.local/share/deepseek-
+//! harness`: dsh-rs never writes into the dsh tree. Directories are created
+//! 0700 and the log file 0600 (the open mode is umask-masked, so 0600 is
+//! re-pinned with `set_permissions`, as the grep spill does).
+//!
+//! Failure policy: if the log cannot be opened or a write fails, one warning
+//! goes to stderr and the writer goes silent; the task continues. The loop
+//! never fails because of the log.
+//!
+//! Fields dsh records that dsh-rs has no source for are omitted, never
+//! invented:
+//!
+//! - header: `parentSession`, `origin`, `agentPreset` (no parent, no preset);
+//! - `request/header`: `provider` in config (no provider name), and
+//!   `adapterDefaults` entirely;
+//! - assistant message: `provider` and `replayState` in `source`, and
+//!   `interrupted` (dsh-rs has no mid-stream abort);
+//! - `assistant/message`: `stream` is always an empty array (dsh-rs does not
+//!   record stream chunks);
+//! - user message: `rpcId` and `clientTimeZone` in `source` (no client);
+//! - tool result: `isError` and `id` in the message (the tool side returns
+//!   text only), `meta`, and the envelope `surfaceOp`/`sourceEventSeqs`;
+//! - `turn/end` reasons dsh has but dsh-rs never produces: `aborted`,
+//!   `interrupted`, `blocked`. dsh-rs adds one kind dsh does not have,
+//!   `step-limit`, for [`crate::agent_loop::Stop::StepLimit`].
+//!
+//! Message ids (`user/message` `id`, assistant `id`) are generated v4 uuids:
+//! dsh generates them per message too, and dsh-rs has no inbox to take ids
+//! from. The `user/message` id would be empty only if `/dev/urandom` could
+//! not be read, which already failed the log open.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use dsh_protocol::{
+    AssistantMessageData, Event, EventData, Extra, Record, SessionHeader, SessionRecordType,
+    Skeleton, StepEndData, StepStartData, ToolCallData, ToolResultData, TurnEndData, TurnEndReason,
+    TurnStartData, Usage, UserMessageData, to_line,
+};
+use serde_json::{Value, json};
+
+use crate::agent_loop::{SessionLog, TurnEnd};
+use crate::ToolCall;
+use dsh_llm::{Block, Turn};
+
+/// The dsh format generation this writer produces.
+const VERSION: u64 = 4;
+/// The log file name inside a session directory.
+const FILE_NAME: &str = "session.v4.jsonl";
+/// The default session root under the home directory.
+const DEFAULT_ROOT: &str = ".local/share/dsh-rs/sessions";
+/// The dsh tree dsh-rs must never write into.
+const DSH_TREE: &str = ".local/share/deepseek-harness";
+
+/// What one run tells the writer about itself.
+pub struct WriterOptions<'a> {
+    /// The session root; `None` selects `~/.local/share/dsh-rs/sessions`.
+    pub sessions_root: Option<&'a Path>,
+    /// The run's working directory: the header `cwd` and the project
+    /// directory key. Must be absolute.
+    pub cwd: &'a Path,
+    /// The model name, recorded in the request header and the assistant
+    /// message source.
+    pub model: &'a str,
+    /// The reasoning effort of the run.
+    pub reasoning_effort: &'a str,
+    /// The token budget of the run, as `maxTokens`.
+    pub max_completion_tokens: u32,
+}
+
+/// The session writer: owns the log file and appends one line per event.
+///
+/// Implements [`SessionLog`], the hook [`crate::agent_loop::run_logged`]
+/// calls at the points dsh records its events. A writer whose log could not
+/// be opened is silent: every method is a no-op and [`SessionWriter::path`]
+/// returns `None`.
+pub struct SessionWriter {
+    /// The open log file; `None` once the log failed (open or write).
+    file: Option<File>,
+    /// The log path, for the run to print at the end.
+    path: Option<PathBuf>,
+    /// The next event seq; events start at 0, the header carries no seq.
+    seq: u64,
+    /// Whether `request/header` was already written (once per run).
+    header_logged: bool,
+    model: String,
+    reasoning_effort: String,
+    max_completion_tokens: u32,
+}
+
+impl SessionWriter {
+    /// Opens the log for one run and writes the session header.
+    ///
+    /// On any failure (root inside the dsh tree, no home, no urandom,
+    /// directory or file errors) prints one warning to stderr and returns a
+    /// silent writer: the task continues without a log.
+    pub fn open(options: WriterOptions) -> SessionWriter {
+        match build(options) {
+            Ok(writer) => writer,
+            Err(e) => {
+                eprintln!("dsh-rs: session log disabled: {e}");
+                SessionWriter::silent()
+            }
+        }
+    }
+}
+
+/// The failure detail of [`SessionWriter::open`]: resolves the root, guards
+/// the dsh tree, creates the session directory, opens the log 0600 and
+/// writes the session header.
+fn build(options: WriterOptions) -> Result<SessionWriter, String> {
+    let root = match options.sessions_root {
+        Some(root) => root.to_path_buf(),
+        None => home_dir()
+            .ok_or("no home directory; pass --sessions-dir DIR")?
+            .join(DEFAULT_ROOT),
+    };
+    guard_not_dsh_tree(&root)?;
+
+    let cwd = options.cwd;
+    let session_id = format!(
+        "session-{}",
+        uuid_v4().ok_or("cannot read /dev/urandom for a session id")?
+    );
+    let session_dir = root
+        .join(project_key(&cwd.to_string_lossy()))
+        .join(encode_segment(&session_id));
+    ensure_dir_0700(&session_dir)?;
+
+    let file_path = session_dir.join(FILE_NAME);
+    let mut file = OpenOptions::new()
+        .create(true)
+        // Append implies write.
+        .append(true)
+        .mode(0o600)
+        .open(&file_path)
+        .map_err(|e| format!("opening {}: {e}", file_path.display()))?;
+    // The create mode is masked by umask; pin 0600 like the grep spill does.
+    if file.set_permissions(std::fs::Permissions::from_mode(0o600)).is_err() {
+        return Err(format!("setting 0600 on {}: permission failed", file_path.display()));
+    }
+
+    let header = Record::Header(Box::new(SessionHeader {
+        record_type: SessionRecordType::Session,
+        version: VERSION,
+        id: session_id,
+        created_at: now_ms(),
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        // No parent session, no origin, no preset: dsh-rs has none.
+        parent_session: None,
+        is_seeded: false,
+        origin: None,
+        delegation_depth: Some(0),
+        agent_preset: None,
+        extra: Extra::new(),
+        keys: vec![
+            "type".into(),
+            "version".into(),
+            "id".into(),
+            "createdAt".into(),
+            "cwd".into(),
+            "isSeeded".into(),
+            "delegationDepth".into(),
+        ],
+    }));
+    let mut line = to_line(&header);
+    line.push('\n');
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("writing the header to {}: {e}", file_path.display()))?;
+
+    Ok(SessionWriter {
+        file: Some(file),
+        path: Some(file_path),
+        seq: 0,
+        header_logged: false,
+        model: options.model.to_string(),
+        reasoning_effort: options.reasoning_effort.to_string(),
+        max_completion_tokens: options.max_completion_tokens,
+    })
+}
+
+impl SessionWriter {
+    /// A writer with no log: every method is a no-op, `path` is `None`.
+    fn silent() -> SessionWriter {
+        SessionWriter {
+            file: None,
+            path: None,
+            seq: 0,
+            header_logged: true,
+            model: String::new(),
+            reasoning_effort: String::new(),
+            max_completion_tokens: 0,
+        }
+    }
+
+    /// The log path, when the log is open. The run prints it at the end.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Writes one record as one line. A write failure warns once on stderr
+    /// and silences the writer: the task never fails on the log.
+    fn emit(&mut self, record: Record) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        let mut line = to_line(&record);
+        line.push('\n');
+        if let Err(e) = file.write_all(line.as_bytes()) {
+            eprintln!("dsh-rs: session log write failed, logging stopped: {e}");
+            self.file = None;
+        }
+    }
+
+    /// Builds one event record and writes it: envelope keys in dsh's order
+    /// (`type`, `seq`, `time`, `data`), seq from the writer's counter, time
+    /// now in milliseconds.
+    fn event(&mut self, ty: &str, data: EventData, data_keys: Vec<String>) {
+        let seq = self.seq;
+        self.seq += 1;
+        let record = Record::Event(Box::new(Event {
+            ty: ty.to_string(),
+            seq,
+            time: now_ms(),
+            data,
+            extra: Extra::new(),
+            top_keys: vec![
+                "type".into(),
+                "seq".into(),
+                "time".into(),
+                "data".into(),
+            ],
+            data_keys,
+        }));
+        self.emit(record);
+    }
+}
+
+impl SessionLog for SessionWriter {
+    fn turn_start(&mut self, turn: u64) {
+        let data = TurnStartData {
+            turn,
+            extra: Extra::new(),
+            keys: vec!["turn".into()],
+        };
+        self.event("turn/start", EventData::TurnStart(data), vec!["turn".into()]);
+    }
+
+    fn user_message(&mut self, _turn: u64, content: &str) {
+        let data = UserMessageData {
+            role: "user".into(),
+            content: json!([{"type": "text", "text": content}]),
+            // No rpcId or clientTimeZone: dsh-rs has no client.
+            source: json!({"kind": "user"}),
+            id: uuid_v4().unwrap_or_default(),
+            extra: Extra::new(),
+            keys: vec![
+                "content".into(),
+                "source".into(),
+                "role".into(),
+                "id".into(),
+            ],
+        };
+        self.event(
+            "user/message",
+            EventData::UserMessage(data),
+            vec!["content".into(), "source".into(), "role".into(), "id".into()],
+        );
+    }
+
+    fn request_header(&mut self) {
+        if self.header_logged {
+            return;
+        }
+        self.header_logged = true;
+        // No provider in the config and no adapterDefaults: dsh-rs has
+        // neither. Tools keep dsh's entry shape: name, description,
+        // parameters.
+        let tools_json: Value =
+            serde_json::from_str(include_str!("assets/tools.json")).expect("tools.json is JSON");
+        let tools = tools_json
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .map(|tool| {
+                        let function = &tool["function"];
+                        json!({
+                            "name": function["name"],
+                            "description": function["description"],
+                            "parameters": function["parameters"],
+                        })
+                    })
+                    .collect::<Vec<Value>>()
+            })
+            .unwrap_or_default();
+        let data = json!({
+            "header": {
+                "config": {
+                    "model": self.model,
+                    "reasoningEffort": self.reasoning_effort,
+                    "maxTokens": self.max_completion_tokens,
+                },
+                "tools": tools,
+            },
+            // dsh-rs always starts a new session, so the reason is always
+            // the initial one.
+            "reason": "initial",
+        });
+        self.event(
+            "request/header",
+            EventData::Unknown(data),
+            vec!["header".into(), "reason".into()],
+        );
+    }
+
+    fn step_start(&mut self, turn: u64, step: u64) {
+        let data = StepStartData {
+            turn,
+            step,
+            extra: Extra::new(),
+            keys: vec!["turn".into(), "step".into()],
+        };
+        self.event(
+            "step/start",
+            EventData::StepStart(data),
+            vec!["turn".into(), "step".into()],
+        );
+    }
+
+    fn assistant_message(&mut self, turn: u64, step: u64, reply: &Turn) {
+        // Content blocks in stream order, as dsh records them.
+        let content: Vec<Value> = reply
+            .content
+            .iter()
+            .map(|block| match block {
+                Block::Reasoning(text) => json!({"type": "reasoning", "text": text}),
+                Block::Text(text) => json!({"type": "text", "text": text}),
+                Block::ToolCall {
+                    id, name, arguments,
+                } => json!({"type": "tool-call", "id": id, "name": name, "arguments": arguments}),
+            })
+            .collect();
+        let message = json!({
+            "role": "assistant",
+            "content": content,
+            // No provider and no replayState: dsh-rs has neither.
+            "source": {"kind": "model", "model": self.model},
+            "id": uuid_v4().unwrap_or_default(),
+        });
+        let usage = usage_of(&reply.usage);
+        let mut data_keys = vec![
+            "turn".into(),
+            "step".into(),
+            "message".into(),
+        ];
+        if usage.is_some() {
+            data_keys.push("usage".into());
+        }
+        // No interrupted: dsh-rs has no mid-stream abort. stream is empty:
+        // dsh-rs does not record chunks.
+        data_keys.push("stream".into());
+        let data = AssistantMessageData {
+            turn,
+            step,
+            message,
+            usage,
+            interrupted: None,
+            stream: json!([]),
+            extra: Extra::new(),
+            keys: data_keys.clone(),
+        };
+        self.event("assistant/message", EventData::AssistantMessage(data), data_keys);
+    }
+
+    fn tool_call(&mut self, turn: u64, step: u64, call: &ToolCall) {
+        let data = ToolCallData {
+            turn,
+            step,
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+            extra: Extra::new(),
+            keys: vec![
+                "turn".into(),
+                "step".into(),
+                "callId".into(),
+                "name".into(),
+                "arguments".into(),
+            ],
+        };
+        self.event(
+            "tool/call",
+            EventData::ToolCall(data),
+            vec![
+                "turn".into(),
+                "step".into(),
+                "callId".into(),
+                "name".into(),
+                "arguments".into(),
+            ],
+        );
+    }
+
+    fn tool_result(&mut self, turn: u64, step: u64, call_id: &str, content: &str) {
+        // No isError or id in the message and no meta: the tool side
+        // returns text only.
+        let message = json!({
+            "role": "tool",
+            "source": {"kind": "tool", "callId": call_id},
+            "toolCallId": call_id,
+            "content": [{"type": "text", "text": content}],
+        });
+        let data = ToolResultData {
+            turn,
+            step,
+            message,
+            error: None,
+            meta: None,
+            extra: Extra::new(),
+            keys: vec!["turn".into(), "step".into(), "message".into()],
+        };
+        self.event(
+            "tool/result",
+            EventData::ToolResult(data),
+            vec!["turn".into(), "step".into(), "message".into()],
+        );
+    }
+
+    fn step_end(&mut self, turn: u64, step: u64) {
+        let data = StepEndData {
+            turn,
+            step,
+            extra: Extra::new(),
+            keys: vec!["turn".into(), "step".into()],
+        };
+        self.event(
+            "step/end",
+            EventData::StepEnd(data),
+            vec!["turn".into(), "step".into()],
+        );
+    }
+
+    fn turn_end(&mut self, turn: u64, end: TurnEnd) {
+        let (kind, extra, keys) = match end {
+            TurnEnd::Completed => ("completed", Extra::new(), vec!["kind".into()]),
+            TurnEnd::MaxTokens => ("max-tokens", Extra::new(), vec!["kind".into()]),
+            // dsh has no step limit; this kind is dsh-rs's own.
+            TurnEnd::StepLimit => ("step-limit", Extra::new(), vec!["kind".into()]),
+            TurnEnd::Error(message) => {
+                // dsh's shape for a non-LlmError failure: the message and
+                // code UNKNOWN (agent.ts, turn/end error reason).
+                let mut extra = Extra::new();
+                extra.insert(
+                    "error".into(),
+                    json!({"message": message, "code": "UNKNOWN"}),
+                );
+                ("error", extra, vec!["kind".into(), "error".into()])
+            }
+        };
+        let reason = TurnEndReason {
+            kind: kind.to_string(),
+            extra,
+            keys,
+        };
+        let data = TurnEndData {
+            turn,
+            reason,
+            extra: Extra::new(),
+            keys: vec!["turn".into(), "reason".into()],
+        };
+        self.event(
+            "turn/end",
+            EventData::TurnEnd(data),
+            vec!["turn".into(), "reason".into()],
+        );
+    }
+}
+
+/// Parses a reply's usage object into the typed record, keeping the source
+/// key order; `None` when the reply carries no usable usage.
+fn usage_of(usage: &Value) -> Option<Usage> {
+    let object = usage.as_object()?;
+    let mut typed: Usage = serde_json::from_value(usage.clone()).ok()?;
+    typed.set_keys(object.keys().cloned().collect());
+    Some(typed)
+}
+
+/// Milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// A random v4 uuid, as dsh's message and session ids are.
+fn uuid_v4() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut bytes)
+        .ok()?;
+    // Version 4 and the 10b variant, as RFC 4122 requires.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = b"0123456789abcdef";
+    let mut out = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 3 | 5 | 7 | 9) {
+            out.push('-');
+        }
+        out.push(hex[usize::from(byte >> 4)] as char);
+        out.push(hex[usize::from(byte & 0x0f)] as char);
+    }
+    Some(out)
+}
+
+/// The home directory from the environment.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Refuses a session root inside the dsh tree: dsh-rs never writes into
+/// `~/.local/share/deepseek-harness`. The check is on the absolute path; a
+/// symlink out of the tree is not followed here.
+fn guard_not_dsh_tree(root: &Path) -> Result<(), String> {
+    let Some(home) = home_dir() else {
+        return Ok(());
+    };
+    let dsh_tree = home.join(DSH_TREE);
+    let root = std::path::absolute(root)
+        .map_err(|e| format!("resolving {}: {e}", root.display()))?;
+    if root == dsh_tree || root.starts_with(&dsh_tree) {
+        return Err(format!(
+            "the session root {} is inside the dsh tree {}; pass --sessions-dir DIR",
+            root.display(),
+            dsh_tree.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Creates `path` and every missing parent with mode 0700. `create_dir_all`
+/// would leave the mode to the umask, so each level is created here; an
+/// existing level is left as it is.
+fn ensure_dir_0700(path: &Path) -> Result<(), String> {
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut current = path;
+    while !current.exists() {
+        missing.push(current.to_path_buf());
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    for dir in missing.iter().rev() {
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("creating {}: {e}", dir.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Whether one UTF-16 code unit is a literal character in a dsh path
+/// segment: `[A-Za-z0-9._-]` (`~` is not in the set and is always escaped).
+fn is_safe_unit(unit: u16) -> bool {
+    matches!(
+        unit,
+        // A-Z, a-z, 0-9, '.', '_', '-'
+        0x41..=0x5A | 0x61..=0x7A | 0x30..=0x39 | 0x2E | 0x5F | 0x2D
+    )
+}
+
+/// Port of dsh's `encodeSegment` (session-persistence-jsonl format.ts):
+/// safe code units stay literal, every other one becomes `~XXXX` with the
+/// upper-case hex code unit. Operates on UTF-16 code units as dsh does.
+fn encode_segment(raw: &str) -> String {
+    if raw == "." {
+        return "~002E".to_string();
+    }
+    if raw == ".." {
+        return "~002E~002E".to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for unit in raw.encode_utf16() {
+        if is_safe_unit(unit) {
+            out.push(char::from_u32(u32::from(unit)).expect("a safe unit is a BMP char"));
+        } else {
+            out.push_str(&format!("~{:04X}", unit));
+        }
+    }
+    out
+}
+
+/// Port of dsh's `projectKey` (session-persistence-jsonl format.ts):
+/// separators (`/`, `\`, `:`) become one `-` per run, safe code units stay
+/// literal, every other one becomes `~XXXX`; leading dashes are stripped,
+/// the slug is capped at 251 code units, and the result is wrapped in `--`.
+fn project_key(cwd: &str) -> String {
+    let mut readable = String::with_capacity(cwd.len() + 2);
+    let mut separator_run = false;
+    for unit in cwd.encode_utf16() {
+        // '/', '\' and ':' are separators.
+        if matches!(unit, 0x2F | 0x5C | 0x3A) {
+            if !separator_run {
+                readable.push('-');
+            }
+            separator_run = true;
+        } else if is_safe_unit(unit) {
+            readable.push(char::from_u32(u32::from(unit)).expect("a safe unit is a BMP char"));
+            separator_run = false;
+        } else {
+            readable.push_str(&format!("~{:04X}", unit));
+            separator_run = false;
+        }
+    }
+    let mut slug = readable.trim_start_matches('-').to_string();
+    if slug.is_empty() {
+        slug = "root".to_string();
+    }
+    // dsh caps the slug at 251 code units.
+    let mut units = 0;
+    let mut end = slug.len();
+    for (index, ch) in slug.char_indices() {
+        units += ch.len_utf16();
+        if units > 251 {
+            end = index;
+            break;
+        }
+    }
+    slug.truncate(end);
+    format!("--{slug}--")
+}

@@ -221,20 +221,22 @@ fn find_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Decompress one session file in-process and accumulate per-session stats.
-/// Returns None when the file is unusable (no zstd frame, decompression
-/// error) — the Python script's equivalent is a nonzero `zstd -dc` exit.
+/// Read one session file and accumulate per-session stats. zstd frames are
+/// decompressed in-process; dsh-rs writes plain jsonl (piece 8 step 11),
+/// so a file without the zstd magic is read as-is. Returns None when the
+/// file is unusable (decompression error) — the Python script's equivalent
+/// is a nonzero `zstd -dc` exit.
 fn process_file(path: &Path, bad_lines: &AtomicU64) -> Option<Stats> {
     let mut file = fs::File::open(path).ok()?;
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic).ok()?;
-    if magic != ZSTD_MAGIC {
-        return None;
-    }
     file.rewind().ok()?;
 
-    let dec = zstd::stream::read::Decoder::new(file).ok()?;
-    let mut reader = BufReader::new(dec);
+    let mut reader: Box<dyn BufRead> = if magic == ZSTD_MAGIC {
+        Box::new(BufReader::new(zstd::stream::read::Decoder::new(file).ok()?))
+    } else {
+        Box::new(BufReader::new(file))
+    };
 
     let mut st = Stats {
         path: path.to_string_lossy().into_owned(),
@@ -765,15 +767,19 @@ fn process_tool_times(
         Err(_) => return (fallback_session, Vec::new(), 0, Vec::new()),
     };
     let mut magic = [0u8; 4];
-    if file.read_exact(&mut magic).is_err() || magic != ZSTD_MAGIC {
+    if file.read_exact(&mut magic).is_err() {
         return (fallback_session, Vec::new(), 0, Vec::new());
     }
     file.rewind().ok();
-    let dec = match zstd::stream::read::Decoder::new(file) {
-        Ok(d) => d,
-        Err(_) => return (fallback_session, Vec::new(), 0, Vec::new()),
+    // dsh-rs writes plain jsonl: a file without the zstd magic is read as-is.
+    let mut reader: Box<dyn BufRead> = if magic == ZSTD_MAGIC {
+        match zstd::stream::read::Decoder::new(file) {
+            Ok(d) => Box::new(BufReader::new(d)),
+            Err(_) => return (fallback_session, Vec::new(), 0, Vec::new()),
+        }
+    } else {
+        Box::new(BufReader::new(file))
     };
-    let mut reader = BufReader::new(dec);
 
     let mut session = fallback_session;
     // Measured calls in scan order: (callId, call time ms, tool name).

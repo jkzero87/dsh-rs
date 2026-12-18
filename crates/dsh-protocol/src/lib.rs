@@ -36,9 +36,11 @@ pub type Extra = Map<String, Value>;
 #[derive(Debug, Clone)]
 pub enum Record {
     /// The first line of a session log: `{"type":"session", ...}`.
-    Header(SessionHeader),
+    /// Boxed: a SessionHeader is much larger than the other variants.
+    Header(Box<SessionHeader>),
     /// One event line: `{"type":..., "seq":..., "time":..., "data":{...}, ...}`.
-    Event(Event),
+    /// Boxed: an Event is much larger than the other variants.
+    Event(Box<Event>),
     /// A line serde_json cannot parse (e.g. one containing a lone surrogate
     /// escape). Kept verbatim so round-trips never lose or alter a line.
     Raw(String),
@@ -83,7 +85,7 @@ pub fn parse_line(line: &str) -> Result<Record, ParseError> {
         return match serde_json::from_value::<SessionHeader>(value) {
             Ok(mut header) => {
                 header.keys = top_keys;
-                Ok(Record::Header(header))
+                Ok(Record::Header(Box::new(header)))
             }
             Err(_) => Ok(Record::Raw(trimmed.to_string())),
         };
@@ -122,7 +124,7 @@ pub fn parse_line(line: &str) -> Result<Record, ParseError> {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
-    Ok(Record::Event(Event {
+    Ok(Record::Event(Box::new(Event {
         ty,
         seq,
         time,
@@ -130,7 +132,7 @@ pub fn parse_line(line: &str) -> Result<Record, ParseError> {
         extra,
         top_keys,
         data_keys,
-    }))
+    })))
 }
 
 /// Serializes one record back to a line, byte-identical to the parsed input
@@ -826,10 +828,8 @@ fn typed_data<T: Skeleton + DeserializeOwned>(data: &Value) -> Option<T> {
 
 /// Fills the skeleton of a nested optional typed object from the source.
 fn fill_nested<T: Skeleton>(source: &Value, field: &str, slot: &mut Option<T>) {
-    if let Some(t) = slot.as_mut() {
-        if let Some(Value::Object(o)) = source.get(field) {
-            t.set_keys(o.keys().cloned().collect());
-        }
+    if let (Some(t), Some(Value::Object(o))) = (slot.as_mut(), source.get(field)) {
+        t.set_keys(o.keys().cloned().collect());
     }
 }
 

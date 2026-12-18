@@ -2,6 +2,11 @@
 //! reply into text, reasoning and tool calls, and either stop or push the
 //! assistant message, run the calls and push one tool result per call.
 //!
+//! The session-log side (piece 8 step 11): [`run_logged`] calls one
+//! [`SessionLog`] method per event dsh records while the loop runs, at the
+//! same points dsh records it. [`run`] is the same loop with a log that
+//! does nothing, so the existing callers and tests are unchanged.
+//!
 //! Tool calls run one at a time (parallel reads are piece 8b). Known gap:
 //! dsh re-serializes tool-call arguments before sending them back
 //! (packages/llm/llm-pi-ai/src/stream.ts:318), while this sends the model's
@@ -21,6 +26,38 @@ pub trait Model {
 /// loop error: `call` always returns the text to send back for that call.
 pub trait Tools {
     fn call(&mut self, call: &ToolCall) -> String;
+}
+
+/// The session-log side of the loop: one method per event dsh records while
+/// the loop runs, called at the point dsh records it (agent.ts: turn/start
+/// before the step loop, step/start before each model call, the inbox user
+/// messages and request/header after the first step starts, assistant/message
+/// after each reply, tool/call and tool/result around each call, step/end in
+/// the step's finally, turn/end with the reason after the loop).
+///
+/// The loop never fails on the log: implementations swallow their own
+/// failures (the session writer warns once on stderr and goes silent).
+pub trait SessionLog {
+    fn turn_start(&mut self, turn: u64);
+    fn user_message(&mut self, turn: u64, content: &str);
+    fn request_header(&mut self);
+    fn step_start(&mut self, turn: u64, step: u64);
+    fn assistant_message(&mut self, turn: u64, step: u64, reply: &Turn);
+    fn tool_call(&mut self, turn: u64, step: u64, call: &ToolCall);
+    fn tool_result(&mut self, turn: u64, step: u64, call_id: &str, content: &str);
+    fn step_end(&mut self, turn: u64, step: u64);
+    fn turn_end(&mut self, turn: u64, end: TurnEnd);
+}
+
+/// Why a turn ended, as dsh records it on turn/end. dsh's kinds are
+/// `completed`, `max-tokens` and `error`; `StepLimit` has no dsh equivalent
+/// (dsh turns end on completion, abort, error, token limit or interrupt), so
+/// the writer records it as dsh-rs's own kind, `step-limit`.
+pub enum TurnEnd {
+    Completed,
+    MaxTokens,
+    StepLimit,
+    Error(String),
 }
 
 /// Why the loop ended.
@@ -44,7 +81,8 @@ pub struct Outcome {
     pub text: String,
 }
 
-/// Runs the loop over one conversation, up to `max_steps` model steps.
+/// Runs the loop over one conversation, up to `max_steps` model steps, with
+/// no session log.
 ///
 /// Each step asks the model with [`Conversation::request`]; an error from
 /// the model ends the loop with that error. A reply cut by the token limit
@@ -52,25 +90,76 @@ pub struct Outcome {
 /// without tool calls stops with [`Stop::Finished`]. Otherwise the assistant
 /// message is pushed, the calls are run in order, and one tool result is
 /// pushed per call. After `max_steps` steps: [`Stop::StepLimit`].
+///
+/// This is [`run_logged`] with a log that does nothing; see there for what
+/// the loop records and when.
 pub fn run(
     conversation: &mut Conversation,
     model: &mut impl Model,
     tools: &mut impl Tools,
     max_steps: u32,
 ) -> Result<Outcome, String> {
+    run_logged(conversation, model, tools, max_steps, &[], &mut SilentLog)
+}
+
+/// The loop with a session log: same steps and same outcome as [`run`], and
+/// at the points dsh records them (agent.ts) the [`SessionLog`] methods are
+/// called. The run is one turn (turn 1).
+///
+/// `opening_user_messages` are the conversation's opening user messages:
+/// dsh claims its inbox at the first step and records each message there, so
+/// they are logged after the first `step/start` and before `request/header`.
+///
+/// The log never changes the outcome: a model error ends the loop with the
+/// error after `step/end` and a `turn/end` whose reason carries it (dsh's
+/// step loop closes the step in its finally, then the turn ends with the
+/// error). A reply cut by the token limit ends the turn with `max-tokens`
+/// after `step/end`; a finished reply with `completed`; the step limit with
+/// `step-limit`.
+pub fn run_logged(
+    conversation: &mut Conversation,
+    model: &mut impl Model,
+    tools: &mut impl Tools,
+    max_steps: u32,
+    opening_user_messages: &[String],
+    log: &mut impl SessionLog,
+) -> Result<Outcome, String> {
     // The text of the last reply that carried tool calls, for a StepLimit
     // outcome; a reply that ends the loop returns its text directly.
     let mut last_text = String::new();
+    // dsh-rs runs one turn per process, as dsh's exec entry does.
+    let turn = 1u64;
+    log.turn_start(turn);
     for step in 1..=max_steps {
+        let step = step as u64;
+        log.step_start(turn, step);
+        if step == 1 {
+            // dsh claims the inbox at the first step and records each
+            // message as user/message, then the first request's header.
+            for message in opening_user_messages {
+                log.user_message(turn, message);
+            }
+            log.request_header();
+        }
         let request = conversation.request();
-        let turn = model.turn(request)?;
+        let reply = match model.turn(request) {
+            Ok(reply) => reply,
+            Err(error) => {
+                // dsh closes the failed step (its finally) and ends the
+                // turn with the error as the reason.
+                log.step_end(turn, step);
+                log.turn_end(turn, TurnEnd::Error(error.clone()));
+                return Err(error);
+            }
+        };
+        log.assistant_message(turn, step, &reply);
         // Split the reply by moving the strings out of the blocks, without
         // cloning: the parser produces at most one text and one reasoning
         // block, so assigning each string out is the whole content.
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut calls = Vec::new();
-        for block in turn.content {
+        for block in reply.content {
             match block {
                 Block::Reasoning(t) => reasoning = t,
                 Block::Text(t) => text = t,
@@ -85,17 +174,21 @@ pub fn run(
         }
         // A reply cut by the token limit may have cut tool-call arguments:
         // stop without running them.
-        if turn.stop_reason == "length" {
+        if reply.stop_reason == "length" {
+            log.step_end(turn, step);
+            log.turn_end(turn, TurnEnd::MaxTokens);
             return Ok(Outcome {
                 stop: Stop::TokenLimit,
-                steps: step,
+                steps: step as u32,
                 text,
             });
         }
         if calls.is_empty() {
+            log.step_end(turn, step);
+            log.turn_end(turn, TurnEnd::Completed);
             return Ok(Outcome {
                 stop: Stop::Finished,
-                steps: step,
+                steps: step as u32,
                 text,
             });
         }
@@ -119,7 +212,9 @@ pub fn run(
                 ..
             } => {
                 for call in &tool_calls {
+                    log.tool_call(turn, step, call);
                     let result = tools.call(call);
+                    log.tool_result(turn, step, &call.id, &result);
                     conversation.push(&Message::ToolResult {
                         content: result,
                         tool_call_id: call.id.clone(),
@@ -131,10 +226,27 @@ pub fn run(
                 unreachable!("the assistant message was just built above")
             }
         }
+        log.step_end(turn, step);
     }
+    log.turn_end(turn, TurnEnd::StepLimit);
     Ok(Outcome {
         stop: Stop::StepLimit,
         steps: max_steps,
         text: last_text,
     })
+}
+
+/// The log of [`run`]: records nothing.
+struct SilentLog;
+
+impl SessionLog for SilentLog {
+    fn turn_start(&mut self, _turn: u64) {}
+    fn user_message(&mut self, _turn: u64, _content: &str) {}
+    fn request_header(&mut self) {}
+    fn step_start(&mut self, _turn: u64, _step: u64) {}
+    fn assistant_message(&mut self, _turn: u64, _step: u64, _reply: &Turn) {}
+    fn tool_call(&mut self, _turn: u64, _step: u64, _call: &ToolCall) {}
+    fn tool_result(&mut self, _turn: u64, _step: u64, _call_id: &str, _content: &str) {}
+    fn step_end(&mut self, _turn: u64, _step: u64) {}
+    fn turn_end(&mut self, _turn: u64, _end: TurnEnd) {}
 }

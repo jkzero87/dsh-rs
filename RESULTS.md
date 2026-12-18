@@ -1003,3 +1003,68 @@ Notes:
   once, 0600 asserted, saved path asserted under the system temp directory. The other five
   diffs were correct too (same wording, same failure behavior, cap-exceeding tests); they
   were reviewed and left in scratch/ab/ until the round ended.
+
+## Piece 8 step 11 — session writer: dsh-shaped session.v4.jsonl (2026-12-18)
+
+Every `dsh-rs exec` run now appends a session log in dsh's shape. New
+`crates/dsh-agent/src/session_log.rs` holds `SessionWriter` (open, path,
+`SessionLog` impl); `agent_loop.rs` gained the `SessionLog` trait,
+`TurnEnd { Completed, MaxTokens, StepLimit, Error }` and `run_logged`,
+with `run` delegating through a no-op `SilentLog`. The bin prints
+`session log: <path>` and takes `--sessions-dir` to override the root.
+
+Layout and permissions mirror dsh: `~/.local/share/dsh-rs/sessions/`
+(`$DSH_HOME`-style root, overridable), then dsh's projectKey dir
+(`/home/jkzero/dsh-rs` -> `--home-jkzero-dsh-rs--`), then
+`session-<uuid4>/session.v4.jsonl`. Dirs are created 0700, the file is
+re-pinned 0600 after every open; the writer refuses a root inside the
+dsh tree (`.local/share/deepseek-harness`). One `write_all` per line,
+plain jsonl (no zstd) — dsh's own v4 encoding for new sessions.
+
+Records: a `Record::Header` (type, version 4, id, createdAt, cwd,
+isSeeded, delegationDepth) then typed events — turn/start, step/start,
+user/message, request/header (tools.json snapshot), assistant/message
+(with usage when the model reports it), tool/call, tool/result, step/end,
+turn/end (reason completed/max-tokens/step-limit/error+{message,code}).
+Fields dsh carries that dsh-rs does not (deliberate omissions):
+provider, adapterDefaults, rpcId, clientTimeZone, replayState,
+interrupted, meta, isError, and the message id on tool results.
+
+Tests (`crates/dsh-agent/tests/session_log.rs`, 2): the replay fixtures
+run through `run_logged` into a real `SessionWriter` — 29 events, seq
+0..28, in dsh's order, typed variants and per-fixture usage keys
+asserted, dir 0700 / file 0600; and a mid-run model error keeps the log
+and ends the turn with reason error. Counts from the commands:
+`cargo test -p dsh-agent -p dsh-protocol` — 60 passed, 0 failed,
+3 ignored (dsh-agent 44: conversation 5, local_tools 11+3 ignored,
+replay_loop 6, request 1, session_log 2, tool_outputs 19; dsh-protocol
+16). `cargo clippy -p dsh-agent -p dsh-protocol --all-targets --
+-D warnings` clean; the roundtrip bin's 6 lints and dsh-protocol's
+enum-size/collapsible-if lints were fixed to keep it green. dsh-logs has
+7 pre-existing lint warnings in untouched code (not in the required
+checks); left as-is.
+
+`dsh-logs` now reads plain jsonl: `process_file` and `process_tool_times`
+pick the reader by magic — zstd frame -> Decoder, anything else -> the
+file as-is. Live check (real Basalt run, exec with the grep-cap task,
+exit 0, 3 steps, correct answer `GREP_MAX_MATCHES` = 250):
+- log: 22 lines = 1 header + 21 events (3x step/start, user/message,
+  assistant/message, tool/call, tool/result, step/end; 1x turn/start,
+  request/header, turn/end);
+- `roundtrip --dir ~/.local/share/dsh-rs/sessions`: identical 22/22
+  (100.0000%), differing 0; request/header is the one unknown type
+  (no typed variant, expected);
+- `dsh-logs usage --dir ...`: 1 session row — turns 1, steps 3,
+  tool_calls 3, input 17123, cached 12114, uncached 5009, output 577,
+  peak 7609; skipped lines: 0;
+- `dsh-logs tool-times --dir ...`: 3 measured calls (read 1 ms, grep
+  25 ms, bash 34 ms), 0 bad lines, 0 calls without result.
+
+Point 10 (read-only, no implementation): dsh desktop's session list is
+served by `ApiSessionList.list` -> `sessionQuery.listSessions`, which
+merges the persistence backend's listing with live in-memory sessions
+(live wins, sorted by updatedAt desc) — the desktop owns no index. The
+jsonl backend's list is a full folder scan (readdir: sessions root ->
+project dirs -> session dirs -> per-artifact header reads, listing
+cached); the sqlite backend's list is an index scan (`sqlite.scan`)
+cross-checked against routing records and the jsonl dir scan.

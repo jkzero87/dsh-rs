@@ -357,7 +357,7 @@ fn roundtrip_line(out: &mut FileOutcome, line: &str, line_no: u64) {
     let counts = out
         .per_type
         .entry(ty_name.clone())
-        .or_insert_with(TypeCounts::default);
+        .or_default();
     counts.total += 1;
     match kind {
         't' => counts.typed += 1,
@@ -378,7 +378,7 @@ fn roundtrip_line(out: &mut FileOutcome, line: &str, line_no: u64) {
     } else {
         out.diffs_total += 1;
         if out.diffs.len() < 5 {
-            out.diffs.push(make_diff(&out.path, line_no, &rec, &line, &got));
+            out.diffs.push(make_diff(&out.path, line_no, &rec, line, &got));
         }
     }
 }
@@ -440,22 +440,20 @@ fn check_event(e: &Event, ev: &FastEvent) -> Option<String> {
                 }
             }
         },
-        (EventData::ApprovalAsked(d), "approval/asked") => {
-            if ev.tool_name.as_deref() != Some(d.tool_name.as_str()) {
+        (EventData::ApprovalAsked(d), "approval/asked")
+            if ev.tool_name.as_deref() != Some(d.tool_name.as_str()) => {
                 bad.push(format!(
                     "toolName: lossless {:?} != fast {:?}",
                     d.tool_name, ev.tool_name
                 ));
             }
-        }
-        (EventData::ApprovalDecided(d), "approval/decided") => {
-            if ev.outcome.as_deref() != Some(d.outcome.as_str()) {
+        (EventData::ApprovalDecided(d), "approval/decided")
+            if ev.outcome.as_deref() != Some(d.outcome.as_str()) => {
                 bad.push(format!(
                     "outcome: lossless {:?} != fast {:?}",
                     d.outcome, ev.outcome
                 ));
             }
-        }
         (
             EventData::Unknown(_),
             "tool/call" | "assistant/message" | "approval/asked" | "approval/decided",
@@ -485,12 +483,13 @@ fn open_log(path: &Path) -> std::io::Result<Box<dyn Read>> {
 
 /// Best-effort event type of a raw line, from its `{"type":"..."}` prefix.
 fn raw_type_prefix(s: &str) -> String {
-    if let Some(rest) = s.strip_prefix("{\"type\":\"") {
-        if let Some(end) = rest.find('"') {
-            return rest[..end].to_string();
-        }
+    match s
+        .strip_prefix("{\"type\":\"")
+        .and_then(|rest| rest.find('"').map(|end| &rest[..end]))
+    {
+        Some(ty) => ty.to_string(),
+        None => "<unscanned>".to_string(),
     }
-    "<unscanned>".to_string()
 }
 
 fn make_diff(path: &str, line_no: u64, rec: &Record, orig: &str, got: &str) -> Diff {
@@ -639,7 +638,7 @@ fn report_roundtrip(dir: &Path, threads: usize, outcomes: &[FileOutcome]) {
         identical += o.identical;
         diffs_total += o.diffs_total;
         for (ty, c) in &o.per_type {
-            let e = per_type.entry(ty.clone()).or_insert_with(TypeCounts::default);
+            let e = per_type.entry(ty.clone()).or_default();
             e.total += c.total;
             e.typed += c.typed;
             e.unknown += c.unknown;

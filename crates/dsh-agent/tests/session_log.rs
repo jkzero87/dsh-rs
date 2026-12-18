@@ -1,0 +1,534 @@
+//! The session log of a run (piece 8 step 11): the replayed conversation
+//! written through the real `SessionWriter` must come out dsh-shaped, in
+//! dsh's event order, with continuous seq numbers; a model error mid-run
+//! must keep the log and end the turn with dsh's error reason.
+//!
+//! The layout is checked against dsh's own rules: the session directory is
+//! `<root>/<projectKey(cwd)>/session-<uuid>/session.v4.jsonl`, directories
+//! 0700 and the file 0600.
+
+use dsh_agent::agent_loop::{Model, Stop, Tools, run_logged};
+use dsh_agent::conversation::Conversation;
+use dsh_agent::session_log::{SessionWriter, WriterOptions};
+use dsh_agent::{Message, RequestHead, ToolCall};
+use dsh_llm::{Block, Turn, parse_stream};
+use dsh_protocol::{EventData, Record, parse_line};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn fixture(name: &str) -> Vec<u8> {
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    fs::read(&path).unwrap_or_else(|error| panic!("read {path}: {error}"))
+}
+
+fn request_fixture(step: usize) -> String {
+    String::from_utf8(fixture(&format!("minimal-{step:03}-request.json"))).expect("UTF-8")
+}
+
+fn recorded_messages(step: usize) -> Vec<Value> {
+    let body: Value = serde_json::from_str(&request_fixture(step)).expect("request JSON");
+    body["messages"].as_array().expect("messages").clone()
+}
+
+fn head() -> RequestHead {
+    let body: Value = serde_json::from_str(&request_fixture(1)).expect("request JSON");
+    RequestHead {
+        model: body["model"].as_str().expect("model").to_string(),
+        max_completion_tokens: body["max_completion_tokens"].as_u64().expect("tokens") as u32,
+        reasoning_effort: body["reasoning_effort"].as_str().expect("effort").to_string(),
+    }
+}
+
+/// The three user messages that open the recorded conversation.
+fn opening_messages() -> Vec<String> {
+    recorded_messages(1)[1..]
+        .iter()
+        .map(|message| message["content"].as_str().expect("user text").to_string())
+        .collect()
+}
+
+/// Checks each request against the recording, then answers with the recorded stream.
+struct RecordedModel {
+    step: usize,
+}
+
+impl Model for RecordedModel {
+    fn turn(&mut self, request: &str) -> Result<Turn, String> {
+        self.step += 1;
+        let expected = request_fixture(self.step);
+        assert_eq!(request, expected, "request {} differs from the recording", self.step);
+        parse_stream(&fixture(&format!("minimal-{:03}-response.raw", self.step)))
+    }
+}
+
+/// Answers each call with the result dsh recorded for that call id.
+struct RecordedTools {
+    results: HashMap<String, String>,
+}
+
+impl Tools for RecordedTools {
+    fn call(&mut self, call: &ToolCall) -> String {
+        self.results.remove(&call.id).expect("a recorded result, used once")
+    }
+}
+
+/// A model that answers from a list.
+struct ScriptedModel {
+    turns: Vec<Result<Turn, String>>,
+}
+
+impl ScriptedModel {
+    fn new(mut turns: Vec<Result<Turn, String>>) -> Self {
+        turns.reverse();
+        ScriptedModel { turns }
+    }
+}
+
+impl Model for ScriptedModel {
+    fn turn(&mut self, _request: &str) -> Result<Turn, String> {
+        self.turns.pop().expect("a scripted turn")
+    }
+}
+
+/// Echoes the call id.
+#[derive(Default)]
+struct EchoTools;
+
+impl Tools for EchoTools {
+    fn call(&mut self, call: &ToolCall) -> String {
+        format!("result of {}", call.id)
+    }
+}
+
+fn turn(stop_reason: &str, content: Vec<Block>) -> Result<Turn, String> {
+    Ok(Turn { content, stop_reason: stop_reason.to_string(), usage: Value::Null })
+}
+
+fn tool_call(id: &str) -> Block {
+    Block::ToolCall { id: id.to_string(), name: "bash".to_string(), arguments: "{}".to_string() }
+}
+
+/// The cached tokens of a recorded stream, as the writer would see them:
+/// `None` when the stream reports no cache reads (the writer omits the key).
+fn fixture_cache(step: usize) -> Option<u64> {
+    let text = String::from_utf8(fixture(&format!("minimal-{step:03}-response.raw"))).unwrap();
+    let mut cached = None;
+    for line in text.lines() {
+        let Some(payload) = line.strip_prefix("data: ") else { continue };
+        let Ok(chunk) = serde_json::from_str::<Value>(payload) else { continue };
+        if let Some(value) = chunk["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64() {
+            cached = Some(value);
+        }
+    }
+    cached.filter(|value| *value > 0)
+}
+
+/// A unique temp root for one test; the caller removes it at the end.
+fn temp_root(name: &str) -> PathBuf {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("dsh-rs-session-log-{name}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn writer_options<'a>(root: &'a Path) -> WriterOptions<'a> {
+    WriterOptions {
+        sessions_root: Some(root),
+        // Not a real directory on this machine: the log only records the
+        // path, and dsh's projectKey rules are what the layout check needs.
+        cwd: Path::new("/home/jkzero/dsh-rs"),
+        model: "qwen4-35b-a3b-nvfp4",
+        reasoning_effort: "low",
+        max_completion_tokens: 16384,
+    }
+}
+
+/// The one session directory under the temp root, and its log file.
+fn sole_session(root: &Path) -> (PathBuf, PathBuf) {
+    let project = root.join("--home-jkzero-dsh-rs--");
+    assert!(project.is_dir(), "the project directory exists: {project:?}");
+    let mut sessions: Vec<PathBuf> =
+        fs::read_dir(&project).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(sessions.len(), 1, "exactly one session directory under {project:?}");
+    let session = sessions.pop().unwrap();
+    assert!(
+        session.file_name().unwrap().to_string_lossy().starts_with("session-"),
+        "the session directory is named after the session id: {session:?}"
+    );
+    let file = session.join("session.v4.jsonl");
+    assert!(file.is_file(), "the log file exists: {file:?}");
+    (session, file)
+}
+
+/// Every line of the log, parsed; the header separate from the events.
+fn read_log(file: &Path) -> (dsh_protocol::SessionHeader, Vec<dsh_protocol::Event>) {
+    let text = fs::read_to_string(file).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(!lines.is_empty(), "the log is not empty");
+    let header = match parse_line(lines[0]).expect("line 0 parses") {
+        Record::Header(header) => *header,
+        other => panic!("line 0 is not a header: {other:?}"),
+    };
+    let events = lines[1..]
+        .iter()
+        .enumerate()
+        .map(|(index, line)| match parse_line(line) {
+            Ok(Record::Event(event)) => *event,
+            Ok(other) => panic!("line {} is not an event: {other:?}", index + 2),
+            Err(error) => panic!("line {} does not parse: {error}", index + 2),
+        })
+        .collect();
+    (header, events)
+}
+
+#[test]
+fn the_replay_run_writes_a_dsh_shaped_log() {
+    let root = temp_root("replay");
+    let opening = opening_messages();
+    assert_eq!(opening.len(), 3);
+
+    // The expected calls and results, straight from the recording.
+    let calls: Vec<(String, String, String)> = recorded_messages(5)
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .filter_map(|message| message["tool_calls"].as_array().cloned())
+        .flatten()
+        .map(|call| {
+            let text = |key: &str| call[key].as_str().expect("tool call field").to_string();
+            let arguments = call["function"]["arguments"].as_str().expect("arguments").to_string();
+            let name = call["function"]["name"].as_str().expect("name").to_string();
+            (text("id"), name, arguments)
+        })
+        .collect();
+    assert_eq!(calls.len(), 4);
+    let results: HashMap<String, String> = recorded_messages(5)
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| {
+            let text = |key: &str| message[key].as_str().expect("tool message").to_string();
+            (text("tool_call_id"), text("content"))
+        })
+        .collect();
+    assert_eq!(results.len(), 4);
+    let expected_results = results.clone();
+
+    let mut conversation = Conversation::new(&head());
+    for text in &opening {
+        conversation.push(&Message::User(text.clone()));
+    }
+
+    let mut writer = SessionWriter::open(writer_options(&root));
+    let path = writer.path().expect("the log opened").to_path_buf();
+    let outcome = run_logged(
+        &mut conversation,
+        &mut RecordedModel { step: 0 },
+        &mut RecordedTools { results },
+        10,
+        &opening,
+        &mut writer,
+    )
+    .expect("the loop runs");
+    assert_eq!(outcome.stop, Stop::Finished);
+    assert_eq!(outcome.steps, 5);
+    drop(writer);
+
+    // The layout: <root>/<projectKey(cwd)>/session-<uuid>/session.v4.jsonl,
+    // directories 0700 and the file 0600.
+    let (session, file) = sole_session(&root);
+    assert_eq!(file, path);
+    assert_eq!(fs::metadata(&session).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+
+    let (header, events) = read_log(&file);
+    assert_eq!(header.version, 4);
+    assert!(header.id.starts_with("session-"));
+    assert_eq!(header.cwd.as_deref(), Some("/home/jkzero/dsh-rs"));
+    assert!(!header.is_seeded);
+    assert_eq!(header.delegation_depth, Some(0));
+    assert!(header.parent_session.is_none());
+    assert!(header.origin.is_none());
+    assert!(header.agent_preset.is_none());
+    assert_eq!(
+        header.keys,
+        ["type", "version", "id", "createdAt", "cwd", "isSeeded", "delegationDepth"]
+    );
+
+    // The event sequence, in dsh's order: turn/start; the first step carries
+    // the inbox user messages and the request header; each tool step is
+    // step/start, assistant/message, tool/call, tool/result, step/end; the
+    // last step has no calls; turn/end closes.
+    let expected = [
+        "turn/start",
+        "step/start", "user/message", "user/message", "user/message", "request/header",
+        "assistant/message", "tool/call", "tool/result", "step/end",
+        "step/start", "assistant/message", "tool/call", "tool/result", "step/end",
+        "step/start", "assistant/message", "tool/call", "tool/result", "step/end",
+        "step/start", "assistant/message", "tool/call", "tool/result", "step/end",
+        "step/start", "assistant/message", "step/end",
+        "turn/end",
+    ];
+    assert_eq!(events.len(), expected.len());
+    for (index, (event, ty)) in events.iter().zip(expected).enumerate() {
+        assert_eq!(event.ty, ty, "event {index}");
+        assert_eq!(event.seq, index as u64, "seq is continuous from 0");
+        assert_eq!(event.top_keys, ["type", "seq", "time", "data"], "envelope keys");
+    }
+
+    // turn/start and the first step.
+    match &events[0].data {
+        EventData::TurnStart(data) => {
+            assert_eq!(data.turn, 1);
+            assert_eq!(data.keys, ["turn"]);
+        }
+        other => panic!("event 0: {other:?}"),
+    }
+    match &events[1].data {
+        EventData::StepStart(data) => {
+            assert_eq!((data.turn, data.step), (1, 1));
+        }
+        other => panic!("event 1: {other:?}"),
+    }
+
+    // The three user messages, in order.
+    for (offset, text) in opening.iter().enumerate() {
+        match &events[2 + offset].data {
+            EventData::UserMessage(data) => {
+                assert_eq!(data.role, "user");
+                assert_eq!(data.content[0]["type"], "text");
+                assert_eq!(data.content[0]["text"], *text);
+                assert_eq!(data.source, serde_json::json!({"kind": "user"}));
+                assert!(!data.id.is_empty());
+                assert_eq!(data.keys, ["content", "source", "role", "id"]);
+            }
+            other => panic!("event {}: {other:?}", 2 + offset),
+        }
+    }
+
+    // request/header: the config without a provider, the tools in dsh's
+    // entry shape, and the initial reason. No typed variant exists for this
+    // event, so it stays as raw JSON.
+    match &events[5].data {
+        EventData::Unknown(data) => {
+            assert_eq!(events[5].data_keys, ["header", "reason"]);
+            let config = &data["header"]["config"];
+            assert_eq!(config["model"], "qwen4-35b-a3b-nvfp4");
+            assert_eq!(config["reasoningEffort"], "low");
+            assert_eq!(config["maxTokens"], 16384);
+            assert_eq!(
+                config.as_object().unwrap().keys().collect::<Vec<_>>(),
+                ["model", "reasoningEffort", "maxTokens"]
+            );
+            let tools = data["header"]["tools"].as_array().expect("tools");
+            assert_eq!(tools.len(), 7);
+            for tool in tools {
+                assert_eq!(
+                    tool.as_object().unwrap().keys().collect::<Vec<_>>(),
+                    ["name", "description", "parameters"]
+                );
+            }
+            assert_eq!(data["reason"], "initial");
+        }
+        other => panic!("event 5: {other:?}"),
+    }
+
+    // Each tool step: the assistant message, the call, the result. The
+    // recorded replies carry reasoning and a tool call; step 2 also carries
+    // a text block, in the order the stream produced them.
+    let tool_steps = [6usize, 11, 16, 21];
+    let expected_types = [
+        vec!["reasoning", "tool-call"],
+        vec!["reasoning", "text", "tool-call"],
+        vec!["reasoning", "tool-call"],
+        vec!["reasoning", "tool-call"],
+    ];
+    for (index, step) in tool_steps.iter().enumerate() {
+        let call = &calls[index];
+        match &events[*step].data {
+            EventData::AssistantMessage(data) => {
+                assert_eq!((data.turn, data.step), (1, index as u64 + 1));
+                assert_eq!(data.message["role"], "assistant");
+                assert_eq!(data.message["source"]["kind"], "model");
+                assert_eq!(data.message["source"]["model"], "qwen4-35b-a3b-nvfp4");
+                assert!(!data.message["id"].as_str().unwrap().is_empty());
+                let content = data.message["content"].as_array().expect("content");
+                let types: Vec<&str> =
+                    content.iter().map(|b| b["type"].as_str().expect("block type")).collect();
+                assert_eq!(types, expected_types[index], "block order of step {}", index + 1);
+                let call_block = content
+                    .iter()
+                    .find(|b| b["type"] == "tool-call")
+                    .expect("a tool-call block");
+                assert_eq!(call_block["id"], call.0);
+                assert_eq!(call_block["name"], call.1);
+                assert_eq!(call_block["arguments"], call.2);
+                let usage = data.usage.as_ref().expect("the reply carries usage");
+                assert!(usage.input_tokens > 0);
+                assert!(usage.output_tokens > 0);
+                // Steps 2 to 4 read the prompt from cache; step 1 does not.
+                let expected_cache = fixture_cache(index + 1);
+                assert_eq!(usage.cache_read_tokens, expected_cache);
+                let total = usage.extra.get("totalTokens").and_then(Value::as_u64).expect("totalTokens");
+                assert_eq!(
+                    usage.input_tokens + usage.output_tokens + usage.cache_read_tokens.unwrap_or(0),
+                    total
+                );
+                let expected_keys: Vec<String> = if expected_cache.is_some() {
+                    ["inputTokens", "outputTokens", "totalTokens", "cacheReadTokens"]
+                        .map(String::from)
+                        .to_vec()
+                } else {
+                    ["inputTokens", "outputTokens", "totalTokens"].map(String::from).to_vec()
+                };
+                assert_eq!(usage.keys, expected_keys);
+                assert_eq!(data.stream, serde_json::json!([]));
+                assert_eq!(data.interrupted, None);
+                assert_eq!(data.keys, ["turn", "step", "message", "usage", "stream"]);
+            }
+            other => panic!("event {step}: {other:?}"),
+        }
+        match &events[*step + 1].data {
+            EventData::ToolCall(data) => {
+                assert_eq!((data.turn, data.step), (1, index as u64 + 1));
+                assert_eq!((data.call_id.as_str(), data.name.as_str()), (call.0.as_str(), call.1.as_str()));
+                assert_eq!(data.arguments, call.2);
+                assert_eq!(data.keys, ["turn", "step", "callId", "name", "arguments"]);
+            }
+            other => panic!("event {}: {other:?}", *step + 1),
+        }
+        match &events[*step + 2].data {
+            EventData::ToolResult(data) => {
+                assert_eq!((data.turn, data.step), (1, index as u64 + 1));
+                assert_eq!(data.message["role"], "tool");
+                assert_eq!(data.message["toolCallId"], call.0);
+                assert_eq!(data.message["source"]["kind"], "tool");
+                assert_eq!(data.message["source"]["callId"], call.0);
+                assert_eq!(data.message["content"][0]["type"], "text");
+                let expected = expected_results.get(&call.0).expect("a recorded result");
+                assert_eq!(data.message["content"][0]["text"], *expected);
+                assert!(data.error.is_none());
+                assert!(data.meta.is_none());
+                assert_eq!(data.keys, ["turn", "step", "message"]);
+            }
+            other => panic!("event {}: {other:?}", *step + 2),
+        }
+        match &events[*step + 3].data {
+            EventData::StepEnd(data) => {
+                assert_eq!((data.turn, data.step), (1, index as u64 + 1));
+            }
+            other => panic!("event {}: {other:?}", *step + 3),
+        }
+    }
+
+    // The last step: reasoning and the final text, no calls.
+    match &events[26].data {
+        EventData::AssistantMessage(data) => {
+            assert_eq!((data.turn, data.step), (1, 5));
+            let content = data.message["content"].as_array().expect("content");
+            let types: Vec<&str> =
+                content.iter().map(|b| b["type"].as_str().expect("block type")).collect();
+            assert_eq!(types, ["reasoning", "text"]);
+            assert!(!content[1]["text"].as_str().unwrap().is_empty());
+        }
+        other => panic!("event 26: {other:?}"),
+    }
+
+    // turn/end: completed, the reason with only its kind.
+    match &events[28].data {
+        EventData::TurnEnd(data) => {
+            assert_eq!(data.turn, 1);
+            assert_eq!(data.reason.kind, "completed");
+            assert!(data.reason.extra.is_empty());
+            assert_eq!(data.reason.keys, ["kind"]);
+            assert_eq!(data.keys, ["turn", "reason"]);
+        }
+        other => panic!("event 28: {other:?}"),
+    }
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_mid_run_error_keeps_the_log_and_ends_the_turn_with_the_error() {
+    let root = temp_root("error");
+    let opening = vec!["the task".to_string()];
+
+    let mut conversation = Conversation::new(&head());
+    conversation.push(&Message::User(opening[0].clone()));
+
+    let mut writer = SessionWriter::open(writer_options(&root));
+    let path = writer.path().expect("the log opened").to_path_buf();
+    let mut model = ScriptedModel::new(vec![
+        turn("toolUse", vec![tool_call("a")]),
+        Err("connection closed".to_string()),
+    ]);
+    let error = run_logged(
+        &mut conversation,
+        &mut model,
+        &mut EchoTools,
+        10,
+        &opening,
+        &mut writer,
+    )
+    .expect_err("the model error ends the loop");
+    assert_eq!(error, "connection closed");
+    drop(writer);
+
+    let (_, file) = sole_session(&root);
+    assert_eq!(file, path);
+    let (header, events) = read_log(&file);
+    assert_eq!(header.version, 4);
+
+    // The events up to the error survive: the first step ran one call, then
+    // the second step failed at the model. dsh closes the failed step and
+    // ends the turn with the error as the reason.
+    let expected = [
+        "turn/start",
+        "step/start", "user/message", "request/header",
+        "assistant/message", "tool/call", "tool/result", "step/end",
+        "step/start", "step/end",
+        "turn/end",
+    ];
+    assert_eq!(events.len(), expected.len());
+    for (index, (event, ty)) in events.iter().zip(expected).enumerate() {
+        assert_eq!(event.ty, ty, "event {index}");
+        assert_eq!(event.seq, index as u64, "seq is continuous from 0");
+    }
+
+    // The first step's reply carries no usable usage, so the key is omitted.
+    match &events[4].data {
+        EventData::AssistantMessage(data) => {
+            assert!(data.usage.is_none(), "no usable usage in the scripted reply");
+            assert_eq!(data.keys, ["turn", "step", "message", "stream"]);
+            let content = data.message["content"].as_array().expect("content");
+            assert_eq!(content.len(), 1);
+            assert_eq!(content[0]["type"], "tool-call");
+        }
+        other => panic!("event 4: {other:?}"),
+    }
+    match &events[6].data {
+        EventData::ToolResult(data) => {
+            assert_eq!(data.message["content"][0]["text"], "result of a");
+        }
+        other => panic!("event 6: {other:?}"),
+    }
+
+    // turn/end: the error reason with dsh's message and UNKNOWN code.
+    match &events[10].data {
+        EventData::TurnEnd(data) => {
+            assert_eq!(data.turn, 1);
+            assert_eq!(data.reason.kind, "error");
+            assert_eq!(data.reason.keys, ["kind", "error"]);
+            let error = &data.reason.extra["error"];
+            assert_eq!(error["message"], "connection closed");
+            assert_eq!(error["code"], "UNKNOWN");
+        }
+        other => panic!("event 10: {other:?}"),
+    }
+
+    fs::remove_dir_all(&root).unwrap();
+}

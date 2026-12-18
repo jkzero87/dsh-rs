@@ -1,10 +1,15 @@
 //! `dsh-rs exec`: the headless agent on a live model (piece 8, step 8).
 //!
 //! Opens a Conversation with dsh's three user messages (task, runtime
-//! context, time line), runs `agent_loop::run` against Basalt through
+//! context, time line), runs `agent_loop::run_logged` against Basalt through
 //! `dsh_llm::client` and the real `LocalTools`, prints one line per step to
 //! stderr and only the final text to stdout. Exit code 0 only when the loop
 //! ends with `Stop::Finished`.
+//!
+//! The run is also logged as a dsh session (piece 8 step 11): one
+//! `session.v4.jsonl` line per event under the session root, printed to
+//! stderr at the end. A log that cannot be written warns once and never
+//! fails the task.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -14,6 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use dsh_agent::agent_loop::{self, Model, Stop, Tools};
 use dsh_agent::conversation::Conversation;
 use dsh_agent::local_tools::LocalTools;
+use dsh_agent::session_log::{self, SessionWriter};
 use dsh_agent::{Message, RequestHead, ToolCall, time_line};
 use dsh_llm::Turn;
 
@@ -67,6 +73,7 @@ struct Args {
     effort: String,
     max_steps: u32,
     base_url: String,
+    sessions_dir: Option<PathBuf>,
     task: String,
 }
 
@@ -93,20 +100,29 @@ fn run() -> Result<(), String> {
         reasoning_effort: args.effort.clone(),
     };
     let mut conversation = Conversation::new(&head);
+    // The same three messages, kept as text for the session log: dsh-rs
+    // records them as user/message events at the first step.
+    let timeline_text = time_line(1, 1, &timestamp, "America/Bogota");
+    let opening_user_messages = vec![args.task.clone(), context.clone(), timeline_text.clone()];
     conversation.push(&Message::User(args.task.clone()));
     conversation.push(&Message::User(context));
-    conversation.push(&Message::User(time_line(
-        1,
-        1,
-        &timestamp,
-        "America/Bogota",
-    )));
+    conversation.push(&Message::User(timeline_text));
 
     // The step state is shared by the model and the tools wrappers so the
     // stderr line of a step can carry both timings.
     let shared = Rc::new(RefCell::new(StepState::default()));
     // The run totals are shared the same way and never reset.
     let totals = Rc::new(RefCell::new(Totals::default()));
+    // The session log (piece 8 step 11), opened before the loop so the
+    // header exists even if the model fails on the first step. A log that
+    // cannot be written warns once and stays silent: the task continues.
+    let mut log = SessionWriter::open(session_log::WriterOptions {
+        sessions_root: args.sessions_dir.as_deref(),
+        cwd: &cwd,
+        model: MODEL,
+        reasoning_effort: &args.effort,
+        max_completion_tokens: MAX_COMPLETION_TOKENS,
+    });
     let mut model = LiveModel {
         base_url: args.base_url.clone(),
         current: 0,
@@ -118,7 +134,19 @@ fn run() -> Result<(), String> {
         shared,
         totals: Rc::clone(&totals),
     };
-    let outcome = agent_loop::run(&mut conversation, &mut model, &mut tools, args.max_steps)?;
+    let outcome = agent_loop::run_logged(
+        &mut conversation,
+        &mut model,
+        &mut tools,
+        args.max_steps,
+        &opening_user_messages,
+        &mut log,
+    );
+    // The log path goes to stderr at the end, also when the run failed.
+    if let Some(path) = log.path() {
+        eprintln!("session log: {}", path.display());
+    }
+    let outcome = outcome?;
     if model.current > 0 {
         log_step(model.current, &model.shared);
     }
@@ -225,12 +253,13 @@ fn parse_args() -> Result<Args, String> {
         effort: "low".to_string(),
         max_steps: DEFAULT_MAX_STEPS,
         base_url: DEFAULT_BASE_URL.to_string(),
+        sessions_dir: None,
         task: String::new(),
     };
     let mut task_given = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--cwd" | "--effort" | "--max-steps" | "--base-url" => {
+            "--cwd" | "--effort" | "--max-steps" | "--base-url" | "--sessions-dir" => {
                 let Some(value) = args.next() else {
                     return Err(format!("{arg} needs a value"));
                 };
@@ -242,6 +271,7 @@ fn parse_args() -> Result<Args, String> {
                             .parse()
                             .map_err(|e| format!("--max-steps {value:?}: {e}"))?
                     }
+                    "--sessions-dir" => parsed.sessions_dir = Some(PathBuf::from(value)),
                     _ => parsed.base_url = value,
                 }
             }
@@ -262,7 +292,7 @@ fn parse_args() -> Result<Args, String> {
 
 fn usage() -> String {
     "usage: dsh-rs exec [--cwd DIR] [--effort low] [--max-steps 50] \
-     [--base-url http://127.0.0.1:8094/v1] \"TASK\""
+     [--base-url http://127.0.0.1:8094/v1] [--sessions-dir DIR] \"TASK\""
         .to_string()
 }
 
