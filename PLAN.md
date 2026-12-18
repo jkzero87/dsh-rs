@@ -1,30 +1,71 @@
 # dsh-rs — rewriting the DeepSeek Harness core in Rust, piece by piece
-Goal: learn Rust by rewriting the core of DeepSeek Harness (dsh, MIT), the agent I use every day, one piece at a time while dsh keeps working.
+
+Goal: learn Rust by rewriting the core of DeepSeek Harness (dsh, MIT), the agent I use every day, while dsh keeps working.
+
 ## The rule
+
 A Rust piece replaces the TypeScript one only if, on real tests:
 1. Correctness: it matches dsh's behavior on the oracle (100%, or every difference is documented as a bug in the original).
 2. Performance: wall time, peak RAM and CPU, measured on real workloads, are equal or better.
+3. Tests are never edited to make a port pass. A needed test change is reviewed as a possible porting bug.
+
 If it is really worse (measured, not estimated), the TypeScript piece stays and the result is recorded in RESULTS.md.
-## How (strangler pattern)
-- dsh is never switched off. Each piece enters behind the same interface, with automatic fallback to the TypeScript implementation.
-- Integration is chosen per piece: standalone binary, napi-rs addon inside dsh's Node, or WASM inside a plugin. In-process vs cross-process is measured, because that is often where the real gain is.
-- The oracle is the current dsh: real session logs, its test suites, its written contracts.
+
+## What pieces 1-4b taught, and what others found
+
+- Design beats language. Literal ports gained little or lost; redesigned ones won (pieces 2 and 3c). Others report the same: Bun's language-only rewrite gained about 2-5%, while the large gains of the GitHub Copilot runtime (about 18x in-process) and Prime Agent came with architecture changes.
+- Rust wins as its own process and loses behind a per-call boundary (4b won 60x per spawn; 3d lost to WASM compile and warm-up). Copilot's port also lists performance regressions at the Rust/TypeScript boundary.
+- Measure where the time goes before porting (piece 4: the work was 0.1 ms of an 11 ms call).
+- Check that the oracle compares what you think (3c: the redesigned judge was never diffed at first).
+- Compiling is not correctness: Rust does not prevent deadlocks, leaks or logic races; review stays necessary.
+- The model is 82-84% of an agent's active time (RESULTS.md, 2026-12-17). End-to-end wins must be measured on real tasks, not only micro-benchmarks.
+
+## Strategy: a Rust agent beside dsh, not small pieces inside it
+
+Small Rust functions called from dsh's JavaScript lose to the boundary. Inside a Rust process there is no boundary: the judge_fast core (2.9x) and the tool core run natively. So the remaining work builds `dsh-rs exec`, a headless agent that runs beside dsh and is compared with it end to end. Order follows the Copilot port: leaves first (done), then model client and tools, the session loop last.
+
+The front door is dsh's own SDK protocol (packages/sdk/protocol: newline-delimited JSON-RPC over stdio, spoken by packages/sdk/client and packages/sdk/server; dsh also ships an automation ACP server in packages/acp/acp). One driver runs the same real task on dsh and on dsh-rs and records outcome, wall time, tokens and steps.
+
+dsh is never switched off. The desktop app keeps using dsh until dsh-rs wins on real tasks.
+
 ## Pieces
+
 | # | Piece | dsh source | Integration | Oracle | Status |
 |---|---|---|---|---|---|
 | 0 | Repo + plan | - | - | - | done |
-| 1 | dsh-logs: session log reader | local-llm-lab tools/token_stats.py | CLI | byte-identical CSV | done |
-| 2 | dsh-protocol: typed session events | packages/session | crate | parse + re-serialize every real log with no change | done |
-| 3 | dsh-guard: auto-approve judge | local-llm-lab plugins/dsh-auto-approve | WASM in the plugin | 33 JS tests + log replay + differential fuzzing vs JS | 3a done (Rust judge crate, 33 tests ported, 65493 differential cases 0 mismatches, measured faster); 3b done (WASM in the plugin, benchmarked: slower per decision, colder start, more RAM — KEEP JS as default, wasm stays opt-in) |
-| 4 | Tool core: edit, read, apply_patch, grep, glob | packages/fs, packages/util/file-operations | napi-rs addon | replay of every real tool call from session logs on fixtures | measurement done (A: dsh-logs tool-times; B: replay floors vs logged; C: linux-scope overhead; D: 60d call/result gaps; E: spawn-chain breakdown — see RESULTS.md). fs core: KEEP JS (read: 0.11 ms replay of 11 ms logged; algorithms are not the bottleneck). Spawn overhead ~114 ms/subprocess = Electron runner process (38 ms startup + ~72 ms module load) + ~6 ms scope; systemctl polling is off the result path → piece 4b: runner in Rust (row below); tool-core port pending |
-| 4b | runner: dsh-runner native launcher | packages/subprocess/subprocess-local (runner.js) | standalone binary, replaces the JS runner process | 19-case differential matrix vs the JS runner (diff.mjs) | done: native runner in use (DSH_NATIVE_RUNNER), A/B bash p50 251→77 ms, grep 243→52 ms; PR https://github.com/jkzero87/dsh-desktop-linux/pull/31 |
-| 5 | landlock-run (C to Rust) | native/system/packages/entry/src/main.c | static binary | launcher.test.js + docs/cli-contract.md | todo |
-| 6 | LLM client: streaming parser | packages/llm | crate | recorded Basalt streams produce the same events | todo |
-| 7 | Agent loop + compaction + session writer: headless dsh-rs exec | packages/core, packages/session, packages/compaction | CLI | the same real tasks run on both: outcome, time, tokens | todo |
-| 8 | Desktop shell: Tauri over the protocol | apps/desktop | app | measured Electron baseline (RAM, CPU) | todo |
+| 1 | dsh-logs: session log reader | local-llm-lab tools/token_stats.py | CLI | byte-identical CSV | done: Rust, 24x |
+| 2 | dsh-protocol: typed session events | packages/session | crate | parse + re-serialize every real log with no change | done: Rust (2.7x, 4.5 MiB vs 222 MiB) |
+| 3 | dsh-guard: auto-approve judge | local-llm-lab plugins/dsh-auto-approve | WASM in the plugin | 33 JS tests + log replay + differential vs JS | done: judge_fast 2.9x in-process, 0 mismatches over 79,493 cases; inside the Node plugin KEEP JS (3b, 3d, 3e: cold start worse). Reused natively in piece 8 |
+| 4 | Tool core: edit, read, apply_patch, grep, glob | packages/fs, packages/util/file-operations | napi-rs addon | replay of real tool calls | done: KEEP JS inside dsh (work is 0.1 ms of 11 ms). Ported natively in piece 8, where there is no boundary |
+| 4b | dsh-runner: native subprocess runner | packages/subprocess/subprocess-local (runner.js) | standalone binary | 19-case differential vs the JS runner | done: Rust, shipped (bash p50 251 -> 77 ms) |
+| 5 | Driver: run a real task through dsh's SDK protocol and record it | packages/sdk/protocol, packages/sdk/client | Rust CLI (client side) | the TypeScript SDK client on the same task: same event sequence | todo (next) |
+| 6 | Model client: request + streaming parser for the Basalt provider | packages/llm | crate | recorded raw streams from real sessions replay to the same events dsh produces; request bodies byte-compared | todo |
+| 7 | Sandboxed exec from Rust, no runner process | packages/util/bwrap, packages/subprocess/subprocess-local, packages/shell/tool-bash | crate | replay of real bash calls: same stdout, stderr, exit code, timeout behavior, environment and spawn flags; launch time vs dsh's 63.8 ms p50 | todo |
+| 7b | Persistent sandboxed shell per session (idea from Codex unified_exec) | - | crate | as 7, plus documented state rules (cwd, env); kept only if it wins on real tasks with the same isolation | todo |
+| 8 | Headless agent `dsh-rs exec`: loop + tools (read, edit, grep, glob, bash) + judge_fast + session writer, speaking the SDK protocol | packages/core, packages/fs, packages/session | CLI | the piece 5 driver runs the same real tasks on both: success, wall time, tokens, steps; system prompt and tool schemas byte-identical to dsh; session logs readable by dsh (dsh-protocol round trip) | todo |
+| 8b | Parallel read-only tool calls | - | in 8 | same real tasks: wall time | todo |
+| 9 | Compaction | packages/compaction | in 8 | same history in -> same compacted context for the deterministic parts; a long real task completes | todo |
+| 10 | Desktop: thin client over the protocol (Tauri) | apps/desktop | app | Electron baseline: RAM, CPU, startup | optional, last |
+| - | landlock-run: C to Rust | native/system/packages/entry/src/main.c | static binary | launcher.test.js + docs/cli-contract.md | optional, for learning only: on this machine bwrap is the active sandbox, so it changes nothing |
+
+## Risks to watch
+
+- Tauri: OpenCode moved its desktop app back from Tauri to Electron; Tauri is only fast when the app's logic is in Rust. That is why piece 10 comes after piece 8.
+- The hard regressions in Copilot's port were lifecycle and disposal, ambient behavior (environment, time zones, spawn flags) and paired operations ported only half-way. Piece 7 records dsh's spawn environment and flags as part of the oracle.
+- Copilot judged side-by-side shadowing of tightly coupled session code too risky. Here the comparison is end to end, between two separate processes driven by the same client, which avoids that coupling.
+
 ## Measurement protocol
-Same input snapshot for both sides; 3 runs; report min and median; /usr/bin/time -v for wall time and peak RSS. One row per piece in RESULTS.md.
+
+Same input snapshot for both sides; 3 runs; report min and median; /usr/bin/time -v for wall time and peak RSS. Real tasks (pieces 5 and 8): same model, same reasoning level, same prompt, runs interleaved between dsh and dsh-rs, one row per task in RESULTS.md.
+
 ## Licenses
+
 dsh is MIT (Copyright 2026 DeepSeek). packages/fs/fs-patch contains Apache-2.0 code from OpenAI codex-rs. landlock-run is BSD-3-Clause. Their notices are kept in NOTICE. Independent project, not affiliated with DeepSeek.
+
 ## References
-OpenAI codex-rs (Codex CLI rewritten from TypeScript to Rust), goose (Rust agent moving its desktop app from Electron to Tauri).
+
+- OpenAI codex-rs: Codex CLI rewritten from TypeScript to Rust; unified_exec persistent exec sessions.
+- goose: Rust agent; desktop moving from Electron to Tauri over ACP.
+- GitHub, "Migrating the GitHub Copilot runtime to Rust, using Copilot" (2026): order of the port, verification rules, boundary costs.
+- yage.ai, "AI 开始写 agent 的执行层：Rust 的胜出理由，和它的三个漏洞" (2026-10-14): architecture vs language gains.
+- Agent Client Protocol Rust SDK: crate agent-client-protocol.
