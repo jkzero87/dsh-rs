@@ -38,6 +38,23 @@ struct StepState {
     tool_args: Option<String>,
 }
 
+/// The whole run's totals: summed over every step and never reset. The token
+/// counts are Basalt's raw numbers: prompt tokens are `inputTokens` plus
+/// `cacheReadTokens` (the usage chunk splits the prompt that way), completion
+/// tokens are `outputTokens`.
+#[derive(Default)]
+struct Totals {
+    model_ms: f64,
+    tool_ms: f64,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+}
+
+/// One integer field of a turn's usage object; missing or null counts as 0.
+fn usage_field(usage: &serde_json::Value, key: &str) -> i64 {
+    usage.get(key).and_then(|v| v.as_i64()).unwrap_or(0)
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("dsh-rs: {e}");
@@ -88,18 +105,30 @@ fn run() -> Result<(), String> {
     // The step state is shared by the model and the tools wrappers so the
     // stderr line of a step can carry both timings.
     let shared = Rc::new(RefCell::new(StepState::default()));
+    // The run totals are shared the same way and never reset.
+    let totals = Rc::new(RefCell::new(Totals::default()));
     let mut model = LiveModel {
         base_url: args.base_url.clone(),
         current: 0,
         shared: Rc::clone(&shared),
+        totals: Rc::clone(&totals),
     };
     let mut tools = TimedTools {
         inner: LocalTools::new(cwd),
         shared,
+        totals: Rc::clone(&totals),
     };
     let outcome = agent_loop::run(&mut conversation, &mut model, &mut tools, args.max_steps)?;
     if model.current > 0 {
         log_step(model.current, &model.shared);
+    }
+    // One final stderr line: the run's totals (piece 8 step 10 measures them).
+    {
+        let t = totals.borrow();
+        eprintln!(
+            "summary: steps={} model_ms={:.1} tool_ms={:.1} prompt_tokens={} completion_tokens={}",
+            outcome.steps, t.model_ms, t.tool_ms, t.prompt_tokens, t.completion_tokens
+        );
     }
 
     // stdout carries only the final text.
@@ -120,6 +149,7 @@ struct LiveModel {
     /// Steps started so far; also the number of the step being asked.
     current: u32,
     shared: Rc<RefCell<StepState>>,
+    totals: Rc<RefCell<Totals>>,
 }
 
 impl Model for LiveModel {
@@ -132,6 +162,13 @@ impl Model for LiveModel {
         let (turn, stats) =
             dsh_llm::client::call(request.as_bytes(), &self.base_url).map_err(|e| e.message)?;
         self.shared.borrow_mut().model_ms = stats.total_ms;
+        {
+            let mut t = self.totals.borrow_mut();
+            t.model_ms += stats.total_ms;
+            t.prompt_tokens += usage_field(&turn.usage, "inputTokens")
+                + usage_field(&turn.usage, "cacheReadTokens");
+            t.completion_tokens += usage_field(&turn.usage, "outputTokens");
+        }
         Ok(turn)
     }
 }
@@ -140,14 +177,17 @@ impl Model for LiveModel {
 struct TimedTools {
     inner: LocalTools,
     shared: Rc<RefCell<StepState>>,
+    totals: Rc<RefCell<Totals>>,
 }
 
 impl Tools for TimedTools {
     fn call(&mut self, call: &ToolCall) -> String {
         let started = Instant::now();
         let result = self.inner.call(call);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.totals.borrow_mut().tool_ms += elapsed_ms;
         let mut state = self.shared.borrow_mut();
-        state.tool_ms += started.elapsed().as_secs_f64() * 1000.0;
+        state.tool_ms += elapsed_ms;
         if state.tool_name.is_none() {
             state.tool_name = Some(call.name.clone());
             state.tool_args = Some(call.arguments.chars().take(100).collect());
