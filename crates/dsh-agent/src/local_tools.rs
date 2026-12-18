@@ -1060,6 +1060,16 @@ fn format_grep_sections(sections: &[(String, Vec<String>)]) -> String {
 /// Append one rendered line to its file's section, creating the section on
 /// first sight, so files keep their first-seen order as dsh does.
 fn push_section_line(sections: &mut Vec<(String, Vec<String>)>, path: &str, text: &str) {
+    // Matches arrive grouped by path, so the last section is the one that
+    // grows in the common case: check it first and scan the whole vec only
+    // when it is a different path. Same output as a full scan either way.
+    match sections.last_mut() {
+        Some((existing, lines)) if existing == path => {
+            lines.push(text.to_string());
+            return;
+        }
+        _ => {}
+    }
     match sections
         .iter_mut()
         .find(|(existing, _)| existing == path)
