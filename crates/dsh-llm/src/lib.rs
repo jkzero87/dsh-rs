@@ -120,7 +120,16 @@ impl StreamParser {
             } else {
                 newline
             };
-            self.process_line(&buf[start..end])?;
+            // If a line fails to parse, keep the buffer consistent before
+            // returning: drop the failing line (up to and including its '\n'),
+            // reset `scanned` to 0 and put the buffer back, so a later feed
+            // cannot index `buf[scan..]` past the end of the buffer.
+            if let Err(err) = self.process_line(&buf[start..end]) {
+                buf.drain(..newline + 1);
+                self.scanned = 0;
+                self.line = buf;
+                return Err(err);
+            }
             if self.done {
                 // "data: [DONE]" ends the stream; later bytes are ignored.
                 return Ok(());
