@@ -8,12 +8,21 @@
 //! after a `read` recorded its version. The working directory is the only
 //! writable root. Any failure is text for the model: "Error: {message}".
 //!
+//! Sandbox escalation (piece 8 step 12): `bash`, `edit` and `write` accept
+//! `sandbox_permissions` + `justification`. The call's arguments are
+//! validated first, then the [dsh-guard](../dsh_guard/index.html) judge
+//! decides the ask: an allow rule runs the call at the requested mode with
+//! no user ask, a defer rule puts the ask to the process approver (a
+//! terminal when there is one, a deny-all approver otherwise). Every ask is
+//! recorded as an [`ApprovalRecord`] the loop logs. A confined `bash` run
+//! that the sandbox denies renders dsh's denial marker and hint.
+//!
 //! Known gaps:
 //! - no background jobs: dsh moves a timed-out command to the background,
 //!   this kills it with the scope.
-//! - no approvals: every call runs without asking.
-//! - no sandbox-denied marker: a write outside the writable roots fails as
-//!   a plain command error, without the marker dsh adds.
+//! - approvals reach a terminal or fail closed; there is no RPC answerer
+//!   chain like dsh's, and `read`/`grep`/`glob` advertise no escalation
+//!   fields (their schemas carry no `sandbox_permissions`).
 //! - `edit`/`write` containment is a self-check against the working
 //!   directory, not an OS sandbox, and writes are direct, not staged
 //!   publishes.
@@ -35,8 +44,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::agent_loop::Tools;
+use crate::agent_loop::{
+    ApprovalOutcome, ApprovalRecord, DecidedBy, ToolOutcome, Tools,
+};
+use crate::approval::Approver;
 use crate::bash_output::{BashResult, Exit, Stream, render_bash};
+use crate::escalation;
 use crate::read_output::render_read;
 use crate::ToolCall;
 
@@ -85,34 +98,107 @@ pub struct LocalTools {
     /// The version of every file a successful `read` (or `edit`/`write`)
     /// has seen, keyed by its real path; `edit`/`write` require a match.
     observed: HashMap<PathBuf, String>,
+    /// The escalation answerer (piece 8 step 12): a terminal approver when
+    /// stdin and stderr are both terminals, a deny-all approver otherwise.
+    /// The tests inject their own.
+    approver: Box<dyn Approver>,
+    /// False when the approver cannot reach a user (the deny-all approver):
+    /// a deferred ask then fails closed with the `unavailable` outcome.
+    approver_reaches_user: bool,
+    /// $HOME, which the guard judge's path rules are judged against.
+    home_dir: String,
+}
+
+/// A validated `bash` call: everything the run needs after validation,
+/// so an escalation ask happens between the two and never re-parses.
+struct BashPlan {
+    command: String,
+    cwd: PathBuf,
+    timeout_ms: u64,
+}
+
+/// A validated `edit` call: the file and replacement arguments, with
+/// the display and real path resolved. Containment is NOT part of
+/// validation: a granted escalation runs outside the working directory
+/// (piece 8 step 12), so the check happens at apply time.
+struct EditPlan {
+    shown: String,
+    real: PathBuf,
+    old_string: String,
+    new_string: String,
+    replace_all: bool,
+}
+
+/// A validated `write` call: the file and content arguments, with the
+/// display and real path resolved. As with `edit`, containment happens
+/// at apply time, not here: a granted escalation runs outside the
+/// working directory (piece 8 step 12).
+struct WritePlan {
+    shown: String,
+    real: PathBuf,
+    content: String,
 }
 
 impl LocalTools {
+    /// The tools of a live run: the working directory is the only writable
+    /// root, and the escalation approver is picked by the process's
+    /// terminals (piece 8 step 12).
     pub fn new(cwd: PathBuf) -> Self {
+        let reaches_user = crate::approval::terminal_available();
+        let approver: Box<dyn Approver> = if reaches_user {
+            Box::new(crate::approval::TerminalApprover)
+        } else {
+            Box::new(crate::approval::DenyAllApprover)
+        };
+        Self::with_approver(cwd, approver, reaches_user)
+    }
+
+    /// With an injected approver, as the escalation tests do; an approver
+    /// that answers counts as the user deciding.
+    pub fn with_scripted_approver(cwd: PathBuf, approver: Box<dyn Approver>) -> Self {
+        Self::with_approver(cwd, approver, true)
+    }
+
+    /// With the deny-all approver, as when no terminal is available: a
+    /// deferred ask fails closed with the `unavailable` outcome.
+    pub fn with_deny_all_approver(cwd: PathBuf) -> Self {
+        Self::with_approver(cwd, Box::new(crate::approval::DenyAllApprover), false)
+    }
+
+    fn with_approver(cwd: PathBuf, approver: Box<dyn Approver>, reaches_user: bool) -> Self {
         let cwd_real = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
         Self {
             cwd,
             cwd_real,
             env: dsh_exec::target_env(std::env::vars()),
             observed: HashMap::new(),
+            approver,
+            approver_reaches_user: reaches_user,
+            home_dir: std::env::var("HOME").unwrap_or_default(),
         }
     }
 
-    fn read(&mut self, arguments: &str) -> String {
+    fn read(&mut self, arguments: &str) -> (String, bool) {
         let args = match parse_object(arguments) {
             Ok(args) => args,
-            Err(message) => return format!("Error: {message}"),
+            Err(message) => return (format!("Error: {message}"), true),
         };
         let file_path = match args.get("file_path") {
             None => {
-                return "Error: invalid arguments: missing required property \"file_path\""
-                    .to_string()
+                return (
+                    "Error: invalid arguments: missing required property \"file_path\""
+                        .to_string(),
+                    true,
+                )
             }
             Some(value) => match value.as_str() {
                 Some(path) if !path.trim().is_empty() => path,
                 _ => {
-                    return "Error: invalid arguments: file_path must be a non-empty string"
-                        .to_string()
+                    return (
+                        "Error: invalid arguments: file_path must be a non-empty string"
+                            .to_string(),
+                        true,
+                    )
                 }
             },
         };
@@ -121,8 +207,10 @@ impl LocalTools {
             match value.as_u64().filter(|n| *n >= 1) {
                 Some(n) => offset = Some(n as usize),
                 None => {
-                    return "Error: invalid arguments: offset must be a positive integer"
-                        .to_string()
+                    return (
+                        "Error: invalid arguments: offset must be a positive integer".to_string(),
+                        true,
+                    )
                 }
             }
         }
@@ -131,8 +219,10 @@ impl LocalTools {
             match value.as_u64().filter(|n| *n >= 1) {
                 Some(n) => limit = Some(n as usize),
                 None => {
-                    return "Error: invalid arguments: limit must be a positive integer"
-                        .to_string()
+                    return (
+                        "Error: invalid arguments: limit must be a positive integer".to_string(),
+                        true,
+                    )
                 }
             }
         }
@@ -140,15 +230,20 @@ impl LocalTools {
         let display = joined.to_string_lossy().into_owned();
         let data = match read_body(&joined) {
             Ok(data) => data,
-            Err(why) => return format!("Error: cannot read \"{display}\": {why}"),
+            Err(why) => return (format!("Error: cannot read \"{display}\": {why}"), true),
         };
         let head = &data[..data.len().min(NUL_CHECK_BYTES)];
         if head.contains(&0) {
-            return format!("Error: cannot read \"{display}\": binary file");
+            return (format!("Error: cannot read \"{display}\": binary file"), true);
         }
         let mut text = match String::from_utf8(data) {
             Ok(text) => text,
-            Err(_) => return format!("Error: cannot read \"{display}\": invalid UTF-8 text"),
+            Err(_) => {
+                return (
+                    format!("Error: cannot read \"{display}\": invalid UTF-8 text"),
+                    true,
+                )
+            }
         };
         if let Some(stripped) = text.strip_prefix('\u{feff}') {
             text = stripped.to_string();
@@ -161,28 +256,31 @@ impl LocalTools {
         }
         let real = real_path.to_string_lossy().into_owned();
         match render_read(&real, &display, &text, offset, limit) {
-            Ok(rendered) => rendered,
-            Err(error) => format!("Error: {error}"),
+            Ok(rendered) => (rendered, false),
+            Err(error) => (format!("Error: {error}"), true),
         }
     }
 
-    fn bash(&self, arguments: &str) -> String {
-        let args = match parse_object(arguments) {
-            Ok(args) => args,
-            Err(message) => return format!("Error: {message}"),
-        };
+    /// `bash`: validate the arguments exactly as before. The old
+    /// `sandbox_permissions is not available` rejection is gone: the
+    /// argument now rides [`escalation::resolve`] (piece 8 step 12).
+    fn bash_validate(&self, args: &Value) -> Result<BashPlan, String> {
         let command = match args.get("command").and_then(Value::as_str) {
             Some(command) if !command.trim().is_empty() => command.to_string(),
             _ => {
-                return "Error: invalid arguments: invalid command: expected a non-empty string"
-                    .to_string()
+                return Err(
+                    "Error: invalid arguments: invalid command: expected a non-empty string"
+                        .to_string(),
+                )
             }
         };
         let _description = match args.get("description").and_then(Value::as_str).map(str::trim) {
             Some(description) if !description.is_empty() => description,
             _ => {
-                return "Error: invalid arguments: invalid description: expected a non-empty string"
-                    .to_string()
+                return Err(
+                    "Error: invalid arguments: invalid description: expected a non-empty string"
+                        .to_string(),
+                )
             }
         };
         let timeout_ms = match args.get("timeoutMs") {
@@ -191,9 +289,9 @@ impl LocalTools {
                 let shown = value.to_string();
                 match value.as_u64() {
                     Some(0) | None => {
-                        return format!(
+                        return Err(format!(
                             "Error: invalid arguments: invalid timeoutMs: expected a positive number, got {shown}"
-                        )
+                        ))
                     }
                     // Above the maximum is lowered to the maximum, as in
                     // dsh (bash-local caps request.timeoutMs at
@@ -206,12 +304,10 @@ impl LocalTools {
             .get("run_in_background")
             .is_some_and(|value| value != &Value::Bool(false));
         if background {
-            return "Error: invalid arguments: run_in_background is not available in dsh-rs yet"
-                .to_string();
-        }
-        if args.get("sandbox_permissions").is_some() {
-            return "Error: invalid arguments: sandbox_permissions is not available in dsh-rs yet"
-                .to_string();
+            return Err(
+                "Error: invalid arguments: run_in_background is not available in dsh-rs yet"
+                    .to_string(),
+            );
         }
         let cwd = match args.get("workdir") {
             None => self.cwd.clone(),
@@ -225,21 +321,37 @@ impl LocalTools {
                     }
                 }
                 _ => {
-                    return "Error: invalid arguments: invalid workdir: expected a non-empty string"
-                        .to_string()
+                    return Err(
+                        "Error: invalid arguments: invalid workdir: expected a non-empty string"
+                            .to_string(),
+                    )
                 }
             },
         };
-        let spec = dsh_exec::ExecSpec {
+        Ok(BashPlan {
             command,
             cwd,
+            timeout_ms,
+        })
+    }
+
+    /// `bash`: run the validated command and render the result. `confined`
+    /// false is the granted danger-full-access escalation (piece 8 step 12):
+    /// the systemd scope, the timeout and the output capture stay, the bwrap
+    /// profile is lifted. A confined run the sandbox denies renders dsh's
+    /// denial marker and the escalation hint.
+    fn bash_apply(&self, plan: &BashPlan, confined: bool) -> (String, bool) {
+        let spec = dsh_exec::ExecSpec {
+            command: plan.command.clone(),
+            cwd: plan.cwd.clone(),
             writable_roots: vec![self.cwd.clone()],
             env: self.env.clone(),
-            timeout: Duration::from_millis(timeout_ms),
+            timeout: Duration::from_millis(plan.timeout_ms),
+            confined,
         };
         let result = match dsh_exec::run(&spec) {
             Ok(result) => result,
-            Err(message) => return format!("Error: {message}"),
+            Err(message) => return (format!("Error: {message}"), true),
         };
         let out_spill = result
             .stdout
@@ -260,7 +372,16 @@ impl LocalTools {
                 None => Exit::Code(0),
             }
         };
-        render_bash(&BashResult {
+        // dsh's denial detection (piece 8 step 12): a confined run that
+        // exited non-zero with the kernel's read-only refusal on stderr. An
+        // unconfined run is never denied — the sandbox has no facts about
+        // it — and a zero exit is never a denial.
+        let denied_mode = if confined && denial_detected(&result) {
+            Some(escalation::EFFECTIVE_MODE)
+        } else {
+            None
+        };
+        let text = render_bash(&BashResult {
             stdout: Stream {
                 text: &result.stdout.text,
                 truncated: result.stdout.truncated,
@@ -273,27 +394,33 @@ impl LocalTools {
             },
             exit,
             timed_out_ms: if result.timed_out {
-                Some(timeout_ms)
+                Some(plan.timeout_ms)
             } else {
                 None
             },
             stopped: None,
-        })
+            denied_mode,
+        });
+        // A ran call is never an error, whatever it printed: non-zero exits
+        // and sandbox denials are reported, not errored (dsh's rule).
+        (text, false)
     }
 
     /// `grep`: one ripgrep content search, rendered like dsh's grep tool.
-    fn grep(&self, arguments: &str) -> String {
+    fn grep(&self, arguments: &str) -> (String, bool) {
         let args = match parse_object(arguments) {
             Ok(args) => args,
-            Err(message) => return format!("Error: {message}"),
+            Err(message) => return (format!("Error: {message}"), true),
         };
         let pattern = match args.get("pattern") {
-            None => return missing_property("pattern"),
+            None => return (missing_property("pattern"), true),
             Some(value) => match value.as_str() {
                 Some(pattern) if !pattern.is_empty() => pattern,
                 _ => {
-                    return "Error: invalid arguments: pattern must be a non-empty string"
-                        .to_string()
+                    return (
+                        "Error: invalid arguments: pattern must be a non-empty string".to_string(),
+                        true,
+                    )
                 }
             },
         };
@@ -302,8 +429,11 @@ impl LocalTools {
             Some(value) => match value.as_str() {
                 Some(path) if !path.trim().is_empty() => Some(path),
                 _ => {
-                    return "Error: invalid arguments: path must be a non-empty string when given"
-                        .to_string()
+                    return (
+                        "Error: invalid arguments: path must be a non-empty string when given"
+                            .to_string(),
+                        true,
+                    )
                 }
             },
         };
@@ -314,11 +444,15 @@ impl LocalTools {
                 Some("") => None,
                 Some(include) => match validate_include(include) {
                     Ok(()) => Some(include),
-                    Err(message) => return format!("Error: invalid arguments: {message}"),
+                    Err(message) => {
+                        return (format!("Error: invalid arguments: {message}"), true)
+                    }
                 },
                 _ => {
-                    return "Error: invalid arguments: include must be a string when given"
-                        .to_string()
+                    return (
+                        "Error: invalid arguments: include must be a string when given".to_string(),
+                        true,
+                    )
                 }
             },
         };
@@ -332,7 +466,7 @@ impl LocalTools {
         }
         let run = match self.run_search("grep", &argv) {
             Ok(run) => run,
-            Err(message) => return format!("Error: {message}"),
+            Err(message) => return (format!("Error: {message}"), true),
         };
         let mut matches = Vec::new();
         for line in run.stdout.lines() {
@@ -342,13 +476,13 @@ impl LocalTools {
             match parse_grep_match(line) {
                 Ok(Some(found)) => matches.push(found),
                 Ok(None) => {}
-                Err(message) => return message,
+                Err(message) => return (message, true),
             }
         }
         let seen = matches.len();
         let partial = match classify_search("grep", &run, seen) {
             Ok(partial) => partial,
-            Err(message) => return format!("Error: {message}"),
+            Err(message) => return (format!("Error: {message}"), true),
         };
         // Keep the first matches, grouped by file in first-seen order; the
         // complete list backs the spill file when the result is capped.
@@ -406,22 +540,24 @@ impl LocalTools {
                 format!("{result}\n\n{incomplete}\n\n{PARTIAL_SEARCH_NOTE}")
             };
         }
-        result
+        (result, false)
     }
 
     /// `glob`: one ripgrep file listing, rendered like dsh's glob tool.
-    fn glob(&self, arguments: &str) -> String {
+    fn glob(&self, arguments: &str) -> (String, bool) {
         let args = match parse_object(arguments) {
             Ok(args) => args,
-            Err(message) => return format!("Error: {message}"),
+            Err(message) => return (format!("Error: {message}"), true),
         };
         let pattern = match args.get("pattern") {
-            None => return missing_property("pattern"),
+            None => return (missing_property("pattern"), true),
             Some(value) => match value.as_str() {
                 Some(pattern) if !pattern.trim().is_empty() => pattern,
                 _ => {
-                    return "Error: invalid arguments: pattern must be a non-empty string"
-                        .to_string()
+                    return (
+                        "Error: invalid arguments: pattern must be a non-empty string".to_string(),
+                        true,
+                    )
                 }
             },
         };
@@ -430,15 +566,18 @@ impl LocalTools {
             Some(value) => match value.as_str() {
                 Some(path) if !path.trim().is_empty() => Some(path),
                 _ => {
-                    return "Error: invalid arguments: path must be a non-empty string when given"
-                        .to_string()
+                    return (
+                        "Error: invalid arguments: path must be a non-empty string when given"
+                            .to_string(),
+                        true,
+                    )
                 }
             },
         };
         let argv = build_glob_command(pattern, path);
         let run = match self.run_search("glob", &argv) {
             Ok(run) => run,
-            Err(message) => return format!("Error: {message}"),
+            Err(message) => return (format!("Error: {message}"), true),
         };
         let mut paths: Vec<String> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
@@ -456,7 +595,7 @@ impl LocalTools {
         let found = paths.len();
         let partial = match classify_search("glob", &run, found) {
             Ok(partial) => partial,
-            Err(message) => return format!("Error: {message}"),
+            Err(message) => return (format!("Error: {message}"), true),
         };
         let mut result = if paths.is_empty() {
             "No files found".to_string()
@@ -477,112 +616,151 @@ impl LocalTools {
                 format!("{result}\n\n{incomplete}\n\n{PARTIAL_SEARCH_NOTE}")
             };
         }
-        result
+        (result, false)
     }
 
-    /// `edit`: one literal replacement inside a file a `read` has seen.
-    fn edit(&mut self, arguments: &str) -> String {
-        let args = match parse_object(arguments) {
-            Ok(args) => args,
-            Err(message) => return format!("Error: {message}"),
-        };
+    /// `edit`: validate the arguments exactly as before, minus the
+    /// `sandbox_permissions` rejection: the argument now rides
+    /// [`escalation::resolve`] (piece 8 step 12).
+    fn edit_validate(&self, args: &Value) -> Result<EditPlan, String> {
         let file_path = match args.get("file_path") {
-            None => return missing_property("file_path"),
+            None => return Err(missing_property("file_path")),
             Some(value) => match value.as_str() {
                 Some(path) if !path.trim().is_empty() => path,
                 _ => {
-                    return "Error: invalid arguments: file_path must be a non-empty string"
-                        .to_string()
+                    return Err(
+                        "Error: invalid arguments: file_path must be a non-empty string"
+                            .to_string(),
+                    )
                 }
             },
         };
         let old_string = match args.get("old_string") {
-            None => return missing_property("old_string"),
+            None => return Err(missing_property("old_string")),
             Some(value) => match value.as_str() {
                 Some(text) if !text.is_empty() => text,
                 _ => {
-                    return "Error: invalid arguments: old_string must be a non-empty string"
-                        .to_string()
+                    return Err(
+                        "Error: invalid arguments: old_string must be a non-empty string"
+                            .to_string(),
+                    )
                 }
             },
         };
         let new_string = match args.get("new_string") {
-            None => return missing_property("new_string"),
+            None => return Err(missing_property("new_string")),
             Some(value) => match value.as_str() {
                 Some(text) => text,
-                _ => return "Error: invalid arguments: new_string must be a string".to_string(),
+                _ => {
+                    return Err(
+                        "Error: invalid arguments: new_string must be a string".to_string()
+                    )
+                }
             },
         };
         if old_string == new_string {
-            return "Error: invalid arguments: old_string and new_string must differ".to_string();
+            return Err(
+                "Error: invalid arguments: old_string and new_string must differ".to_string()
+            );
         }
         let replace_all = match args.get("replace_all") {
             None | Some(Value::Null) => false,
             Some(value) => match value.as_bool() {
                 Some(flag) => flag,
                 None => {
-                    return "Error: invalid arguments: replace_all must be a boolean".to_string()
+                    return Err(
+                        "Error: invalid arguments: replace_all must be a boolean".to_string()
+                    )
                 }
             },
         };
-        if args.get("sandbox_permissions").is_some() {
-            return "Error: invalid arguments: sandbox_permissions is not available in dsh-rs yet"
-                .to_string();
-        }
         let display = self.display_path(file_path);
         let shown = display.to_string_lossy().into_owned();
         let real = match self.resolve_target(&display) {
             Ok(real) => real,
-            Err(message) => return format!("Error: {message}"),
+            Err(message) => return Err(format!("Error: {message}")),
         };
-        if !real.starts_with(&self.cwd_real) {
-            return format!(
-                "Error: cannot edit \"{shown}\": path is outside the working directory"
+        Ok(EditPlan {
+            shown,
+            real,
+            old_string: old_string.to_string(),
+            new_string: new_string.to_string(),
+            replace_all,
+        })
+    }
+
+    /// `edit`: one literal replacement inside a file a `read` has seen.
+    /// `escalated` is true only for a granted danger-full-access ask (piece
+    /// 8 step 12): the working-directory containment check is lifted, the
+    /// read-before-edit requirement stays.
+    fn edit_apply(&mut self, plan: &EditPlan, escalated: bool) -> (String, bool) {
+        let shown = &plan.shown;
+        let real = &plan.real;
+        if !escalated && !real.starts_with(&self.cwd_real) {
+            return (
+                format!("Error: cannot edit \"{shown}\": path is outside the working directory"),
+                true,
             );
         }
-        let expected = match self.observed.get(&real) {
+        let expected = match self.observed.get(real) {
             Some(version) => version.clone(),
             None => {
-                return format!(
+                return (
+                    format!(
                     "Error: cannot modify \"{shown}\": file has not been read — read the file, then retry"
+                    ),
+                    true,
                 )
             }
         };
-        let metadata = match fs::metadata(&real) {
+        let metadata = match fs::metadata(real) {
             Ok(metadata) => metadata,
             Err(_) => {
-                return format!(
+                return (
+                    format!(
                     "Error: cannot edit \"{shown}\": file changed since it was read — re-read the file, then retry"
+                    ),
+                    true,
                 )
             }
         };
         if !metadata.is_file() {
-            return format!("Error: cannot edit \"{shown}\": not a regular file");
+            return (format!("Error: cannot edit \"{shown}\": not a regular file"), true);
         }
         if version_of(&metadata) != expected {
-            return format!(
+            return (
+                format!(
                 "Error: cannot edit \"{shown}\": file changed since it was read — re-read the file, then retry"
+                ),
+                true,
             );
         }
-        let raw = match fs::read(&real) {
+        let raw = match fs::read(real) {
             Ok(raw) => raw,
-            Err(error) => return format!("Error: cannot edit \"{shown}\": {}", io_why(&error)),
+            Err(error) => {
+                return (format!("Error: cannot edit \"{shown}\": {}", io_why(&error)), true)
+            }
         };
         if raw.contains(&0) {
-            return format!("Error: cannot edit \"{shown}\": binary file");
+            return (format!("Error: cannot edit \"{shown}\": binary file"), true);
         }
         let text = match String::from_utf8(raw) {
             Ok(text) => text,
-            Err(_) => return format!("Error: cannot edit \"{shown}\": invalid UTF-8 text"),
+            Err(_) => {
+                return (
+                    format!("Error: cannot edit \"{shown}\": invalid UTF-8 text"),
+                    true,
+                )
+            }
         };
         // dsh edits LF-normalized text and restores the file's own line
         // endings afterwards.
         let crlf = crlf_of(&text);
         let content = text.replace("\r\n", "\n");
-        let old = old_string.replace("\r\n", "\n");
-        let new = new_string.replace("\r\n", "\n");
+        let old = plan.old_string.replace("\r\n", "\n");
+        let new = plan.new_string.replace("\r\n", "\n");
         if old.is_empty() {
-            return "Error: old_string must be a non-empty string".to_string();
+            return ("Error: old_string must be a non-empty string".to_string(), true);
         }
         let mut count = 0;
         let mut rest = content.as_str();
@@ -591,11 +769,14 @@ impl LocalTools {
             rest = &rest[position + old.len()..];
         }
         if count == 0 {
-            return format!("Error: old_string was not found in \"{shown}\"");
+            return (format!("Error: old_string was not found in \"{shown}\""), true);
         }
-        if count > 1 && !replace_all {
-            return format!(
+        if count > 1 && !plan.replace_all {
+            return (
+                format!(
                 "Error: old_string matched {count} times in \"{shown}\"; provide a more specific old_string or set replace_all to true"
+                ),
+                true,
             );
         }
         let updated = content.replace(&old, &new);
@@ -604,100 +785,135 @@ impl LocalTools {
         } else {
             updated
         };
-        if let Err(error) = fs::write(&real, final_text.as_bytes()) {
-            return format!("Error: cannot edit \"{shown}\": {}", io_why(&error));
+        if let Err(error) = fs::write(real, final_text.as_bytes()) {
+            return (format!("Error: cannot edit \"{shown}\": {}", io_why(&error)), true);
         }
-        if let Ok(metadata) = fs::metadata(&real) {
-            self.observed.insert(real, version_of(&metadata));
+        if let Ok(metadata) = fs::metadata(real) {
+            self.observed.insert(real.clone(), version_of(&metadata));
         }
-        if replace_all {
-            format!(
+        if plan.replace_all {
+            (
+                format!(
                 "The file {shown} has been updated. All occurrences were successfully replaced."
+                ),
+                false,
             )
         } else {
-            format!("The file {shown} has been updated successfully.")
+            (format!("The file {shown} has been updated successfully."), false)
         }
     }
 
     /// `write`: create or fully replace a text file, after a `read` (or an
     /// earlier `write` of this session) recorded its version.
-    fn write(&mut self, arguments: &str) -> String {
-        let args = match parse_object(arguments) {
-            Ok(args) => args,
-            Err(message) => return format!("Error: {message}"),
-        };
+    /// `write`: validate the arguments exactly as before, minus the
+    /// `sandbox_permissions` rejection: the argument now rides
+    /// [`escalation::resolve`] (piece 8 step 12).
+    fn write_validate(&self, args: &Value) -> Result<WritePlan, String> {
         let file_path = match args.get("file_path") {
-            None => return missing_property("file_path"),
+            None => return Err(missing_property("file_path")),
             Some(value) => match value.as_str() {
                 Some(path) if !path.trim().is_empty() => path,
                 _ => {
-                    return "Error: invalid arguments: file_path must be a non-empty string"
-                        .to_string()
+                    return Err(
+                        "Error: invalid arguments: file_path must be a non-empty string"
+                            .to_string(),
+                    )
                 }
             },
         };
         let content = match args.get("content") {
-            None => return missing_property("content"),
+            None => return Err(missing_property("content")),
             Some(value) => match value.as_str() {
                 Some(content) => content,
-                _ => return "Error: invalid arguments: content must be a string".to_string(),
+                _ => {
+                    return Err(
+                        "Error: invalid arguments: content must be a string".to_string()
+                    )
+                }
             },
         };
-        if args.get("sandbox_permissions").is_some() {
-            return "Error: invalid arguments: sandbox_permissions is not available in dsh-rs yet"
-                .to_string();
-        }
         let display = self.display_path(file_path);
         let shown = display.to_string_lossy().into_owned();
         let real = match self.resolve_target(&display) {
             Ok(real) => real,
-            Err(message) => return format!("Error: {message}"),
+            Err(message) => return Err(format!("Error: {message}")),
         };
-        if !real.starts_with(&self.cwd_real) {
-            return format!(
-                "Error: cannot write \"{shown}\": path is outside the working directory"
+        Ok(WritePlan {
+            shown,
+            real,
+            content: content.to_string(),
+        })
+    }
+
+    /// `write`: create or fully replace a text file, after a `read` (or an
+    /// earlier `write` of this session) recorded its version. `escalated`
+    /// is true only for a granted danger-full-access ask (piece 8 step 12):
+    /// the working-directory containment check is lifted, the read-before-
+    /// write requirement stays.
+    fn write_apply(&mut self, plan: &WritePlan, escalated: bool) -> (String, bool) {
+        let shown = &plan.shown;
+        let real = &plan.real;
+        let content = &plan.content;
+        if !escalated && !real.starts_with(&self.cwd_real) {
+            return (
+                format!(
+                    "Error: cannot write \"{shown}\": path is outside the working directory"
+                ),
+                true,
             );
         }
-        let expected = self.observed.get(&real).cloned();
-        let existing = fs::metadata(&real).ok();
+        let expected = self.observed.get(real).cloned();
+        let existing = fs::metadata(real).ok();
         if let Some(metadata) = &existing && !metadata.is_file() {
-            return format!("Error: cannot write \"{shown}\": not a regular file");
+            return (format!("Error: cannot write \"{shown}\": not a regular file"), true);
         }
         match expected {
             Some(expected) => match &existing {
                 None => {
-                    return format!(
-                        "Error: cannot write \"{shown}\": file no longer exists — re-read the file, then retry"
+                    return (
+                        format!(
+                            "Error: cannot write \"{shown}\": file no longer exists — re-read the file, then retry"
+                        ),
+                        true,
                     )
                 }
                 Some(metadata) if version_of(metadata) != expected => {
-                    return format!(
-                        "Error: cannot write \"{shown}\": file changed since it was read — re-read the file, then retry"
+                    return (
+                        format!(
+                            "Error: cannot write \"{shown}\": file changed since it was read — re-read the file, then retry"
+                        ),
+                        true,
                     )
                 }
                 Some(_) => {}
             },
             None => {
                 if existing.is_some() {
-                    return format!(
-                        "Error: cannot modify \"{shown}\": file has not been read — read the file, then retry"
+                    return (
+                        format!(
+                            "Error: cannot modify \"{shown}\": file has not been read — read the file, then retry"
+                        ),
+                        true,
                     );
                 }
             }
         }
-        if let Err(error) = fs::write(&real, content.as_bytes()) {
-            return format!("Error: cannot write \"{shown}\": {}", io_why(&error));
+        if let Err(error) = fs::write(real, content.as_bytes()) {
+            return (format!("Error: cannot write \"{shown}\": {}", io_why(&error)), true);
         }
-        if let Ok(metadata) = fs::metadata(&real) {
-            self.observed.insert(real, version_of(&metadata));
+        if let Ok(metadata) = fs::metadata(real) {
+            self.observed.insert(real.clone(), version_of(&metadata));
         }
         let verb = if existing.is_some() {
             "Updated"
         } else {
             "Created"
         };
-        format!(
-            "<path>{shown}</path>\n<type>file</type>\n<content>\n{verb} file\n</content>"
+        (
+            format!(
+                "<path>{shown}</path>\n<type>file</type>\n<content>\n{verb} file\n</content>"
+            ),
+            false,
         )
     }
 
@@ -856,17 +1072,242 @@ impl LocalTools {
 }
 
 impl Tools for LocalTools {
-    fn call(&mut self, call: &ToolCall) -> String {
-        match call.name.as_str() {
-            "read" => self.read(&call.arguments),
-            "bash" => self.bash(&call.arguments),
-            "grep" => self.grep(&call.arguments),
-            "glob" => self.glob(&call.arguments),
-            "edit" => self.edit(&call.arguments),
-            "write" => self.write(&call.arguments),
-            other => format!("Error: tool \"{other}\" is not available in dsh-rs yet"),
+    fn call(&mut self, call: &ToolCall) -> ToolOutcome {
+        let (content, is_error, approvals) = self.dispatch(call);
+        ToolOutcome {
+            content,
+            is_error,
+            approvals,
         }
     }
+}
+
+/// A validated bash/edit/write call, ready to run confined or escalated.
+enum ValidatedCall {
+    Bash(BashPlan),
+    Edit(EditPlan),
+    Write(WritePlan),
+}
+
+impl LocalTools {
+    /// One call, dispatched (piece 8 step 12): read/grep/glob run and
+    /// report; bash/edit/write validate, pass the escalation gate, and run.
+    /// Every failure is text for the model with `is_error` true; a ran call
+    /// is never an error.
+    fn dispatch(&mut self, call: &ToolCall) -> (String, bool, Vec<ApprovalRecord>) {
+        match call.name.as_str() {
+            "read" => {
+                let (content, is_error) = self.read(&call.arguments);
+                (content, is_error, Vec::new())
+            }
+            "grep" => {
+                let (content, is_error) = self.grep(&call.arguments);
+                (content, is_error, Vec::new())
+            }
+            "glob" => {
+                let (content, is_error) = self.glob(&call.arguments);
+                (content, is_error, Vec::new())
+            }
+            "bash" | "edit" | "write" => match parse_object(&call.arguments) {
+                Ok(args) => self.escalated_tool(call, &args),
+                Err(message) => (format!("Error: {message}"), true, Vec::new()),
+            },
+            other => (
+                format!("Error: tool \"{other}\" is not available in dsh-rs yet"),
+                true,
+                Vec::new(),
+            ),
+        }
+    }
+
+    /// bash/edit/write: validate the tool's own arguments first — dsh
+    /// validates the call against the tool schema before the approval gate,
+    /// so a malformed call never reaches the judge or the user — then the
+    /// escalation gate, then the run (piece 8 step 12).
+    fn escalated_tool(
+        &mut self,
+        call: &ToolCall,
+        args: &Value,
+    ) -> (String, bool, Vec<ApprovalRecord>) {
+        let plan = match call.name.as_str() {
+            "bash" => self.bash_validate(args).map(ValidatedCall::Bash),
+            "edit" => self.edit_validate(args).map(ValidatedCall::Edit),
+            "write" => self.write_validate(args).map(ValidatedCall::Write),
+            _ => unreachable!("dispatch routes only bash, edit and write here"),
+        };
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(text) => return (text, true, Vec::new()),
+        };
+        // The escalation request: pairing validation, the closed target
+        // vocabulary, the no-op rule. An invalid request is an error with no
+        // events: nothing was asked, nothing ran.
+        let widened = match escalation::resolve(args) {
+            Ok(Some(escalation::EscalationPlan::Widen { mode, justification })) => {
+                Some((mode, justification))
+            }
+            // No request, or a target that is the effective mode: the call
+            // runs normally, with no judge ask and no approval events.
+            Ok(_) => None,
+            Err(text) => return (format!("Error: {text}"), true, Vec::new()),
+        };
+        let Some((mode, justification)) = widened else {
+            let (content, is_error) = self.run_validated(&plan, false);
+            return (content, is_error, Vec::new());
+        };
+        // A widened request: the guard judge decides first. The reason is
+        // dsh's audit format; the judge parses the mode back out of it.
+        let reason = escalation::escalation_reason(&mode, &justification);
+        let request = dsh_guard::Request {
+            tool_name: call.name.clone(),
+            arguments: args.clone(),
+            escalation: dsh_guard::escalation_mode(Some(reason.as_str())),
+            session_cwd: Some(self.cwd.to_string_lossy().into_owned()),
+            home_dir: self.home_dir.clone(),
+        };
+        let id = approval_id();
+        match dsh_guard::judge(&request) {
+            // The judge claims the ask: the call runs at the requested mode
+            // without a user ask (dsh's allow rules, e.g. a write inside
+            // $HOME), and the record says the judge decided.
+            dsh_guard::Verdict::Allow { rule } => {
+                let approvals = vec![approval_record(
+                    &id, call, &reason, ApprovalOutcome::AllowedOnce, DecidedBy::Judge(rule),
+                )];
+                let (content, is_error) = self.run_validated(&plan, true);
+                (content, is_error, approvals)
+            }
+            // The judge defers: the approver answers.
+            dsh_guard::Verdict::Defer { rule } => {
+                let target = self.escalation_target(&call.name, args);
+                let ask = crate::approval::EscalationAsk {
+                    tool_name: &call.name,
+                    target: &target,
+                    mode: &mode,
+                    justification: &justification,
+                    rule: &rule,
+                };
+                if self.approver.ask(&ask) {
+                    let approvals =
+                        vec![approval_record(
+                            &id,
+                            call,
+                            &reason,
+                            ApprovalOutcome::AllowedOnce,
+                            DecidedBy::User,
+                        )];
+                    let (content, is_error) = self.run_validated(&plan, true);
+                    (content, is_error, approvals)
+                } else if self.approver_reaches_user {
+                    // dsh's rejection text (escalation.ts): the call stays
+                    // denied; the model must stop and explain, not work
+                    // around it.
+                    let subject = if call.name == "bash" {
+                        "command"
+                    } else {
+                        "operation"
+                    };
+                    let text = format!(
+                        "Error: the user rejected escalating this {subject} to \"{mode}\"; it stays denied, so stop and explain instead of working around it"
+                    );
+                    (
+                        text,
+                        true,
+                        vec![approval_record(
+                            &id,
+                            call,
+                            &reason,
+                            ApprovalOutcome::Rejected,
+                            DecidedBy::User,
+                        )],
+                    )
+                } else {
+                    // dsh's unavailable text (escalation.ts): without an
+                    // answerer the ask fails closed.
+                    let text = format!(
+                        "Error: sandbox escalation to \"{mode}\" requires approval, but no approval channel is available"
+                    );
+                    (
+                        text,
+                        true,
+                        vec![approval_record(
+                            &id,
+                            call,
+                            &reason,
+                            ApprovalOutcome::Unavailable,
+                            DecidedBy::NoTerminal,
+                        )],
+                    )
+                }
+            }
+        }
+    }
+
+    /// Run a validated call: `escalated` is true only for a granted
+    /// danger-full-access ask. Bash drops the bwrap profile; edit/write
+    /// lift the working-directory containment check. Read-before-edit stays.
+    fn run_validated(&mut self, plan: &ValidatedCall, escalated: bool) -> (String, bool) {
+        match plan {
+            ValidatedCall::Bash(plan) => self.bash_apply(plan, !escalated),
+            ValidatedCall::Edit(plan) => self.edit_apply(plan, escalated),
+            ValidatedCall::Write(plan) => self.write_apply(plan, escalated),
+        }
+    }
+
+    /// The exact command (bash) or resolved display path (edit/write) an
+    /// approval prompt shows.
+    fn escalation_target(&self, tool_name: &str, args: &Value) -> String {
+        if tool_name == "bash" {
+            return args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+        }
+        let file_path = args
+            .get("file_path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        self.display_path(file_path)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// One approval record, as the loop logs it.
+fn approval_record(
+    id: &str,
+    call: &ToolCall,
+    reason: &str,
+    outcome: ApprovalOutcome,
+    decided_by: DecidedBy,
+) -> ApprovalRecord {
+    ApprovalRecord {
+        id: id.to_string(),
+        tool_name: call.name.clone(),
+        call_id: call.id.clone(),
+        reason: reason.to_string(),
+        outcome,
+        decided_by,
+    }
+}
+
+/// The approval id (piece 8 step 12): a v4 uuid, as dsh generates one per
+/// ask. The fallback only fires when /dev/urandom cannot be read — the
+/// session log would have failed to open already — and a process-local
+/// counter keeps the pair unique.
+fn approval_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    crate::session_log::uuid_v4().unwrap_or_else(|| {
+        format!("dsh-rs-escalation-{}", SEQ.fetch_add(1, Ordering::Relaxed))
+    })
+}
+
+/// dsh's denial detection (piece 8 step 12): a confined run that exited
+/// non-zero with the kernel's read-only refusal on stderr.
+fn denial_detected(result: &dsh_exec::ExecResult) -> bool {
+    result.exit_code.is_some_and(|code| code != 0)
+        && result.stderr.text.to_lowercase().contains("read-only file system")
 }
 
 /// Parse the call's arguments as one JSON object; a failure is invalid

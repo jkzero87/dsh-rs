@@ -86,6 +86,7 @@ fn bash_stdout_matches_the_recording() {
         exit: Exit::Code(0),
         timed_out_ms: None,
         stopped: None,
+        denied_mode: None,
     };
     assert_same(&recorded, &render_bash(&result), "messages[7] bash output");
 
@@ -101,6 +102,7 @@ fn bash_stdout_matches_the_recording() {
         exit: Exit::Code(0),
         timed_out_ms: None,
         stopped: None,
+        denied_mode: None,
     };
     assert_same(&recorded, &render_bash(&result), "messages[11] bash output");
 }
@@ -118,6 +120,7 @@ fn bash_stderr_matches_the_recording() {
         exit: Exit::Code(127),
         timed_out_ms: None,
         stopped: None,
+        denied_mode: None,
     };
     let rendered = render_bash(&result);
     assert_same(&tool_message(9), &rendered, "messages[9] bash output");
@@ -136,6 +139,7 @@ fn bash_no_output() {
         exit: Exit::Code(0),
         timed_out_ms: None,
         stopped: None,
+        denied_mode: None,
     };
     assert_same("(no output)", &render_bash(&result), "no output");
 }
@@ -156,6 +160,7 @@ fn bash_stdout_without_final_newline_then_stderr() {
         exit: Exit::Code(0),
         timed_out_ms: None,
         stopped: None,
+        denied_mode: None,
     };
     assert_same(
         "abc\n[stderr]\nerr\n",
@@ -176,6 +181,7 @@ fn bash_timed_out_with_exit_code() {
         exit: Exit::Code(143),
         timed_out_ms: Some(5000),
         stopped: None,
+        denied_mode: None,
     };
     assert_same(
         "work\n[timed out after 5000ms]\n[exit code: 143]",
@@ -196,6 +202,7 @@ fn bash_killed_by_signal() {
         exit: Exit::Signal("SIGKILL"),
         timed_out_ms: None,
         stopped: None,
+        denied_mode: None,
     };
     assert_same(
         "work\n[killed by signal: SIGKILL]",
@@ -217,6 +224,7 @@ fn bash_truncated_stdout() {
         exit: Exit::Code(0),
         timed_out_ms: None,
         stopped: None,
+        denied_mode: None,
     };
     assert_same(
         "partial\n[output truncated; full output: /tmp/spill.txt]",
@@ -234,6 +242,7 @@ fn bash_truncated_stdout() {
         exit: Exit::Code(0),
         timed_out_ms: None,
         stopped: None,
+        denied_mode: None,
     };
     assert_same(
         "partial\n[output truncated; full output: (unavailable)]",
@@ -251,6 +260,7 @@ fn bash_truncated_stdout() {
         exit: Exit::Code(0),
         timed_out_ms: None,
         stopped: None,
+        denied_mode: None,
     };
     assert_same(
         "[output truncated; full output: (unavailable)]",
@@ -274,6 +284,7 @@ fn bash_truncated_stderr_without_text() {
         exit: Exit::Code(1),
         timed_out_ms: None,
         stopped: None,
+        denied_mode: None,
     };
     assert_same(
         "[stderr]\n[output truncated; full output: /tmp/spill.txt]\n[exit code: 1]",

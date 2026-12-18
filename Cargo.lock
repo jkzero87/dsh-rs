@@ -111,6 +111,7 @@ name = "dsh-agent"
 version = "0.1.0"
 dependencies = [
  "dsh-exec",
+ "dsh-guard",
  "dsh-llm",
  "dsh-protocol",
  "memchr",

@@ -9,8 +9,10 @@
 //! crate: [`conversation`] writes it, appending message by message.
 
 pub mod agent_loop;
+pub mod approval;
 pub mod bash_output;
 pub mod conversation;
+pub mod escalation;
 pub mod local_tools;
 pub mod read_output;
 pub mod session_log;

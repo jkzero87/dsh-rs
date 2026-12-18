@@ -18,11 +18,12 @@ fn workspace(name: &str) -> PathBuf {
 }
 
 fn call(tools: &mut LocalTools, name: &str, arguments: Value) -> String {
-    tools.call(&ToolCall {
+    let outcome = tools.call(&ToolCall {
         id: "call".to_string(),
         name: name.to_string(),
         arguments: arguments.to_string(),
-    })
+    });
+    outcome.content
 }
 
 fn bash(tools: &mut LocalTools, command: &str) -> String {
@@ -122,21 +123,31 @@ fn bad_calls_never_run_anything() {
         call(&mut tools, "bash", json!({ "description": "x", "command": "ls", "timeoutMs": 0 })),
         "Error: invalid arguments: invalid timeoutMs: expected a positive number, got 0"
     );
-    for option in ["run_in_background", "sandbox_permissions"] {
-        let value = if option == "run_in_background" { json!(true) } else { json!("danger-full-access") };
-        let mut arguments = json!({ "description": "x", "command": "ls" });
-        arguments[option] = value;
-        assert_eq!(
-            call(&mut tools, "bash", arguments),
-            format!("Error: invalid arguments: {option} is not available in dsh-rs yet")
-        );
-    }
+    // run_in_background stays unavailable in dsh-rs.
+    assert_eq!(
+        call(
+            &mut tools,
+            "bash",
+            json!({ "description": "x", "command": "ls", "run_in_background": true })
+        ),
+        "Error: invalid arguments: run_in_background is not available in dsh-rs yet"
+    );
+    // sandbox_permissions now rides the escalation gate (piece 8 step 12):
+    // without the paired justification the call is an error, nothing runs.
+    assert_eq!(
+        call(
+            &mut tools,
+            "bash",
+            json!({ "description": "x", "command": "ls", "sandbox_permissions": "danger-full-access" })
+        ),
+        "Error: invalid escalation: sandbox_permissions requires a justification"
+    );
     assert_eq!(
         call(&mut tools, "read_image", json!({ "file_path": "x" })),
         "Error: tool \"read_image\" is not available in dsh-rs yet"
     );
     let broken = ToolCall { id: "c".to_string(), name: "bash".to_string(), arguments: "{\"command\":".to_string() };
-    assert!(tools.call(&broken).starts_with("Error: invalid arguments: "));
+    assert!(tools.call(&broken).content.starts_with("Error: invalid arguments: "));
 }
 
 #[test]
@@ -428,7 +439,9 @@ fn edit_requires_read_and_current_version() {
     );
     assert_eq!(
         call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "dog", "new_string": "x", "sandbox_permissions": "require" })),
-        "Error: invalid arguments: sandbox_permissions is not available in dsh-rs yet"
+        // The pairing rule fires before the mode vocabulary: the
+        // justification is missing (piece 8 step 12).
+        "Error: invalid escalation: sandbox_permissions requires a justification"
     );
 
     // A CRLF file keeps its line endings through an edit.

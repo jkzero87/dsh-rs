@@ -44,7 +44,7 @@ use crate::fast::RuleId;
 /// interpolated JS whitespace class, so it is the separate
 /// `RE_PIPE_TO_SHELL_FAST` regex below).
 static RE_DANGEROUS_BASH: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new(&[
+    RegexSet::new([
         // 0: git-push-cmd (pattern for "git push")
         r#"(^|[\s;|&])git\s+push(\s|$)"#,
         // 1: git-push-flag (--force, --force-with-lease, or -f)
@@ -111,17 +111,17 @@ pub fn dangerous_bash_rule_fast(command: &str, home: &str) -> Option<RuleId> {
     }
 
     // git-push-force: need both patterns (0 and 1) on the same segment.
-    if matches.matched(0) && matches.matched(1) && command.contains("git") {
-        if has_segment_with_both(command, 0, 1) {
-            return Some(RuleId::DeferBashGitPushForce);
-        }
+    if matches.matched(0) && matches.matched(1) && command.contains("git")
+        && has_segment_with_both(command, 0, 1)
+    {
+        return Some(RuleId::DeferBashGitPushForce);
     }
 
     // git-reset-hard: need both patterns (2 and 3) on the same segment.
-    if matches.matched(2) && matches.matched(3) && command.contains("git") {
-        if has_segment_with_both(command, 2, 3) {
-            return Some(RuleId::DeferBashGitResetHard);
-        }
+    if matches.matched(2) && matches.matched(3) && command.contains("git")
+        && has_segment_with_both(command, 2, 3)
+    {
+        return Some(RuleId::DeferBashGitResetHard);
     }
 
     // dd, mkfs, pipe-to-shell, sudo: single-pattern rules.

@@ -7,7 +7,7 @@
 //! `<root>/<projectKey(cwd)>/session-<uuid>/session.v4.jsonl`, directories
 //! 0700 and the file 0600.
 
-use dsh_agent::agent_loop::{Model, Stop, Tools, run_logged};
+use dsh_agent::agent_loop::{Model, Stop, ToolOutcome, Tools, run_logged};
 use dsh_agent::conversation::Conversation;
 use dsh_agent::session_log::{SessionWriter, WriterOptions};
 use dsh_agent::{Message, RequestHead, ToolCall};
@@ -71,8 +71,12 @@ struct RecordedTools {
 }
 
 impl Tools for RecordedTools {
-    fn call(&mut self, call: &ToolCall) -> String {
-        self.results.remove(&call.id).expect("a recorded result, used once")
+    fn call(&mut self, call: &ToolCall) -> ToolOutcome {
+        ToolOutcome {
+            content: self.results.remove(&call.id).expect("a recorded result, used once"),
+            is_error: false,
+            approvals: Vec::new(),
+        }
     }
 }
 
@@ -99,8 +103,12 @@ impl Model for ScriptedModel {
 struct EchoTools;
 
 impl Tools for EchoTools {
-    fn call(&mut self, call: &ToolCall) -> String {
-        format!("result of {}", call.id)
+    fn call(&mut self, call: &ToolCall) -> ToolOutcome {
+        ToolOutcome {
+            content: format!("result of {}", call.id),
+            is_error: false,
+            approvals: Vec::new(),
+        }
     }
 }
 

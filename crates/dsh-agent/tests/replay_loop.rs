@@ -2,7 +2,7 @@
 //! 4 tool calls. The recorded model replies and tool results go in; every
 //! request the loop produces must equal dsh's recorded request byte for byte.
 
-use dsh_agent::agent_loop::{Model, Stop, Tools, run};
+use dsh_agent::agent_loop::{Model, Stop, ToolOutcome, Tools, run};
 use dsh_agent::conversation::Conversation;
 use dsh_agent::{Message, RequestHead, ToolCall};
 use dsh_llm::{Block, Turn, parse_stream};
@@ -77,9 +77,13 @@ struct RecordedTools {
 }
 
 impl Tools for RecordedTools {
-    fn call(&mut self, call: &ToolCall) -> String {
+    fn call(&mut self, call: &ToolCall) -> ToolOutcome {
         self.calls.push(call.name.clone());
-        self.results.remove(&call.id).expect("a recorded result, used once")
+        ToolOutcome {
+            content: self.results.remove(&call.id).expect("a recorded result, used once"),
+            is_error: false,
+            approvals: Vec::new(),
+        }
     }
 }
 
@@ -136,9 +140,13 @@ impl Model for ScriptedModel {
 struct EchoTools(Vec<String>);
 
 impl Tools for EchoTools {
-    fn call(&mut self, call: &ToolCall) -> String {
+    fn call(&mut self, call: &ToolCall) -> ToolOutcome {
         self.0.push(call.id.clone());
-        format!("result of {}", call.id)
+        ToolOutcome {
+            content: format!("result of {}", call.id),
+            is_error: false,
+            approvals: Vec::new(),
+        }
     }
 }
 

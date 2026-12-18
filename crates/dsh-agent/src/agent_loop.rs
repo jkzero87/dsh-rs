@@ -24,8 +24,88 @@ pub trait Model {
 
 /// The tool side of the loop. A tool failure is text for the model, not a
 /// loop error: `call` always returns the text to send back for that call.
+///
+/// The outcome carries three things (piece 8 step 12): the text, whether the
+/// call failed (`is_error`, dsh's `isError` on the tool result message), and
+/// the approval audit records the call produced — an escalated call asks the
+/// judge and possibly the user before it runs, and every ask is logged.
 pub trait Tools {
-    fn call(&mut self, call: &ToolCall) -> String;
+    fn call(&mut self, call: &ToolCall) -> ToolOutcome;
+}
+
+/// What one tool call produced.
+pub struct ToolOutcome {
+    /// The text sent back to the model for this call.
+    pub content: String,
+    /// True when the call failed (invalid arguments, a refused escalation,
+    /// an executor failure); false for every ran call, including non-zero
+    /// exits and sandbox denials, whose markers ride the content (dsh's
+    /// rule: non-zero exits are reported, not errored).
+    pub is_error: bool,
+    /// The escalation approval records this call produced, in ask order.
+    /// Empty for every call that did not ask for an escalation.
+    pub approvals: Vec<ApprovalRecord>,
+}
+
+/// Who decided one escalation ask, as recorded on `approval/decided`.
+#[derive(Debug)]
+pub enum DecidedBy {
+    /// The guard judge claimed the ask; the payload is the exact rule string
+    /// (`allow.escalation-inside-home`, ...).
+    Judge(String),
+    /// A user at a terminal answered the approval prompt.
+    User,
+    /// No answerer could ask (no terminal): the ask failed closed.
+    NoTerminal,
+}
+
+impl DecidedBy {
+    /// The `decidedBy` value the session log records.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DecidedBy::Judge(_) => "judge",
+            DecidedBy::User => "user",
+            DecidedBy::NoTerminal => "no-terminal",
+        }
+    }
+}
+
+/// How one escalation ask ended. dsh's `EscalationOutcome` minus
+/// `cancelled`: dsh-rs has no mid-call abort, so an ask ends granted,
+/// rejected by the user, or unavailable (no channel could ask).
+pub enum ApprovalOutcome {
+    AllowedOnce,
+    Rejected,
+    Unavailable,
+}
+
+impl ApprovalOutcome {
+    /// The `outcome` value the session log records (dsh's vocabulary).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ApprovalOutcome::AllowedOnce => "allowed-once",
+            ApprovalOutcome::Rejected => "rejected",
+            ApprovalOutcome::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// One escalation approval: the audit pair the loop logs as `approval/asked`
+/// then `approval/decided` around the call it belongs to (piece 8 step 12).
+/// The id links the pair; dsh generates it per ask, dsh-rs too.
+pub struct ApprovalRecord {
+    /// The approval id, a v4 uuid shared by the asked and decided events.
+    pub id: String,
+    /// The tool name the escalation was asked for.
+    pub tool_name: String,
+    /// The tool-call id the approval attaches to.
+    pub call_id: String,
+    /// The audit reason: `escalate sandbox to <mode>: <justification>`.
+    pub reason: String,
+    /// How the ask ended.
+    pub outcome: ApprovalOutcome,
+    /// Who decided it.
+    pub decided_by: DecidedBy,
 }
 
 /// The session-log side of the loop: one method per event dsh records while
@@ -44,7 +124,19 @@ pub trait SessionLog {
     fn step_start(&mut self, turn: u64, step: u64);
     fn assistant_message(&mut self, turn: u64, step: u64, reply: &Turn);
     fn tool_call(&mut self, turn: u64, step: u64, call: &ToolCall);
-    fn tool_result(&mut self, turn: u64, step: u64, call_id: &str, content: &str);
+    fn tool_result(
+        &mut self,
+        turn: u64,
+        step: u64,
+        call_id: &str,
+        content: &str,
+        is_error: bool,
+    );
+    /// The escalation approval pair (piece 8 step 12): called for every
+    /// [`ApprovalRecord`] a tool call produced, asked first, decided second,
+    /// between the call's `tool/call` and `tool/result`.
+    fn approval_asked(&mut self, record: &ApprovalRecord);
+    fn approval_decided(&mut self, record: &ApprovalRecord);
     fn step_end(&mut self, turn: u64, step: u64);
     fn turn_end(&mut self, turn: u64, end: TurnEnd);
 }
@@ -213,10 +305,19 @@ pub fn run_logged(
             } => {
                 for call in &tool_calls {
                     log.tool_call(turn, step, call);
-                    let result = tools.call(call);
-                    log.tool_result(turn, step, &call.id, &result);
+                    let outcome = tools.call(call);
+                    // The escalation audit pair (piece 8 step 12): dsh logs
+                    // approval/asked before the decision and
+                    // approval/decided after it; both ride the call they
+                    // belong to, so the pair goes between tool/call and
+                    // tool/result.
+                    for approval in &outcome.approvals {
+                        log.approval_asked(approval);
+                        log.approval_decided(approval);
+                    }
+                    log.tool_result(turn, step, &call.id, &outcome.content, outcome.is_error);
                     conversation.push(&Message::ToolResult {
-                        content: result,
+                        content: outcome.content,
                         tool_call_id: call.id.clone(),
                     });
                 }
@@ -246,7 +347,17 @@ impl SessionLog for SilentLog {
     fn step_start(&mut self, _turn: u64, _step: u64) {}
     fn assistant_message(&mut self, _turn: u64, _step: u64, _reply: &Turn) {}
     fn tool_call(&mut self, _turn: u64, _step: u64, _call: &ToolCall) {}
-    fn tool_result(&mut self, _turn: u64, _step: u64, _call_id: &str, _content: &str) {}
+    fn tool_result(
+        &mut self,
+        _turn: u64,
+        _step: u64,
+        _call_id: &str,
+        _content: &str,
+        _is_error: bool,
+    ) {
+    }
+    fn approval_asked(&mut self, _record: &ApprovalRecord) {}
+    fn approval_decided(&mut self, _record: &ApprovalRecord) {}
     fn step_end(&mut self, _turn: u64, _step: u64) {}
     fn turn_end(&mut self, _turn: u64, _end: TurnEnd) {}
 }

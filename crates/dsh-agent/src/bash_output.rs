@@ -3,6 +3,10 @@
 //! `render_bash` turns one captured result into the single text the model
 //! sees. The sandbox-denied marker and the 64000 output cap are not here:
 //! the cap belongs to output capture, not to formatting.
+//!
+//! Piece 8 step 12: a result that carries `denied_mode` (the sandbox
+//! refused the command) renders dsh's denial marker and the escalation hint
+//! ahead of the other markers, as dsh's `renderResult` does.
 
 use std::fmt::Write;
 
@@ -29,6 +33,12 @@ pub struct BashResult<'a> {
     pub exit: Exit<'a>,
     pub timed_out_ms: Option<u64>,
     pub stopped: Option<&'a str>,
+    /// The mode the denied call ran under, when the sandbox refused it
+    /// (piece 8 step 12): `Some` only for a confined run whose stderr
+    /// carries the kernel's read-only refusal. `None` for every other
+    /// result, including unconfined (escalated) runs, which the sandbox
+    /// never denies.
+    pub denied_mode: Option<&'a str>,
 }
 
 /// Pushes one stream's text into `out`, followed by the truncation note
@@ -55,10 +65,12 @@ fn push_stream(out: &mut String, stream: &Stream) {
 /// `format!` for pieces.
 ///
 /// Layout (piece 8 step 5a design, verified against dsh's recording in
-/// tests/fixtures/minimal-005-request.json, messages[7], [9], [11]):
+/// tests/fixtures/minimal-005-request.json, messages[7], [9], [11]; the
+/// sandbox markers are piece 8 step 12, from dsh's `renderResult`):
 /// stdout text, then `[stderr]` + newline + stderr text when stderr is
 /// not empty, `(no output)` when nothing was written, then the markers
-/// `[timed out after {ms}ms]`, `[stopped: {reason}]`,
+/// `[sandbox: file access denied under {mode} mode]` + the escalation hint
+/// (denied runs only), `[timed out after {ms}ms]`, `[stopped: {reason}]`,
 /// `[killed by signal: {s}]`, `[exit code: {n}]` (n != 0 only), in that
 /// order, separated by newlines.
 pub fn render_bash(r: &BashResult) -> String {
@@ -91,6 +103,14 @@ pub fn render_bash(r: &BashResult) -> String {
             }
             write!(out, $($t)*).expect("writing to a String is infallible");
         };
+    }
+    // Sandbox denial (piece 8 step 12): dsh's renderResult puts the denial
+    // marker and the escalation hint first, the exit marker stays last.
+    if let Some(mode) = r.denied_mode {
+        marker!("[sandbox: file access denied under {mode} mode]");
+        marker!(
+            "[sandbox: escalation available — retry this exact command once with sandbox_permissions (the narrowest wider mode that suffices) + justification; the approval prompt asks the user]"
+        );
     }
     if let Some(ms) = r.timed_out_ms {
         marker!("[timed out after {ms}ms]");

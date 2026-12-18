@@ -312,10 +312,10 @@ pub fn is_sensitive_path(target: &str, home: &str) -> bool {
     // `.` and `..` segments can hide a sensitive basename from a raw-only
     // check, and normalization can reveal one.
     let mut candidates = vec![target.to_string()];
-    if let Some(resolved) = &resolved {
-        if resolved != target {
-            candidates.push(resolved.clone());
-        }
+    if let Some(resolved) = &resolved
+        && resolved != target
+    {
+        candidates.push(resolved.clone());
     }
     candidates
         .iter()

@@ -32,8 +32,8 @@
 //! - `assistant/message`: `stream` is always an empty array (dsh-rs does not
 //!   record stream chunks);
 //! - user message: `rpcId` and `clientTimeZone` in `source` (no client);
-//! - tool result: `isError` and `id` in the message (the tool side returns
-//!   text only), `meta`, and the envelope `surfaceOp`/`sourceEventSeqs`;
+//! - tool result: `id` in the message (dsh-rs has no result id to record),
+//!   `meta`, and the envelope `surfaceOp`/`sourceEventSeqs`;
 //! - `turn/end` reasons dsh has but dsh-rs never produces: `aborted`,
 //!   `interrupted`, `blocked`. dsh-rs adds one kind dsh does not have,
 //!   `step-limit`, for [`crate::agent_loop::Stop::StepLimit`].
@@ -50,13 +50,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dsh_protocol::{
-    AssistantMessageData, Event, EventData, Extra, Record, SessionHeader, SessionRecordType,
-    Skeleton, StepEndData, StepStartData, ToolCallData, ToolResultData, TurnEndData, TurnEndReason,
-    TurnStartData, Usage, UserMessageData, to_line,
+    ApprovalAskedData, ApprovalDecidedData, AssistantMessageData, Event, EventData, Extra, Record,
+    SessionHeader, SessionRecordType, Skeleton, StepEndData, StepStartData, ToolCallData,
+    ToolResultData, TurnEndData, TurnEndReason, TurnStartData, Usage, UserMessageData, to_line,
 };
 use serde_json::{Value, json};
 
-use crate::agent_loop::{SessionLog, TurnEnd};
+use crate::agent_loop::{ApprovalRecord, DecidedBy, SessionLog, TurnEnd};
 use crate::ToolCall;
 use dsh_llm::{Block, Turn};
 
@@ -419,14 +419,23 @@ impl SessionLog for SessionWriter {
         );
     }
 
-    fn tool_result(&mut self, turn: u64, step: u64, call_id: &str, content: &str) {
-        // No isError or id in the message and no meta: the tool side
-        // returns text only.
+    fn tool_result(
+        &mut self,
+        turn: u64,
+        step: u64,
+        call_id: &str,
+        content: &str,
+        is_error: bool,
+    ) {
+        // dsh's createToolResultMessage shape: the message always carries
+        // `isError` (llm/message.ts). No `id` in the message and no meta:
+        // dsh-rs has no result id to record.
         let message = json!({
             "role": "tool",
             "source": {"kind": "tool", "callId": call_id},
             "toolCallId": call_id,
             "content": [{"type": "text", "text": content}],
+            "isError": is_error,
         });
         let data = ToolResultData {
             turn,
@@ -442,6 +451,47 @@ impl SessionLog for SessionWriter {
             EventData::ToolResult(data),
             vec!["turn".into(), "step".into(), "message".into()],
         );
+    }
+
+    fn approval_asked(&mut self, record: &ApprovalRecord) {
+        // dsh's approval/asked shape (user-approval/src/index.ts): the id,
+        // the tool name, the call id the ask attaches to, and the audit
+        // reason. dsh-rs always has a call id and a reason.
+        let keys: Vec<String> =
+            ["id", "toolName", "callId", "reason"].iter().map(|k| k.to_string()).collect();
+        let data = ApprovalAskedData {
+            id: record.id.clone(),
+            tool_name: record.tool_name.clone(),
+            call_id: Some(record.call_id.clone()),
+            reason: Some(record.reason.clone()),
+            extra: Extra::new(),
+            keys: keys.clone(),
+        };
+        self.event("approval/asked", EventData::ApprovalAsked(data), keys);
+    }
+
+    fn approval_decided(&mut self, record: &ApprovalRecord) {
+        // dsh's approval/decided shape is { id, outcome }; dsh-rs adds
+        // `decidedBy` (judge / user / no-terminal) and, for a judge
+        // decision, the exact `rule` the judge claimed the ask with.
+        let mut extra = Extra::new();
+        extra.insert(
+            "decidedBy".to_string(),
+            Value::String(record.decided_by.as_str().to_string()),
+        );
+        let mut keys: Vec<String> =
+            ["id", "outcome", "decidedBy"].iter().map(|k| k.to_string()).collect();
+        if let DecidedBy::Judge(rule) = &record.decided_by {
+            extra.insert("rule".to_string(), Value::String(rule.clone()));
+            keys.push("rule".to_string());
+        }
+        let data = ApprovalDecidedData {
+            id: record.id.clone(),
+            outcome: record.outcome.as_str().to_string(),
+            extra,
+            keys: keys.clone(),
+        };
+        self.event("approval/decided", EventData::ApprovalDecided(data), keys);
     }
 
     fn step_end(&mut self, turn: u64, step: u64) {
@@ -512,7 +562,7 @@ fn now_ms() -> u64 {
 }
 
 /// A random v4 uuid, as dsh's message and session ids are.
-fn uuid_v4() -> Option<String> {
+pub(crate) fn uuid_v4() -> Option<String> {
     let mut bytes = [0u8; 16];
     File::open("/dev/urandom")
         .ok()?

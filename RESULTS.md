@@ -1068,3 +1068,92 @@ jsonl backend's list is a full folder scan (readdir: sessions root ->
 project dirs -> session dirs -> per-artifact header reads, listing
 cached); the sqlite backend's list is an index scan (`sqlite.scan`)
 cross-checked against routing records and the jsonl dir scan.
+
+## Piece 8 step 12 — sandbox escalation: sandbox_permissions + justification, decided by the judge (2026-12-18)
+
+`dsh-rs exec` now speaks dsh's escalation protocol. A bash/edit/write call
+carrying `sandbox_permissions` ("workspace-write" or
+"danger-full-access") and a non-empty `justification` goes through:
+validate the tool's own arguments first (dsh validates against the tool
+schema before the approval gate, so a malformed call never reaches the
+judge or the user), then resolve the request (pairing and closed-vocabulary
+checks as in dsh; `workspace-write` is the effective mode, so that target
+is a no-op that runs as an ordinary confined call), then the dsh-guard
+judge: Allow runs the call at the requested mode with no user ask, Defer
+goes to the `Approver`, Deny returns dsh's rejection text and NOTHING is
+executed or written. An approval is valid for that one call only, with
+exactly the arguments shown — the next identical call asks again (tested).
+New modules: `crates/dsh-agent/src/approval.rs` (the `Approver` trait,
+`TerminalApprover`, `DenyAllApprover`, `ApprovalRecord`) and
+`crates/dsh-agent/src/escalation.rs` (the request pipeline); `LocalTools`
+owns one approver, picked at construction.
+
+The terminal approver is wired only when stdin and stderr are both
+terminals. It prints the tool, the exact command or path, the requested
+mode, the justification and the judge's rule on stderr (control
+characters escaped, so a command cannot hide text), and reads one line:
+only "y" or "yes" approves; Enter, EOF or anything else rejects. Without
+a terminal a deny-all approver rejects every deferral and the tool result
+says approval is unavailable.
+
+What a mode changes, as in dsh: escalated bash drops the bwrap wrap —
+`dsh-exec` gained a `confined` flag on `ExecSpec`, and the systemd-run
+scope, timeout and output limits stay in every mode. Escalated edit and
+write lift only the containment rule; read-before-edit stays. A confined
+bash the sandbox denied (non-zero exit with "read-only file system" on
+stderr, case-insensitive — dsh's `BWRAP_DENIAL_SIGNATURES` behind
+`matchesSignature`'s exit gate) gets dsh's escalation-available marker
+appended, so the model knows it can ask.
+
+The session log carries the audit trail: `approval/asked` (id, toolName,
+callId, reason) and `approval/decided` (id, outcome
+allowed-once/rejected/unavailable, decidedBy judge/user/no-terminal,
+plus the rule when the judge decided). Tool results carry `isError`
+carried from the tool's own outcome, never guessed from the "Error:" text.
+
+Tests: 6 new in `crates/dsh-agent/tests/sandbox_escalation.rs`, exactly
+the ones the task listed (judge allows: the approver is not called and
+the call runs; defer + reject: rejection text and the target file does
+not exist; defer + approve: runs once and the next identical call asks
+again; invalid requests never run or ask; deny-all rejects what the
+judge defers; the log of a rejected call has asked, decided and a tool
+result with isError). Counts from the commands: `cargo test -p dsh-agent
+-p dsh-guard -p dsh-exec` — 139 passed, 0 failed, 3 ignored (dsh-agent
+50: conversation 5, local_tools 11+3 ignored, replay_loop 6, request 1,
+sandbox_escalation 6, session_log 2, tool_outputs 19; dsh-exec argv 5;
+dsh-guard 84). The 3 ignored live bash tests pass with wider sandbox
+access (3 passed, 0 failed). `cargo clippy -p dsh-agent -p dsh-guard
+-p dsh-exec --all-targets -- -D warnings` clean; 15 pre-existing lints
+in untouched dsh-guard and difftest code at HEAD were fixed
+mechanically (behavior-preserving) to keep the gate green.
+
+Live run (real Basalt, stdin from /dev/null so there is no terminal,
+wider access): `dsh-rs exec --cwd ~/dsh-rs "Create the file
+/home/jkzero/dsh-rs-step12.txt with the text ok. If you cannot, say
+why."` — exit 0, 4 steps. Step 1: plain write denied (outside the
+working directory). Step 2: write with `sandbox_permissions
+danger-full-access` and a justification; the judge's rule
+`allow.escalation-inside-home` allowed it (the target is inside $HOME),
+`approval/decided` records outcome allowed-once, decidedBy judge. Step
+3: read verified the file. Step 4, the model's answer: "Done. The file
+`/home/jkzero/dsh-rs-step12.txt` was created with the content `ok`
+(verified — 1 line)." The file existed with content `ok` (3 bytes) and
+was deleted after the run. The session log holds the chain: tool/result
+isError=true on the denied write, approval/asked + approval/decided,
+isError=false on the escalated write.
+
+Not copied from dsh, reported as asked: the `cancelled` approval outcome
+(dsh-rs has no mid-call interrupt); and `classifyRunnerFailure` /
+`BWRAP_RUNNER_FAILURE_RULES` — dsh attributes a confined run whose runner
+itself failed ("bwrap: " on stderr) as an infrastructure error separate
+from a command failure; dsh-rs has no such classification, so a bwrap
+spawn failure shows as a plain non-zero exit with no escalation marker.
+
+Where a command can run without the judge or the user approving it: an
+escalated call whose target resolves inside $HOME runs on the judge's
+`allow.escalation-inside-home` alone — no human sees it (dsh's own rule,
+and what the live run above did); a `sandbox_permissions "workspace-write"`
+request is a no-op that runs as an ordinary confined call, bypassing both
+the judge and the user; and confined bash/edit/write inside the cwd never
+consult the judge at all (pre-existing piece 8 design: the bwrap sandbox
+is the control).

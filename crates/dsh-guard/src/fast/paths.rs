@@ -63,7 +63,7 @@ pub fn join_cow<'a>(base: &'a str, rest: &'a str) -> Cow<'a, str> {
 /// Uses `strip_prefix` + a boundary check instead of `format!("{}/", home)` so
 /// the hot path never allocates the home prefix string.
 pub fn is_inside_home(resolved: &str, home: &str) -> bool {
-    resolved == home || resolved.strip_prefix(home).map_or(false, |rest| rest.starts_with('/'))
+    resolved == home || resolved.strip_prefix(home).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Check if a resolved path is outside home (rules.js:180-183 `isOutsideHome`).

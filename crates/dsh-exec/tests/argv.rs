@@ -14,6 +14,7 @@ fn spec(command: &str, roots: &[&str], env: &[(&str, &str)]) -> ExecSpec {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
         timeout: Duration::from_secs(5),
+        confined: true,
     }
 }
 
@@ -133,4 +134,32 @@ fn command_with_spaces_quotes_and_home_stays_one_argv_element() {
         .expect("argv must carry bash -c");
     assert_eq!(argv[position + 1], command, "the command is one element");
     assert_eq!(argv.len(), position + 2, "nothing may follow the command");
+}
+
+#[test]
+fn an_unconfined_spec_keeps_the_scope_and_drops_bwrap() {
+    // danger-full-access (piece 8 step 12): the systemd scope, the timeout
+    // and the output capture stay; only the bwrap profile is lifted.
+    let mut spec = spec("echo hi", &["/tmp/work"], &[("FOO", "bar")]);
+    spec.confined = false;
+    let argv = build_argv(&spec, "dsh-rs-exec-123-456");
+    let scope: Vec<String> = vec![
+        "systemd-run".into(),
+        "--user".into(),
+        "--scope".into(),
+        "--quiet".into(),
+        "--collect".into(),
+        "--expand-environment=no".into(),
+        "--unit=dsh-rs-exec-123-456".into(),
+        "--".into(),
+    ];
+    assert_eq!(argv[..scope.len()], scope[..], "the scope flags stay");
+    for forbidden in ["bwrap", "--bind", "--chdir", "--tmpfs", "--ro-bind"] {
+        assert!(
+            !argv.iter().any(|element| element == forbidden),
+            "the confinement must be gone, found {forbidden}"
+        );
+    }
+    let tail: Vec<String> = ["bash", "-c", "echo hi"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(argv[argv.len() - 3..], tail[..], "bash -c command closes the argv");
 }

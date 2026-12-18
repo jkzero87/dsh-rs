@@ -80,10 +80,11 @@ pub fn is_sensitive_path_fast(target: &str, home: &str) -> bool {
     if sensitive_basename(&lower_basename(target)) {
         return true;
     }
-    if let Some(resolved) = &resolved {
-        if resolved != target && sensitive_basename(&lower_basename(resolved)) {
-            return true;
-        }
+    if let Some(resolved) = &resolved
+        && resolved != target
+        && sensitive_basename(&lower_basename(resolved))
+    {
+        return true;
     }
     false
 }
@@ -94,7 +95,6 @@ pub fn is_sensitive_path_fast(target: &str, home: &str) -> bool {
 /// path-like token with [`is_sensitive_path_fast`].
 pub fn command_touches_sensitive_path_fast(command: &str, home: &str) -> bool {
     split_sensitive_tokens(command)
-        .into_iter()
         .filter(|token| !token.is_empty())
         .any(|token| {
             let path_like = token.starts_with('/')
@@ -123,7 +123,7 @@ fn is_js_split_ws(c: char) -> bool {
 
 /// Split a command into tokens on `[\s;|&()'"`<>]+`, like the JS
 /// `String.split` in rules.js:246. Returns an iterator of `&str` slices.
-fn split_sensitive_tokens<'a>(command: &'a str) -> impl Iterator<Item = &'a str> {
+fn split_sensitive_tokens(command: &str) -> impl Iterator<Item = &str> {
     command
         .split(|c: char| {
             is_js_split_ws(c) || matches!(c, ';' | '|' | '&' | '(' | ')' | '\'' | '"' | '`' | '<' | '>')
@@ -177,7 +177,7 @@ mod tests {
 
 /// Borrowed version of `crate::rules::patch_file_paths`: returns slices of the
 /// input instead of owned `String`s. (rules.js:214)
-pub fn patch_file_paths_fast<'a>(input: &'a str) -> Option<Vec<&'a str>> {
+pub fn patch_file_paths_fast(input: &str) -> Option<Vec<&str>> {
     let mut paths = Vec::new();
     let mut offset = 0;
     for line in input.split('\n') {

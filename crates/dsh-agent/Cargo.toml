@@ -6,6 +6,7 @@ description = "Builds dsh's first model request byte for byte (piece 8 step 3)"
 
 [dependencies]
 dsh-exec = { path = "../dsh-exec" }
+dsh-guard = { path = "../dsh-guard" }
 dsh-llm = { path = "../dsh-llm" }
 dsh-protocol = { path = "../dsh-protocol" }
 memchr = "2"

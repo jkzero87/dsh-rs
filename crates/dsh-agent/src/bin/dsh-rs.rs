@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use dsh_agent::agent_loop::{self, Model, Stop, Tools};
+use dsh_agent::agent_loop::{self, Model, Stop, ToolOutcome, Tools};
 use dsh_agent::conversation::Conversation;
 use dsh_agent::local_tools::LocalTools;
 use dsh_agent::session_log::{self, SessionWriter};
@@ -209,7 +209,7 @@ struct TimedTools {
 }
 
 impl Tools for TimedTools {
-    fn call(&mut self, call: &ToolCall) -> String {
+    fn call(&mut self, call: &ToolCall) -> ToolOutcome {
         let started = Instant::now();
         let result = self.inner.call(call);
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;

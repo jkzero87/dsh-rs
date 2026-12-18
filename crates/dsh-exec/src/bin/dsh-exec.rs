@@ -63,6 +63,7 @@ fn main_inner() -> Result<ExitCode, String> {
         writable_roots: roots,
         env: target_env(std::env::vars()),
         timeout: Duration::from_millis(timeout_ms),
+        confined: true,
     };
     if print_argv {
         let argv = build_argv(&spec, &unit_name()?);

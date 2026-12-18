@@ -108,12 +108,11 @@ pub fn judge_fast(
     }
 
     // 4. Sensitive paths (step 1c in JS: before escalation check).
-    if PATH_TOOLS.contains(&tool_name) {
-        if let Some(paths) = target_paths_fast(tool_name, &args, home) {
-            if paths.iter().any(|p| is_sensitive_path_fast(p, home)) {
-                return FastVerdict::new(RuleId::DeferSensitivePath);
-            }
-        }
+    if PATH_TOOLS.contains(&tool_name)
+        && let Some(paths) = target_paths_fast(tool_name, &args, home)
+        && paths.iter().any(|p| is_sensitive_path_fast(p, home))
+    {
+        return FastVerdict::new(RuleId::DeferSensitivePath);
     }
 
     // 5. Escalation check (all tools, step 1d/2 in JS).

@@ -38,6 +38,10 @@ pub struct ExecSpec {
     pub env: Vec<(String, String)>,
     /// Wall-clock budget before the scope is killed (SIGTERM, then SIGKILL).
     pub timeout: Duration,
+    /// False runs the command without the bwrap profile (dsh's
+    /// `danger-full-access`): the systemd scope, the timeout and the output
+    /// capture still apply, only the confinement is lifted.
+    pub confined: bool,
 }
 
 /// dsh's credential scrub: names matching `/KEY|PASSWORD|SECRET|TOKEN/i`
@@ -85,7 +89,8 @@ pub fn target_env(parent: impl Iterator<Item = (String, String)>) -> Vec<(String
 /// passed), then `bwrap` with the read-only profile plus one `--bind R R` per
 /// writable root, the working directory, and finally `bash -c <command>`. The
 /// target environment is not on argv; `run` passes it through the spawn
-/// environment instead. Pure.
+/// environment instead. An unconfined spec (`confined: false`, dsh's
+/// `danger-full-access`) keeps the scope and drops `bwrap` entirely. Pure.
 pub fn build_argv(spec: &ExecSpec, unit: &str) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "systemd-run".to_string(),
@@ -96,6 +101,16 @@ pub fn build_argv(spec: &ExecSpec, unit: &str) -> Vec<String> {
         "--expand-environment=no".to_string(),
         format!("--unit={unit}"),
         "--".to_string(),
+    ];
+    if !spec.confined {
+        // danger-full-access: the scope and the timeout stay, the bwrap
+        // profile is what the escalation lifted.
+        argv.push("bash".to_string());
+        argv.push("-c".to_string());
+        argv.push(spec.command.clone());
+        return argv;
+    }
+    argv.extend([
         "bwrap".to_string(),
         "--ro-bind".to_string(),
         "/".to_string(),
@@ -108,7 +123,7 @@ pub fn build_argv(spec: &ExecSpec, unit: &str) -> Vec<String> {
         "--die-with-parent".to_string(),
         "--tmpfs".to_string(),
         "/tmp".to_string(),
-    ];
+    ]);
     for root in &spec.writable_roots {
         let root = root.to_string_lossy().into_owned();
         argv.push("--bind".to_string());

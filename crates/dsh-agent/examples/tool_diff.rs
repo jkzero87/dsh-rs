@@ -28,6 +28,8 @@ fn render(case: &Value, files: &HashMap<&str, Vec<u8>>) -> String {
             },
             timed_out_ms: case["timeoutMs"].as_u64(),
             stopped: case["stopped"].as_str(),
+            // No recorded case carries a sandbox denial (piece 8 step 12).
+            denied_mode: None,
         });
     }
     let path = case["path"].as_str().expect("path");

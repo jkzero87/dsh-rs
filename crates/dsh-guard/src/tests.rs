@@ -616,9 +616,8 @@ fn judge_fast_agrees_with_the_literal_judge_on_every_case() {
         "*** End Patch",
     ]
     .join("\n");
-    let cases: Vec<
-        (&str, &str, Value, Option<String>, Option<&str>, Option<(&str, &str)>),
-    > = vec![
+    type Case<'a> = (&'a str, &'a str, Value, Option<String>, Option<&'a str>, Option<(&'a str, &'a str)>);
+    let cases: Vec<Case<'_>> = vec![
         // registers_one_approval_request_listener degenerate requests.
         ("empty-tool", "", Value::Null, None, None,
             Some(("no-decision", "defer.unknown-tool"))),
@@ -880,7 +879,7 @@ fn judge_fast_agrees_with_the_literal_judge_on_every_case() {
         } else {
             Some(serde_json::to_string(args).expect("case args must serialize"))
         };
-        let fv = judge_fast(*tool, raw_args.as_deref(), reason.as_deref(), *cwd, HOME);
+        let fv = judge_fast(tool, raw_args.as_deref(), reason.as_deref(), *cwd, HOME);
         match expected {
             Some((decision, rule)) => {
                 assert_eq!(lit.decision(), *decision, "{name}: literal judge decision");
