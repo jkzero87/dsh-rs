@@ -114,6 +114,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsh-exec"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "dsh-guard"
 version = "0.1.0"
 dependencies = [
