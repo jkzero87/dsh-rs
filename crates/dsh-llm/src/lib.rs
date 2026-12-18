@@ -1,9 +1,15 @@
 //! Parse Basalt's streamed (SSE) responses into dsh's assistant-message shape.
 //!
-//! Piece 6, step 2. Each recorded Basalt stream (scratch/llm-rec/*.raw) is an
-//! SSE body; this crate turns one such body into the same message dsh recorded
-//! for it (tests/fixtures/*-expected.json are dsh's own output, step N paired
-//! with response 00N).
+//! Piece 6, step 3. `StreamParser` is incremental: a live client feeds it
+//! decoded body bytes as they arrive (`feed`), and `finish` turns what it has
+//! seen into a `Turn`. Deltas are appended into `String`s with `push_str`, so
+//! parsing a response of length n costs O(n); the step-2 parser rebuilt the
+//! whole accumulated text (and every tool-call `arguments`) on each delta,
+//! which was quadratic. `serde_json` values are built exactly once, in
+//! `finish`.
+//!
+//! `parse_stream` remains the one-shot entry point: `new()` + `feed(raw)` +
+//! `finish()`.
 
 use std::collections::BTreeMap;
 
@@ -35,30 +41,157 @@ impl Turn {
     }
 }
 
-/// Parse one raw SSE body streamed by Basalt for a single turn.
-pub fn parse_stream(raw: &[u8]) -> Result<Turn, String> {
-    let text =
-        std::str::from_utf8(raw).map_err(|e| format!("stream is not valid UTF-8: {e}"))?;
+/// One content block while the stream is being consumed. Text is accumulated
+/// with `push_str`; `serde_json` values are built from these only once, in
+/// `StreamParser::finish`.
+enum Block {
+    Reasoning(String),
+    Text(String),
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+}
 
-    let mut content: Vec<Value> = Vec::new();
-    // In-progress tool calls, keyed by their stream "index".
-    let mut tools: BTreeMap<i64, ToolCall> = BTreeMap::new();
-    // Position of each tool-call block inside `content`.
-    let mut tool_positions: BTreeMap<i64, usize> = BTreeMap::new();
-    let mut stop_reason: Option<String> = None;
-    // (prompt_tokens, completion_tokens, cached_tokens) of the last usage chunk.
-    let mut usage: Option<(i64, i64, i64)> = None;
+/// Incremental parser for one Basalt SSE stream (one turn).
+///
+/// Feed the body bytes in any piece sizes: arbitrary slices are accepted,
+/// multi-byte UTF-8 characters and lines may be split across pieces, and an
+/// incomplete tail waits for the next `feed`. Only complete lines
+/// (`"\n"`-terminated, one trailing `"\r"` stripped) are processed. Bytes
+/// after `data: [DONE]` are ignored.
+pub struct StreamParser {
+    /// Bytes of the current, possibly incomplete line.
+    line: Vec<u8>,
+    /// True once `data: [DONE]` was seen; later bytes are ignored.
+    done: bool,
+    /// Content blocks in the order they first appeared.
+    blocks: Vec<Block>,
+    /// Position of the single reasoning / text block, by kind.
+    text_positions: BTreeMap<&'static str, usize>,
+    /// Position of each tool-call block, keyed by its stream "index".
+    tool_positions: BTreeMap<i64, usize>,
+    stop_reason: Option<String>,
+    /// (prompt_tokens, completion_tokens, cached_tokens) of the last usage chunk.
+    usage: Option<(i64, i64, i64)>,
+}
 
-    for line in text.lines() {
+impl Default for StreamParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamParser {
+    pub fn new() -> Self {
+        StreamParser {
+            line: Vec::new(),
+            done: false,
+            blocks: Vec::new(),
+            text_positions: BTreeMap::new(),
+            tool_positions: BTreeMap::new(),
+            stop_reason: None,
+            usage: None,
+        }
+    }
+
+    /// Consume one piece of the stream body.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.done {
+            return Ok(());
+        }
+        self.line.extend_from_slice(bytes);
+        let mut start = 0;
+        while let Some(offset) = self.line[start..].iter().position(|&b| b == b'\n') {
+            let end = start + offset;
+            // Copy the complete line out so the buffer borrow ends here.
+            let mut line = self.line[start..end].to_vec();
+            if line.ends_with(b"\r") {
+                line.pop();
+            }
+            self.process_line(&line)?;
+            if self.done {
+                // "data: [DONE]" ends the stream; later bytes are ignored.
+                self.line.clear();
+                return Ok(());
+            }
+            start = end + 1;
+        }
+        self.line.drain(..start);
+        Ok(())
+    }
+
+    /// Process the final unterminated line (if any), check the stream
+    /// invariants, then build the `serde_json` values once.
+    pub fn finish(mut self) -> Result<Turn, String> {
+        if !self.done && !self.line.is_empty() {
+            let line = std::mem::take(&mut self.line);
+            self.process_line(&line)?;
+        }
+
+        let stop_reason = self
+            .stop_reason
+            .ok_or_else(|| "stream ended without a finish_reason".to_string())?;
+        let (prompt_tokens, completion_tokens, cached_tokens) = self
+            .usage
+            .ok_or_else(|| "stream ended without a usage chunk".to_string())?;
+
+        let mut usage_json = Map::new();
+        usage_json.insert(
+            "inputTokens".to_string(),
+            json!(prompt_tokens - cached_tokens),
+        );
+        usage_json.insert("outputTokens".to_string(), json!(completion_tokens));
+        usage_json.insert(
+            "totalTokens".to_string(),
+            json!(prompt_tokens + completion_tokens),
+        );
+        if cached_tokens > 0 {
+            usage_json.insert("cacheReadTokens".to_string(), json!(cached_tokens));
+        }
+
+        let content = self
+            .blocks
+            .into_iter()
+            .map(|block| match block {
+                Block::Reasoning(text) => json!({ "type": "reasoning", "text": text }),
+                Block::Text(text) => json!({ "type": "text", "text": text }),
+                Block::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => json!({
+                    "type": "tool-call",
+                    "id": id,
+                    "name": name,
+                    "arguments": arguments,
+                }),
+            })
+            .collect();
+
+        Ok(Turn {
+            content,
+            stop_reason,
+            usage: Value::Object(usage_json),
+        })
+    }
+
+    /// Handle one complete line (without its "\n" or "\r\n" terminator).
+    fn process_line(&mut self, line: &[u8]) -> Result<(), String> {
+        let line =
+            std::str::from_utf8(line).map_err(|e| format!("stream is not valid UTF-8: {e}"))?;
+
         // Skip empty lines and keep-alive comments.
         if line.is_empty() || line.starts_with(':') {
-            continue;
+            return Ok(());
         }
         let Some(payload) = line.strip_prefix("data: ") else {
-            continue;
+            return Ok(());
         };
         if payload == "[DONE]" {
-            break;
+            self.done = true;
+            return Ok(());
         }
         let chunk: Value =
             serde_json::from_str(payload).map_err(|e| format!("invalid JSON chunk: {e}"))?;
@@ -67,19 +200,19 @@ pub fn parse_stream(raw: &[u8]) -> Result<Turn, String> {
             for choice in choices {
                 if let Some(delta) = choice.get("delta") {
                     if let Some(piece) = delta.get("reasoning_content").and_then(Value::as_str) {
-                        append_text(&mut content, "reasoning", piece);
+                        self.append_text("reasoning", piece);
                     }
                     if let Some(piece) = delta.get("content").and_then(Value::as_str) {
-                        append_text(&mut content, "text", piece);
+                        self.append_text("text", piece);
                     }
                     if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                         for call in calls {
-                            merge_tool_call(call, &mut content, &mut tools, &mut tool_positions);
+                            self.merge_tool_call(call);
                         }
                     }
                 }
                 if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-                    stop_reason = Some(match reason {
+                    self.stop_reason = Some(match reason {
                         "tool_calls" => "toolUse".to_string(),
                         "stop" => "stop".to_string(),
                         "length" => "length".to_string(),
@@ -103,99 +236,73 @@ pub fn parse_stream(raw: &[u8]) -> Result<Turn, String> {
                 .pointer("/prompt_tokens_details/cached_tokens")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            usage = Some((prompt_tokens, completion_tokens, cached_tokens));
+            self.usage = Some((prompt_tokens, completion_tokens, cached_tokens));
         }
+        Ok(())
     }
 
-    let stop_reason =
-        stop_reason.ok_or_else(|| "stream ended without a finish_reason".to_string())?;
-    let (prompt_tokens, completion_tokens, cached_tokens) = usage
-        .ok_or_else(|| "stream ended without a usage chunk".to_string())?;
-
-    let mut usage_json = Map::new();
-    usage_json.insert(
-        "inputTokens".to_string(),
-        json!(prompt_tokens - cached_tokens),
-    );
-    usage_json.insert("outputTokens".to_string(), json!(completion_tokens));
-    usage_json.insert(
-        "totalTokens".to_string(),
-        json!(prompt_tokens + completion_tokens),
-    );
-    if cached_tokens > 0 {
-        usage_json.insert("cacheReadTokens".to_string(), json!(cached_tokens));
-    }
-
-    Ok(Turn {
-        content,
-        stop_reason,
-        usage: Value::Object(usage_json),
-    })
-}
-
-/// In-progress tool call. Id and name arrive with the first delta of an
-/// index; arguments accumulate across later deltas of the same index.
-struct ToolCall {
-    arguments: String,
-}
-
-fn merge_tool_call(
-    call: &Value,
-    content: &mut Vec<Value>,
-    tools: &mut BTreeMap<i64, ToolCall>,
-    tool_positions: &mut BTreeMap<i64, usize>,
-) {
-    let index = call.get("index").and_then(Value::as_i64).unwrap_or(0);
-    // First delta of an index opens its block; later deltas only append.
-    tools.entry(index).or_insert_with(|| {
-        let id = call
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let name = call
-            .pointer("/function/name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        tool_positions.insert(index, content.len());
-        content.push(json!({
-            "type": "tool-call",
-            "id": id,
-            "name": name,
-            "arguments": "",
-        }));
-        ToolCall {
-            arguments: String::new(),
-        }
-    });
-    if let Some(argument) = call
-        .pointer("/function/arguments")
-        .and_then(Value::as_str)
-    {
-        let tool = tools.get_mut(&index).expect("index inserted above");
-        tool.arguments.push_str(argument);
-        let position = tool_positions[&index];
-        content[position]["arguments"] = Value::String(tool.arguments.clone());
-    }
-}
-
-/// Concatenate a delta into the single block of `kind`, creating it on the
-/// first non-empty delta (an empty delta never creates a block).
-fn append_text(content: &mut Vec<Value>, kind: &str, piece: &str) {
-    if piece.is_empty() {
-        return;
-    }
-    for block in content.iter_mut() {
-        if block.get("type").and_then(Value::as_str) == Some(kind) {
-            let merged = format!(
-                "{}{}",
-                block.get("text").and_then(Value::as_str).unwrap_or_default(),
-                piece
-            );
-            block["text"] = Value::String(merged);
+    /// Concatenate a delta into the single block of `kind`, creating it on the
+    /// first non-empty delta (an empty delta never creates a block).
+    fn append_text(&mut self, kind: &'static str, piece: &str) {
+        if piece.is_empty() {
             return;
         }
+        if let Some(&position) = self.text_positions.get(kind) {
+            let text = match &mut self.blocks[position] {
+                Block::Reasoning(text) | Block::Text(text) => text,
+                Block::ToolCall { .. } => {
+                    unreachable!("a text kind never maps to a tool-call block")
+                }
+            };
+            text.push_str(piece);
+            return;
+        }
+        self.text_positions.insert(kind, self.blocks.len());
+        self.blocks.push(if kind == "reasoning" {
+            Block::Reasoning(piece.to_string())
+        } else {
+            Block::Text(piece.to_string())
+        });
     }
-    content.push(json!({ "type": kind, "text": piece }));
+
+    /// Merge one tool-call delta. Id and name arrive with the first delta of
+    /// an index; arguments accumulate across later deltas of the same index.
+    fn merge_tool_call(&mut self, call: &Value) {
+        let index = call.get("index").and_then(Value::as_i64).unwrap_or(0);
+        // First delta of an index opens its block; later deltas only append.
+        if !self.tool_positions.contains_key(&index) {
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let name = call
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            self.tool_positions.insert(index, self.blocks.len());
+            self.blocks.push(Block::ToolCall {
+                id,
+                name,
+                arguments: String::new(),
+            });
+        }
+        if let Some(argument) = call
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+        {
+            let position = self.tool_positions[&index];
+            if let Block::ToolCall { arguments, .. } = &mut self.blocks[position] {
+                arguments.push_str(argument);
+            }
+        }
+    }
+}
+
+/// Parse one raw SSE body streamed by Basalt for a single turn.
+pub fn parse_stream(raw: &[u8]) -> Result<Turn, String> {
+    let mut parser = StreamParser::new();
+    parser.feed(raw)?;
+    parser.finish()
 }
