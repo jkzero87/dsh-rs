@@ -725,3 +725,27 @@ eager variant stay opt-in experiments, and the eager flag is not recommended:
 it loses the cold-start metric by 12x and does not improve the steady state
 over plain wasm-fast. The 3d "KEEP JS" verdict stands, now with the warm-up
 window separated from the steady state.
+
+## Where the remaining per-call time goes (2026-12-17)
+
+Measured in the desktop app with the opt-in plugin local-llm-lab/plugins/dsh-tool-timing
+(commit c31242d) and tools/tool_timing_split.py (commit fee3f8a). Native Rust runner active.
+Payload: a bash call whose script only reads $EPOCHREALTIME twice. One call per model response.
+
+| Segment (p50, 10-15 calls)                         | ms    |
+|----------------------------------------------------|-------|
+| dsh + all plugins (pre/post hooks, result delivery) |  1.6  |
+| launch: execute start -> bash runs first line      | 63.8  |
+| command itself                                     |  0.01 |
+| teardown: bash exits -> dsh has the result          | 11.6  |
+| execute total                                      | 74.9  |
+
+Findings:
+- Plugins and the auto-approve judge are not a cost (sub-millisecond).
+- 85% of the remaining time is launch: systemd scope + bwrap sandbox + dsh's launch preparation.
+  It is the fixed price of running each command isolated, not something a Rust port of a small piece removes.
+- The systemd scope poll (linux-scope.ts, 50 ms interval) is not on the critical path: teardown is 11.6 ms.
+- Against the model: consecutive tool calls were ~5 s apart, so 75 ms is ~1.5% of a step.
+
+Decision: stop optimizing per-call spawn cost. The runner change (251 -> ~75 ms) was the large win;
+the rest is sandbox isolation cost and small next to model time.
