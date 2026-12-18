@@ -752,3 +752,19 @@ Findings:
 Decision: stop optimizing per-call spawn cost. The runner change (251 -> ~75 ms) was the large win;
 the rest is sandbox isolation cost, 12-15% of active time against 82-84% for the model. Removing it would
 need a different design (one long-lived sandboxed shell reused across calls), not a faster piece.
+
+## Piece 5 — Driver: dsh's SDK protocol from Rust (2026-12-17)
+
+dsh exposes newline-delimited JSON-RPC over stdio (`dsh --profile sdk`, packages/sdk/protocol). tools/sdk_probe.py (Python) recorded one run as the oracle; crates/dsh-driver (`dsh-drive`, Rust, serde_json only) reproduces it. tools/frames_shape.py compares two recordings by shape: methods, event types and status values, not times, ids or model text.
+
+| Run | Prompt | initialize | session/wait (model) | Frames out / in | Shape vs oracle |
+|---|---|---|---|---|---|
+| sdk_probe.py (oracle) | reply "ok", no tools | 4,285 ms | 3,439 ms | 4 / 24 | - |
+| dsh-drive | same | 3,515 ms | 3,539 ms | 4 / 24 | equal |
+| dsh-drive, real task with tools | review file_uri against pathlib.as_uri | 3,094 ms | 15,477 ms | 4 / 38 | new shape (tool calls) |
+
+Findings:
+- initialize (3.1-4.3 s) is dsh starting up from source through tsx, before any work. It is the cold-start baseline for piece 8, to be re-measured against a built dsh for a fair comparison.
+- A real task using grep, read and bash ran with 0 approval/request frames: under the sdk profile's workspace-write sandbox, in-sandbox tools need no approval.
+- Token usage arrives in every assistant/message event (`usage`: inputTokens, outputTokens, totalTokens, cacheReadTokens). Step 1: 9,009 input, no cache, 152 output. Step 2: 65 new input, 9,160 from cache, 68 output. Step 3: 847 new, 9,292 from cache, 1,767 output. Basalt's prompt cache works across steps: each step reads only what is new, and step 3's time went to writing.
+- The task itself found a real bug in dsh-drive: file_uri left `:` `@` `!` `$` `&` `'` `(` `)` `*` `+` `,` `;` `=` unescaped, while Python's as_uri escapes every byte except ASCII letters, digits and `_.-~/`. Fixed, with tests against Python's outputs.

@@ -153,16 +153,15 @@ fn round_to(v: f64, digits: f64) -> f64 {
     (v * digits).round() / digits
 }
 
-/// pathlib.Path.as_uri() for absolute POSIX paths.
+/// pathlib.Path.as_uri() equivalent: urllib.parse.quote with safe="/".
+/// A byte stays as-is ONLY if it is an ASCII letter, an ASCII digit, or one
+/// of - . _ ~ / ; every other byte (including : @ ! $ & ' ( ) * + , ; = space
+/// and every non-ASCII byte) becomes %XX with uppercase hex. Iterates over bytes.
 fn file_uri(p: &Path) -> String {
     let mut out = String::from("file://");
     for b in p.as_os_str().as_encoded_bytes() {
         let c = *b as char;
-        let safe = c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                '-' | '.' | '_' | '~' | '/' | ':' | '@' | '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '='
-            );
+        let safe = c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '/');
         if safe {
             out.push(c);
         } else {
@@ -741,5 +740,24 @@ fn run() -> i32 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_uri;
+    use std::path::Path;
+
+    #[test]
+    fn file_uri_matches_python_as_uri() {
+        let cases = [
+            ("/tmp/a:b@c d", "file:///tmp/a%3Ab%40c%20d"),
+            ("/home/x/node_modules/tsx/dist/esm/index.mjs", "file:///home/x/node_modules/tsx/dist/esm/index.mjs"),
+            ("/tmp/ñ", "file:///tmp/%C3%B1"),
+            ("/tmp/a+b(c)!$=,;~_-.", "file:///tmp/a%2Bb%28c%29%21%24%3D%2C%3B~_-."),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(file_uri(Path::new(path)), expected, "path {path}");
+        }
     }
 }
