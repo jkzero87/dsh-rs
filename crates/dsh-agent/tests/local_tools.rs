@@ -28,6 +28,14 @@ fn bash(tools: &mut LocalTools, command: &str) -> String {
     call(tools, "bash", json!({ "description": "test", "command": command }))
 }
 
+fn grep(tools: &mut LocalTools, arguments: Value) -> String {
+    call(tools, "grep", arguments)
+}
+
+fn glob(tools: &mut LocalTools, arguments: Value) -> String {
+    call(tools, "glob", arguments)
+}
+
 #[test]
 fn read_resolves_paths_and_shows_the_real_one() {
     let dir = workspace("read-paths");
@@ -103,7 +111,10 @@ fn bad_calls_never_run_anything() {
             format!("Error: invalid arguments: {option} is not available in dsh-rs yet")
         );
     }
-    assert_eq!(call(&mut tools, "grep", json!({ "pattern": "x" })), "Error: tool \"grep\" is not available in dsh-rs yet");
+    assert_eq!(
+        call(&mut tools, "read_image", json!({ "file_path": "x" })),
+        "Error: tool \"read_image\" is not available in dsh-rs yet"
+    );
     let broken = ToolCall { id: "c".to_string(), name: "bash".to_string(), arguments: "{\"command\":".to_string() };
     assert!(tools.call(&broken).starts_with("Error: invalid arguments: "));
 }
@@ -138,6 +149,350 @@ fn live_long_output_keeps_the_tail_and_saves_the_rest() {
     assert!(first.contains("\n1: 1\n2: 2\n"), "the model can read the saved start: {first}");
     assert_eq!(fs::read_to_string(saved).expect("saved").lines().count(), 30_000);
     fs::remove_file(saved).expect("clean up");
+}
+
+#[test]
+fn grep_finds_and_groups_matches() {
+    let dir = workspace("grep-basic");
+    fs::write(dir.join("a.txt"), "alpha\nbeta gamma\n").expect("write");
+    fs::write(dir.join("b.txt"), "beta\n").expect("write");
+    fs::create_dir(dir.join("empty")).expect("empty");
+    fs::write(dir.join("space.txt"), "has space\n").expect("write");
+    let mut tools = LocalTools::new(dir.clone());
+
+    let found = grep(&mut tools, json!({ "pattern": "beta" }));
+    assert!(found.starts_with("Found 2 matches\n\n"), "{found}");
+    assert!(found.contains("a.txt\nLine 2: beta gamma"), "{found}");
+    assert!(found.contains("b.txt\nLine 1: beta"), "{found}");
+    assert!(!found.contains("alpha"), "{found}");
+
+    assert_eq!(
+        grep(&mut tools, json!({ "pattern": "gamma" })),
+        "Found 1 match\n\na.txt\nLine 2: beta gamma"
+    );
+    assert_eq!(
+        grep(&mut tools, json!({ "pattern": "beta", "include": "b.txt" })),
+        "Found 1 match\n\nb.txt\nLine 1: beta"
+    );
+    assert_eq!(
+        grep(&mut tools, json!({ "pattern": "beta", "path": "empty" })),
+        "No matches found"
+    );
+    assert_eq!(
+        grep(&mut tools, json!({ "pattern": "nothing-here" })),
+        "No matches found"
+    );
+    // A whitespace pattern is a valid pattern, and an empty include is none.
+    assert_eq!(
+        grep(&mut tools, json!({ "pattern": " ", "include": "space.txt" })),
+        "Found 1 match\n\nspace.txt\nLine 1: has space"
+    );
+    assert_eq!(
+        grep(&mut tools, json!({ "pattern": "gamma", "include": "" })),
+        "Found 1 match\n\na.txt\nLine 2: beta gamma"
+    );
+
+    assert!(
+        grep(&mut tools, json!({ "pattern": "[" }))
+            .starts_with("Error: grep pattern rejected by ripgrep: rg: regex parse error"),
+        "a bad regex is rejected by ripgrep"
+    );
+    assert_eq!(
+        grep(&mut tools, json!({ "pattern": "" })),
+        "Error: invalid arguments: pattern must be a non-empty string"
+    );
+    assert_eq!(
+        grep(&mut tools, json!({})),
+        "Error: invalid arguments: missing required property \"pattern\""
+    );
+    assert_eq!(
+        grep(&mut tools, json!({ "pattern": "beta", "path": " " })),
+        "Error: invalid arguments: path must be a non-empty string when given"
+    );
+    assert_eq!(
+        grep(&mut tools, json!({ "pattern": "beta", "include": "a.txt,b.txt" })),
+        "Error: invalid arguments: include must be one glob, not a comma-separated list (use {a,b} alternation instead)"
+    );
+    assert_eq!(
+        grep(&mut tools, json!({ "pattern": "beta", "include": "!*.txt" })),
+        "Error: invalid arguments: include must be a positive glob filter; negated patterns (\"!…\") are not supported"
+    );
+    assert_eq!(
+        grep(&mut tools, json!({ "pattern": "beta", "include": "  " })),
+        "Error: invalid arguments: include must be a non-empty glob when given"
+    );
+}
+
+#[test]
+fn grep_caps_matches_and_line_previews() {
+    let dir = workspace("grep-caps");
+    let lines: Vec<String> = (0..300).map(|n| format!("hit {n}")).collect();
+    fs::write(dir.join("many.txt"), format!("{}\n", lines.join("\n"))).expect("write");
+    fs::write(dir.join("long.txt"), format!("{}tail\n", "x".repeat(3000))).expect("write");
+    let mut tools = LocalTools::new(dir);
+
+    let capped = grep(&mut tools, json!({ "pattern": "hit" }));
+    assert!(
+        capped.starts_with("Found 250 of 300 matches\n\nmany.txt\nLine 1: hit 0\n"),
+        "{capped}"
+    );
+    assert!(
+        capped.ends_with("(The complete result could not be saved; narrow pattern, path, or include to see more.)"),
+        "{capped}"
+    );
+
+    let long = grep(&mut tools, json!({ "pattern": "tail" }));
+    assert!(long.contains(" (line truncated)"), "long lines are previewed: {long}");
+}
+
+#[test]
+fn glob_lists_files_and_skips_vcs() {
+    let dir = workspace("glob-basic");
+    fs::create_dir_all(dir.join("sub/deep")).expect("sub");
+    fs::create_dir_all(dir.join(".git")).expect("git");
+    fs::write(dir.join("top.txt"), "t\n").expect("write");
+    fs::write(dir.join("sub/a.rs"), "a\n").expect("write");
+    fs::write(dir.join("sub/deep/b.rs"), "b\n").expect("write");
+    fs::write(dir.join(".git/config"), "g\n").expect("write");
+    fs::write(dir.join("ignored.rs"), "i\n").expect("write");
+    fs::write(dir.join(".hidden.rs"), "h\n").expect("write");
+    let mut tools = LocalTools::new(dir);
+
+    let listed = glob(&mut tools, json!({ "pattern": "*.rs" }));
+    assert!(listed.contains("sub/a.rs"), "{listed}");
+    assert!(listed.contains("sub/deep/b.rs"), "{listed}");
+    assert!(listed.contains(".hidden.rs"), "{listed}");
+    assert!(listed.contains("ignored.rs"), "no-ignore is on: {listed}");
+    assert!(!listed.contains(".git"), "version-control metadata is excluded: {listed}");
+    assert!(!listed.contains("top.txt"), "{listed}");
+    assert_eq!(listed.lines().count(), 4, "{listed}");
+
+    let rooted = glob(&mut tools, json!({ "pattern": "*.rs", "path": "sub" }));
+    assert!(rooted.contains("sub/a.rs") && rooted.contains("sub/deep/b.rs"), "{rooted}");
+    assert_eq!(rooted.lines().count(), 2, "{rooted}");
+
+    assert_eq!(glob(&mut tools, json!({ "pattern": "*.nomatch" })), "No files found");
+    assert_eq!(
+        glob(&mut tools, json!({ "pattern": " " })),
+        "Error: invalid arguments: pattern must be a non-empty string"
+    );
+    assert_eq!(
+        glob(&mut tools, json!({})),
+        "Error: invalid arguments: missing required property \"pattern\""
+    );
+    assert_eq!(
+        glob(&mut tools, json!({ "pattern": "*.rs", "path": " " })),
+        "Error: invalid arguments: path must be a non-empty string when given"
+    );
+}
+
+#[test]
+fn glob_caps_listed_paths() {
+    let dir = workspace("glob-cap");
+    for n in 0..101 {
+        fs::write(dir.join(format!("f{n}.txt")), "x\n").expect("write");
+    }
+    let mut tools = LocalTools::new(dir);
+    let listed = glob(&mut tools, json!({ "pattern": "*.txt" }));
+    assert!(
+        listed.contains("(Showing 100 of 101 paths. The complete result could not be saved; narrow pattern or path to see more.)"),
+        "{listed}"
+    );
+    // 100 paths, one empty line, then the footer.
+    assert_eq!(listed.lines().count(), 102, "{listed}");
+}
+
+#[test]
+fn edit_requires_read_and_current_version() {
+    let dir = workspace("edit-rules");
+    fs::write(dir.join("f.txt"), "one\ntwo\nthree\n").expect("write");
+    let at = dir.join("f.txt");
+    let shown = at.to_string_lossy().into_owned();
+    let mut tools = LocalTools::new(dir.clone());
+
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "two", "new_string": "2" })),
+        format!("Error: cannot modify \"{shown}\": file has not been read — read the file, then retry")
+    );
+
+    call(&mut tools, "read", json!({ "file_path": "f.txt" }));
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "two", "new_string": "2" })),
+        format!("The file {shown} has been updated successfully.")
+    );
+    assert_eq!(fs::read_to_string(&at).expect("read"), "one\n2\nthree\n");
+
+    // An external change invalidates the recorded version.
+    fs::write(&at, "elsewhere\n").expect("rewrite");
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "2", "new_string": "3" })),
+        format!("Error: cannot edit \"{shown}\": file changed since it was read — re-read the file, then retry")
+    );
+    call(&mut tools, "read", json!({ "file_path": "f.txt" }));
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "elsewhere", "new_string": "back" })),
+        format!("The file {shown} has been updated successfully.")
+    );
+
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "nope", "new_string": "x" })),
+        format!("Error: old_string was not found in \"{shown}\"")
+    );
+    fs::write(&at, "cat cat\n").expect("rewrite");
+    call(&mut tools, "read", json!({ "file_path": "f.txt" }));
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "cat", "new_string": "dog" })),
+        format!("Error: old_string matched 2 times in \"{shown}\"; provide a more specific old_string or set replace_all to true")
+    );
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "cat", "new_string": "dog", "replace_all": true })),
+        format!("The file {shown} has been updated. All occurrences were successfully replaced.")
+    );
+    assert_eq!(fs::read_to_string(&at).expect("read"), "dog dog\n");
+
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "x", "new_string": "x" })),
+        "Error: invalid arguments: old_string and new_string must differ"
+    );
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "", "new_string": "x" })),
+        "Error: invalid arguments: old_string must be a non-empty string"
+    );
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "dog", "new_string": "x", "sandbox_permissions": "require" })),
+        "Error: invalid arguments: sandbox_permissions is not available in dsh-rs yet"
+    );
+
+    // A CRLF file keeps its line endings through an edit.
+    let crlf_dir = workspace("edit-crlf");
+    fs::write(crlf_dir.join("c.txt"), "a\r\nb\r\n").expect("write");
+    let crlf_shown = crlf_dir.join("c.txt").to_string_lossy().into_owned();
+    let mut crlf_tools = LocalTools::new(crlf_dir.clone());
+    call(&mut crlf_tools, "read", json!({ "file_path": "c.txt" }));
+    assert_eq!(
+        call(&mut crlf_tools, "edit", json!({ "file_path": "c.txt", "old_string": "a", "new_string": "A" })),
+        format!("The file {crlf_shown} has been updated successfully.")
+    );
+    assert_eq!(fs::read(crlf_dir.join("c.txt")).expect("read"), b"A\r\nb\r\n");
+}
+
+#[test]
+fn edit_and_write_refuse_paths_outside_the_cwd() {
+    let root = workspace("outside-root");
+    let dir = root.join("ws");
+    fs::create_dir(&dir).expect("ws");
+    let dir = dir.canonicalize().expect("real ws");
+    fs::write(root.join("sibling.txt"), "secret\n").expect("sibling");
+    fs::write(dir.join("inside.txt"), "own\n").expect("inside");
+    let shown_sibling = root.join("sibling.txt").to_string_lossy().into_owned();
+    let shown_dangle = dir.join("dangle.txt").to_string_lossy().into_owned();
+    let mut tools = LocalTools::new(dir.clone());
+
+    // A `..` that leaves the working directory resolves outside it.
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "../sibling.txt", "old_string": "secret", "new_string": "x" })),
+        format!("Error: cannot edit \"{shown_sibling}\": path is outside the working directory")
+    );
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": "../written.txt", "content": "x\n" })),
+        format!("Error: cannot write \"{}/written.txt\": path is outside the working directory", root.display())
+    );
+    assert!(!root.join("written.txt").exists(), "the outside write did not happen");
+
+    // A symlink into the working directory stays inside when it points in,
+    // and resolves outside when it points out.
+    std::os::unix::fs::symlink(root.join("sibling.txt"), dir.join("escape.txt")).expect("link");
+    call(&mut tools, "read", json!({ "file_path": "escape.txt" }));
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "escape.txt", "old_string": "secret", "new_string": "x" })),
+        format!("Error: cannot edit \"{}/escape.txt\": path is outside the working directory", dir.display())
+    );
+    std::os::unix::fs::symlink(dir.join("inside.txt"), dir.join("inside-link.txt")).expect("inner link");
+    call(&mut tools, "read", json!({ "file_path": "inside-link.txt" }));
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "inside-link.txt", "old_string": "own", "new_string": "edited" })),
+        format!("The file {}/inside-link.txt has been updated successfully.", dir.display())
+    );
+    assert_eq!(fs::read_to_string(dir.join("inside.txt")).expect("read"), "edited\n");
+
+    // A dangling symlink resolves through its target, even when absent.
+    std::os::unix::fs::symlink(root.join("dangling-target.txt"), dir.join("dangle.txt")).expect("dangle");
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": "dangle.txt", "content": "x\n" })),
+        format!("Error: cannot write \"{shown_dangle}\": path is outside the working directory")
+    );
+    assert!(!root.join("dangling-target.txt").exists(), "the dangling link was not written through");
+}
+
+#[test]
+fn write_creates_and_updates_files() {
+    let dir = workspace("write-rules");
+    let mut tools = LocalTools::new(dir.clone());
+    let envelope = |path: &str, verb: &str| {
+        format!("<path>{path}</path>\n<type>file</type>\n<content>\n{verb} file\n</content>")
+    };
+    let new_at = dir.join("new.txt");
+    let new_shown = new_at.to_string_lossy().into_owned();
+
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": "new.txt", "content": "hello\n" })),
+        envelope(&new_shown, "Created")
+    );
+    assert_eq!(fs::read_to_string(&new_at).expect("read"), "hello\n");
+
+    // The write itself recorded the version: writing again updates it.
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": "new.txt", "content": "again\n" })),
+        envelope(&new_shown, "Updated")
+    );
+    assert_eq!(fs::read_to_string(&new_at).expect("read"), "again\n");
+
+    // An unread existing file is refused.
+    fs::write(dir.join("other.txt"), "o\n").expect("write");
+    let other_shown = dir.join("other.txt").to_string_lossy().into_owned();
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": "other.txt", "content": "x\n" })),
+        format!("Error: cannot modify \"{other_shown}\": file has not been read — read the file, then retry")
+    );
+
+    // An external change after a read invalidates the recorded version.
+    call(&mut tools, "read", json!({ "file_path": "other.txt" }));
+    fs::write(dir.join("other.txt"), "changed\n").expect("rewrite");
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": "other.txt", "content": "x\n" })),
+        format!("Error: cannot write \"{other_shown}\": file changed since it was read — re-read the file, then retry")
+    );
+
+    // A file that vanished after its read is reported as gone.
+    call(&mut tools, "read", json!({ "file_path": "other.txt" }));
+    fs::remove_file(dir.join("other.txt")).expect("remove");
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": "other.txt", "content": "x\n" })),
+        format!("Error: cannot write \"{other_shown}\": file no longer exists — re-read the file, then retry")
+    );
+
+    // Empty content is a valid write.
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": "empty.txt", "content": "" })),
+        envelope(&dir.join("empty.txt").to_string_lossy(), "Created")
+    );
+    assert_eq!(fs::read(dir.join("empty.txt")).expect("read"), b"");
+
+    // A directory is not a regular file.
+    fs::create_dir(dir.join("sub")).expect("sub");
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": "sub", "content": "x" })),
+        format!("Error: cannot write \"{}\": not a regular file", dir.join("sub").display())
+    );
+
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": "new.txt" })),
+        "Error: invalid arguments: missing required property \"content\""
+    );
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": " ", "content": "x" })),
+        "Error: invalid arguments: file_path must be a non-empty string"
+    );
 }
 
 #[test]

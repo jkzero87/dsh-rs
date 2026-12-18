@@ -1,10 +1,12 @@
-//! The real `read` and `bash` tools (piece 8 step 7).
+//! The real local tools (piece 8 steps 7 and 9): `read`, `bash`, `grep`,
+//! `glob`, `edit` and `write`.
 //!
 //! `read` loads one regular file under the working directory and renders it
 //! with [`render_read`]; `bash` runs one command in dsh's sandbox with
-//! [`dsh_exec::run`] and renders it with [`render_bash`]. The working
-//! directory is the only writable root. Any failure is text for the model:
-//! "Error: {message}".
+//! [`dsh_exec::run`] and renders it with [`render_bash`]; `grep` and `glob`
+//! run the packaged ripgrep; `edit` and `write` mutate a text file only
+//! after a `read` recorded its version. The working directory is the only
+//! writable root. Any failure is text for the model: "Error: {message}".
 //!
 //! Known gaps:
 //! - no background jobs: dsh moves a timed-out command to the background,
@@ -12,11 +14,20 @@
 //! - no approvals: every call runs without asking.
 //! - no sandbox-denied marker: a write outside the writable roots fails as
 //!   a plain command error, without the marker dsh adds.
+//! - `edit`/`write` containment is a self-check against the working
+//!   directory, not an OS sandbox, and writes are direct, not staged
+//!   publishes.
+//! - an oversized `grep`/`glob` result reports it could not be saved; dsh
+//!   spills the complete result to a file the model can read back.
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -31,23 +42,46 @@ const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Only this many leading bytes are checked for a NUL (a binary file).
 const NUL_CHECK_BYTES: usize = 8192;
+/// The wall-clock budget for one ripgrep search, as in dsh.
+const SEARCH_TIMEOUT_MS: u64 = 30_000;
+/// How often a running search is polled for completion.
+const SEARCH_POLL: Duration = Duration::from_millis(20);
+/// The cap on flat matches one `grep` call keeps inline (dsh's cap).
+const GREP_MAX_MATCHES: usize = 250;
+/// The cap on one matched-line preview, in bytes (dsh's cap).
+const GREP_MAX_LINE_BYTES: usize = 2_000;
+/// The cap on paths one `glob` call lists (dsh's cap).
+const GLOB_MAX_RESULTS: usize = 100;
+/// The version-control directories `glob` results never include.
+const GLOB_VCS_EXCLUDES: [&str; 6] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
+/// The note appended when ripgrep reported an error for part of a search.
+const PARTIAL_SEARCH_NOTE: &str =
+    "(Incomplete result: ripgrep reported an error for part of this search, so some results are missing.)";
 
 /// The local tools: one working directory is the only writable root, and
 /// every command runs in dsh's scrubbed target environment.
 pub struct LocalTools {
     cwd: PathBuf,
+    /// The canonical working directory; `edit`/`write` stay inside it.
+    cwd_real: PathBuf,
     env: Vec<(String, String)>,
+    /// The version of every file a successful `read` (or `edit`/`write`)
+    /// has seen, keyed by its real path; `edit`/`write` require a match.
+    observed: HashMap<PathBuf, String>,
 }
 
 impl LocalTools {
     pub fn new(cwd: PathBuf) -> Self {
+        let cwd_real = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
         Self {
             cwd,
+            cwd_real,
             env: dsh_exec::target_env(std::env::vars()),
+            observed: HashMap::new(),
         }
     }
 
-    fn read(&self, arguments: &str) -> String {
+    fn read(&mut self, arguments: &str) -> String {
         let args = match parse_object(arguments) {
             Ok(args) => args,
             Err(message) => return format!("Error: {message}"),
@@ -102,11 +136,13 @@ impl LocalTools {
         if let Some(stripped) = text.strip_prefix('\u{feff}') {
             text = stripped.to_string();
         }
-        let real = joined
-            .canonicalize()
-            .unwrap_or_else(|_| joined.clone())
-            .to_string_lossy()
-            .into_owned();
+        // A successful read records the file's version, as dsh does: a
+        // later `edit`/`write` must match it or the file must be read again.
+        let real_path = joined.canonicalize().unwrap_or_else(|_| joined.clone());
+        if let Ok(metadata) = fs::metadata(&joined) {
+            self.observed.insert(real_path.clone(), version_of(&metadata));
+        }
+        let real = real_path.to_string_lossy().into_owned();
         match render_read(&real, &display, &text, offset, limit) {
             Ok(rendered) => rendered,
             Err(error) => format!("Error: {error}"),
@@ -227,6 +263,574 @@ impl LocalTools {
             stopped: None,
         })
     }
+
+    /// `grep`: one ripgrep content search, rendered like dsh's grep tool.
+    fn grep(&self, arguments: &str) -> String {
+        let args = match parse_object(arguments) {
+            Ok(args) => args,
+            Err(message) => return format!("Error: {message}"),
+        };
+        let pattern = match args.get("pattern") {
+            None => return missing_property("pattern"),
+            Some(value) => match value.as_str() {
+                Some(pattern) if !pattern.is_empty() => pattern,
+                _ => {
+                    return "Error: invalid arguments: pattern must be a non-empty string"
+                        .to_string()
+                }
+            },
+        };
+        let path = match args.get("path") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_str() {
+                Some(path) if !path.trim().is_empty() => Some(path),
+                _ => {
+                    return "Error: invalid arguments: path must be a non-empty string when given"
+                        .to_string()
+                }
+            },
+        };
+        let include = match args.get("include") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_str() {
+                // An empty include is the same as none, as in dsh.
+                Some("") => None,
+                Some(include) => match validate_include(include) {
+                    Ok(()) => Some(include),
+                    Err(message) => return format!("Error: invalid arguments: {message}"),
+                },
+                _ => {
+                    return "Error: invalid arguments: include must be a string when given"
+                        .to_string()
+                }
+            },
+        };
+        let mut argv = vec!["--json".to_string(), format!("--regexp={pattern}")];
+        if let Some(include) = &include {
+            argv.push(format!("--glob={include}"));
+        }
+        if let Some(path) = &path {
+            argv.push("--".to_string());
+            argv.push(path.to_string());
+        }
+        let run = match self.run_search("grep", &argv) {
+            Ok(run) => run,
+            Err(message) => return format!("Error: {message}"),
+        };
+        let mut matches = Vec::new();
+        for line in run.stdout.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match parse_grep_match(line) {
+                Ok(Some(found)) => matches.push(found),
+                Ok(None) => {}
+                Err(message) => return message,
+            }
+        }
+        let seen = matches.len();
+        let partial = match classify_search("grep", &run, seen) {
+            Ok(partial) => partial,
+            Err(message) => return format!("Error: {message}"),
+        };
+        // Keep the first matches, grouped by file in first-seen order.
+        let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+        let mut kept = 0;
+        let mut truncated = false;
+        for found in &matches {
+            if kept >= GREP_MAX_MATCHES {
+                truncated = true;
+                break;
+            }
+            let relative = self.to_workdir_relative(&found.path);
+            let text = format!("Line {}: {}", found.line_number, preview_line(&found.line));
+            match sections
+                .iter_mut()
+                .find(|(path, _)| *path == relative)
+            {
+                Some((_, lines)) => lines.push(text),
+                None => sections.push((relative, vec![text])),
+            }
+            kept += 1;
+        }
+        let mut result = if kept == 0 {
+            "No matches found".to_string()
+        } else {
+            let header = if truncated {
+                format!("Found {kept} of {seen} matches")
+            } else if kept == 1 {
+                "Found 1 match".to_string()
+            } else {
+                format!("Found {kept} matches")
+            };
+            let body = sections
+                .iter()
+                .map(|(path, lines)| format!("{path}\n{}", lines.join("\n")))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let full = format!("{header}\n\n{body}");
+            if truncated {
+                format!(
+                    "{full}\n\n(The complete result could not be saved; narrow pattern, path, or include to see more.)"
+                )
+            } else {
+                full
+            }
+        };
+        if let Some(incomplete) = partial {
+            result = if incomplete.is_empty() {
+                format!("{result}\n\n{PARTIAL_SEARCH_NOTE}")
+            } else {
+                format!("{result}\n\n{incomplete}\n\n{PARTIAL_SEARCH_NOTE}")
+            };
+        }
+        result
+    }
+
+    /// `glob`: one ripgrep file listing, rendered like dsh's glob tool.
+    fn glob(&self, arguments: &str) -> String {
+        let args = match parse_object(arguments) {
+            Ok(args) => args,
+            Err(message) => return format!("Error: {message}"),
+        };
+        let pattern = match args.get("pattern") {
+            None => return missing_property("pattern"),
+            Some(value) => match value.as_str() {
+                Some(pattern) if !pattern.trim().is_empty() => pattern,
+                _ => {
+                    return "Error: invalid arguments: pattern must be a non-empty string"
+                        .to_string()
+                }
+            },
+        };
+        let path = match args.get("path") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_str() {
+                Some(path) if !path.trim().is_empty() => Some(path),
+                _ => {
+                    return "Error: invalid arguments: path must be a non-empty string when given"
+                        .to_string()
+                }
+            },
+        };
+        let argv = build_glob_command(pattern, path);
+        let run = match self.run_search("glob", &argv) {
+            Ok(run) => run,
+            Err(message) => return format!("Error: {message}"),
+        };
+        let mut paths: Vec<String> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for line in run.stdout.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let relative = self.to_workdir_relative(line);
+            if seen.contains(&relative) {
+                continue;
+            }
+            seen.push(relative.clone());
+            paths.push(relative);
+        }
+        let found = paths.len();
+        let partial = match classify_search("glob", &run, found) {
+            Ok(partial) => partial,
+            Err(message) => return format!("Error: {message}"),
+        };
+        let mut result = if paths.is_empty() {
+            "No files found".to_string()
+        } else if paths.len() <= GLOB_MAX_RESULTS {
+            paths.join("\n")
+        } else {
+            format!(
+                "{}\n\n(Showing {} of {} paths. The complete result could not be saved; narrow pattern or path to see more.)",
+                paths[..GLOB_MAX_RESULTS].join("\n"),
+                GLOB_MAX_RESULTS,
+                paths.len()
+            )
+        };
+        if let Some(incomplete) = partial {
+            result = if incomplete.is_empty() {
+                format!("{result}\n\n{PARTIAL_SEARCH_NOTE}")
+            } else {
+                format!("{result}\n\n{incomplete}\n\n{PARTIAL_SEARCH_NOTE}")
+            };
+        }
+        result
+    }
+
+    /// `edit`: one literal replacement inside a file a `read` has seen.
+    fn edit(&mut self, arguments: &str) -> String {
+        let args = match parse_object(arguments) {
+            Ok(args) => args,
+            Err(message) => return format!("Error: {message}"),
+        };
+        let file_path = match args.get("file_path") {
+            None => return missing_property("file_path"),
+            Some(value) => match value.as_str() {
+                Some(path) if !path.trim().is_empty() => path,
+                _ => {
+                    return "Error: invalid arguments: file_path must be a non-empty string"
+                        .to_string()
+                }
+            },
+        };
+        let old_string = match args.get("old_string") {
+            None => return missing_property("old_string"),
+            Some(value) => match value.as_str() {
+                Some(text) if !text.is_empty() => text,
+                _ => {
+                    return "Error: invalid arguments: old_string must be a non-empty string"
+                        .to_string()
+                }
+            },
+        };
+        let new_string = match args.get("new_string") {
+            None => return missing_property("new_string"),
+            Some(value) => match value.as_str() {
+                Some(text) => text,
+                _ => return "Error: invalid arguments: new_string must be a string".to_string(),
+            },
+        };
+        if old_string == new_string {
+            return "Error: invalid arguments: old_string and new_string must differ".to_string();
+        }
+        let replace_all = match args.get("replace_all") {
+            None | Some(Value::Null) => false,
+            Some(value) => match value.as_bool() {
+                Some(flag) => flag,
+                None => {
+                    return "Error: invalid arguments: replace_all must be a boolean".to_string()
+                }
+            },
+        };
+        if args.get("sandbox_permissions").is_some() {
+            return "Error: invalid arguments: sandbox_permissions is not available in dsh-rs yet"
+                .to_string();
+        }
+        let display = self.display_path(file_path);
+        let shown = display.to_string_lossy().into_owned();
+        let real = match self.resolve_target(&display) {
+            Ok(real) => real,
+            Err(message) => return format!("Error: {message}"),
+        };
+        if !real.starts_with(&self.cwd_real) {
+            return format!(
+                "Error: cannot edit \"{shown}\": path is outside the working directory"
+            );
+        }
+        let expected = match self.observed.get(&real) {
+            Some(version) => version.clone(),
+            None => {
+                return format!(
+                    "Error: cannot modify \"{shown}\": file has not been read — read the file, then retry"
+                )
+            }
+        };
+        let metadata = match fs::metadata(&real) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                return format!(
+                    "Error: cannot edit \"{shown}\": file changed since it was read — re-read the file, then retry"
+                )
+            }
+        };
+        if !metadata.is_file() {
+            return format!("Error: cannot edit \"{shown}\": not a regular file");
+        }
+        if version_of(&metadata) != expected {
+            return format!(
+                "Error: cannot edit \"{shown}\": file changed since it was read — re-read the file, then retry"
+            );
+        }
+        let raw = match fs::read(&real) {
+            Ok(raw) => raw,
+            Err(error) => return format!("Error: cannot edit \"{shown}\": {}", io_why(&error)),
+        };
+        if raw.contains(&0) {
+            return format!("Error: cannot edit \"{shown}\": binary file");
+        }
+        let text = match String::from_utf8(raw) {
+            Ok(text) => text,
+            Err(_) => return format!("Error: cannot edit \"{shown}\": invalid UTF-8 text"),
+        };
+        // dsh edits LF-normalized text and restores the file's own line
+        // endings afterwards.
+        let crlf = crlf_of(&text);
+        let content = text.replace("\r\n", "\n");
+        let old = old_string.replace("\r\n", "\n");
+        let new = new_string.replace("\r\n", "\n");
+        if old.is_empty() {
+            return "Error: old_string must be a non-empty string".to_string();
+        }
+        let mut count = 0;
+        let mut rest = content.as_str();
+        while let Some(position) = rest.find(&old) {
+            count += 1;
+            rest = &rest[position + old.len()..];
+        }
+        if count == 0 {
+            return format!("Error: old_string was not found in \"{shown}\"");
+        }
+        if count > 1 && !replace_all {
+            return format!(
+                "Error: old_string matched {count} times in \"{shown}\"; provide a more specific old_string or set replace_all to true"
+            );
+        }
+        let updated = content.replace(&old, &new);
+        let final_text = if crlf {
+            updated.replace('\n', "\r\n")
+        } else {
+            updated
+        };
+        if let Err(error) = fs::write(&real, final_text.as_bytes()) {
+            return format!("Error: cannot edit \"{shown}\": {}", io_why(&error));
+        }
+        if let Ok(metadata) = fs::metadata(&real) {
+            self.observed.insert(real, version_of(&metadata));
+        }
+        if replace_all {
+            format!(
+                "The file {shown} has been updated. All occurrences were successfully replaced."
+            )
+        } else {
+            format!("The file {shown} has been updated successfully.")
+        }
+    }
+
+    /// `write`: create or fully replace a text file, after a `read` (or an
+    /// earlier `write` of this session) recorded its version.
+    fn write(&mut self, arguments: &str) -> String {
+        let args = match parse_object(arguments) {
+            Ok(args) => args,
+            Err(message) => return format!("Error: {message}"),
+        };
+        let file_path = match args.get("file_path") {
+            None => return missing_property("file_path"),
+            Some(value) => match value.as_str() {
+                Some(path) if !path.trim().is_empty() => path,
+                _ => {
+                    return "Error: invalid arguments: file_path must be a non-empty string"
+                        .to_string()
+                }
+            },
+        };
+        let content = match args.get("content") {
+            None => return missing_property("content"),
+            Some(value) => match value.as_str() {
+                Some(content) => content,
+                _ => return "Error: invalid arguments: content must be a string".to_string(),
+            },
+        };
+        if args.get("sandbox_permissions").is_some() {
+            return "Error: invalid arguments: sandbox_permissions is not available in dsh-rs yet"
+                .to_string();
+        }
+        let display = self.display_path(file_path);
+        let shown = display.to_string_lossy().into_owned();
+        let real = match self.resolve_target(&display) {
+            Ok(real) => real,
+            Err(message) => return format!("Error: {message}"),
+        };
+        if !real.starts_with(&self.cwd_real) {
+            return format!(
+                "Error: cannot write \"{shown}\": path is outside the working directory"
+            );
+        }
+        let expected = self.observed.get(&real).cloned();
+        let existing = fs::metadata(&real).ok();
+        if let Some(metadata) = &existing && !metadata.is_file() {
+            return format!("Error: cannot write \"{shown}\": not a regular file");
+        }
+        match expected {
+            Some(expected) => match &existing {
+                None => {
+                    return format!(
+                        "Error: cannot write \"{shown}\": file no longer exists — re-read the file, then retry"
+                    )
+                }
+                Some(metadata) if version_of(metadata) != expected => {
+                    return format!(
+                        "Error: cannot write \"{shown}\": file changed since it was read — re-read the file, then retry"
+                    )
+                }
+                Some(_) => {}
+            },
+            None => {
+                if existing.is_some() {
+                    return format!(
+                        "Error: cannot modify \"{shown}\": file has not been read — read the file, then retry"
+                    );
+                }
+            }
+        }
+        if let Err(error) = fs::write(&real, content.as_bytes()) {
+            return format!("Error: cannot write \"{shown}\": {}", io_why(&error));
+        }
+        if let Ok(metadata) = fs::metadata(&real) {
+            self.observed.insert(real, version_of(&metadata));
+        }
+        let verb = if existing.is_some() {
+            "Updated"
+        } else {
+            "Created"
+        };
+        format!(
+            "<path>{shown}</path>\n<type>file</type>\n<content>\n{verb} file\n</content>"
+        )
+    }
+
+    /// The display path of one `file_path` argument, as dsh's
+    /// `path.resolve` shows it: the working directory joined with the
+    /// argument (an absolute argument replaces it), normalized lexically.
+    fn display_path(&self, file_path: &str) -> PathBuf {
+        let joined = if Path::new(file_path).is_absolute() {
+            Path::new(file_path).to_path_buf()
+        } else {
+            self.cwd.join(file_path)
+        };
+        let mut result = PathBuf::new();
+        for component in joined.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    result.pop();
+                }
+                other => result.push(other.as_os_str()),
+            }
+        }
+        if result.as_os_str().is_empty() {
+            result.push("/");
+        }
+        result
+    }
+
+    /// Resolve one display path to its real path, as dsh's `resolveTarget`
+    /// does: canonicalize it; a dangling final symlink resolves through
+    /// its target; an absent file resolves its nearest existing ancestor
+    /// and joins the missing segments onto it. The failure is the exact
+    /// text the model sees.
+    fn resolve_target(&self, display: &Path) -> Result<PathBuf, String> {
+        let shown = display.to_string_lossy().into_owned();
+        match fs::canonicalize(display) {
+            Ok(real) => return Ok(real),
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(resolve_why(&shown, &error));
+            }
+            Err(_) => {}
+        }
+        // A dangling final symlink resolves through its target, as
+        // Node's realpath does.
+        if let Ok(target) = fs::read_link(display) {
+            let base = if target.is_absolute() {
+                PathBuf::new()
+            } else {
+                display.parent().unwrap_or(Path::new(".")).to_path_buf()
+            };
+            return self.resolve_target(&base.join(target));
+        }
+        // Absent: walk to the nearest existing ancestor and join the
+        // missing segments onto it.
+        let mut segments: Vec<OsString> =
+            vec![display.file_name().unwrap_or_default().to_os_string()];
+        let mut ancestor = display.parent();
+        while let Some(current) = ancestor {
+            match fs::canonicalize(current) {
+                Ok(real) => {
+                    if segments.iter().any(|name| name == "..") {
+                        return Err(format!(
+                            "cannot resolve \"{shown}\": parent traversal crosses a missing directory"
+                        ));
+                    }
+                    let mut real = real;
+                    for name in segments.iter().rev() {
+                        real.push(name);
+                    }
+                    return Ok(real);
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    if current.parent() == Some(current) {
+                        // Nothing exists above: the display path is its
+                        // own real path, as in dsh.
+                        return Ok(display.to_path_buf());
+                    }
+                    segments.insert(
+                        0,
+                        current.file_name().unwrap_or_default().to_os_string(),
+                    );
+                    ancestor = current.parent();
+                }
+                Err(error) => return Err(resolve_why(&shown, &error)),
+            }
+        }
+        Ok(display.to_path_buf())
+    }
+
+    /// Run ripgrep in the working directory with a wall-clock budget, as
+    /// dsh's search host does: `rg --no-config <argv>`, piped streams,
+    /// killed on timeout. A launch or timeout failure is the error text.
+    fn run_search(&self, tool: &str, argv: &[String]) -> Result<SearchRun, String> {
+        let mut command = std::process::Command::new(ripgrep_path());
+        command
+            .arg("--no-config")
+            .args(argv)
+            .current_dir(&self.cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().map_err(|error| {
+            format!("{tool} could not start its search command (ripgrep launch failed): {error}")
+        })?;
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let out_task = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stdout.read_to_end(&mut buffer);
+            buffer
+        });
+        let err_task = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stderr.read_to_end(&mut buffer);
+            buffer
+        });
+        let deadline = Instant::now() + Duration::from_millis(SEARCH_TIMEOUT_MS);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(error) => return Err(format!("{tool} search failed: {error}")),
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{tool} was aborted before completion (tool timeout or caller cancellation)"
+                ));
+            }
+            std::thread::sleep(SEARCH_POLL);
+        };
+        let stdout = out_task.join().unwrap_or_default();
+        let stderr = err_task.join().unwrap_or_default();
+        Ok(SearchRun {
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            code: status.code(),
+            signal: status.signal(),
+        })
+    }
+
+    /// A path as the model asked for it: inside the working directory it
+    /// is relative to it, as in dsh's search results.
+    fn to_workdir_relative(&self, path: &str) -> String {
+        if let Ok(rest) = Path::new(path).strip_prefix(&self.cwd) {
+            let relative = rest.to_string_lossy();
+            return if relative.is_empty() {
+                ".".to_string()
+            } else {
+                relative.into_owned()
+            };
+        }
+        path.to_string()
+    }
 }
 
 impl Tools for LocalTools {
@@ -234,6 +838,10 @@ impl Tools for LocalTools {
         match call.name.as_str() {
             "read" => self.read(&call.arguments),
             "bash" => self.bash(&call.arguments),
+            "grep" => self.grep(&call.arguments),
+            "glob" => self.glob(&call.arguments),
+            "edit" => self.edit(&call.arguments),
+            "write" => self.write(&call.arguments),
             other => format!("Error: tool \"{other}\" is not available in dsh-rs yet"),
         }
     }
@@ -291,4 +899,261 @@ fn signal_name(signal: i32) -> String {
         _ => return format!("signal {signal}"),
     };
     name.to_string()
+}
+
+/// The missing-required-property error of one argument.
+fn missing_property(name: &str) -> String {
+    format!("Error: invalid arguments: missing required property \"{name}\"")
+}
+
+/// One finished ripgrep run: the captured streams and how it ended.
+struct SearchRun {
+    stdout: String,
+    stderr: String,
+    /// The exit code, or `None` when a signal ended the process.
+    code: Option<i32>,
+    /// The terminating signal number, when there was one.
+    signal: Option<i32>,
+}
+
+/// The end state of a finished ripgrep run, as dsh's `classifySearchRun`:
+/// `Ok(None)` is a complete result, `Ok(Some(stderr))` a partial one (the
+/// search found matches but ripgrep reported an error for part of it), and
+/// `Err` the exact failure text the model sees.
+fn classify_search(tool: &str, run: &SearchRun, found: usize) -> Result<Option<String>, String> {
+    if let Some(signal) = run.signal {
+        return Err(format!(
+            "{tool} search command was killed by signal {}",
+            signal_name(signal)
+        ));
+    }
+    let Some(code) = run.code else {
+        return Err(format!("{tool} search command did not report an exit code"));
+    };
+    let stderr = run.stderr.trim();
+    if code == 0 || code == 1 {
+        return Ok(None);
+    }
+    let lower = stderr.to_lowercase();
+    if lower.contains("regex parse error") || lower.contains("error parsing glob") {
+        return Err(format!("{tool} pattern rejected by ripgrep: {stderr}"));
+    }
+    if code == 2 && found > 0 {
+        return Ok(Some(stderr.to_string()));
+    }
+    let detail = if stderr.is_empty() {
+        String::new()
+    } else {
+        format!(": {stderr}")
+    };
+    Err(format!("{tool} search failed (exit {code}){detail}"))
+}
+
+/// One ripgrep `--json` record that is a match; other records are skipped.
+struct GrepMatch {
+    path: String,
+    line_number: usize,
+    line: String,
+}
+
+fn parse_grep_match(line: &str) -> Result<Option<GrepMatch>, String> {
+    let malformed = |detail: &str| {
+        format!("Error: grep received malformed ripgrep --json output ({detail})")
+    };
+    let value: Value =
+        serde_json::from_str(line).map_err(|_| malformed("a line is not JSON"))?;
+    if value.get("type").and_then(Value::as_str) != Some("match") {
+        return Ok(None);
+    }
+    let data = value
+        .get("data")
+        .ok_or_else(|| malformed("a match record has no data"))?;
+    let path = data
+        .get("path")
+        .and_then(|path| path.get("text"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| malformed("a match record has no path text"))?;
+    let line_number = data
+        .get("line_number")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| malformed("a match record has no line number"))?;
+    let lines = data.get("lines");
+    let text = match lines
+        .and_then(|lines| lines.get("text"))
+        .and_then(Value::as_str)
+    {
+        Some(text) => strip_trailing_newline(text),
+        None
+            if lines
+                .and_then(|lines| lines.get("bytes"))
+                .and_then(Value::as_str)
+                .is_some() =>
+        {
+            "(line is not valid UTF-8)".to_string()
+        }
+        _ => return Err(malformed("a match record has no line text or bytes")),
+    };
+    Ok(Some(GrepMatch {
+        path: path.to_string(),
+        line_number: line_number as usize,
+        line: text,
+    }))
+}
+
+/// Drop one trailing `\n` or `\r\n`, as dsh does on each matched line.
+fn strip_trailing_newline(text: &str) -> String {
+    if let Some(stripped) = text.strip_suffix("\r\n") {
+        stripped.to_string()
+    } else if let Some(stripped) = text.strip_suffix('\n') {
+        stripped.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// The preview of one matched line: at most 2000 bytes, cut on a UTF-8
+/// boundary and marked when cut, as in dsh.
+fn preview_line(line: &str) -> String {
+    if line.len() <= GREP_MAX_LINE_BYTES {
+        return line.to_string();
+    }
+    let mut end = GREP_MAX_LINE_BYTES;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} (line truncated)", &line[..end])
+}
+
+/// The `include` filter must be one positive glob, as in dsh.
+fn validate_include(include: &str) -> Result<(), String> {
+    if include.trim().is_empty() {
+        return Err("include must be a non-empty glob when given".to_string());
+    }
+    if include.starts_with('!') {
+        return Err(
+            "include must be a positive glob filter; negated patterns (\"!…\") are not supported"
+                .to_string(),
+        );
+    }
+    let mut depth = 0usize;
+    for character in include.chars() {
+        match character {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                return Err(
+                    "include must be one glob, not a comma-separated list (use {a,b} alternation instead)"
+                        .to_string(),
+                )
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The ripgrep arguments for one glob search, exactly as dsh's
+/// `buildGlobCommand`: the file list, an optional directory prune, the
+/// pattern, sort and hidden settings, and the version-control exclusions.
+fn build_glob_command(pattern: &str, path: Option<&str>) -> Vec<String> {
+    let mut argv = vec!["--files".to_string()];
+    if path.is_none() {
+        let segments: Vec<&str> = pattern.split('/').collect();
+        let directories = &segments[..segments.len().saturating_sub(1)];
+        if !directories.is_empty()
+            && directories
+                .iter()
+                .copied()
+                .all(|part| {
+                    !part.is_empty()
+                        && part.chars().all(|c| {
+                            c.is_ascii_alphanumeric()
+                                || c == '_'
+                                || c == ' '
+                                || c == '.'
+                                || c == '-'
+                        })
+                        && part != "."
+                        && part != ".."
+                        && !GLOB_VCS_EXCLUDES.contains(&part)
+                })
+        {
+            let mut unique: Vec<&str> = Vec::new();
+            for part in directories {
+                if !unique.contains(part) {
+                    unique.push(part);
+                }
+            }
+            let directory_glob = format!("--glob={{{}}}/", unique.join(","));
+            if directory_glob.len() + "--glob=!**".len() + 2 <= 8 * 1024 {
+                argv.push("--glob=!**".to_string());
+                argv.push(directory_glob);
+            }
+        }
+    }
+    argv.push(format!("--glob={pattern}"));
+    argv.extend([
+        "--sort=modified".to_string(),
+        "--no-ignore".to_string(),
+        "--hidden".to_string(),
+    ]);
+    for name in GLOB_VCS_EXCLUDES {
+        argv.push(format!("--glob=!**/{name}"));
+        argv.push(format!("--glob=!**/{name}/**"));
+    }
+    if let Some(path) = path {
+        argv.push("--".to_string());
+        argv.push(path.to_string());
+    }
+    argv
+}
+
+/// The ripgrep binary: the packaged one from the dsh desktop app, or
+/// `DSH_RS_RG` when that names one.
+fn ripgrep_path() -> PathBuf {
+    if let Ok(path) = std::env::var("DSH_RS_RG") && !path.trim().is_empty() {
+        return PathBuf::from(path);
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    PathBuf::from(home).join(
+        "Applications/DeepSeek-Harness/resources/app.asar.unpacked/dsh/node_modules/@vscode/ripgrep-linux-x64/bin/rg",
+    )
+}
+
+/// The version of a file as dsh records it: device, inode, size and the
+/// mtime/ctime, so any change makes the version differ.
+fn version_of(metadata: &fs::Metadata) -> String {
+    let nanos = |time: std::io::Result<std::time::SystemTime>| {
+        time.ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    };
+    format!(
+        "{}:{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        nanos(metadata.modified()),
+        metadata.ctime()
+    )
+}
+
+/// Whether a text is predominantly CRLF, as dsh's `crlfOf`: more `\r\n`
+/// than lone `\n` in the first 4096 bytes.
+fn crlf_of(text: &str) -> bool {
+    let sample = &text.as_bytes()[..text.len().min(4096)];
+    let crlf = sample.windows(2).filter(|pair| *pair == b"\r\n").count();
+    let lf = sample.iter().filter(|byte| **byte == b'\n').count();
+    crlf > lf - crlf
+}
+
+/// The "cannot resolve" reason of one failed canonicalization.
+fn resolve_why(shown: &str, error: &std::io::Error) -> String {
+    match error.kind() {
+        ErrorKind::NotADirectory => {
+            format!("cannot resolve \"{shown}\": a parent path segment is not a directory")
+        }
+        _ => format!("cannot resolve \"{shown}\": {}", io_why(error)),
+    }
 }
