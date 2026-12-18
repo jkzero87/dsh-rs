@@ -19,7 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dsh_llm::Turn;
 
-use crate::agent_loop::{Model, ToolOutcome, Tools};
+use crate::agent_loop::{DeltaAttachment, Model, ToolOutcome, Tools};
 use crate::compaction::Summarizer;
 use crate::conversation::Conversation;
 use crate::escalation;
@@ -73,6 +73,12 @@ pub struct LiveModel {
     totals: Rc<RefCell<Totals>>,
     /// Set when the client's stdin closed: the next call never starts.
     interrupted: Arc<AtomicBool>,
+    /// Piece 10 step 1: the turn's stop state — the session's interrupt flag
+    /// and the live-text channel — attached by serve's run_turn before the
+    /// turn through [`Model::attach_deltas`]. `None` for `exec` and the
+    /// tests, which do not stream: the call is then the piece 8 one,
+    /// byte-for-byte unchanged.
+    deltas: Option<DeltaAttachment>,
 }
 
 impl LiveModel {
@@ -101,11 +107,20 @@ impl LiveModel {
             shared,
             totals,
             interrupted,
+            deltas: None,
         }
     }
 }
 
 impl Model for LiveModel {
+    /// Piece 10 step 1: store the turn's stop state (the session's interrupt
+    /// flag and the live-text channel) so [`LiveModel::turn`] can make the
+    /// live call. serve's run_turn attaches it before every turn; `exec` and
+    /// the tests never do, so their calls stay the piece 8 ones.
+    fn attach_deltas(&mut self, attachment: DeltaAttachment) {
+        self.deltas = Some(attachment);
+    }
+
     fn turn(&mut self, request: &str) -> Result<Turn, String> {
         // stdin closed: stop before the next model step; the loop logs the
         // step end and the turn end around this error (serve's exit path).
@@ -117,8 +132,28 @@ impl Model for LiveModel {
         }
         self.current += 1;
         *self.shared.borrow_mut() = StepState::default();
-        let (turn, stats) =
-            dsh_llm::client::call(request.as_bytes(), &self.base_url).map_err(client_error)?;
+        // Piece 10 step 1: with the stop state attached, the call is the live
+        // one — the session's interrupt flag closes the socket between reads
+        // when `session/interrupt` lands, and every parsed piece feeds the
+        // turn's channel. Without an attachment the call is the piece 8 one.
+        let (turn, stats) = match &self.deltas {
+            Some(attachment) => {
+                let channel = Rc::clone(&attachment.channel);
+                let hook: dsh_llm::DeltaHook = Box::new(move |kind, text| {
+                    channel.borrow_mut().piece(kind, text);
+                });
+                dsh_llm::client::call_live(
+                    request.as_bytes(),
+                    &self.base_url,
+                    &attachment.interrupted,
+                    hook,
+                )
+                .map_err(client_error)?
+            }
+            None => {
+                dsh_llm::client::call(request.as_bytes(), &self.base_url).map_err(client_error)?
+            }
+        };
         self.shared.borrow_mut().model_ms = stats.total_ms;
         {
             let mut t = self.totals.borrow_mut();

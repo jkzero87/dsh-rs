@@ -39,13 +39,14 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::agent_loop::{
-    ApprovalOutcome, ApprovalRecord, DecidedBy, ToolOutcome, Tools,
+    ApprovalOutcome, ApprovalRecord, DecidedBy, INTERRUPTED_STARTED, ToolOutcome, Tools,
 };
 use crate::approval::Approver;
 use crate::bash_output::{BashResult, Exit, Stream, render_bash};
@@ -107,6 +108,11 @@ pub struct LocalTools {
     approver_reaches_user: bool,
     /// $HOME, which the guard judge's path rules are judged against.
     home_dir: String,
+    /// The session's interrupt flag (piece 10 step 1), when this tool set
+    /// belongs to a `serve` session: a running `bash` command polls it and
+    /// the scope is killed when it is set. `None` for the exec runs and the
+    /// tests, which never interrupt.
+    interrupted: Option<Arc<AtomicBool>>,
 }
 
 /// A validated `bash` call: everything the run needs after validation,
@@ -178,7 +184,17 @@ impl LocalTools {
             approver,
             approver_reaches_user: reaches_user,
             home_dir: std::env::var("HOME").unwrap_or_default(),
+            interrupted: None,
         }
+    }
+
+    /// With the session's interrupt flag (piece 10 step 1): a running `bash`
+    /// command polls it and its scope is killed when `session/interrupt`
+    /// raises it. The flag is shared with the loop and the live model, so
+    /// this clones the `Arc` the session holds.
+    pub fn with_interrupt_flag(mut self, interrupted: Arc<AtomicBool>) -> Self {
+        self.interrupted = Some(interrupted);
+        self
     }
 
     fn read(&mut self, arguments: &str) -> (String, bool) {
@@ -352,10 +368,22 @@ impl LocalTools {
             timeout: Duration::from_millis(plan.timeout_ms),
             confined,
         };
-        let result = match dsh_exec::run(&spec) {
+        let result = match self.interrupted.as_ref() {
+            // Piece 10 step 1: with the session's interrupt flag, a running
+            // command polls it and its scope is killed when it is raised.
+            Some(flag) => dsh_exec::run_interruptible(&spec, flag),
+            None => dsh_exec::run(&spec),
+        };
+        let result = match result {
             Ok(result) => result,
             Err(message) => return (format!("Error: {message}"), true),
         };
+        if result.interrupted {
+            // dsh's started-interrupted text (repair.ts); dsh marks these
+            // results as errors, and the loop's post-call check closes the
+            // turn with it.
+            return (INTERRUPTED_STARTED.to_string(), true);
+        }
         let out_spill = result
             .stdout
             .spill_path

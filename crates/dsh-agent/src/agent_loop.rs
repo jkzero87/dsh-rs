@@ -13,6 +13,11 @@
 //! text unchanged; both are equal in this recording.
 
 use dsh_llm::{Block, Turn};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::Value;
 
 use crate::conversation::Conversation;
@@ -22,7 +27,70 @@ use crate::{Message, ToolCall};
 /// The model side of the loop: one call produces one turn from a request.
 pub trait Model {
     fn turn(&mut self, request: &str) -> Result<Turn, String>;
+
+    /// Piece 10 step 1: attach the turn's stop state — the session's
+    /// interrupt flag and the live-text channel. A live model checks the
+    /// flag between socket reads and feeds the channel from its parser's
+    /// delta hook; a model that does not stream keeps the default, which
+    /// does nothing, so the scripted models of the tests are unaffected.
+    fn attach_deltas(&mut self, _attachment: DeltaAttachment) {}
 }
+
+/// Piece 10 step 1: the stop state a model receives through
+/// [`Model::attach_deltas`]: the session's interrupt flag and the turn's
+/// live-text channel.
+pub struct DeltaAttachment {
+    /// The session's interrupt flag: a live model checks it between socket
+    /// reads and closes the connection when it is set.
+    pub interrupted: Arc<AtomicBool>,
+    /// The turn's live-text channel: the model feeds the parser's pieces
+    /// here during a call.
+    pub channel: Rc<RefCell<dyn DeltaChannel>>,
+}
+
+/// Piece 10 step 1: the live-text channel of one turn. The model feeds the
+/// parser's pieces here during a call ([`DeltaChannel::piece`]); the
+/// channel coalesces them into `session.delta` notifications (serve's
+/// implementation), stamps them with the current step, and keeps the
+/// accumulated text for the interrupt path.
+pub trait DeltaChannel {
+    /// One parsed piece: `"reasoning"`, `"text"`, or `"tool"` (a tool
+    /// name, once per call when its block opens).
+    fn piece(&mut self, kind: &'static str, text: &str);
+    /// The step the notifications carry from now on. Also clears the
+    /// accumulated text: the interrupt path reports the current step only.
+    fn set_step(&mut self, step: u64);
+    /// Send every pending piece now — before the assistant/message event
+    /// and before the interrupt path records the partial state.
+    fn flush(&mut self);
+    /// Drop the pending pieces and the accumulation and report a `"reset"`
+    /// notification, so the window drops the partial text of a retried
+    /// model call (the length-rejection retry).
+    fn reset(&mut self);
+    /// The reasoning and text accumulated from every piece of the current
+    /// step, in arrival order: `(reasoning, text)`.
+    fn accumulated(&self) -> (String, String);
+}
+
+/// The stop state of one turn (piece 10 step 1), as the loop sees it: the
+/// session's interrupt flag and the turn's live-text channel. The loop
+/// checks the flag at its boundaries and ends the turn with
+/// [`TurnEnd::Aborted`] when it is set.
+pub struct StopState {
+    /// Set by `session/interrupt` for this session; the worker clears it at
+    /// the start of every turn.
+    pub interrupted: Arc<AtomicBool>,
+    /// The turn's live-text channel.
+    pub deltas: Rc<RefCell<dyn DeltaChannel>>,
+}
+
+/// dsh's interrupted tool-result texts (repair.ts's CLOSER_TEXT): the
+/// result of a call that was started but produced no durable result, and
+/// of a call that never started. The loop closes interrupted calls with
+/// these; the conversation stays valid because every tool call keeps a
+/// result.
+pub const INTERRUPTED_STARTED: &str = "The tool call was interrupted after it was recorded, but no result was durably recorded. Its outcome is unknown. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.";
+pub const INTERRUPTED_NOT_STARTED: &str = "The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.";
 
 /// The tool side of the loop. A tool failure is text for the model, not a
 /// loop error: `call` always returns the text to send back for that call.
@@ -161,6 +229,12 @@ pub trait SessionLog {
     fn compaction_end_error(&mut self, turn: u64, compaction_id: &str, error: &str);
     fn step_end(&mut self, turn: u64, step: u64);
     fn turn_end(&mut self, turn: u64, end: TurnEnd);
+    /// The partial reply of a model call interrupted mid-stream (piece 10
+    /// step 1): the text and reasoning the stream produced before the stop,
+    /// recorded as dsh's interrupted assistant message (`interrupted:
+    /// true`, partial blocks, no tool calls). Called only when at least one
+    /// of the two is non-empty. Default: records nothing.
+    fn assistant_interrupted(&mut self, _turn: u64, _step: u64, _reasoning: &str, _text: &str) {}
 }
 
 /// Why a turn ended, as dsh records it on turn/end. dsh's kinds are
@@ -172,6 +246,9 @@ pub enum TurnEnd {
     MaxTokens,
     StepLimit,
     Error(String),
+    /// `session/interrupt` stopped the turn (piece 10 step 1): dsh records
+    /// `{ kind: "aborted", reason: { kind: "user" } }`.
+    Aborted,
 }
 
 /// Why the loop ended.
@@ -184,6 +261,8 @@ pub enum Stop {
     TokenLimit,
     /// The loop reached its step limit.
     StepLimit,
+    /// `session/interrupt` stopped the turn (piece 10 step 1).
+    Interrupted,
 }
 
 /// How the loop ended and what the last reply said.
@@ -272,6 +351,7 @@ pub fn run_logged_from(
         opening_user_messages,
         log,
         None,
+        None,
     )
 }
 
@@ -305,6 +385,51 @@ pub fn run_logged_compacting(
         opening_user_messages,
         log,
         Some((compactor, summarizer as &mut dyn Summarizer)),
+        None,
+    )
+}
+
+/// The loop with compaction and interruption (piece 10 step 1): same steps
+/// and same outcome as [`run_logged_compacting`], plus the stop state — the
+/// session's interrupt flag and the turn's live-text channel. The loop
+/// checks the flag at its boundaries and ends the turn with
+/// [`TurnEnd::Aborted`] and [`Stop::Interrupted`]:
+///
+/// * a stop before the model call ends the turn without one;
+/// * a stop during a failed call records the partial text and reasoning the
+///   stream produced as an interrupted assistant message, when there are
+///   any;
+/// * a stop as a call completes records the completed reply and closes its
+///   tool calls with interrupted results without running them;
+/// * a stop inside the tool loop closes the started call with its outcome
+///   and every remaining call with [`INTERRUPTED_NOT_STARTED`].
+///
+/// The delta channel is stamped with the step at its start, flushed before
+/// every assistant/message, reset before a length-rejection retry, and
+/// flushed again before the partial state is recorded.
+#[allow(clippy::too_many_arguments)]
+pub fn run_logged_interruptible(
+    conversation: &mut Conversation,
+    model: &mut impl Model,
+    tools: &mut impl Tools,
+    max_steps: u32,
+    start_turn: u64,
+    opening_user_messages: &[String],
+    log: &mut impl SessionLog,
+    compactor: &mut Compactor,
+    summarizer: &mut impl Summarizer,
+    stop: &mut StopState,
+) -> Result<Outcome, String> {
+    run_logged_inner(
+        conversation,
+        model,
+        tools,
+        max_steps,
+        start_turn,
+        opening_user_messages,
+        log,
+        Some((compactor, summarizer as &mut dyn Summarizer)),
+        Some(stop),
     )
 }
 
@@ -318,6 +443,7 @@ fn run_logged_inner(
     opening_user_messages: &[String],
     log: &mut impl SessionLog,
     mut compaction: Option<(&mut Compactor, &mut dyn Summarizer)>,
+    stop: Option<&mut StopState>,
 ) -> Result<Outcome, String> {
     // The text of the last reply that carried tool calls, for a StepLimit
     // outcome; a reply that ends the loop returns its text directly.
@@ -335,6 +461,16 @@ fn run_logged_inner(
             }
             log.request_header();
         }
+        // Piece 10 step 1: stamp the delta channel with the step and check
+        // the stop before anything of the step starts: an interrupt that
+        // landed while the session waited (a rejected approval, a previous
+        // step's tool) ends the turn without a model call.
+        if let Some(stop) = stop.as_ref() {
+            stop.deltas.borrow_mut().set_step(step);
+            if stop.interrupted.load(Ordering::SeqCst) {
+                return Ok(end_interrupted(conversation, turn, step, log, &stop.deltas, None, last_text));
+            }
+        }
         // The pre-call compaction check (piece 9, requirement 5): once an
         // estimate exists, compact when the next request is estimated above
         // the trigger. A failed transaction continues the run when the next
@@ -343,6 +479,11 @@ fn run_logged_inner(
         if let Some((compactor, summarizer)) = compaction.as_mut()
             && let Err(error) = compactor.before_call(conversation, *summarizer, log, turn)
         {
+            // A stop during the compaction (the summarization call was
+            // interrupted) ends the turn as interrupted, not as an error.
+            if let Some(stop) = stop.as_ref() && stop.interrupted.load(Ordering::SeqCst) {
+                return Ok(end_interrupted(conversation, turn, step, log, &stop.deltas, None, last_text));
+            }
             log.step_end(turn, step);
             log.turn_end(turn, TurnEnd::Error(error.clone()));
             return Err(error);
@@ -358,6 +499,11 @@ fn run_logged_inner(
             && let Some((compactor, summarizer)) = compaction.as_mut()
             && compaction::is_length_rejection(error)
         {
+            // Requirement 6 (piece 10): the retried call starts clean — the
+            // window drops the failed attempt's partial text with a reset.
+            if let Some(stop) = stop.as_ref() {
+                stop.deltas.borrow_mut().reset();
+            }
             let compacted = compactor.compact_after_rejection(conversation, *summarizer, log, turn);
             reply = if compacted {
                 request_messages_end = conversation.messages_end();
@@ -370,6 +516,22 @@ fn run_logged_inner(
                 ))
             };
         }
+        // Piece 10 step 1: the stop check after the model call. A stop
+        // during a failed call records the partial state from the delta
+        // channel; a stop as the call completes records the completed reply.
+        let reply = if let Some(stop) = stop.as_ref() && stop.interrupted.load(Ordering::SeqCst) {
+            return Ok(end_interrupted(
+                conversation,
+                turn,
+                step,
+                log,
+                &stop.deltas,
+                reply.ok(),
+                last_text,
+            ));
+        } else {
+            reply
+        };
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
@@ -384,6 +546,11 @@ fn run_logged_inner(
         // usage prices the bytes pushed since the request that asked it.
         if let Some((compactor, _)) = compaction.as_mut() {
             compactor.on_response(request_bytes, request_messages_end, &reply.usage);
+        }
+        // Requirement 4 (piece 10): every piece of the reply reached the
+        // window before the assistant/message event that seals the step.
+        if let Some(stop) = stop.as_ref() {
+            stop.deltas.borrow_mut().flush();
         }
         log.assistant_message(turn, step, &reply);
         // Split the reply by moving the strings out of the blocks, without
@@ -444,7 +611,26 @@ fn run_logged_inner(
                 tool_calls,
                 ..
             } => {
-                for call in &tool_calls {
+                for (index, call) in tool_calls.iter().enumerate() {
+                    // Piece 10 step 1: the stop check before the call: the
+                    // call never runs; dsh's not-started interrupted text
+                    // closes it and every call after it.
+                    if let Some(stop) = stop.as_ref() && stop.interrupted.load(Ordering::SeqCst) {
+                        close_interrupted_calls(
+                            conversation,
+                            turn,
+                            step,
+                            log,
+                            &tool_calls[index..],
+                        );
+                        log.step_end(turn, step);
+                        log.turn_end(turn, TurnEnd::Aborted);
+                        return Ok(Outcome {
+                            stop: Stop::Interrupted,
+                            steps: step as u32,
+                            text: content.clone().unwrap_or_default(),
+                        });
+                    }
                     log.tool_call(turn, step, call);
                     let outcome = tools.call(call);
                     // The escalation audit pair (piece 8 step 12): dsh logs
@@ -455,6 +641,32 @@ fn run_logged_inner(
                     for approval in &outcome.approvals {
                         log.approval_asked(approval);
                         log.approval_decided(approval);
+                    }
+                    // Piece 10 step 1: the stop check after the call: the
+                    // tool was killed by the interrupt (its outcome is
+                    // dsh's started interrupted text) or its approval was
+                    // rejected by it. The result is logged as it came, and
+                    // every remaining call is closed without running.
+                    if let Some(stop) = stop.as_ref() && stop.interrupted.load(Ordering::SeqCst) {
+                        log.tool_result(turn, step, &call.id, &outcome.content, outcome.is_error);
+                        conversation.push(&Message::ToolResult {
+                            content: outcome.content,
+                            tool_call_id: call.id.clone(),
+                        });
+                        close_interrupted_calls(
+                            conversation,
+                            turn,
+                            step,
+                            log,
+                            &tool_calls[index + 1..],
+                        );
+                        log.step_end(turn, step);
+                        log.turn_end(turn, TurnEnd::Aborted);
+                        return Ok(Outcome {
+                            stop: Stop::Interrupted,
+                            steps: step as u32,
+                            text: content.clone().unwrap_or_default(),
+                        });
                     }
                     log.tool_result(turn, step, &call.id, &outcome.content, outcome.is_error);
                     conversation.push(&Message::ToolResult {
@@ -476,6 +688,106 @@ fn run_logged_inner(
         steps: max_steps,
         text: last_text,
     })
+}
+
+/// Piece 10 step 1: end the turn as interrupted after the model call. The
+/// delta channel is flushed first (the window must see the partial text
+/// before the turn's end), then the reply state is recorded:
+///
+/// * `None` — the call failed or was stopped before producing a reply: the
+///   partial text and reasoning from the channel are recorded as an
+///   interrupted assistant message (dsh's shape) when there are any, and
+///   pushed to the conversation so the next turn stays valid;
+/// * `Some(reply)` — the call completed as the stop landed: the reply is
+///   recorded like any reply and pushed, and its tool calls are closed
+///   with [`INTERRUPTED_NOT_STARTED`] results without being run.
+///
+/// Ends with [`TurnEnd::Aborted`] and [`Stop::Interrupted`].
+fn end_interrupted(
+    conversation: &mut Conversation,
+    turn: u64,
+    step: u64,
+    log: &mut impl SessionLog,
+    deltas: &Rc<RefCell<dyn DeltaChannel>>,
+    reply: Option<Turn>,
+    last_text: String,
+) -> Outcome {
+    deltas.borrow_mut().flush();
+    let text = match reply {
+        None => {
+            let (reasoning, partial) = deltas.borrow().accumulated();
+            if !reasoning.is_empty() || !partial.is_empty() {
+                log.assistant_interrupted(turn, step, &reasoning, &partial);
+                conversation.push(&Message::Assistant {
+                    content: if partial.is_empty() {
+                        None
+                    } else {
+                        Some(partial)
+                    },
+                    reasoning_content: reasoning,
+                    tool_calls: Vec::new(),
+                });
+            }
+            last_text
+        }
+        Some(reply) => {
+            log.assistant_message(turn, step, &reply);
+            let mut text = String::new();
+            let mut reasoning = String::new();
+            let mut calls = Vec::new();
+            for block in reply.content {
+                match block {
+                    Block::Reasoning(t) => reasoning = t,
+                    Block::Text(t) => text = t,
+                    Block::ToolCall {
+                        id, name, arguments,
+                    } => calls.push(ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    }),
+                }
+            }
+            conversation.push(&Message::Assistant {
+                content: if text.is_empty() {
+                    None
+                } else {
+                    Some(text.clone())
+                },
+                reasoning_content: reasoning,
+                tool_calls: calls.clone(),
+            });
+            close_interrupted_calls(conversation, turn, step, log, &calls);
+            text
+        }
+    };
+    log.step_end(turn, step);
+    log.turn_end(turn, TurnEnd::Aborted);
+    Outcome {
+        stop: Stop::Interrupted,
+        steps: step as u32,
+        text,
+    }
+}
+
+/// Piece 10 step 1: close tool calls that never ran: dsh's not-started
+/// interrupted text as the result of each, so every tool call in the
+/// conversation keeps a result.
+fn close_interrupted_calls(
+    conversation: &mut Conversation,
+    turn: u64,
+    step: u64,
+    log: &mut impl SessionLog,
+    calls: &[ToolCall],
+) {
+    for call in calls {
+        log.tool_call(turn, step, call);
+        log.tool_result(turn, step, &call.id, INTERRUPTED_NOT_STARTED, true);
+        conversation.push(&Message::ToolResult {
+            content: INTERRUPTED_NOT_STARTED.to_string(),
+            tool_call_id: call.id.clone(),
+        });
+    }
 }
 
 /// The log of [`run`]: records nothing.

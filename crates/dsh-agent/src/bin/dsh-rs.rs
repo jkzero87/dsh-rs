@@ -202,6 +202,9 @@ fn run_exec(args: &Args) -> Result<(), String> {
         Stop::Finished => Ok(()),
         Stop::TokenLimit => Err("the reply was cut by the token limit".to_string()),
         Stop::StepLimit => Err(format!("step limit {} reached", args.max_steps)),
+        // exec runs one turn per process and never interrupts; the variant
+        // exists for serve (piece 10 step 1).
+        Stop::Interrupted => Err("the turn was interrupted".to_string()),
     }
 }
 

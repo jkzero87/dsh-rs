@@ -1466,3 +1466,64 @@ file's largest gap between function headers; the claimed longest function per
 file is consistent with all three checks. In both agent runs the bash tool
 failed with a scope-bus connection error, so the agent worked through read and
 glob; that is an environment fact, not a compaction one.
+
+## Piece 10 step 1 — live deltas and interrupt (2026-12-18)
+
+Two protocol additions on top of piece 8's `serve`, both safe for a client
+that does not use them. `initialize` takes `deltas: true` (a boolean;
+anything else is an error); with it on, the turn's live text streams as
+`session.delta` notifications — one per coalesced burst, stamped with the
+session, turn, step and a kind of `reasoning`, `text`, `tool` or `reset` —
+and never touches the session log. The delta attachment is built for every
+session even with deltas off (a silent sink), so the interrupt path can
+still record the partial state; with deltas off the wire is byte-identical
+to before the piece. `session/interrupt` takes a `sessionId`, sets that
+session's interrupt flag, rejects its pending approval asks so a tool
+waiting on an answer fails closed, and answers `{}` right away — it never
+waits on the worker. An interrupt of an idle or never-prompted session is
+not an error; the worker clears the flag at the start of every turn, so an
+interrupt that lands while the session waits cannot abort its next prompt.
+
+One flag stops a running turn three ways. The model call is the live one:
+the flag closes the socket, which stops the server generating, and the call
+fails with `interrupted: the model connection was closed`. A running tool
+is killed in its scope at the next 50 ms poll slice. The loop ends the turn
+at its next boundary with dsh's shapes: an assistant message marked
+`interrupted: true` carrying the partial blocks in stream order and no
+usage, a tool result for every open tool call with dsh's interrupted text
+("The tool call was interrupted after it was recorded…"), and `turn/end`
+with reason `aborted` / `{"kind": "user"}`.
+
+The live check found the one place the stop was not immediate. The flag was
+first checked only when a socket read timed out (a 50 ms poll slice), and
+Basalt's stream never pauses that long mid-generation: interrupting a long
+answer 3 s in left the model call running to completion — turn/end 42134.1
+ms after the interrupt, on a 45 s essay. The fix checks the flag at every
+chunk boundary of both read loops in `dsh-llm/src/client.rs`, so a stop
+lands within one chunk no matter how the stream is paced; the read-timeout
+check stays for streams that do pause.
+
+Tests: 5 new serve tests (deltas stream text and reasoning over a socket
+and join back to the final message; deltas off sends no `session.delta`; an
+interrupt during the model call drops the socket and ends the turn; a second
+prompt after an interrupt runs to completion; an interrupt of a session with
+no running turn is not an error). The pre-existing `two_prompts` test raced
+the server under load — it sent its second prompt after the first turn's
+`turn/start`, which a fast model could finish before the prompt landed,
+idling the session mid-test; it now sends both prompts and the wait up front
+and collects frames dynamically. Every original assertion is unchanged.
+Suite: 206 passed, 0 failed workspace-wide, the serve suite 11; the 3
+ignored `local_tools` tests (systemd-run + bwrap) pass with full access;
+`cargo clippy -p dsh-agent -p dsh-llm --all-targets -- -D warnings` clean.
+
+Live check against Basalt (127.0.0.1:8094), one server, three sessions.
+Deltas: one long-answer prompt, first delta 1328.6 ms after the prompt,
+625 reasoning + 71 text deltas, the joined deltas per step equal to the
+step's assistant message text and reasoning (both true). Interrupt
+mid-answer: `session/interrupt` answered in 0.5 ms, turn/end 7.0 ms after
+it with reason aborted/user, the interrupted assistant message marked
+`interrupted: true` with 1121 chars of partial text, and a short prompt sent
+at once answered in 595.4 ms ("ok") — Basalt free. Interrupt a running
+tool: `sleep 60` in bash interrupted 4 s into the scope, turn/end 19.2 ms
+after the interrupt, the tool result carrying dsh's interrupted text, and no
+`dsh-rs-exec` scope left (`systemctl --user list-units`).

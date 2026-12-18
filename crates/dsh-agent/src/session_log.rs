@@ -28,15 +28,17 @@
 //! - `request/header`: `provider` in config (no provider name), and
 //!   `adapterDefaults` entirely;
 //! - assistant message: `provider` and `replayState` in `source`, and
-//!   `interrupted` (dsh-rs has no mid-stream abort);
+//!   `interrupted` on every message except the interrupted ones (piece 10
+//!   step 1 records it as `true` on a stopped call's partial message);
 //! - `assistant/message`: `stream` is always an empty array (dsh-rs does not
 //!   record stream chunks);
 //! - user message: `rpcId` and `clientTimeZone` in `source` (no client);
 //! - tool result: `id` in the message (dsh-rs has no result id to record),
 //!   `meta`, and the envelope `surfaceOp`/`sourceEventSeqs`;
-//! - `turn/end` reasons dsh has but dsh-rs never produces: `aborted`,
-//!   `interrupted`, `blocked`. dsh-rs adds one kind dsh does not have,
-//!   `step-limit`, for [`crate::agent_loop::Stop::StepLimit`].
+//! - `turn/end` reasons dsh has but dsh-rs never produces: `interrupted`,
+//!   `blocked`. dsh-rs adds one kind dsh does not have, `step-limit`, for
+//!   [`crate::agent_loop::Stop::StepLimit`]; `aborted` is produced by
+//!   `session/interrupt` (piece 10 step 1) with dsh's user-cancel reason.
 //!
 //! Message ids (`user/message` `id`, assistant `id`) are generated v4 uuids:
 //! dsh generates them per message too, and dsh-rs has no inbox to take ids
@@ -404,8 +406,8 @@ impl SessionLog for SessionWriter {
         if usage.is_some() {
             data_keys.push("usage".into());
         }
-        // No interrupted: dsh-rs has no mid-stream abort. stream is empty:
-        // dsh-rs does not record chunks.
+        // Not interrupted: only [`SessionLog::assistant_interrupted`] marks
+        // a message as such. stream is empty: dsh-rs does not record chunks.
         data_keys.push("stream".into());
         let data = AssistantMessageData {
             turn,
@@ -413,6 +415,45 @@ impl SessionLog for SessionWriter {
             message,
             usage,
             interrupted: None,
+            stream: json!([]),
+            extra: Extra::new(),
+            keys: data_keys.clone(),
+        };
+        self.event("assistant/message", EventData::AssistantMessage(data), data_keys);
+    }
+
+    fn assistant_interrupted(&mut self, turn: u64, step: u64, reasoning: &str, text: &str) {
+        // dsh's shape for an interrupted assistant message (agent.ts): the
+        // partial blocks in stream order — reasoning first, then text — no
+        // tool calls, no usage (the call never reached the usage chunk),
+        // and `interrupted: true`.
+        let mut content: Vec<Value> = Vec::new();
+        if !reasoning.is_empty() {
+            content.push(json!({"type": "reasoning", "text": reasoning}));
+        }
+        if !text.is_empty() {
+            content.push(json!({"type": "text", "text": text}));
+        }
+        let message = json!({
+            "role": "assistant",
+            "content": content,
+            // No provider and no replayState: dsh-rs has neither.
+            "source": {"kind": "model", "model": self.model},
+            "id": uuid_v4().unwrap_or_default(),
+        });
+        let data_keys = vec![
+            "turn".into(),
+            "step".into(),
+            "message".into(),
+            "interrupted".into(),
+            "stream".into(),
+        ];
+        let data = AssistantMessageData {
+            turn,
+            step,
+            message,
+            usage: None,
+            interrupted: Some(true),
             stream: json!([]),
             extra: Extra::new(),
             keys: data_keys.clone(),
@@ -655,6 +696,13 @@ impl SessionLog for SessionWriter {
                     json!({"message": message, "code": "UNKNOWN"}),
                 );
                 ("error", extra, vec!["kind".into(), "error".into()])
+            }
+            TurnEnd::Aborted => {
+                // dsh's reason for a user-initiated stop (agent.ts, abort
+                // reason { kind: 'user' }): session/interrupt (piece 10).
+                let mut extra = Extra::new();
+                extra.insert("reason".into(), json!({"kind": "user"}));
+                ("aborted", extra, vec!["kind".into(), "reason".into()])
             }
         };
         let reason = TurnEndReason {

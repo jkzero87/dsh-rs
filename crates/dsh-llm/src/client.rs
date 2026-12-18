@@ -8,11 +8,20 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use crate::{StreamParser, Turn};
+use crate::{DeltaHook, StreamParser, Turn};
 
 const READ_BUF: usize = 16 * 1024;
+
+/// Piece 10 step 1: how long one socket read blocks before the interrupt
+/// flag is checked. A live call polls the flag in slices of this length, so
+/// a stop lands within one slice of being noticed.
+const POLL_SLICE: Duration = Duration::from_millis(50);
+
+/// The failure message of a call stopped by its interrupt flag.
+pub const INTERRUPTED_MESSAGE: &str = "interrupted: the model connection was closed";
 
 /// Status and timing of one completed call.
 pub struct Stats {
@@ -48,6 +57,32 @@ fn fail(message: impl Into<String>) -> Failure {
 /// ~/.config/llama/api_key, stream the reply into a [`StreamParser`] and
 /// return the parsed [`Turn`] with the call's status and timing.
 pub fn call(body: &[u8], base_url: &str) -> Result<(Turn, Stats), Failure> {
+    call_inner(body, base_url, None)
+}
+
+/// Piece 10 step 1: the live call. Same as [`call`], plus the session's
+/// interrupt flag and the parser's delta hook. When the flag is set, the
+/// socket is dropped (the server stops generating) within one poll slice
+/// and the call fails with [`INTERRUPTED_MESSAGE`]. Every parsed text piece
+/// is reported to the hook as it lands; tool names once, when their block
+/// opens.
+pub fn call_live(
+    body: &[u8],
+    base_url: &str,
+    interrupted: &AtomicBool,
+    delta_hook: DeltaHook,
+) -> Result<(Turn, Stats), Failure> {
+    call_inner(body, base_url, Some((interrupted, delta_hook)))
+}
+
+/// The shared body of [`call`] and [`call_live`]. `live` carries the
+/// interrupt flag and the delta hook; `None` is the piece 8 step 8 path,
+/// byte-for-byte unchanged.
+fn call_inner(
+    body: &[u8],
+    base_url: &str,
+    live: Option<(&AtomicBool, DeltaHook)>,
+) -> Result<(Turn, Stats), Failure> {
     // Only http:// is supported.
     let Some(rest) = base_url.strip_prefix("http://") else {
         return Err(fail(format!(
@@ -91,7 +126,14 @@ pub fn call(body: &[u8], base_url: &str) -> Result<(Turn, Stats), Failure> {
         .write_all(&request)
         .map_err(|e| fail(format!("sending request: {e}")))?;
 
-    let mut reader = SocketReader::new(stream);
+    let (interrupted, delta_hook) = match live {
+        Some((flag, hook)) => (Some(flag), Some(hook)),
+        None => (None, None),
+    };
+    let mut reader = match interrupted {
+        Some(flag) => SocketReader::new_live(stream, flag)?,
+        None => SocketReader::new(stream),
+    };
     let status_line = String::from_utf8_lossy(&reader.read_line()?).into_owned();
     let mut status_words = status_line.split_whitespace();
     let _version = status_words
@@ -140,6 +182,9 @@ pub fn call(body: &[u8], base_url: &str) -> Result<(Turn, Stats), Failure> {
     }
 
     let mut parser = StreamParser::new();
+    if let Some(hook) = delta_hook {
+        parser.set_delta_hook(hook);
+    }
     let mut body_bytes = 0usize;
     let mut first_body: Option<Instant> = None;
 
@@ -162,6 +207,17 @@ pub fn call(body: &[u8], base_url: &str) -> Result<(Turn, Stats), Failure> {
                 break;
             }
             let data = reader.read_exact(size)?;
+            // Piece 10 step 1: the flag at every chunk boundary. The poll
+            // slice in [`SocketReader::fill`] only fires when a read times
+            // out; a stream that never pauses that long would starve it, so
+            // a stop landing mid-generation is noticed within one chunk —
+            // and this error drops the connection, which stops the server
+            // generating.
+            if let Some(flag) = interrupted {
+                if flag.load(Ordering::SeqCst) {
+                    return Err(fail(INTERRUPTED_MESSAGE));
+                }
+            }
             if first_body.is_none() {
                 first_body = Some(Instant::now());
             }
@@ -177,6 +233,27 @@ pub fn call(body: &[u8], base_url: &str) -> Result<(Turn, Stats), Failure> {
     } else {
         // Read until EOF, feeding each piece into the parser as it arrives.
         while reader.fill()? {
+            let data = std::mem::take(&mut reader.pending);
+            // The chunk-boundary check above, for the unchunked path.
+            if let Some(flag) = interrupted {
+                if flag.load(Ordering::SeqCst) {
+                    return Err(fail(INTERRUPTED_MESSAGE));
+                }
+            }
+            if first_body.is_none() {
+                first_body = Some(Instant::now());
+            }
+            parser
+                .feed(&data)
+                .map_err(|e| fail(format!("parser: {e}")))?;
+            body_bytes += data.len();
+        }
+        // A read that reports EOF can still leave bytes buffered: the header
+        // read pulls body bytes into `pending` when the head and the body
+        // share a segment, and a close can land with pending non-empty. A
+        // fill that returns false must not drop them, or the tail of the
+        // stream — the finish reason and the usage chunk — is lost.
+        if !reader.pending.is_empty() {
             let data = std::mem::take(&mut reader.pending);
             if first_body.is_none() {
                 first_body = Some(Instant::now());
@@ -206,19 +283,38 @@ fn api_key_path() -> Result<std::path::PathBuf, Failure> {
 
 /// Buffered reader over the socket: headers and chunked lines are consumed
 /// from `pending`; body pieces are handed on as soon as they arrive.
-struct SocketReader {
+struct SocketReader<'a> {
     stream: TcpStream,
     pending: Vec<u8>,
     eof: bool,
+    /// Piece 10 step 1: the session's interrupt flag. `Some` makes the
+    /// reader poll the socket in [`POLL_SLICE`] slices so a stop can end
+    /// the call mid-stream; `None` blocks on reads as before.
+    interrupted: Option<&'a AtomicBool>,
 }
 
-impl SocketReader {
+impl<'a> SocketReader<'a> {
     fn new(stream: TcpStream) -> Self {
         SocketReader {
             stream,
             pending: Vec::new(),
             eof: false,
+            interrupted: None,
         }
+    }
+
+    /// The live reader: poll the socket so the interrupt flag can be
+    /// checked between reads.
+    fn new_live(stream: TcpStream, interrupted: &'a AtomicBool) -> Result<Self, Failure> {
+        stream
+            .set_read_timeout(Some(POLL_SLICE))
+            .map_err(|e| fail(format!("setting read timeout: {e}")))?;
+        Ok(SocketReader {
+            stream,
+            pending: Vec::new(),
+            eof: false,
+            interrupted: Some(interrupted),
+        })
     }
 
     /// One socket read into `pending`. Ok(false) means EOF.
@@ -238,6 +334,20 @@ impl SocketReader {
                     return Ok(true);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // A poll slice expired. With a stop flag, check it: when it
+                // is set the connection is dropped with this reader (the
+                // error unwinds the call), so the server stops generating.
+                Err(e)
+                    if self.interrupted.is_some()
+                        && (e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut) =>
+                {
+                    if self.interrupted.unwrap().load(Ordering::SeqCst) {
+                        self.eof = true;
+                        return Err(fail(INTERRUPTED_MESSAGE));
+                    }
+                    continue;
+                }
                 Err(e) => return Err(fail(format!("reading response: {e}"))),
             }
         }

@@ -255,6 +255,7 @@ impl SessionLog for CountingLog {
             TurnEnd::MaxTokens => "max-tokens",
             TurnEnd::StepLimit => "step-limit",
             TurnEnd::Error(_) => "error",
+            TurnEnd::Aborted => "aborted",
         };
         self.events.push(format!("turn/end {kind}"));
     }

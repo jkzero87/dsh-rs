@@ -20,10 +20,24 @@
 //!   reader never blocks, so approval answers keep arriving mid-turn.
 //! - `session/working-directory/get`: returns the session's directory; an
 //!   unknown id creates the session (dsh's rule).
-//! - Notifications out: `session.status` (idle/running) and `session.event`
-//!   (the full session-log event envelope). The event object is built once
-//!   by the session writer and goes to the log file and the client as the
-//!   same bytes.
+//! - `session/interrupt` (piece 10 step 1): stops the session's running
+//!   turn. It sets the session's interrupt flag and rejects the session's
+//!   pending approval asks, then answers `{}` right away — it never waits on
+//!   the worker. The worker notices the flag at the turn's next boundary and
+//!   ends the turn with a `turn/end` of kind `aborted`; a model call in
+//!   flight is cut (its connection closed) and a running tool is killed, each
+//!   leaving dsh's interrupted tool-result text in the conversation. An
+//!   interrupt of an idle session is not an error, and the flag is cleared
+//!   before the session's next turn, so a later prompt runs normally.
+//! - Notifications out: `session.status` (idle/running), `session.event`
+//!   (the full session-log event envelope), and — when `initialize` set
+//!   `deltas` — `session.delta` (piece 10 step 1: the live text of the turn
+//!   in flight, coalesced, stamped with the step and a kind of `reasoning`,
+//!   `text`, `tool`, or `reset`). Deltas are transient: they are never
+//!   written to the session log, and with `deltas` off the wire is
+//!   byte-identical to before the piece. The event object is built once by
+//!   the session writer and goes to the log file and the client as the same
+//!   bytes.
 //! - Server-to-client request `approval/request` when `initialize` set
 //!   `approvalRequests`: an escalated call the judge deferred is put to the
 //!   client; an error answer, a closed stdin, or an unknown outcome rejects
@@ -49,18 +63,23 @@
 //! the running turn stops before its next model or tool step with its
 //! `turn/end` logged, then the process exits 0.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::agent_loop::{Model, run_logged_compacting};
+use crate::agent_loop::{
+    DeltaAttachment, DeltaChannel, Model, StopState, run_logged_interruptible,
+};
 use crate::approval::{Approver, DenyAllApprover, EscalationAsk};
 use crate::compaction::Compactor;
 use crate::conversation::Conversation;
@@ -126,6 +145,15 @@ struct State {
     pending: HashMap<String, usize>,
     /// Sessions with a turn running (or a queued prompt continuing it).
     running: HashSet<String>,
+    /// Piece 10 step 1: client session id -> the session's interrupt flag.
+    /// `session/interrupt` sets it; the worker clears it at the start of
+    /// every turn, so an interrupt that lands while a session waits cannot
+    /// abort the session's next prompt.
+    interrupts: HashMap<String, Arc<AtomicBool>>,
+    /// Piece 10 step 1: whether the client asked for live deltas
+    /// (`initialize`'s `deltas`). Off means no `session.delta` notifications
+    /// go out and the rest of the wire is byte-identical to before.
+    deltas: bool,
     stdin_closed: bool,
 }
 
@@ -143,6 +171,8 @@ impl Shared {
                 sessions: HashMap::new(),
                 pending: HashMap::new(),
                 running: HashSet::new(),
+                interrupts: HashMap::new(),
+                deltas: false,
                 stdin_closed: false,
             }),
             cv: Condvar::new(),
@@ -150,12 +180,18 @@ impl Shared {
     }
 }
 
+/// A pending server-to-client request: the session that owns it and the
+/// sender the reader answers through. Each waiter remembers its session, so
+/// `session/interrupt` (piece 10) can reject exactly the asks of the session
+/// it interrupts.
+type Waiter = (String, Sender<Result<Value, ()>>);
+
 /// The waiters of the server's own requests (`approval/request`): the
 /// worker registers a sender per id, the reader delivers the client's
 /// response (or rejects it: error answer, closed stdin, unknown outcome).
 struct PendingCalls {
     next_id: AtomicU64,
-    waiters: Mutex<HashMap<Value, Sender<Result<Value, ()>>>>,
+    waiters: Mutex<HashMap<Value, Waiter>>,
 }
 
 /// A prompt the reader admitted and the worker must run.
@@ -244,7 +280,7 @@ fn reader_loop(
                 let waiters: Vec<Sender<Result<Value, ()>>> = {
                     let mut guard =
                         pending_calls.waiters.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.drain().map(|(_, tx)| tx).collect()
+                    guard.drain().map(|(_, (_, tx))| tx).collect()
                 };
                 for tx in waiters {
                     let _ = tx.send(Err(()));
@@ -286,7 +322,7 @@ fn reader_loop(
         let params = obj.get("params").cloned();
         match (id, method) {
             (Some(id), Some(method)) => {
-                handle_request(id, params, method, &output, &shared, &prompt_tx);
+                handle_request(id, params, method, &output, &shared, &prompt_tx, &pending_calls);
             }
             (Some(id), None) => {
                 // A response to one of the server's requests.
@@ -295,13 +331,13 @@ fn reader_loop(
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&id);
-                if let Some(waiter) = waiter {
+                if let Some((_, tx)) = waiter {
                     let outcome = if obj.contains_key("error") {
                         Err(())
                     } else {
                         Ok(obj.get("result").cloned().unwrap_or(Value::Null))
                     };
-                    let _ = waiter.send(outcome);
+                    let _ = tx.send(outcome);
                 }
                 // An unknown id: ignored, as dsh ignores it.
             }
@@ -327,12 +363,16 @@ fn handle_request(
     output: &Arc<OutWriter>,
     shared: &Arc<Shared>,
     prompt_tx: &Sender<PromptItem>,
+    pending_calls: &Arc<PendingCalls>,
 ) {
     match method {
         "initialize" => handle_initialize(id, params, output, shared),
         "session/prompt" => handle_prompt(id, params, output, shared, prompt_tx),
         "session/wait" => handle_wait(id, params, output, shared),
         "session/working-directory/get" => handle_working_directory_get(id, params, output, shared),
+        // Piece 10 step 1: stop the session's running turn. The reader
+        // answers it directly — it never waits on the worker.
+        "session/interrupt" => handle_interrupt(id, params, output, shared, pending_calls),
         // Everything else: dsh's unsupported-method code, never a silent
         // success. `shutdown` is among them: dsh-rs serve exits on stdin
         // close instead.
@@ -404,6 +444,21 @@ fn handle_initialize(
             return;
         }
     };
+    // Piece 10 step 1: deltas — a boolean when present; off by default, so a
+    // client that does not ask for it gets no `session.delta` notifications
+    // and the rest of the wire is byte-identical to before.
+    let deltas = match params.get("deltas") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "initialize: deltas must be a boolean".to_string(),
+            ));
+            return;
+        }
+    };
     let effort = match params.get("reasoningEffort") {
         None | Some(Value::Null) => live::DEFAULT_EFFORT.to_string(),
         Some(Value::String(value)) if !value.is_empty() => value.clone(),
@@ -462,6 +517,7 @@ fn handle_initialize(
         let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
         state.route = Some(route);
         state.initialized = true;
+        state.deltas = deltas;
     }
     // dsh's serverInfo names the wire-stable runtime; dsh-rs names itself
     // and carries its own version (a reported divergence).
@@ -614,6 +670,14 @@ fn handle_prompt(
         session_id: session_id.clone(),
         text: texts.join("\n"),
     };
+    // The receipt goes out before the worker is woken. Waking it first lets a
+    // fast turn race ahead and put its first event in front of the receipt;
+    // dsh's order is status, receipt, then events, so the receipt is sent
+    // here and the worker is only notified once it is on the wire.
+    output.send(&response_frame(
+        id.clone(),
+        json!({"messageId": crate::session_log::uuid_v4().unwrap_or_default()}),
+    ));
     if prompt_tx.send(item).is_err() {
         // The worker is gone: nothing can run this prompt.
         output.send(&error_frame(
@@ -621,16 +685,7 @@ fn handle_prompt(
             INTERNAL_ERROR,
             "session/prompt: the server is shutting down".to_string(),
         ));
-        return;
     }
-    // The receipt: dsh returns the admitted message's id, the same id the
-    // user/message event carries. dsh-rs generates the log id at the step,
-    // so the receipt is a fresh uuid the log does not repeat (a reported
-    // divergence).
-    output.send(&response_frame(
-        id,
-        json!({"messageId": crate::session_log::uuid_v4().unwrap_or_default()}),
-    ));
 }
 
 fn handle_wait(
@@ -663,6 +718,68 @@ fn handle_wait(
         drop(state);
         waiter_output.send(&response_frame(waiter_id, json!({})));
     });
+}
+
+/// Piece 10 step 1: `session/interrupt`. Sets the session's interrupt flag
+/// and rejects the session's pending approval asks, then answers `{}` right
+/// away — it never waits on the worker. The worker notices the flag at its
+/// next boundary and ends the turn as interrupted. An interrupt of an idle
+/// (or never-prompted) session is not an error: the flag is set here and the
+/// worker clears it before the session's next turn runs.
+fn handle_interrupt(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    shared: &Arc<Shared>,
+    pending_calls: &Arc<PendingCalls>,
+) {
+    let Some(params) = params.and_then(|p| p.as_object().cloned()) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/interrupt: params are required".to_string(),
+        ));
+        return;
+    };
+    let session_id = match params.get("sessionId").and_then(Value::as_str) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/interrupt: sessionId is required".to_string(),
+            ));
+            return;
+        }
+    };
+    // Set the session's interrupt flag, creating it when the session has
+    // never run a turn.
+    {
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .interrupts
+            .entry(session_id.clone())
+            .or_default()
+            .store(true, Ordering::SeqCst);
+    }
+    // Reject the session's pending approval asks, so a tool waiting on an
+    // answer fails closed and the loop's stop check ends the turn.
+    {
+        let mut waiters = pending_calls
+            .waiters
+            .lock().unwrap_or_else(|p| p.into_inner());
+        let doomed: Vec<Value> = waiters
+            .iter()
+            .filter(|(_, waiter)| waiter.0 == session_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in doomed {
+            if let Some((_, tx)) = waiters.remove(&id) {
+                let _ = tx.send(Err(()));
+            }
+        }
+    }
+    output.send(&response_frame(id, json!({})));
 }
 
 fn handle_working_directory_get(
@@ -793,6 +910,143 @@ struct BoxedModel(Box<dyn Model>);
 impl Model for BoxedModel {
     fn turn(&mut self, request: &str) -> Result<dsh_llm::Turn, String> {
         self.0.turn(request)
+    }
+
+    /// Piece 10 step 1: forward to the inner model, so serve's attach of the
+    /// stop state reaches a live model (a scripted model keeps the default,
+    /// which does nothing, and never streams deltas).
+    fn attach_deltas(&mut self, attachment: DeltaAttachment) {
+        self.0.attach_deltas(attachment)
+    }
+}
+
+/// Piece 10 step 1: the coalescing window. A kind of piece produces at most
+/// one `session.delta` per this; a burst is merged into one notification.
+const DELTA_COALESCE: Duration = Duration::from_millis(30);
+
+/// Piece 10 step 1: the live-text channel of one turn. The model feeds it the
+/// parser's pieces during a call ([`DeltaChannel::piece`]); it coalesces them
+/// into `session.delta` notifications, stamps them with the current step, and
+/// keeps the accumulated reasoning and text for the interrupt path.
+///
+/// With `deltas` off it sends nothing — it only accumulates, so the interrupt
+/// path still records the partial state — and the wire carries no
+/// `session.delta`, byte-identical to before the piece.
+struct DeltaSink {
+    out: Arc<OutWriter>,
+    session_id: String,
+    /// Whether `initialize` asked for deltas; off means no notifications.
+    enabled: bool,
+    /// The step the notifications carry (stamped by `set_step`).
+    step: u64,
+    /// Buffered pieces waiting to go out, in arrival order.
+    pending: Vec<(&'static str, String)>,
+    /// The last time anything went out; the coalescing window.
+    last_flush: Option<Instant>,
+    /// The reasoning and text of the current step, in arrival order.
+    acc_reasoning: String,
+    acc_text: String,
+}
+
+impl DeltaSink {
+    fn new(out: Arc<OutWriter>, session_id: String, enabled: bool) -> Self {
+        DeltaSink {
+            out,
+            session_id,
+            enabled,
+            step: 0,
+            pending: Vec::new(),
+            last_flush: None,
+            acc_reasoning: String::new(),
+            acc_text: String::new(),
+        }
+    }
+
+    /// Send every pending piece now, one notification per kind, kinds in
+    /// first-arrival order and each kind's text concatenated in arrival order.
+    fn send_pending(&mut self) {
+        self.last_flush = Some(Instant::now());
+        if !self.enabled || self.pending.is_empty() {
+            self.pending.clear();
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let mut kinds: Vec<&'static str> = Vec::new();
+        let mut buffers: HashMap<&'static str, String> = HashMap::new();
+        for (kind, text) in pending {
+            if !buffers.contains_key(kind) {
+                kinds.push(kind);
+            }
+            buffers.entry(kind).or_default().push_str(&text);
+        }
+        for kind in kinds {
+            let text = buffers.remove(kind).unwrap_or_default();
+            self.out.send(&notification(
+                "session.delta",
+                json!({
+                    "sessionId": self.session_id,
+                    "step": self.step,
+                    "kind": kind,
+                    "text": text,
+                }),
+            ));
+        }
+    }
+}
+
+impl DeltaChannel for DeltaSink {
+    fn piece(&mut self, kind: &'static str, text: &str) {
+        // Accumulate for the interrupt path, whether or not deltas go out.
+        match kind {
+            "reasoning" => self.acc_reasoning.push_str(text),
+            "text" => self.acc_text.push_str(text),
+            // A tool name rides a delta but is not part of the accumulation.
+            _ => {}
+        }
+        if !self.enabled {
+            return;
+        }
+        self.pending.push((kind, text.to_string()));
+        // Coalesce: let the buffer go out when the window has passed (or on
+        // the first piece), so a burst is one notification, not one per piece.
+        let due = match self.last_flush {
+            Some(last) => last.elapsed() >= DELTA_COALESCE,
+            None => true,
+        };
+        if due {
+            self.send_pending();
+        }
+    }
+
+    fn set_step(&mut self, step: u64) {
+        self.step = step;
+        // The interrupt path reports the current step only.
+        self.acc_reasoning.clear();
+        self.acc_text.clear();
+    }
+
+    fn flush(&mut self) {
+        self.send_pending();
+    }
+
+    fn reset(&mut self) {
+        self.pending.clear();
+        self.acc_reasoning.clear();
+        self.acc_text.clear();
+        if self.enabled {
+            self.out.send(&notification(
+                "session.delta",
+                json!({
+                    "sessionId": self.session_id,
+                    "step": self.step,
+                    "kind": "reset",
+                }),
+            ));
+        }
+    }
+
+    fn accumulated(&self) -> (String, String) {
+        (self.acc_reasoning.clone(), self.acc_text.clone())
     }
 }
 
@@ -1037,9 +1291,38 @@ fn run_turn(
             .cloned()
             .unwrap_or_else(|| route.cwd.clone())
     };
+    // Piece 10 step 1: the session's interrupt flag. The worker clears it at
+    // the start of every turn, so an interrupt that lands while the session
+    // waits cannot abort its next prompt. The same flag stops the model call
+    // (LiveModel), kills a running tool (LocalTools), and ends the turn at
+    // the loop's boundaries (StopState).
+    let (session_flag, deltas_enabled) = {
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let flag = state
+            .interrupts
+            .entry(session_id.to_string())
+            .or_default()
+            .clone();
+        flag.store(false, Ordering::SeqCst);
+        (flag, state.deltas)
+    };
+    // The live-text channel of this turn. It is attached even with deltas off
+    // (a silent sink), so the interrupt path can still record the partial
+    // state; with deltas off it sends no `session.delta` and the wire stays
+    // byte-identical to before the piece.
+    let channel: Rc<RefCell<dyn DeltaChannel>> = Rc::new(RefCell::new(DeltaSink::new(
+        Arc::clone(output),
+        session_id.to_string(),
+        deltas_enabled,
+    )));
     let mut model = BoxedModel((config.model_factory)());
+    model.attach_deltas(DeltaAttachment {
+        interrupted: Arc::clone(&session_flag),
+        channel: Rc::clone(&channel),
+    });
     let mut tools = TimedTools::new(
-        LocalTools::with_approver(cwd, approver, true),
+        LocalTools::with_approver(cwd, approver, true)
+            .with_interrupt_flag(Arc::clone(&session_flag)),
         Arc::clone(interrupted),
     );
     // Compaction (piece 9): one compactor per prompt, priced by the
@@ -1047,7 +1330,11 @@ fn run_turn(
     // endpoint as the model.
     let mut compactor = Compactor::new(opening.len(), config.compact_at);
     let mut summarizer = LiveSummarizer::new(config.base_url.clone(), Arc::clone(interrupted));
-    let result = run_logged_compacting(
+    let mut stop = StopState {
+        interrupted: Arc::clone(&session_flag),
+        deltas: Rc::clone(&channel),
+    };
+    let result = run_logged_interruptible(
         &mut runtime.conversation,
         &mut model,
         &mut tools,
@@ -1057,6 +1344,7 @@ fn run_turn(
         &mut runtime.writer,
         &mut compactor,
         &mut summarizer,
+        &mut stop,
     );
     if let Err(error) = result {
         // The loop logged the step end and the turn end around it; the
@@ -1123,7 +1411,7 @@ impl Approver for JsonRpcApprover {
             .waiters
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(id.clone(), tx);
+            .insert(id.clone(), (self.session_id.clone(), tx));
         // dsh's ask shape: session, tool, the exact call, the audit reason.
         let reason = escalation_reason(ask.mode, ask.justification);
         self.out.send(&json!({

@@ -31,6 +31,7 @@ pub struct RequestHead {
 /// One tool call of an assistant message. On the wire:
 /// `{"id":...,"type":"function","function":{"name":...,"arguments":...}}`
 /// where `arguments` is a JSON string and `type` is always `"function"`.
+#[derive(Clone)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,

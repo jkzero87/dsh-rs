@@ -20,6 +20,12 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Map, Value};
 
+/// Piece 10 step 1: the live-text hook a streamed call feeds. It receives
+/// the piece kind (`"reasoning"`, `"text"` or `"tool"`) and the piece for
+/// text kinds, or the tool name once when a tool-call block opens. A type
+/// alias keeps the hook out of every signature's way.
+pub type DeltaHook = Box<dyn FnMut(&'static str, &str)>;
+
 /// A fully-parsed model turn, in dsh's shape.
 pub struct Turn {
     /// Content blocks in the order they first appeared in the stream.
@@ -109,6 +115,12 @@ pub struct StreamParser {
     stop_reason: Option<String>,
     /// (prompt_tokens, completion_tokens, cached_tokens) of the last usage chunk.
     usage: Option<(i64, i64, i64)>,
+    /// Piece 10 step 1: the live-text hook. When set, every non-empty text
+    /// piece is reported here as it is appended (`"reasoning"` / `"text"`),
+    /// and every tool call is reported once, when its block opens with a
+    /// non-empty name (`"tool"`). The hook never sees arguments. Default
+    /// None: without a hook the parser behaves exactly as before.
+    delta_hook: Option<DeltaHook>,
 }
 
 impl Default for StreamParser {
@@ -128,7 +140,15 @@ impl StreamParser {
             tool_positions: BTreeMap::new(),
             stop_reason: None,
             usage: None,
+            delta_hook: None,
         }
+    }
+
+    /// Piece 10 step 1: install the live-text hook. The hook is called with
+    /// the kind (`"reasoning"`, `"text"` or `"tool"`) and the piece for text
+    /// kinds, or the tool name once when a tool-call block opens.
+    pub fn set_delta_hook(&mut self, hook: DeltaHook) {
+        self.delta_hook = Some(hook);
     }
 
     /// Consume one piece of the stream body.
@@ -294,14 +314,18 @@ impl StreamParser {
                 }
             };
             text.push_str(piece);
-            return;
-        }
-        self.text_positions.insert(kind, self.blocks.len());
-        self.blocks.push(if kind == "reasoning" {
-            Block::Reasoning(piece.to_string())
         } else {
-            Block::Text(piece.to_string())
-        });
+            self.text_positions.insert(kind, self.blocks.len());
+            self.blocks.push(if kind == "reasoning" {
+                Block::Reasoning(piece.to_string())
+            } else {
+                Block::Text(piece.to_string())
+            });
+        }
+        // Piece 10 step 1: report the piece as it lands, in both branches.
+        if let Some(hook) = self.delta_hook.as_mut() {
+            hook(kind, piece);
+        }
     }
 
     /// Merge one tool-call delta. Id and name arrive with the first delta of
@@ -323,9 +347,16 @@ impl StreamParser {
             self.tool_positions.insert(index, self.blocks.len());
             self.blocks.push(Block::ToolCall {
                 id,
-                name,
+                name: name.clone(),
                 arguments: String::new(),
             });
+            // Piece 10 step 1: report the tool name once, when the block
+            // opens with a name; arguments are never streamed out.
+            if !name.is_empty() {
+                if let Some(hook) = self.delta_hook.as_mut() {
+                    hook("tool", &name);
+                }
+            }
         }
         if let Some(argument) = call
             .pointer("/function/arguments")

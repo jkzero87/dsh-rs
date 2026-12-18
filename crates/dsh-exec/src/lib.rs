@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Everything needed to run one command inside the sandbox.
@@ -151,6 +151,10 @@ pub struct ExecResult {
     pub stderr: Captured,
     /// True when the timeout fired and the scope was killed.
     pub timed_out: bool,
+    /// True when the interrupt flag fired and the scope was killed (piece 10
+    /// step 1): the command did not run to its timeout or completion. Always
+    /// false for [`run`], which takes no interrupt flag.
+    pub interrupted: bool,
 }
 
 /// The scope kill dsh uses: `systemctl --user kill --kill-who=all
@@ -350,6 +354,45 @@ pub fn unit_name() -> Result<String, String> {
     Ok(format!("dsh-rs-exec-{}-{nanos}", std::process::id()))
 }
 
+/// How often [`run_inner`] checks the interrupt flag while it waits for the
+/// command: the same 50 ms slice the live client uses, so an interrupt lands
+/// within one slice of a running tool.
+const POLL_SLICE: Duration = Duration::from_millis(50);
+
+/// Kill the scope and collect the final status, the shared timeout/interrupt
+/// path: SIGTERM and wait up to 3 s, then SIGKILL and wait up to 5 s, then
+/// SIGKILL the `systemd-run` process directly and `recv()` the status.
+fn kill_and_collect(
+    unit: &str,
+    pid: u32,
+    status_rx: &mpsc::Receiver<Result<ExitStatus, std::io::Error>>,
+) -> Result<ExitStatus, String> {
+    kill_scope(unit, "SIGTERM");
+    match status_rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(error)) => Err(format!("wait: {error}")),
+        Err(_) => {
+            kill_scope(unit, "SIGKILL");
+            match status_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(status)) => Ok(status),
+                Ok(Err(error)) => Err(format!("wait: {error}")),
+                Err(_) => {
+                    let pid_arg = pid.to_string();
+                    let _ = Command::new("kill")
+                        .args(["-KILL", pid_arg.as_str()])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    status_rx
+                        .recv()
+                        .map_err(|error| format!("wait: {error}"))?
+                        .map_err(|error| format!("wait: {error}"))
+                }
+            }
+        }
+    }
+}
+
 /// Run one command inside the sandbox and collect its outcome. `systemd-run`
 /// is spawned with `.env_clear()` plus exactly `spec.env` (which already
 /// contains XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS, so the user bus is
@@ -362,6 +405,22 @@ pub fn unit_name() -> Result<String, String> {
 /// SIGTERM and wait up to 3 s, then SIGKILL and wait up to 5 s, then SIGKILL
 /// the `systemd-run` process directly and `recv()` the status.
 pub fn run(spec: &ExecSpec) -> Result<ExecResult, String> {
+    run_inner(spec, None)
+}
+
+/// [`run`] with an interrupt flag (piece 10 step 1): while the command runs,
+/// the flag is polled in [`POLL_SLICE`] slices. When the flag is set, the
+/// scope is killed exactly like a timeout and the result comes back with
+/// [`ExecResult::interrupted`] set. Identical to [`run`] when the flag is
+/// never set.
+pub fn run_interruptible(
+    spec: &ExecSpec,
+    interrupted: &AtomicBool,
+) -> Result<ExecResult, String> {
+    run_inner(spec, Some(interrupted))
+}
+
+fn run_inner(spec: &ExecSpec, interrupted: Option<&AtomicBool>) -> Result<ExecResult, String> {
     let unit = unit_name()?;
     let argv = build_argv(spec, &unit);
     let mut child = Command::new(&argv[0])
@@ -392,37 +451,33 @@ pub fn run(spec: &ExecSpec) -> Result<ExecResult, String> {
         let _ = status_tx.send(child.wait());
     });
 
+    // Wait for the command, polling the interrupt flag in POLL_SLICE slices
+    // (piece 10 step 1). Whichever comes first wins: the command's status,
+    // the interrupt flag, or the wall-clock timeout. The interrupt and the
+    // timeout share the scope kill; a status that already arrived is always
+    // preferred, so a command that finishes as the flag is raised completes.
+    let start = Instant::now();
     let mut timed_out = false;
-    let status = match status_rx.recv_timeout(spec.timeout) {
-        Ok(Ok(status)) => status,
-        Ok(Err(error)) => return Err(format!("wait: {error}")),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            return Err("waiter thread ended without a status".to_string())
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
+    let mut was_interrupted = false;
+    let status = loop {
+        let elapsed = start.elapsed();
+        if elapsed >= spec.timeout {
             timed_out = true;
-            kill_scope(&unit, "SIGTERM");
-            match status_rx.recv_timeout(Duration::from_secs(3)) {
-                Ok(Ok(status)) => status,
-                Ok(Err(error)) => return Err(format!("wait: {error}")),
-                Err(_) => {
-                    kill_scope(&unit, "SIGKILL");
-                    match status_rx.recv_timeout(Duration::from_secs(5)) {
-                        Ok(Ok(status)) => status,
-                        Ok(Err(error)) => return Err(format!("wait: {error}")),
-                        Err(_) => {
-                            let pid_arg = pid.to_string();
-                            let _ = Command::new("kill")
-                                .args(["-KILL", pid_arg.as_str()])
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status();
-                            status_rx
-                                .recv()
-                                .map_err(|error| format!("wait: {error}"))?
-                                .map_err(|error| format!("wait: {error}"))?
-                        }
-                    }
+            break kill_and_collect(&unit, pid, &status_rx)?;
+        }
+        let wait = POLL_SLICE.min(spec.timeout - elapsed);
+        match status_rx.recv_timeout(wait) {
+            Ok(Ok(status)) => break status,
+            Ok(Err(error)) => return Err(format!("wait: {error}")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("waiter thread ended without a status".to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(flag) = interrupted
+                    && flag.load(Ordering::SeqCst)
+                {
+                    was_interrupted = true;
+                    break kill_and_collect(&unit, pid, &status_rx)?;
                 }
             }
         }
@@ -444,6 +499,7 @@ pub fn run(spec: &ExecSpec) -> Result<ExecResult, String> {
         stdout,
         stderr,
         timed_out,
+        interrupted: was_interrupted,
     })
 }
 
