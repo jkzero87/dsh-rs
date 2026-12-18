@@ -27,10 +27,11 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 use dsh_agent::agent_loop::{self, Stop};
+use dsh_agent::compaction::{Compactor, DEFAULT_COMPACT_AT};
 use dsh_agent::local_tools::LocalTools;
 use dsh_agent::live::{
-    self, LiveModel, TimedTools, DEFAULT_BASE_URL, DEFAULT_MAX_STEPS, MAX_COMPLETION_TOKENS,
-    MODEL,
+    self, LiveModel, LiveSummarizer, TimedTools, DEFAULT_BASE_URL, DEFAULT_MAX_STEPS,
+    MAX_COMPLETION_TOKENS, MODEL,
 };
 use dsh_agent::serve::{self, OutWriter, ServeConfig};
 use dsh_agent::session_log::{self, SessionWriter};
@@ -56,6 +57,8 @@ struct Args {
     max_steps: u32,
     base_url: String,
     sessions_dir: Option<PathBuf>,
+    /// The compaction trigger (piece 9): `--compact-at TOKENS`.
+    compact_at: u64,
     task: String,
 }
 
@@ -78,6 +81,7 @@ fn run_serve(args: &Args) -> Result<(), String> {
     let config = ServeConfig {
         base_url: args.base_url.clone(),
         max_steps: args.max_steps,
+        compact_at: args.compact_at,
         sessions_root: args.sessions_dir.clone(),
         model_factory: Arc::new(move || {
             Box::new(LiveModel::new(
@@ -152,19 +156,26 @@ fn run_exec(args: &Args) -> Result<(), String> {
         Rc::clone(&totals),
         Arc::clone(&interrupted),
     );
+    // Compaction (piece 9): one compactor per run, priced by the opening
+    // messages; the summarizer goes through the same endpoint as the model.
+    let mut compactor = Compactor::new(opening_user_messages.len(), args.compact_at);
+    let mut summarizer = LiveSummarizer::new(args.base_url.clone(), Arc::clone(&interrupted));
     let mut tools = TimedTools::with_state(
         LocalTools::new(cwd),
         Rc::clone(&shared),
         Rc::clone(&totals),
         interrupted,
     );
-    let outcome = agent_loop::run_logged(
+    let outcome = agent_loop::run_logged_compacting(
         &mut conversation,
         &mut model,
         &mut tools,
         args.max_steps,
+        1,
         &opening_user_messages,
         &mut log,
+        &mut compactor,
+        &mut summarizer,
     );
     // The log path goes to stderr at the end, also when the run failed.
     if let Some(path) = log.path() {
@@ -211,12 +222,14 @@ fn parse_args() -> Result<Args, String> {
         max_steps: DEFAULT_MAX_STEPS,
         base_url: DEFAULT_BASE_URL.to_string(),
         sessions_dir: None,
+        compact_at: DEFAULT_COMPACT_AT,
         task: String::new(),
     };
     let mut task_given = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--cwd" | "--effort" | "--max-steps" | "--base-url" | "--sessions-dir" => {
+            "--cwd" | "--effort" | "--max-steps" | "--base-url" | "--sessions-dir"
+            | "--compact-at" => {
                 let Some(value) = args.next() else {
                     return Err(format!("{arg} needs a value"));
                 };
@@ -227,6 +240,11 @@ fn parse_args() -> Result<Args, String> {
                         parsed.max_steps = value
                             .parse()
                             .map_err(|e| format!("--max-steps {value:?}: {e}"))?
+                    }
+                    "--compact-at" => {
+                        parsed.compact_at = value
+                            .parse()
+                            .map_err(|e| format!("--compact-at {value:?}: {e}"))?
                     }
                     "--sessions-dir" => parsed.sessions_dir = Some(PathBuf::from(value)),
                     _ => parsed.base_url = value,
@@ -252,8 +270,9 @@ fn parse_args() -> Result<Args, String> {
 
 fn usage() -> String {
     "usage: dsh-rs exec [--cwd DIR] [--effort low] [--max-steps 50] \
-     [--base-url http://127.0.0.1:8094/v1] [--sessions-dir DIR] \"TASK\"\n\
+     [--base-url http://127.0.0.1:8094/v1] [--sessions-dir DIR] \
+     [--compact-at 107520] \"TASK\"\n\
      \x20      dsh-rs serve [--base-url http://127.0.0.1:8094/v1] \
-     [--max-steps 50] [--sessions-dir DIR]"
+     [--max-steps 50] [--sessions-dir DIR] [--compact-at 107520]"
         .to_string()
 }

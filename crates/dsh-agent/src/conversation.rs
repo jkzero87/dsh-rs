@@ -9,6 +9,28 @@
 
 use crate::{Message, RequestHead, json_string};
 
+/// What one pushed message was, for the compaction range selection: the
+/// tail of a compacted conversation never starts mid tool-call/result
+/// group, so the kind tells the compactor which messages may anchor it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageKind {
+    User,
+    Assistant {
+        tool_calls: usize,
+    },
+    ToolResult,
+}
+
+/// The byte range and kind of one pushed message: `start` is the offset of
+/// the message's first byte (the comma before it stays outside), `end` the
+/// offset just past its last byte.
+#[derive(Debug, Clone, Copy)]
+pub struct MessageSpan {
+    pub start: usize,
+    pub end: usize,
+    pub kind: MessageKind,
+}
+
 /// The request text of one conversation, grown by appending.
 ///
 /// The text is the request itself: from "{" through the developer message,
@@ -23,9 +45,17 @@ pub struct Conversation {
     /// the head (through the developer message) plus every message pushed
     /// so far, and nothing else.
     messages_end: usize,
+    /// One span per pushed message, in push order (piece 9): the compactor
+    /// selects and splices whole messages by these offsets.
+    spans: Vec<MessageSpan>,
     /// Everything after the last message, from "]" to the final "}",
     /// built once in [`Conversation::new`].
     tail: String,
+    /// The tail's text up to and including `"max_completion_tokens":`, and
+    /// the text from `,"tools":` to the final "}" (piece 9): the summarization
+    /// request reuses the same tail with a different token cap.
+    tail_prefix: String,
+    tail_suffix: String,
 }
 
 impl Conversation {
@@ -45,24 +75,31 @@ impl Conversation {
         text.push('}');
         let messages_end = text.len();
 
-        let mut tail = String::new();
-        tail.push(']');
-        tail.push_str(",\"stream\":true");
-        tail.push_str(",\"stream_options\":{\"include_usage\":true}");
-        tail.push_str(",\"store\":false");
-        tail.push_str(",\"max_completion_tokens\":");
-        tail.push_str(&head.max_completion_tokens.to_string());
-        tail.push_str(",\"tools\":");
+        let mut tail_prefix = String::new();
+        tail_prefix.push(']');
+        tail_prefix.push_str(",\"stream\":true");
+        tail_prefix.push_str(",\"stream_options\":{\"include_usage\":true}");
+        tail_prefix.push_str(",\"store\":false");
+        tail_prefix.push_str(",\"max_completion_tokens\":");
+        let mut tail_suffix = String::new();
+        tail_suffix.push_str(",\"tools\":");
         // Inserted as raw JSON; never re-serialized.
-        tail.push_str(tools);
-        tail.push_str(",\"reasoning_effort\":");
-        tail.push_str(&json_string(&head.reasoning_effort));
-        tail.push('}');
+        tail_suffix.push_str(tools);
+        tail_suffix.push_str(",\"reasoning_effort\":");
+        tail_suffix.push_str(&json_string(&head.reasoning_effort));
+        tail_suffix.push('}');
+        let tail = format!(
+            "{tail_prefix}{}{tail_suffix}",
+            head.max_completion_tokens
+        );
 
         Conversation {
             text,
             messages_end,
+            spans: Vec::new(),
             tail,
+            tail_prefix,
+            tail_suffix,
         }
     }
 
@@ -73,8 +110,15 @@ impl Conversation {
     pub fn push(&mut self, message: &Message) {
         self.text.truncate(self.messages_end);
         self.text.push(',');
+        let start = self.text.len();
         write_message(&mut self.text, message);
-        self.messages_end = self.text.len();
+        let end = self.text.len();
+        self.messages_end = end;
+        self.spans.push(MessageSpan {
+            start,
+            end,
+            kind: kind_of(message),
+        });
     }
 
     /// The full request text: truncates to the messages offset, appends the
@@ -90,11 +134,115 @@ impl Conversation {
         let Conversation {
             mut text,
             messages_end,
+            spans: _,
             tail,
+            tail_prefix: _,
+            tail_suffix: _,
         } = self;
         text.truncate(messages_end);
         text.push_str(&tail);
         text
+    }
+
+    /// The offset where the messages end (piece 9): the compaction estimator
+    /// prices what was pushed since the last request by this offset's growth.
+    pub fn messages_end(&self) -> usize {
+        self.messages_end
+    }
+
+    /// One span per pushed message, in push order (piece 9).
+    pub fn message_spans(&self) -> &[MessageSpan] {
+        &self.spans
+    }
+
+    /// The summarization request of one compaction (piece 9): the exact
+    /// bytes of the conversation up to the end of the compacted range
+    /// (`end_offset`), then the instruction as the final user message, then
+    /// the same tail with `max_completion_tokens` — the same tools and
+    /// effort, so the call is a genuine prefix of the last routed request
+    /// and the provider's KV cache is reused (dsh's summarizer.ts).
+    pub fn summary_request(
+        &self,
+        end_offset: usize,
+        max_completion_tokens: u32,
+        instruction: &str,
+    ) -> String {
+        let mut out = String::with_capacity(end_offset + instruction.len() + 1_024);
+        out.push_str(&self.text[..end_offset]);
+        out.push(',');
+        out.push_str("{\"role\":\"user\",\"content\":");
+        out.push_str(&json_string(instruction));
+        out.push('}');
+        out.push_str(&self.tail_with(max_completion_tokens));
+        out
+    }
+
+    /// The tail with a different `max_completion_tokens` (piece 9).
+    pub fn tail_with(&self, max_completion_tokens: u32) -> String {
+        format!(
+            "{tail_prefix}{max_completion_tokens}{tail_suffix}",
+            tail_prefix = self.tail_prefix,
+            tail_suffix = self.tail_suffix,
+        )
+    }
+
+    /// Replaces the byte range `[start_offset, end_offset)` — whole messages,
+    /// from the first byte of one to the last byte of another — with
+    /// `message`, spliced in place (piece 9): the comma before the range
+    /// stays, everything after the range keeps its bytes, and the kept
+    /// messages are never re-serialized.
+    pub fn splice(&mut self, start_offset: usize, end_offset: usize, message: &Message) {
+        let mut checkpoint = String::new();
+        write_message(&mut checkpoint, message);
+        let old_end = self.messages_end;
+        self.text.replace_range(start_offset..end_offset, &checkpoint);
+        let delta = checkpoint.len() as isize - (end_offset - start_offset) as isize;
+        self.messages_end = (old_end as isize + delta) as usize;
+        // Fix the spans: the ones entirely before the range stay, the range
+        // is replaced by the checkpoint, and the ones after it shift by the
+        // size change. The range covers whole messages, so no span straddles
+        // a boundary.
+        let old_spans = std::mem::take(&mut self.spans);
+        let mut spans = Vec::with_capacity(old_spans.len());
+        let mut inserted = false;
+        for span in old_spans {
+            if span.end <= start_offset {
+                spans.push(span);
+            } else if span.start >= end_offset {
+                if !inserted {
+                    spans.push(MessageSpan {
+                        start: start_offset,
+                        end: start_offset + checkpoint.len(),
+                        kind: kind_of(message),
+                    });
+                    inserted = true;
+                }
+                spans.push(MessageSpan {
+                    start: (span.start as isize + delta) as usize,
+                    end: (span.end as isize + delta) as usize,
+                    kind: span.kind,
+                });
+            }
+        }
+        if !inserted {
+            spans.push(MessageSpan {
+                start: start_offset,
+                end: start_offset + checkpoint.len(),
+                kind: kind_of(message),
+            });
+        }
+        self.spans = spans;
+    }
+}
+
+/// What a message was, for the compaction range selection.
+fn kind_of(message: &Message) -> MessageKind {
+    match message {
+        Message::User(_) => MessageKind::User,
+        Message::Assistant { tool_calls, .. } => MessageKind::Assistant {
+            tool_calls: tool_calls.len(),
+        },
+        Message::ToolResult { .. } => MessageKind::ToolResult,
     }
 }
 

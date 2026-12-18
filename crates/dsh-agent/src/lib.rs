@@ -11,6 +11,7 @@
 pub mod agent_loop;
 pub mod approval;
 pub mod bash_output;
+pub mod compaction;
 pub mod conversation;
 pub mod escalation;
 pub mod instructions;

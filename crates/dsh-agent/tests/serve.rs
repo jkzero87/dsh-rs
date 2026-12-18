@@ -335,6 +335,7 @@ fn spawn_server(script: Vec<Turn>, sessions_root: PathBuf) -> Server {
     let config = ServeConfig {
         base_url: "http://127.0.0.1:8094/v1".to_string(),
         max_steps: 50,
+        compact_at: dsh_agent::compaction::DEFAULT_COMPACT_AT,
         sessions_root: Some(sessions_root),
         model_factory: Arc::new(move || {
             Box::new(ScriptModel {

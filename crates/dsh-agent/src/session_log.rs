@@ -50,9 +50,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dsh_protocol::{
-    ApprovalAskedData, ApprovalDecidedData, AssistantMessageData, Event, EventData, Extra, Record,
-    SessionHeader, SessionRecordType, Skeleton, StepEndData, StepStartData, ToolCallData,
-    ToolResultData, TurnEndData, TurnEndReason, TurnStartData, Usage, UserMessageData, to_line,
+    ApprovalAskedData, ApprovalDecidedData, AssistantMessageData, CompactionEndData,
+    CompactionStartData, CompactionSummaryData, Event, EventData, Extra, Record, SessionHeader,
+    SessionRecordType, Skeleton, StepEndData, StepStartData, ToolCallData, ToolResultData,
+    TurnEndData, TurnEndReason, TurnStartData, Usage, UserMessageData, to_line,
 };
 use serde_json::{Value, json};
 
@@ -521,6 +522,108 @@ impl SessionLog for SessionWriter {
             keys: keys.clone(),
         };
         self.event("approval/decided", EventData::ApprovalDecided(data), keys);
+    }
+
+    fn compaction_start(&mut self, turn: u64, compaction_id: &str) {
+        // dsh's shape: { compactionId, turn } (region.ts's transaction start;
+        // no sourceCommandId — dsh-rs has no source command).
+        let data = CompactionStartData {
+            compaction_id: compaction_id.to_string(),
+            source_command_id: None,
+            turn: Some(turn),
+            extra: Extra::new(),
+            keys: vec!["compactionId".into(), "turn".into()],
+        };
+        self.event(
+            "compaction/start",
+            EventData::CompactionStart(data),
+            vec!["compactionId".into(), "turn".into()],
+        );
+    }
+
+    fn compaction_summary(
+        &mut self,
+        compaction_id: &str,
+        summary: &str,
+        shadowed_first: u64,
+        shadowed_last: u64,
+        shadowed_token_count: u64,
+        max_tokens: u64,
+        usage: &Value,
+    ) {
+        // dsh records the summary as text blocks; dsh-rs produces one text
+        // block per checkpoint. `rawOutput`, `llmStreamCall`, `provider`,
+        // `model` and `diagnostics` are omitted: dsh-rs has no source for
+        // them. `shadowedRange`/`shadowedSeqs` carry the conversation's
+        // message indices (dsh carries session seqs).
+        let mut extra = Extra::new();
+        extra.insert(
+            "summary".to_string(),
+            json!([{"type": "text", "text": summary}]),
+        );
+        let keys: Vec<String> = [
+            "compactionId",
+            "summary",
+            "shadowedRange",
+            "shadowedSeqs",
+            "shadowedTokenCount",
+            "maxTokens",
+            "usage",
+        ]
+        .iter()
+        .map(|k| k.to_string())
+        .collect();
+        let data = CompactionSummaryData {
+            compaction_id: compaction_id.to_string(),
+            source_command_id: None,
+            shadowed_range: json!({"start": shadowed_first, "end": shadowed_last}),
+            shadowed_seqs: json!((shadowed_first..=shadowed_last).collect::<Vec<u64>>()),
+            shadowed_token_count,
+            max_tokens,
+            usage: usage_of(usage),
+            extra,
+            keys: keys.clone(),
+        };
+        self.event(
+            "compaction/summary",
+            EventData::CompactionSummary(data),
+            keys,
+        );
+    }
+
+    fn compaction_end(&mut self, turn: u64, compaction_id: &str) {
+        let data = CompactionEndData {
+            compaction_id: compaction_id.to_string(),
+            source_command_id: None,
+            turn: Some(turn),
+            extra: Extra::new(),
+            keys: vec!["compactionId".into(), "turn".into()],
+        };
+        self.event(
+            "compaction/end",
+            EventData::CompactionEnd(data),
+            vec!["compactionId".into(), "turn".into()],
+        );
+    }
+
+    fn compaction_end_error(&mut self, turn: u64, compaction_id: &str, error: &str) {
+        // A transaction whose every summary was rejected closes with dsh's
+        // `compaction/end` carrying an `error` (region.ts closes the
+        // transaction with the failure).
+        let mut extra = Extra::new();
+        extra.insert("error".to_string(), json!(error));
+        let data = CompactionEndData {
+            compaction_id: compaction_id.to_string(),
+            source_command_id: None,
+            turn: Some(turn),
+            extra,
+            keys: vec!["compactionId".into(), "turn".into(), "error".into()],
+        };
+        self.event(
+            "compaction/end",
+            EventData::CompactionEnd(data),
+            vec!["compactionId".into(), "turn".into(), "error".into()],
+        );
     }
 
     fn step_end(&mut self, turn: u64, step: u64) {

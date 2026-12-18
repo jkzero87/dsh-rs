@@ -20,6 +20,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use dsh_llm::Turn;
 
 use crate::agent_loop::{Model, ToolOutcome, Tools};
+use crate::compaction::Summarizer;
 use crate::conversation::Conversation;
 use crate::escalation;
 use crate::instructions;
@@ -117,7 +118,7 @@ impl Model for LiveModel {
         self.current += 1;
         *self.shared.borrow_mut() = StepState::default();
         let (turn, stats) =
-            dsh_llm::client::call(request.as_bytes(), &self.base_url).map_err(|e| e.message)?;
+            dsh_llm::client::call(request.as_bytes(), &self.base_url).map_err(client_error)?;
         self.shared.borrow_mut().model_ms = stats.total_ms;
         {
             let mut t = self.totals.borrow_mut();
@@ -126,6 +127,54 @@ impl Model for LiveModel {
                 + usage_field(&turn.usage, "cacheReadTokens");
             t.completion_tokens += usage_field(&turn.usage, "outputTokens");
         }
+        Ok(turn)
+    }
+}
+
+/// The client's failure as the loop's error text (piece 9): the message,
+/// plus the server's excerpt when there is one. A length rejection names the
+/// context window in the body, not the status line, so the excerpt is what
+/// the loop's rejection check reads.
+fn client_error(failure: dsh_llm::client::Failure) -> String {
+    if failure.excerpt.is_empty() {
+        failure.message
+    } else {
+        format!("{}: {}", failure.message, failure.excerpt)
+    }
+}
+
+/// The summarization side of the loop (piece 9): one Basalt call per
+/// compaction, through the same client as [`LiveModel`]. It logs the
+/// summarizing seconds and the summary request's usage on stderr — the
+/// numbers the live check reports.
+pub struct LiveSummarizer {
+    base_url: String,
+    /// Set when the client's stdin closed: the next call never starts.
+    interrupted: Arc<AtomicBool>,
+}
+
+impl LiveSummarizer {
+    pub fn new(base_url: String, interrupted: Arc<AtomicBool>) -> Self {
+        LiveSummarizer { base_url, interrupted }
+    }
+}
+
+impl Summarizer for LiveSummarizer {
+    fn summarize(&mut self, request: &str) -> Result<Turn, String> {
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Err("stdin closed: stopped before the summarization call".to_string());
+        }
+        let started = Instant::now();
+        let (turn, _stats) =
+            dsh_llm::client::call(request.as_bytes(), &self.base_url).map_err(client_error)?;
+        let elapsed = started.elapsed().as_secs_f64();
+        let prompt = usage_field(&turn.usage, "inputTokens")
+            + usage_field(&turn.usage, "cacheReadTokens");
+        let cached = usage_field(&turn.usage, "cacheReadTokens");
+        let completion = usage_field(&turn.usage, "outputTokens");
+        eprintln!(
+            "compaction: summary in {elapsed:.1}s prompt_tokens={prompt} cache_read_tokens={cached} completion_tokens={completion}",
+        );
         Ok(turn)
     }
 }

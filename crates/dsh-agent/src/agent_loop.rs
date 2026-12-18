@@ -13,8 +13,10 @@
 //! text unchanged; both are equal in this recording.
 
 use dsh_llm::{Block, Turn};
+use serde_json::Value;
 
 use crate::conversation::Conversation;
+use crate::compaction::{self, Compactor, Summarizer};
 use crate::{Message, ToolCall};
 
 /// The model side of the loop: one call produces one turn from a request.
@@ -137,6 +139,26 @@ pub trait SessionLog {
     /// between the call's `tool/call` and `tool/result`.
     fn approval_asked(&mut self, record: &ApprovalRecord);
     fn approval_decided(&mut self, record: &ApprovalRecord);
+    /// The compaction transaction (piece 9): `compaction/start` before the
+    /// summarization call, `compaction/summary` with the checkpoint that
+    /// landed, and `compaction/end` closing the transaction — at the points
+    /// dsh records them (region.ts's transaction). A transaction whose every
+    /// summary was rejected closes with [`SessionLog::compaction_end_error`],
+    /// dsh's `compaction/end` with an `error`.
+    fn compaction_start(&mut self, turn: u64, compaction_id: &str);
+    #[allow(clippy::too_many_arguments)]
+    fn compaction_summary(
+        &mut self,
+        compaction_id: &str,
+        summary: &str,
+        shadowed_first: u64,
+        shadowed_last: u64,
+        shadowed_token_count: u64,
+        max_tokens: u64,
+        usage: &Value,
+    );
+    fn compaction_end(&mut self, turn: u64, compaction_id: &str);
+    fn compaction_end_error(&mut self, turn: u64, compaction_id: &str, error: &str);
     fn step_end(&mut self, turn: u64, step: u64);
     fn turn_end(&mut self, turn: u64, end: TurnEnd);
 }
@@ -241,6 +263,62 @@ pub fn run_logged_from(
     opening_user_messages: &[String],
     log: &mut impl SessionLog,
 ) -> Result<Outcome, String> {
+    run_logged_inner(
+        conversation,
+        model,
+        tools,
+        max_steps,
+        start_turn,
+        opening_user_messages,
+        log,
+        None,
+    )
+}
+
+/// The loop with compaction (piece 9): same steps and same outcome as
+/// [`run_logged_from`], plus a [`Compactor`] checked before every model call
+/// and a server length-rejection path that compacts once and retries once.
+///
+/// The compactor prices the conversation's opening message count (the
+/// messages dsh protects from compaction); it is the caller's job to pass
+/// the same count it used to build the conversation. Without a compactor
+/// the loop behaves exactly as before: the requests are byte-identical and
+/// no compaction event is logged.
+#[allow(clippy::too_many_arguments)]
+pub fn run_logged_compacting(
+    conversation: &mut Conversation,
+    model: &mut impl Model,
+    tools: &mut impl Tools,
+    max_steps: u32,
+    start_turn: u64,
+    opening_user_messages: &[String],
+    log: &mut impl SessionLog,
+    compactor: &mut Compactor,
+    summarizer: &mut impl Summarizer,
+) -> Result<Outcome, String> {
+    run_logged_inner(
+        conversation,
+        model,
+        tools,
+        max_steps,
+        start_turn,
+        opening_user_messages,
+        log,
+        Some((compactor, summarizer as &mut dyn Summarizer)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_logged_inner(
+    conversation: &mut Conversation,
+    model: &mut impl Model,
+    tools: &mut impl Tools,
+    max_steps: u32,
+    start_turn: u64,
+    opening_user_messages: &[String],
+    log: &mut impl SessionLog,
+    mut compaction: Option<(&mut Compactor, &mut dyn Summarizer)>,
+) -> Result<Outcome, String> {
     // The text of the last reply that carried tool calls, for a StepLimit
     // outcome; a reply that ends the loop returns its text directly.
     let mut last_text = String::new();
@@ -257,8 +335,42 @@ pub fn run_logged_from(
             }
             log.request_header();
         }
+        // The pre-call compaction check (piece 9, requirement 5): once an
+        // estimate exists, compact when the next request is estimated above
+        // the trigger. A failed transaction continues the run when the next
+        // request still fits the window; an over-window one ends the turn
+        // with a clear error.
+        if let Some((compactor, summarizer)) = compaction.as_mut()
+            && let Err(error) = compactor.before_call(conversation, *summarizer, log, turn)
+        {
+            log.step_end(turn, step);
+            log.turn_end(turn, TurnEnd::Error(error.clone()));
+            return Err(error);
+        }
+        let mut request_messages_end = conversation.messages_end();
         let request = conversation.request();
-        let reply = match model.turn(request) {
+        let mut request_bytes = request.len();
+        let mut reply = model.turn(request);
+        // Requirement 7: the server rejected the request for length — compact
+        // once and retry once. Without a compactor, or when the conversation
+        // cannot shrink, the server's error ends the turn as before.
+        if let Err(error) = &reply
+            && let Some((compactor, summarizer)) = compaction.as_mut()
+            && compaction::is_length_rejection(error)
+        {
+            let compacted = compactor.compact_after_rejection(conversation, *summarizer, log, turn);
+            reply = if compacted {
+                request_messages_end = conversation.messages_end();
+                let request = conversation.request();
+                request_bytes = request.len();
+                model.turn(request)
+            } else {
+                Err(format!(
+                    "the server rejected the request for length, and compaction could not shrink it: {error}"
+                ))
+            };
+        }
+        let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 // dsh closes the failed step (its finally) and ends the
@@ -268,6 +380,11 @@ pub fn run_logged_from(
                 return Err(error);
             }
         };
+        // The estimate basis for the next call (piece 9): this response's
+        // usage prices the bytes pushed since the request that asked it.
+        if let Some((compactor, _)) = compaction.as_mut() {
+            compactor.on_response(request_bytes, request_messages_end, &reply.usage);
+        }
         log.assistant_message(turn, step, &reply);
         // Split the reply by moving the strings out of the blocks, without
         // cloning: the parser produces at most one text and one reasoning
@@ -382,6 +499,20 @@ impl SessionLog for SilentLog {
     }
     fn approval_asked(&mut self, _record: &ApprovalRecord) {}
     fn approval_decided(&mut self, _record: &ApprovalRecord) {}
+    fn compaction_start(&mut self, _turn: u64, _compaction_id: &str) {}
+    fn compaction_summary(
+        &mut self,
+        _compaction_id: &str,
+        _summary: &str,
+        _shadowed_first: u64,
+        _shadowed_last: u64,
+        _shadowed_token_count: u64,
+        _max_tokens: u64,
+        _usage: &Value,
+    ) {
+    }
+    fn compaction_end(&mut self, _turn: u64, _compaction_id: &str) {}
+    fn compaction_end_error(&mut self, _turn: u64, _compaction_id: &str, _error: &str) {}
     fn step_end(&mut self, _turn: u64, _step: u64) {}
     fn turn_end(&mut self, _turn: u64, _end: TurnEnd) {}
 }

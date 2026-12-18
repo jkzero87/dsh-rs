@@ -1395,3 +1395,74 @@ under 2%, smooth scrolling, survives screen lock, Wayland mode). Chosen for
 piece 10: GPUI + GPUI Kit. Fallback if a later finding invalidates this:
 Tauri. Cleanup verified: window closed, scratch/gpui-test deleted, no
 example-markdown process left.
+
+## Piece 9 — Compaction (2026-12-18)
+
+`crates/dsh-agent/src/compaction.rs` is the whole piece: one module, no
+tokenizer. The estimate of the next request is
+`basis.prompt_tokens + basis.completion_tokens + pushed * ratio`, where the
+basis is the last response's usage and `ratio = prompt_tokens / request_bytes`
+priced by that response's request — bytes per token from the live server, not
+a word count. `Compactor::new(opening_message_count, compact_at)` protects the
+opening messages (the three the caller used to build the conversation) from
+every range; `DEFAULT_COMPACT_AT` is dsh's `107520`
+(`CONTEXT_WINDOW 131072 − OUTPUT_RESERVE 2048 − SAFETY_MARGIN 21504`).
+
+`before_call` compacts once the estimate crosses the trigger. `select_range`
+keeps a tail worth 17% of the trigger (`TAIL_RATIO`), walking from the end and
+balancing at tool-call boundaries so no assistant message is split from its
+results; the checkpoint replaces the range only when it is not larger than the
+range it shadows. The summary request is the exact bytes of the triggering
+request up to the end of the range, dsh's instruction
+("You are performing a CONTEXT CHECKPOINT COMPACTION…") as the final user
+message, then the same tail with the summary's token cap (`SUMMARY_MAX_TOKENS
+8192`). Up to `COMPACTION_RETRIES 2 + 1` attempts; a range that cannot shrink
+or summaries that stay empty close the transaction as a failure. The landed
+checkpoint is dsh's text: the preamble plus
+`<compacted-summary>…</compacted-summary>`.
+
+The loop (`agent_loop::run_logged_compacting`) checks before every call; a
+failed transaction continues the run while the next request is estimated at or
+below the 131072 window and ends the turn with a clear error above it. A
+server length-rejection compacts once and retries once, then stops. The
+session log carries dsh's transaction: `compaction/start`,
+`compaction/summary` (with the summary request's usage), `compaction/end`, or
+`compaction/end` with an `error`. `live.rs` adds `LiveSummarizer` (same
+endpoint as the model), three stderr lines per compaction (estimate above the
+trigger, summary time with usage, checkpoint spliced with estimate before →
+after), and `serve`/`bin` take `--compact-at TOKENS`.
+
+Tests: `tests/compaction.rs`, 5 tests, all passing — byte-identical requests
+below the trigger; one checkpoint between the untouched opening and tail above
+it (opening and tail byte-identical, valid JSON, every tool result keeps its
+call); the summary request a prefix of the previous request plus the
+instruction; a second compaction still leaving one checkpoint; bad summaries
+retried, the run continuing while it fits and stopping only on an unfittable
+request (the window-sandwiching phase prices an 80k prompt with uneven groups,
+because the basis re-prices at every response). The estimate and the tail
+budget both scale with the basis ratio, so the test measures the real request
+lengths instead of assuming them. Full suite: 66 passed, 3 ignored;
+`cargo clippy -p dsh-agent --all-targets -- -D warnings` clean.
+
+Live check, same read-only task twice (read every .rs under
+crates/dsh-agent/src, table of file/lines/longest function plus the total;
+Basalt on 127.0.0.1:8094). Run A, default trigger 107520: 17 steps, 231.0 s
+wall, 1 compaction (estimate 123628 → 29631; real prompt 100775 → 26028),
+summary 30.9 s, summary request prompt 100920 with 100771 cached; totals
+427802 prompt / 30043 completion tokens. Run B, `--compact-at 45000`: 17
+steps, 164.5 s wall, 3 compactions — 47264 → 20611 (real 32258 → 21344,
+summary 19.0 s, 32254 cached), 49867 → 34314 (real 42723 → 33808, 10.1 s,
+21340 cached), 49776 → 21937 (real 33808 → 21594, 23.1 s, 33804 cached);
+totals 278733 prompt / 11460 completion. The default trigger fires on this
+task too, so no side needed a rerun.
+
+Correctness: both runs produced the same 14-row table. `wc -l` on the same 14
+files (13 in src plus bin/dsh-rs.rs) totals 7187; the agent's 7188 differs by
+one row only: escalation.rs, where wc says 118 and the reader says 119 — the
+file ends in `}` with no trailing newline, so wc counts one line fewer. The
+other 13 rows match wc exactly. Longest-function spans were verified at their
+endpoints (the claimed `fn` line and closing brace line) and against each
+file's largest gap between function headers; the claimed longest function per
+file is consistent with all three checks. In both agent runs the bash tool
+failed with a scope-bus connection error, so the agent worked through read and
+glob; that is an environment fact, not a compaction one.

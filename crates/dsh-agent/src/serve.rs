@@ -60,11 +60,12 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-use crate::agent_loop::{Model, run_logged_from};
+use crate::agent_loop::{Model, run_logged_compacting};
 use crate::approval::{Approver, DenyAllApprover, EscalationAsk};
+use crate::compaction::Compactor;
 use crate::conversation::Conversation;
 use crate::escalation::escalation_reason;
-use crate::live::{self, TimedTools};
+use crate::live::{self, LiveSummarizer, TimedTools};
 use crate::local_tools::LocalTools;
 use crate::session_log::{SessionWriter, WriterOptions};
 use crate::{Message, RequestHead};
@@ -169,6 +170,11 @@ struct PromptItem {
 pub struct ServeConfig {
     pub base_url: String,
     pub max_steps: u32,
+    /// The compaction trigger (piece 9): compact before a model call whose
+    /// next request is estimated above this many tokens. `exec` and the
+    /// binary set it from `--compact-at`; the default is the preset's
+    /// threshold ([`crate::compaction::DEFAULT_COMPACT_AT`]).
+    pub compact_at: u64,
     /// The session root; `None` selects `~/.local/share/dsh-rs/sessions`.
     pub sessions_root: Option<PathBuf>,
     /// One model per prompt (the live binary closes over the base URL).
@@ -1036,7 +1042,12 @@ fn run_turn(
         LocalTools::with_approver(cwd, approver, true),
         Arc::clone(interrupted),
     );
-    let result = run_logged_from(
+    // Compaction (piece 9): one compactor per prompt, priced by the
+    // conversation's opening messages; the summarizer goes through the same
+    // endpoint as the model.
+    let mut compactor = Compactor::new(opening.len(), config.compact_at);
+    let mut summarizer = LiveSummarizer::new(config.base_url.clone(), Arc::clone(interrupted));
+    let result = run_logged_compacting(
         &mut runtime.conversation,
         &mut model,
         &mut tools,
@@ -1044,6 +1055,8 @@ fn run_turn(
         turn,
         opening,
         &mut runtime.writer,
+        &mut compactor,
+        &mut summarizer,
     );
     if let Err(error) = result {
         // The loop logged the step end and the turn end around it; the
