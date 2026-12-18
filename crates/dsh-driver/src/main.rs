@@ -72,6 +72,20 @@ fn patch_text(base_url: &str) -> String {
     )
 }
 
+/// PATCH with `base_url` rewritten plus one row appended: an
+/// `@deepseek-ai/dsh-agent-preset` declaration for the main agent's preset
+/// (`id: main`) whose `toolFilter.allow` keeps only the comma-separated
+/// `tools` names. Same YAML style as the existing PATCH rows.
+fn patch_text_with_tools(base_url: &str, tools: &str) -> String {
+    let names: Vec<&str> = tools.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let allow = names.join(", ");
+    format!(
+        "{}- insert:\n    - id: agent-preset-main\n      name: '@deepseek-ai/dsh-agent-preset'\n      config:\n        id: main\n        plugins: []\n        toolFilter:\n          allow: [ {} ]\n",
+        patch_text(base_url),
+        allow
+    )
+}
+
 fn main() {
     std::process::exit(run());
 }
@@ -203,6 +217,7 @@ struct Args {
     home: PathBuf,
     timeout: i64,
     base_url: String,
+    tools: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -214,6 +229,7 @@ fn parse_args() -> Result<Args, String> {
         home: repo.join("scratch").join("sdk-home"),
         timeout: 600,
         base_url: "http://127.0.0.1:8094/v1".to_string(),
+        tools: None,
     };
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mut i = 0;
@@ -244,6 +260,12 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| format!("argument --timeout: invalid int value: '{value}'"))?;
             }
             "--base-url" => args.base_url = value,
+            "--tools" => {
+                if value.trim().is_empty() {
+                    return Err("argument --tools: expected a non-empty comma-separated tool list".to_string());
+                }
+                args.tools = Some(value);
+            }
             other => return Err(format!("unrecognized arguments: {other}")),
         }
         i += 1;
@@ -569,7 +591,11 @@ fn run() -> i32 {
         return 1;
     }
     let patch_path = args.home.join("probe-basalt.patch.yml");
-    if let Err(e) = std::fs::write(&patch_path, patch_text(&args.base_url)) {
+    let patch = match &args.tools {
+        Some(tools) => patch_text_with_tools(&args.base_url, tools),
+        None => patch_text(&args.base_url),
+    };
+    if let Err(e) = std::fs::write(&patch_path, &patch) {
         eprintln!("ERROR: cannot write {}: {e}", patch_path.display());
         return 1;
     }
@@ -779,5 +805,23 @@ mod tests {
         let custom = super::patch_text("http://127.0.0.1:8095/v1");
         assert!(custom.contains("        baseURL: http://127.0.0.1:8095/v1\n"));
         assert_eq!(custom.matches("baseURL:").count(), 1);
+    }
+
+    #[test]
+    fn patch_with_tools_adds_tool_filter() {
+        let out = super::patch_text_with_tools("http://127.0.0.1:8095/v1", "read,edit,grep,glob,bash");
+        // The base rewrite is kept.
+        assert!(out.contains("        baseURL: http://127.0.0.1:8095/v1\n"), "{out}");
+        // One preset row is added, in the same style as the existing PATCH rows.
+        assert!(out.ends_with(
+            "- insert:\n    - id: agent-preset-main\n      name: '@deepseek-ai/dsh-agent-preset'\n      config:\n        id: main\n        plugins: []\n        toolFilter:\n          allow: [ read, edit, grep, glob, bash ]\n"
+        ), "{out}");
+        // Without tools the PATCH stays byte-identical: the tools patch is the
+        // default patch plus exactly the added row.
+        let base = super::patch_text("http://127.0.0.1:8095/v1");
+        assert!(!base.contains("toolFilter"), "{base}");
+        assert!(out.starts_with(&base), "{out}");
+        assert_eq!(out.strip_prefix(&base).unwrap(),
+            "- insert:\n    - id: agent-preset-main\n      name: '@deepseek-ai/dsh-agent-preset'\n      config:\n        id: main\n        plugins: []\n        toolFilter:\n          allow: [ read, edit, grep, glob, bash ]\n");
     }
 }
