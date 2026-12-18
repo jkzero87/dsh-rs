@@ -745,7 +745,10 @@ Findings:
 - 85% of the remaining time is launch: systemd scope + bwrap sandbox + dsh's launch preparation.
   It is the fixed price of running each command isolated, not something a Rust port of a small piece removes.
 - The systemd scope poll (linux-scope.ts, 50 ms interval) is not on the critical path: teardown is 11.6 ms.
-- Against the model: consecutive tool calls were ~5 s apart, so 75 ms is ~1.5% of a step.
+- Against the model (dsh session 66f136b9: 14 steps, 13.2 s active): model 11.1 s (84%), tools 1.5 s (12%).
+  A short step averages ~0.8 s, so a 75 ms call is ~9% of it. (An earlier draft said ~5 s and 1.5%:
+  that gap included a wait for a permission approval, not model time.)
 
 Decision: stop optimizing per-call spawn cost. The runner change (251 -> ~75 ms) was the large win;
-the rest is sandbox isolation cost and small next to model time.
+the rest is sandbox isolation cost, 12-15% of active time against 82-84% for the model. Removing it would
+need a different design (one long-lived sandboxed shell reused across calls), not a faster piece.
