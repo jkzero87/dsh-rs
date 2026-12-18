@@ -118,8 +118,8 @@ pub fn envp_order(env: &[(String, String)]) -> Vec<usize> {
     }
     indexed.sort_by_key(|(idx, _)| *idx);
     let mut order: Vec<usize> = indexed.into_iter().map(|(_, i)| i).collect();
-    for i in 0..env.len() {
-        if !is_index[i] {
+    for (i, is_it) in is_index.iter().enumerate() {
+        if !*is_it {
             order.push(i);
         }
     }

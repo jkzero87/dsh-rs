@@ -288,10 +288,8 @@ fn process_file(path: &Path, bad_lines: &AtomicU64) -> Option<Stats> {
                 if let Some(cwd) = obj.get("cwd").and_then(|v| v.as_str()) {
                     st.cwd = Some(cwd.to_string());
                 }
-                if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
-                    if !id.is_empty() {
-                        st.id = id.to_string();
-                    }
+                if let Some(id) = obj.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    st.id = id.to_string();
                 }
                 st.created = parse_created(obj.get("createdAt"));
             }
@@ -300,18 +298,20 @@ fn process_file(path: &Path, bad_lines: &AtomicU64) -> Option<Stats> {
             "tool/call" => st.tool_calls += 1,
             "compaction/summary" => st.compactions += 1,
             "assistant/message" => {
-                if let Some(u) = obj.get("data").and_then(|d| d.get("usage")) {
-                    if let Some(u) = u.as_object() {
-                        let unc = tok_num(u.get("inputTokens"));
-                        let ct = tok_num(u.get("cacheReadTokens"));
-                        let ot = tok_num(u.get("outputTokens"));
-                        st.cached += ct;
-                        st.uncached += unc;
-                        st.input += unc + ct;
-                        st.output += ot;
-                        if unc + ct > st.peak_input {
-                            st.peak_input = unc + ct;
-                        }
+                if let Some(u) = obj
+                    .get("data")
+                    .and_then(|d| d.get("usage"))
+                    .and_then(|u| u.as_object())
+                {
+                    let unc = tok_num(u.get("inputTokens"));
+                    let ct = tok_num(u.get("cacheReadTokens"));
+                    let ot = tok_num(u.get("outputTokens"));
+                    st.cached += ct;
+                    st.uncached += unc;
+                    st.input += unc + ct;
+                    st.output += ot;
+                    if unc + ct > st.peak_input {
+                        st.peak_input = unc + ct;
                     }
                 }
             }
@@ -321,14 +321,12 @@ fn process_file(path: &Path, bad_lines: &AtomicU64) -> Option<Stats> {
 
     if st.created.is_none() {
         // fallback: file mtime (token_stats.py lines 87-89)
-        if let Ok(md) = fs::metadata(path) {
-            if let Ok(m) = md.modified() {
-                st.created = Some(
-                    m.duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs_f64())
-                        .unwrap_or(0.0),
-                );
-            }
+        if let Ok(m) = fs::metadata(path).and_then(|md| md.modified()) {
+            st.created = Some(
+                m.duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0),
+            );
         }
     }
     Some(st)
@@ -615,7 +613,7 @@ fn tool_times_main(args: &[String]) {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_millis() as i64;
-    let cutoff_ms = now_ms - days as i64 * 86_400_000;
+    let cutoff_ms = now_ms - days * 86_400_000;
 
     let files = find_files(&dir);
     let bad_lines = AtomicU64::new(0);
@@ -653,10 +651,8 @@ fn tool_times_main(args: &[String]) {
     }
     match &out {
         Some(path) => {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = fs::create_dir_all(parent);
-                }
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = fs::create_dir_all(parent);
             }
             fs::write(path, csv.as_bytes())
                 .unwrap_or_else(|e| die(&format!("write {}: {e}", path.display())));
@@ -818,10 +814,8 @@ fn process_tool_times(
         let data = obj.get("data");
         match t {
             "session" => {
-                if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
-                    if !id.is_empty() {
-                        session = id.to_string();
-                    }
+                if let Some(id) = obj.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    session = id.to_string();
                 }
             }
             "tool/call" => {
@@ -900,13 +894,14 @@ fn process_tool_times(
         };
         // Approval wait: an approval/asked for this callId between call and result.
         let mut approval_wait = 0i64;
-        if let Some(items) = asked_by_call.get(call_id) {
-            if let Some((aid, asked_time)) = items.iter().find(|(_, t)| *t >= *call_time && *t <= result_time) {
-                approval_wait = decided
-                    .get(aid)
-                    .map(|d| d - asked_time)
-                    .unwrap_or(result_time - asked_time);
-            }
+        if let Some((aid, asked_time)) = asked_by_call
+            .get(call_id)
+            .and_then(|items| items.iter().find(|(_, t)| *t >= *call_time && *t <= result_time))
+        {
+            approval_wait = decided
+                .get(aid)
+                .map(|d| d - asked_time)
+                .unwrap_or(result_time - asked_time);
         }
         rows.push(ToolRow {
             session: session.clone(),

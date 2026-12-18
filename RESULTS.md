@@ -1157,3 +1157,96 @@ request is a no-op that runs as an ordinary confined call, bypassing both
 the judge and the user; and confined bash/edit/write inside the cwd never
 consult the judge at all (pre-existing piece 8 design: the bwrap sandbox
 is the control).
+
+## Piece 8 step 13 — SDK protocol server: `dsh-rs serve` (2026-12-18)
+
+`dsh-rs serve` speaks the same wire protocol `dsh --profile sdk` speaks:
+newline-delimited JSON-RPC 2.0 over stdio, one compact JSON line per frame.
+Implemented subset: `initialize` (records the route; a second initialize
+overwrites it), `session/prompt` (text blocks; first prompt creates the
+session and opens the conversation with dsh's three user messages, later
+prompts append to the same conversation and the same log with a continuous
+seq; the `{messageId}` receipt returns as soon as the prompt is queued),
+`session/wait` (resolves when the session has no queued prompt and no turn
+running; waits run on their own thread so approval answers keep flowing),
+`session/working-directory/get` (unknown id creates the session, dsh's
+rule). Notifications out: `session.status` (idle/running) and `session.event`
+(the full session-log event envelope — the event object is built once and
+goes to the log file and the client as the same bytes). Server-to-client
+`approval/request` for escalated calls the judge deferred, when initialize
+set `approvalRequests`: an error answer, a closed stdin, or an unknown
+outcome rejects the ask (fails closed, as dsh does without an answerer).
+Prompts that arrive during a turn are queued and claimed at the next turn
+boundary without an idle in between (dsh's inbox rule). One reader thread
+parses and routes, one worker thread runs one turn at a time, one locked
+writer serializes stdout. stdin close: pending approvals are rejected,
+queued prompts dropped, the running turn stops before its next model or
+tool step with its `turn/end` logged, then exit 0.
+
+`dsh-drive --server PATH` drives a dsh-rs binary instead of the dsh runtime:
+it spawns `PATH serve --base-url ...`, skips every node/tsx check and the
+patch/DSH_HOME setup, tolerates the `shutdown` -32601, then closes stdin so
+the server exits. Six integration tests (crates/dsh-agent/tests/serve.rs)
+run the server in-process over in-memory channels: a full prompt cycle with
+the exact wire order (running, receipt, nine events, idle, wait answer);
+two prompts of one session sharing the conversation and the log (seq
+continuous, turn numbers 1 and 2, the second prompt's text in the log);
+escalated write allowed-once (file created with the escalated content),
+rejected (no file, the result says the user rejected escalating), and
+stdin closed mid-ask (no file, server exits); and protocol errors
+(malformed line -> -32700 with id null, unknown methods -> -32601, then a
+full prompt cycle still works).
+
+Live check (2026-12-18, `dsh-drive --server target/debug/dsh-rs`, the
+default read-only prompt): initialize answered
+`{"serverInfo": {"name": "dsh-rs", "version": "0.1.0"}}` in 1.2 ms, against
+3989.4 ms for the dsh runtime in the piece 5 recording
+(scratch/sdk-drive-frames.jsonl: the initialize response lands at t_ms
+3989.867, the request at 0.5). The prompt receipt came in 0.3 ms, `wait`
+resolved in 1074.9 ms (the real model call), `shutdown` answered -32601 and
+was tolerated, and the server exited 0 on stdin close. The session log was
+written under ~/.local/share/dsh-rs/sessions/<projectKey>/<session-uuid>/
+session.v4.jsonl: 10 lines (the session header plus the nine events), seq
+continuous 0..9.
+
+Frame-shape comparison (tools/frames_shape.py, dsh recording vs the dsh-rs
+recording, scratch/shape-diff.txt): outgoing frames equal (4); incoming
+differ, 24 vs 15. The core turn sequence is in the same order
+(session.status running, turn/start, step/start, user/message x3,
+request/header, assistant/message, step/end, turn/end), but dsh emits seven
+event types dsh-rs does not — permission/preset, sandbox/mode,
+approval/policy, agent/inbox/spliced (twice), system/message,
+request/context, session/title — and the prompt receipt arrives right after
+`running` in dsh-rs, while dsh sends it after turn/start and the first
+inbox splice.
+
+Divergences from dsh, reported as asked:
+
+1. Receipt `messageId`: a fresh uuid per prompt, not tied to any session-log
+   event id (dsh ties the receipt to the admitted message in the log).
+2. Session log directory: `session-<uuid>` generated server-side, not named
+   after the client's sessionId (dsh names the directory by the SDK session
+   id): `<sessions_root>/<projectKey>/session-<uuid>/session.v4.jsonl`.
+3. `shutdown` is not implemented (-32601): the server ends on stdin close.
+4. A malformed line answers -32700 "parse error" with id null and the server
+   keeps running; dsh ignores malformed lines.
+5. `serverInfo` is `{"name": "dsh-rs", "version": <cargo version>}`; dsh
+   reports `deepseek-harness-sdk-runtime`.
+6. `initialize`'s `timeZone` is type-checked and then ignored (dsh-rs
+   records no client timezone).
+7. No approval timeout: dsh-rs waits for the approval answer as long as the
+   client lives; a stdin close rejects the pending ask. dsh rejects an
+   unanswered ask after a timeout.
+8. Event coverage: dsh emits seven lifecycle event types dsh-rs does not
+   (permission/preset, sandbox/mode, approval/policy, agent/inbox/spliced,
+   system/message, request/context, session/title — the setup machinery of
+   dsh's session); dsh-rs's log and wire carry the turn sequence only, and
+   the receipt arrives right after `running` instead of after the first
+   inbox splice (measured above: 24 vs 15 incoming frames).
+
+Matches, listed so the comparison is complete: unknown methods answer
+-32601 with dsh's unsupported-method message shape; approval outcomes are
+`allowed-once` and `rejected` (dsh also has `cancelled`; dsh-rs has no
+mid-call interrupt, reported in step 12); `session.status` carries only
+`idle` and `running`; the event envelope is the session-log event object
+unchanged.

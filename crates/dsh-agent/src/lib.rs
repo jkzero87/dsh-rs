@@ -13,8 +13,10 @@ pub mod approval;
 pub mod bash_output;
 pub mod conversation;
 pub mod escalation;
+pub mod live;
 pub mod local_tools;
 pub mod read_output;
+pub mod serve;
 pub mod session_log;
 
 /// The parts of a request head that stay fixed within a conversation.

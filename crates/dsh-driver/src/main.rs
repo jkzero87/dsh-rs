@@ -11,6 +11,11 @@
 //!
 //! The Basalt API key is read from ~/.config/llama/api_key into the child's
 //! environment; it is never written to disk or printed.
+//!
+//! `--server PATH` drives a dsh-rs binary instead of the dsh runtime: it
+//! spawns `PATH serve --base-url ...`, skips every node/tsx check, tolerates
+//! the `shutdown` -32601 (dsh-rs serve ends on stdin close), and then closes
+//! stdin so the server exits.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -218,6 +223,9 @@ struct Args {
     timeout: i64,
     base_url: String,
     disable_rows: Option<String>,
+    /// The dsh-rs binary to drive instead of the dsh runtime: `--server PATH`
+    /// spawns `PATH serve --base-url ...` and skips every node/tsx check.
+    server: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -230,6 +238,7 @@ fn parse_args() -> Result<Args, String> {
         timeout: 600,
         base_url: "http://127.0.0.1:8094/v1".to_string(),
         disable_rows: None,
+        server: None,
     };
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mut i = 0;
@@ -260,6 +269,7 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| format!("argument --timeout: invalid int value: '{value}'"))?;
             }
             "--base-url" => args.base_url = value,
+            "--server" => args.server = Some(PathBuf::from(value)),
             "--disable-rows" => {
                 if value.trim().is_empty() {
                     return Err("argument --disable-rows: expected a non-empty comma-separated row id list".to_string());
@@ -286,7 +296,7 @@ fn parse_args() -> Result<Args, String> {
 
 struct Driver {
     t0: Instant,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     log: Arc<Mutex<File>>,
     pending: Arc<Mutex<HashMap<i64, Sender<Value>>>>,
     done: Arc<(Mutex<bool>, Condvar)>,
@@ -324,9 +334,18 @@ impl Driver {
         self.log_frame("out", frame);
         let mut line = py_json(frame);
         line.push('\n');
-        let mut stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = stdin.write_all(line.as_bytes());
-        let _ = stdin.flush();
+        let mut guard = self.stdin.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(stdin) = guard.as_mut() {
+            let _ = stdin.write_all(line.as_bytes());
+            let _ = stdin.flush();
+        }
+    }
+
+    /// Closes the child's stdin: a server ends when its input ends. Used
+    /// after the tolerated `shutdown` error of dsh-rs serve.
+    fn close_stdin(&self) {
+        let mut guard = self.stdin.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = None;
     }
 
     /// Wire.request(): send a JSON-RPC request and wait for its response.
@@ -460,6 +479,7 @@ fn drive_sequence(
     args: &Args,
     repo: &Path,
     session_id: &str,
+    server_mode: bool,
     timings: &mut Vec<(&str, f64)>,
 ) -> Result<(), String> {
     let repo_str = repo.to_string_lossy().into_owned();
@@ -497,8 +517,15 @@ fn drive_sequence(
     )?;
     timings.push(("wait_ms", ms));
 
-    let (_, ms) = driver.request("shutdown", None, 30)?;
-    timings.push(("shutdown_ms", ms));
+    // dsh-rs serve does not implement `shutdown` (it ends on stdin close):
+    // its -32601 is expected in server mode, not a failure.
+    match driver.request("shutdown", None, 30) {
+        Ok((_, ms)) => timings.push(("shutdown_ms", ms)),
+        Err(message) if server_mode => {
+            println!("shutdown -> {message} (dsh-rs serve ends on stdin close)")
+        }
+        Err(message) => return Err(message),
+    }
     Ok(())
 }
 
@@ -571,10 +598,19 @@ fn run() -> i32 {
     let tsconfig = worktree.join("tsconfig.json");
     let key_file = home_env.join(".config").join("llama").join("api_key");
 
-    for path in [&node, &tsx, &bin, &tsconfig, &key_file] {
-        if !path.exists() {
-            eprintln!("missing: {}", path.display());
+    // The dsh-rs server replaces the whole runtime: none of the node paths
+    // are needed, only the server binary itself.
+    if let Some(server) = &args.server {
+        if !server.exists() {
+            eprintln!("missing: {}", server.display());
             return 2;
+        }
+    } else {
+        for path in [&node, &tsx, &bin, &tsconfig, &key_file] {
+            if !path.exists() {
+                eprintln!("missing: {}", path.display());
+                return 2;
+            }
         }
     }
 
@@ -586,19 +622,25 @@ fn run() -> i32 {
         }
     };
 
-    if let Err(e) = std::fs::create_dir_all(&args.home) {
-        eprintln!("ERROR: cannot create {}: {e}", args.home.display());
-        return 1;
-    }
-    let patch_path = args.home.join("probe-basalt.patch.yml");
-    let patch = match &args.disable_rows {
-        Some(rows) => patch_text_with_disabled_rows(&args.base_url, rows),
-        None => patch_text(&args.base_url),
+    // The patch and the DSH_HOME exist for the dsh runtime only.
+    let patch_path = if args.server.is_some() {
+        None
+    } else {
+        if let Err(e) = std::fs::create_dir_all(&args.home) {
+            eprintln!("ERROR: cannot create {}: {e}", args.home.display());
+            return 1;
+        }
+        let patch_path = args.home.join("probe-basalt.patch.yml");
+        let patch = match &args.disable_rows {
+            Some(rows) => patch_text_with_disabled_rows(&args.base_url, rows),
+            None => patch_text(&args.base_url),
+        };
+        if let Err(e) = std::fs::write(&patch_path, &patch) {
+            eprintln!("ERROR: cannot write {}: {e}", patch_path.display());
+            return 1;
+        }
+        Some(patch_path)
     };
-    if let Err(e) = std::fs::write(&patch_path, &patch) {
-        eprintln!("ERROR: cannot write {}: {e}", patch_path.display());
-        return 1;
-    }
     if let Some(parent) = args.out.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(e) = std::fs::create_dir_all(parent) {
@@ -608,11 +650,15 @@ fn run() -> i32 {
         }
     }
 
-    let key = match std::fs::read_to_string(&key_file) {
-        Ok(k) => k.trim().to_string(),
-        Err(e) => {
-            eprintln!("ERROR: cannot read {}: {e}", key_file.display());
-            return 1;
+    let key = if args.server.is_some() {
+        String::new()
+    } else {
+        match std::fs::read_to_string(&key_file) {
+            Ok(k) => k.trim().to_string(),
+            Err(e) => {
+                eprintln!("ERROR: cannot read {}: {e}", key_file.display());
+                return 1;
+            }
         }
     };
 
@@ -626,24 +672,38 @@ fn run() -> i32 {
         }
     };
 
-    let tsx_uri = file_uri(&tsx);
-    let mut child = match Command::new(&node)
-        .arg("--import")
-        .arg(&tsx_uri)
-        .arg(&bin)
-        .arg("--profile")
-        .arg("sdk")
-        .arg("--patch")
-        .arg(&patch_path)
-        .current_dir(&repo)
-        .env("DSH_HOME", &args.home)
-        .env("TSX_TSCONFIG_PATH", &tsconfig)
-        .env("LLAMACPP_LOCAL_API_KEY", &key)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(stderr_file))
-        .spawn()
-    {
+    let spawn_result = match &args.server {
+        Some(server) => Command::new(server)
+            .arg("serve")
+            .arg("--base-url")
+            .arg(&args.base_url)
+            .current_dir(&repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
+            .spawn(),
+        None => {
+            let patch_path = patch_path.as_ref().expect("the dsh mode writes the patch");
+            let tsx_uri = file_uri(&tsx);
+            Command::new(&node)
+                .arg("--import")
+                .arg(&tsx_uri)
+                .arg(&bin)
+                .arg("--profile")
+                .arg("sdk")
+                .arg("--patch")
+                .arg(patch_path)
+                .current_dir(&repo)
+                .env("DSH_HOME", &args.home)
+                .env("TSX_TSCONFIG_PATH", &tsconfig)
+                .env("LLAMACPP_LOCAL_API_KEY", &key)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(stderr_file))
+                .spawn()
+        }
+    };
+    let mut child = match spawn_result {
         Ok(child) => child,
         Err(e) => {
             eprintln!("ERROR: cannot start runtime: {e}");
@@ -678,7 +738,7 @@ fn run() -> i32 {
 
     let driver = Arc::new(Driver {
         t0,
-        stdin: Arc::new(Mutex::new(stdin)),
+        stdin: Arc::new(Mutex::new(Some(stdin))),
         log: Arc::new(Mutex::new(out_file)),
         pending: Arc::new(Mutex::new(HashMap::new())),
         done: Arc::new((Mutex::new(false), Condvar::new())),
@@ -696,10 +756,18 @@ fn run() -> i32 {
     let session_id = format!("probe-{unix_secs}");
 
     let mut timings: Vec<(&str, f64)> = Vec::new();
-    if let Err(message) = drive_sequence(&driver, &args, &repo, &session_id, &mut timings) {
+    let server_mode = args.server.is_some();
+    if let Err(message) =
+        drive_sequence(&driver, &args, &repo, &session_id, server_mode, &mut timings)
+    {
         // report and still stop the runtime
         println!("ERROR: {message}");
         let _ = child.kill();
+    }
+    if server_mode {
+        // dsh-rs serve ends on stdin close; the tolerated shutdown error
+        // leaves the process running until here.
+        driver.close_stdin();
     }
 
     let status = wait_child(&mut child, Duration::from_secs(30));

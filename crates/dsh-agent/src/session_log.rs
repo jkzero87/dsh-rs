@@ -85,6 +85,11 @@ pub struct WriterOptions<'a> {
     pub max_completion_tokens: u32,
 }
 
+/// The per-line callback a [`SessionWriter`] streams events to (piece 8 step
+/// 13): the event line without its trailing newline, built once by the
+/// writer, so the log and the listener see the same bytes.
+type LineListener = Box<dyn FnMut(&str)>;
+
 /// The session writer: owns the log file and appends one line per event.
 ///
 /// Implements [`SessionLog`], the hook [`crate::agent_loop::run_logged`]
@@ -103,6 +108,10 @@ pub struct SessionWriter {
     model: String,
     reasoning_effort: String,
     max_completion_tokens: u32,
+    /// The listener every event line goes to, in addition to the log file
+    /// (piece 8 step 13): `serve` streams each line to the client as a
+    /// `session.event` notification. Set once, after `open`.
+    listener: Option<LineListener>,
 }
 
 impl SessionWriter {
@@ -193,6 +202,7 @@ fn build(options: WriterOptions) -> Result<SessionWriter, String> {
         model: options.model.to_string(),
         reasoning_effort: options.reasoning_effort.to_string(),
         max_completion_tokens: options.max_completion_tokens,
+        listener: None,
     })
 }
 
@@ -207,6 +217,7 @@ impl SessionWriter {
             model: String::new(),
             reasoning_effort: String::new(),
             max_completion_tokens: 0,
+            listener: None,
         }
     }
 
@@ -215,17 +226,29 @@ impl SessionWriter {
         self.path.as_deref()
     }
 
+    /// Streams every event line to `listener` in addition to the log file:
+    /// the listener receives the line without its trailing newline, built
+    /// once by the writer, so the log and the listener see the same bytes.
+    /// The header line never reaches it.
+    pub fn set_listener(&mut self, listener: LineListener) {
+        self.listener = Some(listener);
+    }
+
     /// Writes one record as one line. A write failure warns once on stderr
     /// and silences the writer: the task never fails on the log.
     fn emit(&mut self, record: Record) {
-        let Some(file) = self.file.as_mut() else {
-            return;
-        };
         let mut line = to_line(&record);
-        line.push('\n');
-        if let Err(e) = file.write_all(line.as_bytes()) {
-            eprintln!("dsh-rs: session log write failed, logging stopped: {e}");
-            self.file = None;
+        if let Some(file) = self.file.as_mut() {
+            line.push('\n');
+            if let Err(e) = file.write_all(line.as_bytes()) {
+                eprintln!("dsh-rs: session log write failed, logging stopped: {e}");
+                self.file = None;
+            }
+        }
+        // The listener fires even with no log file: `serve` streams every
+        // event to the client whether or not the log opened.
+        if let Some(listener) = self.listener.as_mut() {
+            listener(&line);
         }
     }
 
@@ -255,6 +278,12 @@ impl SessionWriter {
 
 impl SessionLog for SessionWriter {
     fn turn_start(&mut self, turn: u64) {
+        // dsh logs `request/header` once per turn: each turn's sequence is
+        // turn/start, the inbox user messages, request/header, then the
+        // steps. Reset the once-per-run flag so a continuing session (serve)
+        // logs the header again on its next turn; a single-turn run (exec)
+        // calls turn_start once, so this changes nothing for it.
+        self.header_logged = false;
         let data = TurnStartData {
             turn,
             extra: Extra::new(),

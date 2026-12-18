@@ -1,0 +1,282 @@
+//! The live-run parts shared by `dsh-rs exec` and `dsh-rs serve` (piece 8
+//! step 13): the three opening user messages, the model and tool wrappers
+//! with their step state and totals, and the Bogota clock. `exec` builds one
+//! run in the process; `serve` builds one per prompt, per session. Neither
+//! entry point copies the other's code.
+//!
+//! The wrappers carry an interrupt flag (`Arc<AtomicBool>`): `exec` passes a
+//! flag that is never set; `serve` sets it when stdin closes, and then the
+//! model stops before the next call and a tool stops before running (the
+//! loop logs the step and the turn end around it).
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use dsh_llm::Turn;
+
+use crate::agent_loop::{Model, ToolOutcome, Tools};
+use crate::conversation::Conversation;
+use crate::local_tools::LocalTools;
+use crate::{Message, RequestHead, ToolCall, time_line};
+
+/// The model and token budget of the live run, as recorded in dsh.
+pub const MODEL: &str = "qwen4-35b-a3b-nvfp4";
+pub const MAX_COMPLETION_TOKENS: u32 = 16384;
+pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8094/v1";
+pub const DEFAULT_MAX_STEPS: u32 = 50;
+/// The reasoning effort both entry points default to (initialize may
+/// override it for a serve session).
+pub const DEFAULT_EFFORT: &str = "low";
+
+/// The recorded request the runtime-context text is taken from (message 2).
+const FIXTURE_REQUEST: &str = include_str!("../tests/fixtures/minimal-001-request.json");
+/// The working directory baked into that recording; only this is replaced.
+const FIXTURE_DIR: &str = "/home/jkzero/dsh-rs";
+
+/// What one step cost: the model call and the tools it ran.
+#[derive(Default)]
+pub struct StepState {
+    pub model_ms: f64,
+    pub tool_ms: f64,
+    /// The step's first tool call, for the stderr line.
+    pub tool_name: Option<String>,
+    pub tool_args: Option<String>,
+}
+
+/// The whole run's totals: summed over every step and never reset. The token
+/// counts are Basalt's raw numbers: prompt tokens are `inputTokens` plus
+/// `cacheReadTokens` (the usage chunk splits the prompt that way), completion
+/// tokens are `outputTokens`.
+#[derive(Default)]
+pub struct Totals {
+    pub model_ms: f64,
+    pub tool_ms: f64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+}
+
+/// One integer field of a turn's usage object; missing or null counts as 0.
+pub fn usage_field(usage: &serde_json::Value, key: &str) -> i64 {
+    usage.get(key).and_then(|v| v.as_i64()).unwrap_or(0)
+}
+
+/// The model side of the loop: one Basalt call per step, through the same
+/// client module `dsh-llm-call` uses. Logs the previous step before asking.
+pub struct LiveModel {
+    base_url: String,
+    /// Steps started so far; also the number of the step being asked.
+    pub current: u32,
+    shared: Rc<RefCell<StepState>>,
+    totals: Rc<RefCell<Totals>>,
+    /// Set when the client's stdin closed: the next call never starts.
+    interrupted: Arc<AtomicBool>,
+}
+
+impl LiveModel {
+    /// A model with its own step state and totals (what `serve` builds per
+    /// prompt; the totals then cover one prompt).
+    pub fn new(base_url: String, interrupted: Arc<AtomicBool>) -> Self {
+        Self::with_state(
+            base_url,
+            Rc::new(RefCell::new(StepState::default())),
+            Rc::new(RefCell::new(Totals::default())),
+            interrupted,
+        )
+    }
+
+    /// A model sharing the run's step state and totals (what `exec` builds,
+    /// so the stderr line and the summary can read them).
+    pub fn with_state(
+        base_url: String,
+        shared: Rc<RefCell<StepState>>,
+        totals: Rc<RefCell<Totals>>,
+        interrupted: Arc<AtomicBool>,
+    ) -> Self {
+        LiveModel {
+            base_url,
+            current: 0,
+            shared,
+            totals,
+            interrupted,
+        }
+    }
+}
+
+impl Model for LiveModel {
+    fn turn(&mut self, request: &str) -> Result<Turn, String> {
+        // stdin closed: stop before the next model step; the loop logs the
+        // step end and the turn end around this error (serve's exit path).
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Err("stdin closed: stopped before the next model step".to_string());
+        }
+        if self.current > 0 {
+            log_step(self.current, &self.shared);
+        }
+        self.current += 1;
+        *self.shared.borrow_mut() = StepState::default();
+        let (turn, stats) =
+            dsh_llm::client::call(request.as_bytes(), &self.base_url).map_err(|e| e.message)?;
+        self.shared.borrow_mut().model_ms = stats.total_ms;
+        {
+            let mut t = self.totals.borrow_mut();
+            t.model_ms += stats.total_ms;
+            t.prompt_tokens += usage_field(&turn.usage, "inputTokens")
+                + usage_field(&turn.usage, "cacheReadTokens");
+            t.completion_tokens += usage_field(&turn.usage, "outputTokens");
+        }
+        Ok(turn)
+    }
+}
+
+/// The tool side of the loop: the real tools, timed.
+pub struct TimedTools {
+    inner: LocalTools,
+    shared: Rc<RefCell<StepState>>,
+    totals: Rc<RefCell<Totals>>,
+    /// Set when the client's stdin closed: the next tool never runs.
+    interrupted: Arc<AtomicBool>,
+}
+
+impl TimedTools {
+    /// Tools with their own step state and totals (what `serve` builds per
+    /// prompt).
+    pub fn new(inner: LocalTools, interrupted: Arc<AtomicBool>) -> Self {
+        Self::with_state(
+            inner,
+            Rc::new(RefCell::new(StepState::default())),
+            Rc::new(RefCell::new(Totals::default())),
+            interrupted,
+        )
+    }
+
+    /// Tools sharing the run's step state and totals (what `exec` builds).
+    pub fn with_state(
+        inner: LocalTools,
+        shared: Rc<RefCell<StepState>>,
+        totals: Rc<RefCell<Totals>>,
+        interrupted: Arc<AtomicBool>,
+    ) -> Self {
+        TimedTools {
+            inner,
+            shared,
+            totals,
+            interrupted,
+        }
+    }
+}
+
+impl Tools for TimedTools {
+    fn call(&mut self, call: &ToolCall) -> ToolOutcome {
+        // stdin closed: stop before the next tool step. The call never
+        // runs; the text goes back to the model, and the loop's next model
+        // call stops the turn with the turn end logged.
+        if self.interrupted.load(Ordering::SeqCst) {
+            return ToolOutcome {
+                content: "Error: stdin closed; the tool did not run".to_string(),
+                is_error: true,
+                approvals: Vec::new(),
+            };
+        }
+        let started = Instant::now();
+        let result = self.inner.call(call);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.totals.borrow_mut().tool_ms += elapsed_ms;
+        let mut state = self.shared.borrow_mut();
+        state.tool_ms += elapsed_ms;
+        if state.tool_name.is_none() {
+            state.tool_name = Some(call.name.clone());
+            state.tool_args = Some(call.arguments.chars().take(100).collect());
+        }
+        result
+    }
+}
+
+/// One line per step: step number, the step's first tool call with the first
+/// 100 characters of its arguments, and the two timings.
+pub fn log_step(step: u32, shared: &Rc<RefCell<StepState>>) {
+    let state = shared.borrow();
+    match (&state.tool_name, &state.tool_args) {
+        (Some(name), Some(args)) => eprintln!(
+            "step {step}: {name} {args} model_ms={:.1} tool_ms={:.1}",
+            state.model_ms, state.tool_ms
+        ),
+        _ => eprintln!(
+            "step {step}: (no tool calls) model_ms={:.1} tool_ms={:.1}",
+            state.model_ms, state.tool_ms
+        ),
+    }
+}
+
+/// The opening conversation of a new session: dsh's three user messages
+/// (task, runtime context, time line) after the developer one. Returns the
+/// conversation and the three messages as text, which is what the session
+/// log records as `user/message` at the first step. `exec` calls this once
+/// for its task; `serve` calls it for the first prompt of every session.
+pub fn opening_conversation(
+    head: &RequestHead,
+    cwd: &Path,
+    task: &str,
+) -> Result<(Conversation, Vec<String>), String> {
+    let context = runtime_context(cwd)?;
+    let (year, month, day, hour, minute, second) = bogota_now_civil();
+    // Colombia does not observe daylight saving: the offset is -05:00 all
+    // year, so the local time is the UTC time minus 5 hours.
+    let timestamp =
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}-05:00");
+    let timeline_text = time_line(1, 1, &timestamp, "America/Bogota");
+    let mut conversation = Conversation::new(head);
+    conversation.push(&Message::User(task.to_string()));
+    conversation.push(&Message::User(context.clone()));
+    conversation.push(&Message::User(timeline_text.clone()));
+    Ok((conversation, vec![task.to_string(), context, timeline_text]))
+}
+
+/// The runtime context of the recording (message 2 of the fixture request),
+/// with only the working directory replaced by `cwd`.
+pub fn runtime_context(cwd: &Path) -> Result<String, String> {
+    let request: serde_json::Value = serde_json::from_str(FIXTURE_REQUEST)
+        .map_err(|e| format!("parsing the recorded request fixture: {e}"))?;
+    let context = request["messages"][2]["content"]
+        .as_str()
+        .ok_or("fixture message 2 has no text content")?;
+    Ok(context.replace(FIXTURE_DIR, &cwd.to_string_lossy()))
+}
+
+/// The current local time (America/Bogota, UTC-5 all year) as a civil date
+/// and clock time.
+pub fn bogota_now_civil() -> (i64, u32, u32, u32, u32, u32) {
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before 1970")
+        .as_secs() as i64;
+    let local = unix - 5 * 3600;
+    let days = local.div_euclid(86_400);
+    let secs = local.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    (
+        year,
+        month,
+        day,
+        (secs / 3600) as u32,
+        (secs % 3600 / 60) as u32,
+        (secs % 60) as u32,
+    )
+}
+
+/// Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (year + i64::from(month <= 2), month, day)
+}

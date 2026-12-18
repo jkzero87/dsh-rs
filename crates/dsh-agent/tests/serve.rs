@@ -1,0 +1,920 @@
+//! `dsh-rs serve` (piece 8 step 13): the NDJSON JSON-RPC server on stdio.
+//!
+//! One test per wire behaviour the task names:
+//!
+//! 1. The prompt run: `session/status` running before the receipt, the
+//!    events of the turn in dsh's order, idle before the `session/wait`
+//!    answer.
+//! 2. Two prompts of one session: the second queues without an idle in
+//!    between, the second request extends the first (same conversation),
+//!    and the session log carries both turns with a continuous seq.
+//! 3. An escalated write outside $HOME: `allowed-once` creates the file,
+//!    `rejected` leaves it absent and says so in the result, and a stdin
+//!    close mid-ask rejects the ask and ends the server.
+//! 4. A malformed line draws a -32700 parse error; `session/query`,
+//!    `session/resume`, `session/working-directory/set` and `shutdown` draw
+//!    -32601; the server keeps running and serves a full prompt afterwards.
+//!
+//! The harness runs `serve` in a thread over two in-memory channels (one
+//! direction each), so the test speaks the exact wire the binary speaks.
+
+use dsh_agent::agent_loop::Model;
+use dsh_agent::serve::{OutWriter, ServeConfig, serve};
+use dsh_llm::{Block, Turn};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Every wait on the wire has this long before the test fails.
+const RECV: Duration = Duration::from_secs(20);
+
+// ---------------------------------------------------------------------------
+// In-memory channels: one direction each, EOF on drop
+// ---------------------------------------------------------------------------
+
+struct ChanState {
+    bytes: VecDeque<u8>,
+    writer_closed: bool,
+}
+
+struct ChanShared {
+    state: Mutex<ChanState>,
+    cv: Condvar,
+}
+
+/// One end of an in-memory byte channel. Dropping an end closes it, so the
+/// reader sees an EOF exactly like a closed pipe: that is how the tests
+/// signal "stdin closed".
+struct Chan {
+    shared: Arc<ChanShared>,
+}
+
+impl Chan {
+    fn pair() -> (Chan, Chan) {
+        let shared = Arc::new(ChanShared {
+            state: Mutex::new(ChanState {
+                bytes: VecDeque::new(),
+                writer_closed: false,
+            }),
+            cv: Condvar::new(),
+        });
+        (Chan { shared: Arc::clone(&shared) }, Chan { shared })
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.bytes.extend(bytes);
+        drop(state);
+        self.shared.cv.notify_all();
+    }
+
+    fn close(&self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.writer_closed = true;
+        drop(state);
+        self.shared.cv.notify_all();
+    }
+}
+
+impl Drop for Chan {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// The reading end: a `Read` that blocks until bytes arrive or the writer
+/// closes. `serve` takes exactly this shape for its stdin.
+struct ChanReader {
+    chan: Chan,
+}
+
+impl Read for ChanReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut state = self
+            .chan
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        loop {
+            if !state.bytes.is_empty() {
+                let take = buf.len().min(state.bytes.len());
+                for (i, byte) in state.bytes.drain(..take).enumerate() {
+                    buf[i] = byte;
+                }
+                return Ok(take);
+            }
+            if state.writer_closed {
+                return Ok(0);
+            }
+            state = self
+                .chan
+                .shared
+                .cv
+                .wait(state)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
+/// The writing end: the `Write` shape `OutWriter` needs.
+struct ChanWriter {
+    chan: Chan,
+}
+
+impl Write for ChanWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.chan.write_bytes(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scripted model
+// ---------------------------------------------------------------------------
+
+/// One turn per prompt, from a shared script; every request body is
+/// recorded so a test can compare consecutive requests byte for byte.
+struct ScriptModel {
+    turns: Arc<Mutex<VecDeque<Turn>>>,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Model for ScriptModel {
+    fn turn(&mut self, request: &str) -> Result<Turn, String> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(request.to_string());
+        self.turns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop_front()
+            .ok_or_else(|| "script exhausted".to_string())
+    }
+}
+
+fn text_turn(text: &str) -> Turn {
+    Turn {
+        content: vec![Block::Text(text.to_string())],
+        stop_reason: "stop".to_string(),
+        usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+    }
+}
+
+/// A turn that calls `write` with the escalation arguments: the judge
+/// defers the ask because the target is outside $HOME.
+fn write_escalation_turn(target: &Path, content: &str) -> Turn {
+    Turn {
+        content: vec![Block::ToolCall {
+            id: "call-write".to_string(),
+            name: "write".to_string(),
+            arguments: escalation_args(target, content).to_string(),
+        }],
+        stop_reason: "toolUse".to_string(),
+        usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+    }
+}
+
+fn workspace(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("workspace");
+    dir.canonicalize().expect("real path")
+}
+
+/// A unique /tmp path: outside $HOME, so the judge defers the ask.
+fn tmp_target(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "dsh-rs-serve-{name}-{}-{nanos}.txt",
+        std::process::id()
+    ))
+}
+
+fn escalation_args(target: &Path, content: &str) -> Value {
+    json!({
+        "file_path": target.to_string_lossy(),
+        "content": content,
+        "sandbox_permissions": "danger-full-access",
+        "justification": "the test needs a file outside the workspace",
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The server harness
+// ---------------------------------------------------------------------------
+
+/// A running `serve` plus the test side of its two channels.
+struct Server {
+    /// The client's stdin end; dropping it closes the server's stdin.
+    writer: Option<Chan>,
+    /// Parsed frames from the server, in wire order.
+    frames: Receiver<Value>,
+    serve_thread: Option<JoinHandle<()>>,
+    reader_thread: Option<JoinHandle<()>>,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    /// Sends one frame as one line.
+    fn send(&self, frame: Value) {
+        let line = serde_json::to_string(&frame).expect("the frame serializes");
+        self.send_raw(&line);
+    }
+
+    /// Sends one raw line, for the malformed-line test.
+    fn send_raw(&self, line: &str) {
+        let writer = self.writer.as_ref().expect("stdin is open");
+        writer.write_bytes(line.as_bytes());
+        writer.write_bytes(b"\n");
+    }
+
+    /// The next frame, or a panic that names the failure mode.
+    fn recv(&self) -> Value {
+        match self.frames.recv_timeout(RECV) {
+            Ok(frame) => frame,
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("timed out after {RECV:?} waiting for a frame")
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("the server closed stdout before the frame arrived")
+            }
+        }
+    }
+
+    fn close_stdin(&mut self) {
+        self.writer = None;
+    }
+
+    /// Closes stdin and waits for the server to exit. A server that stays
+    /// up fails the test here instead of hanging the suite.
+    fn join(&mut self) {
+        let handle = self.serve_thread.take().expect("the serve thread");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = handle.join();
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(RECV).is_err() {
+            panic!("the server did not exit after stdin closed");
+        }
+        if let Some(reader) = self.reader_thread.take() {
+            let _ = reader.join();
+        }
+    }
+
+    /// Every request body the model received, in order.
+    fn request_log(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+/// Starts `serve` over two in-memory channels with a scripted model. The
+/// script hands out one turn per prompt; the sessions land under
+/// `sessions_root`.
+fn spawn_server(script: Vec<Turn>, sessions_root: PathBuf) -> Server {
+    let (client_end, server_in) = Chan::pair();
+    let (server_out, client_read_end) = Chan::pair();
+
+    let script = Arc::new(Mutex::new(VecDeque::from(script)));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let factory_script = Arc::clone(&script);
+    let factory_requests = Arc::clone(&requests);
+    let config = ServeConfig {
+        base_url: "http://127.0.0.1:8094/v1".to_string(),
+        max_steps: 50,
+        sessions_root: Some(sessions_root),
+        model_factory: Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&factory_script),
+                requests: Arc::clone(&factory_requests),
+            })
+        }),
+        interrupted: Arc::new(AtomicBool::new(false)),
+    };
+
+    let serve_thread = thread::spawn(move || {
+        let input: Box<dyn Read + Send> = Box::new(ChanReader { chan: server_in });
+        let output = Arc::new(OutWriter::new(Box::new(ChanWriter { chan: server_out })));
+        serve(input, output, config);
+    });
+
+    // The test side of stdout: a thread turns every line into a frame on a
+    // channel, so the test body never blocks on a pipe.
+    let (tx, frames) = mpsc::channel();
+    let reader_thread = thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(ChanReader {
+            chan: client_read_end,
+        });
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let text = String::from_utf8_lossy(&line);
+            let trimmed = text.trim_end_matches(['\n', '\r']);
+            if trimmed.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(frame) => {
+                    if tx.send(frame).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // The server never emits invalid JSON: surface it.
+                    let _ = tx.send(json!({"__invalid_line": trimmed}));
+                    break;
+                }
+            }
+        }
+    });
+
+    Server {
+        writer: Some(client_end),
+        frames,
+        serve_thread: Some(serve_thread),
+        reader_thread: Some(reader_thread),
+        requests,
+    }
+}
+
+/// The one session log under the root, however deep the project key sits.
+fn find_session_log(root: &Path) -> PathBuf {
+    let mut found = Vec::new();
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some("session.v4.jsonl") {
+                found.push(path);
+            }
+        }
+    }
+    walk(root, &mut found);
+    assert_eq!(found.len(), 1, "exactly one session log under {root:?}");
+    found.remove(0)
+}
+
+fn init_params(dir: &Path, approval_requests: bool) -> Value {
+    json!({
+        "cwd": dir.to_string_lossy(),
+        "provider": "basalt",
+        "model": "qwen4-35b-a3b-nvfp4",
+        "approvalRequests": approval_requests,
+    })
+}
+
+/// Initializes, waits for the answer, and returns it.
+fn initialize(server: &mut Server, dir: &Path, approval_requests: bool) -> Value {
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": init_params(dir, approval_requests),
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(1), "the initialize answer: {frame}");
+    assert_eq!(
+        frame["result"]["serverInfo"]["name"], "dsh-rs",
+        "serverInfo names dsh-rs"
+    );
+    assert!(
+        frame["result"]["serverInfo"]["version"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty()),
+        "serverInfo carries a version"
+    );
+    frame
+}
+
+fn prompt(server: &Server, id: i64, session: &str, text: &str) {
+    server.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "session/prompt",
+        "params": {
+            "sessionId": session,
+            "contentBlocks": [{"type": "text", "text": text}],
+        },
+    }));
+}
+
+fn wait(server: &Server, id: i64, session: &str) {
+    server.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "session/wait",
+        "params": {"sessionId": session},
+    }));
+}
+
+// ---------------------------------------------------------------------------
+// 1. The prompt run: status, receipt, events, idle, wait answer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_prompt_run_emits_status_events_and_answers_wait_in_dsh_order() {
+    let dir = workspace("serve-order");
+    let mut server = spawn_server(vec![text_turn("hi there")], dir.join("sessions"));
+    initialize(&mut server, &dir, false);
+
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+        "params": {
+            "sessionId": "s1",
+            "contentBlocks": [{"type": "text", "text": "hello"}],
+        },
+    }));
+    wait(&server, 3, "s1");
+
+    // running goes out before the receipt: the worker wakes inside the
+    // handler, and dsh's order is status, then receipt.
+    let frame = server.recv();
+    assert_eq!(frame["method"], "session.status", "the first frame: {frame}");
+    assert_eq!(frame["params"]["sessionId"], "s1");
+    assert_eq!(frame["params"]["status"], "running");
+
+    // The receipt: the admitted prompt's message id.
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(2), "the prompt receipt: {frame}");
+    let message_id = frame["result"]["messageId"]
+        .as_str()
+        .expect("the receipt carries a messageId");
+    assert!(!message_id.is_empty());
+
+    // The events of the run, then idle, then the wait answer.
+    let mut event_types = Vec::new();
+    loop {
+        let frame = server.recv();
+        if frame["method"] == "session.status" {
+            assert_eq!(frame["params"]["sessionId"], "s1");
+            assert_eq!(frame["params"]["status"], "idle");
+            break;
+        }
+        assert_eq!(frame["method"], "session.event", "unexpected frame: {frame}");
+        assert_eq!(frame["params"]["sessionId"], "s1");
+        event_types.push(
+            frame["params"]["event"]["type"]
+                .as_str()
+                .expect("the event carries a type")
+                .to_string(),
+        );
+    }
+
+    // idle before the wait answer: the wait sleeps until the session is
+    // quiet, then answers with an empty result.
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(3), "the wait answer: {frame}");
+    assert_eq!(frame["result"], json!({}));
+
+    // dsh's event order for one text turn: turn/start, the step with the
+    // inbox messages and the request header, the answer, the step end,
+    // turn/end.
+    assert_eq!(
+        event_types,
+        [
+            "turn/start",
+            "step/start",
+            "user/message",
+            "user/message",
+            "user/message",
+            "request/header",
+            "assistant/message",
+            "step/end",
+            "turn/end",
+        ],
+        "the event order of the run"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+// ---------------------------------------------------------------------------
+// 2. Two prompts of one session: queueing, conversation, log
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_prompts_of_one_session_share_the_conversation_and_the_log() {
+    let dir = workspace("serve-two-prompts");
+    let sessions_root = dir.join("sessions");
+    let mut server = spawn_server(
+        vec![text_turn("first reply"), text_turn("second reply")],
+        sessions_root.clone(),
+    );
+    initialize(&mut server, &dir, false);
+
+    // The first prompt starts a turn. Once its first event is on the wire,
+    // the second prompt and the wait go in while the turn runs: the second
+    // prompt queues with no idle in between.
+    prompt(&server, 2, "s1", "one");
+    let frame = server.recv();
+    assert_eq!(frame["method"], "session.status");
+    assert_eq!(frame["params"]["status"], "running");
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(2));
+    let first_event = server.recv();
+    assert_eq!(first_event["method"], "session.event");
+
+    prompt(&server, 3, "s1", "two");
+    wait(&server, 4, "s1");
+
+    // Collect everything until the wait answer (running, receipt 2 and
+    // the first event already came).
+    let mut statuses = vec!["running".to_string()];
+    let mut event_types = vec!["turn/start".to_string()];
+    let mut receipts = vec![json!(2)];
+    let mut saw_wait = false;
+    while !saw_wait {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") => {
+                statuses.push(
+                    frame["params"]["status"]
+                        .as_str()
+                        .expect("the status")
+                        .to_string(),
+                );
+                if frame["params"]["status"] == "idle" {
+                    break;
+                }
+            }
+            Some("session.event") => {
+                event_types.push(
+                    frame["params"]["event"]["type"]
+                        .as_str()
+                        .expect("the event type")
+                        .to_string(),
+                );
+            }
+            _ => {
+                if frame["id"] == json!(4) {
+                    assert_eq!(frame["result"], json!({}), "the wait answer: {frame}");
+                    saw_wait = true;
+                } else if frame["id"] == json!(2) || frame["id"] == json!(3) {
+                    receipts.push(frame["id"].clone());
+                } else {
+                    panic!("unexpected response frame: {frame}");
+                }
+            }
+        }
+    }
+    assert_eq!(receipts, vec![json!(2), json!(3)], "both receipts");
+
+    // Exactly one running and one idle: the queued prompt continues the
+    // activity, with no idle between the turns.
+    assert_eq!(statuses, vec!["running", "idle"], "the status sequence");
+
+    // Turn one is the full opening; turn two carries only its own user
+    // message (the conversation is already there) and its request header.
+    assert_eq!(
+        event_types,
+        [
+            "turn/start",
+            "step/start",
+            "user/message",
+            "user/message",
+            "user/message",
+            "request/header",
+            "assistant/message",
+            "step/end",
+            "turn/end",
+            "turn/start",
+            "step/start",
+            "user/message",
+            "request/header",
+            "assistant/message",
+            "step/end",
+            "turn/end",
+        ],
+        "the event order of both turns"
+    );
+
+    // The second request extends the first: same head, one more message.
+    let requests = server.request_log();
+    assert_eq!(requests.len(), 2, "one request per prompt");
+    let marker = r#"],"stream":true"#;
+    let cut = requests[0]
+        .find(marker)
+        .expect("the request carries the stream flag");
+    assert!(
+        requests[1].starts_with(&requests[0][..cut]),
+        "the second request starts with the first request's bytes"
+    );
+    assert!(requests[1][cut..].contains("two"), "the second request adds the new message");
+
+    // The session log: both turns, a continuous seq, and the same events
+    // the client saw on the wire.
+    let log = find_session_log(&sessions_root);
+    let lines = fs::read_to_string(&log).expect("the log reads");
+    let mut log_events: Vec<(u64, String)> = Vec::new();
+    for line in lines.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let (Some(seq), Some(ty)) = (value.get("seq"), value.get("type")) {
+            log_events.push((
+                seq.as_u64().expect("seq is a number"),
+                ty.as_str().expect("type is a string").to_string(),
+            ));
+        }
+    }
+    assert_eq!(log_events.len(), event_types.len(), "the log carries every event");
+    for (index, (seq, ty)) in log_events.iter().enumerate() {
+        assert_eq!(*seq, index as u64, "seq is continuous from 0");
+        assert_eq!(*ty, event_types[index], "the log event matches the wire");
+    }
+
+    // Both turns are in the log with their turn numbers, and the second
+    // prompt's text is there as a user message.
+    let mut turn_numbers = Vec::new();
+    let mut saw_second_prompt = false;
+    for line in lines.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value["type"] == "turn/start" {
+            turn_numbers.push(value["data"]["turn"].as_u64().expect("turn number"));
+        }
+        if value["type"] == "user/message"
+            && value["data"]["content"].as_array().is_some_and(|blocks| {
+                blocks.iter().any(|b| b["text"] == "two")
+            })
+        {
+            saw_second_prompt = true;
+        }
+    }
+    assert_eq!(turn_numbers, vec![1, 2], "both turns are in the log");
+    assert!(saw_second_prompt, "the second prompt is in the log");
+
+    server.close_stdin();
+    server.join();
+}
+
+// ---------------------------------------------------------------------------
+// 3. The escalated write: allowed, rejected, stdin closed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_escalated_write_runs_when_the_client_allows_it() {
+    let dir = workspace("serve-approval-allow");
+    let target = tmp_target("allow");
+    let _ = fs::remove_file(&target);
+    let mut server = spawn_server(
+        vec![write_escalation_turn(&target, "escalated"), text_turn("done")],
+        dir.join("sessions"),
+    );
+    initialize(&mut server, &dir, true);
+
+    prompt(&server, 2, "s1", "write the file");
+    wait(&server, 3, "s1");
+
+    // The status and the receipt come first.
+    let frame = server.recv();
+    assert_eq!(frame["method"], "session.status");
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(2));
+
+    // The escalated call is put to the client when the tool call runs:
+    // session, tool, the exact call, and the audit reason naming the mode.
+    // The turn's events flow first.
+    let frame = loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("approval/request") {
+            break frame;
+        }
+    };
+    assert_eq!(frame["params"]["sessionId"], "s1");
+    assert_eq!(frame["params"]["toolName"], "write");
+    assert_eq!(frame["params"]["callId"], "call-write");
+    assert!(
+        frame["params"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("danger-full-access")),
+        "the reason names the mode: {frame}"
+    );
+    let approval_id = frame["id"].clone();
+
+    // allowed-once: the tool runs.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": approval_id,
+        "result": {"outcome": "allowed-once"},
+    }));
+
+    // Drain to the wait answer.
+    let mut saw_idle = false;
+    let mut saw_wait = false;
+    while !saw_wait {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") => {
+                if frame["params"]["status"] == "idle" {
+                    saw_idle = true;
+                }
+            }
+            Some("session.event") => {}
+            _ => {
+                assert_eq!(frame["id"], json!(3), "the wait answer: {frame}");
+                assert_eq!(frame["result"], json!({}));
+                saw_wait = true;
+            }
+        }
+    }
+    assert!(saw_idle, "the session went idle");
+    assert_eq!(
+        fs::read_to_string(&target).expect("the file was written"),
+        "escalated"
+    );
+    let _ = fs::remove_file(&target);
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn a_rejected_escalation_leaves_no_file_and_says_so() {
+    let dir = workspace("serve-approval-reject");
+    let target = tmp_target("reject");
+    let _ = fs::remove_file(&target);
+    let mut server = spawn_server(
+        vec![write_escalation_turn(&target, "rejected content"), text_turn("stopped")],
+        dir.join("sessions"),
+    );
+    initialize(&mut server, &dir, true);
+
+    prompt(&server, 2, "s1", "write the file");
+    wait(&server, 3, "s1");
+
+    let frame = server.recv();
+    assert_eq!(frame["method"], "session.status");
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(2));
+    let frame = loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("approval/request") {
+            break frame;
+        }
+    };
+    let approval_id = frame["id"].clone();
+
+    // rejected: the tool does not run, and the result says the user
+    // rejected the escalation.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": approval_id,
+        "result": {"outcome": "rejected"},
+    }));
+
+    let mut saw_rejection = false;
+    let mut saw_wait = false;
+    while !saw_wait {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") => {}
+            Some("session.event") => {
+                let event = frame["params"]["event"].to_string();
+                if event.contains("the user rejected escalating") {
+                    saw_rejection = true;
+                }
+            }
+            _ => {
+                assert_eq!(frame["id"], json!(3), "the wait answer: {frame}");
+                saw_wait = true;
+            }
+        }
+    }
+    assert!(saw_rejection, "the result says the user rejected the escalation");
+    assert!(!target.exists(), "the rejected file was not created");
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn a_stdin_close_mid_ask_rejects_it_and_ends_the_server() {
+    let dir = workspace("serve-approval-eof");
+    let target = tmp_target("eof");
+    let _ = fs::remove_file(&target);
+    let mut server = spawn_server(vec![write_escalation_turn(&target, "never written")], dir.join("sessions"));
+    initialize(&mut server, &dir, true);
+
+    prompt(&server, 2, "s1", "write the file");
+    wait(&server, 3, "s1");
+
+    let frame = server.recv();
+    assert_eq!(frame["method"], "session.status");
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(2));
+    loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("approval/request") {
+            break;
+        }
+    }
+
+    // The client closes stdin without answering: the ask fails closed, the
+    // server exits, and no file appears.
+    server.close_stdin();
+    server.join();
+    assert!(!target.exists(), "the interrupted file was not created");
+}
+
+// ---------------------------------------------------------------------------
+// 4. Malformed lines and unsupported methods
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_malformed_line_draws_a_parse_error_and_the_server_keeps_running() {
+    let dir = workspace("serve-protocol");
+    let mut server = spawn_server(vec![text_turn("still here")], dir.join("sessions"));
+
+    // A malformed line: a -32700 parse error with a null id, and the server
+    // keeps running (dsh ignores such lines; dsh-rs answers them).
+    server.send_raw("{not json");
+    let frame = server.recv();
+    assert!(frame["id"].is_null(), "the parse error has a null id: {frame}");
+    assert_eq!(frame["error"]["code"], -32700);
+    assert_eq!(frame["error"]["message"], "parse error");
+
+    // The methods this server does not implement: -32601, never a silent
+    // success. `shutdown` is not one of them: stdin close ends the server.
+    for (id, method) in [
+        (4, "session/query"),
+        (5, "session/resume"),
+        (6, "session/working-directory/set"),
+        (7, "shutdown"),
+    ] {
+        server.send(json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": {},
+        }));
+        let frame = server.recv();
+        assert_eq!(frame["id"], json!(id), "the answer to {method}: {frame}");
+        assert_eq!(frame["error"]["code"], -32601);
+        assert_eq!(
+            frame["error"]["message"],
+            format!("method not found: {method}")
+        );
+    }
+
+    // The server still serves: initialize, prompt, wait.
+    initialize(&mut server, &dir, false);
+    prompt(&server, 8, "s1", "hello");
+    wait(&server, 9, "s1");
+
+    let mut saw_running = false;
+    let mut saw_receipt = false;
+    let mut saw_wait = false;
+    while !saw_wait {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") => {
+                if frame["params"]["status"] == "running" {
+                    saw_running = true;
+                }
+            }
+            Some("session.event") => {}
+            _ => {
+                if frame["id"] == json!(8) {
+                    saw_receipt = true;
+                } else if frame["id"] == json!(9) {
+                    assert_eq!(frame["result"], json!({}));
+                    saw_wait = true;
+                } else {
+                    panic!("unexpected response frame: {frame}");
+                }
+            }
+        }
+    }
+    assert!(saw_running && saw_receipt, "the prompt was admitted");
+
+    server.close_stdin();
+    server.join();
+}

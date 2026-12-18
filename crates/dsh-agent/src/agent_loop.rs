@@ -216,11 +216,35 @@ pub fn run_logged(
     opening_user_messages: &[String],
     log: &mut impl SessionLog,
 ) -> Result<Outcome, String> {
+    // dsh-rs exec runs one turn per process, as dsh's exec entry does; the
+    // serve entry runs one turn per prompt with a continuing turn number.
+    run_logged_from(
+        conversation,
+        model,
+        tools,
+        max_steps,
+        1,
+        opening_user_messages,
+        log,
+    )
+}
+
+/// Like [`run_logged`], but the turn number starts at `start_turn` instead
+/// of 1: `serve` runs one turn per prompt of a session, and the session
+/// log's seq and the turn numbers stay continuous across them.
+pub fn run_logged_from(
+    conversation: &mut Conversation,
+    model: &mut impl Model,
+    tools: &mut impl Tools,
+    max_steps: u32,
+    start_turn: u64,
+    opening_user_messages: &[String],
+    log: &mut impl SessionLog,
+) -> Result<Outcome, String> {
     // The text of the last reply that carried tool calls, for a StepLimit
     // outcome; a reply that ends the loop returns its text directly.
     let mut last_text = String::new();
-    // dsh-rs runs one turn per process, as dsh's exec entry does.
-    let turn = 1u64;
+    let turn = start_turn;
     log.turn_start(turn);
     for step in 1..=max_steps {
         let step = step as u64;

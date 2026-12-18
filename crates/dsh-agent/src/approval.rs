@@ -32,6 +32,10 @@ pub struct EscalationAsk<'a> {
     pub justification: &'a str,
     /// The guard judge's defer rule, e.g. `"defer.escalation-outside-home"`.
     pub rule: &'a str,
+    /// The id of the tool call the ask belongs to (piece 8 step 13): dsh's
+    /// `approval/request` carries it as `callId`, so an answerer over the
+    /// wire can tie the answer back to the exact call.
+    pub call_id: &'a str,
 }
 
 /// The answerer of one escalation ask: `true` approves, anything else denies.

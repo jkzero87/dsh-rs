@@ -1,0 +1,1201 @@
+//! `dsh-rs serve`: the NDJSON JSON-RPC 2.0 server on stdio (piece 8 step
+//! 13), the same wire protocol `dsh --profile sdk` speaks. One line per
+//! frame, compact JSON, nothing else on stdout.
+//!
+//! The subset this server implements, and only this:
+//!
+//! - `initialize`: records the route (cwd, provider, model, reasoning
+//!   effort, token cap, whether server-to-client approval requests are
+//!   enabled). `cwd` must exist; the route is overwritten by a second
+//!   `initialize` (dsh allows re-initialization too).
+//! - `session/prompt`: text content blocks only. The first prompt of a
+//!   session id creates it and opens its conversation with dsh's three
+//!   user messages (the prompt is the task); later prompts append one user
+//!   message to the same conversation and the same session log, whose seq
+//!   stays continuous across turns. The receipt `{messageId}` returns as
+//!   soon as the prompt is queued — dsh returns the receipt the moment the
+//!   message is admitted, before the turn runs.
+//! - `session/wait`: resolves when the session has no queued prompt and no
+//!   turn is running (dsh's whenIdle). Waits run on their own thread: the
+//!   reader never blocks, so approval answers keep arriving mid-turn.
+//! - `session/working-directory/get`: returns the session's directory; an
+//!   unknown id creates the session (dsh's rule).
+//! - Notifications out: `session.status` (idle/running) and `session.event`
+//!   (the full session-log event envelope). The event object is built once
+//!   by the session writer and goes to the log file and the client as the
+//!   same bytes.
+//! - Server-to-client request `approval/request` when `initialize` set
+//!   `approvalRequests`: an escalated call the judge deferred is put to the
+//!   client; an error answer, a closed stdin, or an unknown outcome rejects
+//!   it (the ask fails closed, as dsh does without an answerer).
+//!
+//! Everything else — `session/query`, `session/resume`,
+//! `session/working-directory/set`, `shutdown`, image content blocks,
+//! subagents — answers a JSON-RPC error with dsh's unsupported-method code
+//! -32601, never a silent success. A malformed line answers `-32700` and
+//! the server keeps running (dsh ignores malformed lines; dsh-rs answers
+//! them, as the task requires).
+//!
+//! Threading: one reader thread parses and routes (requests to the worker,
+//! responses to the id waiters, never blocks on a turn); one worker thread
+//! runs one turn at a time across all sessions, and a prompt that arrives
+//! during a turn is queued and claimed by the next turn boundary without an
+//! idle in between (dsh's inbox rule: the driver keeps running while the
+//! inbox holds pending work). `session/wait` gets one short-lived thread
+//! per call. All stdout writes go through one locked writer, one full line
+//! per message, flushed.
+//!
+//! stdin close: pending approvals are rejected, queued prompts are dropped,
+//! the running turn stops before its next model or tool step with its
+//! `turn/end` logged, then the process exits 0.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Condvar, Mutex};
+use std::thread;
+
+use serde_json::{Value, json};
+
+use crate::agent_loop::{Model, run_logged_from};
+use crate::approval::{Approver, DenyAllApprover, EscalationAsk};
+use crate::conversation::Conversation;
+use crate::escalation::escalation_reason;
+use crate::live::{self, TimedTools};
+use crate::local_tools::LocalTools;
+use crate::session_log::{SessionWriter, WriterOptions};
+use crate::{Message, RequestHead};
+
+/// JSON-RPC error codes, as dsh's transport uses them.
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INTERNAL_ERROR: i64 = -32603;
+
+/// The one locked writer for every stdout message: one compact JSON line
+/// per message, flushed. Nothing else may print to stdout while it lives.
+pub struct OutWriter {
+    inner: Mutex<Box<dyn Write + Send>>,
+}
+
+impl OutWriter {
+    pub fn new(write: Box<dyn Write + Send>) -> Self {
+        OutWriter {
+            inner: Mutex::new(write),
+        }
+    }
+
+    /// Writes one frame as one line. A failed write is ignored: the client
+    /// is gone, and the process exits on stdin close anyway.
+    pub fn send(&self, frame: &Value) {
+        let Ok(line) = serde_json::to_string(frame) else {
+            return;
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = guard.write_all(line.as_bytes());
+        let _ = guard.write_all(b"\n");
+        let _ = guard.flush();
+    }
+}
+
+/// The route an `initialize` recorded: what every session of this server
+/// runs on.
+#[derive(Clone)]
+struct Route {
+    cwd: PathBuf,
+    #[allow(dead_code)]
+    provider: String,
+    model: String,
+    effort: String,
+    max_tokens: u32,
+    approval_requests: bool,
+}
+
+/// The state every thread shares. Mutations happen under `state`; anything
+/// that can unblock a waiter is followed by a `cv` notification.
+struct State {
+    initialized: bool,
+    route: Option<Route>,
+    /// Client session id -> the session's working directory.
+    sessions: HashMap<String, PathBuf>,
+    /// Prompts accepted but not yet claimed by the worker.
+    pending: HashMap<String, usize>,
+    /// Sessions with a turn running (or a queued prompt continuing it).
+    running: HashSet<String>,
+    stdin_closed: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    cv: Condvar,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Shared {
+            state: Mutex::new(State {
+                initialized: false,
+                route: None,
+                sessions: HashMap::new(),
+                pending: HashMap::new(),
+                running: HashSet::new(),
+                stdin_closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+/// The waiters of the server's own requests (`approval/request`): the
+/// worker registers a sender per id, the reader delivers the client's
+/// response (or rejects it: error answer, closed stdin, unknown outcome).
+struct PendingCalls {
+    next_id: AtomicU64,
+    waiters: Mutex<HashMap<Value, Sender<Result<Value, ()>>>>,
+}
+
+/// A prompt the reader admitted and the worker must run.
+struct PromptItem {
+    session_id: String,
+    text: String,
+}
+
+/// What `serve` needs beyond the wire: the model endpoint, the step cap,
+/// the session root, and the model factory (tests script the model; the
+/// live binary builds a [`LiveModel`] per prompt).
+pub struct ServeConfig {
+    pub base_url: String,
+    pub max_steps: u32,
+    /// The session root; `None` selects `~/.local/share/dsh-rs/sessions`.
+    pub sessions_root: Option<PathBuf>,
+    /// One model per prompt (the live binary closes over the base URL).
+    pub model_factory: Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>,
+    /// Set by the reader when stdin closes; the wrappers stop at the next
+    /// model or tool step.
+    pub interrupted: Arc<AtomicBool>,
+}
+
+/// Runs the server until stdin closes: blocks until the reader and the
+/// worker are done. Exits through this call; the caller then exits 0.
+pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeConfig) {
+    let shared = Arc::new(Shared::new());
+    let pending_calls = Arc::new(PendingCalls {
+        next_id: AtomicU64::new(1),
+        waiters: Mutex::new(HashMap::new()),
+    });
+    let (prompt_tx, prompt_rx) = mpsc::channel::<PromptItem>();
+
+    let reader_out = Arc::clone(&output);
+    let reader_shared = Arc::clone(&shared);
+    let reader_pending = Arc::clone(&pending_calls);
+    let reader_interrupted = Arc::clone(&config.interrupted);
+    let reader = thread::spawn(move || {
+        reader_loop(
+            input,
+            reader_out,
+            reader_shared,
+            reader_pending,
+            prompt_tx,
+            reader_interrupted,
+        )
+    });
+
+    let worker = thread::spawn(move || {
+        worker_loop(prompt_rx, shared, output, pending_calls, config)
+    });
+
+    // The worker ends first (it only ends when stdin closed), then the
+    // reader. A panic in either is a bug; the process dies with the panic.
+    let _ = worker.join();
+    let _ = reader.join();
+}
+
+// ---------------------------------------------------------------------------
+// The reader thread: parse, route, never block on a turn
+// ---------------------------------------------------------------------------
+
+fn reader_loop(
+    mut input: Box<dyn Read + Send>,
+    output: Arc<OutWriter>,
+    shared: Arc<Shared>,
+    pending_calls: Arc<PendingCalls>,
+    prompt_tx: Sender<PromptItem>,
+    interrupted: Arc<AtomicBool>,
+) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut line_reader = LineBuffer::new(&mut input);
+    loop {
+        buf.clear();
+        match line_reader.read_line(&mut buf) {
+            // EOF or a read error: the client is gone.
+            Ok(false) | Err(_) => {
+                // 1. Stop the worker at its next boundary.
+                interrupted.store(true, Ordering::SeqCst);
+                // 2. Reject every pending approval ask (fail closed).
+                let waiters: Vec<Sender<Result<Value, ()>>> = {
+                    let mut guard =
+                        pending_calls.waiters.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.drain().map(|(_, tx)| tx).collect()
+                };
+                for tx in waiters {
+                    let _ = tx.send(Err(()));
+                }
+                // 3. Wake every waiter and note the close; then drop the
+                // prompt channel so the worker sees the end of the queue.
+                {
+                    let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state.stdin_closed = true;
+                }
+                shared.cv.notify_all();
+                drop(prompt_tx);
+                return;
+            }
+            Ok(true) => {}
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let trimmed = text.trim_end_matches(['\n', '\r']);
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        let frame = match serde_json::from_str::<Value>(trimmed) {
+            Ok(frame) => frame,
+            // A malformed line: a parse error, and the server keeps running
+            // (dsh ignores such lines; dsh-rs answers them, as the task
+            // requires).
+            Err(_) => {
+                output.send(&error_frame(Value::Null, PARSE_ERROR, "parse error".to_string()));
+                continue;
+            }
+        };
+        // A valid JSON value that is not an object cannot carry a frame:
+        // dropped, as dsh's transport drops it.
+        let Some(obj) = frame.as_object() else {
+            continue;
+        };
+        let id = obj.get("id").cloned();
+        let method = obj.get("method").and_then(Value::as_str);
+        let params = obj.get("params").cloned();
+        match (id, method) {
+            (Some(id), Some(method)) => {
+                handle_request(id, params, method, &output, &shared, &prompt_tx);
+            }
+            (Some(id), None) => {
+                // A response to one of the server's requests.
+                let waiter = pending_calls
+                    .waiters
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&id);
+                if let Some(waiter) = waiter {
+                    let outcome = if obj.contains_key("error") {
+                        Err(())
+                    } else {
+                        Ok(obj.get("result").cloned().unwrap_or(Value::Null))
+                    };
+                    let _ = waiter.send(outcome);
+                }
+                // An unknown id: ignored, as dsh ignores it.
+            }
+            (None, Some(_method)) => {
+                // A client notification: dsh's server does not handle any,
+                // so it drops them too.
+            }
+            (None, None) => {
+                output.send(&error_frame(
+                    Value::Null,
+                    INVALID_REQUEST,
+                    "invalid request".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+fn handle_request(
+    id: Value,
+    params: Option<Value>,
+    method: &str,
+    output: &Arc<OutWriter>,
+    shared: &Arc<Shared>,
+    prompt_tx: &Sender<PromptItem>,
+) {
+    match method {
+        "initialize" => handle_initialize(id, params, output, shared),
+        "session/prompt" => handle_prompt(id, params, output, shared, prompt_tx),
+        "session/wait" => handle_wait(id, params, output, shared),
+        "session/working-directory/get" => handle_working_directory_get(id, params, output, shared),
+        // Everything else: dsh's unsupported-method code, never a silent
+        // success. `shutdown` is among them: dsh-rs serve exits on stdin
+        // close instead.
+        _ => output.send(&error_frame(
+            id,
+            METHOD_NOT_FOUND,
+            format!("method not found: {method}"),
+        )),
+    }
+}
+
+fn handle_initialize(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    shared: &Arc<Shared>,
+) {
+    let Some(params) = params.and_then(|p| p.as_object().cloned()) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "initialize: params are required".to_string(),
+        ));
+        return;
+    };
+    let require_str = |key: &str| -> Result<String, Value> {
+        match params.get(key).and_then(Value::as_str) {
+            Some(value) if !value.is_empty() => Ok(value.to_string()),
+            _ => Err(error_frame(
+                id.clone(),
+                INTERNAL_ERROR,
+                format!("initialize: {key} is required"),
+            )),
+        }
+    };
+    let cwd = match require_str("cwd") {
+        Ok(value) => value,
+        Err(frame) => {
+            output.send(&frame);
+            return;
+        }
+    };
+    let provider = match require_str("provider") {
+        Ok(value) => value,
+        Err(frame) => {
+            output.send(&frame);
+            return;
+        }
+    };
+    let model = match require_str("model") {
+        Ok(value) => value,
+        Err(frame) => {
+            output.send(&frame);
+            return;
+        }
+    };
+    // approvalRequests: a boolean when present; omission leaves the
+    // server's own answerers in control (dsh-rs has none, so the asks fail
+    // closed with the deny-all approver).
+    let approval_requests = match params.get("approvalRequests") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "initialize: approvalRequests must be a boolean".to_string(),
+            ));
+            return;
+        }
+    };
+    let effort = match params.get("reasoningEffort") {
+        None | Some(Value::Null) => live::DEFAULT_EFFORT.to_string(),
+        Some(Value::String(value)) if !value.is_empty() => value.clone(),
+        Some(_) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "initialize: reasoningEffort must be a non-empty string".to_string(),
+            ));
+            return;
+        }
+    };
+    let max_tokens = match params.get("maxTokens") {
+        None | Some(Value::Null) => live::MAX_COMPLETION_TOKENS,
+        Some(value) => match value.as_i64() {
+            Some(value) if value > 0 && value <= u32::MAX as i64 => value as u32,
+            _ => {
+                output.send(&error_frame(
+                    id,
+                    INTERNAL_ERROR,
+                    "initialize: maxTokens must be a positive integer".to_string(),
+                ));
+                return;
+            }
+        },
+    };
+    // The cwd must exist: every session runs its tools there, and the
+    // session log keys its directory by it.
+    let mut cwd_path = PathBuf::from(&cwd);
+    if cwd_path.is_relative() {
+        cwd_path = std::env::current_dir()
+            .unwrap_or_default()
+            .join(cwd_path);
+    }
+    let cwd_path = match cwd_path.canonicalize() {
+        Ok(path) => path,
+        Err(e) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                format!("initialize: cwd {cwd}: {e}"),
+            ));
+            return;
+        }
+    };
+
+    let route = Route {
+        cwd: cwd_path,
+        provider,
+        model,
+        effort,
+        max_tokens,
+        approval_requests,
+    };
+    {
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.route = Some(route);
+        state.initialized = true;
+    }
+    // dsh's serverInfo names the wire-stable runtime; dsh-rs names itself
+    // and carries its own version (a reported divergence).
+    output.send(&response_frame(
+        id,
+        json!({"serverInfo": {"name": "dsh-rs", "version": env!("CARGO_PKG_VERSION")}}),
+    ));
+}
+
+fn handle_prompt(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    shared: &Arc<Shared>,
+    prompt_tx: &Sender<PromptItem>,
+) {
+    let mut state_guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+    if !state_guard.initialized {
+        drop(state_guard);
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "SDK server is not initialized".to_string(),
+        ));
+        return;
+    }
+    let Some(params) = params.and_then(|p| p.as_object().cloned()) else {
+        drop(state_guard);
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/prompt: params are required".to_string(),
+        ));
+        return;
+    };
+    let session_id = match params.get("sessionId").and_then(Value::as_str) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => {
+            drop(state_guard);
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/prompt: sessionId is required".to_string(),
+            ));
+            return;
+        }
+    };
+    // timeZone: type-checked, value not used (dsh-rs records no client
+    // time zone; a reported omission).
+    let bad_time_zone = params
+        .get("timeZone")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none());
+    if bad_time_zone {
+        drop(state_guard);
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/prompt: timeZone must be a string".to_string(),
+        ));
+        return;
+    }
+    // Text content blocks only; an image or any other block type answers
+    // the unsupported-method code (the task lists images among them).
+    let mut texts = Vec::new();
+    match params.get("contentBlocks") {
+        Some(Value::Array(blocks)) if !blocks.is_empty() => {
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => match block.get("text").and_then(Value::as_str) {
+                        Some(text) => texts.push(text.to_string()),
+                        None => {
+                            drop(state_guard);
+                            output.send(&error_frame(
+                                id,
+                                INTERNAL_ERROR,
+                                "session/prompt: a text block needs a text".to_string(),
+                            ));
+                            return;
+                        }
+                    },
+                    Some(other) => {
+                        drop(state_guard);
+                        output.send(&error_frame(
+                            id,
+                            METHOD_NOT_FOUND,
+                            format!("unsupported content block type: {other}"),
+                        ));
+                        return;
+                    }
+                    None => {
+                        drop(state_guard);
+                        output.send(&error_frame(
+                            id,
+                            INTERNAL_ERROR,
+                            "session/prompt: a content block needs a type".to_string(),
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+        _ => {
+            drop(state_guard);
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/prompt: contentBlocks must be a non-empty array".to_string(),
+            ));
+            return;
+        }
+    }
+
+    let route = match state_guard.route.clone() {
+        Some(route) => route,
+        None => {
+            drop(state_guard);
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "SDK server is not initialized".to_string(),
+            ));
+            return;
+        }
+    };
+    // The first prompt of a session id creates it (dsh creates the session
+    // on the first prompt too); the worker opens the conversation and the
+    // log when it claims the prompt.
+    state_guard
+        .sessions
+        .entry(session_id.clone())
+        .or_insert_with(|| route.cwd.clone());
+    let pending = state_guard.pending.entry(session_id.clone()).or_insert(0);
+    *pending += 1;
+    // dsh wakes the agent inside the prompt handler: the running status
+    // goes out before the receipt. A prompt during a running turn only
+    // queues (the driver claims queued work itself), so no second status.
+    let was_idle = !state_guard.running.contains(&session_id);
+    if was_idle {
+        state_guard.running.insert(session_id.clone());
+        drop(state_guard);
+        output.send(&notification(
+            "session.status",
+            json!({"sessionId": session_id, "status": "running"}),
+        ));
+    } else {
+        drop(state_guard);
+    }
+
+    let item = PromptItem {
+        session_id: session_id.clone(),
+        text: texts.join("\n"),
+    };
+    if prompt_tx.send(item).is_err() {
+        // The worker is gone: nothing can run this prompt.
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/prompt: the server is shutting down".to_string(),
+        ));
+        return;
+    }
+    // The receipt: dsh returns the admitted message's id, the same id the
+    // user/message event carries. dsh-rs generates the log id at the step,
+    // so the receipt is a fresh uuid the log does not repeat (a reported
+    // divergence).
+    output.send(&response_frame(
+        id,
+        json!({"messageId": crate::session_log::uuid_v4().unwrap_or_default()}),
+    ));
+}
+
+fn handle_wait(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    shared: &Arc<Shared>,
+) {
+    let session_id = match wait_target(id.clone(), params, output, shared) {
+        Ok(session_id) => session_id,
+        Err(()) => return,
+    };
+    // The wait runs on its own thread: the reader never blocks on a turn,
+    // so approval answers and later requests keep flowing.
+    let waiter_id = id;
+    let waiter_output = Arc::clone(output);
+    let waiter_shared = Arc::clone(shared);
+    thread::spawn(move || {
+        let mut state = waiter_shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            let queued = state.pending.get(&session_id).copied().unwrap_or(0);
+            if queued == 0 && !state.running.contains(&session_id) {
+                break;
+            }
+            state = waiter_shared
+                .cv
+                .wait(state)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+        drop(state);
+        waiter_output.send(&response_frame(waiter_id, json!({})));
+    });
+}
+
+fn handle_working_directory_get(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    shared: &Arc<Shared>,
+) {
+    let Some(params) = params.and_then(|p| p.as_object().cloned()) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/working-directory/get: params are required".to_string(),
+        ));
+        return;
+    };
+    let session_id = match params.get("sessionId").and_then(Value::as_str) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/working-directory/get: sessionId is required".to_string(),
+            ));
+            return;
+        }
+    };
+    let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+    if !state.initialized {
+        drop(state);
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "SDK server is not initialized".to_string(),
+        ));
+        return;
+    }
+    let route = match state.route.clone() {
+        Some(route) => route,
+        None => {
+            drop(state);
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "SDK server is not initialized".to_string(),
+            ));
+            return;
+        }
+    };
+    // An unknown id creates the session (dsh's rule for this method).
+    let cwd = state
+        .sessions
+        .entry(session_id)
+        .or_insert_with(|| route.cwd.clone())
+        .clone();
+    drop(state);
+    output.send(&response_frame(id, json!({"cwd": cwd.to_string_lossy()})));
+}
+
+/// The shared checks of `session/wait`: initialized, a sessionId, and a
+/// session that exists (wait never creates one, as dsh's does not).
+fn wait_target(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    shared: &Arc<Shared>,
+) -> Result<String, ()> {
+    let Some(params) = params.and_then(|p| p.as_object().cloned()) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/wait: params are required".to_string(),
+        ));
+        return Err(());
+    };
+    let session_id = match params.get("sessionId").and_then(Value::as_str) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/wait: sessionId is required".to_string(),
+            ));
+            return Err(());
+        }
+    };
+    let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+    if !state.initialized {
+        drop(state);
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "SDK server is not initialized".to_string(),
+        ));
+        return Err(());
+    }
+    if !state.sessions.contains_key(&session_id) {
+        drop(state);
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            format!("unknown SDK session: {session_id}"),
+        ));
+        return Err(());
+    }
+    Ok(session_id)
+}
+
+// ---------------------------------------------------------------------------
+// The worker thread: one turn at a time, prompts queue between turns
+// ---------------------------------------------------------------------------
+
+/// One session's live state, owned by the worker: the conversation, the
+/// session writer (whose listener streams every event to the client), the
+/// turn number, and the opening messages of turn 1.
+struct SessionRuntime {
+    conversation: Conversation,
+    writer: SessionWriter,
+    turn: u64,
+    opening: Vec<String>,
+}
+
+/// Bridges the boxed model the factory produces to the loop's `impl Model`
+/// parameter: `dyn Model` is unsized, so it cannot go through a generic
+/// bound on its own.
+struct BoxedModel(Box<dyn Model>);
+
+impl Model for BoxedModel {
+    fn turn(&mut self, request: &str) -> Result<dsh_llm::Turn, String> {
+        self.0.turn(request)
+    }
+}
+
+fn worker_loop(
+    prompt_rx: Receiver<PromptItem>,
+    shared: Arc<Shared>,
+    output: Arc<OutWriter>,
+    pending_calls: Arc<PendingCalls>,
+    config: ServeConfig,
+) {
+    let mut sessions: HashMap<String, SessionRuntime> = HashMap::new();
+    let interrupted = Arc::clone(&config.interrupted);
+
+    // The first prompt blocks; later ones are claimed one at a time.
+    let mut next = match prompt_rx.recv() {
+        Ok(item) => item,
+        Err(_) => {
+            shutdown_state(&shared);
+            return;
+        }
+    };
+
+    loop {
+        // stdin closed: drop the queued prompts and exit; the running turn
+        // already stopped at its next boundary.
+        if interrupted.load(Ordering::SeqCst) {
+            break;
+        }
+        let session_id = next.session_id.clone();
+
+        // The prompt left the queue: it is claimed now.
+        {
+            let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pending) = state.pending.get_mut(&session_id) {
+                *pending = pending.saturating_sub(1);
+            }
+        }
+        shared.cv.notify_all();
+
+        // The session's runtime: opened at the first prompt.
+        let runtime = match ensure_runtime(
+            &mut sessions,
+            &session_id,
+            &next.text,
+            &shared,
+            &output,
+            &config,
+        ) {
+            Ok(runtime) => runtime,
+            Err(message) => {
+                // Unreachable without a broken fixture or clock; the turn
+                // is skipped and the session goes idle again.
+                eprintln!("dsh-rs serve: {message}");
+                match follow_up(&prompt_rx, &session_id, &shared, &output, &interrupted) {
+                    Some(item) => {
+                        next = item;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+        };
+
+        // The turn number: every prompt of a session is one turn, and the
+        // session log's seq stays continuous across them.
+        runtime.turn += 1;
+        let turn = runtime.turn;
+        if turn > 1 {
+            // dsh appends the new prompt to the same conversation; the log
+            // keeps appending to the same file.
+            runtime
+                .conversation
+                .push(&Message::User(next.text.clone()));
+        }
+        let opening = if turn == 1 {
+            runtime.opening.clone()
+        } else {
+            vec![next.text.clone()]
+        };
+
+        run_turn(
+            runtime,
+            &session_id,
+            turn,
+            &opening,
+            &shared,
+            &output,
+            &config,
+            &pending_calls,
+            &interrupted,
+        );
+
+        // After the turn: the queue decides what happens next.
+        match follow_up(&prompt_rx, &session_id, &shared, &output, &interrupted) {
+            Some(item) => next = item,
+            None => break,
+        }
+    }
+
+    // The process is exiting: every session goes quiet without further
+    // status notifications (the client is gone or about to be).
+    shutdown_state(&shared);
+}
+
+/// What the worker does after a turn (or a skipped one): the queue's head
+/// when it continues the activity, another session's prompt after idling
+/// this one, or `None` when stdin closed and the queue drained.
+///
+/// An empty queue idles the session and parks on the next prompt: the
+/// server lives until stdin closes, so `session/wait` gets its idle and
+/// the answer, and a later prompt still starts a new turn of the same
+/// session.
+fn follow_up(
+    prompt_rx: &Receiver<PromptItem>,
+    session_id: &str,
+    shared: &Arc<Shared>,
+    output: &Arc<OutWriter>,
+    interrupted: &AtomicBool,
+) -> Option<PromptItem> {
+    match prompt_rx.try_recv() {
+        Ok(item) if item.session_id == session_id => return Some(item),
+        Ok(item) => {
+            // Another session's prompt: idle this one first.
+            mark_idle(session_id, shared, output);
+            return Some(item);
+        }
+        Err(mpsc::TryRecvError::Empty) => {}
+        Err(mpsc::TryRecvError::Disconnected) => return None,
+    }
+    // Nothing queued: the session goes quiet (a prompt already counted in
+    // `pending` keeps it running — mark_idle checks), then the worker parks
+    // on the next prompt of any session. A closed channel means stdin
+    // closed and the queue drained.
+    mark_idle(session_id, shared, output);
+    if interrupted.load(Ordering::SeqCst) {
+        return None;
+    }
+    prompt_rx.recv().ok()
+}
+
+/// Opens (once) and returns the session's runtime.
+fn ensure_runtime<'a>(
+    sessions: &'a mut HashMap<String, SessionRuntime>,
+    session_id: &str,
+    first_text: &str,
+    shared: &Arc<Shared>,
+    output: &Arc<OutWriter>,
+    config: &ServeConfig,
+) -> Result<&'a mut SessionRuntime, String> {
+    if !sessions.contains_key(session_id) {
+        let route = {
+            let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .route
+                .clone()
+                .ok_or("the server lost its route".to_string())?
+        };
+        let head = RequestHead {
+            model: route.model.clone(),
+            max_completion_tokens: route.max_tokens,
+            reasoning_effort: route.effort.clone(),
+        };
+        let (conversation, opening) =
+            live::opening_conversation(&head, &route.cwd, first_text)?;
+        // The session writer streams every event to the client: the line it
+        // builds once is written to the log and sent as the session.event
+        // notification, the same bytes both places.
+        let mut writer = SessionWriter::open(WriterOptions {
+            sessions_root: config.sessions_root.as_deref(),
+            cwd: &route.cwd,
+            model: &route.model,
+            reasoning_effort: &route.effort,
+            max_completion_tokens: route.max_tokens,
+        });
+        if let Some(path) = writer.path() {
+            eprintln!("dsh-rs serve: session {session_id} log: {}", path.display());
+        }
+        let event_output = Arc::clone(output);
+        let event_session = session_id.to_string();
+        writer.set_listener(Box::new(move |line: &str| {
+            // The log line is the event envelope; parse it back so the
+            // notification carries exactly what the log recorded.
+            let event: Value = match serde_json::from_str(line) {
+                Ok(event) => event,
+                Err(_) => return,
+            };
+            event_output.send(&notification(
+                "session.event",
+                json!({"sessionId": event_session, "event": event}),
+            ));
+        }));
+        sessions.insert(
+            session_id.to_string(),
+            SessionRuntime {
+                conversation,
+                writer,
+                turn: 0,
+                opening,
+            },
+        );
+    }
+    Ok(sessions.get_mut(session_id).expect("just inserted"))
+}
+
+/// Runs one prompt as one turn of its session.
+#[allow(clippy::too_many_arguments)]
+fn run_turn(
+    runtime: &mut SessionRuntime,
+    session_id: &str,
+    turn: u64,
+    opening: &[String],
+    shared: &Arc<Shared>,
+    output: &Arc<OutWriter>,
+    config: &ServeConfig,
+    pending_calls: &Arc<PendingCalls>,
+    interrupted: &Arc<AtomicBool>,
+) {
+    let route = {
+        let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.route.clone()
+    };
+    let Some(route) = route else {
+        return;
+    };
+    // The approver: the client when initialize enabled approval requests,
+    // the deny-all approver otherwise (the ask then fails closed, as dsh
+    // does without an answerer).
+    let approver: Box<dyn Approver> = if route.approval_requests {
+        Box::new(JsonRpcApprover {
+            session_id: session_id.to_string(),
+            out: Arc::clone(output),
+            pending: Arc::clone(pending_calls),
+        })
+    } else {
+        Box::new(DenyAllApprover)
+    };
+    let cwd = {
+        let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .sessions
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| route.cwd.clone())
+    };
+    let mut model = BoxedModel((config.model_factory)());
+    let mut tools = TimedTools::new(
+        LocalTools::with_approver(cwd, approver, true),
+        Arc::clone(interrupted),
+    );
+    let result = run_logged_from(
+        &mut runtime.conversation,
+        &mut model,
+        &mut tools,
+        config.max_steps,
+        turn,
+        opening,
+        &mut runtime.writer,
+    );
+    if let Err(error) = result {
+        // The loop logged the step end and the turn end around it; the
+        // stderr line keeps the client's side debuggable.
+        eprintln!("dsh-rs serve: turn {turn} of {session_id} ended with an error: {error}");
+    }
+}
+
+/// The session's turn ended: idle when nothing is queued for it. A session
+/// with a queued prompt stays running — the worker claims it next, with no
+/// idle in between (dsh's inbox rule).
+fn mark_idle(session_id: &str, shared: &Arc<Shared>, output: &Arc<OutWriter>) {
+    let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+    let queued = state.pending.get(session_id).copied().unwrap_or(0);
+    if queued == 0 {
+        state.running.remove(session_id);
+        // Under the lock, so the wire order of statuses is the state order.
+        output.send(&notification(
+            "session.status",
+            json!({"sessionId": session_id, "status": "idle"}),
+        ));
+    }
+    // A `session/wait` sleeps on this condvar until the session is quiet:
+    // every state change that can end a wait must notify it.
+    shared.cv.notify_all();
+}
+
+/// stdin closed: every session goes quiet and every waiter wakes.
+fn shutdown_state(shared: &Arc<Shared>) {
+    let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+    let session_ids: Vec<String> = state.sessions.keys().cloned().collect();
+    for session_id in session_ids {
+        state.pending.insert(session_id.clone(), 0);
+        state.running.remove(&session_id);
+    }
+    drop(state);
+    shared.cv.notify_all();
+}
+
+// ---------------------------------------------------------------------------
+// The approval approver: the client answers, or the ask fails closed
+// ---------------------------------------------------------------------------
+
+/// The answerer of escalated asks over the wire (piece 8 step 13): an
+/// `approval/request` goes to the client, and the answer decides. An error
+/// answer, a closed stdin, or any outcome other than `allowed-once`
+/// rejects: the ask fails closed, as dsh does without an answerer.
+struct JsonRpcApprover {
+    session_id: String,
+    out: Arc<OutWriter>,
+    pending: Arc<PendingCalls>,
+}
+
+impl Approver for JsonRpcApprover {
+    fn ask(&mut self, ask: &EscalationAsk) -> bool {
+        let id = Value::Number(
+            self.pending
+                .next_id
+                .fetch_add(1, Ordering::SeqCst)
+                .into(),
+        );
+        let (tx, rx) = mpsc::channel();
+        self.pending
+            .waiters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.clone(), tx);
+        // dsh's ask shape: session, tool, the exact call, the audit reason.
+        let reason = escalation_reason(ask.mode, ask.justification);
+        self.out.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "approval/request",
+            "params": {
+                "sessionId": self.session_id,
+                "toolName": ask.tool_name,
+                "callId": ask.call_id,
+                "reason": reason,
+            },
+        }));
+        match rx.recv() {
+            // The reader rejects (Err) when stdin closed or the answer was
+            // an error frame; either way the ask fails closed.
+            Ok(Ok(result)) => {
+                result.get("outcome").and_then(Value::as_str) == Some("allowed-once")
+            }
+            Ok(Err(())) | Err(_) => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frames
+// ---------------------------------------------------------------------------
+
+fn response_frame(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn error_frame(id: Value, code: i64, message: String) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn notification(method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "method": method, "params": params})
+}
+
+// ---------------------------------------------------------------------------
+// stdin reading
+// ---------------------------------------------------------------------------
+
+/// Reads one line at a time from a `Read`: a helper because the reader is
+/// a `Box<dyn Read>` (a pipe in production, a duplex stream in tests) and
+/// `BufReader` cannot be built over a borrowed `dyn Read` that the loop also
+/// needs to drop.
+struct LineBuffer<'a> {
+    source: &'a mut Box<dyn Read + Send>,
+    pending: Vec<u8>,
+}
+
+impl<'a> LineBuffer<'a> {
+    fn new(source: &'a mut Box<dyn Read + Send>) -> Self {
+        LineBuffer {
+            source,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Reads into `buf` up to and including the next `\n`; returns false at
+    /// EOF. Leftover bytes carry over to the next call.
+    fn read_line(&mut self, buf: &mut Vec<u8>) -> Result<bool, std::io::Error> {
+        loop {
+            if let Some(position) = self.pending.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=position).collect();
+                buf.extend_from_slice(&line);
+                return Ok(true);
+            }
+            let mut chunk = [0u8; 8192];
+            match self.source.read(&mut chunk) {
+                Ok(0) => {
+                    // EOF: hand back whatever is left as one line.
+                    if self.pending.is_empty() {
+                        return Ok(false);
+                    }
+                    let line = std::mem::take(&mut self.pending);
+                    buf.extend_from_slice(&line);
+                    return Ok(true);
+                }
+                Ok(count) => self.pending.extend_from_slice(&chunk[..count]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}

@@ -165,7 +165,10 @@ impl LocalTools {
         Self::with_approver(cwd, Box::new(crate::approval::DenyAllApprover), false)
     }
 
-    fn with_approver(cwd: PathBuf, approver: Box<dyn Approver>, reaches_user: bool) -> Self {
+    /// With a custom approver (piece 8 step 13: `serve` puts the wire
+    /// approver here); `reaches_user` says whether the approver can ask the
+    /// user, which decides the outcome text of a failed ask.
+    pub fn with_approver(cwd: PathBuf, approver: Box<dyn Approver>, reaches_user: bool) -> Self {
         let cwd_real = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
         Self {
             cwd,
@@ -1186,6 +1189,7 @@ impl LocalTools {
                     mode: &mode,
                     justification: &justification,
                     rule: &rule,
+                    call_id: &call.id,
                 };
                 if self.approver.ask(&ask) {
                     let approvals =
