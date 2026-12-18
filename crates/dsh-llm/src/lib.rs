@@ -5,8 +5,8 @@
 //! seen into a `Turn`. Deltas are appended into `String`s with `push_str`, so
 //! parsing a response of length n costs O(n); the step-2 parser rebuilt the
 //! whole accumulated text (and every tool-call `arguments`) on each delta,
-//! which was quadratic. `serde_json` values are built exactly once, in
-//! `finish`.
+//! which was quadratic. `serde_json` values are built only when a turn is
+//! rendered as JSON (`Turn::turn_to_json`), never during parsing.
 //!
 //! `parse_stream` remains the one-shot entry point: `new()` + `feed(raw)` +
 //! `finish()`.
@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 /// A fully-parsed model turn, in dsh's shape.
 pub struct Turn {
     /// Content blocks in the order they first appeared in the stream.
-    pub content: Vec<Value>,
+    pub content: Vec<Block>,
     /// "stop", "toolUse" or "length".
     pub stop_reason: String,
     /// Token usage: inputTokens, outputTokens, totalTokens and
@@ -31,7 +31,10 @@ impl Turn {
     /// the shape of dsh's recorded assistant message.
     pub fn turn_to_json(&self) -> Value {
         let mut obj = Map::new();
-        obj.insert("content".to_string(), Value::Array(self.content.clone()));
+        obj.insert(
+            "content".to_string(),
+            Value::Array(self.content.iter().map(Block::to_json).collect()),
+        );
         obj.insert(
             "stopReason".to_string(),
             Value::String(self.stop_reason.clone()),
@@ -41,10 +44,11 @@ impl Turn {
     }
 }
 
-/// One content block while the stream is being consumed. Text is accumulated
-/// with `push_str`; `serde_json` values are built from these only once, in
-/// `StreamParser::finish`.
-enum Block {
+/// One content block of a turn: reasoning text, answer text, or one tool
+/// call. Text is accumulated with `push_str` while the stream is consumed;
+/// the JSON shape is rendered by [`Block::to_json`] only when asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Block {
     Reasoning(String),
     Text(String),
     ToolCall {
@@ -52,6 +56,28 @@ enum Block {
         name: String,
         arguments: String,
     },
+}
+
+impl Block {
+    /// The JSON shape of this block in dsh's recorded assistant message:
+    /// `{"type":"reasoning","text":...}`, `{"type":"text","text":...}` or
+    /// `{"type":"tool-call","id":...,"name":...,"arguments":...}`.
+    fn to_json(&self) -> Value {
+        match self {
+            Block::Reasoning(text) => json!({ "type": "reasoning", "text": text }),
+            Block::Text(text) => json!({ "type": "text", "text": text }),
+            Block::ToolCall {
+                id,
+                name,
+                arguments,
+            } => json!({
+                "type": "tool-call",
+                "id": id,
+                "name": name,
+                "arguments": arguments,
+            }),
+        }
+    }
 }
 
 /// Incremental parser for one Basalt SSE stream (one turn).
@@ -174,24 +200,9 @@ impl StreamParser {
             usage_json.insert("cacheReadTokens".to_string(), json!(cached_tokens));
         }
 
-        let content = self
-            .blocks
-            .into_iter()
-            .map(|block| match block {
-                Block::Reasoning(text) => json!({ "type": "reasoning", "text": text }),
-                Block::Text(text) => json!({ "type": "text", "text": text }),
-                Block::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                } => json!({
-                    "type": "tool-call",
-                    "id": id,
-                    "name": name,
-                    "arguments": arguments,
-                }),
-            })
-            .collect();
+        // The blocks move into the turn as they are; their JSON shape is
+        // rendered on demand by Block::to_json.
+        let content = self.blocks;
 
         Ok(Turn {
             content,

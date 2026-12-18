@@ -1,0 +1,201 @@
+//! The agent loop replayed against a real dsh conversation: 5 model steps,
+//! 4 tool calls. The recorded model replies and tool results go in; every
+//! request the loop produces must equal dsh's recorded request byte for byte.
+
+use dsh_agent::agent_loop::{Model, Stop, Tools, run};
+use dsh_agent::conversation::Conversation;
+use dsh_agent::{Message, RequestHead, ToolCall};
+use dsh_llm::{Block, Turn, parse_stream};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+
+fn fixture(name: &str) -> Vec<u8> {
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    fs::read(&path).unwrap_or_else(|error| panic!("read {path}: {error}"))
+}
+
+fn request_fixture(step: usize) -> String {
+    String::from_utf8(fixture(&format!("minimal-{step:03}-request.json"))).expect("UTF-8")
+}
+
+fn recorded_messages(step: usize) -> Vec<Value> {
+    let body: Value = serde_json::from_str(&request_fixture(step)).expect("request JSON");
+    body["messages"].as_array().expect("messages").clone()
+}
+
+fn head() -> RequestHead {
+    let body: Value = serde_json::from_str(&request_fixture(1)).expect("request JSON");
+    RequestHead {
+        model: body["model"].as_str().expect("model").to_string(),
+        max_completion_tokens: body["max_completion_tokens"].as_u64().expect("tokens") as u32,
+        reasoning_effort: body["reasoning_effort"].as_str().expect("effort").to_string(),
+    }
+}
+
+/// The three user messages that open the recorded conversation.
+fn opened_conversation() -> Conversation {
+    let mut conversation = Conversation::new(&head());
+    for message in &recorded_messages(1)[1..] {
+        let text = message["content"].as_str().expect("user text");
+        conversation.push(&Message::User(text.to_string()));
+    }
+    conversation
+}
+
+/// Checks each request against the recording, then answers with the recorded stream.
+struct RecordedModel {
+    step: usize,
+}
+
+impl Model for RecordedModel {
+    fn turn(&mut self, request: &str) -> Result<Turn, String> {
+        self.step += 1;
+        let expected = request_fixture(self.step);
+        if request != expected {
+            let (a, b) = (request.as_bytes(), expected.as_bytes());
+            let at = a.iter().zip(b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+            let around = |bytes: &[u8]| {
+                let end = (at + 60).min(bytes.len());
+                String::from_utf8_lossy(&bytes[at.saturating_sub(60).min(end)..end]).into_owned()
+            };
+            panic!(
+                "request {} differs at byte {at}\n built: {}\n  dsh: {}",
+                self.step,
+                around(a),
+                around(b)
+            );
+        }
+        parse_stream(&fixture(&format!("minimal-{:03}-response.raw", self.step)))
+    }
+}
+
+/// Answers each call with the result dsh recorded for that call id.
+struct RecordedTools {
+    results: HashMap<String, String>,
+    calls: Vec<String>,
+}
+
+impl Tools for RecordedTools {
+    fn call(&mut self, call: &ToolCall) -> String {
+        self.calls.push(call.name.clone());
+        self.results.remove(&call.id).expect("a recorded result, used once")
+    }
+}
+
+#[test]
+fn recorded_conversation_replays_byte_for_byte() {
+    let results = recorded_messages(5)
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| {
+            let text = |key: &str| message[key].as_str().expect("tool message").to_string();
+            (text("tool_call_id"), text("content"))
+        })
+        .collect();
+    let mut model = RecordedModel { step: 0 };
+    let mut tools = RecordedTools { results, calls: Vec::new() };
+    let mut conversation = opened_conversation();
+
+    let outcome = run(&mut conversation, &mut model, &mut tools, 10).expect("loop runs");
+
+    assert_eq!(outcome.stop, Stop::Finished);
+    assert_eq!((outcome.steps, model.step), (5, 5));
+    assert_eq!(tools.calls, ["read", "bash", "bash", "bash"]);
+    assert!(tools.results.is_empty(), "every recorded result was used");
+    let last = parse_stream(&fixture("minimal-005-response.raw")).expect("last reply");
+    let text = last.content.iter().find_map(|block| match block {
+        Block::Text(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert_eq!(Some(outcome.text.as_str()), text);
+}
+
+/// A model that answers from a list and keeps the requests it received.
+struct ScriptedModel {
+    turns: Vec<Result<Turn, String>>,
+    requests: Vec<String>,
+}
+
+impl ScriptedModel {
+    fn new(mut turns: Vec<Result<Turn, String>>) -> Self {
+        turns.reverse();
+        ScriptedModel { turns, requests: Vec::new() }
+    }
+}
+
+impl Model for ScriptedModel {
+    fn turn(&mut self, request: &str) -> Result<Turn, String> {
+        self.requests.push(request.to_string());
+        self.turns.pop().expect("a scripted turn")
+    }
+}
+
+/// Echoes the call id and records the order of the calls.
+#[derive(Default)]
+struct EchoTools(Vec<String>);
+
+impl Tools for EchoTools {
+    fn call(&mut self, call: &ToolCall) -> String {
+        self.0.push(call.id.clone());
+        format!("result of {}", call.id)
+    }
+}
+
+fn turn(stop_reason: &str, content: Vec<Block>) -> Result<Turn, String> {
+    Ok(Turn { content, stop_reason: stop_reason.to_string(), usage: Value::Null })
+}
+
+fn tool_call(id: &str) -> Block {
+    Block::ToolCall { id: id.to_string(), name: "bash".to_string(), arguments: "{}".to_string() }
+}
+
+#[test]
+fn several_calls_in_one_turn_run_in_order() {
+    let mut model = ScriptedModel::new(vec![
+        turn("toolUse", vec![tool_call("a"), tool_call("b")]),
+        turn("stop", vec![Block::Text("done".to_string())]),
+    ]);
+    let mut tools = EchoTools::default();
+    let outcome = run(&mut opened_conversation(), &mut model, &mut tools, 10).expect("loop runs");
+    assert_eq!((outcome.stop, outcome.steps, outcome.text.as_str()), (Stop::Finished, 2, "done"));
+    assert_eq!(tools.0, ["a", "b"]);
+    let request: Value = serde_json::from_str(&model.requests[1]).expect("valid JSON");
+    let messages = request["messages"].as_array().expect("messages");
+    let ids: Vec<_> = messages[messages.len() - 2..].iter().map(|m| &m["tool_call_id"]).collect();
+    assert_eq!(ids, ["a", "b"]);
+}
+
+#[test]
+fn a_reply_cut_by_the_token_limit_never_runs_its_tools() {
+    let mut model = ScriptedModel::new(vec![turn("length", vec![tool_call("cut")])]);
+    let mut tools = EchoTools::default();
+    let outcome = run(&mut opened_conversation(), &mut model, &mut tools, 10).expect("loop runs");
+    assert_eq!((outcome.stop, outcome.steps), (Stop::TokenLimit, 1));
+    assert!(tools.0.is_empty());
+}
+
+#[test]
+fn the_step_limit_stops_the_loop() {
+    let calls = (0..3).map(|n| turn("toolUse", vec![tool_call(&n.to_string())])).collect();
+    let mut model = ScriptedModel::new(calls);
+    let mut tools = EchoTools::default();
+    let outcome = run(&mut opened_conversation(), &mut model, &mut tools, 3).expect("loop runs");
+    assert_eq!((outcome.stop, outcome.steps), (Stop::StepLimit, 3));
+    assert_eq!(model.requests.len(), 3);
+}
+
+#[test]
+fn a_model_error_ends_the_loop() {
+    let mut model = ScriptedModel::new(vec![Err("connection closed".to_string())]);
+    let result = run(&mut opened_conversation(), &mut model, &mut EchoTools::default(), 10);
+    assert_eq!(result.err().as_deref(), Some("connection closed"));
+}
+
+#[test]
+fn asking_twice_for_the_request_gives_the_same_bytes() {
+    let mut conversation = opened_conversation();
+    let first = conversation.request().to_string();
+    assert_eq!(first, request_fixture(1));
+    assert_eq!(conversation.request(), first);
+}

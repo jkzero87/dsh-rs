@@ -110,6 +110,7 @@ dependencies = [
 name = "dsh-agent"
 version = "0.1.0"
 dependencies = [
+ "dsh-llm",
  "memchr",
  "serde_json",
 ]

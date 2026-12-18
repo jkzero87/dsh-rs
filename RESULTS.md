@@ -839,3 +839,29 @@ Notes:
 - The measurement covers UTF-8 decoding plus formatting, in memory, with no disk access. Peak RSS includes the loaded files on both sides.
 - It is microseconds against a model step of about 0.8 s: a correct building block, not a speedup the user can feel.
 - A cut emoji becomes U+FFFD in Rust; dsh keeps half of it. The comparison normalizes dsh's side (`.toWellFormed()`).
+
+## Piece 8 step 6 — agent loop replayed, request grown by appending (2026-12-18)
+
+The agent loop (`crates/dsh-agent/src/agent_loop.rs`) replays the recorded 5-step dsh conversation: `RecordedModel` checks every request the loop produces against `minimal-NNN-request.json` and answers with the recorded raw stream; `RecordedTools` answers each call with the result dsh recorded for that call id. What the replay proves: 5 requests byte-identical to dsh's, 4 tool calls run in order (`read`, `bash`, `bash`, `bash`), and the loop's text equals the last recorded reply's text. 6 replay tests pass; earlier tests pass unchanged.
+
+The request grows by appending (`crates/dsh-agent/src/conversation.rs`): the head (through the developer message) and the tail are written once; each message is serialized once, when pushed. `build_request` keeps its signature and delegates to `Conversation`. In dsh-llm, `Block` is public and `Turn.content` carries the typed blocks; the JSON shape moved to `Block::to_json`, used by `turn_to_json`, so its output does not change.
+
+Bench, 3 alternating runs per side, output in `scratch/request-growth`; ms per session (12 internal rounds; first round and warm median of the last 8). Medians of the 3 runs:
+
+| Steps | Side | first ms | warm median ms |
+|---|---|---|---|
+| 13 | Node (JSON.stringify) | 3.17 | 1.64 |
+| 13 | Rust rebuild | 0.53 | 0.41 |
+| 13 | Rust append | 0.13 | 0.06 |
+| 100 | Node (JSON.stringify) | 142.82 | 116.20 |
+| 100 | Rust rebuild | 17.91 | 15.60 |
+| 100 | Rust append | 0.78 | 0.29 |
+
+The last request file is byte-identical on all three sides in every group (`cmp` node vs rebuild, node vs append): 78656 bytes at 13 steps, 462598 bytes at 100 steps.
+
+Decision (rule fixed before seeing the numbers): keep append — the files are identical and its median of the 3 runs is equal or better than Node's in first round and warm median, for 13 and for 100 steps (0.13 vs 3.17 and 0.06 vs 1.64; 0.78 vs 142.82 and 0.29 vs 116.20 ms).
+
+Notes:
+- The model replies and the tool results are recorded. No live model and no real tool ran in this step.
+- Node's number is JSON.stringify only, a lower bound for dsh.
+- It is milliseconds per session against about 0.8 s per model step: the gain is that the cost stops growing with the square of the conversation, not a speedup the user can feel.
