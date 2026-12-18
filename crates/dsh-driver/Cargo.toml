@@ -1,0 +1,12 @@
+[package]
+name = "dsh-driver"
+version = "0.1.0"
+edition = "2021"
+description = "Rust SDK driver: reproduces tools/sdk_probe.py frame-for-frame (piece 5)"
+
+[[bin]]
+name = "dsh-drive"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
