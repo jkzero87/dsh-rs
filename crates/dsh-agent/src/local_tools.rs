@@ -91,8 +91,8 @@ impl LocalTools {
                 return "Error: invalid arguments: missing required property \"file_path\""
                     .to_string()
             }
-            Some(value) => match value.as_str().map(str::trim) {
-                Some(path) if !path.is_empty() => path,
+            Some(value) => match value.as_str() {
+                Some(path) if !path.trim().is_empty() => path,
                 _ => {
                     return "Error: invalid arguments: file_path must be a non-empty string"
                         .to_string()
@@ -154,8 +154,8 @@ impl LocalTools {
             Ok(args) => args,
             Err(message) => return format!("Error: {message}"),
         };
-        let command = match args.get("command").and_then(Value::as_str).map(str::trim) {
-            Some(command) if !command.is_empty() => command.to_string(),
+        let command = match args.get("command").and_then(Value::as_str) {
+            Some(command) if !command.trim().is_empty() => command.to_string(),
             _ => {
                 return "Error: invalid arguments: invalid command: expected a non-empty string"
                     .to_string()
