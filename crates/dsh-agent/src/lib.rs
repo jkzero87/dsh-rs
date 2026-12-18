@@ -7,6 +7,9 @@
 //! tools, reasoning_effort; compact JSON (no spaces after `,` or `:`);
 //! strings as raw UTF-8 (no \uXXXX escaping). JSON is produced only here.
 
+pub mod bash_output;
+pub mod read_output;
+
 /// The parts of a request head that stay fixed within a conversation.
 pub struct RequestHead {
     pub model: String,
