@@ -788,3 +788,19 @@ Findings about the model server:
 - Usage mapping verified on all 3 steps: inputTokens = prompt_tokens - cached_tokens, outputTokens = completion_tokens, totalTokens = prompt_tokens + completion_tokens, cacheReadTokens = cached_tokens when positive.
 - Basalt adds a timings chunk per request. Step 1: decode 194.6 tok/s, prefill 2,936 tok/s, 87 of 111 drafted tokens accepted.
 - Prompt cache, measured (Basalt 0.7.2 as launched: one running conversation, --max-running 1; default 6 prompt checkpoints in RAM; conversation cache off). The request prefix dsh sends is identical across sessions; the only per-session text, the sampled time, is in the last message. Two new sdk-profile sessions 5 s apart: 8948 tokens with 0 cached (ttft 2.9 s), then 8948 with 8410 cached (0.7 s). New desktop-profile sessions reuse 6,397 tokens on their first step (ttft 1.5-1.9 s for 9-11K prompts); the rest is mostly the new task text. Misses seen in the last 80 server requests (5 with 0 cached): the first request of a prefix not used recently (sdk profile, dsh-llm-call replays), and once the agent's own 20,647-token conversation after two foreign requests ran in between (4.8 s). After a single foreign request the agent's conversation was restored (55,369 of 55,438 cached). Correction: an earlier version of this note said step 1 of every new session misses the cache and blamed session routing; that came from sdk-profile sessions only, and dsh sends no session header.
+
+## Piece 7 — Sandboxed exec from Rust, no runner process (2026-12-17)
+
+crates/dsh-exec runs one command as systemd-run scope -> bwrap -> bash, with dsh's flags (linux-scope.ts scopeArgs, bwrap/src/index.ts bwrapProfileArgs) and dsh's environment rule (scrub /KEY|PASSWORD|SECRET|TOKEN/i and DSH_*, then NO_COLOR=1, TERM=dumb, PAGER=cat, GIT_PAGER=cat). There is no runner process and no launch-request file: systemd-run is spawned with the target environment itself (env_clear + envs), which already contains what systemd-run needs to reach the user manager, and bwrap's --chdir sets the working directory.
+
+Design lesson: the first version passed the environment as bwrap --setenv arguments. Any local process can read another process's argv (/proc/<pid>/cmdline), which is exactly why dsh hands the environment to its runner through a 0600 file. The fix passes it through the process environment, never on argv, with a test that no env value appears in the argv.
+
+| Probe (same command through dsh's bash tool and through dsh-exec) | Result |
+|---|---|
+| pwd, uid/gid, stdout+stderr+exit 3, write in workspace, write to /etc denied (EROFS), private /tmp, quoting, invalid UTF-8 | identical |
+| PID namespace | same shape (bwrap PID 1, bash PID 2); the oracle ran inside python, hence extra processes |
+| Environment names | dsh adds 8 trusted DSH_* variables (session id, home, profile...) after the scrub; dsh-exec takes the environment from its caller, so the agent of piece 8 supplies them |
+| Timeout 2000 ms on "sleep 30 & sleep 30" | killed through the scope at 2013 ms, timed_out true; sleep processes before/after: 0 -> 0 |
+| "sleep 300 & echo started" | returned in 19 ms with "started"; the background sleep dies with the sandbox (bwrap is PID 1 of the namespace) |
+| Whole dsh-exec call running "true", 20 runs | median 22.0 ms, p90 27.0 ms (dsh's bash tool: 74.9 ms p50 execute window; boundaries are not identical: dsh adds Node, plugins and output collection) |
+| Leftover scope units after the checks | none |
