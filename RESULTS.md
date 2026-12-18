@@ -891,3 +891,20 @@ Tests: `cargo test -p dsh-agent -p dsh-llm` 41 passed, 0 failed, 3 ignored (the 
 First real run (`exec --cwd ~/dsh-rs`, task: whether `kill_scope`'s 5 s cap matches dsh's `SYSTEMCTL_TIMEOUT_MS`): 5 steps, exit code 0, and the correct answer — yes, both are 5 seconds. The model's first step called `grep`, which `LocalTools` does not implement yet; it got the "not available" text and switched to `bash`, so the loop carried on. Known gaps unchanged: no background jobs, no approvals, and the model only has working `read` and `bash` tools although the schemas advertise more.
 
 No benchmark was run here: this is the first live task, the measurement comes with the dsh vs dsh-rs comparison.
+
+## Piece 8 step 9 — grep, glob, edit and write tools (2026-12-18)
+
+The four remaining file tools landed in `crates/dsh-agent/src/local_tools.rs`, matching dsh's behavior text for text (verified against `~/deepseek-harness`, read-only):
+
+- `grep`: runs the packaged ripgrep (`DSH_RS_RG` override, else the one bundled with DeepSeek-Harness) with `--no-config --json`, groups matches per file (`Line N: text`), validates `include` (one positive glob, no commas, no `!`), caps at 250 matches and previews lines at 2000 bytes with ` (line truncated)`, prints the same footers dsh prints (`Found N of M matches`, `(The complete result could not be saved; …)`), joins ripgrep's stderr with the partial-search note when the search was cut, and kills the process after a 30 s deadline.
+- `glob`: `rg --files --sort=modified --no-ignore --hidden` with the pattern as a `--glob`, excludes the six VCS metadata directories, prunes directory traversal when the pattern starts with plain directory names, caps at 100 paths with dsh's `(Showing N of M paths. …)` footer, dedupes, and reports `No files found`.
+- `edit`: requires a prior `read` (or `write`) of the file — the observation records dev/ino/size/mtime/ctime and the real path behind symlinks; refuses paths that resolve outside the working directory; normalizes CRLF to LF for matching and restores CRLF when the file was CRLF; errors match dsh exactly (not read, changed since read, no longer exists, not found, matched N times, `replace_all`); success texts `The file … has been updated successfully.` / `… All occurrences were successfully replaced.`
+- `write`: same observation and containment rules, `createIfAbsent` semantics (a new file is created, an existing unread one is refused), success envelope `<path>…</path>\n<type>file</type>\n<content>\nCreated|Updated file\n</content>`.
+
+Path display normalizes lexically (`..` and `.` resolved without touching the filesystem) like dsh's `path.resolve`, while access checks canonicalize, so a symlink inside the working directory that points out is refused and one that points in edits the target.
+
+Tests: `cargo test -p dsh-agent --test local_tools` 10 passed, 0 failed, 3 ignored; the 7 new tests cover grep grouping/caps/line previews/validation, glob listing/VCS exclusion/path/caps, edit's read-before-write and CRLF rules, containment for `..`, symlinks out and dangling links, and write's create/update/stale/gone/not-a-file cases. Clippy clean with `-D warnings` on all targets.
+
+Known gaps: no approvals for edit/write (dsh asks before editing outside the workspace; dsh-rs has no approval mechanism yet), and over-cap grep/glob results are truncated with a note instead of staged to disk.
+
+No benchmark was run here: the measurement comes with the dsh vs dsh-rs comparison.
