@@ -115,6 +115,8 @@ pub struct ChatState {
     pub error: Option<String>,
     /// Last stderr lines of the server process, for the death banner.
     pub stderr_tail: Vec<String>,
+    /// Session folder: tool rows show `file_path` relative to it.
+    cwd: String,
 
     /// Step the current partial rows belong to (from `step/start` or the
     /// first delta of the step).
@@ -127,12 +129,13 @@ pub struct ChatState {
 }
 
 impl ChatState {
-    pub fn new() -> Self {
+    pub fn new(cwd: impl Into<String>) -> Self {
         Self {
             items: Vec::new(),
             status: Status::Idle,
             error: None,
             stderr_tail: Vec::new(),
+            cwd: cwd.into(),
             partial_step: 0,
             partial_reasoning: None,
             partial_text: None,
@@ -301,12 +304,26 @@ impl ChatState {
                     .and_then(|r| r.get("kind"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                // The muted end-of-turn line (Juan 2026-12-18). The wire kinds
+                // come from session_log.rs `turn_end`: dsh's `completed`,
+                // `max-tokens` and `error` (with `error.message`), dsh-rs's
+                // own `step-limit`, and `aborted` for `session/interrupt`.
+                // `completed` needs no line: the finished reply is visible.
                 let text = match kind {
-                    "error" => Some("Turn ended with an error.".to_string()),
-                    "max-tokens" => Some("Turn ended: max tokens reached.".to_string()),
-                    "step-limit" => Some("Turn ended: step limit reached.".to_string()),
-                    // completed / aborted / interrupted are visible in the
-                    // transcript itself (final or partial assistant message).
+                    "aborted" | "interrupted" => Some("stopped".to_string()),
+                    "max-tokens" => Some("token limit".to_string()),
+                    "step-limit" => Some("step limit".to_string()),
+                    "error" => {
+                        let message = data
+                            .get("reason")
+                            .and_then(|r| r.get("error"))
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str);
+                        Some(match message {
+                            Some(m) => format!("error: {m}"),
+                            None => "error".to_string(),
+                        })
+                    }
                     _ => None,
                 };
                 if let Some(text) = text {
@@ -354,7 +371,7 @@ impl ChatState {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                let args = compact_args(data.get("arguments"));
+                let args = summarize_args(&name, data.get("arguments"), &self.cwd);
                 let idx = self.items.len();
                 self.items.push(Item {
                     kind: ItemKind::ToolCall,
@@ -499,18 +516,85 @@ fn join_content(content: Option<&Value>) -> String {
     out
 }
 
-/// One-line rendering of a tool's JSON arguments, truncated.
-fn compact_args(args: Option<&Value>) -> String {
-    let Some(args) = args else {
+/// Compact one-line argument summary for a tool row (Juan 2026-12-18).
+///
+/// The wire carries the arguments as a JSON *string* (`ToolCallData` in
+/// dsh-protocol); parse it once here and never show raw JSON. Per tool:
+/// `bash` shows its `description`; `read`, `edit` and `write` show
+/// `file_path` relative to the session folder; `grep` and `glob` show the
+/// pattern and the path; any other tool shows the first short string value.
+/// Unparseable or missing arguments show nothing: the row is the name alone.
+fn summarize_args(name: &str, arguments: Option<&Value>, cwd: &str) -> String {
+    let Some(args) = parse_args_object(arguments) else {
         return String::new();
     };
-    let s = serde_json::to_string(args).unwrap_or_default();
-    if s.chars().count() > 120 {
-        let cut: String = s.chars().take(117).collect();
-        format!("{cut}...")
-    } else {
-        s
+    match name {
+        "bash" => str_field(&args, "description"),
+        "read" | "edit" | "write" => relative_path(&args, cwd),
+        "grep" | "glob" => {
+            let pattern = str_field(&args, "pattern");
+            if pattern.is_empty() {
+                return String::new();
+            }
+            let path = str_field(&args, "path");
+            if path.is_empty() {
+                pattern
+            } else {
+                format!("{pattern} in {path}")
+            }
+        }
+        _ => first_short_string(&args),
     }
+}
+
+/// Parse the call's arguments. The wire sends them as a JSON string; an
+/// object (the shape older frames and the tests use) is taken as-is.
+/// Anything else is unparseable: the caller shows the tool name alone.
+fn parse_args_object(arguments: Option<&Value>) -> Option<Value> {
+    match arguments? {
+        Value::String(text) => serde_json::from_str(text).ok(),
+        value @ Value::Object(_) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn str_field(args: &Value, key: &str) -> String {
+    args.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// `file_path` relative to the session folder when it lives under it; the
+/// path as given otherwise (relative, or absolute but outside the folder).
+fn relative_path(args: &Value, cwd: &str) -> String {
+    let Some(path) = args.get("file_path").and_then(Value::as_str) else {
+        return String::new();
+    };
+    let path = std::path::Path::new(path);
+    if !cwd.is_empty() {
+        if let Ok(relative) = path.strip_prefix(cwd) {
+            return relative.to_string_lossy().into_owned();
+        }
+    }
+    path.to_string_lossy().into_owned()
+}
+
+/// The first top-level string value no longer than [`SHORT_VALUE_MAX`], for
+/// tools this UI does not know a field layout for. The row already shows the
+/// tool name, so this is the value alone; `""` means name only.
+const SHORT_VALUE_MAX: usize = 60;
+fn first_short_string(args: &Value) -> String {
+    args.as_object()
+        .map(|object| {
+            object
+                .values()
+                .filter_map(Value::as_str)
+                .find(|value| value.chars().count() <= SHORT_VALUE_MAX)
+                .unwrap_or_default()
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -622,8 +706,8 @@ mod tests {
 
     #[test]
     fn deltas_match_no_deltas() {
-        let mut on = ChatState::new();
-        let mut off = ChatState::new();
+        let mut on = ChatState::new("");
+        let mut off = ChatState::new("");
         feed(&mut on, turn_with_deltas());
         feed(&mut off, turn_without_deltas());
         assert_eq!(summarize(&on.items), summarize(&off.items));
@@ -638,7 +722,7 @@ mod tests {
 
     #[test]
     fn reset_clears_partial_text() {
-        let mut st = ChatState::new();
+        let mut st = ChatState::new("");
         st.apply(AppMsg::Event(env(
             "step/start",
             json!({ "turn": 1, "step": 1 }),
@@ -661,7 +745,7 @@ mod tests {
 
     #[test]
     fn interrupt_mid_text_keeps_partial() {
-        let mut st = ChatState::new();
+        let mut st = ChatState::new("");
         st.apply(AppMsg::Event(env(
             "step/start",
             json!({ "turn": 1, "step": 1 }),
@@ -675,19 +759,25 @@ mod tests {
                 "content": [ { "type": "text", "text": "part" } ]
             } }),
         )));
+        // The wire logs `session/interrupt` as an `aborted` turn/end
+        // (session_log.rs `turn_end`), which now appends a muted "stopped"
+        // row after the partial reply.
         st.apply(AppMsg::Event(env(
             "turn/end",
-            json!({ "turn": 1, "reason": { "kind": "interrupted" } }),
+            json!({ "turn": 1, "reason": { "kind": "aborted" } }),
         )));
         st.apply(AppMsg::Status("idle".into()));
-        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items.len(), 2);
+        assert_eq!(st.items[0].kind, ItemKind::AssistantText);
         assert_eq!(st.items[0].text, "part");
+        assert_eq!(st.items[1].kind, ItemKind::Notice);
+        assert_eq!(st.items[1].text, "stopped");
         assert_eq!(st.status, Status::Idle);
     }
 
     #[test]
     fn tool_result_status() {
-        let mut st = ChatState::new();
+        let mut st = ChatState::new("");
         st.apply(AppMsg::Event(env(
             "tool/call",
             json!({ "turn": 1, "step": 1, "callId": "c1", "name": "bash",
@@ -696,7 +786,9 @@ mod tests {
         assert_eq!(st.items.len(), 1);
         let tool = st.items[0].tool.as_ref().unwrap();
         assert_eq!(tool.name, "bash");
-        assert_eq!(tool.args, "{\"command\":\"ls\"}");
+        // A bash call with no `description` shows the name alone; the raw
+        // arguments JSON is never rendered (dedicated coverage below).
+        assert_eq!(tool.args, "");
         assert_eq!(tool.status, ToolStatus::Running);
         st.apply(AppMsg::Event(env(
             "tool/result",
@@ -726,7 +818,7 @@ mod tests {
     fn tool_call_blocks_do_not_duplicate_tool_rows() {
         // assistant/message carries the tool-call blocks; the tool/call
         // event owns the row. Only one row may exist per call.
-        let mut st = ChatState::new();
+        let mut st = ChatState::new("");
         st.apply(AppMsg::Event(env(
             "assistant/message",
             json!({ "turn": 1, "step": 1, "message": { "role": "assistant", "content": [
@@ -745,7 +837,7 @@ mod tests {
 
     #[test]
     fn user_message_and_turn_error_notice() {
-        let mut st = ChatState::new();
+        let mut st = ChatState::new("");
         st.apply(AppMsg::Event(env(
             "user/message",
             json!({ "turn": 1, "step": 1, "content": [
@@ -763,8 +855,84 @@ mod tests {
     }
 
     #[test]
+    fn tool_arg_summaries() {
+        // The wire sends `arguments` as a JSON *string*; each tool gets a
+        // human one-liner, never raw JSON (Juan 2026-12-18).
+        let cwd = "/home/jkzero/dsh-rs";
+        let mut st = ChatState::new(cwd);
+        let call = |id: &str, name: &str, arguments: &str| {
+            AppMsg::Event(env(
+                "tool/call",
+                json!({ "turn": 1, "step": 1, "callId": id, "name": name,
+                        "arguments": arguments }),
+            ))
+        };
+        // bash shows its description.
+        st.apply(call("a", "bash", "{\"command\":\"ls\",\"description\":\"list files\"}"));
+        assert_eq!(st.items[0].tool.as_ref().unwrap().args, "list files");
+        // read/edit/write show file_path relative to the session folder.
+        st.apply(call(
+            "b",
+            "read",
+            "{\"file_path\":\"/home/jkzero/dsh-rs/app/src/main.rs\"}",
+        ));
+        assert_eq!(st.items[1].tool.as_ref().unwrap().args, "app/src/main.rs");
+        // A path outside the folder stays as given.
+        st.apply(call("c", "write", "{\"file_path\":\"/etc/hosts\"}"));
+        assert_eq!(st.items[2].tool.as_ref().unwrap().args, "/etc/hosts");
+        // grep/glob show the pattern and the path.
+        st.apply(call(
+            "d",
+            "grep",
+            "{\"pattern\":\"fn main\",\"path\":\"src\"}",
+        ));
+        assert_eq!(st.items[3].tool.as_ref().unwrap().args, "fn main in src");
+        // An unknown tool shows the first short string value; a long value is
+        // skipped regardless of key order.
+        st.apply(call(
+            "e",
+            "frobnicate",
+            "{\"zz\":\"a value far longer than the sixty character limit so it is skipped over\",\"ab\":\"target.rs\"}",
+        ));
+        assert_eq!(st.items[4].tool.as_ref().unwrap().args, "target.rs");
+        // Unparseable arguments show the name alone.
+        st.apply(call("f", "bash", "{not json"));
+        assert_eq!(st.items[5].tool.as_ref().unwrap().args, "");
+        assert_eq!(st.items[5].tool.as_ref().unwrap().name, "bash");
+    }
+
+    #[test]
+    fn turn_end_reason_lines() {
+        // Each non-completed turn/end appends one muted row (Juan 2026-12-18).
+        let mut st = ChatState::new("");
+        let end = |kind: &str| {
+            AppMsg::Event(env(
+                "turn/end",
+                json!({ "turn": 1, "reason": { "kind": kind } }),
+            ))
+        };
+        // completed shows nothing: the finished reply is visible.
+        st.apply(end("completed"));
+        assert_eq!(st.items.len(), 0);
+        st.apply(end("aborted"));
+        assert_eq!(st.items[0].kind, ItemKind::Notice);
+        assert_eq!(st.items[0].text, "stopped");
+        st.apply(end("max-tokens"));
+        assert_eq!(st.items[1].text, "token limit");
+        st.apply(end("step-limit"));
+        assert_eq!(st.items[2].text, "step limit");
+        // error carries its message.
+        st.apply(AppMsg::Event(env(
+            "turn/end",
+            json!({ "turn": 1, "reason": { "kind": "error",
+                "error": { "message": "boom", "code": "UNKNOWN" } } }),
+        )));
+        assert_eq!(st.items[3].text, "error: boom");
+    }
+
+    #[test]
     fn compaction_status_bracket() {
-        let mut st = ChatState::new();
+        let mut st = ChatState::new("");
         st.apply(AppMsg::Status("running".into()));
         st.apply(AppMsg::Event(env("compaction/start", json!({ "turn": 1 }))));
         assert_eq!(st.status, Status::Compacting);
@@ -777,7 +945,7 @@ mod tests {
 
     #[test]
     fn died_sets_error_and_idle() {
-        let mut st = ChatState::new();
+        let mut st = ChatState::new("");
         st.apply(AppMsg::Status("running".into()));
         st.apply(AppMsg::Died {
             reason: "the server closed the connection".into(),
@@ -788,7 +956,7 @@ mod tests {
 
     #[test]
     fn changes_track_appends_and_finalization() {
-        let mut st = ChatState::new();
+        let mut st = ChatState::new("");
         let (ch, effect) = st.apply_delta(1, "text", "a");
         assert_eq!(ch.appended, 1);
         assert!(matches!(effect, DeltaEffect::Text { created: true, .. }));

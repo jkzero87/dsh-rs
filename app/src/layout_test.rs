@@ -3,8 +3,9 @@
 //! They open a real 960x700 test window with the production `ChatView` (no
 //! client: `ChatView::new` takes `Option<Client>`), render one frame through
 //! the test platform, and read the bounds that the `on_prepaint` probes in
-//! `ChatView::render` captured: the input row, the Send/Stop button and the
-//! footer must all have a positive size and lie fully inside the window.
+//! `ChatView::render` captured: the title bar, the input row, the Send/Stop
+//! button and the footer must all have a positive size and lie fully inside
+//! the window, and the title bar must sit flush against the window top.
 //!
 //! The probes are layout-neutral (zero-size canvas elements), so these tests
 //! exercise the real render tree. Before the flex fixes they failed:
@@ -48,7 +49,7 @@ fn assert_regions_inside_window(probe: &Probe) {
         !bounds.is_empty(),
         "the draw captured no bounds; the probes never ran"
     );
-    for name in ["input-row", "send", "footer"] {
+    for name in ["title-bar", "input-row", "send", "footer"] {
         let Some(b) = bounds.get(name) else {
             panic!(
                 "no bounds captured for `{name}`; captured: {:?}",
@@ -72,6 +73,14 @@ fn assert_regions_inside_window(probe: &Probe) {
             "`{name}` extends below the window bottom: {b:?}"
         );
     }
+    // The kit title bar is the first row of the window, so it sits flush
+    // against the top edge (Juan 2026-12-18).
+    let title_bar = bounds.get("title-bar").expect("title-bar bounds");
+    assert_eq!(
+        title_bar.origin.y,
+        px(0.),
+        "the title bar is not flush with the window top: {title_bar:?}"
+    );
 }
 
 /// Open the 960x700 test window with the given `ChatView` builder, render one

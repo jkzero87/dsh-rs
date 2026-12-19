@@ -1593,3 +1593,58 @@ The 0.900% idle CPU is the client's event pump (16 ms poll of the server's
 channel); the pre-test example idled at 0.000% because it has no server loop.
 These numbers predate the layout fix; the live a/b/c check runs on the fixed
 build.
+
+Re-measured on the fixed build (2026-12-18 21:14 America/Bogota, PID 613828,
+same script): the graphics-device-open proxy read 0.021 s; the first ~1–2
+minutes showed a CPU burst (82 and 111 jiffies over two 20 s windows,
+4.1–5.6% of one core — startup work, not profiled), then settled to 0.000%
+over six consecutive 10 s windows with PSS flat at 90,236 kB / RSS 172,588 kB.
+The 19:13 snapshot above was taken ~2–23 s after launch — the same
+startup-phase window — so the settled figure for the fixed build is the honest
+idle number: 0.000% of one core, PSS 90,236 kB.
+
+## Piece 10 step 2 — Juan's six UI fixes (2026-12-18)
+
+Juan re-checked the desktop client and asked for six UI fixes. All six are
+client-side in `app/`; the wire protocol and the server are untouched.
+
+1. **Tool rows show a human one-liner, never raw JSON.** `state.rs` parses the
+   `arguments` JSON string once per call: `bash` shows its `description`;
+   `read`/`edit`/`write` show `file_path` relative to the session folder (kept
+   absolute when it is outside the folder); `grep`/`glob` show `pattern in
+   path`; any other tool shows the first string value no longer than 60 chars
+   regardless of key order; unparseable arguments show the tool name alone.
+2. **Reasoning rows align with tool rows.** The collapsed `▸ reasoning · …`
+   row is now a plain clickable div with the tool rows' left edge (`px_4`),
+   size (`text_sm`) and muted colour, replacing the centred `Button::ghost`;
+   clicking still toggles the preview.
+3. **Row spacing is defined once** (`row_gap`): 4 px between consecutive
+   tool/reasoning rows, 12 px around assistant-text blocks and user messages;
+   the per-item `py_1` padding is gone, so the wrapper carries the margin.
+4. **Kit title bar.** The window uses `TitleBar::window_options()` with
+   client-side decorations, so the kit draws working minimize/maximize/close
+   on Linux; the window title and the bar label are the session folder name.
+   Closing the window removes it, which drops the `ChatView` and its `Client`;
+   the client's `Drop` closes the server's stdin pipe, so `dsh-rs serve` exits.
+5. **Muted end-of-turn line.** Every non-completed `turn/end` appends one
+   muted row: `aborted`/`interrupted` → "stopped", `max-tokens` → "token
+   limit", `step-limit` → "step limit", `error` → "error: {message}". A
+   completed turn shows nothing (the finished reply is already visible).
+6. **User bubble.** A user message renders as a bubble that fits its text up
+   to 620 px and sits right-aligned (the row is a flex container with
+   `justify_end`).
+
+Verification: `cargo test` 16 passed / 0 failed — including the new
+`tool_arg_summaries` and `turn_end_reason_lines`, and both headless layout
+tests, which now also probe the title-bar region and assert it sits flush at
+the window top (`origin.y == 0`). `cargo clippy --all-targets -- -D warnings`
+clean; `cargo build --release` ok.
+
+Re-launch and measurements (2026-12-18 21:33 America/Bogota, PID 624997,
+`scratch/measure_window.sh`): time-to-window (exec → first AMD render-node
+fd) 0.016 s; settled idle CPU 1.000% of one core (10 jiffies over a 10 s
+window), the same ballpark as the 16 ms event-pump baseline recorded for piece
+10 step 2 (~0.9%); PSS 81,191 kB / RSS 171,468 kB. Live-text streaming CPU
+needs a typed prompt — this machine has no GUI input automation — so the idle
+event-pump figure is the rendering-loop baseline and the live check is Juan's
+during his re-check.

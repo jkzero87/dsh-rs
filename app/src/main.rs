@@ -22,7 +22,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Escape as InputEscape, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::{TextView, TextViewState};
-use gpui_kit::component::{ActiveTheme, Theme, ThemeMode};
+use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, TitleBar};
 use serde_json::Value;
 
 mod client;
@@ -31,7 +31,7 @@ mod state;
 mod layout_test;
 
 use client::{Client, ClientOpts, ServerMsg};
-use state::{AppMsg, ChatState, Changes, DeltaEffect, ItemKind, Status};
+use state::{AppMsg, ChatState, Changes, DeltaEffect, Item, ItemKind, Status};
 
 actions!(chat, [Stop]);
 
@@ -92,7 +92,7 @@ impl ChatView {
         });
 
         let mut view = Self {
-            state: ChatState::new(),
+            state: ChatState::new(cwd.clone()),
             client,
             cwd,
             scroller,
@@ -389,10 +389,7 @@ impl Render for ChatView {
         let weak = cx.entity().downgrade();
         let probe = self.bounds_probe.clone();
 
-        let folder = std::path::Path::new(&self.cwd)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| ".".into());
+        let folder = folder_name(&self.cwd);
 
         let conversation_scroller = MessageScroller::new(
             "conversation",
@@ -406,10 +403,16 @@ impl Render for ChatView {
                     let Some(entity) = weak.upgrade() else {
                         return div().into_any_element();
                     };
-                    entity
-                        .read_with(cx, |view, cx| {
-                            view.render_item(index, &weak, cx).into_any_element()
-                        })
+                    entity.read_with(cx, |view, cx| {
+                        // One place for row spacing: the wrapper carries the
+                        // top margin so render_item stays about content.
+                        let gap = row_gap(&view.state.items, index);
+                        div()
+                            .w_full()
+                            .mt(gap)
+                            .child(view.render_item(index, &weak, cx))
+                            .into_any_element()
+                    })
                 }
             },
         )
@@ -443,6 +446,28 @@ impl Render for ChatView {
                 .child(conversation_scroller)
                 .into_any_element()
         };
+
+        // The kit title bar (Juan 2026-12-18): the folder name as the label
+        // and working minimize/maximize/close on Linux. Closing removes the
+        // window, which drops this ChatView and its Client; the client's Drop
+        // closes the server's stdin pipe, so the server exits. The wrapper
+        // carries the layout probe so the test can assert the bar's bounds.
+        let title_bar = div()
+            .flex_shrink_0()
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("title-bar", bounds);
+                }
+            })
+            .child(
+                TitleBar::new().child(
+                    div()
+                        .text_sm()
+                        .text_color(tokens.colors.muted_foreground)
+                        .child(folder.clone()),
+                ),
+            );
 
         let error_banner = self.state.error.as_ref().map(|err| {
             let mut banner_bg = tokens.colors.destructive;
@@ -580,6 +605,7 @@ impl Render for ChatView {
             .bg(tokens.colors.background)
             .text_color(tokens.colors.foreground)
             .flex().flex_col()
+            .child(title_bar)
             .child(conversation);
         if let Some(banner) = error_banner {
             root = root.child(banner);
@@ -600,13 +626,16 @@ impl ChatView {
         };
         let tokens = cx.theme().semantic_tokens();
         match item.kind {
+            // User message: a bubble that fits its text up to 620 px and sits
+            // right-aligned (Juan 2026-12-18). The outer row is a flex
+            // container so `justify_end` right-aligns the shrink-to-fit bubble.
             ItemKind::User => div()
                 .w_full()
                 .px_4()
-                .py_1()
+                .flex()
+                .justify_end()
                 .child(
                     div()
-                        .ml_auto()
                         .max_w(px(620.))
                         .px_3()
                         .py_2()
@@ -619,12 +648,19 @@ impl ChatView {
                                 .child(item.text.clone()),
                         ),
                 ),
+            // Reasoning row: left-aligned with the same left edge, size and
+            // muted colour as the tool rows (Juan 2026-12-18); a plain div,
+            // not a centred button. Clicking toggles the collapsed preview.
             ItemKind::Reasoning => {
                 let preview = first_line_preview(&item.text, 90);
                 let marker = if item.open { "▾" } else { "▸" };
-                let header = Button::new(format!("reasoning-{index}"))
-                    .label(format!("{marker} reasoning · {preview}"))
-                    .ghost()
+                let row = div()
+                    .id(format!("reasoning-{index}"))
+                    .w_full()
+                    .px_4()
+                    .text_sm()
+                    .text_color(tokens.colors.muted_foreground)
+                    .cursor_pointer()
                     .on_click({
                         let weak = weak.clone();
                         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -634,10 +670,11 @@ impl ChatView {
                                 });
                             }
                         }
-                    });
+                    })
+                    .child(format!("{marker} reasoning · {preview}"));
                 if item.open {
                     div()
-                        .child(header)
+                        .child(row)
                         .child(
                             div()
                                 .px_6()
@@ -647,13 +684,12 @@ impl ChatView {
                                 .child(item.text.clone()),
                         )
                 } else {
-                    div().child(header)
+                    div().child(row)
                 }
             }
             ItemKind::AssistantText => div()
                 .w_full()
                 .px_4()
-                .py_1()
                 .child(
                     self.text_states
                         .get(&index)
@@ -672,7 +708,6 @@ impl ChatView {
                 div()
                     .w_full()
                     .px_4()
-                    .py_1()
                     .text_sm()
                     .child(
                         div()
@@ -683,12 +718,36 @@ impl ChatView {
             ItemKind::Notice => div()
                 .w_full()
                 .px_4()
-                .py_1()
                 .text_sm()
                 .text_color(tokens.colors.muted_foreground)
                 .child(item.text.clone()),
         }
     }
+}
+
+/// Row spacing, defined once (Juan 2026-12-18): 4 px between consecutive
+/// tool/reasoning rows; 12 px around text blocks (assistant markdown) and
+/// user messages. Returns the top margin for the item at `index`; the first
+/// row sits flush against the top of the scroller.
+fn row_gap(items: &[Item], index: usize) -> Pixels {
+    let is_block = |kind: ItemKind| matches!(kind, ItemKind::AssistantText | ItemKind::User);
+    if index == 0 || index >= items.len() {
+        return px(0.);
+    }
+    if is_block(items[index - 1].kind) || is_block(items[index].kind) {
+        px(12.)
+    } else {
+        px(4.)
+    }
+}
+
+/// The session folder's basename, used as the window title and the title-bar
+/// label. Falls back to "." for an empty or root-like path.
+fn folder_name(cwd: &str) -> String {
+    std::path::Path::new(cwd)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".into())
 }
 
 /// First non-empty line of `text`, truncated for the collapsed row.
@@ -798,21 +857,26 @@ fn main() {
         }
     };
 
+    let folder = folder_name(&args.cwd);
     gpui_kit::application()
         .with_assets(Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             cx.bind_keys([KeyBinding::new("escape", Stop, Some(CHAT_CONTEXT))]);
+            // The kit TitleBar draws min/max/close itself; client-side
+            // decorations are what make those controls appear on Linux
+            // (Juan 2026-12-18). The window title is the folder name.
+            let mut options = TitleBar::window_options();
+            options.window_bounds =
+                Some(WindowBounds::centered(None, size(px(960.), px(700.)), cx));
+            options.window_decorations = Some(WindowDecorations::Client);
+            options.titlebar = Some(TitlebarOptions {
+                title: Some(folder.into()),
+                ..TitleBar::title_bar_options()
+            });
             gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::centered(
-                        None,
-                        size(px(960.), px(700.)),
-                        cx,
-                    )),
-                    ..Default::default()
-                },
+                options,
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
