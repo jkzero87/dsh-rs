@@ -275,13 +275,17 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
                                 ));
                             }
                         }
-                        // The loop's own rule: an assistant message enters
-                        // the conversation only when it carries tool calls —
-                        // a text-only reply closes the turn before the push
-                        // (agent_loop's `calls.is_empty()` early return), so
-                        // the replay skips it too and the resumed request
-                        // equals the one the original process would send.
-                        if !tool_calls.is_empty() {
+                        // The loop's own rule: every reply enters the
+                        // conversation before the turn ends (agent_loop
+                        // pushes the final and cut replies like any reply),
+                        // so the replay rebuilds every assistant message
+                        // that carries content or tool calls — a resumed
+                        // request equals the one the original process would
+                        // send. A message with neither is skipped, as dsh's
+                        // wire skips empty assistant messages
+                        // (pi-ai openai-completions.js), matching the loop,
+                        // which does not push them either.
+                        if content.is_some() || !tool_calls.is_empty() {
                             messages.push(Message::Assistant {
                                 content,
                                 reasoning_content,

@@ -232,7 +232,17 @@ fn call_inner(
         }
     } else {
         // Read until EOF, feeding each piece into the parser as it arrives.
-        while reader.fill()? {
+        // The header read can pull body bytes into `pending` when the head
+        // and the body share a segment: drain `pending` before every socket
+        // wait, so a read-ahead piece feeds the parser at once instead of
+        // waiting for the next socket read or the end of the connection.
+        // `pending` is drained before each fill, so a fill that reports EOF
+        // cannot leave a tail — the finish reason and the usage chunk —
+        // behind.
+        loop {
+            if reader.pending.is_empty() && !reader.fill()? {
+                break;
+            }
             let data = std::mem::take(&mut reader.pending);
             // The chunk-boundary check above, for the unchunked path.
             if let Some(flag) = interrupted {
@@ -240,21 +250,6 @@ fn call_inner(
                     return Err(fail(INTERRUPTED_MESSAGE));
                 }
             }
-            if first_body.is_none() {
-                first_body = Some(Instant::now());
-            }
-            parser
-                .feed(&data)
-                .map_err(|e| fail(format!("parser: {e}")))?;
-            body_bytes += data.len();
-        }
-        // A read that reports EOF can still leave bytes buffered: the header
-        // read pulls body bytes into `pending` when the head and the body
-        // share a segment, and a close can land with pending non-empty. A
-        // fill that returns false must not drop them, or the tail of the
-        // stream — the finish reason and the usage chunk — is lost.
-        if !reader.pending.is_empty() {
-            let data = std::mem::take(&mut reader.pending);
             if first_body.is_none() {
                 first_body = Some(Instant::now());
             }

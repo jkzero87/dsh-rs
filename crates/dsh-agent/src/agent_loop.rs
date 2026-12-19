@@ -279,11 +279,16 @@ pub struct Outcome {
 /// no session log.
 ///
 /// Each step asks the model with [`Conversation::request`]; an error from
-/// the model ends the loop with that error. A reply cut by the token limit
-/// stops with [`Stop::TokenLimit`] without running its tool calls. A reply
-/// without tool calls stops with [`Stop::Finished`]. Otherwise the assistant
-/// message is pushed, the calls are run in order, and one tool result is
-/// pushed per call. After `max_steps` steps: [`Stop::StepLimit`].
+/// the model ends the loop with that error. Every reply — final or cut —
+/// enters the conversation before the turn ends, as dsh appends the
+/// assistant/message event before its max-tokens and completed checks
+/// (agent.ts). A reply cut by the token limit stops with [`Stop::TokenLimit`]
+/// without running its tool calls; a reply without tool calls stops with
+/// [`Stop::Finished`]; otherwise the calls are run in order and one tool
+/// result is pushed per call. A reply with neither text nor tool calls is
+/// not pushed: dsh's wire skips assistant messages with no content and no
+/// tool calls (pi-ai openai-completions.js). After `max_steps` steps:
+/// [`Stop::StepLimit`].
 ///
 /// This is [`run_logged`] with a log that does nothing; see there for what
 /// the loop records and when.
@@ -574,8 +579,22 @@ fn run_logged_inner(
             }
         }
         // A reply cut by the token limit may have cut tool-call arguments:
-        // stop without running them.
+        // stop without running them. dsh appends the reply to the session
+        // before the max-tokens check (agent.ts), so the cut reply enters
+        // the conversation like any reply — its text, its reasoning and
+        // its calls — and the next request sees it.
         if reply.stop_reason == "length" {
+            if !text.is_empty() || !calls.is_empty() {
+                conversation.push(&Message::Assistant {
+                    content: if text.is_empty() {
+                        None
+                    } else {
+                        Some(text.clone())
+                    },
+                    reasoning_content: reasoning,
+                    tool_calls: calls,
+                });
+            }
             log.step_end(turn, step);
             log.turn_end(turn, TurnEnd::MaxTokens);
             return Ok(Outcome {
@@ -585,6 +604,19 @@ fn run_logged_inner(
             });
         }
         if calls.is_empty() {
+            // dsh appends the assistant/message event before the completed
+            // check (agent.ts), so the final answer enters the conversation
+            // and the next prompt of the session sees it. An empty text is
+            // not pushed: dsh's wire skips assistant messages with no
+            // content and no tool calls (pi-ai openai-completions.js), so
+            // dsh-rs keeps them out of the conversation the same way.
+            if !text.is_empty() {
+                conversation.push(&Message::Assistant {
+                    content: Some(text.clone()),
+                    reasoning_content: reasoning,
+                    tool_calls: Vec::new(),
+                });
+            }
             log.step_end(turn, step);
             log.turn_end(turn, TurnEnd::Completed);
             return Ok(Outcome {

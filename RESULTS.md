@@ -1799,10 +1799,12 @@ params). The session store is a new module,
 `replay_log` rebuilds the conversation from the log and reports the open
 tail, the seq to continue after and the turn to continue after:
 
-- Assistant messages enter the conversation only when they carry tool
-  calls — the loop's own rule (`calls.is_empty()` returns before the
-  push), so a resumed request equals the request the original process
-  would have sent. This was the last byte-diff in the A/B/C test.
+- Assistant messages enter the conversation whenever they carry content
+  or tool calls, so a resumed request equals the request the original
+  process would have sent. (This was the last byte-diff in the A/B/C
+  test. The rule itself was wrong until the step-4a fix below: the loop
+  returned before pushing final and cut replies, and the replay skipped
+  every text-only assistant message to mirror it.)
 - A dangling tool call of an open tail turn is closed with dsh's
   interrupted text in the conversation and the log (`tool/result` with
   `isError`), then the open step gets its `step/end` and the open turn its
@@ -1886,3 +1888,83 @@ cache-read 4,048.
 
 Verification: `cargo test` workspace-wide 0 failed (serve suite 20 passed),
 `cargo clippy --all-targets -- -D warnings` clean, release build ok.
+
+## Piece 10 step 4a-fix (2026-12-19)
+
+The model never saw its own final answers. When a reply had no tool calls,
+the loop returned `Finished` without pushing the assistant message into the
+conversation, so the next prompt of the session went out without that
+answer; a reply cut by the token limit (`length`) vanished the same way.
+The replay in `session_store.rs` copied the bug and skipped assistant
+messages without tool calls, so a resumed session lost them too.
+
+### What dsh does (the reference)
+
+`~/deepseek-harness` `packages/core/agent-loop/src/agent.ts`: every reply is
+appended to the session before the loop decides what to do next —
+`session.append('assistant/message', ...)` at line 558 runs before both the
+max-tokens check (line 566) and the completed check (line 569,
+`toolCalls.length === 0`). A final answer and a cut reply both enter the
+conversation like any reply. The wire skips assistant messages with no
+content and no tool calls (pi-ai openai-completions.js), and dsh-rs keeps
+them out the same way.
+
+### The fix
+
+- `agent_loop.rs`: the length path pushes the reply when it has text or
+  calls (line 587); the finished path pushes when the text is non-empty
+  (line 613); an interrupted turn records and pushes its partial (reasoning
+  or text) from the delta channel (`end_interrupted`).
+- `session_store.rs` (line 288): the replay pushes every assistant message
+  with content or tool calls; a message with neither is skipped, matching
+  the loop and dsh's wire.
+- The comments and the RESULTS.md text that called the skip correct were
+  updated. No old test expected the request without the answer, so none was
+  wrong; the byte-identical resume test gained the assertion the task asked
+  for: the resumed request carries every final answer of the prior prompts.
+
+### Tests (`tests/serve.rs`, 24 total, 4 new)
+
+- `the_second_prompt_sends_the_models_first_answer` — two prompts in one
+  serve session; the second request body carries the first answer between
+  the user messages (the failing test written first).
+- `a_cut_reply_stays_in_the_conversation_like_dsh_does_it` — a `length`
+  reply with text and calls enters the conversation.
+- `a_resumed_session_after_an_interrupted_turn_sends_the_same_request_as_the_original_process`
+  — A is interrupted mid-answer; B resumes; the resumed request equals what
+  the original process would send, the partial text included.
+- `a_file_read_before_a_restart_is_not_read_after_resume_until_read_again` —
+  after a resume, editing a file read before the restart is refused ("file
+  has not been read") until it is read again.
+
+### A flake found by the interrupted-resume test
+
+The new resume test failed about half the runs in the full suite. Root
+cause in `dsh-llm/src/client.rs`: when the server's head and body share a
+TCP segment, the header read pulls body bytes into `pending`; the
+non-chunked body loop ignored `pending` and waited on the socket for data
+it already had. Deltas stalled until the hold deadline, the test's
+interrupt arrived at a turn that had already ended with a parser error
+instead of `INTERRUPTED`, and no partial was saved. Fix: the loop drains
+`pending` before every `fill()` wait (lines 235–246). 10/10 runs pass
+after the fix.
+
+### Live check on 8094 (2026-12-19)
+
+`scratch/p10_4a_fix_live.py`, two `dsh-rs serve` processes against the live
+model (the server itself never touched):
+
+1. P1 prompt 1, "Choose a random number between 1000 and 9999 and answer
+   only with it." → **7342**.
+2. P1 prompt 2, "Which number did you choose? Do not use tools." →
+   **7342** — the first answer reached the second request, the bug this
+   piece fixes.
+3. P2 `session/resume` + the same question → **7342**.
+
+Cached tokens per request, from the session log's usage: request 1
+`inputTokens: 3804, cacheReadTokens: 0`; request 2 `inputTokens: 22,
+cacheReadTokens: 3887`; request 3 (resumed) `inputTokens: 22,
+cacheReadTokens: 3935`.
+
+Verification: `cargo test` workspace-wide 220 passed 0 failed (serve suite
+24), `cargo clippy --all-targets -- -D warnings` clean, release build ok.

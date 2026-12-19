@@ -750,6 +750,96 @@ fn two_prompts_of_one_session_share_the_conversation_and_the_log() {
     server.join();
 }
 
+#[test]
+fn the_second_prompt_sends_the_models_first_answer() {
+    let dir = workspace("serve-final-answer");
+    let sessions_root = dir.join("sessions");
+    let mut server = spawn_server(
+        vec![text_turn("first answer"), text_turn("second answer")],
+        sessions_root.clone(),
+    );
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 2, "s1", "one");
+    wait(&server, 3, "s1");
+    collect_until_idle(&server, "s1");
+    prompt(&server, 4, "s1", "two");
+    wait(&server, 5, "s1");
+    collect_until_idle(&server, "s1");
+
+    // dsh appends the assistant/message event before the turn ends
+    // (agent-loop/src/agent.ts), so every reply — final included — is in
+    // the session when the next prompt builds its request. The second
+    // request must carry the first answer between the two prompts.
+    let requests = server.request_log();
+    assert_eq!(requests.len(), 2, "one request per prompt");
+    let body: Value = serde_json::from_str(&requests[1]).expect("the request JSON");
+    let messages = body["messages"].as_array().expect("the messages array");
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|m| m["role"].as_str().expect("every message has a role"))
+        .collect();
+    assert_eq!(
+        roles,
+        ["developer", "user", "user", "user", "assistant", "user"],
+        "the first answer sits between the first prompt's user messages and the second prompt"
+    );
+    assert_eq!(messages[4]["content"], json!("first answer"));
+    assert!(
+        messages[5]["content"].as_str().expect("the text").contains("two"),
+        "the second prompt follows the answer"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn a_cut_reply_stays_in_the_conversation_like_dsh_does_it() {
+    let dir = workspace("serve-cut-reply");
+    let sessions_root = dir.join("sessions");
+    let mut server = spawn_server(
+        vec![
+            Turn {
+                content: vec![Block::Text("cut here".to_string())],
+                stop_reason: "length".to_string(),
+                usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+            },
+            text_turn("second answer"),
+        ],
+        sessions_root.clone(),
+    );
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 2, "s1", "one");
+    wait(&server, 3, "s1");
+    collect_until_idle(&server, "s1");
+    prompt(&server, 4, "s1", "two");
+    wait(&server, 5, "s1");
+    collect_until_idle(&server, "s1");
+
+    // A reply cut by the token limit ends the turn without running its tool
+    // calls, but dsh appends it to the session before the max-tokens return
+    // (agent.ts): the next request carries its text like any reply.
+    let requests = server.request_log();
+    assert_eq!(requests.len(), 2, "one request per prompt");
+    let body: Value = serde_json::from_str(&requests[1]).expect("the request JSON");
+    let messages = body["messages"].as_array().expect("the messages array");
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|m| m["role"].as_str().expect("every message has a role"))
+        .collect();
+    assert_eq!(
+        roles,
+        ["developer", "user", "user", "user", "assistant", "user"],
+        "the cut reply sits between the two prompts"
+    );
+    assert_eq!(messages[4]["content"], json!("cut here"));
+
+    server.close_stdin();
+    server.join();
+}
+
 // ---------------------------------------------------------------------------
 // 3. The escalated write: allowed, rejected, stdin closed
 // ---------------------------------------------------------------------------
@@ -1188,6 +1278,8 @@ struct ModelServer {
     /// Set once a held script's client closes the socket (an interrupt).
     client_dropped: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    /// Every request body the server received, in order.
+    requests: Arc<Mutex<Vec<String>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1200,14 +1292,16 @@ impl ModelServer {
         let connections = Arc::new(AtomicUsize::new(0));
         let client_dropped = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let shared = (
             Arc::clone(&scripts),
             Arc::clone(&connections),
             Arc::clone(&client_dropped),
             Arc::clone(&shutdown),
+            Arc::clone(&requests),
         );
         let thread = thread::spawn(move || {
-            let (scripts, connections, client_dropped, shutdown) = shared;
+            let (scripts, connections, client_dropped, shutdown, requests) = shared;
             // Nonblocking accept, so the shutdown flag ends the loop.
             listener
                 .set_nonblocking(true)
@@ -1224,7 +1318,13 @@ impl ModelServer {
                             .unwrap_or_else(|p| p.into_inner())
                             .pop_front();
                         let Some(script) = script else { break };
-                        serve_one(&mut stream, script, &client_dropped, &shutdown);
+                        serve_one(
+                            &mut stream,
+                            script,
+                            &client_dropped,
+                            &shutdown,
+                            &requests,
+                        );
                     }
                     Err(e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
@@ -1241,6 +1341,7 @@ impl ModelServer {
             connections,
             client_dropped,
             shutdown,
+            requests,
             thread: Some(thread),
         }
     }
@@ -1248,6 +1349,14 @@ impl ModelServer {
     /// How many model calls the server has accepted.
     fn connection_count(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Every request body the server received, in order.
+    fn request_log(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
@@ -1267,8 +1376,13 @@ fn serve_one(
     script: SseScript,
     client_dropped: &AtomicBool,
     shutdown: &AtomicBool,
+    requests: &Arc<Mutex<Vec<String>>>,
 ) {
-    read_request(stream);
+    let body = read_request(stream);
+    requests
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(body);
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() {
         return;
@@ -1307,14 +1421,15 @@ fn serve_one(
 }
 
 /// Read one HTTP request: the headers up to the blank line, then the body the
-/// Content-Length names. The server does not parse it; it only drains it so
-/// the client's write completes and the socket is clean.
-fn read_request(stream: &mut TcpStream) {
+/// Content-Length names. The server does not parse it; it returns the body so
+/// tests can compare requests, and drains it so the client's write completes
+/// and the socket is clean.
+fn read_request(stream: &mut TcpStream) -> String {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     while !buf.ends_with(b"\r\n\r\n") && buf.len() < 65536 {
         match stream.read(&mut byte) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => return String::new(),
             Ok(_) => buf.push(byte[0]),
         }
     }
@@ -1332,12 +1447,18 @@ fn read_request(stream: &mut TcpStream) {
         .unwrap_or(0);
     let mut remaining = content_length;
     let mut chunk = [0u8; 4096];
+    let mut body = Vec::with_capacity(content_length);
     while remaining > 0 {
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
-            Ok(n) => remaining -= n.min(remaining),
+            Ok(n) => {
+                let n = n.min(remaining);
+                body.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
         }
     }
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -1836,6 +1957,21 @@ fn resume_replays_the_log_and_the_next_request_matches_the_original_process() {
         req_b[0].contains("seed content"),
         "the resumed request carries the replayed read result"
     );
+    // And the final answers: dsh appends every reply to the session before
+    // the turn ends, so the next prompt's request — the resumed one
+    // included — carries the assistant messages of the prior prompts.
+    let body_b: Value = serde_json::from_str(&req_b[0]).expect("B's request JSON");
+    let messages_b = body_b["messages"].as_array().expect("the messages array");
+    let answers_b: Vec<&str> = messages_b
+        .iter()
+        .filter(|m| m["role"] == json!("assistant"))
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(
+        answers_b,
+        ["I read it", "tried to write", "done"],
+        "the resumed request carries every final answer of the prior prompts"
+    );
 }
 
 #[test]
@@ -2026,6 +2162,241 @@ fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches()
         normalize_time_line(&req_c[6]),
         "the resumed fourth request differs from the reference"
     );
+}
+
+#[test]
+fn a_resumed_session_after_an_interrupted_turn_sends_the_same_request_as_the_original_process() {
+    // One workspace, three servers. A interrupts its first prompt mid-call
+    // (the partial reply lands in the log as an interrupted assistant
+    // message), then runs two more prompts; the process ends. C runs the
+    // same four prompts without any resume — with the same answers, so its
+    // first turn completes with the text A's first turn was cut to. B
+    // resumes A's log and runs the fourth prompt. B's request must equal C's
+    // fourth request: the replay rebuilt the interrupted turn exactly.
+    let dir = workspace("serve-interrupt-resume");
+    let root = dir.join("sessions");
+    let root_c = dir.join("sessions-c");
+    let server_a = ModelServer::spawn(vec![
+        SseScript {
+            chunks: vec![text_chunk("partial ")],
+            hold: true,
+        },
+        SseScript {
+            chunks: vec![text_chunk("second reply"), final_chunk("stop"), SSE_DONE.to_string()],
+            hold: false,
+        },
+        SseScript {
+            chunks: vec![text_chunk("third reply"), final_chunk("stop"), SSE_DONE.to_string()],
+            hold: false,
+        },
+    ]);
+
+    // A: first prompt interrupted mid-call, two more prompts, then the end.
+    let mut client_a = spawn_server_live(server_a.base_url.clone(), root.clone());
+    initialize_with_deltas(&mut client_a, &dir, false, true);
+    prompt(&client_a, 2, "s1", "first");
+    // Wait until the partial text has streamed: interrupting on a received
+    // delta makes the interrupted message deterministic — the log carries
+    // the partial reply, and so does the replay.
+    loop {
+        let frame = client_a.recv();
+        if frame["method"] == json!("session.delta")
+            && frame["params"]["kind"] == json!("text")
+            && frame["params"]["text"] == json!("partial ")
+        {
+            break;
+        }
+    }
+    client_a.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "session/interrupt",
+        "params": {"sessionId": "s1"},
+    }));
+    collect_until_idle(&client_a, "s1");
+    prompt(&client_a, 4, "s1", "second");
+    collect_until_idle(&client_a, "s1");
+    prompt(&client_a, 6, "s1", "third");
+    collect_until_idle(&client_a, "s1");
+    let req_a = server_a.request_log();
+    assert_eq!(req_a.len(), 3, "A sent three model requests: {req_a:#?}");
+    client_a.close_stdin();
+    client_a.join();
+    let id_a = only_session_id(&root);
+
+    // A's own requests carry the interrupted partial reply from the in-
+    // process conversation: the second and third prompts see it.
+    assert!(
+        req_a[1].contains("partial"),
+        "A's second request carries the interrupted partial reply: {req_a:#?}"
+    );
+
+    // C: the same four prompts in one process, the reference. Its first
+    // turn completes with the text A's first turn was cut to, so the logs
+    // describe the same conversation.
+    let mut server_c = spawn_server(
+        vec![
+            text_turn("partial "),
+            text_turn("second reply"),
+            text_turn("third reply"),
+            text_turn("fourth"),
+        ],
+        root_c.clone(),
+    );
+    initialize(&mut server_c, &dir, false);
+    for (id, text) in [(1, "first"), (3, "second"), (5, "third"), (7, "fourth")] {
+        prompt(&server_c, id, "s1", text);
+        wait(&server_c, id + 1, "s1");
+        collect_until_idle(&server_c, "s1");
+    }
+    let req_c = server_c.request_log();
+    assert_eq!(req_c.len(), 4, "C sent four model requests: {req_c:#?}");
+    server_c.close_stdin();
+    server_c.join();
+
+    // B: resume A's log, then the fourth prompt.
+    let server_b = ModelServer::spawn(vec![SseScript {
+        chunks: vec![text_chunk("fourth-b"), final_chunk("stop"), SSE_DONE.to_string()],
+        hold: false,
+    }]);
+    let mut client_b = spawn_server_live(server_b.base_url.clone(), root.clone());
+    initialize(&mut client_b, &dir, false);
+    let frame = resume(&client_b, 1, &id_a);
+    assert_eq!(frame["result"], json!({}), "the resume answers {{}}: {frame}");
+    prompt(&client_b, 2, &id_a, "fourth");
+    wait(&client_b, 3, &id_a);
+    // The wait answers when the session is quiet again; a resume's follow-up
+    // can emit a stray idle status before the prompt lands, so drain to the
+    // answer instead of collecting to an idle.
+    drain_until_response(&client_b, 3);
+    let req_b = server_b.request_log();
+    assert_eq!(req_b.len(), 1, "B sent one model request: {req_b:#?}");
+    client_b.close_stdin();
+    client_b.join();
+
+    // B's request equals C's fourth request apart from the wall clock of
+    // the opening's time-context line.
+    assert_eq!(
+        normalize_time_line(&req_b[0]),
+        normalize_time_line(&req_c[3]),
+        "the resumed fourth request differs from the reference"
+    );
+    // The conversation really carries the interrupted turn: the partial
+    // reply sits between the first prompt and the second, as an assistant
+    // message like any reply.
+    let body_b: Value = serde_json::from_str(&req_b[0]).expect("B's request JSON");
+    let messages_b = body_b["messages"].as_array().expect("the messages array");
+    let roles_b: Vec<&str> = messages_b
+        .iter()
+        .map(|m| m["role"].as_str().expect("every message has a role"))
+        .collect();
+    assert_eq!(
+        roles_b,
+        [
+            "developer",
+            "user",
+            "user",
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "user"
+        ],
+        "the interrupted partial reply sits in the resumed conversation"
+    );
+    let answers_b: Vec<&str> = messages_b
+        .iter()
+        .filter(|m| m["role"] == json!("assistant"))
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(
+        answers_b,
+        ["partial ", "second reply", "third reply"],
+        "the resumed request carries every reply, the interrupted one first"
+    );
+}
+
+#[test]
+fn a_file_read_before_a_restart_is_not_read_after_resume_until_read_again() {
+    // A reads seed.txt and replies; B resumes A's log and the model writes
+    // the file without reading it. The read-before-edit state lives in the
+    // tool process, so the write is refused — until B's model reads the
+    // file and the write goes through.
+    let dir = workspace("serve-read-before-restart");
+    fs::write(dir.join("seed.txt"), "seed content\n").expect("seed.txt");
+    let root = dir.join("sessions");
+    let usage = json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15});
+    let read_turn = |call_id: &str| Turn {
+        content: vec![Block::ToolCall {
+            id: call_id.to_string(),
+            name: "read".to_string(),
+            arguments: "{\"file_path\":\"seed.txt\"}".to_string(),
+        }],
+        stop_reason: "toolUse".to_string(),
+        usage: usage.clone(),
+    };
+    let write_turn = |call_id: &str| Turn {
+        content: vec![Block::ToolCall {
+            id: call_id.to_string(),
+            name: "write".to_string(),
+            arguments: "{\"file_path\":\"seed.txt\",\"content\":\"new\"}".to_string(),
+        }],
+        stop_reason: "toolUse".to_string(),
+        usage: usage.clone(),
+    };
+
+    // A: reads the file, replies, the process ends.
+    let mut server_a = spawn_server(vec![read_turn("call-read-a"), text_turn("I read it")], root.clone());
+    initialize(&mut server_a, &dir, false);
+    prompt(&server_a, 2, "s1", "read the seed");
+    wait(&server_a, 3, "s1");
+    collect_until_idle(&server_a, "s1");
+    let req_a = server_a.request_log();
+    assert_eq!(req_a.len(), 2, "A sent two model requests: {req_a:#?}");
+    assert!(
+        req_a[1].contains("seed content"),
+        "A's second request carries the read result"
+    );
+    server_a.close_stdin();
+    server_a.join();
+    let id_a = only_session_id(&root);
+
+    // B: resumes; the model writes without reading, reads, writes again.
+    let mut server_b = spawn_server(
+        vec![
+            write_turn("call-write-1"),
+            read_turn("call-read-b"),
+            write_turn("call-write-2"),
+            text_turn("done"),
+        ],
+        root.clone(),
+    );
+    initialize(&mut server_b, &dir, false);
+    let frame = resume(&server_b, 1, &id_a);
+    assert_eq!(frame["result"], json!({}), "the resume answers {{}}: {frame}");
+    prompt(&server_b, 2, &id_a, "write the seed");
+    wait(&server_b, 3, &id_a);
+    // The wait answers when the session is quiet again: the turn ran to
+    // its end. (A resume's `follow_up` can emit a stray idle status before
+    // the prompt lands; draining to the answer skips it.)
+    drain_until_response(&server_b, 3);
+    let req_b = server_b.request_log();
+    assert_eq!(req_b.len(), 4, "B sent four model requests: {req_b:#?}");
+    assert!(
+        req_b[1].contains("file has not been read"),
+        "the write after resume is refused until the file is read again"
+    );
+    assert!(
+        req_b[2].contains("seed content"),
+        "the re-read result is in the conversation"
+    );
+    assert!(
+        req_b[3].contains("Updated file"),
+        "the second write goes through after the re-read"
+    );
+
+    server_b.close_stdin();
+    server_b.join();
 }
 
 #[test]
