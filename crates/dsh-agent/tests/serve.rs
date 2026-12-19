@@ -25,14 +25,14 @@ use dsh_agent::live::LiveModel;
 use dsh_agent::serve::{OutWriter, ServeConfig, serve};
 use dsh_llm::{Block, Turn};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -250,6 +250,237 @@ fn escalation_args(target: &Path, content: &str) -> Value {
         "sandbox_permissions": "danger-full-access",
         "justification": "the test needs a file outside the workspace",
     })
+}
+
+// ---------------------------------------------------------------------------
+// Piece 8c: the gate harness — overlap proved by channels, never by sleeps
+// ---------------------------------------------------------------------------
+
+/// The coordination point of the parallel tests. Every model call built by
+/// the factory announces its request on `entry_tx` before answering; the
+/// calls whose 1-based number (shared across every model the factory built,
+/// in call order) is in `gated_calls` then wait for one value on `go_rx`
+/// before answering. The test side holds `go_tx` and reads the entries, so
+/// "two sessions inside a model call at the same time" is proved by two
+/// entries received while neither model has returned — never by a sleep.
+///
+/// `closed` mirrors the process's stdin close: a gated call released after
+/// the test set it ends the turn the way [`LiveModel`] does when stdin
+/// closes mid-call ("stdin closed: stopped before the next model step").
+///
+/// The wait inside a model call is bounded: a test that failed must not
+/// hang the worker (and the suite) forever.
+struct Gate {
+    calls: AtomicUsize,
+    entry_tx: Sender<String>,
+    go_rx: Mutex<Receiver<()>>,
+    gated_calls: Mutex<HashSet<usize>>,
+    closed: AtomicBool,
+}
+
+/// Builds a gate and returns its handles for the test side.
+fn make_gate(gated_calls: &[usize]) -> (Arc<Gate>, Receiver<String>, Sender<()>) {
+    let (entry_tx, entry_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let gate = Arc::new(Gate {
+        calls: AtomicUsize::new(0),
+        entry_tx,
+        go_rx: Mutex::new(go_rx),
+        gated_calls: Mutex::new(gated_calls.iter().copied().collect()),
+        closed: AtomicBool::new(false),
+    });
+    (gate, entry_rx, go_tx)
+}
+
+/// Receives the next gate entry with the suite's frame timeout.
+fn recv_entry(entry_rx: &Receiver<String>) -> String {
+    match entry_rx.recv_timeout(RECV) {
+        Ok(request) => request,
+        Err(RecvTimeoutError::Timeout) => {
+            panic!("timed out after {RECV:?} waiting for a model-call entry")
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            panic!("the gate closed before the model-call entry arrived")
+        }
+    }
+}
+
+/// A scripted model that routes through the gate: it records the request,
+/// announces it, waits for the release when its call number is gated, and
+/// then answers with the next scripted turn (or ends the call as an error
+/// when the gate says stdin closed, like [`LiveModel`] does).
+struct GatedScriptModel {
+    turns: Arc<Mutex<VecDeque<Turn>>>,
+    requests: Arc<Mutex<Vec<String>>>,
+    gate: Arc<Gate>,
+}
+
+impl Model for GatedScriptModel {
+    fn turn(&mut self, request: &str) -> Result<Turn, String> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(request.to_string());
+        let call = self.gate.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.gate.entry_tx.send(request.to_string());
+        if self
+            .gate
+            .gated_calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&call)
+        {
+            let guard = self.gate.go_rx.lock().unwrap_or_else(|p| p.into_inner());
+            // Safety net: a failed test releases nothing; the bounded wait
+            // lets the worker finish and the suite move on.
+            let _ = guard.recv_timeout(Duration::from_secs(25));
+        }
+        if self.gate.closed.load(Ordering::SeqCst) {
+            return Err("stdin closed: stopped before the next model step".to_string());
+        }
+        self.turns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop_front()
+            .ok_or_else(|| "script exhausted".to_string())
+    }
+}
+
+/// Spawns a server whose every model is a [`GatedScriptModel`]: the test
+/// holds the gate handles and decides when (and whether) each call answers.
+fn spawn_gated_server(
+    gate: Arc<Gate>,
+    script: Vec<Turn>,
+    sessions_root: PathBuf,
+) -> (Server, Arc<Mutex<Vec<String>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let turns = Arc::new(Mutex::new(VecDeque::from(script)));
+    let factory_turns = Arc::clone(&turns);
+    let factory_requests = Arc::clone(&requests);
+    let factory_gate = Arc::clone(&gate);
+    let server = spawn_with_factory(
+        "http://127.0.0.1:8094/v1".to_string(),
+        Arc::new(move || {
+            Box::new(GatedScriptModel {
+                turns: Arc::clone(&factory_turns),
+                requests: Arc::clone(&factory_requests),
+                gate: Arc::clone(&factory_gate),
+            }) as Box<dyn Model>
+        }),
+        Arc::clone(&requests),
+        Arc::new(AtomicBool::new(false)),
+        sessions_root,
+        dsh_agent::compaction::DEFAULT_COMPACT_AT,
+    );
+    (server, requests)
+}
+
+/// The model of the stdin-close test (e): the calls route by their prompt,
+/// never by a shared script. Session A's first call returns the escalated
+/// write right away, so its turn runs on to the approval ask and blocks
+/// there; when the ask is rejected at the close, A's second call ends as an
+/// error once the gate says stdin closed. Session B's call announces itself
+/// on the gate and waits for the release, ending the call the same way —
+/// exactly how [`LiveModel`] ends a call when stdin closed mid-call.
+struct StdinCloseModel {
+    requests: Arc<Mutex<Vec<String>>>,
+    target: PathBuf,
+    gate: Arc<Gate>,
+    calls: usize,
+}
+
+impl Model for StdinCloseModel {
+    fn turn(&mut self, request: &str) -> Result<Turn, String> {
+        self.requests
+            .lock()
+           .unwrap_or_else(|p| p.into_inner())
+            .push(request.to_string());
+        self.calls += 1;
+        if request.contains("ALPHA-MARK") {
+            if self.calls == 1 {
+                return Ok(write_escalation_turn(&self.target, "never written"));
+            }
+            // The ask was rejected: the loop came back for the next call.
+            // Once stdin closed, the call ends at its boundary, as a live
+            // call does.
+            if self.gate.closed.load(Ordering::SeqCst) {
+                return Err("stdin closed: stopped before the next model step".to_string());
+            }
+            return Ok(text_turn("a reply"));
+        }
+        if request.contains("GAMMA-MARK") {
+            let _ = self.gate.entry_tx.send(request.to_string());
+            let guard = self.gate.go_rx.lock().unwrap_or_else(|p| p.into_inner());
+            // Safety net: a failed test releases nothing; the bounded wait
+            // lets the worker finish and the suite move on.
+            let _ = guard.recv_timeout(Duration::from_secs(25));
+            if self.gate.closed.load(Ordering::SeqCst) {
+                return Err("stdin closed: stopped before the next model step".to_string());
+            }
+            return Ok(text_turn("b reply"));
+        }
+        Err(format!("unexpected request: {request}"))
+    }
+}
+
+/// The model of the approval test: one instance per prompt, so its call
+/// counter is the session's. The first call for a session returns the
+/// escalated write (the judge defers it, the ask goes to the client), and
+/// the second call returns the final text — each session's turn waits on
+/// its own approval request.
+struct ApprovalModel {
+    requests: Arc<Mutex<Vec<String>>>,
+    target_a: PathBuf,
+    target_b: PathBuf,
+    calls: usize,
+}
+
+impl Model for ApprovalModel {
+    fn turn(&mut self, request: &str) -> Result<Turn, String> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(request.to_string());
+        self.calls += 1;
+        if request.contains("ESC-A") {
+            if self.calls == 1 {
+                Ok(write_escalation_turn(&self.target_a, "a content"))
+            } else {
+                Ok(text_turn("a-done"))
+            }
+        } else if request.contains("ESC-B") {
+            if self.calls == 1 {
+                Ok(write_escalation_turn(&self.target_b, "b content"))
+            } else {
+                Ok(text_turn("b-done"))
+            }
+        } else {
+            Err(format!("unexpected request: {request}"))
+        }
+    }
+}
+
+/// Every session log under the root, however deep the project key sits,
+/// sorted by path (piece 8c: two sessions produce two logs, so the tests
+/// read them all instead of asserting exactly one).
+fn find_session_logs(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some("session.v4.jsonl") {
+                found.push(path);
+            }
+        }
+    }
+    walk(root, &mut found);
+    found.sort();
+    found
 }
 
 // ---------------------------------------------------------------------------
@@ -3283,6 +3514,7 @@ fn a_session_keeps_its_folder_and_refuses_a_switch() {
     prompt_with(&server, 1, "s1", "hello", Some(&folder_a), None);
     wait(&server, 2, "s1");
     collect_until_idle(&server, "s1");
+    drain_until_response(&server, 2);
 
     // The same folder again: fine.
     prompt_with(&server, 3, "s1", "again", Some(&folder_a), None);
@@ -3435,4 +3667,498 @@ fn two_sessions_read_their_own_folders() {
 
     server.close_stdin();
     server.join();
+}
+
+// ---------------------------------------------------------------------------
+// Piece 8c: sessions run their turns at the same time; one worker per session
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_sessions_run_their_turns_at_the_same_time() {
+    // (a) Both sessions sit inside a model call at the same time: the gate
+    // holds each call until the test releases it, so two entries received
+    // with neither model returned prove the overlap — no sleep anywhere.
+    let dir = workspace("serve-parallel-turns");
+    let (gate, entry_rx, go_tx) = make_gate(&[1, 2]);
+    let (mut server, requests) = spawn_gated_server(
+        Arc::clone(&gate),
+        vec![text_turn("a reply"), text_turn("b reply")],
+        dir.join("sessions"),
+    );
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 2, "sa", "alpha");
+    wait(&server, 3, "sa");
+    prompt(&server, 4, "sb", "beta");
+    wait(&server, 5, "sb");
+
+    // Two entries: one per session. While both are held, neither model has
+    // returned — the two sessions are inside their turns at the same time.
+    let mut first = recv_entry(&entry_rx);
+    let mut second = recv_entry(&entry_rx);
+    if first.contains("beta") {
+        std::mem::swap(&mut first, &mut second);
+    }
+    assert!(first.contains("alpha"), "session A's call announced: {first}");
+    assert!(second.contains("beta"), "session B's call announced: {second}");
+
+    // Release both calls; both turns run to completion.
+    let _ = go_tx.send(());
+    let _ = go_tx.send(());
+
+    let mut saw_a = false;
+    let mut saw_b = false;
+    let mut turn_ends = 0;
+    while !saw_a || !saw_b {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.event") => {
+                let event = &frame["params"]["event"];
+                if event["type"] == json!("turn/end") {
+                    assert_eq!(
+                        event["data"]["reason"]["kind"],
+                        json!("completed"),
+                        "the turn completed: {frame}"
+                    );
+                    turn_ends += 1;
+                }
+            }
+            Some("session.status") => {}
+            _ => {
+                // The prompt receipts (ids 2 and 4) are bare result frames
+                // like the wait answers; skip them.
+                if frame["id"] == json!(2) || frame["id"] == json!(4) {
+                    continue;
+                }
+                assert!(
+                    frame["id"] == json!(3) || frame["id"] == json!(5),
+                    "unexpected frame: {frame}"
+                );
+                assert_eq!(frame["result"], json!({}));
+                if frame["id"] == json!(3) {
+                    saw_a = true;
+                } else {
+                    saw_b = true;
+                }
+            }
+        }
+    }
+    assert_eq!(turn_ends, 2, "both turns ended");
+    assert_eq!(requests.lock().unwrap().len(), 2, "one request per session");
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn one_session_two_prompts_run_in_order_without_an_idle_between() {
+    // (b) The first turn is gated, and the second prompt's receipt confirms
+    // it is queued while the turn runs. The second request carries the first
+    // turn's reply — it was built after the first model call returned (no
+    // overlap), and the session never went idle between the two turns.
+    let dir = workspace("serve-parallel-order");
+    let (gate, entry_rx, go_tx) = make_gate(&[1]);
+    let (mut server, requests) = spawn_gated_server(
+        Arc::clone(&gate),
+        vec![text_turn("first reply"), text_turn("second reply")],
+        dir.join("sessions"),
+    );
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 2, "sa", "one");
+    wait(&server, 3, "sa");
+    let first = recv_entry(&entry_rx);
+    assert!(first.contains("one"), "the first call announced: {first}");
+
+    // Queued while the first turn is inside its model call. The receipt
+    // confirms the reader admitted it before the gate releases: releasing
+    // earlier could end the first turn into an idle before the prompt is
+    // admitted, and the wait would resolve between the two turns.
+    prompt(&server, 4, "sa", "two");
+
+    let mut statuses = Vec::new();
+    let mut turn_ends = 0;
+    loop {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") => {
+                assert_eq!(frame["params"]["sessionId"], "sa");
+                statuses.push(frame["params"]["status"].as_str().unwrap().to_string());
+            }
+            Some("session.event") => {
+                if frame["params"]["event"]["type"] == json!("turn/end") {
+                    turn_ends += 1;
+                }
+            }
+            _ => {
+                // The first prompt's receipt (id 2) is a bare result frame
+                // like the wait answer; skip it until the second one (id 4)
+                // confirms the prompt is admitted.
+                assert!(
+                    frame["id"] == json!(2) || frame["id"] == json!(4),
+                    "unexpected frame: {frame}"
+                );
+                if frame["id"] == json!(4) {
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = go_tx.send(());
+
+    // The second call announces only after the first model call returned:
+    // its request carries the first reply.
+    let second = recv_entry(&entry_rx);
+    assert!(
+        second.contains("first reply"),
+        "the second request extends the first turn's reply: {second}"
+    );
+    assert!(second.contains("two"), "the second prompt is in the request");
+
+    let mut saw_wait = false;
+    while !saw_wait {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") => {
+                assert_eq!(frame["params"]["sessionId"], "sa");
+                statuses.push(frame["params"]["status"].as_str().unwrap().to_string());
+            }
+            Some("session.event") => {
+                if frame["params"]["event"]["type"] == json!("turn/end") {
+                    turn_ends += 1;
+                }
+            }
+            _ => {
+                // The receipts (ids 2 and 4) are bare result frames like the
+                // wait answer; skip them.
+                if frame["id"] == json!(2) || frame["id"] == json!(4) {
+                    continue;
+                }
+                assert_eq!(frame["id"], json!(3), "the wait answer: {frame}");
+                assert_eq!(frame["result"], json!({}));
+                saw_wait = true;
+            }
+        }
+    }
+    // No idle between the turns: exactly one running, then idle.
+    assert_eq!(statuses, ["running", "idle"], "no idle between the turns");
+    assert_eq!(turn_ends, 2, "both turns ended");
+    let log = requests.lock().unwrap().clone();
+    assert_eq!(log.len(), 2, "one request per turn");
+    assert!(log[1].contains("first reply"), "the second request extends the first");
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn an_interrupt_of_one_session_leaves_the_other_session_running() {
+    // (c) Both sessions are inside model calls; session A is interrupted
+    // while session B is running. A's turn ends aborted at its next
+    // boundary; B's turn completes normally.
+    let dir = workspace("serve-parallel-interrupt");
+    let (gate, entry_rx, go_tx) = make_gate(&[1, 2]);
+    let (mut server, _requests) = spawn_gated_server(
+        Arc::clone(&gate),
+        vec![text_turn("a reply"), text_turn("b reply")],
+        dir.join("sessions"),
+    );
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 2, "sa", "alpha");
+    wait(&server, 3, "sa");
+    prompt(&server, 4, "sb", "beta");
+    wait(&server, 5, "sb");
+
+    // Both sessions are inside their model calls; B is running.
+    let mut first = recv_entry(&entry_rx);
+    let mut second = recv_entry(&entry_rx);
+    if first.contains("beta") {
+        std::mem::swap(&mut first, &mut second);
+    }
+    assert!(first.contains("alpha") && second.contains("beta"), "both calls announced");
+
+    // Interrupt A while B runs: the answer arrives without touching B.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 6, "method": "session/interrupt",
+        "params": {"sessionId": "sa"},
+    }));
+    // The earlier statuses and receipts may still be queued; scan to the
+    // interrupt's answer.
+    loop {
+        let frame = server.recv();
+        if frame["id"] == json!(6) {
+            assert_eq!(frame["result"], json!({}), "the interrupt answer: {frame}");
+            break;
+        }
+    }
+
+    let _ = go_tx.send(());
+    let _ = go_tx.send(());
+
+    // Drain to both wait answers, collecting each session's turn/end kind.
+    let mut kinds: HashMap<String, String> = HashMap::new();
+    let mut saw_a = false;
+    let mut saw_b = false;
+    while !saw_a || !saw_b {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.event") => {
+                let event = &frame["params"]["event"];
+                if event["type"] == json!("turn/end") {
+                    let session = frame["params"]["sessionId"].as_str().unwrap().to_string();
+                    kinds.insert(session, event["data"]["reason"]["kind"].as_str().unwrap().to_string());
+                }
+            }
+            Some("session.status") => {}
+            _ => {
+                // The prompt receipts (ids 2 and 4) are bare result frames
+                // like the wait answers; skip them.
+                if frame["id"] == json!(2) || frame["id"] == json!(4) {
+                    continue;
+                }
+                assert_eq!(frame["result"], json!({}), "unexpected frame: {frame}");
+                if frame["id"] == json!(3) {
+                    saw_a = true;
+                } else if frame["id"] == json!(5) {
+                    saw_b = true;
+                } else {
+                    panic!("unexpected frame: {frame}");
+                }
+            }
+        }
+    }
+    assert_eq!(
+        kinds.get("sa").map(String::as_str),
+        Some("aborted"),
+        "the interrupted session's turn ended aborted: {kinds:?}"
+    );
+    assert_eq!(
+        kinds.get("sb").map(String::as_str),
+        Some("completed"),
+        "the other session's turn completed: {kinds:?}"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn answering_one_session_approval_unblocks_only_that_session() {
+    // (d) Both sessions wait on their own escalated write. Answering B's
+    // ask first unblocks only B: B's turn completes (its second request is
+    // on the wire, its file exists) while A's ask is still unanswered (its
+    // turn made no second request and its file was never created).
+    let dir = workspace("serve-parallel-approvals");
+    let target_a = tmp_target("parallel-a");
+    let target_b = tmp_target("parallel-b");
+    let _ = fs::remove_file(&target_a);
+    let _ = fs::remove_file(&target_b);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let factory_requests = Arc::clone(&requests);
+    let factory_a = target_a.clone();
+    let factory_b = target_b.clone();
+    let mut server = spawn_with_factory(
+        "http://127.0.0.1:8094/v1".to_string(),
+        Arc::new(move || {
+            Box::new(ApprovalModel {
+                requests: Arc::clone(&factory_requests),
+                target_a: factory_a.clone(),
+                target_b: factory_b.clone(),
+                calls: 0,
+            }) as Box<dyn Model>
+        }),
+        Arc::clone(&requests),
+        Arc::new(AtomicBool::new(false)),
+        dir.join("sessions"),
+        dsh_agent::compaction::DEFAULT_COMPACT_AT,
+    );
+    initialize(&mut server, &dir, true);
+
+    prompt(&server, 2, "sa", "ESC-A");
+    wait(&server, 3, "sa");
+    prompt(&server, 4, "sb", "ESC-B");
+    wait(&server, 5, "sb");
+
+    // Collect both approval requests; each carries its own session id.
+    let mut asks: HashMap<String, Value> = HashMap::new();
+    while asks.len() < 2 {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("approval/request") {
+            let session = frame["params"]["sessionId"].as_str().unwrap().to_string();
+            assert!(
+                session == "sa" || session == "sb",
+                "the ask names a known session: {frame}"
+            );
+            asks.insert(session, frame["id"].clone());
+        }
+    }
+    assert!(
+        asks.contains_key("sa") && asks.contains_key("sb"),
+        "both sessions have an ask: {asks:?}"
+    );
+
+    // Answer B first.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": asks["sb"],
+        "result": {"outcome": "allowed-once"},
+    }));
+
+    // B completes: drain to B's wait answer.
+    let mut saw_b = false;
+    while !saw_b {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") | Some("session.event") => {}
+            _ => {
+                assert_eq!(frame["id"], json!(5), "B's wait answer: {frame}");
+                assert_eq!(frame["result"], json!({}));
+                saw_b = true;
+            }
+        }
+    }
+
+    // Only B unblocked: B's second request is on the wire and its file
+    // exists; A made no second request and its file was never created.
+    let log = requests.lock().unwrap().clone();
+    let a_requests = log.iter().filter(|r| r.contains("ESC-A")).count();
+    let b_requests = log.iter().filter(|r| r.contains("ESC-B")).count();
+    assert_eq!(b_requests, 2, "B's turn ran its second model call: {log:?}");
+    assert_eq!(a_requests, 1, "A is still waiting on its ask: {log:?}");
+    assert_eq!(
+        fs::read_to_string(&target_b).expect("B's file was written"),
+        "b content"
+    );
+    assert!(!target_a.exists(), "A's file was never created");
+
+    // Now answer A: it completes too.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": asks["sa"],
+        "result": {"outcome": "allowed-once"},
+    }));
+    let mut saw_a = false;
+    while !saw_a {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") | Some("session.event") => {}
+            _ => {
+                assert_eq!(frame["id"], json!(3), "A's wait answer: {frame}");
+                assert_eq!(frame["result"], json!({}));
+                saw_a = true;
+            }
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(&target_a).expect("A's file was written"),
+        "a content"
+    );
+    let _ = fs::remove_file(&target_a);
+    let _ = fs::remove_file(&target_b);
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn closing_stdin_with_two_running_turns_ends_both_and_returns() {
+    // (e) Two turns are running: A is blocked on its approval ask, B is
+    // inside a model call; A's second prompt is queued behind the running
+    // turn. stdin closes with both running. The reader sets the global stop
+    // flag before it rejects the asks, so A's rejection — and the turn/end
+    // that follows it — proves the close was processed: the queued prompt
+    // is then dropped unclaimed, B's call ends at its boundary, both logs
+    // end with turn/end, and the server returns.
+    let dir = workspace("serve-parallel-stdin-close");
+    let target = tmp_target("parallel-stdin-close");
+    let _ = fs::remove_file(&target);
+    let (gate, entry_rx, go_tx) = make_gate(&[]);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let factory_requests = Arc::clone(&requests);
+    let factory_gate = Arc::clone(&gate);
+    let factory_target = target.clone();
+    let mut server = spawn_with_factory(
+        "http://127.0.0.1:8094/v1".to_string(),
+        Arc::new(move || {
+            Box::new(StdinCloseModel {
+                requests: Arc::clone(&factory_requests),
+                target: factory_target.clone(),
+                gate: Arc::clone(&factory_gate),
+                calls: 0,
+            }) as Box<dyn Model>
+        }),
+        Arc::clone(&requests),
+        Arc::new(AtomicBool::new(false)),
+        dir.join("sessions"),
+        dsh_agent::compaction::DEFAULT_COMPACT_AT,
+    );
+    initialize(&mut server, &dir, true);
+
+    prompt(&server, 2, "sa", "ALPHA-MARK");
+    prompt(&server, 3, "sa", "BETA-QUEUED-MARK");
+    prompt(&server, 4, "sb", "GAMMA-MARK");
+    wait(&server, 5, "sa");
+    wait(&server, 6, "sb");
+
+    // A is blocked on its ask (the request is on the wire) and B is inside
+    // its model call (the gate announced it): two turns are running.
+    loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("approval/request") {
+            assert_eq!(frame["params"]["sessionId"], "sa", "A's ask: {frame}");
+            break;
+        }
+    }
+    let entry = recv_entry(&entry_rx);
+    assert!(entry.contains("GAMMA-MARK"), "B's call announced: {entry}");
+
+    // Close stdin with both turns running. The reader sets the stop flag
+    // before it rejects the ask, so A's turn ends at its next boundary and
+    // the queued prompt is dropped unclaimed.
+    gate.closed.store(true, Ordering::SeqCst);
+    server.close_stdin();
+
+    // A's turn/end on the wire: the close was processed, so every later
+    // claim sees the stop flag. Now release B's call: it ends at its
+    // boundary the way a live call does.
+    loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("session.event")
+            && frame["params"]["sessionId"] == json!("sa")
+            && frame["params"]["event"]["type"] == json!("turn/end")
+        {
+            break;
+        }
+    }
+    let _ = go_tx.send(());
+
+    // The server returns: the dispatcher joined every worker.
+    server.join();
+
+    // Two logs; each ends with a turn/end event.
+    let logs = find_session_logs(&dir.join("sessions"));
+    assert_eq!(logs.len(), 2, "two session logs");
+    for log in &logs {
+        let contents = fs::read_to_string(log).expect("the log reads");
+        let last = contents
+            .lines()
+            .rev()
+            .find_map(|line| serde_json::from_str::<Value>(line).ok())
+            .expect("a parseable line");
+        assert_eq!(
+            last["type"],
+            json!("turn/end"),
+            "the log ends with turn/end: {log:?}"
+        );
+    }
+
+    // The queued prompt was dropped, never claimed: A's two calls (the
+    // escalation and the boundary end after the rejection) plus B's one.
+    let log = requests.lock().unwrap().clone();
+    assert_eq!(log.len(), 3, "the queued prompt was dropped: {log:?}");
+    assert!(
+        log.iter().all(|r| !r.contains("BETA-QUEUED-MARK")),
+        "the queued prompt never reached a model call: {log:?}"
+    );
+    assert!(!target.exists(), "the rejected file was not created");
 }

@@ -2315,3 +2315,98 @@ green. Juan's live check green on 2026-12-19: window
 `app/target/release/dsh-app --cwd ~/dsh-rs` (stderr in
 `scratch/app_step6b_stderr.txt`, MESA fallback warnings only), exited
 cleanly on close.
+
+## Piece 8c — sessions run their turns at the same time (2026-12-19)
+
+Before 8c a single worker thread ran every session's turns one after the
+other, so a second session's prompt waited for the first session's turn to
+finish even though the two sessions share nothing. 8c splits the server into
+a reader (routes requests to the dispatcher, responses to the id waiters,
+never blocks on a turn), one dispatcher thread that forwards every WorkItem
+to the queue of the session it names, and one worker thread per session that
+runs that session's turns; the first item of a session id creates its queue
+and spawns its worker. The dispatcher never waits for a turn, so different
+sessions run their turns at the same time. Inside one session the single
+worker still claims one prompt at a time and a prompt that arrives mid-turn
+is queued and claimed at the next turn boundary with no idle in between
+(dsh's inbox rule). `session/wait` gets one short-lived thread per call, and
+stdin close rejects pending approvals, drops queued prompts, stops every
+running turn at its next boundary, then joins the workers and exits 0.
+
+### Measurement rule (fixed before collecting)
+
+The claim 8c makes is that two sessions' turns overlap, so a second prompt
+no longer waits for the first session's turn. The measurement tests that on
+the live model (Basalt, 127.0.0.1:8094), comparing the pre-8c binary
+(`scratch/dsh-rs-before`, md5 `c19984157d5ed86a68b4bb33dab075f5`) against
+the new one (`target/release/dsh-rs`).
+
+Method. Each run starts one `dsh-rs serve` and sends the same read-only
+prompt to two sessions, A and B, back to back (no sleep): each prompt asks
+the agent to read four small files and report their total line count, so a
+turn is a handful of read tool calls, not a single completion. The harness
+timestamps every frame from the moment the first prompt is written, and
+`initialize` turns deltas on so each session's first `session.delta` is its
+first token. Per run: wall time (first prompt to both `session/wait`
+answers), time to the second session's first token, and steps plus token
+usage per session from the two `session.v4.jsonl` logs (prompt = inputTokens
++ cacheReadTokens, cached = cacheReadTokens, completion = outputTokens).
+
+Runs. Two per arm, interleaved old-new-old-new so any drift in the model
+server spreads across both arms. Same prompt, same clean workspace (four
+files at the agent's cwd root), same flags (`--max-steps 20`, effort low)
+for every run.
+
+Decision rule. Keep 8c if the serve tests are green and the new arm's wall
+time is not worse than the old arm's beyond the run-to-run spread of each
+arm. The parallelism check is the second session's first-token time: the old
+arm must show it landing only after the first turn ends, the new arm with
+both first tokens close together. If the new arm is slower past the spread,
+8c is reverted.
+
+### Result (2026-12-19, live on 8094)
+
+Four runs, interleaved old-new-old-new, same prompt and clean workspace.
+"2nd first token" is the later of the two sessions' first deltas; "1st turn
+end" is the first session to finish. Overlap = the second session's first
+token lands before the first turn has ended.
+
+| run | arm | wall (s) | 2nd first token (s) | 1st turn end (s) | overlap | steps (two sessions) | prompt / cached / completion tok |
+|-----|-----|---------:|--------------------:|-----------------:|---------|----------------------|---------------------------------:|
+| old1 | before 8c | 78.2 | 53.4 | 49.5 | no | 3, 4 | 30117 / 23995 / 1611 |
+| new1 | 8c | 51.6 | 7.4 | 22.0 | yes | 2, 4 | 26703 / 22592 / 1467 |
+| old2 | before 8c | 5.4 | 3.7 | 2.8 | no | 2, 2 | 16170 / 12440 / 502 |
+| new2 | 8c | 14.8 | 5.2 | 9.3 | yes | 2, 5 | 32873 / 29480 / 2092 |
+
+The overlap column is the clean signal. In both before-8c runs the second
+session's first token lands only after the first turn ended (53.4 s into a
+49.5 s turn; 3.7 s into a 2.8 s turn) — the turns ran one after the other.
+In both 8c runs the second session's first token lands while the first turn
+is still running (7.4 s into a 22.0 s turn; 5.2 s into a 9.3 s turn) — the
+two turns overlapped.
+
+Wall time is noisy because the model's per-run behaviour varies (the agent
+took 2 to 5 steps a session), so it is read against each arm's spread:
+before-8c wall times 78.2 and 5.4 s (mean 41.8, spread 72.8), 8c wall times
+51.6 and 14.8 s (mean 33.2, spread 36.9). The 8c arm is not worse — its mean
+is lower and its worst run (51.6 s) is under the before-8c worst (78.2 s);
+the only faster run overall (old2, 5.4 s) sits inside the before-8c arm's own
+spread. Decision: keep 8c — tests green, wall time not worse beyond the
+spread, and the overlap shows the turns now run at the same time.
+
+### The two races fixed alongside (both in the tests, not the engine)
+
+The races that surfaced during 8c were both in tests/serve.rs; serve.rs
+needed no change for either:
+
+- `one_session_two_prompts_run_in_order_without_an_idle_between` (new in
+  8c): the test released the gated model call before the second prompt's
+  receipt confirmed it was queued. Released earlier, the first turn could end
+  into an idle before the prompt was admitted and the wait would resolve
+  between the two turns, flaking the "no idle in between" check. Fixed by
+  draining to receipt id 4 before releasing the gate.
+- `a_session_keeps_its_folder_and_refuses_a_switch` (existing; the race was
+  there before 8c): after the first turn the wait answer was not drained
+  before the next prompt, so a stale frame could be read. Fixed by the one
+  added line `drain_until_response(&server, 2)`. This race predates 8c — the
+  folder test and its missing drain were already in the tree.

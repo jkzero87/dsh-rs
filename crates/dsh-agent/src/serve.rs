@@ -91,18 +91,23 @@
 //! malformed line answers `-32700` and the server keeps running (dsh
 //! ignores malformed lines; dsh-rs answers them, as the task requires).
 //!
-//! Threading: one reader thread parses and routes (requests to the worker,
-//! responses to the id waiters, never blocks on a turn); one worker thread
-//! runs one turn at a time across all sessions, and a prompt that arrives
-//! during a turn is queued and claimed by the next turn boundary without an
-//! idle in between (dsh's inbox rule: the driver keeps running while the
-//! inbox holds pending work). `session/wait` gets one short-lived thread
-//! per call. All stdout writes go through one locked writer, one full line
-//! per message, flushed.
+//! Threading: one reader thread parses and routes (requests to the
+//! dispatcher, responses to the id waiters, never blocks on a turn); one
+//! dispatcher thread forwards every WorkItem to the session's worker, and
+//! one worker thread per session runs its turns — the first item of a
+//! session creates its queue and spawns its worker, the dispatcher never
+//! waits for a turn, so different sessions run their turns at the same
+//! time. Inside a session one worker claims one prompt at a time, and a
+//! prompt that arrives during a turn is queued and claimed by the next turn
+//! boundary without an idle in between (dsh's inbox rule: the driver keeps
+//! running while the inbox holds pending work). `session/wait` gets one
+//! short-lived thread per call. All stdout writes go through one locked
+//! writer, one full line per message, flushed.
 //!
 //! stdin close: pending approvals are rejected, queued prompts are dropped,
-//! the running turn stops before its next model or tool step with its
-//! `turn/end` logged, then the process exits 0.
+//! every running turn stops before its next model or tool step with its
+//! `turn/end` logged; the dispatcher then drops the workers' queues, joins
+//! every worker, and shuts the state down once, and the process exits 0.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -250,8 +255,9 @@ struct PendingCalls {
 
 /// What the reader admits for the worker: a prompt to run as a turn, or a
 /// resume to rebuild (piece 10 step 4a). Both name a session, and the
-/// worker claims them in arrival order, so a resume queued before a prompt
-/// of the same session runs first.
+/// session's worker claims them in arrival order, so a resume queued before
+/// a prompt of the same session runs first. The dispatcher routes every
+/// item to the queue of the session it names (piece 8c).
 enum WorkItem {
     /// `effort` (piece 10 step 6) is the prompt's `reasoningEffort` when it
     /// carried one: the worker applies it at claim time, so a running turn
@@ -299,13 +305,17 @@ pub struct ServeConfig {
 }
 
 /// Runs the server until stdin closes: blocks until the reader and the
-/// worker are done. Exits through this call; the caller then exits 0.
+/// dispatcher are done (the dispatcher joins every worker first). Exits
+/// through this call; the caller then exits 0.
 pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeConfig) {
     let shared = Arc::new(Shared::new());
     let pending_calls = Arc::new(PendingCalls {
         next_id: AtomicU64::new(1),
         waiters: Mutex::new(HashMap::new()),
     });
+    // Piece 8c: the config is shared by every session's worker, so it
+    // travels as an `Arc`.
+    let config = Arc::new(config);
     let (prompt_tx, prompt_rx) = mpsc::channel::<WorkItem>();
 
     let reader_out = Arc::clone(&output);
@@ -327,13 +337,28 @@ pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeC
         )
     });
 
-    let worker = thread::spawn(move || {
-        worker_loop(prompt_rx, shared, output, pending_calls, config)
+    // Piece 8c: the dispatcher thread. Every WorkItem arrives here; the
+    // first item of a session creates its queue and spawns its worker, and
+    // later items of the session forward to the same queue. The dispatcher
+    // never waits for a turn, so sessions run their turns at the same time.
+    let dispatcher_out = Arc::clone(&output);
+    let dispatcher_shared = Arc::clone(&shared);
+    let dispatcher_pending = Arc::clone(&pending_calls);
+    let dispatcher_config = Arc::clone(&config);
+    let dispatcher = thread::spawn(move || {
+        dispatcher_loop(
+            prompt_rx,
+            dispatcher_shared,
+            dispatcher_out,
+            dispatcher_pending,
+            dispatcher_config,
+        )
     });
 
-    // The worker ends first (it only ends when stdin closed), then the
-    // reader. A panic in either is a bug; the process dies with the panic.
-    let _ = worker.join();
+    // The dispatcher ends first (it joins the workers, and they end only
+    // when stdin closed), then the reader. A panic in any of them is a bug;
+    // the process dies with the panic.
+    let _ = dispatcher.join();
     let _ = reader.join();
 }
 
@@ -864,7 +889,7 @@ fn handle_prompt(
         json!({"messageId": crate::session_log::uuid_v4().unwrap_or_default()}),
     ));
     if prompt_tx.send(item).is_err() {
-        // The worker is gone: nothing can run this prompt.
+        // The dispatcher is gone (stdin closed): nothing can run this prompt.
         output.send(&error_frame(
             id,
             INTERNAL_ERROR,
@@ -1055,7 +1080,7 @@ fn handle_resume(
         })
         .is_err()
     {
-        // The worker is gone: nothing can rebuild this session.
+        // The dispatcher is gone (stdin closed): nothing can rebuild it.
         output.send(&error_frame(
             id,
             INTERNAL_ERROR,
@@ -1300,7 +1325,68 @@ fn wait_target(
 }
 
 // ---------------------------------------------------------------------------
-// The worker thread: one turn at a time, prompts queue between turns
+// The dispatcher thread: one worker per session, never waiting on a turn
+// ---------------------------------------------------------------------------
+
+/// Piece 8c: the dispatcher. Every WorkItem the reader admits arrives here,
+/// in arrival order. The map holds one queue per session: the first item of
+/// a session creates its channel and spawns that session's worker, and every
+/// later item of the session forwards to the same queue. The dispatcher only
+/// forwards — it never runs a turn and never waits for one, so two sessions'
+/// turns run at the same time.
+///
+/// The loop ends when the reader drops its end, which it does on stdin
+/// close — after setting the global stop flag, so every running turn ends at
+/// its next boundary. The dispatcher then drops the workers' senders (their
+/// queued prompts drop with them), joins every worker, and shuts the state
+/// down once: a worker must not call [`shutdown_state`] itself, because one
+/// worker ending would silence the others.
+fn dispatcher_loop(
+    item_rx: Receiver<WorkItem>,
+    shared: Arc<Shared>,
+    output: Arc<OutWriter>,
+    pending_calls: Arc<PendingCalls>,
+    config: Arc<ServeConfig>,
+) {
+    // Session id -> the session's worker queue.
+    let mut senders: HashMap<String, Sender<WorkItem>> = HashMap::new();
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    while let Ok(item) = item_rx.recv() {
+        let session_id = item.session_id().to_string();
+        let tx = match senders.get(&session_id) {
+            Some(tx) => tx.clone(),
+            None => {
+                let (tx, rx) = mpsc::channel::<WorkItem>();
+                let worker_shared = Arc::clone(&shared);
+                let worker_output = Arc::clone(&output);
+                let worker_pending = Arc::clone(&pending_calls);
+                let worker_config = Arc::clone(&config);
+                let handle = thread::spawn(move || {
+                    worker_loop(rx, worker_shared, worker_output, worker_pending, worker_config)
+                });
+                workers.push(handle);
+                senders.insert(session_id.clone(), tx.clone());
+                tx
+            }
+        };
+        if tx.send(item).is_err() {
+            // The session's worker is gone: shutdown is already under way.
+            // Forget the queue, so a later item would start a fresh worker.
+            senders.remove(&session_id);
+        }
+    }
+    // stdin closed: drop every queue (the workers parked on one wake with a
+    // disconnected channel; the running turns already stopped at their next
+    // boundary), join every worker, then shut the state down once.
+    drop(senders);
+    for worker in workers {
+        let _ = worker.join();
+    }
+    shutdown_state(&shared);
+}
+
+// ---------------------------------------------------------------------------
+// The session's worker: one session at a time, prompts queue between turns
 // ---------------------------------------------------------------------------
 
 /// One session's live state, owned by the worker: the conversation, the
@@ -1465,23 +1551,30 @@ impl DeltaChannel for DeltaSink {
     }
 }
 
+/// Piece 8c — one session's worker. The dispatcher gave this queue to a
+/// single session: every item is the session's, claimed in arrival order.
+/// The worker owns the session's runtime map — which then holds at most one
+/// session — builds the model per prompt inside the worker, and runs one
+/// turn at a time for its session; different sessions' workers run at the
+/// same time. It never shuts the state down: the dispatcher does that once,
+/// after joining every worker.
 fn worker_loop(
     prompt_rx: Receiver<WorkItem>,
     shared: Arc<Shared>,
     output: Arc<OutWriter>,
     pending_calls: Arc<PendingCalls>,
-    config: ServeConfig,
+    config: Arc<ServeConfig>,
 ) {
+    // One session per worker: the map holds at most one runtime.
     let mut sessions: HashMap<String, SessionRuntime> = HashMap::new();
     let interrupted = Arc::clone(&config.interrupted);
 
     // The first prompt blocks; later ones are claimed one at a time.
     let mut next = match prompt_rx.recv() {
         Ok(item) => item,
-        Err(_) => {
-            shutdown_state(&shared);
-            return;
-        }
+        // The dispatcher dropped this queue: stdin closed, every worker is
+        // about to be joined, and the dispatcher shuts the state down once.
+        Err(_) => return,
     };
 
     loop {
@@ -1521,10 +1614,11 @@ fn worker_loop(
                         *pending = pending.saturating_sub(1);
                     }
                     // Piece 10 step 6: the prompt's effort applies from this
-                    // turn on. The worker is single and claims one item at a
+                    // turn on. Each session's worker claims one item at a
                     // time, so a turn already running keeps the effort it was
                     // claimed with; a queued prompt changes the session's
-                    // effort only when it is itself claimed.
+                    // effort only when it is itself claimed. Other sessions'
+                    // workers never see this session's effort.
                     if let Some(effort) = &effort {
                         state.efforts.insert(session_id.clone(), effort.clone());
                     }
@@ -1619,14 +1713,14 @@ fn worker_loop(
         }
     }
 
-    // The process is exiting: every session goes quiet without further
-    // status notifications (the client is gone or about to be).
-    shutdown_state(&shared);
+    // The worker ends only on stdin close or a dropped queue: the running
+    // turn already stopped at its next boundary. The dispatcher shuts the
+    // state down once, after joining every worker.
 }
 
-/// What the worker does after a turn (or a skipped one): the queue's head
-/// when it continues the activity, another session's prompt after idling
-/// this one, or `None` when stdin closed and the queue drained.
+/// What the session's worker does after a turn (or a skipped one): the
+/// queue's head when it continues the activity, or `None` when stdin closed
+/// and the queue drained.
 ///
 /// An empty queue idles the session and parks on the next prompt: the
 /// server lives until stdin closes, so `session/wait` gets its idle and
@@ -1639,20 +1733,18 @@ fn follow_up(
     output: &Arc<OutWriter>,
     interrupted: &AtomicBool,
 ) -> Option<WorkItem> {
+    // Piece 8c: the queue carries this worker's session alone — every item
+    // is the session's, in arrival order, so the "another session's prompt"
+    // branch of the old single worker cannot happen here.
     match prompt_rx.try_recv() {
-        Ok(item) if item.session_id() == session_id => return Some(item),
-        Ok(item) => {
-            // Another session's prompt: idle this one first.
-            mark_idle(session_id, shared, output);
-            return Some(item);
-        }
+        Ok(item) => return Some(item),
         Err(mpsc::TryRecvError::Empty) => {}
         Err(mpsc::TryRecvError::Disconnected) => return None,
     }
     // Nothing queued: the session goes quiet (a prompt already counted in
     // `pending` keeps it running — mark_idle checks), then the worker parks
-    // on the next prompt of any session. A closed channel means stdin
-    // closed and the queue drained.
+    // on the session's next prompt. A closed channel means the dispatcher
+    // dropped the queue: stdin closed and the queue drained.
     mark_idle(session_id, shared, output);
     if interrupted.load(Ordering::SeqCst) {
         return None;
