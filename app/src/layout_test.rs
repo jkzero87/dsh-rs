@@ -127,6 +127,45 @@ async fn empty_conversation_keeps_controls_inside_the_window(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+async fn missing_theme_files_keep_the_layout(cx: &mut TestAppContext) {
+    // Piece 10 step 5: the wallpaper and the sidebar photo load from the
+    // theme directory, and the brand mark from the asset source. Point the
+    // view at a directory that does not exist so every image falls back;
+    // the layout must not move — the fallbacks carry no size of their own.
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.theme_dir = std::path::PathBuf::from("/tmp/dsh-no-such-theme");
+            view
+        })
+    })
+    .await;
+    assert_regions_inside_window(&capture);
+    // The sidebar column and its row region too: with the sidebar open they
+    // must stay inside the window even without the frosted photo.
+    let bounds = capture.borrow();
+    for name in ["sidebar", "session-rows"] {
+        let Some(b) = bounds.get(name) else {
+            panic!(
+                "no bounds captured for `{name}`; captured: {:?}",
+                bounds.keys().collect::<Vec<_>>()
+            );
+        };
+        assert!(
+            b.origin.x >= px(0.) && b.origin.y >= px(0.),
+            "`{name}` starts outside the window: {b:?}"
+        );
+        assert!(
+            b.origin.x + b.size.width <= px(WIDTH)
+                && b.origin.y + b.size.height <= px(HEIGHT),
+            "`{name}` extends outside the window: {b:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
 async fn fifty_items_keep_controls_inside_the_window(cx: &mut TestAppContext) {
     let capture = probe();
     let cap = capture.clone();

@@ -9,16 +9,19 @@
 // component docs' `use gpui::...` paths keep working.
 extern crate gpui_kit as gpui;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::base::ElementExt as _;
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_kit::assets::Assets;
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{Escape as InputEscape, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -29,6 +32,7 @@ use uuid::Uuid;
 
 mod client;
 mod state;
+mod theme;
 #[cfg(test)]
 mod layout_test;
 
@@ -176,6 +180,11 @@ struct ChatView {
     /// (input row, Send/Stop button, footer). The layout tests read this
     /// after a draw; in normal use it is written but never read.
     bounds_probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// Where the wallpapers live (piece 10 step 5): `wallpaper.jpg` behind
+    /// the whole window, `wallpaper-blur.jpg` behind the sidebar. Copied
+    /// from the lab theme into `~/.local/share/dsh-rs/theme` (RESULTS.md);
+    /// a missing file falls back to the theme colours, never to a blank.
+    theme_dir: PathBuf,
 }
 
 impl ChatView {
@@ -220,6 +229,7 @@ impl ChatView {
             window_handle: window.window_handle(),
             tick_generation: 0,
             bounds_probe,
+            theme_dir: theme::default_theme_dir(),
         };
 
         // Input events: Enter sends (submit_on_enter means a plain Enter
@@ -1290,6 +1300,10 @@ impl Render for ChatView {
             })
             .child(
                 TitleBar::new()
+                    // Piece 10 step 5: smoked glass `#040E14B3` over the
+                    // wallpaper instead of the kit's mix gradient; the
+                    // bottom hairline is `--nn-line` via the theme token.
+                    .bg(theme::nn_title_bar())
                     .child(sidebar_toggle)
                     .child(
                         div()
@@ -1383,7 +1397,25 @@ impl Render for ChatView {
             .child(
                 div()
                     .flex_1()
-                    .child(Textarea::new(&self.textarea)),
+                    .child(
+                        // Piece 10 step 5: the composer card — `#081820E0`
+                        // over the wallpaper, a `--nn-line` edge rounded to
+                        // the skin's 10 px, and the skin's drop shadow
+                        // (`0 8px 30px #00000066`). On focus the kit turns
+                        // the edge cyan and paints its focus band in
+                        // `--nn-cyan`; GPUI has no blur glow for that.
+                        Textarea::new(&self.textarea)
+                            .bg(theme::nn_card())
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(theme::nn_line())
+                            .shadow(vec![BoxShadow::new(
+                                px(0.),
+                                px(8.),
+                                Hsla::from(rgb(0x000000)).alpha(0.4),
+                            )
+                            .blur_radius(px(30.))]),
+                    ),
             )
             .child(
                 send_button
@@ -1486,8 +1518,10 @@ impl Render for ChatView {
                     };
                     let weak_row = weak.clone();
                     let session_id = row.id.clone();
+                    // Piece 10 step 5: the skin's row states — active
+                    // `#22E4F224`, hover `#22E4F214` (skin.css).
                     let row_bg = if active {
-                        tokens.colors.accent
+                        theme::nn_row_active()
                     } else {
                         Hsla::transparent_black()
                     };
@@ -1501,6 +1535,9 @@ impl Render for ChatView {
                         .py_2()
                         .cursor_pointer()
                         .bg(row_bg)
+                        .when(!active, |this| {
+                            this.hover(|style| style.bg(theme::nn_row_hover()))
+                        })
                         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             if let Some(view) = weak_row.upgrade() {
                                 view.update(cx, |v, cx| v.open_session(&session_id, cx));
@@ -1529,27 +1566,100 @@ impl Render for ChatView {
                         .into_any_element()
                 })
                 .collect();
+            // Piece 10 step 5: the frosted sidebar of skin.css — the
+            // pre-blurred wallpaper under a `#040E14C7` wash, and the neon
+            // edge where the skin draws a cyan→magenta border-image. The
+            // photo is loaded from the theme dir; a missing file falls back
+            // to the wash alone (the layout test covers that).
+            let sidebar_photo = self.theme_dir.join("wallpaper-blur.jpg");
             div()
                 .w(px(240.))
                 .flex()
                 .flex_col()
                 .min_h_0()
                 .flex_shrink_0()
-                .border_r_1()
-                .border_color(tokens.colors.border)
                 .on_prepaint({
                     let probe = probe.clone();
                     move |bounds, _, _| {
                         probe.borrow_mut().insert("sidebar".into(), bounds);
                     }
                 })
+                // The frosted layer: behind the content, full size. GPUI
+                // has no object-position, so the crop is centred instead of
+                // the skin's `center 55%` (RESULTS.md, piece 10 step 5).
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .child(
+                            img(sidebar_photo)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .with_fallback(|| div().into_any_element()),
+                        )
+                        .child(div().size_full().bg(theme::nn_sidebar_overlay())),
+                )
+                // The neon edge: GPUI gradients take two stops, so the
+                // skin's cyan→magenta→amber fade keeps the first two.
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(1.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(theme::nn_cyan(), 0.),
+                            linear_color_stop(theme::nn_magenta(), 1.),
+                        )),
+                )
+                // Brand mark: the skin's 96 px sidebar header holds the
+                // logo at its 216x65 aspect.
+                .child(
+                    div()
+                        .h(px(96.))
+                        .flex()
+                        .items_center()
+                        .px_3()
+                        .child(
+                            img("brand.svg")
+                                .w(px(216.))
+                                .h(px(65.))
+                                .object_fit(ObjectFit::Contain)
+                                .with_fallback(|| div().into_any_element()),
+                        ),
+                )
+                // New session: the skin's magenta tube — `#FF2E8812` fill,
+                // `#FF2E8899` edge, `#FFD6E8` text, `0 0 10px #FF2E8833`
+                // glow. GPUI cannot vary a glow on hover, so the hover keeps
+                // the fill and only the edge goes full magenta (the skin
+                // keeps the fill there too).
                 .child(
                     div()
                         .p_2()
                         .child(
                             Button::new("new-session")
                                 .label("New session")
-                                .secondary()
+                                .custom(
+                                    ButtonCustomVariant::new(cx)
+                                        .color(theme::nn_magenta())
+                                        .foreground(theme::nn_new_session_text())
+                                        .hover(theme::nn_new_session_bg())
+                                        .active(theme::nn_new_session_bg()),
+                                )
+                                .bg(theme::nn_new_session_bg())
+                                .border_1()
+                                .border_color(theme::nn_new_session_border())
+                                .text_color(theme::nn_new_session_text())
+                                .shadow(vec![BoxShadow::new(
+                                    px(0.),
+                                    px(0.),
+                                    theme::nn_new_session_glow(),
+                                )
+                                .blur_radius(px(10.))])
                                 .on_click({
                                     let weak = weak.clone();
                                     move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -1609,6 +1719,12 @@ impl Render for ChatView {
         }
         let body = body.child(chat_column);
 
+        // Piece 10 step 5: the wallpaper layer behind everything — the skin
+        // paints the photo cover-fit under a rgba(3,9,13,.40) veil. GPUI has
+        // no object-position, so the crop is centred instead of the skin's
+        // `center 55%` (RESULTS.md). A missing or failing file leaves the
+        // base colour and the veil; the layout test covers that.
+        let wallpaper = self.theme_dir.join("wallpaper.jpg");
         div()
             .key_context(CHAT_CONTEXT)
             .on_action(cx.listener(Self::on_stop))
@@ -1618,6 +1734,27 @@ impl Render for ChatView {
             .text_color(tokens.colors.foreground)
             .flex()
             .flex_col()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .child(
+                        img(wallpaper)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .with_fallback(|| div().into_any_element()),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(theme::nn_veil()),
+            )
             .child(title_bar)
             .child(body)
     }
@@ -1650,16 +1787,40 @@ impl ChatView {
                 .flex()
                 .justify_end()
                 .child(
+                    // Piece 10 step 5: the skin's user bubble — the card
+                    // `#081820E0` with a `--nn-line` edge, a 3 px magenta
+                    // left bar and the `-4px 0 14px #FF2E8822` glow. GPUI
+                    // has no per-side border colour, so the bar is a child
+                    // strip with the bubble's rounded left corners.
                     div()
                         .max_w(px(620.))
                         .px_3()
                         .py_2()
-                        .rounded_lg()
-                        .bg(tokens.colors.accent)
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme::nn_line())
+                        .bg(theme::nn_card())
+                        .shadow(vec![BoxShadow::new(
+                            px(-4.),
+                            px(0.),
+                            theme::nn_bubble_glow(),
+                        )
+                        .blur_radius(px(14.))])
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(px(3.))
+                                .rounded_tl(px(8.))
+                                .rounded_bl(px(8.))
+                                .bg(theme::nn_magenta()),
+                        )
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(tokens.colors.accent_foreground)
+                                .text_color(theme::nn_ink())
                                 .child(item.text.clone()),
                         ),
                 ),
@@ -1832,13 +1993,25 @@ impl ChatView {
                             .gap_2()
                             .px_3()
                             .py_3()
-                            .rounded_lg()
+                            // Piece 10 step 5: the skin has no approval
+                            // surface, so the card takes the theme's
+                            // language — opaque `#0A1C24` (the translucent
+                            // card would need a live blur), the amber neon
+                            // as its edge and a soft amber glow.
+                            .rounded(px(8.))
                             .border_1()
-                            .border_color(tokens.colors.border)
-                            .bg(tokens.colors.muted)
+                            .border_color(theme::nn_amber())
+                            .bg(theme::nn_card_solid())
+                            .shadow(vec![BoxShadow::new(
+                                px(0.),
+                                px(0.),
+                                theme::nn_amber().alpha(0.15),
+                            )
+                            .blur_radius(px(12.))])
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::nn_amber())
                                     .child(format!("Approval needed · {}", info.tool)),
                             )
                             .child(
@@ -2073,6 +2246,27 @@ fn resolve_server(explicit: Option<String>) -> String {
     "dsh-rs".to_string()
 }
 
+/// Asset source (piece 10 step 5): the kit's icon catalog plus the app's
+/// own embedded assets — `assets/brand.svg`, the sidebar brand mark, baked
+/// in at compile time so the window shows it even before the theme files
+/// are copied.
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == "brand.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/brand.svg"
+            ))));
+        }
+        Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        Assets.list(path)
+    }
+}
+
 fn main() {
     let args = parse_args();
     let server_path = resolve_server(args.server);
@@ -2093,10 +2287,13 @@ fn main() {
 
     let folder = folder_name(&args.cwd);
     gpui_kit::application()
-        .with_assets(Assets)
+        .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            // Piece 10 step 5: the Neon Nocturno palette over the kit's
+            // dark theme (tokens, buttons, scrollbars, title bar).
+            theme::apply_neon_nocturno(cx);
             cx.bind_keys([KeyBinding::new("escape", Stop, Some(CHAT_CONTEXT))]);
             // The kit TitleBar draws min/max/close itself; client-side
             // decorations are what make those controls appear on Linux

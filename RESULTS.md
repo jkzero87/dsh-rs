@@ -2091,3 +2091,86 @@ log in 1.3 ms (step 4a), so the client fold is the smaller part. The drawn
 frame follows `loaded` on the next frame. Verification before the numbers:
 root workspace `cargo test` 232 passed, `cargo clippy --all-targets -- -D
 warnings` clean, `cargo build --release` finished; app same three, 43 passed.
+
+## Piece 10 step 5 — Neon Nocturno look (2026-12-19)
+
+The window now wears the lab theme `local-llm-lab/themes/neon-nocturno`
+(skin.css). New `app/src/theme.rs` carries the skin's exact hexes: the
+`nn_*` functions hand them to the parts the app paints itself, and
+`apply_neon_nocturno` repaints the kit tokens at startup (background
+`#050E14`, ink `#E3F4F4`, dim `#8CA7AD`, hairlines `#17474D`, cyan accent
+`#22E4F2`, magenta caret and selection `#FF2E88`/`#FF2E8866`, magenta
+primary buttons `#C21E6A`/`#E02A7C` with `#FFD6E8` text, cyan-tinted
+secondary, cyan focus ring, title bar `#040E14B3` over a `--nn-line`
+hairline, transparent scrollbar track with a `#17474D` thumb that turns
+cyan on hover, 8 px control radius). Stop keeps the kit's red danger.
+
+Painted surfaces:
+
+- Wallpaper: `wallpaper.jpg` cover-fit behind everything under the skin's
+  `rgba(3,9,13,.40)` veil; the base colour shows through while it loads or
+  when the file is missing. The wallpapers live in
+  `~/.local/share/dsh-rs/theme/` (copied from the theme's `assets/`; the
+  layout test points `theme_dir` at an empty directory to exercise the
+  fallbacks).
+- Sidebar: the pre-blurred `wallpaper-blur.jpg` under a `#040E14C7` wash,
+  the skin's cyan→magenta border-image as a 1 px gradient edge, and the
+  brand mark (`app/assets/brand.svg`, embedded at compile time through a
+  small `AppAssets` source that delegates to the kit's) in the skin's 96 px
+  header. Rows: active `#22E4F224`, hover `#22E4F214`.
+- New session: the skin's magenta tube — `#FF2E8812` fill, `#FF2E8899`
+  edge, `#FFD6E8` text, `0 0 10px #FF2E8833` glow; hover keeps the fill and
+  takes the full-magenta edge, as the skin does.
+- Composer: card `#081820E0`, `--nn-line` edge, 10 px radius, the skin's
+  `0 8px 30px #00000066` shadow; focus turns the edge cyan and paints the
+  kit's focus band in cyan.
+- User bubble: the card with a `--nn-line` edge, a 3 px magenta left bar
+  and the `-4px 0 14px #FF2E8822` glow. GPUI has no per-side border colour,
+  so the bar is a child strip with the bubble's rounded left corners.
+- Approval card (no skin equivalent): opaque `#0A1C24` — the translucent
+  card would need a live blur — with the amber neon `#FFB347` as its edge,
+  a soft amber glow and the header in amber.
+- Title bar: flat `#040E14B3` instead of the kit's 55/45 mix gradient.
+
+Kit/GPUI limits recorded (Juan asked for them in the report): no glow
+change on button hover (the glow is constant; only the edge responds), no
+blur glow on focus (the kit paints a 3 px cyan band outside the edge),
+gradients take two stops (the sidebar edge keeps cyan→magenta and drops the
+skin's amber fade-out), no object-position (the wallpaper crops centred
+instead of `center 55%`), the scrollbar slot is fixed (~16 px wide, 6/8 px
+thumb — the skin's 8 px track is not reachable from the component theme),
+and no live blur (the pre-blurred photo stands in, exactly as skin.css
+does). No animations, text shadows or scanlines, per the step's scope.
+
+Tests: app suite 44 passed, 0 failed. One new layout test,
+`missing_theme_files_keep_the_layout`: with `theme_dir` pointing nowhere,
+every image falls back and the title bar, input row, Send button, footer,
+sidebar column and row region all keep their bounds inside the window.
+Verification: `cargo test`, `cargo clippy --all-targets -- -D warnings` and
+`cargo build --release` in app/ all green; the measurement run's stderr is
+empty.
+
+### Measurements
+
+| what | how | result |
+|---|---|---|
+| idle CPU | settled app (120 s), 20 s of jiffies, `scratch/measure_step4b.sh` | 0.000% of one core (0 jiffies over 20 s) |
+| time-to-window | exec -> AMD render node fd | 0.022 s |
+| PSS / RSS at idle | `/proc/PID/smaps_rollup` | Pss: 111900 kB, Rss: 195336 kB |
+
+PSS grew 2786 kB over step 4b's 109114 kB (two decoded 1024x1024 photos and
+the new paint layers), inside the +40 MB cap. The visuals themselves need
+Juan's live check — this machine has no GUI input automation and the headless
+test platform does not decode the wallpapers.
+
+Setup the app expects (done here, reproducible):
+
+```sh
+mkdir -p ~/.local/share/dsh-rs/theme
+cp local-llm-lab/themes/neon-nocturno/assets/wallpaper.jpg \
+   local-llm-lab/themes/neon-nocturno/assets/wallpaper-blur.jpg \
+   ~/.local/share/dsh-rs/theme/
+```
+
+`brand.svg` is embedded in the binary (`app/assets/brand.svg`), so it needs
+no setup. Open the window with `app/target/release/dsh-app`.
