@@ -9,6 +9,7 @@
 
 use dsh_agent::agent_loop::{Model, Stop, ToolOutcome, Tools, run_logged};
 use dsh_agent::conversation::Conversation;
+use dsh_agent::live::OpeningMessage;
 use dsh_agent::session_log::{SessionWriter, WriterOptions};
 use dsh_agent::{Message, RequestHead, ToolCall};
 use dsh_llm::{Block, Turn, parse_stream};
@@ -44,10 +45,15 @@ fn head() -> RequestHead {
 }
 
 /// The three user messages that open the recorded conversation.
-fn opening_messages() -> Vec<String> {
+/// The replay passes them all as kind "user": this test replays raw user
+/// messages, not the opening conversation builder.
+fn opening_messages() -> Vec<OpeningMessage> {
     recorded_messages(1)[1..]
         .iter()
-        .map(|message| message["content"].as_str().expect("user text").to_string())
+        .map(|message| OpeningMessage {
+            text: message["content"].as_str().expect("user text").to_string(),
+            kind: "user",
+        })
         .collect()
 }
 
@@ -226,8 +232,8 @@ fn the_replay_run_writes_a_dsh_shaped_log() {
     let expected_results = results.clone();
 
     let mut conversation = Conversation::new(&head());
-    for text in &opening {
-        conversation.push(&Message::User(text.clone()));
+    for message in &opening {
+        conversation.push(&Message::User(message.text.clone()));
     }
 
     let mut writer = SessionWriter::open(writer_options(&root));
@@ -303,12 +309,12 @@ fn the_replay_run_writes_a_dsh_shaped_log() {
     }
 
     // The three user messages, in order.
-    for (offset, text) in opening.iter().enumerate() {
+    for (offset, message) in opening.iter().enumerate() {
         match &events[2 + offset].data {
             EventData::UserMessage(data) => {
                 assert_eq!(data.role, "user");
                 assert_eq!(data.content[0]["type"], "text");
-                assert_eq!(data.content[0]["text"], *text);
+                assert_eq!(data.content[0]["text"], message.text);
                 assert_eq!(data.source, serde_json::json!({"kind": "user"}));
                 assert!(!data.id.is_empty());
                 assert_eq!(data.keys, ["content", "source", "role", "id"]);
@@ -463,10 +469,13 @@ fn the_replay_run_writes_a_dsh_shaped_log() {
 #[test]
 fn a_mid_run_error_keeps_the_log_and_ends_the_turn_with_the_error() {
     let root = temp_root("error");
-    let opening = vec!["the task".to_string()];
+    let opening = vec![OpeningMessage {
+        text: "the task".to_string(),
+        kind: "user",
+    }];
 
     let mut conversation = Conversation::new(&head());
-    conversation.push(&Message::User(opening[0].clone()));
+    conversation.push(&Message::User(opening[0].text.clone()));
 
     let mut writer = SessionWriter::open(writer_options(&root));
     let path = writer.path().expect("the log opened").to_path_buf();

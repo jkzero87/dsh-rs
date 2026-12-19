@@ -22,6 +22,7 @@ use serde_json::Value;
 
 use crate::conversation::Conversation;
 use crate::compaction::{self, Compactor, Summarizer};
+use crate::live::OpeningMessage;
 use crate::{Message, ToolCall};
 
 /// The model side of the loop: one call produces one turn from a request.
@@ -189,7 +190,7 @@ pub struct ApprovalRecord {
 /// failures (the session writer warns once on stderr and goes silent).
 pub trait SessionLog {
     fn turn_start(&mut self, turn: u64);
-    fn user_message(&mut self, turn: u64, content: &str);
+    fn user_message(&mut self, turn: u64, content: &str, kind: &str);
     fn request_header(&mut self);
     fn step_start(&mut self, turn: u64, step: u64);
     fn assistant_message(&mut self, turn: u64, step: u64, reply: &Turn);
@@ -314,7 +315,7 @@ pub fn run_logged(
     model: &mut impl Model,
     tools: &mut impl Tools,
     max_steps: u32,
-    opening_user_messages: &[String],
+    opening_user_messages: &[OpeningMessage],
     log: &mut impl SessionLog,
 ) -> Result<Outcome, String> {
     // dsh-rs exec runs one turn per process, as dsh's exec entry does; the
@@ -339,7 +340,7 @@ pub fn run_logged_from(
     tools: &mut impl Tools,
     max_steps: u32,
     start_turn: u64,
-    opening_user_messages: &[String],
+    opening_user_messages: &[OpeningMessage],
     log: &mut impl SessionLog,
 ) -> Result<Outcome, String> {
     run_logged_inner(
@@ -371,7 +372,7 @@ pub fn run_logged_compacting(
     tools: &mut impl Tools,
     max_steps: u32,
     start_turn: u64,
-    opening_user_messages: &[String],
+    opening_user_messages: &[OpeningMessage],
     log: &mut impl SessionLog,
     compactor: &mut Compactor,
     summarizer: &mut impl Summarizer,
@@ -414,7 +415,7 @@ pub fn run_logged_interruptible(
     tools: &mut impl Tools,
     max_steps: u32,
     start_turn: u64,
-    opening_user_messages: &[String],
+    opening_user_messages: &[OpeningMessage],
     log: &mut impl SessionLog,
     compactor: &mut Compactor,
     summarizer: &mut impl Summarizer,
@@ -440,7 +441,7 @@ fn run_logged_inner(
     tools: &mut impl Tools,
     max_steps: u32,
     start_turn: u64,
-    opening_user_messages: &[String],
+    opening_user_messages: &[OpeningMessage],
     log: &mut impl SessionLog,
     mut compaction: Option<(&mut Compactor, &mut dyn Summarizer)>,
     stop: Option<&mut StopState>,
@@ -457,7 +458,7 @@ fn run_logged_inner(
             // dsh claims the inbox at the first step and records each
             // message as user/message, then the first request's header.
             for message in opening_user_messages {
-                log.user_message(turn, message);
+                log.user_message(turn, &message.text, message.kind);
             }
             log.request_header();
         }
@@ -795,7 +796,7 @@ struct SilentLog;
 
 impl SessionLog for SilentLog {
     fn turn_start(&mut self, _turn: u64) {}
-    fn user_message(&mut self, _turn: u64, _content: &str) {}
+    fn user_message(&mut self, _turn: u64, _content: &str, _kind: &str) {}
     fn request_header(&mut self) {}
     fn step_start(&mut self, _turn: u64, _step: u64) {}
     fn assistant_message(&mut self, _turn: u64, _step: u64, _reply: &Turn) {}

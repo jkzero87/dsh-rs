@@ -3,11 +3,13 @@
 
 use dsh_agent::agent_loop::Tools;
 use dsh_agent::ToolCall;
+use dsh_agent::approval::{Approver, EscalationAsk};
 use dsh_agent::local_tools::LocalTools;
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A fresh directory under target/, unique per test.
 fn workspace(name: &str) -> PathBuf {
@@ -574,6 +576,69 @@ fn write_creates_and_updates_files() {
         call(&mut tools, "write", json!({ "file_path": " ", "content": "x" })),
         "Error: invalid arguments: file_path must be a non-empty string"
     );
+}
+
+/// An approver that always grants, for the escalated-write tests.
+struct AllowApprover;
+
+impl Approver for AllowApprover {
+    fn ask(&mut self, _ask: &EscalationAsk) -> bool {
+        true
+    }
+}
+
+#[test]
+fn write_creates_missing_parent_directories() {
+    let dir = workspace("write-parents");
+    let mut tools = LocalTools::new(dir.clone());
+    let created = |path: &str| {
+        format!("<path>{path}</path>\n<type>file</type>\n<content>\nCreated file\n</content>")
+    };
+
+    // A missing nested parent inside the workspace is created.
+    let nested = dir.join("a/b/c.txt");
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": "a/b/c.txt", "content": "deep\n" })),
+        created(&nested.to_string_lossy())
+    );
+    assert_eq!(fs::read_to_string(&nested).expect("read"), "deep\n");
+
+    // An outside path without approval creates no directory: the
+    // containment gate answers before the mkdir runs.
+    let outside = workspace("write-parents-outside");
+    let missing = outside.join("x/y/f.txt");
+    let sibling = outside.file_name().expect("name").to_string_lossy().into_owned();
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": format!("../{sibling}/x/y/f.txt"), "content": "x\n" })),
+        format!("Error: cannot write \"{}\": path is outside the working directory", missing.to_string_lossy())
+    );
+    assert!(!outside.join("x").exists(), "the denied write created no directory");
+
+    // With a granted escalation the same kind of outside write creates the
+    // directories and the file (the judge defers under /tmp; the approver
+    // grants).
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("time").as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "dsh-rs-write-parents-{}-{nanos}",
+        std::process::id()
+    ));
+    let target = root.join("deep/dir/f.txt");
+    let mut escalated =
+        LocalTools::with_scripted_approver(dir.clone(), Box::new(AllowApprover));
+    let outcome = escalated.call(&ToolCall {
+        id: "call".to_string(),
+        name: "write".to_string(),
+        arguments: json!({
+            "file_path": target.to_string_lossy(),
+            "content": "deep\n",
+            "sandbox_permissions": "danger-full-access",
+            "justification": "the test needs a file outside the workspace",
+        })
+        .to_string(),
+    });
+    assert!(!outcome.is_error, "the granted write ran: {}", outcome.content);
+    assert_eq!(fs::read_to_string(&target).expect("read"), "deep\n");
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

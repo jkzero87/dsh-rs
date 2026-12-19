@@ -1648,3 +1648,121 @@ window), the same ballpark as the 16 ms event-pump baseline recorded for piece
 needs a typed prompt — this machine has no GUI input automation — so the idle
 event-pump figure is the rendering-loop baseline and the live check is Juan's
 during his re-check.
+
+## Piece 10 step 3 — approval cards and Juan's window round (2026-12-18)
+
+Escalated tool calls now reach the window as cards (commits b0aaac9 and
+143f8df, plus the fixes below). `serve` sends `approval/request` with
+sessionId, toolName, callId, reason, target, mode, justification, rule, cwd
+and the call's arguments; the client answers exactly once per id
+(`allowed-once` / `rejected`); the card has Deny and Allow once; an
+interrupt, the turn's end or the server's death cancels a pending card.
+
+### The card shows what will be done
+
+- `serve` sends the parsed **arguments** of the call; the card renders them:
+  `edit` shows the old and the new text, `write` the content — monospace,
+  escaped like the command, at most 8 lines and then "… N more lines".
+  `bash` keeps its command line. The window never reads the file.
+- "Judge rule: defer.sensitive-path" is now **"Why you are asked: this file
+  may hold secrets"** — a plain sentence for each of the 17 defer rules in
+  dsh-guard; an unknown rule shows its raw name. "Folder:" became
+  "Session folder:".
+- Tests: the edit/write/bash detail blocks, the 8-line cap, and
+  `every_defer_rule_in_dsh_guard_has_a_sentence`, which scans the dsh-guard
+  sources and fails if a `defer.…` rule lacks a sentence.
+
+### Juan's window verification (2026-12-18, 22:59 and 23:02)
+
+Juan tested from his own terminal. Session logs under
+`~/.local/share/dsh-rs/sessions/--home-jkzero-dsh-rs--/` (a8a41a-ef1c…,
+d9cf10-6626…):
+
+1. **Deny** — a8a41a: `write` of `.env` outside the workspace →
+   `approval/asked` seq 26 → `approval/decided` seq 27
+   `{"outcome":"rejected","decidedBy":"user"}` → `tool/result` seq 28
+   `isError: true`: "Error: the user rejected escalating this operation to
+   \"danger-full-access\"; it stays denied, so stop and explain instead of
+   working around it".
+2. **Allow once** — d9cf10 turn 1: `approval/asked` seq 14 → `decided`
+   seq 15 `{"outcome":"allowed-once","decidedBy":"user"}` → `tool/result`
+   seq 16: "Created file", `isError: false`.
+3. **bash exit 0** — d9cf10 turn 1: `cat /home/jkzero/dsh-app-approval/.env`
+   → `tool/result` seq 21: content "TEST=1", `isError: false`, no exit
+   marker (a zero exit carries none; dsh never marks an executed call as an
+   error). a8a41a turn 1 ran `echo hello` → "hello\n" the same way.
+4. **Stop with the card open** — d9cf10 turn 2: `edit` asked (seq 38);
+   Juan pressed Stop → `approval/decided` seq 39 `{"outcome":"rejected",…}`
+   — fail-closed, an unanswered card never becomes an allow → `tool/result`
+   seq 40 error → `turn/end` seq 42 `{"reason":{"kind":"aborted",
+   "reason":{"kind":"user"}}}`.
+5. **Disk** — `/home/jkzero/dsh-app-approval/.env` still says `TEST=1`
+   (6 bytes) after the rejected edit.
+
+### Bugs found by using it, and their fixes
+
+1. **First message of each batch dropped.** The event pump awaited `recv`
+   for the wake-up alone and discarded the message, so every lone message
+   was lost — the initialize response included, which froze the window on
+   "connecting…". Fixed in `app/src/client.rs`: `next_batch` keeps the
+   message `recv` returned; tests for a lone message and for 100 messages
+   complete and in order.
+2. **`write` missed parent folders.** dsh's publish step creates the
+   destination's parents recursively; dsh-rs did not. Fixed: `write_apply`
+   runs `create_dir_all` after all checks — including the containment gate,
+   so a denied or unapproved outside path never reaches the mkdir. `edit`
+   is unchanged (dsh does not create parents there). Tests: nested parents
+   inside the workspace are created; outside without approval nothing is
+   created; with approval it is.
+3. **Reversed path segments.** `resolve_target` joined the missing segments
+   of a path in reverse order (`a/b/c.txt` became `c.txt/b/a`); invisible
+   until a test used several missing segments. Fixed: join in order.
+4. **Internal messages shown as mine.** The injected opening context
+   (agent-instructions, runtime-context, time-context) was logged as
+   `source.kind: "user"`, so the window drew it as user bubbles. Fixed:
+   opening messages carry dsh's kind vocabulary (`live.rs`, `session_log.rs`,
+   `serve.rs`); the window shows a bubble only for kind `"user"`, and a
+   missing kind hides too (`internal_user_kinds_never_become_bubbles`).
+5. **Row spacing (`pb_8`).** The registry MessageScroller hardcodes `pb_8`
+   (32 px bottom padding) on every non-last row wrapper; with the 4 px row
+   margin that produced the ~36 px gaps between tool/reasoning rows. Fixed:
+   `with_row_style(pb(0))` overrides the wrapper padding; the layout test
+   `tool_and_reasoning_rows_stay_visually_adjacent` holds rows to ≤ 6 px
+   gaps and ≤ 28 px height.
+6. **Tool rows hid non-zero exits.** dsh never marks an executed call as an
+   error, so `bash` exiting 1 showed ✓. The log keeps dsh's `isError`; the
+   window now shows ✗ and "— exit N" (or "— killed by signal S") read from
+   the result's trailing marker.
+
+### Bus error when the window starts from a sandbox
+
+The window launched from the agent's sandbox dies at startup: the sandbox
+has no user D-Bus session and GPUI needs one. A sandboxed `dsh-exec` probe
+shows the mechanism — the same command exits 1 with "Failed to connect to
+user scope bus via local transport: No data available" under the normal
+sandbox and exits 0 with `danger-full-access`. From Juan's terminal the
+window starts fine (all the verification above), so this is not a code bug.
+
+### Idle CPU before and after
+
+The step 2 client polled the server every 16 ms and cost ~0.9–1.0% of one
+core at idle (the two baselines recorded above). Step 3 made the pump
+event-driven — it awaits the channel, so an idle app wakes on nothing — and
+the footer tick exists only while a turn runs (143f8df):
+
+| build | idle CPU (one core) | source |
+|---|---|---|
+| event pump, footer tick still per-second | 0.400% | commit 143f8df |
+| event pump + tick only while a turn runs | **0.150%** (3 jiffies / 20 s) | `scratch/approval_measure.txt`, 21:58, PID 645729 |
+
+Time-to-window (exec → first AMD render-node fd) 0.024 s; PSS 88,577 kB /
+RSS 170,800 kB at idle. The 0.150% figure was measured on the 143f8df
+build; this round's changes (card rendering, wire fields, tool fixes) do
+not touch the idle loop — pump and footer tick unchanged — so it stands.
+
+### Verification (this round)
+
+`cargo test --workspace` (dsh-rs): 208 passed / 0 failed. `cargo test
+--bin dsh-app`: 36 passed / 0 failed. `cargo clippy --all-targets -- -D
+warnings` clean in both workspaces; both release builds ok. Cleanup after
+verification: `~/dsh-app-approval` and `scratch/gpui-kit` deleted.

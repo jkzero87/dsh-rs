@@ -295,12 +295,15 @@ impl SessionLog for SessionWriter {
         self.event("turn/start", EventData::TurnStart(data), vec!["turn".into()]);
     }
 
-    fn user_message(&mut self, _turn: u64, content: &str) {
+    fn user_message(&mut self, _turn: u64, content: &str, kind: &str) {
         let data = UserMessageData {
             role: "user".into(),
             content: json!([{"type": "text", "text": content}]),
             // No rpcId or clientTimeZone: dsh-rs has no client.
-            source: json!({"kind": "user"}),
+            // `kind` is dsh's source vocabulary: "user" for what the user
+            // typed, producer kinds for injected context (agent-instructions,
+            // runtime-context, time-context). Consumers hide by it.
+            source: json!({"kind": kind}),
             id: uuid_v4().unwrap_or_default(),
             extra: Extra::new(),
             keys: vec![

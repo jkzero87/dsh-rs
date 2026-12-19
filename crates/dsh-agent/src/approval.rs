@@ -15,6 +15,7 @@
 //! script answers; the record of who decided rides the
 //! [`crate::agent_loop::ApprovalRecord`] the tool builds around the answer.
 
+use serde_json::Value;
 use std::io::{IsTerminal, Write};
 
 /// One escalation ask, put to the answerer exactly as the user should see
@@ -36,6 +37,10 @@ pub struct EscalationAsk<'a> {
     /// `approval/request` carries it as `callId`, so an answerer over the
     /// wire can tie the answer back to the exact call.
     pub call_id: &'a str,
+    /// The call's parsed arguments (piece 10 step 3): the client's approval
+    /// card shows what will be done — `edit`'s old and new text, `write`'s
+    /// content — from these, without reading any file.
+    pub arguments: &'a Value,
 }
 
 /// The answerer of one escalation ask: `true` approves, anything else denies.

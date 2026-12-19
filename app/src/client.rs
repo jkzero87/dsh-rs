@@ -204,6 +204,25 @@ impl Drop for Client {
     }
 }
 
+/// One batch of server messages for the UI's pump task: waits for the
+/// next message and keeps it as the batch's first element, then appends
+/// everything already queued. `None` means the channel closed with
+/// nothing left, so the client is gone.
+///
+/// The first message must not be dropped: `recv` *returns* it. An earlier
+/// version of the pump awaited `recv` for the wake-up alone and discarded
+/// the message, so every lone message was lost — the initialize response
+/// included, which froze the window on "connecting…".
+pub async fn next_batch(rx: &EventReceiver<ServerMsg>) -> Option<Vec<ServerMsg>> {
+    let first = rx.recv().await.ok()?;
+    let mut batch = Vec::with_capacity(1);
+    batch.push(first);
+    while let Ok(msg) = rx.try_recv() {
+        batch.push(msg);
+    }
+    Some(batch)
+}
+
 fn now_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -393,6 +412,129 @@ mod tests {
             reasoning_effort: "low".into(),
             max_tokens: 16384,
         }
+    }
+
+    /// Minimal synchronous driver for channel futures: polls until ready,
+    /// yielding between polls. Plain `#[test]` only — no gpui scheduler, so
+    /// the deterministic-scheduler thread rules do not apply here.
+    fn spin_block_on<R>(future: impl std::future::Future<Output = R>) -> R {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(value) => return value,
+                std::task::Poll::Pending => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "spin_block_on: the future never became ready"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    // --- next_batch (piece 10 step 3) -------------------------------------
+    //
+    // The pump must never lose the message `recv` returned: an earlier
+    // version awaited `recv` for the wake-up alone and dropped it, losing
+    // every lone message (the initialize response included).
+
+    #[test]
+    fn next_batch_delivers_a_lone_message() {
+        let (tx, rx) = async_channel::unbounded::<ServerMsg>();
+        tx.try_send(ServerMsg::Response {
+            id: 1,
+            result: Some(serde_json::json!({ "ok": true })),
+            error: None,
+        })
+        .unwrap();
+        let batch = spin_block_on(async { next_batch(&rx).await })
+            .expect("the lone queued message must arrive");
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(batch[0], ServerMsg::Response { id: 1, .. }));
+    }
+
+    #[test]
+    fn next_batch_delivers_100_messages_complete_and_in_order() {
+        let (tx, rx) = async_channel::unbounded::<ServerMsg>();
+        // All 100 queued before the pump wakes: one batch, in order.
+        for i in 0..100 {
+            tx.try_send(ServerMsg::Notification {
+                method: format!("m{i}"),
+                params: serde_json::json!({ "i": i }),
+            })
+            .unwrap();
+        }
+        let batch = spin_block_on(async { next_batch(&rx).await })
+            .expect("queued messages must arrive");
+        assert_eq!(batch.len(), 100);
+        for (pos, msg) in batch.iter().enumerate() {
+            match msg {
+                ServerMsg::Notification { method, params } => {
+                    assert_eq!(method, &format!("m{pos}"));
+                    assert_eq!(params["i"], pos);
+                }
+                _ => panic!("expected notification at position {pos}"),
+            }
+        }
+    }
+
+    #[test]
+    fn next_batch_handles_messages_arriving_one_by_one() {
+        let (tx, rx) = async_channel::unbounded::<ServerMsg>();
+        // A sender thread delivers the 100 messages one at a time while
+        // the pump consumes them; every wake must keep what `recv`
+        // returned, and the batches must cover 0..100 in order.
+        let sender = std::thread::spawn(move || {
+            for i in 0..100 {
+                std::thread::sleep(Duration::from_millis(2));
+                tx.try_send(ServerMsg::Notification {
+                    method: format!("m{i}"),
+                    params: serde_json::json!({ "i": i }),
+                })
+                .unwrap();
+            }
+            // The sender drops here, closing the channel.
+        });
+        let mut received: Vec<usize> = Vec::new();
+        while received.len() < 100 {
+            let batch = spin_block_on(async { next_batch(&rx).await });
+            let Some(batch) = batch else { break }; // channel closed
+            for msg in batch {
+                match msg {
+                    ServerMsg::Notification { params, .. } => {
+                        received.push(params["i"].as_u64().unwrap() as usize);
+                    }
+                    _ => panic!("expected notification"),
+                }
+            }
+        }
+        sender.join().unwrap();
+        assert_eq!(received, (0..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn next_batch_returns_none_only_after_the_queue_drains() {
+        let (tx, rx) = async_channel::unbounded::<ServerMsg>();
+        for i in 0..3 {
+            tx.try_send(ServerMsg::Notification {
+                method: format!("m{i}"),
+                params: serde_json::json!({}),
+            })
+            .unwrap();
+        }
+        drop(tx); // close the channel with three messages still queued
+        // The queued messages still arrive first.
+        let batch = spin_block_on(async { next_batch(&rx).await })
+            .expect("queued messages must arrive before the close is felt");
+        assert_eq!(batch.len(), 3);
+        // Nothing left and the channel is closed: None.
+        assert!(
+            spin_block_on(async { next_batch(&rx).await })
+                .is_none()
+        );
     }
 
     #[test]

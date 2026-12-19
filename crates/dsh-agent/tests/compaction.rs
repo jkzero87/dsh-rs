@@ -19,6 +19,7 @@ use dsh_agent::compaction::{
     CHECKPOINT_PREAMBLE, Compactor, Summarizer, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG,
 };
 use dsh_agent::conversation::Conversation;
+use dsh_agent::live::OpeningMessage;
 use dsh_agent::{Message, RequestHead, ToolCall};
 use dsh_llm::{Block, Turn};
 use serde_json::{Value, json};
@@ -201,7 +202,7 @@ impl SessionLog for CountingLog {
     fn turn_start(&mut self, turn: u64) {
         self.events.push(format!("turn/start {turn}"));
     }
-    fn user_message(&mut self, _turn: u64, _content: &str) {
+    fn user_message(&mut self, _turn: u64, _content: &str, _kind: &str) {
         self.events.push("user/message".to_string());
     }
     fn request_header(&mut self) {
@@ -271,8 +272,14 @@ fn head() -> RequestHead {
 
 const OPENING: [&str; 3] = ["TASK-1", "CTX-1", "TIME-1"];
 
-fn opening_messages() -> Vec<String> {
-    OPENING.iter().map(|text| text.to_string()).collect()
+fn opening_messages() -> Vec<OpeningMessage> {
+    OPENING
+        .iter()
+        .map(|text| OpeningMessage {
+            text: text.to_string(),
+            kind: "user",
+        })
+        .collect()
 }
 
 fn opened_conversation() -> Conversation {

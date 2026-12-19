@@ -188,13 +188,16 @@ fn no_instructions_file_leaves_the_request_as_without_the_feature() {
     // user messages it opened with before the feature: task, runtime
     // context, time line.
     assert_eq!(opening.len(), 3, "no instructions message: {opening:?}");
-    assert_eq!(opening[0], "the task");
-    assert_eq!(opening[1], live::runtime_context(&cwd));
+    assert_eq!(opening[0].text, "the task");
+    assert_eq!(opening[0].kind, "user");
+    assert_eq!(opening[1].text, live::runtime_context(&cwd));
+    assert_eq!(opening[1].kind, "runtime-context");
+    assert_eq!(opening[2].kind, "time-context");
     // The request is the same bytes one built without the feature produces.
     let mut without = Conversation::new(&head);
     without.push(&Message::User("the task".to_string()));
     without.push(&Message::User(live::runtime_context(&cwd)));
-    without.push(&Message::User(opening[2].clone()));
+    without.push(&Message::User(opening[2].text.clone()));
     assert_eq!(
         conversation.request(),
         without.request(),

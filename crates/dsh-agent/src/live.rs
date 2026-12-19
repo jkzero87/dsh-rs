@@ -293,6 +293,15 @@ pub fn log_step(step: u32, shared: &Rc<RefCell<StepState>>) {
     }
 }
 
+/// One opening user message of a session: the text the conversation and the
+/// session log carry, and dsh's `source.kind` for it (see
+/// [`opening_conversation`]).
+#[derive(Clone, Debug)]
+pub struct OpeningMessage {
+    pub text: String,
+    pub kind: &'static str,
+}
+
 /// The opening conversation of a new session: dsh's user messages after the
 /// developer one — the task, then the workspace instructions baseline when
 /// any AGENTS.md-class file loads (dsh folds it right after the claimed
@@ -300,11 +309,17 @@ pub fn log_step(step: u32, shared: &Rc<RefCell<StepState>>) {
 /// conversation and the opening messages as text, which is what the session
 /// log records as `user/message` at the first step. `exec` calls this once
 /// for its task; `serve` calls it for the first prompt of every session.
+/// Each opening message carries dsh's `source.kind` vocabulary: the task is
+/// `"user"`, the workspace instructions baseline is `"agent-instructions"`,
+/// the runtime context is `"runtime-context"` (dsh's system-prompt producer,
+/// renamed in the v3-to-v4 source migration), and the time line is
+/// `"time-context"`. Consumers that show only what the user typed keep the
+/// `"user"` kind and hide the rest by it.
 pub fn opening_conversation(
     head: &RequestHead,
     cwd: &Path,
     task: &str,
-) -> Result<(Conversation, Vec<String>), String> {
+) -> Result<(Conversation, Vec<OpeningMessage>), String> {
     let context = runtime_context(cwd);
     let (year, month, day, hour, minute, second) = bogota_now_civil();
     // Colombia does not observe daylight saving: the offset is -05:00 all
@@ -315,15 +330,18 @@ pub fn opening_conversation(
     let instructions_text = instructions::load_baseline(cwd)?;
     let mut conversation = Conversation::new(head);
     conversation.push(&Message::User(task.to_string()));
-    let mut opening = vec![task.to_string()];
+    let mut opening = vec![OpeningMessage {
+        text: task.to_string(),
+        kind: "user",
+    }];
     if let Some(text) = instructions_text {
         conversation.push(&Message::User(text.clone()));
-        opening.push(text);
+        opening.push(OpeningMessage { text, kind: "agent-instructions" });
     }
     conversation.push(&Message::User(context.clone()));
     conversation.push(&Message::User(timeline_text.clone()));
-    opening.push(context);
-    opening.push(timeline_text);
+    opening.push(OpeningMessage { text: context, kind: "runtime-context" });
+    opening.push(OpeningMessage { text: timeline_text, kind: "time-context" });
     Ok((conversation, opening))
 }
 

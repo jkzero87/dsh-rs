@@ -13,6 +13,7 @@ use dsh_agent::agent_loop::{
 };
 use dsh_agent::approval::{Approver, EscalationAsk};
 use dsh_agent::conversation::Conversation;
+use dsh_agent::live::OpeningMessage;
 use dsh_agent::local_tools::LocalTools;
 use dsh_agent::session_log::{SessionWriter, WriterOptions};
 use dsh_agent::{Message, RequestHead, ToolCall};
@@ -339,8 +340,12 @@ fn run_logged_records_the_rejected_escalation() {
     let justification = "the test needs a file outside the workspace";
 
     let mut conversation = Conversation::new(&head());
-    let opening = vec!["write a file outside the workspace".to_string()];
-    for text in &opening {
+    let opening = vec![OpeningMessage {
+        text: "write a file outside the workspace".to_string(),
+        kind: "user",
+    }];
+    for message in &opening {
+        let text = &message.text;
         conversation.push(&Message::User(text.clone()));
     }
 

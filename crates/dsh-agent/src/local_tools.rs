@@ -929,6 +929,15 @@ impl LocalTools {
                 }
             }
         }
+        // dsh's publish step creates the destination's parent directory
+        // before staging the file (file-operations `mkdir recursive`); the
+        // checks above — including the containment gate — ran first, so a
+        // denied or unapproved outside path never reaches the mkdir.
+        if let Some(parent) = real.parent()
+            && let Err(error) = fs::create_dir_all(parent)
+        {
+            return (format!("Error: cannot write \"{shown}\": {}", io_why(&error)), true);
+        }
         if let Err(error) = fs::write(real, content.as_bytes()) {
             return (format!("Error: cannot write \"{shown}\": {}", io_why(&error)), true);
         }
@@ -1011,7 +1020,11 @@ impl LocalTools {
                         ));
                     }
                     let mut real = real;
-                    for name in segments.iter().rev() {
+                    // The walk inserts each missing segment at index 0, so
+                    // the vector already holds them shallow-to-deep: join
+                    // it in order (a reversed join swapped multi-segment
+                    // missing paths, e.g. a/b/c.txt into c.txt/b/a).
+                    for name in segments.iter() {
                         real.push(name);
                     }
                     return Ok(real);
@@ -1218,6 +1231,7 @@ impl LocalTools {
                     justification: &justification,
                     rule: &rule,
                     call_id: &call.id,
+                    arguments: args,
                 };
                 if self.approver.ask(&ask) {
                     let approvals =

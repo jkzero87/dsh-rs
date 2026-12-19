@@ -899,7 +899,7 @@ struct SessionRuntime {
     conversation: Conversation,
     writer: SessionWriter,
     turn: u64,
-    opening: Vec<String>,
+    opening: Vec<live::OpeningMessage>,
 }
 
 /// Bridges the boxed model the factory produces to the loop's `impl Model`
@@ -1124,7 +1124,10 @@ fn worker_loop(
         let opening = if turn == 1 {
             runtime.opening.clone()
         } else {
-            vec![next.text.clone()]
+            vec![live::OpeningMessage {
+                text: next.text.clone(),
+                kind: "user",
+            }]
         };
 
         run_turn(
@@ -1257,7 +1260,7 @@ fn run_turn(
     runtime: &mut SessionRuntime,
     session_id: &str,
     turn: u64,
-    opening: &[String],
+    opening: &[live::OpeningMessage],
     shared: &Arc<Shared>,
     output: &Arc<OutWriter>,
     config: &ServeConfig,
@@ -1434,6 +1437,9 @@ impl Approver for JsonRpcApprover {
                 "justification": ask.justification,
                 "rule": ask.rule,
                 "cwd": self.cwd,
+                // The call's arguments (piece 10 step 3): the client's card
+                // shows what will be done from them, never by reading files.
+                "arguments": ask.arguments,
             },
         }));
         match rx.recv() {

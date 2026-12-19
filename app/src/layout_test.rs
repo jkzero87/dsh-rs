@@ -21,6 +21,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
@@ -28,14 +29,15 @@ use gpui_kit::{
     px, size,
 };
 
-use super::state::{Item, ItemKind};
+use super::client::{Client, ClientOpts};
+use super::state::{Item, ItemKind, ToolInfo, ToolStatus};
 use super::ChatView;
 
 const CWD: &str = "/tmp/dsh-layout-test";
 const WIDTH: f32 = 960.;
 const HEIGHT: f32 = 700.;
 
-type Probe = Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>;
+type Probe = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
 
 fn probe() -> Probe {
     Rc::new(RefCell::new(HashMap::new()))
@@ -211,4 +213,206 @@ async fn approval_card_with_200_line_target_keeps_the_layout(cx: &mut TestAppCon
         target.origin.y + target.size.height <= px(HEIGHT),
         "the approval card extends below the window bottom: {target:?}"
     );
+}
+
+/// Whole path (piece 10 step 3): a real `Client` against a fake server
+/// whose only job is to answer `initialize`, driven through the production
+/// event pump. After the response arrives the view must be `initialized`
+/// and Send enabled.
+///
+/// This is the test the lost-message bug failed: the pump awaited
+/// `rx.recv().await` for the wake-up alone and dropped the message it
+/// returned, so the lone initialize response never reached
+/// `on_server_msg` and the window stayed on "connecting…".
+///
+/// Ordering note: the deterministic test scheduler forbids wake-ups from
+/// threads other than the test's, so the response must already be queued
+/// when the pump task first polls. The fake server touches a done-file
+/// after answering (plus a short settle), and the test waits for that
+/// file before opening the window. The old pump line still fails this
+/// test: it drops the queued message `recv` returned, so the view never
+/// initializes.
+#[gpui_kit::test]
+async fn pump_delivers_the_initialize_response_to_the_view(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let opts = ClientOpts {
+        // The fake server never touches the directory; /tmp always exists
+        // (the layout-test CWD may not).
+        cwd: "/tmp".into(),
+        provider: "test".into(),
+        model: "test-model".into(),
+        reasoning_effort: "xhigh".into(),
+        max_tokens: 8192,
+    };
+    // The done-file lets the test know the fake server answered without
+    // consuming the channel (only the pump may do that).
+    let done = std::env::temp_dir().join(format!("dsh-app-pump-test-{}.done", std::process::id()));
+    let _ = std::fs::remove_file(&done);
+    // The fake server answers the first line it reads, signals, then
+    // blocks on the next read until stdin closes, so it stays alive like
+    // a real server. The settle sleep lets the client's reader thread
+    // deliver the answer into the channel before the test looks away.
+    let client = Client::spawn_with(
+        "/bin/sh",
+        &[
+            "-c",
+            &format!(
+                "read _line; printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"ok\":true}}}}'; sleep 0.1; touch '{}'; read _rest",
+                done.display()
+            ),
+        ],
+        &opts,
+    )
+    .expect("spawn fake server");
+
+    // Wait until the fake server has answered and the reply is queued.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the fake server never answered initialize"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = std::fs::remove_file(&done);
+
+    let capture = probe();
+    let cap = capture.clone();
+    let view_slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let slot = view_slot.clone();
+    let (_handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(WIDTH), px(HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        ChatView::new(window, cx, Some(client), CWD.into(), cap.clone())
+                    });
+                    *slot.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+
+    // Let the pump run. The fake server's answer wakes the pump from its
+    // reader thread; re-run the executor until the view is initialized.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (initialized, send_enabled) = loop {
+        cx.run_until_parked();
+        let state = {
+            let view = view_slot
+                .borrow()
+                .as_ref()
+                .expect("the view was never built")
+                .clone();
+            cx.update(|app| view.update(app, |v, _| (v.initialized, v.send_enabled())))
+        };
+        if state.0 || Instant::now() >= deadline {
+            break state;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        initialized,
+        "the view never became initialized: the pump lost the initialize response"
+    );
+    assert!(
+        send_enabled,
+        "Send stayed disabled after initialize: send_enabled={send_enabled}"
+    );
+
+    // Take the client out of the view and leak it. Dropping it would send
+    // Shutdown: the writer closes the fake server's stdin, the server
+    // exits, the reader sees EOF and sends `Died` — a wake-up from the
+    // reader thread that trips the deterministic scheduler's thread
+    // assertion once the test body is already over. Leaking the client
+    // keeps the fake server (and the parked pump) alive until the test
+    // process exits.
+    let taken = cx.update(|app| {
+        let view = view_slot
+            .borrow()
+            .as_ref()
+            .expect("the view was never built")
+            .clone();
+        view.update(app, |v, _| v.client.take())
+    });
+    std::mem::forget(taken);
+}
+
+/// Fix 2 (Juan 2026-12-18): consecutive tool/reasoning rows must sit
+/// visually adjacent — at most 6 px of empty space between them, and each
+/// row at most 28 px tall. The registry MessageScroller hardcodes `pb_8`
+/// (32 px bottom padding) on every non-last row wrapper; before the
+/// `with_row_style` override this failed with a 36 px gap (32 px padding
+/// plus the 4 px row margin).
+#[gpui_kit::test]
+async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            for i in 0..6 {
+                view.state.items.push(Item {
+                    kind: if i % 2 == 0 {
+                        ItemKind::ToolCall
+                    } else {
+                        ItemKind::Reasoning
+                    },
+                    text: format!("reasoning line {i}"),
+                    tool: if i % 2 == 0 {
+                        Some(ToolInfo {
+                            name: "write".into(),
+                            args: format!("\"scratch/file{i}.txt\""),
+                            status: ToolStatus::Ok,
+                            result_note: None,
+                        })
+                    } else {
+                        None
+                    },
+                    open: false,
+                    approval: None,
+                });
+            }
+            view.scroller.update(cx, |s, cx| s.append(6, cx));
+            view
+        })
+    })
+    .await;
+
+    let bounds = capture.borrow();
+    let rows: Vec<(f32, f32)> = (0..6)
+        .map(|i| {
+            let b = bounds
+                .get(&format!("row-{i}"))
+                .unwrap_or_else(|| panic!("no bounds captured for row {i}"));
+            let top = f32::from(b.origin.y);
+            (top, top + f32::from(b.size.height))
+        })
+        .collect();
+    for (i, (top, bottom)) in rows.iter().enumerate() {
+        assert!(
+            bottom - top <= 28.0,
+            "row {i} is {} px tall, over the 28 px cap",
+            bottom - top
+        );
+    }
+    for pair in rows.windows(2) {
+        let gap = pair[1].0 - pair[0].1;
+        assert!(
+            gap <= 6.0,
+            "consecutive rows have {} px of space between them, over the 6 px cap",
+            gap
+        );
+    }
 }

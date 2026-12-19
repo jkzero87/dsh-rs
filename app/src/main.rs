@@ -31,8 +31,11 @@ mod state;
 #[cfg(test)]
 mod layout_test;
 
-use client::{Client, ClientOpts, ServerMsg};
-use state::{AppMsg, ApprovalStatus, ChatState, Changes, DeltaEffect, Item, ItemKind, Status};
+use client::{next_batch, Client, ClientOpts, ServerMsg};
+use state::{
+    defer_sentence, AppMsg, ApprovalStatus, ChatState, Changes, DeltaEffect, Item, ItemKind,
+    Status,
+};
 
 actions!(chat, [Stop]);
 
@@ -80,7 +83,7 @@ struct ChatView {
     /// Bounds captured during paint by the `on_prepaint` probes in `render`
     /// (input row, Send/Stop button, footer). The layout tests read this
     /// after a draw; in normal use it is written but never read.
-    bounds_probe: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+    bounds_probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 }
 
 impl ChatView {
@@ -89,7 +92,7 @@ impl ChatView {
         cx: &mut Context<Self>,
         client: Option<Client>,
         cwd: String,
-        bounds_probe: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+        bounds_probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     ) -> Self {
         let init_id = client.as_ref().map_or(0, Client::init_id);
         let scroller =
@@ -148,13 +151,13 @@ impl ChatView {
             let window_handle = view.window_handle;
             cx.spawn(async move |this, cx: &mut AsyncApp| {
                 loop {
-                    if rx.recv().await.is_err() {
+                    // One wake-up per batch. The message `recv` returned
+                    // is the batch's first element: dropping it loses
+                    // every lone message, which is what froze the window
+                    // on "connecting…" (initialize response included).
+                    let Some(batch) = next_batch(&rx).await else {
                         return; // the channel closed: the client is gone
-                    }
-                    let mut batch = Vec::new();
-                    while let Ok(msg) = rx.try_recv() {
-                        batch.push(msg);
-                   }
+                    };
                     let mut approval_shown = false;
                     for msg in batch {
                         match this.update(cx, |view, cx| view.on_server_msg(msg, cx)) {
@@ -431,6 +434,13 @@ impl ChatView {
     }
 
     /// Fold non-delta changes into the entities.
+    /// Send/Stop availability: the single source of truth for render and
+    /// the step-3 path test. Disabled while not running unless the
+    /// initialize handshake completed without error.
+    fn send_enabled(&self) -> bool {
+        self.running || (self.initialized && self.state.error.is_none())
+    }
+
     fn sync(&mut self, ch: Changes, cx: &mut Context<Self>) {
         self.sync_appended(ch.appended, cx);
         for idx in ch.finalized {
@@ -561,6 +571,14 @@ impl Render for ChatView {
                 }
             },
         )
+        // The registry scroller hardcodes `pb_8` (32 px bottom padding) on
+        // every non-last row wrapper (gpui-component message_scroller.rs),
+        // which with the 4 px row margin produced the ~36 px gaps between
+        // tool/reasoning rows Juan saw. This row-style refinement overrides
+        // the wrapper's bottom padding per side; the renderer's 4 px top
+        // margin carries the spacing. Guarded by the layout test
+        // `tool_and_reasoning_rows_stay_visually_adjacent`.
+        .with_row_style(StyleRefinement::default().pb(px(0.)))
         .flex_1();
 
         // The scroller area takes the space left by the input row and footer;
@@ -602,7 +620,7 @@ impl Render for ChatView {
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
-                    probe.borrow_mut().insert("title-bar", bounds);
+                    probe.borrow_mut().insert("title-bar".into(), bounds);
                 }
             })
             .child(
@@ -647,8 +665,7 @@ impl Render for ChatView {
                 }))
         });
 
-        let send_disabled =
-            !self.running && (!self.initialized || self.state.error.is_some());
+        let send_disabled = !self.send_enabled();
         let send_button = if self.running {
             Button::new("send")
                 .label("Stop")
@@ -661,7 +678,7 @@ impl Render for ChatView {
         let send_button = send_button.on_prepaint({
             let probe = probe.clone();
             move |bounds, _, _| {
-                probe.borrow_mut().insert("send", bounds);
+                probe.borrow_mut().insert("send".into(), bounds);
             }
         });
 
@@ -676,7 +693,7 @@ impl Render for ChatView {
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
-                    probe.borrow_mut().insert("input-row", bounds);
+                    probe.borrow_mut().insert("input-row".into(), bounds);
                 }
             })
             .child(
@@ -735,7 +752,7 @@ impl Render for ChatView {
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
-                    probe.borrow_mut().insert("footer", bounds);
+                    probe.borrow_mut().insert("footer".into(), bounds);
                 }
             })
             .child(folder)
@@ -803,6 +820,17 @@ impl ChatView {
                 let marker = if item.open { "▾" } else { "▸" };
                 let row = div()
                     .id(format!("reasoning-{index}"))
+                    // Layout probe (layout_test): the row's painted bounds,
+                    // so the test can measure row heights and the gaps
+                    // between consecutive rows. Zero-cost in normal use.
+                    .on_prepaint({
+                        let probe = self.bounds_probe.clone();
+                        move |bounds, _, _| {
+                            probe
+                                .borrow_mut()
+                                .insert(format!("row-{index}"), bounds);
+                        }
+                    })
                     .w_full()
                     .px_4()
                     .text_sm()
@@ -849,17 +877,41 @@ impl ChatView {
                 };
                 let (marker, color) = match tool.status {
                     state::ToolStatus::Running => ("⋯", tokens.colors.muted_foreground),
+                    // A ran bash call is never an error in dsh, but a
+                    // non-zero exit or a killed command still reads as a
+                    // failure: the trailing marker in the result text (the
+                    // `result_note`) turns the tick into a cross.
+                    state::ToolStatus::Ok if tool.result_note.is_some() => {
+                        ("✗", tokens.colors.destructive_foreground)
+                    }
                     state::ToolStatus::Ok => ("✓", tokens.colors.muted_foreground),
                     state::ToolStatus::Error => ("✗", tokens.colors.destructive_foreground),
                 };
+                let mut line = format!("{marker} {}", tool.name);
+                if !tool.args.is_empty() {
+                    line.push(' ');
+                    line.push_str(&tool.args);
+                }
+                if let Some(note) = &tool.result_note {
+                    line.push_str(&format!(" — {note}"));
+                }
                 div()
                     .w_full()
                     .px_4()
                     .text_sm()
+                    // Layout probe (layout_test): see the reasoning row.
+                    .on_prepaint({
+                        let probe = self.bounds_probe.clone();
+                        move |bounds, _, _| {
+                            probe
+                                .borrow_mut()
+                                .insert(format!("row-{index}"), bounds);
+                        }
+                    })
                     .child(
                         div()
                             .text_color(color)
-                            .child(format!("{marker} {} {}", tool.name, tool.args)),
+                            .child(line),
                     )
             }
             ItemKind::Notice => div()
@@ -955,7 +1007,7 @@ impl ChatView {
                                         move |bounds, _, _| {
                                             probe
                                                 .borrow_mut()
-                                                .insert("approval-target", bounds);
+                                                .insert("approval-target".into(), bounds);
                                         }
                                     })
                                     .child(
@@ -967,11 +1019,34 @@ impl ChatView {
                                             .child(info.target.clone()),
                                     ),
                             )
+                            // What will be done, from the call's arguments
+                            // (piece 10 step 3): edit's old/new text,
+                            // write's content. Already escaped and capped
+                            // at eight lines on the way in (state.rs), so
+                            // no block scrolls.
+                            .children(info.details.iter().map(|detail| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(tokens.colors.muted_foreground)
+                                            .child(format!("{}:", detail.label)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_sm()
+                                            .child(detail.text.clone()),
+                                    )
+                            }))
                             .child(
                                 div()
                                     .text_sm()
                                     .text_color(tokens.colors.muted_foreground)
-                                    .child(format!("Folder: {}", info.folder)),
+                                    .child(format!("Session folder: {}", info.folder)),
                             )
                             .child(
                                 div()
@@ -988,7 +1063,10 @@ impl ChatView {
                                 div()
                                     .text_sm()
                                     .text_color(tokens.colors.muted_foreground)
-                                    .child(format!("Judge rule: {}", info.rule)),
+                                    .child(format!(
+                                        "Why you are asked: {}",
+                                        defer_sentence(&info.rule).unwrap_or(&info.rule)
+                                    )),
                             )
                             .child(
                                 div()

@@ -789,6 +789,13 @@ fn an_escalated_write_runs_when_the_client_allows_it() {
             .is_some_and(|r| r.contains("danger-full-access")),
         "the reason names the mode: {frame}"
     );
+    // The call's arguments ride the ask (piece 10 step 3): the client's
+    // card shows what will be done from them, never by reading files.
+    assert_eq!(
+        frame["params"]["arguments"]["content"],
+        json!("escalated"),
+        "the arguments are on the wire: {frame}"
+    );
     let approval_id = frame["id"].clone();
 
     // allowed-once: the tool runs.

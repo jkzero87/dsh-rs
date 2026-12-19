@@ -62,6 +62,11 @@ pub struct ToolInfo {
     /// Compact one-line rendering of the tool's JSON arguments.
     pub args: String,
     pub status: ToolStatus,
+    /// The failure note a ran `bash` call left in its result text: dsh's
+    /// trailing markers (`[exit code: {n}]` when n != 0, `[killed by
+    /// signal: {s}]`) as `exit {n}` / `killed by signal {s}`. `None` for
+    /// every other tool and for a clean exit; the row shows ✗ with it.
+    pub result_note: Option<String>,
 }
 
 /// Everything the approval card shows (piece 10 step 3). The target is
@@ -74,6 +79,10 @@ pub struct ApprovalInfo {
     pub tool: String,
     /// The exact command/path, escaped for display.
     pub target: String,
+    /// What will be done, from the call's arguments: `edit` shows its old
+    /// and new text, `write` its content (piece 10 step 3). Each text is
+    /// escaped and capped at eight lines with a "… N more lines" tail.
+    pub details: Vec<ToolDetail>,
     /// Plain-language access the tool asks for ("outside the sandbox").
     pub access: String,
     /// The model's justification, verbatim.
@@ -83,6 +92,14 @@ pub struct ApprovalInfo {
     /// The session folder the call runs in.
     pub folder: String,
     pub status: ApprovalStatus,
+}
+
+/// One block of the approval card's "what will be done": a label ("Old
+/// text") and the escaped, line-capped text of one tool argument.
+#[derive(Clone, Debug)]
+pub struct ToolDetail {
+    pub label: String,
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -407,8 +424,20 @@ impl ChatState {
                 self.partial_text = None;
             }
             "user/message" => {
+                // dsh tags every user/message with the producer's
+                // `source.kind`: "user" is what was typed in the window,
+                // the producer kinds (agent-instructions, runtime-context,
+                // time-context, ...) are injected context the window must
+                // not display (Juan 2026-12-18). A missing kind hides too:
+                // leaking an internal bubble is worse than hiding a user
+                // line that, with the session writer fixed, always carries
+                // a kind.
+                let kind = data
+                    .get("source")
+                    .and_then(|source| source.get("kind"))
+                    .and_then(Value::as_str);
                 let text = join_content(data.get("content"));
-                if !text.is_empty() {
+                if !text.is_empty() && kind == Some("user") {
                     self.push_item(
                         Item {
                             kind: ItemKind::User,
@@ -442,6 +471,7 @@ impl ChatState {
                         name,
                         args,
                         status: ToolStatus::Running,
+                        result_note: None,
                     }),
                     open: false,
                     approval: None,
@@ -469,12 +499,29 @@ impl ChatState {
                     .unwrap_or(false)
                     || data.get("error").is_some();
                 if let Some(&idx) = self.tool_index.get(call_id) {
+                    // A ran call is never an error in dsh (non-zero exits
+                    // are reported, not errored), so the row reads the
+                    // result text: a `bash` result ending in a failure
+                    // marker gets the note the row shows ✗ with.
+                    let name = self
+                        .items[idx]
+                        .tool
+                        .as_ref()
+                        .map(|tool| tool.name.clone())
+                        .unwrap_or_default();
+                    let result_note = if name == "bash" {
+                        let text = join_content(data.get("message").and_then(|m| m.get("content")));
+                        bash_result_note(&text)
+                    } else {
+                        None
+                    };
                     if let Some(tool) = &mut self.items[idx].tool {
                         tool.status = if is_error {
                             ToolStatus::Error
                         } else {
                             ToolStatus::Ok
                         };
+                        tool.result_note = result_note;
                         ch.tools_changed.push(idx);
                     }
                 }
@@ -583,6 +630,10 @@ impl ChatState {
             .unwrap_or(&self.cwd)
             .to_string();
         let mode = str_field("mode");
+        let tool = str_field("toolName");
+        // What will be done, from the arguments the server sent with the
+        // request (piece 10 step 3): never read from disk.
+        let details = approval_details(&tool, params.get("arguments"));
         let idx = self.items.len();
         self.items.push(Item {
             kind: ItemKind::Approval,
@@ -591,8 +642,9 @@ impl ChatState {
             open: false,
             approval: Some(ApprovalInfo {
                 request_id: id,
-                tool: str_field("toolName"),
+                tool,
                 target: escape_display(&str_field("target")),
+                details,
                 access: access_phrase(&mode),
                 justification: str_field("justification"),
                 rule: str_field("rule"),
@@ -695,6 +747,79 @@ fn access_phrase(mode: &str) -> String {
     }
 }
 
+/// The plain sentence the card shows under "Why you are asked:" for each
+/// defer rule dsh-guard can return (piece 10 step 3). `None` for a rule
+/// this client does not know: the card then shows the rule's raw name.
+pub fn defer_sentence(rule: &str) -> Option<&'static str> {
+    let sentence = match rule {
+        "defer.always-user-tool" => "this tool always asks you before it runs",
+        "defer.arguments-unresolvable" => {
+            "the arguments could not be resolved, so the judge cannot check them"
+        }
+        "defer.bash-unparseable" => "the command could not be parsed safely",
+        "defer.bash.chmod-chown-R-outside-home" => {
+            "this command recursively changes ownership or permissions outside your home folder"
+        }
+        "defer.bash.dd" => "this command writes raw data to a disk or device",
+        "defer.bash.git-push-force" => {
+            "this command force-pushes and rewrites the remote history"
+        }
+        "defer.bash.git-reset-hard" => "this command discards uncommitted changes",
+        "defer.bash.mkfs" => "this command creates a filesystem, erasing the target",
+        "defer.bash.pipe-to-shell" => "this command pipes its output straight into a shell",
+        "defer.bash.rm-recursive-force" => "this command force-deletes files recursively",
+        "defer.bash.sensitive-path" => "this command touches a path that may hold secrets",
+        "defer.bash.sudo" => "this command runs with root privileges",
+        "defer.escalation-mode" => "the requested sandbox mode is not one this client offers",
+        "defer.escalation-outside-home" => "the target is outside your home folder",
+        "defer.escalation-target-unknown" => {
+            "where the escalated operation points could not be determined"
+        }
+        "defer.sensitive-path" => "this file may hold secrets",
+        "defer.unknown-tool" => "the judge does not know this tool",
+        _ => return None,
+    };
+    Some(sentence)
+}
+
+/// The "what will be done" blocks of an approval card, from the request's
+/// `arguments` (piece 10 step 3): `edit` shows its old and new text,
+/// `write` its content. `bash` carries none — its command already rides
+/// the target — and neither does any other tool.
+fn approval_details(tool: &str, arguments: Option<&Value>) -> Vec<ToolDetail> {
+    let Some(Value::Object(args)) = arguments else {
+        return Vec::new();
+    };
+    let field = |name: &str| args.get(name).and_then(Value::as_str).map(str::to_string);
+    let detail = |label: &str, text: String| ToolDetail {
+        label: label.to_string(),
+        text: clamp_lines(&escape_display(&text), 8),
+    };
+    match tool {
+        "edit" => match (field("old_string"), field("new_string")) {
+            (Some(old), Some(new)) => vec![detail("Old text", old), detail("New text", new)],
+            _ => Vec::new(),
+        },
+        "write" => field("content")
+            .map(|content| vec![detail("Content", content)])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Keep at most `max` lines; a longer text ends with a "… N more lines"
+/// tail, N the number of dropped lines (piece 10 step 3).
+fn clamp_lines(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max {
+        return text.to_string();
+    }
+    let mut out = lines[..max].join("\n");
+    out.push('\n');
+    out.push_str(&format!("… {} more lines", lines.len() - max));
+    out
+}
+
 /// Concatenate the text blocks of a message `content` array.
 fn join_content(content: Option<&Value>) -> String {
     let Some(Value::Array(blocks)) = content else {
@@ -712,6 +837,24 @@ fn join_content(content: Option<&Value>) -> String {
         }
     }
     out
+}
+
+/// The failure note of a ran `bash` result, read from its trailing marker
+/// (dsh renders the markers last, bash_output.rs): `[exit code: {n}]` only
+/// when n != 0, or `[killed by signal: {s}]`. Returns `exit {n}` /
+/// `killed by signal {s}`, or `None` when the result ends clean — a zero
+/// exit carries no marker at all.
+fn bash_result_note(text: &str) -> Option<String> {
+    let last = text.lines().last()?.trim_end();
+    if let Some(code) = last.strip_prefix("[exit code: ").and_then(|s| s.strip_suffix(']')) {
+        return Some(format!("exit {code}"));
+    }
+    if let Some(signal) =
+        last.strip_prefix("[killed by signal: ").and_then(|s| s.strip_suffix(']'))
+    {
+        return Some(format!("killed by signal {signal}"));
+    }
+    None
 }
 
 /// Compact one-line argument summary for a tool row (Juan 2026-12-18).
@@ -845,7 +988,7 @@ mod tests {
             ))),
             Feed::Msg(AppMsg::Event(env(
                 "user/message",
-                json!({ "turn": 1, "step": 1, "content": [
+                json!({ "turn": 1, "step": 1, "source": { "kind": "user" }, "content": [
                     { "type": "text", "text": "hi" }
                 ] }),
             ))),
@@ -882,7 +1025,7 @@ mod tests {
             ))),
             Feed::Msg(AppMsg::Event(env(
                 "user/message",
-                json!({ "turn": 1, "step": 1, "content": [
+                json!({ "turn": 1, "step": 1, "source": { "kind": "user" }, "content": [
                     { "type": "text", "text": "hi" }
                 ] }),
             ))),
@@ -1013,6 +1156,81 @@ mod tests {
     }
 
     #[test]
+    fn bash_result_notes_for_exit_codes_and_signals() {
+        let mut st = ChatState::new("");
+
+        // exit 0: dsh renders no marker, the row stays a plain ✓.
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "b0", "name": "bash",
+                    "arguments": { "command": "true" } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "tool/result",
+            json!({ "turn": 1, "step": 1, "message": {
+                "role": "tool", "toolCallId": "b0", "isError": false,
+                "content": [ { "type": "text", "text": "(no output)" } ]
+            } }),
+        )));
+        assert_eq!(st.items[0].tool.as_ref().unwrap().status, ToolStatus::Ok);
+        assert_eq!(st.items[0].tool.as_ref().unwrap().result_note, None);
+
+        // exit 1: dsh keeps a ran call out of isError and ends the text
+        // with `[exit code: 1]`; the row reads the note.
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "b1", "name": "bash",
+                    "arguments": { "command": "false" } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "tool/result",
+            json!({ "turn": 1, "step": 1, "message": {
+                "role": "tool", "toolCallId": "b1", "isError": false,
+                "content": [ { "type": "text", "text": "boom\n[exit code: 1]" } ]
+            } }),
+        )));
+        assert_eq!(st.items[1].tool.as_ref().unwrap().status, ToolStatus::Ok);
+        assert_eq!(
+            st.items[1].tool.as_ref().unwrap().result_note.as_deref(),
+            Some("exit 1")
+        );
+
+        // killed: the signal marker reads as its note.
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "b2", "name": "bash",
+                    "arguments": { "command": "sleep 30" } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "tool/result",
+            json!({ "turn": 1, "step": 1, "message": {
+                "role": "tool", "toolCallId": "b2", "isError": false,
+                "content": [ { "type": "text", "text": "out\n[killed by signal: KILL]" } ]
+            } }),
+        )));
+        assert_eq!(st.items[2].tool.as_ref().unwrap().status, ToolStatus::Ok);
+        assert_eq!(
+            st.items[2].tool.as_ref().unwrap().result_note.as_deref(),
+            Some("killed by signal KILL")
+        );
+
+        // A non-bash tool never gets a note, marker-like text or not.
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "r0", "name": "read",
+                    "arguments": { "path": "PLAN.md" } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "tool/result",
+            json!({ "turn": 1, "step": 1, "message": {
+                "role": "tool", "toolCallId": "r0", "isError": false,
+                "content": [ { "type": "text", "text": "[exit code: 1]" } ]
+            } }),
+        )));
+        assert_eq!(st.items[3].tool.as_ref().unwrap().result_note, None);
+    }
+
+    #[test]
     fn tool_call_blocks_do_not_duplicate_tool_rows() {
         // assistant/message carries the tool-call blocks; the tool/call
         // event owns the row. Only one row may exist per call.
@@ -1038,7 +1256,7 @@ mod tests {
         let mut st = ChatState::new("");
         st.apply(AppMsg::Event(env(
             "user/message",
-            json!({ "turn": 1, "step": 1, "content": [
+            json!({ "turn": 1, "step": 1, "source": { "kind": "user" }, "content": [
                 { "type": "text", "text": "Read PLAN.md" }
             ] }),
         )));
@@ -1050,6 +1268,44 @@ mod tests {
         )));
         assert_eq!(st.items[1].kind, ItemKind::Notice);
         assert!(st.items[1].text.contains("error"));
+    }
+
+    #[test]
+    fn internal_user_kinds_never_become_bubbles() {
+        // Fix 1 (Juan 2026-12-18): dsh marks injected context with
+        // producer kinds on `source`; the window shows only kind "user".
+        let mut st = ChatState::new("");
+        for kind in [
+            "agent-instructions",
+            "runtime-context",
+            "time-context",
+            "user-approval",
+        ] {
+            st.apply(AppMsg::Event(env(
+                "user/message",
+                json!({ "turn": 1, "step": 1, "source": { "kind": kind }, "content": [
+                    { "type": "text", "text": format!("internal {kind}") }
+                ] }),
+            )));
+        }
+        // A user message without a source field hides too.
+        st.apply(AppMsg::Event(env(
+            "user/message",
+            json!({ "turn": 1, "step": 1, "content": [
+                { "type": "text", "text": "no source" }
+            ] }),
+        )));
+        assert!(st.items.is_empty(), "internal kinds leaked into items");
+        // What the window typed still shows.
+        st.apply(AppMsg::Event(env(
+            "user/message",
+            json!({ "turn": 1, "step": 1, "source": { "kind": "user" }, "content": [
+                { "type": "text", "text": "the real prompt" }
+            ] }),
+        )));
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items[0].kind, ItemKind::User);
+        assert_eq!(st.items[0].text, "the real prompt");
     }
 
     #[test]
@@ -1193,6 +1449,26 @@ mod tests {
         }
     }
 
+    /// An `approval/request` for an arbitrary tool, carrying the call's
+    /// arguments the way the server sends them since piece 10 step 3.
+    fn approval_request_args(id: i64, tool: &str, arguments: Value) -> AppMsg {
+        AppMsg::ApprovalRequest {
+            id,
+            params: json!({
+                "sessionId": "s1",
+                "toolName": tool,
+                "callId": format!("call-{id}"),
+                "reason": "escalate sandbox to danger-full-access: the test needs a file",
+                "target": "/tmp/outside.txt",
+                "mode": "danger-full-access",
+                "justification": "the test needs a file outside the workspace",
+                "rule": "defer.sensitive-path",
+                "cwd": "/home/jk/work",
+                "arguments": arguments,
+            }),
+        }
+    }
+
     fn approval_of(st: &ChatState, idx: usize) -> &ApprovalInfo {
         st.items[idx]
             .approval
@@ -1259,6 +1535,141 @@ mod tests {
         assert_eq!(ch3.appended, 0);
         assert!(!ch3.approval_shown);
         assert_eq!(st.items.len(), 2);
+    }
+
+    #[test]
+    fn approval_card_details_come_from_the_arguments() {
+        // edit: the old and the new text, in that order.
+        let mut st = ChatState::new("");
+        st.apply(approval_request_args(
+            7,
+            "edit",
+            json!({
+                "file_path": "/home/jk/work/notes.txt",
+                "old_string": "first line\nsecond line",
+                "new_string": "first line\nsecond line, changed",
+            }),
+        ));
+        let card = approval_of(&st, 0);
+        let labels: Vec<&str> = card.details.iter().map(|d| d.label.as_str()).collect();
+        assert_eq!(labels, ["Old text", "New text"]);
+        assert_eq!(card.details[0].text, "first line\nsecond line");
+        assert_eq!(card.details[1].text, "first line\nsecond line, changed");
+
+        // write: the content.
+        let mut st = ChatState::new("");
+        st.apply(approval_request_args(
+            7,
+            "write",
+            json!({"file_path": "/tmp/outside.txt", "content": "TEST=1"}),
+        ));
+        let card = approval_of(&st, 0);
+        assert_eq!(card.details.len(), 1);
+        assert_eq!(card.details[0].label, "Content");
+        assert_eq!(card.details[0].text, "TEST=1");
+
+        // Control characters in the arguments are escaped like the target:
+        // they can never move the cursor or hide text on the card.
+        let mut st = ChatState::new("");
+        st.apply(approval_request_args(
+            7,
+            "write",
+            json!({"content": "secret\u{1b}[31m"}),
+        ));
+        assert_eq!(approval_of(&st, 0).details[0].text, "secret\\x1b[31m");
+
+        // bash: no details — the command already rides the target.
+        let mut st = ChatState::new("");
+        st.apply(approval_request_args(
+            7,
+            "bash",
+            json!({"command": "cat /tmp/outside.txt"}),
+        ));
+        assert!(approval_of(&st, 0).details.is_empty());
+
+        // A request without arguments (a server from before this piece)
+        // makes no details.
+        let mut st = ChatState::new("");
+        st.apply(approval_request(7));
+        assert!(approval_of(&st, 0).details.is_empty());
+    }
+
+    #[test]
+    fn approval_card_details_cap_at_eight_lines() {
+        // Twelve lines: the first eight, then the dropped-count tail.
+        let content = (1..=12)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut st = ChatState::new("");
+        st.apply(approval_request_args(7, "write", json!({"content": content})));
+        let expected = (1..=8)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            approval_of(&st, 0).details[0].text,
+            format!("{expected}\n… 4 more lines")
+        );
+
+        // Exactly eight lines: no tail.
+        let content = (1..=8)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut st = ChatState::new("");
+        st.apply(approval_request_args(8, "write", json!({"content": content})));
+        assert_eq!(approval_of(&st, 0).details[0].text, content);
+    }
+
+    #[test]
+    fn every_defer_rule_in_dsh_guard_has_a_sentence() {
+        // The rules the judge can return, straight from dsh-guard's source:
+        // every "defer...." string literal in the crate. A rule added there
+        // without a sentence here fails this test.
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/dsh-guard/src");
+        fn collect(dir: &std::path::Path, rules: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect(&path, rules);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    // Pull out every "defer...." literal, in order.
+                    let mut rest = text.as_str();
+                    while let Some(start) = rest.find("\"defer.") {
+                        rest = &rest[start + 1..];
+                        let Some(end) = rest.find('"') else { break };
+                        let rule = &rest[..end];
+                        if !rules.iter().any(|r| r == rule) {
+                            rules.push(rule.to_string());
+                        }
+                        rest = &rest[end..];
+                    }
+                }
+            }
+        }
+        let mut rules = Vec::new();
+        collect(&src, &mut rules);
+        assert!(
+            !rules.is_empty(),
+            "no defer rules found under {}",
+            src.display()
+        );
+        for rule in &rules {
+            assert!(
+                defer_sentence(rule).is_some(),
+                "dsh-guard rule {rule} has no sentence"
+            );
+        }
+        // A rule this client does not know has no sentence: the card shows
+        // its raw name instead.
+        assert!(defer_sentence("defer.made-up").is_none());
     }
 
     #[test]
