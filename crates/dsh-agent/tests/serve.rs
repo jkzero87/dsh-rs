@@ -204,6 +204,11 @@ fn workspace(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("workspace");
+    // The AGENTS.md search walks up from the working directory and stops at
+    // a .git. The empty one here ends the walk inside the test folder, so
+    // this repo's AGENTS.md (and any home above it) never enters the test
+    // sessions and changes their event sequences.
+    fs::create_dir_all(dir.join(".git")).expect("the test .git");
     dir.canonicalize().expect("real path")
 }
 
@@ -835,7 +840,15 @@ fn the_prompt_run_emits_status_events_and_answers_wait_in_dsh_order() {
 fn two_prompts_of_one_session_share_the_conversation_and_the_log() {
     let dir = workspace("serve-two-prompts");
     let sessions_root = dir.join("sessions");
-    let mut server = spawn_server(
+    // The first model call is gated: turn one stays inside its call until
+    // the test releases it. Releasing before the second prompt's receipt
+    // could end the first turn into an idle before prompt 3 is admitted,
+    // and the run would end before the second receipt is ever sent — the
+    // race this test hit when the model was fast. The gate proves the
+    // first call is still running when both receipts arrive; no sleeps.
+    let (gate, entry_rx, go_tx) = make_gate(&[1]);
+    let (mut server, _requests) = spawn_gated_server(
+        Arc::clone(&gate),
         vec![text_turn("first reply"), text_turn("second reply")],
         sessions_root.clone(),
     );
@@ -843,19 +856,24 @@ fn two_prompts_of_one_session_share_the_conversation_and_the_log() {
 
     // Both prompts and the wait go in up front: the second prompt is
     // admitted while the first turn is still starting, so it queues with
-    // no idle in between. Sending it only after the first turn's first
-    // event would race the turn's end — a fast model can finish the turn
-    // and idle the session before the queued prompt is admitted, and the
-    // run would end before the second receipt is ever sent.
+    // no idle in between.
     prompt(&server, 2, "s1", "one");
     prompt(&server, 3, "s1", "two");
     wait(&server, 4, "s1");
 
+    // Turn one is inside its model call: the entry proves it, and the
+    // call waits here until both receipts have arrived.
+    let first = recv_entry(&entry_rx);
+    assert!(first.contains("one"), "the first call announced: {first}");
+
     // Collect everything until the run goes idle (or the wait answers).
+    // The gate releases only once both receipts (ids 2 and 3) prove the
+    // reader admitted both prompts.
     let mut statuses = Vec::new();
     let mut event_types = Vec::new();
     let mut receipts = Vec::new();
     let mut saw_wait = false;
+    let mut released = false;
     while !saw_wait {
         let frame = server.recv();
         match frame.get("method").and_then(Value::as_str) {
@@ -884,12 +902,17 @@ fn two_prompts_of_one_session_share_the_conversation_and_the_log() {
                     saw_wait = true;
                 } else if frame["id"] == json!(2) || frame["id"] == json!(3) {
                     receipts.push(frame["id"].clone());
+                    if !released && receipts.len() == 2 {
+                        released = true;
+                        let _ = go_tx.send(());
+                    }
                 } else {
                     panic!("unexpected response frame: {frame}");
                 }
             }
         }
     }
+    assert!(released, "the gate released after both receipts");
     assert_eq!(receipts, vec![json!(2), json!(3)], "both receipts");
 
     // Exactly one running and one idle: the queued prompt continues the

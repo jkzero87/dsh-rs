@@ -2410,3 +2410,32 @@ needed no change for either:
   before the next prompt, so a stale frame could be read. Fixed by the one
   added line `drain_until_response(&server, 2)`. This race predates 8c — the
   folder test and its missing drain were already in the tree.
+
+## Tests fast and stable (2026-12-19)
+
+Every `cargo test --release` run rebuilt dsh-guard, even with no edit. The
+cause: dsh-guard had `crate-type = ["rlib", "cdylib"]`. With a cdylib, cargo
+leaves the hash out of the file name, and the release test run builds the
+crate twice (panic unwind for the tests, abort for the binary), so each copy
+overwrote the other — cargo warned "output filename collision" and recompiled
+on every run. Fix: `crate-type = ["rlib"]`; the wasm module is now built with
+`cargo rustc -p dsh-guard --lib --release --target wasm32-unknown-unknown
+--crate-type cdylib`. No file in this repo documented the old wasm command;
+the plugin's `wasm/BUILD.md` still does (not edited here).
+
+Rebuild time on this PC, second consecutive
+`cargo test --release -p dsh-agent --test serve` with no edit: 24.15 s before
+(dsh-guard + dsh-agent recompiled, collision warnings), 0.20 s after (no
+"Compiling" line, no collision; cargo "Finished in 0.04s").
+
+Alongside: `two_prompts_of_one_session_share_the_conversation_and_the_log`
+flaked because turn one could end before prompt 3 was admitted — the first
+model call is now held by `make_gate(&[1])` and released only when both
+receipts (ids 2 and 3) arrive. `workspace()` creates an empty `.git` in each
+test folder so the AGENTS.md search stops there instead of picking up this
+repo's AGENTS.md. New `tools/stress.sh` (runs one test binary N times under
+CPU load) and `AGENTS.md` (how to test). Stress run (100, under load): the
+gated test passed every run; a different pre-existing race surfaced —
+`an_interrupt_during_the_model_call_drops_the_socket_and_ends_the_turn`
+(30/100 failed, panic "the interrupt dropped the model connection" at
+serve.rs:1844); reported, not fixed.

@@ -18,9 +18,13 @@ dhat = { version = "0.3", optional = true }
 dhat-heap = ["dep:dhat"]
 
 [lib]
-# rlib for the host (tests, difftest); cdylib so the crate can be built as a
-# wasm32 module with the raw C ABI in src/wasm.rs (piece 3b).
-crate-type = ["rlib", "cdylib"]
+# rlib only. A cdylib here makes cargo leave the hash out of the file name,
+# and `cargo test --release` builds the crate twice (panic unwind for the
+# tests, abort for the binary), so each copy overwrites the other and every
+# run rebuilds. The wasm module is built separately with:
+#   cargo rustc -p dsh-guard --lib --release --target wasm32-unknown-unknown --crate-type cdylib
+# (the raw C ABI lives in src/wasm.rs, piece 3b).
+crate-type = ["rlib"]
 
 [[bin]]
 name = "difftest"
