@@ -1527,3 +1527,69 @@ at once answered in 595.4 ms ("ok") — Basalt free. Interrupt a running
 tool: `sleep 60` in bash interrupted 4 s into the scope, turn/end 19.2 ms
 after the interrupt, the tool result carrying dsh's interrupted text, and no
 `dsh-rs-exec` scope left (`systemctl --user list-units`).
+
+## Piece 10 step 2 — GPUI desktop client (2026-12-18)
+
+`app/` is now a thin chat client (`dsh-app`) for `dsh-rs serve`: one GPUI Kit
+window, the server spawned as a subprocess speaking NDJSON JSON-RPC on stdio
+(`client.rs`), events folded into transcript items by `state.rs`. The
+transcript is a virtualized MessageScroller — user bubbles, markdown assistant
+text, collapsed reasoning rows, tool-call rows with status markers, notices —
+with a streaming input box, Send/Stop (Stop sends `session/interrupt`; Escape
+too), a footer (folder · status · elapsed · model), an error banner with the
+server's last 5 stderr lines, and a centered "Ask something about {folder}"
+hint while the conversation is empty. Defaults point at Basalt (provider
+`basalt-local`, model `qwen4-35b-a3b-nvfp4`, max tokens 16384), overridable by
+CLI args.
+
+### The layout bug: controls fell outside the window
+
+The first build opened a window, but the input row and footer drew below it:
+the message scroller took the full window height (test probe: the input row at
+y=700 px in a 700 px-tall window, size 960×82). Root cause is a gpui detail —
+`div().flex_col()` / `div().flex_row()` without `.flex()` stays `display:
+block`, so the flex classes on those divs (and the scroller's `flex_1`) did
+nothing. The fix: `.flex()` on the root, banner, input row and footer;
+`.flex_shrink_0()` on the input row and footer so they keep their natural
+height; the scroller wrapped in a `.flex().flex_col().flex_1().min_h_0()` area
+so it takes the remaining space and can shrink below its content.
+
+Two headless layout tests pin the fix (`app/src/layout_test.rs`): they open a
+real 960×700 test window with the production `ChatView` (no client), render
+one frame, and assert through `on_prepaint` probes that the input row, the
+Send button and the footer all have positive size and lie fully inside the
+window — for an empty conversation and for 50 items. Both failed before the
+fix (input row below the window bottom) and pass after. Suite: 14 passed,
+0 failed; `cargo clippy --all-targets -- -D warnings` clean; release build
+4.23 s incremental.
+
+A test-macro pitfall worth recording: the Kit testing guide warns against
+glob-importing the Kit in test modules — `use gpui::*` pulls in the `test`
+macro, which shadows the built-in `#[test]` inside the macro's own expansion,
+so the generated wrapper re-expands forever ("recursion limit reached while
+expanding #[test]"). Raising `recursion_limit` to 1024 turned that into a
+rustc SIGSEGV inside the macro dylib (syn recursing on the nested function
+bodies); `RUST_MIN_STACK` did not help. The sanctioned pattern — explicit
+imports, `#[gpui_kit::test]`, `gpui_kit::open_window` — compiles and runs.
+
+Text colors also moved from background-ish tokens to their text counterparts:
+`muted` → `muted_foreground` (stderr tail, footer, reasoning body, tool
+markers, notices) and `destructive` → `destructive_foreground` (tool-error
+marker); user-bubble text now uses `accent_foreground` on the accent bubble.
+
+### Idle baseline (first step 2 build, before the layout fix)
+
+Measured 2026-12-18 19:13 America/Bogota with `scratch/measure_window.sh`
+(run outside the sandbox; the app is setsid'd so it outlives the script):
+
+| Metric | Value | Source |
+|---|---|---|
+| Time-to-window | 0.013 s — **caveat:** exec → first AMD render-node fd, i.e. the graphics device opening, NOT window visibility | /proc/PID/fd polled every 10 ms |
+| PSS / RSS at idle | 86,581 kB / 168,596 kB | /proc/PID/smaps_rollup |
+| Idle CPU over 20 s | 0.900% of one core (18 jiffies) | /proc/PID/stat |
+| NVIDIA memory before/after | 15193 MiB / 15193 MiB (unchanged); only Basalt a compute app | nvidia-smi |
+
+The 0.900% idle CPU is the client's event pump (16 ms poll of the server's
+channel); the pre-test example idled at 0.000% because it has no server loop.
+These numbers predate the layout fix; the live a/b/c check runs on the fixed
+build.

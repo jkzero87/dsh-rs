@@ -13,5 +13,10 @@ gpui-kit = { version = "=1.0.0", features = ["syntect"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[dev-dependencies]
+# `test-support` brings in TestAppContext and the #[gpui::test] machinery for
+# the layout tests. Dev-only: the release build does not compile it.
+gpui-kit = { version = "=1.0.0", features = ["syntect", "test-support"] }
+
 [profile.release]
 strip = true

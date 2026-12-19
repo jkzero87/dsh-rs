@@ -9,9 +9,12 @@
 // component docs' `use gpui::...` paths keep working.
 extern crate gpui_kit as gpui;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use gpui::base::ElementExt as _;
 use gpui::*;
 use gpui_kit::assets::Assets;
 use gpui_kit::component::Disableable as _;
@@ -24,6 +27,8 @@ use serde_json::Value;
 
 mod client;
 mod state;
+#[cfg(test)]
+mod layout_test;
 
 use client::{Client, ClientOpts, ServerMsg};
 use state::{AppMsg, ChatState, Changes, DeltaEffect, ItemKind, Status};
@@ -46,7 +51,8 @@ const MAX_TOKENS: u64 = 16384;
 
 struct ChatView {
     state: ChatState,
-    client: Client,
+    /// `None` in layout tests (no server needed); the real app always has one.
+    client: Option<Client>,
     /// Session cwd, shown in the footer (folder basename).
     cwd: String,
     scroller: Entity<MessageScrollerState>,
@@ -61,11 +67,21 @@ struct ChatView {
     started: Option<Instant>,
     init_id: i64,
     prompt_id: Option<i64>,
+    /// Bounds captured during paint by the `on_prepaint` probes in `render`
+    /// (input row, Send/Stop button, footer). The layout tests read this
+    /// after a draw; in normal use it is written but never read.
+    bounds_probe: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
 }
 
 impl ChatView {
-    fn new(window: &mut Window, cx: &mut Context<Self>, client: Client, cwd: String) -> Self {
-        let init_id = client.init_id();
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        client: Option<Client>,
+        cwd: String,
+        bounds_probe: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+    ) -> Self {
+        let init_id = client.as_ref().map_or(0, Client::init_id);
         let scroller =
             cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
         let textarea = cx.new(|cx| {
@@ -87,6 +103,7 @@ impl ChatView {
             started: None,
             init_id,
             prompt_id: None,
+            bounds_probe,
         };
 
         // Input events: Enter sends (submit_on_enter means a plain Enter
@@ -108,19 +125,23 @@ impl ChatView {
         // Event pump: the client's threads own the server pipes; this task
         // drains their channel into the state on the main thread. A std mpsc
         // Receiver is Send + 'static, so the task owns it; when the view is
-        // gone (window closed) the update fails and the task ends.
-        let rx = view.client.events();
-        cx.spawn(async move |this, cx: &mut AsyncApp| {
-            loop {
-                while let Ok(msg) = rx.try_recv() {
-                    if this.update(cx, |view, cx| view.on_server_msg(msg, cx)).is_err() {
-                        return;
+        // gone (window closed) the update fails and the task ends. Layout
+        // tests build a view without a client, so the pump only exists with
+        // one.
+        if let Some(client) = &mut view.client {
+            let rx = client.events();
+            cx.spawn(async move |this, cx: &mut AsyncApp| {
+                loop {
+                    while let Ok(msg) = rx.try_recv() {
+                        if this.update(cx, |view, cx| view.on_server_msg(msg, cx)).is_err() {
+                            return;
+                        }
                     }
+                    cx.background_executor().timer(POLL_INTERVAL).await;
                 }
-                cx.background_executor().timer(POLL_INTERVAL).await;
-            }
-        })
-        .detach();
+            })
+            .detach();
+        }
 
         // 1 Hz tick while a turn runs: refreshes the footer's elapsed seconds.
         cx.spawn(async move |this, cx: &mut AsyncApp| {
@@ -157,13 +178,17 @@ impl ChatView {
         if self.started.is_none() {
             self.started = Some(Instant::now());
         }
-        self.prompt_id = Some(self.client.prompt(&text));
+        if let Some(client) = &self.client {
+            self.prompt_id = Some(client.prompt(&text));
+        }
         cx.notify();
     }
 
     fn stop(&mut self, _cx: &mut Context<Self>) {
         if self.running {
-            self.client.interrupt();
+            if let Some(client) = &self.client {
+                client.interrupt();
+            }
             // The server ends the turn with an interrupted assistant message
             // and an `idle` status; the UI follows those.
         }
@@ -262,7 +287,9 @@ impl ChatView {
                 _ => {}
             },
             ServerMsg::Died { reason } => {
-                self.state.stderr_tail = self.client.stderr_tail();
+                if let Some(client) = &self.client {
+                    self.state.stderr_tail = client.stderr_tail();
+                }
                 self.running = false;
                 self.started = None;
                 let ch = self.state.apply(AppMsg::Died { reason });
@@ -360,8 +387,14 @@ impl Render for ChatView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.theme().semantic_tokens();
         let weak = cx.entity().downgrade();
+        let probe = self.bounds_probe.clone();
 
-        let conversation = MessageScroller::new(
+        let folder = std::path::Path::new(&self.cwd)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".into());
+
+        let conversation_scroller = MessageScroller::new(
             "conversation",
             self.scroller.clone(),
             {
@@ -382,6 +415,35 @@ impl Render for ChatView {
         )
         .flex_1();
 
+        // The scroller area takes the space left by the input row and footer;
+        // min_h_0 lets it shrink below its content so those two never fall
+        // outside the window. When the conversation is empty, a centered hint
+        // stands in for the scroller.
+        let conversation = if self.state.items.is_empty() {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(tokens.colors.muted_foreground)
+                        .child(format!("Ask something about {folder}")),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(conversation_scroller)
+                .into_any_element()
+        };
+
         let error_banner = self.state.error.as_ref().map(|err| {
             let mut banner_bg = tokens.colors.destructive;
             banner_bg.a = 0.12;
@@ -394,7 +456,7 @@ impl Render for ChatView {
                 .cloned()
                 .rev()
                 .collect();
-            div().flex_col()
+            div().flex().flex_col()
                 .mx_4()
                 .mb_1()
                 .p_3()
@@ -410,7 +472,7 @@ impl Render for ChatView {
                 .children(tail.into_iter().map(|line| {
                     div()
                         .text_sm()
-                        .text_color(tokens.colors.muted)
+                        .text_color(tokens.colors.muted_foreground)
                         .child(line)
                 }))
         });
@@ -426,14 +488,27 @@ impl Render for ChatView {
                 .label("Send")
                 .primary()
         };
+        let send_button = send_button.on_prepaint({
+            let probe = probe.clone();
+            move |bounds, _, _| {
+                probe.borrow_mut().insert("send", bounds);
+            }
+        });
 
-        let input_row = div().flex_row()
+        let input_row = div().flex().flex_row()
             .gap_2()
             .px_4()
             .pt_1()
             .pb_2()
             .items_end()
+            .flex_shrink_0()
             .w_full()
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("input-row", bounds);
+                }
+            })
             .child(
                 div()
                     .flex_1()
@@ -460,10 +535,6 @@ impl Render for ChatView {
                     }),
             );
 
-        let folder = std::path::Path::new(&self.cwd)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| ".".into());
         let status_text = if !self.initialized && self.state.error.is_none() {
             "connecting…".to_string()
         } else if self.state.error.is_some() {
@@ -482,12 +553,19 @@ impl Render for ChatView {
         } else {
             String::new()
         };
-        let footer = div().flex_row()
+        let footer = div().flex().flex_row()
             .px_4()
             .pb_2()
             .gap_2()
+            .flex_shrink_0()
             .text_sm()
-            .text_color(tokens.colors.muted)
+            .text_color(tokens.colors.muted_foreground)
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("footer", bounds);
+                }
+            })
             .child(folder)
             .child("·")
             .child(format!("{status_text}{elapsed}"))
@@ -501,7 +579,7 @@ impl Render for ChatView {
             .size_full()
             .bg(tokens.colors.background)
             .text_color(tokens.colors.foreground)
-            .flex_col()
+            .flex().flex_col()
             .child(conversation);
         if let Some(banner) = error_banner {
             root = root.child(banner);
@@ -534,7 +612,12 @@ impl ChatView {
                         .py_2()
                         .rounded_lg()
                         .bg(tokens.colors.accent)
-                        .child(div().text_sm().child(item.text.clone())),
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(tokens.colors.accent_foreground)
+                                .child(item.text.clone()),
+                        ),
                 ),
             ItemKind::Reasoning => {
                 let preview = first_line_preview(&item.text, 90);
@@ -560,7 +643,7 @@ impl ChatView {
                                 .px_6()
                                 .pb_2()
                                 .text_sm()
-                                .text_color(tokens.colors.muted)
+                                .text_color(tokens.colors.muted_foreground)
                                 .child(item.text.clone()),
                         )
                 } else {
@@ -582,9 +665,9 @@ impl ChatView {
                     return div();
                 };
                 let (marker, color) = match tool.status {
-                    state::ToolStatus::Running => ("⋯", tokens.colors.muted),
-                    state::ToolStatus::Ok => ("✓", tokens.colors.muted),
-                    state::ToolStatus::Error => ("✗", tokens.colors.destructive),
+                    state::ToolStatus::Running => ("⋯", tokens.colors.muted_foreground),
+                    state::ToolStatus::Ok => ("✓", tokens.colors.muted_foreground),
+                    state::ToolStatus::Error => ("✗", tokens.colors.destructive_foreground),
                 };
                 div()
                     .w_full()
@@ -602,7 +685,7 @@ impl ChatView {
                 .px_4()
                 .py_1()
                 .text_sm()
-                .text_color(tokens.colors.muted)
+                .text_color(tokens.colors.muted_foreground)
                 .child(item.text.clone()),
         }
     }
@@ -732,7 +815,15 @@ fn main() {
                 },
                 cx,
                 move |window, cx| {
-                    cx.new(|cx| ChatView::new(window, cx, client, args.cwd.clone()))
+                    cx.new(|cx| {
+                        ChatView::new(
+                            window,
+                            cx,
+                            Some(client),
+                            args.cwd.clone(),
+                            Rc::new(RefCell::new(HashMap::new())),
+                        )
+                    })
                 },
             )
             .detach_and_log_err(cx);
