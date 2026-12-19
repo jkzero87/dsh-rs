@@ -12,14 +12,16 @@
 //!   pipe buffer and block.
 //!
 //! The UI owns a [`Client`] and drains [`Client::events`] from a GPUI task
-//! (std mpsc `Receiver` is `Send + 'static`, so the pump task owns it).
+//! (an `async_channel::Receiver`: the pump awaits the next message instead
+//! of polling on a timer, so an idle app wakes on nothing).
 
+use async_channel::{Receiver as EventReceiver, Sender as EventSender};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,6 +38,14 @@ pub enum ServerMsg {
         method: String,
         params: Value,
     },
+    /// A server-to-client request (`method` plus `id`): the client must
+    /// answer it with a response frame carrying the same `id`. The server
+    /// sends these for approval requests (piece 10 step 3).
+    Request {
+        id: i64,
+        method: String,
+        params: Value,
+    },
     /// stdout reached EOF: the server process is gone (or its pipe closed).
     Died { reason: String },
 }
@@ -44,6 +54,9 @@ pub enum ServerMsg {
 enum Cmd {
     Prompt { id: i64, text: String },
     Interrupt { id: i64 },
+    /// Answer a server-to-client request: `{"result": {"outcome": ...}}`
+    /// under the request's `id`.
+    Answer { id: i64, outcome: String },
     Shutdown,
 }
 
@@ -58,10 +71,14 @@ pub struct ClientOpts {
 
 pub struct Client {
     cmd_tx: Sender<Cmd>,
-    events_rx: Option<Receiver<ServerMsg>>,
+    events_rx: Option<EventReceiver<ServerMsg>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     init_id: i64,
     next_id: AtomicI64,
+    /// The approval request ids this client already answered. The UI guards
+    /// on state; this is the wire-level guarantee that a second click (or a
+    /// duplicated frame) sends nothing.
+    answered: Mutex<HashSet<i64>>,
 }
 
 /// Keep this many stderr lines for the death banner.
@@ -107,7 +124,9 @@ impl Client {
         let next_id = AtomicI64::new(2);
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
-        let (ev_tx, ev_rx) = mpsc::channel::<ServerMsg>();
+        // Unbounded on purpose: the reader must never block on the UI, and
+        // the pump drains the queue in one pass per wakeup.
+        let (ev_tx, ev_rx) = async_channel::unbounded::<ServerMsg>();
 
         spawn_writer(cmd_rx, child, stdin, opts.clone(), session_id.clone(), init_id);
         spawn_reader(stdout, ev_tx);
@@ -119,11 +138,12 @@ impl Client {
             stderr_tail,
             init_id,
             next_id,
+            answered: Mutex::new(HashSet::new()),
         })
     }
 
     /// Take the event receiver for the UI's pump task (once per client).
-    pub fn events(&mut self) -> Receiver<ServerMsg> {
+    pub fn events(&mut self) -> EventReceiver<ServerMsg> {
         self.events_rx
             .take()
             .expect("Client::events called twice")
@@ -150,6 +170,24 @@ impl Client {
         id
     }
 
+    /// Answer a pending approval request: `allowed-once` when `allow`,
+    /// `rejected` otherwise. Returns false when this id was already
+    /// answered, so a duplicated answer never reaches the wire.
+    pub fn answer(&self, id: i64, allow: bool) -> bool {
+        {
+            let mut answered = self.answered.lock().unwrap_or_else(|p| p.into_inner());
+            if !answered.insert(id) {
+                return false;
+            }
+        }
+        let outcome = if allow { "allowed-once" } else { "rejected" };
+        let _ = self.cmd_tx.send(Cmd::Answer {
+            id,
+            outcome: outcome.to_string(),
+        });
+        true
+    }
+
     /// The stderr lines kept so far (most recent last).
     pub fn stderr_tail(&self) -> Vec<String> {
         self.stderr_tail
@@ -174,7 +212,7 @@ fn now_millis() -> u128 {
 }
 
 fn spawn_writer(
-    cmd_rx: Receiver<Cmd>,
+    cmd_rx: std::sync::mpsc::Receiver<Cmd>,
     child: Child,
     mut stdin: std::process::ChildStdin,
     opts: ClientOpts,
@@ -193,7 +231,9 @@ fn spawn_writer(
                 "provider": opts.provider,
                 "model": opts.model,
                 "deltas": true,
-                "approvalRequests": false,
+                // The UI answers approvals itself (piece 10 step 3): the
+                // server puts every escalated call on the wire.
+                "approvalRequests": true,
                 "reasoningEffort": opts.reasoning_effort,
                 "maxTokens": opts.max_tokens,
             }
@@ -220,6 +260,11 @@ fn spawn_writer(
                     "id": id,
                     "method": "session/interrupt",
                     "params": { "sessionId": session_id },
+                }),
+                Cmd::Answer { id, outcome } => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "outcome": outcome },
                 }),
                 Cmd::Shutdown => break,
             };
@@ -248,7 +293,7 @@ fn spawn_writer(
     });
 }
 
-fn spawn_reader(stdout: std::process::ChildStdout, ev_tx: Sender<ServerMsg>) {
+fn spawn_reader(stdout: std::process::ChildStdout, ev_tx: EventSender<ServerMsg>) {
     thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
@@ -258,12 +303,12 @@ fn spawn_reader(stdout: std::process::ChildStdout, ev_tx: Sender<ServerMsg>) {
             }
             // Unparseable line: the server should not send any; skip.
             if let Some(msg) = parse_line(&line) {
-                if ev_tx.send(msg).is_err() {
+                if ev_tx.send_blocking(msg).is_err() {
                     return; // UI gone
                 }
             }
         }
-        let _ = ev_tx.send(ServerMsg::Died {
+        let _ = ev_tx.send_blocking(ServerMsg::Died {
             reason: "the server closed the connection".into(),
         });
     });
@@ -300,10 +345,19 @@ fn open_log() -> Option<std::fs::File> {
 }
 
 /// Decode one stdout line. Notifications carry `method`; responses carry
-/// `id` plus `result` or `error`. Pure, so tests can feed recorded frames.
+/// `id` plus `result` or `error`; requests carry `method` plus `id`. Pure,
+/// so tests can feed recorded frames.
 pub fn parse_line(line: &str) -> Option<ServerMsg> {
     let v: Value = serde_json::from_str(line).ok()?;
     if let Some(method) = v.get("method").and_then(Value::as_str) {
+        // A `method` with an `id` is a request: the client must answer it.
+        if let Some(id) = v.get("id").and_then(Value::as_i64) {
+            return Some(ServerMsg::Request {
+                id,
+                method: method.to_string(),
+                params: v.get("params").cloned().unwrap_or(Value::Null),
+            });
+        }
         return Some(ServerMsg::Notification {
             method: method.to_string(),
             params: v.get("params").cloned().unwrap_or(Value::Null),
@@ -376,6 +430,25 @@ mod tests {
             _ => panic!("expected error response"),
         }
 
+        // A `method` with an `id` is a request the client must answer
+        // (serve.rs sends approval/request this way).
+        let q = parse_line(
+            r#"{"jsonrpc":"2.0","id":7,"method":"approval/request","params":{"toolName":"write"}}"#,
+        )
+        .expect("request");
+        match q {
+            ServerMsg::Request {
+                id,
+                method,
+                params,
+            } => {
+                assert_eq!(id, 7);
+                assert_eq!(method, "approval/request");
+                assert_eq!(params["toolName"], "write");
+            }
+            _ => panic!("expected request"),
+        }
+
         assert!(parse_line("not json").is_none());
     }
 
@@ -387,16 +460,17 @@ mod tests {
         let rx = client.events();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            match rx.try_recv() {
                 Ok(ServerMsg::Died { .. }) => return, // success
                 Ok(_) => continue,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(async_channel::TryRecvError::Empty) => {
                     assert!(
                         std::time::Instant::now() < deadline,
                         "no Died event within 5s"
                     );
+                    thread::sleep(Duration::from_millis(20));
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(async_channel::TryRecvError::Closed) => {
                     panic!("event channel closed without Died");
                 }
             }
@@ -419,21 +493,110 @@ mod tests {
         let mut got_response = false;
         let mut got_died = false;
         while !(got_response && got_died) {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                panic!("stalled: response={got_response} died={got_died}");
-            }
-            match rx.recv_timeout(remaining.min(Duration::from_millis(200))) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stalled: response={got_response} died={got_died}"
+            );
+            match rx.try_recv() {
                 Ok(ServerMsg::Response { id, result: Some(_), .. }) if id == client.init_id() => {
                     got_response = true;
                 }
                 Ok(ServerMsg::Died { .. }) => got_died = true,
                 Ok(_) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(async_channel::TryRecvError::Empty) => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(async_channel::TryRecvError::Closed) => {
                     panic!("channel closed: response={got_response} died={got_died}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn one_answer_per_request_reaches_the_server_once() {
+        // A fake server that answers initialize, sends an approval request,
+        // then records every line the client writes back. Answering twice
+        // must put exactly one frame on the wire: the second answer sends
+        // nothing (piece 10 step 3, "a second click sends nothing").
+        let out = std::env::temp_dir().join(format!(
+            "dsh-rs-client-answer-{}-{}.txt",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_file(&out);
+        let out_arg = out.to_string_lossy().into_owned();
+        let script = format!(
+            "read _line; \
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"ok\":true}}}}'; \
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"approval/request\",\"params\":{{\"toolName\":\"write\"}}}}'; \
+             read first; printf '%s\\n' \"$first\" > {out_arg}; \
+             read second && printf '%s\\n' \"$second\" >> {out_arg}; \
+             true"
+        );
+        let mut client =
+            Client::spawn_with("/bin/sh", &["-c", &script], &opts()).expect("spawn");
+        let rx = client.events();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+
+        // Wait for the initialize answer, then the approval request.
+        let mut got_request = false;
+        while !got_request {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no approval/request within 5s"
+            );
+            match rx.try_recv() {
+                Ok(ServerMsg::Request {
+                    id,
+                    method,
+                    params,
+                }) => {
+                    assert_eq!(id, 7);
+                    assert_eq!(method, "approval/request");
+                    assert_eq!(params["toolName"], "write");
+                    got_request = true;
+                }
+                Ok(_) => {}
+                Err(async_channel::TryRecvError::Empty) => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(async_channel::TryRecvError::Closed) => {
+                    panic!("channel closed before the approval request");
+                }
+            }
+        }
+
+        // The first answer goes out; the second for the same id sends nothing.
+        assert!(client.answer(7, true), "the first answer is sent");
+        assert!(!client.answer(7, false), "a second answer is refused");
+        assert!(!client.answer(7, true), "a third answer is refused");
+
+        // The recorded file must hold exactly one frame, with the right id
+        // and outcome. Give the writer a moment, then check again after a
+        // longer wait: a duplicate answer would land within that window.
+        let read_lines = || {
+            std::fs::read_to_string(&out)
+                .map(|s| s.lines().map(str::to_string).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let mut lines = read_lines();
+        while lines.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the answer never reached the fake server"
+            );
+            thread::sleep(Duration::from_millis(20));
+            lines = read_lines();
+        }
+        thread::sleep(Duration::from_millis(300));
+        lines = read_lines();
+        assert_eq!(lines.len(), 1, "exactly one frame on the wire: {lines:?}");
+        let frame: Value = serde_json::from_str(&lines[0]).expect("valid JSON");
+        assert_eq!(frame["id"], json!(7), "the answer carries the request id");
+        assert_eq!(frame["result"]["outcome"], "allowed-once");
+
+        let _ = std::fs::remove_file(&out);
+        // Dropping the client closes stdin; the fake server then exits.
     }
 }

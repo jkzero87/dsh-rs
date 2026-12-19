@@ -11,6 +11,8 @@
 //! 3. An escalated write outside $HOME: `allowed-once` creates the file,
 //!    `rejected` leaves it absent and says so in the result, and a stdin
 //!    close mid-ask rejects the ask and ends the server.
+//!    An `session/interrupt` mid-ask cancels the call, ends the turn as
+//!    aborted, and the next prompt still works (piece 10 step 3).
 //! 4. A malformed line draws a -32700 parse error; `session/query`,
 //!    `session/resume`, `session/working-directory/set` and `shutdown` draw
 //!    -32601; the server keeps running and serves a full prompt afterwards.
@@ -910,6 +912,113 @@ fn a_stdin_close_mid_ask_rejects_it_and_ends_the_server() {
     server.close_stdin();
     server.join();
     assert!(!target.exists(), "the interrupted file was not created");
+}
+
+#[test]
+fn an_interrupt_while_an_approval_waits_cancels_the_call_and_the_next_prompt_works() {
+    let dir = workspace("serve-approval-interrupt");
+    let target = tmp_target("interrupt");
+    let _ = fs::remove_file(&target);
+    let mut server = spawn_server(
+        vec![
+            write_escalation_turn(&target, "never written"),
+            text_turn("next works"),
+        ],
+        dir.join("sessions"),
+    );
+    initialize(&mut server, &dir, true);
+
+    prompt(&server, 2, "s1", "write the file");
+    wait(&server, 3, "s1");
+
+    // Drain to the approval request; do not answer it. The card's fields
+    // (piece 10 step 3) are on the wire: target, mode, justification, rule,
+    // and the session folder.
+    let frame = loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("approval/request") {
+            break frame;
+        }
+    };
+    assert_eq!(frame["params"]["sessionId"], "s1");
+    assert_eq!(frame["params"]["toolName"], "write");
+    assert_eq!(frame["params"]["callId"], "call-write");
+    assert_eq!(
+        frame["params"]["target"],
+        target.to_string_lossy().as_ref(),
+        "the exact target is on the wire: {frame}"
+    );
+    assert_eq!(frame["params"]["mode"], "danger-full-access");
+    assert_eq!(
+        frame["params"]["justification"],
+        "the test needs a file outside the workspace"
+    );
+    assert_eq!(frame["params"]["rule"], "defer.escalation-outside-home");
+    assert_eq!(
+        frame["params"]["cwd"],
+        dir.to_string_lossy().as_ref(),
+        "the session folder is on the wire: {frame}"
+    );
+
+    // Interrupt while the approval waits: the interrupt is answered, the
+    // pending ask fails closed, and the turn ends as aborted.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "session/interrupt",
+        "params": {"sessionId": "s1"},
+    }));
+
+    let mut saw_abort = false;
+    let mut saw_idle = false;
+    while !(saw_abort && saw_idle) {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") => {
+                if frame["params"]["status"] == "idle" {
+                    saw_idle = true;
+                }
+            }
+            Some("session.event") => {
+                let event = &frame["params"]["event"];
+                if event["type"] == "turn/end" {
+                    assert_eq!(
+                        event["data"]["reason"]["kind"], "aborted",
+                        "the interrupted turn ends as aborted: {frame}"
+                    );
+                    saw_abort = true;
+                }
+            }
+            _ => {
+                assert_eq!(frame["id"], json!(4), "the interrupt answer: {frame}");
+                assert_eq!(frame["result"], json!({}));
+            }
+        }
+    }
+    assert!(!target.exists(), "the interrupted write never created the file");
+
+    // The next prompt works: the session is idle again and serves a full
+    // turn after the interrupted one.
+    prompt(&server, 5, "s1", "next");
+    wait(&server, 6, "s1");
+    let mut saw_prompt_receipt = false;
+    let mut saw_wait = false;
+    while !(saw_prompt_receipt && saw_wait) {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") | Some("session.event") => {}
+            _ => {
+                if frame["id"] == json!(5) {
+                    saw_prompt_receipt = true;
+                }
+                if frame["id"] == json!(6) {
+                    assert_eq!(frame["result"], json!({}));
+                    saw_wait = true;
+                }
+            }
+        }
+    }
+
+    server.close_stdin();
+    server.join();
 }
 
 // ---------------------------------------------------------------------------

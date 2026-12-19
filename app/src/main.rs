@@ -21,6 +21,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Escape as InputEscape, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, TitleBar};
 use serde_json::Value;
@@ -31,7 +32,7 @@ mod state;
 mod layout_test;
 
 use client::{Client, ClientOpts, ServerMsg};
-use state::{AppMsg, ChatState, Changes, DeltaEffect, Item, ItemKind, Status};
+use state::{AppMsg, ApprovalStatus, ChatState, Changes, DeltaEffect, Item, ItemKind, Status};
 
 actions!(chat, [Stop]);
 
@@ -40,9 +41,6 @@ actions!(chat, [Stop]);
 /// propagates it here when there is nothing to dismiss).
 const CHAT_CONTEXT: &str = "Chat";
 
-/// Event pump polling interval. Deltas arrive in bursts; 16ms keeps typing
-/// latency imperceptible without waking the main thread more than a frame.
-const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 const PROVIDER: &str = "basalt-local";
@@ -67,6 +65,13 @@ struct ChatView {
     started: Option<Instant>,
     init_id: i64,
     prompt_id: Option<i64>,
+    /// When each approval card was appended, keyed by item index. The
+    /// "Allow once" button ignores clicks within 500 ms of this: a click
+    /// landing right as the card appears is a misclick (piece 10 step 3).
+    approval_shown_at: HashMap<usize, Instant>,
+    /// This view's window. The event pump asks the window for attention
+    /// (X11 urgency) when an approval card appears while unfocused.
+    window_handle: AnyWindowHandle,
     /// Bounds captured during paint by the `on_prepaint` probes in `render`
     /// (input row, Send/Stop button, footer). The layout tests read this
     /// after a draw; in normal use it is written but never read.
@@ -103,6 +108,8 @@ impl ChatView {
             started: None,
             init_id,
             prompt_id: None,
+            approval_shown_at: HashMap::new(),
+            window_handle: window.window_handle(),
             bounds_probe,
         };
 
@@ -123,21 +130,40 @@ impl ChatView {
         .detach();
 
         // Event pump: the client's threads own the server pipes; this task
-        // drains their channel into the state on the main thread. A std mpsc
-        // Receiver is Send + 'static, so the task owns it; when the view is
-        // gone (window closed) the update fails and the task ends. Layout
-        // tests build a view without a client, so the pump only exists with
-        // one.
+        // folds their channel into the state on the main thread. It awaits
+        // the next message and then drains everything already queued in one
+        // pass, so a burst of deltas costs one redraw per frame instead of
+        // one per message, and an idle app wakes on nothing (piece 10
+        // step 3). When the view is gone (window closed) the update fails
+        // and the task ends. Layout tests build a view without a client, so
+        // the pump only exists with one.
         if let Some(client) = &mut view.client {
             let rx = client.events();
+            let window_handle = view.window_handle;
             cx.spawn(async move |this, cx: &mut AsyncApp| {
                 loop {
+                    if rx.recv().await.is_err() {
+                        return; // the channel closed: the client is gone
+                    }
+                    let mut batch = Vec::new();
                     while let Ok(msg) = rx.try_recv() {
-                        if this.update(cx, |view, cx| view.on_server_msg(msg, cx)).is_err() {
-                            return;
+                        batch.push(msg);
+                   }
+                    let mut approval_shown = false;
+                    for msg in batch {
+                        match this.update(cx, |view, cx| view.on_server_msg(msg, cx)) {
+                            Ok(shown) => approval_shown |= shown,
+                            Err(_) => return, // the view is gone
                         }
                     }
-                    cx.background_executor().timer(POLL_INTERVAL).await;
+                    if approval_shown {
+                        // A pending approval needs the user even when they
+                        // scrolled up or the window is not focused: raise
+                        // the window's urgency hint (X11).
+                        let _ = cx.update_window(window_handle, |_, window, _| {
+                            window.request_attention()
+                        });
+                    }
                 }
             })
             .detach();
@@ -184,10 +210,19 @@ impl ChatView {
         cx.notify();
     }
 
-    fn stop(&mut self, _cx: &mut Context<Self>) {
+    fn stop(&mut self, cx: &mut Context<Self>) {
         if self.running {
             if let Some(client) = &self.client {
                 client.interrupt();
+            }
+            // An interrupt makes the server reject a pending approval
+            // (the waiter fails closed); cancel the card now so it never
+            // waits on an answer that can no longer arrive. The server's
+            // `aborted` turn/end confirms it (piece 10 step 3).
+            let mut ch = Changes::default();
+            self.state.cancel_pending_approvals(&mut ch);
+            if !ch.approvals_changed.is_empty() {
+                cx.notify();
             }
             // The server ends the turn with an interrupted assistant message
             // and an `idle` status; the UI follows those.
@@ -209,7 +244,54 @@ impl ChatView {
         self.stop(cx);
     }
 
-    fn on_server_msg(&mut self, msg: ServerMsg, cx: &mut Context<Self>) {
+    /// Answer the approval card at `index` (piece 10 step 3). "Allow once"
+    /// ignores clicks within 500 ms of the card appearing — a click landing
+    /// right as the card shows up is a misclick; Deny has no guard. The
+    /// state refuses a second answer for the same request, and the client
+    /// guards duplicates on the wire. Afterwards the keyboard goes back to
+    /// the input, so Enter and Space can never re-trigger a button.
+    fn answer_approval(
+        &mut self,
+        index: usize,
+        allow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if allow {
+            let shown_at = self
+                .approval_shown_at
+                .get(&index)
+                .copied()
+                .unwrap_or_else(Instant::now);
+            if shown_at.elapsed() < Duration::from_millis(500) {
+                return;
+            }
+        }
+        let Some(request_id) = self
+            .state
+            .items
+            .get(index)
+            .and_then(|item| item.approval.as_ref())
+            .map(|card| card.request_id)
+        else {
+            return;
+        };
+        if !self.state.answer_approval(request_id, allow) {
+            return; // already answered or cancelled: nothing goes out
+        }
+        if let Some(client) = &self.client {
+            client.answer(request_id, allow);
+        }
+        // Keep the keyboard in the input: a clicked button must not hold
+        // focus, or Enter/Space would fire it again.
+        self.textarea.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Fold one server message into the state. Returns whether a new
+    /// pending approval card appeared, so the pump can raise the window's
+    /// attention hint for it.
+    fn on_server_msg(&mut self, msg: ServerMsg, cx: &mut Context<Self>) -> bool {
         match msg {
             ServerMsg::Response { id, result, error } => {
                 if id == self.init_id {
@@ -239,8 +321,10 @@ impl ChatView {
                     }
                 }
                 // Other ids (interrupt acks) need no handling.
+                false
             }
-            ServerMsg::Notification { method, params } => match method.as_str() {
+            ServerMsg::Notification { method, params } => {
+                match method.as_str() {
                 "session.status" => {
                     let status = params
                         .get("status")
@@ -285,7 +369,22 @@ impl ChatView {
                     self.sync_delta(ch, effect, cx);
                 }
                 _ => {}
-            },
+                }
+                false
+            }
+            ServerMsg::Request { id, method, params } => {
+                // The one server-initiated request of this step: an
+                // approval. The card lands at the end of the transcript,
+                // where the tool call it guards is about to appear; the
+                // answer goes back on the same id (piece 10 step 3).
+                if method == "approval/request" {
+                    let ch = self.state.apply(AppMsg::ApprovalRequest { id, params });
+                    let approval_shown = ch.approval_shown;
+                    self.sync(ch, cx);
+                    return approval_shown;
+                }
+                false
+            }
             ServerMsg::Died { reason } => {
                 if let Some(client) = &self.client {
                     self.state.stderr_tail = client.stderr_tail();
@@ -294,6 +393,7 @@ impl ChatView {
                 self.started = None;
                 let ch = self.state.apply(AppMsg::Died { reason });
                 self.sync(ch, cx);
+                false
             }
         }
     }
@@ -311,6 +411,11 @@ impl ChatView {
             if let Some(ts) = self.text_states.get(&idx).cloned() {
                 ts.update(cx, |s, cx| s.set_text("", cx));
             }
+        }
+        if ch.approval_shown {
+            // The new card sits at the end of the list: follow it even when
+            // the user had scrolled up to read older messages.
+            self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         }
         // tools_changed / status / error: the notify below redraws them.
         cx.notify();
@@ -360,12 +465,20 @@ impl ChatView {
         // Create markdown states for new assistant-text rows before the
         // list renders them.
         for idx in (self.state.items.len() - count)..self.state.items.len() {
-            if self.state.items[idx].kind == ItemKind::AssistantText
-                && !self.text_states.contains_key(&idx)
-            {
-                let text = self.state.items[idx].text.clone();
-                let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
-                self.text_states.insert(idx, ts);
+            match self.state.items[idx].kind {
+                ItemKind::AssistantText if !self.text_states.contains_key(&idx) => {
+                    let text = self.state.items[idx].text.clone();
+                    let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
+                    self.text_states.insert(idx, ts);
+                }
+                // Start the card's click guard from the moment it appears
+                // (piece 10 step 3).
+                ItemKind::Approval => {
+                    self.approval_shown_at
+                        .entry(idx)
+                        .or_insert_with(Instant::now);
+                }
+                _ => {}
             }
         }
         self.scroller.update(cx, |s, cx| s.append(count, cx));
@@ -564,6 +677,8 @@ impl Render for ChatView {
             "connecting…".to_string()
         } else if self.state.error.is_some() {
             "server stopped".to_string()
+        } else if self.state.waiting_for_approval() {
+            "waiting for your approval".to_string()
         } else {
             match self.state.status {
                 Status::Compacting => "compacting".to_string(),
@@ -721,6 +836,139 @@ impl ChatView {
                 .text_sm()
                 .text_color(tokens.colors.muted_foreground)
                 .child(item.text.clone()),
+            // Approval card (piece 10 step 3): sits where the guarded tool
+            // call is about to appear, shows the full command escaped and
+            // scrollable (never truncated), the folder, plain access words,
+            // the model's own justification and the judge rule that
+            // deferred it, plus the two buttons. Once answered or cancelled
+            // it collapses to one muted line.
+            ItemKind::Approval => {
+                let Some(info) = item.approval.clone() else {
+                    return div();
+                };
+                if info.status != ApprovalStatus::Pending {
+                    let verdict = match info.status {
+                        ApprovalStatus::Allowed => "allowed",
+                        ApprovalStatus::Denied => "denied",
+                        _ => "cancelled",
+                    };
+                    return div()
+                        .w_full()
+                        .px_4()
+                        .text_sm()
+                        .text_color(tokens.colors.muted_foreground)
+                        .child(format!("Approval {verdict} · {}", info.tool));
+                }
+                let deny_button = Button::new(format!("approval-deny-{index}"))
+                    .label("Deny")
+                    .secondary()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.answer_approval(index, false, window, cx);
+                                });
+                            }
+                        }
+                    });
+                let allow_button = Button::new(format!("approval-allow-{index}"))
+                    .label("Allow once")
+                    .primary()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.answer_approval(index, true, window, cx);
+                                });
+                            }
+                        }
+                    });
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_1()
+                    .child(
+                        div()
+                            .max_w(px(620.))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .px_3()
+                            .py_3()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(tokens.colors.border)
+                            .bg(tokens.colors.muted)
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Approval needed · {}", info.tool)),
+                            )
+                            .child(
+                                // The full command, escaped on the way in:
+                                // no control character can move the cursor
+                                // or hide text, and nothing is truncated —
+                                // the block scrolls instead. The outer div
+                                // carries the cap and the layout probe; the
+                                // Scrollable keeps the caller's maximum size
+                                // as its viewport and scrolls the content
+                                // inside it (the kit strips the max from the
+                                // content so the block can overflow).
+                                div()
+                                    .max_h(px(240.))
+                                    .on_prepaint({
+                                        let probe = self.bounds_probe.clone();
+                                        move |bounds, _, _| {
+                                            probe
+                                                .borrow_mut()
+                                                .insert("approval-target", bounds);
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .max_h(px(240.))
+                                            .font_family("monospace")
+                                            .text_sm()
+                                            .overflow_y_scrollbar()
+                                            .child(info.target.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(tokens.colors.muted_foreground)
+                                    .child(format!("Folder: {}", info.folder)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(tokens.colors.muted_foreground)
+                                    .child(format!("Access: {}", info.access)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child(format!("The model says: {}", info.justification)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(tokens.colors.muted_foreground)
+                                    .child(format!("Judge rule: {}", info.rule)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(deny_button)
+                                    .child(allow_button),
+                            ),
+                    )
+            }
         }
     }
 }

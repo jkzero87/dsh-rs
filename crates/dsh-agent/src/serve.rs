@@ -1271,18 +1271,6 @@ fn run_turn(
     let Some(route) = route else {
         return;
     };
-    // The approver: the client when initialize enabled approval requests,
-    // the deny-all approver otherwise (the ask then fails closed, as dsh
-    // does without an answerer).
-    let approver: Box<dyn Approver> = if route.approval_requests {
-        Box::new(JsonRpcApprover {
-            session_id: session_id.to_string(),
-            out: Arc::clone(output),
-            pending: Arc::clone(pending_calls),
-        })
-    } else {
-        Box::new(DenyAllApprover)
-    };
     let cwd = {
         let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
         state
@@ -1290,6 +1278,19 @@ fn run_turn(
             .get(session_id)
             .cloned()
             .unwrap_or_else(|| route.cwd.clone())
+    };
+    // The approver: the client when initialize enabled approval requests,
+    // the deny-all approver otherwise (the ask then fails closed, as dsh
+    // does without an answerer).
+    let approver: Box<dyn Approver> = if route.approval_requests {
+        Box::new(JsonRpcApprover {
+            session_id: session_id.to_string(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            out: Arc::clone(output),
+            pending: Arc::clone(pending_calls),
+        })
+    } else {
+        Box::new(DenyAllApprover)
     };
     // Piece 10 step 1: the session's interrupt flag. The worker clears it at
     // the start of every turn, so an interrupt that lands while the session
@@ -1394,6 +1395,8 @@ fn shutdown_state(shared: &Arc<Shared>) {
 /// rejects: the ask fails closed, as dsh does without an answerer.
 struct JsonRpcApprover {
     session_id: String,
+    /// The session folder, shown on the client's approval card.
+    cwd: String,
     out: Arc<OutWriter>,
     pending: Arc<PendingCalls>,
 }
@@ -1423,6 +1426,14 @@ impl Approver for JsonRpcApprover {
                 "toolName": ask.tool_name,
                 "callId": ask.call_id,
                 "reason": reason,
+                // The card's fields (piece 10 step 3): the exact target, the
+                // requested mode, the model's justification verbatim, the
+                // judge rule that deferred, and the session folder.
+                "target": ask.target,
+                "mode": ask.mode,
+                "justification": ask.justification,
+                "rule": ask.rule,
+                "cwd": self.cwd,
             },
         }));
         match rx.recv() {

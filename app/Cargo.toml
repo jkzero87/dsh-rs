@@ -10,6 +10,9 @@ description = "Thin GPUI chat client for dsh-rs serve (piece 10 step 2)"
 # The kit re-exports gpui, gpui-component and gpui-base; `syntect` adds
 # Markdown code highlighting (kit feature -> gpui-component/syntect).
 gpui-kit = { version = "=1.0.0", features = ["syntect"] }
+  # The event pump awaits server messages on this channel (piece 10 step 3);
+  # it is already in the lock as a gpui dependency, so no new fetch.
+async-channel = "2.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

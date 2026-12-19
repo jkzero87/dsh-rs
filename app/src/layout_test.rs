@@ -144,6 +144,7 @@ async fn fifty_items_keep_controls_inside_the_window(cx: &mut TestAppContext) {
                     text: format!("message {i}"),
                     tool: None,
                     open: false,
+                    approval: None,
                 });
             }
             view.scroller.update(cx, |s, cx| s.append(50, cx));
@@ -152,4 +153,62 @@ async fn fifty_items_keep_controls_inside_the_window(cx: &mut TestAppContext) {
     })
     .await;
     assert_regions_inside_window(&capture);
+}
+
+/// Piece 10 step 3: a pending approval card whose target is 200 lines must
+/// keep the window layout intact — the target block scrolls inside its
+/// 240 px cap instead of growing the transcript row, and the controls stay
+/// inside the window.
+#[gpui_kit::test]
+async fn approval_card_with_200_line_target_keeps_the_layout(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            let target = (0..200)
+                .map(|i| format!("echo line {i} with some padding text to wrap"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            view.state.apply(super::state::AppMsg::ApprovalRequest {
+                id: 7,
+                params: serde_json::json!({
+                    "sessionId": "s1",
+                    "toolName": "bash",
+                    "target": target,
+                    "mode": "danger-full-access",
+                    "justification": "layout test justification",
+                    "rule": "defer.layout-test",
+                }),
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    assert_regions_inside_window(&capture);
+
+    // The target block is the probe on the card's command block: it must
+    // exist, have a positive size, and stay at or below its 240 px cap (the
+    // 200-line content scrolls inside it instead of growing the row).
+    let bounds = capture.borrow();
+    let target = match bounds.get("approval-target") {
+        Some(b) => b,
+        None => panic!(
+            "no bounds captured for `approval-target`; captured: {:?}",
+            bounds.keys().collect::<Vec<_>>()
+        ),
+    };
+    assert!(
+        target.size.width > px(0.) && target.size.height > px(0.),
+        "the approval target block collapsed: {target:?}"
+    );
+    assert!(
+        target.size.height <= px(241.),
+        "the 200-line target block grew past its scroll cap: {target:?}"
+    );
+    assert!(
+        target.origin.y + target.size.height <= px(HEIGHT),
+        "the approval card extends below the window bottom: {target:?}"
+    );
 }

@@ -20,6 +20,9 @@ pub enum ItemKind {
     AssistantText,
     ToolCall,
     Notice,
+    /// An approval card: the server asked the user about an escalated call
+    /// (piece 10 step 3). The row lives in `Item::approval`.
+    Approval,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,6 +30,20 @@ pub enum ToolStatus {
     Running,
     Ok,
     Error,
+}
+
+/// Where an approval card stands (piece 10 step 3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ApprovalStatus {
+    /// Waiting for the user's answer.
+    Pending,
+    /// The user answered `allowed-once`.
+    Allowed,
+    /// The user answered `rejected`.
+    Denied,
+    /// An interrupt, the end of the turn, or the server's death ended the
+    /// wait before any answer went out.
+    Cancelled,
 }
 
 /// Footer status. The wire `session.status` only carries `running` and
@@ -47,6 +64,27 @@ pub struct ToolInfo {
     pub status: ToolStatus,
 }
 
+/// Everything the approval card shows (piece 10 step 3). The target is
+/// escaped on the way in ([`escape_display`]), so the card can never hide
+/// or reorder text no matter what the command contains.
+#[derive(Clone, Debug)]
+pub struct ApprovalInfo {
+    /// The JSON-RPC request id; the answer goes back under it.
+    pub request_id: i64,
+    pub tool: String,
+    /// The exact command/path, escaped for display.
+    pub target: String,
+    /// Plain-language access the tool asks for ("outside the sandbox").
+    pub access: String,
+    /// The model's justification, verbatim.
+    pub justification: String,
+    /// The judge rule that deferred the call, e.g. `defer.sensitive-path`.
+    pub rule: String,
+    /// The session folder the call runs in.
+    pub folder: String,
+    pub status: ApprovalStatus,
+}
+
 #[derive(Clone, Debug)]
 pub struct Item {
     pub kind: ItemKind,
@@ -54,6 +92,8 @@ pub struct Item {
     pub tool: Option<ToolInfo>,
     /// Reasoning rows start collapsed; the UI flips this on click.
     pub open: bool,
+    /// Set on [`ItemKind::Approval`] rows; `None` everywhere else.
+    pub approval: Option<ApprovalInfo>,
 }
 
 /// What [`ChatState::apply`] / [`ChatState::apply_delta`] changed, so the UI
@@ -70,6 +110,11 @@ pub struct Changes {
     pub cleared: Vec<usize>,
     /// Rows whose tool status changed (running -> ok/error).
     pub tools_changed: Vec<usize>,
+    /// A new pending approval card was appended (the UI follows the end of
+    /// the list and asks the window's attention).
+    pub approval_shown: bool,
+    /// Rows whose approval status changed (a pending card was cancelled).
+    pub approvals_changed: Vec<usize>,
     pub status_changed: bool,
     pub error_changed: bool,
 }
@@ -105,6 +150,10 @@ pub enum AppMsg {
     Status(String),
     /// `session.event` notification: the event envelope `{type, seq, time, data}`.
     Event(Value),
+    /// A server-to-client request (`approval/request`): the params carry
+    /// the card's fields; the answer goes back under `id`
+    /// (piece 10 step 3).
+    ApprovalRequest { id: i64, params: Value },
     /// Server process died (stdout EOF): show the error, never close silently.
     Died { reason: String },
 }
@@ -125,6 +174,8 @@ pub struct ChatState {
     partial_text: Option<usize>,
     /// callId -> ToolCall item index, to match `tool/result` back.
     tool_index: HashMap<String, usize>,
+    /// approval request id -> Approval item index, to answer a card.
+    approvals: HashMap<i64, usize>,
     turn_active: bool,
 }
 
@@ -140,6 +191,7 @@ impl ChatState {
             partial_reasoning: None,
             partial_text: None,
             tool_index: HashMap::new(),
+            approvals: HashMap::new(),
             turn_active: false,
         }
     }
@@ -163,12 +215,15 @@ impl ChatState {
             }
             AppMsg::Status(s) => self.set_wire_status(&s, &mut ch),
             AppMsg::Event(env) => self.apply_event(&env, &mut ch),
+            AppMsg::ApprovalRequest { id, params } => self.apply_approval_request(id, &params, &mut ch),
             AppMsg::Died { reason } => {
                 self.error = Some(reason);
                 self.status = Status::Idle;
                 self.turn_active = false;
                 ch.status_changed = true;
                 ch.error_changed = true;
+                // A dead server can never answer: every pending card ends.
+                self.cancel_pending_approvals(&mut ch);
             }
         }
         ch
@@ -219,6 +274,7 @@ impl ChatState {
                             text: String::new(),
                             tool: None,
                             open: false,
+                            approval: None,
                         });
                         ch.appended += 1;
                         self.partial_text = Some(idx);
@@ -245,6 +301,7 @@ impl ChatState {
                             text: String::new(),
                             tool: None,
                             open: false,
+                            approval: None,
                         });
                         ch.appended += 1;
                         self.partial_reasoning = Some(idx);
@@ -299,6 +356,9 @@ impl ChatState {
             "turn/start" => self.turn_active = true,
             "turn/end" => {
                 self.turn_active = false;
+                // The turn is over: anything still waiting for an answer
+                // (interrupt, end, error) ends as cancelled (piece 10).
+                self.cancel_pending_approvals(ch);
                 let kind = data
                     .get("reason")
                     .and_then(|r| r.get("kind"))
@@ -333,6 +393,7 @@ impl ChatState {
                             text,
                             tool: None,
                             open: false,
+                            approval: None,
                         },
                         ch,
                     );
@@ -354,6 +415,7 @@ impl ChatState {
                             text,
                             tool: None,
                             open: false,
+                            approval: None,
                         },
                         ch,
                     );
@@ -382,6 +444,7 @@ impl ChatState {
                         status: ToolStatus::Running,
                     }),
                     open: false,
+                    approval: None,
                 });
                 if !call_id.is_empty() {
                     self.tool_index.insert(call_id, idx);
@@ -428,8 +491,10 @@ impl ChatState {
                 };
                 ch.status_changed = true;
             }
-            // Everything else (request headers, step/end, approval/*) has no
-            // row in this step's UI.
+            // Everything else (request headers, step/end, approval/* session
+            // events) has no row in this step's UI: the approval card comes
+            // from the `approval/request` JSON-RPC request itself, not from
+            // the `approval/asked` event.
             _ => {}
         }
     }
@@ -464,6 +529,7 @@ impl ChatState {
                                 text,
                                 tool: None,
                                 open: false,
+                                approval: None,
                             },
                             ch,
                         );
@@ -480,6 +546,7 @@ impl ChatState {
                                 text,
                                 tool: None,
                                 open: false,
+                                approval: None,
                             },
                             ch,
                         );
@@ -494,6 +561,137 @@ impl ChatState {
     fn push_item(&mut self, item: Item, ch: &mut Changes) {
         self.items.push(item);
         ch.appended += 1;
+    }
+
+    /// Build the approval card from an `approval/request`'s params. A
+    /// request id already on the list is ignored: one card per request.
+    fn apply_approval_request(&mut self, id: i64, params: &Value, ch: &mut Changes) {
+        if self.approvals.contains_key(&id) {
+            return;
+        }
+        let str_field = |name: &str| {
+            params
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let folder = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.cwd)
+            .to_string();
+        let mode = str_field("mode");
+        let idx = self.items.len();
+        self.items.push(Item {
+            kind: ItemKind::Approval,
+            text: String::new(),
+            tool: None,
+            open: false,
+            approval: Some(ApprovalInfo {
+                request_id: id,
+                tool: str_field("toolName"),
+                target: escape_display(&str_field("target")),
+                access: access_phrase(&mode),
+                justification: str_field("justification"),
+                rule: str_field("rule"),
+                folder,
+                status: ApprovalStatus::Pending,
+            }),
+        });
+        self.approvals.insert(id, idx);
+        ch.appended += 1;
+        ch.approval_shown = true;
+    }
+
+    /// Answer a pending approval card. Returns false when the card was not
+    /// pending (already answered, cancelled, or an unknown id), so a second
+    /// click changes nothing.
+    pub fn answer_approval(&mut self, request_id: i64, allow: bool) -> bool {
+        let Some(&idx) = self.approvals.get(&request_id) else {
+            return false;
+        };
+        let Some(approval) = self
+            .items
+            .get_mut(idx)
+            .and_then(|item| item.approval.as_mut())
+        else {
+            return false;
+        };
+        if approval.status != ApprovalStatus::Pending {
+            return false;
+        }
+        approval.status = if allow {
+            ApprovalStatus::Allowed
+        } else {
+            ApprovalStatus::Denied
+        };
+        true
+    }
+
+    /// True while any approval card waits for the user (footer + attention).
+    pub fn waiting_for_approval(&self) -> bool {
+        self.items.iter().any(|item| {
+            item.approval
+                .as_ref()
+                .is_some_and(|a| a.status == ApprovalStatus::Pending)
+        })
+    }
+
+    /// Cancel every pending card: an interrupt, the end of a turn, or the
+    /// server's death all end the wait (piece 10 step 3).
+    /// Cancel every pending approval card (piece 10 step 3): an interrupt
+    /// or a dead server ends the turn, so no answer will ever arrive for
+    /// these requests. Records each cancelled item in `ch`.
+    pub fn cancel_pending_approvals(&mut self, ch: &mut Changes) {
+        let indices: Vec<usize> = self.approvals.values().copied().collect();
+        for idx in indices {
+            let Some(approval) = self
+                .items
+                .get_mut(idx)
+                .and_then(|item| item.approval.as_mut())
+            else {
+                continue;
+            };
+            if approval.status == ApprovalStatus::Pending {
+                approval.status = ApprovalStatus::Cancelled;
+                ch.approvals_changed.push(idx);
+            }
+        }
+    }
+}
+
+/// Escape the characters that can hide or reorder text on the approval card
+/// (piece 10 step 3): C0/C1 control characters and DEL become `\xNN`, the
+/// bidirectional format characters become `\u{XXXX}`. Newlines are kept so
+/// multi-line commands stay readable; every other control character is
+/// shown escaped, never interpreted.
+pub fn escape_display(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let code = ch as u32;
+        match ch {
+            '\n' => out.push('\n'),
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+                out.push_str(&format!("\\u{{{:x}}}", code));
+            }
+            _c if code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code) => {
+                out.push_str(&format!("\\x{code:02x}"));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Plain-language access for the card: the user reads what the tool asks
+/// for, not the mode's name (Juan, piece 10 step 3).
+fn access_phrase(mode: &str) -> String {
+    match mode {
+        "danger-full-access" => "outside the sandbox".to_string(),
+        "workspace-write" => "the workspace folder".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -972,5 +1170,155 @@ mod tests {
         assert_eq!(ch2.appended, 0);
         assert_eq!(ch2.finalized, vec![0]);
         assert_eq!(st.items[0].text, "ab");
+    }
+
+    // ------------------------------------------------------------------
+    // Approval cards (piece 10 step 3)
+    // ------------------------------------------------------------------
+
+    fn approval_request(id: i64) -> AppMsg {
+        AppMsg::ApprovalRequest {
+            id,
+            params: json!({
+                "sessionId": "s1",
+                "toolName": "write",
+                "callId": "call-write",
+                "reason": "escalate sandbox to danger-full-access: the test needs a file",
+                "target": "/tmp/outside.txt",
+                "mode": "danger-full-access",
+                "justification": "the test needs a file outside the workspace",
+                "rule": "defer.escalation-outside-home",
+                "cwd": "/home/jk/work",
+            }),
+        }
+    }
+
+    fn approval_of(st: &ChatState, idx: usize) -> &ApprovalInfo {
+        st.items[idx]
+            .approval
+            .as_ref()
+            .expect("approval card")
+    }
+
+    #[test]
+    fn approval_request_builds_a_pending_card_and_allow_answers_it() {
+        let mut st = ChatState::new("/home/jk/work");
+        let ch = st.apply(approval_request(7));
+        assert_eq!(ch.appended, 1);
+        assert!(ch.approval_shown);
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items[0].kind, ItemKind::Approval);
+        let card = approval_of(&st, 0);
+        assert_eq!(card.request_id, 7);
+        assert_eq!(card.tool, "write");
+        assert_eq!(card.target, "/tmp/outside.txt");
+        assert_eq!(card.access, "outside the sandbox");
+        assert_eq!(
+            card.justification,
+            "the test needs a file outside the workspace"
+        );
+        assert_eq!(card.rule, "defer.escalation-outside-home");
+        assert_eq!(card.folder, "/home/jk/work");
+        assert_eq!(card.status, ApprovalStatus::Pending);
+        assert!(st.waiting_for_approval());
+
+        // The answer moves the card out of Pending; a second answer does
+        // nothing (the UI also guards, and the client guards on the wire).
+        assert!(st.answer_approval(7, true));
+        assert_eq!(approval_of(&st, 0).status, ApprovalStatus::Allowed);
+        assert!(!st.answer_approval(7, false));
+        assert_eq!(approval_of(&st, 0).status, ApprovalStatus::Allowed);
+        assert!(!st.waiting_for_approval());
+    }
+
+    #[test]
+    fn deny_answers_the_card_as_denied() {
+        let mut st = ChatState::new("");
+        st.apply(approval_request(7));
+        assert!(st.answer_approval(7, false));
+        assert_eq!(approval_of(&st, 0).status, ApprovalStatus::Denied);
+        assert!(!st.waiting_for_approval());
+    }
+
+    #[test]
+    fn two_consecutive_requests_make_two_cards() {
+        let mut st = ChatState::new("");
+        let ch1 = st.apply(approval_request(7));
+        let ch2 = st.apply(approval_request(8));
+        assert_eq!(ch1.appended, 1);
+        assert_eq!(ch2.appended, 1);
+        assert_eq!(st.items.len(), 2);
+        assert!(st.waiting_for_approval());
+        // Answering the first leaves the second pending.
+        assert!(st.answer_approval(7, true));
+        assert_eq!(approval_of(&st, 0).status, ApprovalStatus::Allowed);
+        assert_eq!(approval_of(&st, 1).status, ApprovalStatus::Pending);
+        assert!(st.waiting_for_approval());
+        // A duplicated request frame for a known id changes nothing.
+        let ch3 = st.apply(approval_request(7));
+        assert_eq!(ch3.appended, 0);
+        assert!(!ch3.approval_shown);
+        assert_eq!(st.items.len(), 2);
+    }
+
+    #[test]
+    fn end_of_turn_cancels_a_pending_card() {
+        let mut st = ChatState::new("");
+        st.apply(approval_request(7));
+        assert!(st.waiting_for_approval());
+        // An interrupt ends the turn as `aborted` (session_log.rs).
+        let ch = st.apply(AppMsg::Event(env(
+            "turn/end",
+            json!({ "turn": 1, "reason": { "kind": "aborted" } }),
+        )));
+        assert_eq!(approval_of(&st, 0).status, ApprovalStatus::Cancelled);
+        assert!(!st.waiting_for_approval());
+        assert!(ch.approvals_changed.contains(&0));
+        // A cancelled card can no longer be answered.
+        assert!(!st.answer_approval(7, true));
+        assert_eq!(approval_of(&st, 0).status, ApprovalStatus::Cancelled);
+    }
+
+    #[test]
+    fn server_death_cancels_a_pending_card() {
+        let mut st = ChatState::new("");
+        st.apply(approval_request(7));
+        let ch = st.apply(AppMsg::Died {
+            reason: "the server closed the connection".into(),
+        });
+        assert_eq!(approval_of(&st, 0).status, ApprovalStatus::Cancelled);
+        assert!(!st.waiting_for_approval());
+        assert!(ch.approvals_changed.contains(&0));
+    }
+
+    #[test]
+    fn the_card_target_is_escaped_on_the_way_in() {
+        let mut st = ChatState::new("");
+        // A target that tries to hide text: an escape sequence, a carriage
+        // return, and a right-to-left override.
+        let msg = AppMsg::ApprovalRequest {
+            id: 7,
+            params: json!({
+                "toolName": "bash",
+                "target": "echo hi\u{1b}[31m\rcat /etc/passwd\u{202e}evil",
+                "mode": "danger-full-access",
+            }),
+        };
+        st.apply(msg);
+        let card = approval_of(&st, 0);
+        assert_eq!(
+            card.target,
+            "echo hi\\x1b[31m\\x0dcat /etc/passwd\\u{202e}evil"
+        );
+    }
+
+    #[test]
+    fn escape_display_keeps_newlines_and_escapes_everything_else() {
+        assert_eq!(escape_display("a\nb"), "a\nb");
+        assert_eq!(escape_display("\t"), "\\x09");
+        assert_eq!(escape_display("\u{7f}"), "\\x7f");
+        assert_eq!(escape_display("\u{200f}"), "\\u{200f}");
+        assert_eq!(escape_display("\u{2066}x\u{2069}"), "\\u{2066}x\\u{2069}");
+        assert_eq!(escape_display("plain text"), "plain text");
     }
 }
