@@ -57,6 +57,11 @@ const PROVIDER: &str = "basalt-local";
 const MODEL: &str = "qwen4-35b-a3b-nvfp4";
 const MAX_TOKENS: u64 = 16384;
 
+/// Piece 10 step 7: the context window the status bar footer measures use
+/// against. Tokens show in thousands (`42310 -> 42K`); the use turns
+/// `nn_amber` from 80 % up.
+const CONTEXT_WINDOW: u64 = 131_072;
+
 /// Piece 10 step 6: the effort a new session starts with when `--effort`
 /// was not given. `--effort` overrides it (and the route the server was
 /// initialized with); the selector offers the three visible choices.
@@ -126,6 +131,10 @@ struct SessionChat {
     /// A muted line above the input: the last resume's error, or a log that
     /// would not load. Cleared on the next successful message.
     notice: Option<String>,
+    /// Piece 10 step 7: messages typed while the session runs wait here,
+    /// in order, until an idle sends them one at a time. The queue lives in
+    /// the window (a session's chat), never in the engine.
+    queue: Vec<String>,
 }
 
 impl SessionChat {
@@ -147,6 +156,7 @@ impl SessionChat {
             effort,
             prompted: false,
             notice: None,
+            queue: Vec::new(),
         }
     }
 }
@@ -400,49 +410,55 @@ impl ChatView {
         let Some(session_id) = self.active.clone() else {
             return;
         };
-        let (needs_resume, prompt_cwd, prompt_effort) = {
-            let Some(chat) = self.sessions.get_mut(&session_id) else {
-                return;
-            };
-            if chat.running {
-                return;
-            }
-            // Piece 10 step 6: what the prompt carries besides its text —
-            // the folder on the created session's first prompt (the server
-            // records the session's folder then), and the session's effort
-            // on every prompt, so a change applies from the next message
-            // on.
-            let prompt_cwd = match chat.kind {
-                SessionKind::Created if !chat.prompted => chat.folder.clone(),
-                _ => None,
-            };
-            let prompt_effort = Some(chat.effort.clone());
-            let needs_resume = chat.kind == SessionKind::Loaded && !chat.resumed;
-            if needs_resume {
-                // A session opened from the sidebar resumes before its first
-                // prompt (piece 10 step 4b). The draft stays in the textarea
-                // until the resume answers OK, so a failed resume keeps it
-                // exactly as typed; `running` blocks a second Enter while the
-                // resume is in flight.
-                chat.draft = text.clone();
-                chat.running = true;
-            } else {
-                // The prompt goes out now: the input cleans with it.
+        // Piece 10 step 7 rule 1: typing while the session runs queues the
+        // text — it waits in the queue card until an idle sends it. The
+        // exception: while a resume of this session is in flight the text is
+        // still in the textarea (the resume carries it), so Enter does
+        // nothing.
+        if self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|chat| chat.running)
+        {
+            let resume_in_flight = self.pending_requests.values().any(|pending| {
+                matches!(pending, PendingRequest::Resume { session, .. } if session == &session_id)
+            });
+            if !resume_in_flight {
+                if let Some(chat) = self.sessions.get_mut(&session_id) {
+                    chat.queue.push(text.clone());
+                }
+                // The input cleans with the queue: the text now waits above
+                // the composer, not in it.
                 self.textarea.update(cx, |s, cx| {
                     s.clean(window, cx);
                     s.focus(window, cx);
                 });
-                chat.draft = String::new();
+                if let Some(chat) = self.sessions.get_mut(&session_id) {
+                    chat.draft = String::new();
+                }
+                cx.notify();
+            }
+            return;
+        }
+        let needs_resume = self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|chat| chat.kind == SessionKind::Loaded && !chat.resumed);
+        if needs_resume {
+            // A session opened from the sidebar resumes before its first
+            // prompt (piece 10 step 4b). The draft stays in the textarea
+            // until the resume answers OK, so a failed resume keeps it
+            // exactly as typed; `running` blocks a second Enter while the
+            // resume is in flight.
+            if let Some(chat) = self.sessions.get_mut(&session_id) {
+                chat.draft = text.clone();
                 chat.running = true;
+                if chat.started.is_none() {
+                    chat.started = Some(Instant::now());
+                }
+                chat.notice = None;
             }
-            if chat.started.is_none() {
-                chat.started = Some(Instant::now());
-            }
-            chat.notice = None;
-            (needs_resume, prompt_cwd, prompt_effort)
-        };
-        if let Some(client) = &self.client {
-            if needs_resume {
+            if let Some(client) = &self.client {
                 let request_id =
                     client.request("session/resume", json!({ "sessionId": session_id }));
                 self.pending_requests.insert(
@@ -453,33 +469,130 @@ impl ChatView {
                     },
                 );
             } else {
-                let prompt_id = client.prompt(
-                    &session_id,
-                    &text,
-                    prompt_cwd.as_deref(),
-                    prompt_effort.as_deref(),
-                );
+                // No wire (layout tests): nothing can resume; leave the
+                // session idle so Send stays usable.
                 if let Some(chat) = self.sessions.get_mut(&session_id) {
-                    chat.prompt_id = Some(prompt_id);
-                    // The folder locks with the first prompt out (piece 10
-                    // step 6): the server records the session's folder then.
-                    chat.prompted = true;
+                    chat.running = false;
                 }
-                self.pending_requests.insert(
-                    prompt_id,
-                    PendingRequest::Prompt {
-                        session: session_id.clone(),
-                    },
-                );
             }
-        } else if needs_resume {
-            // No wire (layout tests): nothing can resume; leave the session
-            // idle so Send stays usable.
+            self.ensure_tick(cx);
+        } else {
+            // The prompt goes out now: the input cleans with it.
+            self.textarea.update(cx, |s, cx| {
+                s.clean(window, cx);
+                s.focus(window, cx);
+            });
             if let Some(chat) = self.sessions.get_mut(&session_id) {
-                chat.running = false;
+                chat.draft = String::new();
             }
+            self.dispatch_prompt(&session_id, &text, cx);
+        }
+        cx.notify();
+    }
+
+    /// Send one prompt out (piece 10 step 7): the part of `send` that puts
+    /// a message on the wire. No window, no textarea, no draft — it serves
+    /// the first send, the resume's OK branch and the queue alike. The
+    /// session goes running even with no wire (layout tests). The folder
+    /// rule and the effort stay as they were (piece 10 step 6): the folder
+    /// rides the created session's first prompt, the effort rides every
+    /// prompt.
+    fn dispatch_prompt(&mut self, session_id: &str, text: &str, cx: &mut Context<Self>) {
+        let (prompt_cwd, prompt_effort) = {
+            let Some(chat) = self.sessions.get(session_id) else {
+                return;
+            };
+            let prompt_cwd = match chat.kind {
+                SessionKind::Created if !chat.prompted => chat.folder.clone(),
+                _ => None,
+            };
+            (prompt_cwd, Some(chat.effort.clone()))
+        };
+        if let Some(chat) = self.sessions.get_mut(session_id) {
+            chat.running = true;
+            if chat.started.is_none() {
+                chat.started = Some(Instant::now());
+            }
+            chat.notice = None;
+        }
+        if let Some(client) = &self.client {
+            let prompt_id =
+                client.prompt(session_id, text, prompt_cwd.as_deref(), prompt_effort.as_deref());
+            if let Some(chat) = self.sessions.get_mut(session_id) {
+                chat.prompt_id = Some(prompt_id);
+                // The folder locks with the first prompt out (piece 10 step
+                // 6): the server records the session's folder then.
+                chat.prompted = true;
+            }
+            self.pending_requests.insert(
+                prompt_id,
+                PendingRequest::Prompt {
+                    session: session_id.to_string(),
+                },
+            );
         }
         self.ensure_tick(cx);
+        cx.notify();
+    }
+
+    /// Piece 10 step 7: return a session's queue to the composer — the
+    /// queued texts in order, then the current draft, joined with a blank
+    /// line, empty parts skipped; the queue ends empty. The session on
+    /// screen gets the text in the textarea; a hidden session keeps it in
+    /// its draft. `window` is `Some` when the caller runs inside a window
+    /// update (Stop, Escape), where `cx.update_window` on the same window
+    /// fails silently, so the window is used directly; `None` defers to
+    /// `cx.update_window`, which works from the event pump's paths.
+    fn return_queue_to_draft(
+        &mut self,
+        session_id: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let queued = match self.sessions.get_mut(session_id) {
+            Some(chat) if !chat.queue.is_empty() => std::mem::take(&mut chat.queue),
+            // Nothing queued: the composer keeps what it has.
+            _ => return,
+        };
+        let is_active = self.active.as_deref() == Some(session_id);
+        // The current draft joins last: on screen it lives in the textarea,
+        // hidden it lives in the chat.
+        let mut parts = queued;
+        let draft = if is_active {
+            self.textarea.read(cx).value().to_string()
+        } else {
+            self.sessions
+                .get_mut(session_id)
+                .map(|chat| std::mem::take(&mut chat.draft))
+                .unwrap_or_default()
+        };
+        parts.push(draft);
+        let text = parts
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if is_active {
+            let textarea = self.textarea.clone();
+            if let Some(window) = window {
+                textarea.update(cx, |s, cx| {
+                    s.set_value(text, window, cx);
+                    s.focus(window, cx);
+                });
+            } else {
+                let window_handle = self.window_handle;
+                let _ = cx.update_window(window_handle, |_, window, cx| {
+                    textarea.update(cx, |s, cx| {
+                        s.set_value(text, window, cx);
+                        s.focus(window, cx);
+                    });
+                });
+            }
+        } else {
+            if let Some(chat) = self.sessions.get_mut(session_id) {
+                chat.draft = text;
+            }
+        }
         cx.notify();
     }
 
@@ -657,8 +770,21 @@ impl ChatView {
         }
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        // Stop acts on the session on screen only (piece 10 step 4b).
+    /// Stop (piece 10 step 7 rule 4): return the queue to the composer,
+    /// then interrupt the running turn. `window` is the caller's, used
+    /// directly because this runs inside a window update where
+    /// `cx.update_window` on the same window fails silently.
+    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.active.clone() {
+            self.return_queue_to_draft(&session_id, Some(window), cx);
+        }
+        self.interrupt_active(cx);
+    }
+
+    /// The interrupt half of `stop` (piece 10 step 7 rule 6 shares it with
+    /// "Send now"). Stop acts on the session on screen only (piece 10 step
+    /// 4b).
+    fn interrupt_active(&mut self, cx: &mut Context<Self>) {
         let Some(session_id) = self.active.clone() else {
             return;
         };
@@ -687,8 +813,39 @@ impl ChatView {
         }
     }
 
-    fn on_stop(&mut self, _action: &Stop, _window: &mut Window, cx: &mut Context<Self>) {
-        self.stop(cx);
+    /// Piece 10 step 7 rule 6: "Send now" on a queue row — the row moves to
+    /// the front and the running turn is interrupted, so the next idle
+    /// sends it. The rest of the queue stays put; it is NOT returned to the
+    /// composer. The interrupt code is shared with `stop`.
+    fn send_now(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(active) = self.active.clone() else {
+            return;
+        };
+        if let Some(chat) = self.sessions.get_mut(&active) {
+            if let Some(text) = chat.queue.get(index).cloned() {
+                chat.queue.remove(index);
+                chat.queue.insert(0, text);
+            }
+        }
+        self.interrupt_active(cx);
+        cx.notify();
+    }
+
+    /// Piece 10 step 7 rule 7: "x" on a queue row removes it.
+    fn drop_queued(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(active) = self.active.clone() else {
+            return;
+        };
+        if let Some(chat) = self.sessions.get_mut(&active) {
+            if index < chat.queue.len() {
+                chat.queue.remove(index);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_stop(&mut self, _action: &Stop, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop(window, cx);
     }
 
     /// Escape propagated out of the focused input (nothing to dismiss):
@@ -696,10 +853,10 @@ impl ChatView {
     fn on_input_escape(
         &mut self,
         _action: &InputEscape,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.stop(cx);
+        self.stop(window, cx);
     }
 
     /// Answer the approval card at `index` (piece 10 step 3). "Allow once"
@@ -829,6 +986,34 @@ impl ChatView {
                             if !self.active_running() {
                                 self.stop_tick();
                             }
+                            // Piece 10 step 7, rules 2 and 3: the queue lives
+                            // in the window, not the engine. A failed turn
+                            // returns the queue to the composer instead of
+                            // dispatching; otherwise one queued message goes
+                            // out per idle, in order, also for a session that
+                            // is not on screen. A `prompt_id` still set means
+                            // this idle is older than the prompt just sent
+                            // (the server sends one after a resume), so
+                            // nothing dispatches.
+                            let failed = self
+                                .sessions
+                                .get(&session_id)
+                                .is_some_and(|chat| chat.state.last_turn_failed);
+                            if failed {
+                                self.return_queue_to_draft(&session_id, None, cx);
+                            } else if let Some(text) = self
+                                .sessions
+                                .get_mut(&session_id)
+                                .and_then(|chat| {
+                                    if !chat.queue.is_empty() && chat.prompt_id.is_none() {
+                                        Some(chat.queue.remove(0))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            {
+                                self.dispatch_prompt(&session_id, &text, cx);
+                            }
                             // Turn end (piece 10 step 4b): the sidebar list
                             // refreshes, no polling.
                             self.request_list();
@@ -911,6 +1096,13 @@ impl ChatView {
                     chat.started = None;
                 }
                 self.stop_tick();
+                // Piece 10 step 7 rule 5: the server is gone — every queue
+                // returns to its composer (the on-screen one to the textarea,
+                // hidden ones to their drafts). Nothing can dispatch anymore.
+                let queued: Vec<String> = self.sessions.keys().cloned().collect();
+                for session_id in queued {
+                    self.return_queue_to_draft(&session_id, None, cx);
+                }
                 if let Some(active) = self.active.clone() {
                     let ch = {
                         let chat = self.ensure_session(&active);
@@ -1149,6 +1341,12 @@ impl ChatView {
             // the visible turn's tick.
             self.stop_tick();
         }
+        // Piece 10 step 7 rule 5: a failed prompt returns the queue to the
+        // composer — the turn never started, so the queued text is the
+        // user's to keep.
+        if failed {
+            self.return_queue_to_draft(session, None, cx);
+        }
         self.sync(session, ch, cx);
     }
 
@@ -1180,28 +1378,12 @@ impl ChatView {
             if let Some(chat) = self.sessions.get_mut(session) {
                 chat.draft = String::new();
             }
-            if let Some(client) = &self.client {
-                // Piece 10 step 6: the prompt after a successful resume
-                // carries the session's effort; a loaded session never
-                // carries a folder — it runs where its log says.
-                let effort = self
-                    .sessions
-                    .get(session)
-                    .map(|chat| chat.effort.clone());
-                let prompt_id = client.prompt(session, &text, None, effort.as_deref());
-                if let Some(chat) = self.sessions.get_mut(session) {
-                    chat.prompt_id = Some(prompt_id);
-                    chat.prompted = true;
-                }
-                self.pending_requests.insert(
-                    prompt_id,
-                    PendingRequest::Prompt {
-                        session: session.to_string(),
-                    },
-                );
-            }
+            // Piece 10 step 7: the carried prompt goes out through the
+            // shared dispatch. A loaded session never carries a folder (it
+            // runs where its log says), and the prompt carries the session's
+            // effort (piece 10 step 6).
+            self.dispatch_prompt(session, &text, cx);
             self.refresh_row(session);
-            cx.notify();
             return;
         };
         // Resume failed: the draft stays in the textarea and the session
@@ -1604,10 +1786,13 @@ impl Render for ChatView {
                 .id("folder-control")
                 .text_sm()
                 .text_color(tokens.colors.muted_foreground)
-                .on_prepaint(move |_, _, _| {
-                    text_probe
-                        .borrow_mut()
-                        .insert("folder-label".into(), label_probe.to_string());
+                .on_prepaint({
+                    let text_probe = text_probe.clone();
+                    move |_, _, _| {
+                        text_probe
+                            .borrow_mut()
+                            .insert("folder-label".into(), label_probe.to_string());
+                    }
                 })
                 .child(folder_label.clone())
                 .into_any_element()
@@ -1707,7 +1892,7 @@ impl Render for ChatView {
                                     };
                                     view.update(cx, |view, cx| {
                                         if view.active_running() {
-                                            view.stop(cx);
+                                            view.stop(window, cx);
                                         } else {
                                             let text = view.textarea.read(cx).value().to_string();
                                             view.send(&text, window, cx);
@@ -1717,6 +1902,85 @@ impl Render for ChatView {
                             }),
                     ),
             );
+
+        // Piece 10 step 7: the queue card sits above the composer. Messages
+        // typed while the session runs wait here, in order, at most 3 rows
+        // showing; each row carries the queued text, a ghost "Send now" that
+        // jumps it to the front and an "x" that drops it. The card carries
+        // the composer's surfaces so the two read as one stack.
+        let queue_slot: AnyElement = {
+            let queue: Vec<String> = self
+                .active_chat()
+                .map(|chat| chat.queue.iter().take(3).cloned().collect())
+                .unwrap_or_default();
+            if queue.is_empty() {
+                div().into_any_element()
+            } else {
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .rounded(px(10.))
+                    .bg(theme::nn_card())
+                    .border_1()
+                    .border_color(theme::nn_line())
+                    .mb_2()
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert("queue".into(), bounds);
+                        }
+                    });
+                for (index, text) in queue.into_iter().enumerate() {
+                    let weak_send = weak.clone();
+                    let weak_drop = weak.clone();
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(tokens.colors.foreground)
+                                    .child(first_line_preview(&text, 80)),
+                            )
+                            .child(
+                                Button::new(format!("queue-send-now-{index}"))
+                                    .label("Send now")
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                        if let Some(view) = weak_send.upgrade() {
+                                            view.update(cx, |view, cx| {
+                                                view.send_now(index, cx)
+                                            });
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new(format!("queue-drop-{index}"))
+                                    .label("x")
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                        if let Some(view) = weak_drop.upgrade() {
+                                            view.update(cx, |view, cx| {
+                                                view.drop_queued(index, cx)
+                                            });
+                                        }
+                                    }),
+                            ),
+                    );
+                }
+                card.into_any_element()
+            }
+        };
 
         // Piece 10 step 6b: the empty session shows one centred block —
         // the question line and the composer card 20 px below it — at
@@ -1756,6 +2020,7 @@ impl Render for ChatView {
                                     .text_color(theme::nn_ink())
                                     .child("What do you want to do?"),
                             )
+                            .child(queue_slot)
                             .child(div().mt(px(20.)).child(composer_card)),
                     )
                     .into_any_element(),
@@ -1783,6 +2048,7 @@ impl Render for ChatView {
                         .px_4()
                         .pt_1()
                         .pb_2()
+                        .child(queue_slot)
                         .child(composer_card)
                         .into_any_element(),
                 ),
@@ -1821,12 +2087,10 @@ impl Render for ChatView {
                 })
                 .unwrap_or_else(|| "idle".to_string())
         };
-        let elapsed = if self.active_running() {
-            self.active_started()
-                .map(|t| format!(" ({}s)", t.elapsed().as_secs()))
-                .unwrap_or_default()
+        let elapsed_s = if self.active_running() {
+            self.active_started().map(|t| t.elapsed().as_secs())
         } else {
-            String::new()
+            None
         };
         let footer_idle_and_empty = empty_session
             && self.initialized
@@ -1837,15 +2101,67 @@ impl Render for ChatView {
                         && !chat.state.waiting_for_approval()
                         && matches!(chat.state.status, Status::Idle)
                 });
+        // Piece 10 step 7: the footer is built as parts — status and elapsed
+        // seconds, the step count (only while the turn runs), the context
+        // window use (in thousands, amber from 80 %), the cache share, the
+        // token rate and the model — joined by `·`. A part with no value is
+        // left out. The pure builder lives in state.rs; the whole line lands
+        // in the text probe so the layout tests can read it. One line always:
+        // nowrap and clipped at the right edge.
+        let (step, context_tokens, cache_percent, tok_per_s) = self
+            .active_chat()
+            .map(|chat| {
+                (
+                    chat.state.step,
+                    chat.state.context_tokens,
+                    chat.state.cache_percent,
+                    chat.state.tok_per_s,
+                )
+            })
+            .unwrap_or((0, None, None, None));
+        let footer_parts = if empty_session {
+            Vec::new()
+        } else {
+            state::footer_parts(
+                &status_text,
+                elapsed_s,
+                self.active_running(),
+                step,
+                context_tokens,
+                cache_percent,
+                tok_per_s,
+                CONTEXT_WINDOW,
+                MODEL,
+            )
+        };
         let footer = if footer_idle_and_empty {
             None
         } else {
+            let line = if empty_session {
+                status_text.clone()
+            } else {
+                state::footer_text(
+                    &status_text,
+                    elapsed_s,
+                    self.active_running(),
+                    step,
+                    context_tokens,
+                    cache_percent,
+                    tok_per_s,
+                    CONTEXT_WINDOW,
+                    MODEL,
+                )
+            };
+            text_probe.borrow_mut().insert("footer".into(), line);
             let mut footer = div().flex().flex_row()
+                .w_full()
                 .px_4()
                 .pb_2()
                 .gap_2()
                 .flex_shrink_0()
                 .text_sm()
+                .whitespace_nowrap()
+                .overflow_hidden()
                 .text_color(tokens.colors.muted_foreground)
                 .on_prepaint({
                     let probe = probe.clone();
@@ -1856,10 +2172,18 @@ impl Render for ChatView {
             if empty_session {
                 footer = footer.child(status_text);
             } else {
-                footer = footer
-                    .child(format!("{status_text}{elapsed}"))
-                    .child("·")
-                    .child(MODEL);
+                let mut first = true;
+                for part in footer_parts {
+                    if !first {
+                        footer = footer.child("·");
+                    }
+                    first = false;
+                    footer = footer.child(if part.amber {
+                        div().text_color(theme::nn_amber()).child(part.text)
+                    } else {
+                        div().child(part.text)
+                    });
+                }
             }
             Some(footer)
         };

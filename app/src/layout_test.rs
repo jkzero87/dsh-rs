@@ -1572,3 +1572,592 @@ async fn the_folder_comes_from_the_row_and_locks_with_the_first_message(
         "the folder control did not show the session's folder after the lock"
     );
 }
+
+/// A `session.status` notification for the queue layout tests below.
+fn status_notification(session_id: &str, status: &str) -> ServerMsg {
+    ServerMsg::Notification {
+        method: "session.status".into(),
+        params: serde_json::json!({ "sessionId": session_id, "status": status }),
+    }
+}
+
+/// Piece 10 step 7 rule 1: messages typed while the session runs wait in the
+/// queue in order; each idle sends the next one, head first.
+#[gpui_kit::test]
+async fn messages_typed_while_running_wait_in_order_and_go_out_on_idle(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    // The first message goes out (no wire: dispatch marks the session
+    // running); the next two wait in the queue, in order.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.send("first", window, cx);
+            v.send("second", window, cx);
+            v.send("third", window, cx);
+        });
+    })
+    .unwrap();
+
+    let active =
+        cx.update(|app| view.update(app, |v, _| v.active.clone().expect("an active session")));
+    let (running, queue) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.sessions.get(&active).expect("the chat");
+            (chat.running, chat.queue.clone())
+        })
+    });
+    assert!(
+        running,
+        "the first message did not put the session in flight"
+    );
+    assert_eq!(
+        queue,
+        vec!["second".to_string(), "third".to_string()],
+        "the messages typed while running did not wait in order"
+    );
+
+    // First idle: the head of the queue ("second") goes out.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(status_notification(&active, "idle"), cx);
+        })
+    });
+    let (running, queue) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.sessions.get(&active).expect("the chat");
+            (chat.running, chat.queue.clone())
+        })
+    });
+    assert!(
+        running,
+        "the first idle did not send the next queued message"
+    );
+    assert_eq!(
+        queue,
+        vec!["third".to_string()],
+        "the first idle did not send the head of the queue"
+    );
+
+    // Second idle: "third" goes out; the queue empties.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(status_notification(&active, "idle"), cx);
+        })
+    });
+    let queue = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.sessions.get(&active).expect("the chat").queue.clone()
+        })
+    });
+    assert!(
+        queue.is_empty(),
+        "the second idle did not empty the queue: {queue:?}"
+    );
+}
+
+/// Piece 10 step 7 rule 2: an idle older than the prompt just sent (a
+/// `prompt_id` still set) dispatches nothing; the queue keeps waiting.
+#[gpui_kit::test]
+async fn a_stale_idle_never_dispatches_while_a_prompt_is_in_flight(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    let active = cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v.active.clone().expect("an active session");
+            // A prompt is in flight and one message waits for it.
+            let chat = v.sessions.get_mut(&id).expect("the chat");
+            chat.queue.push("waited".to_string());
+            chat.prompt_id = Some(7);
+            chat.running = false;
+            id
+        })
+    });
+
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(status_notification(&active, "idle"), cx);
+        })
+    });
+
+    let queue = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.sessions.get(&active).expect("the chat").queue.clone()
+        })
+    });
+    assert_eq!(
+        queue,
+        vec!["waited".to_string()],
+        "the stale idle dispatched the queue even though a prompt is in flight"
+    );
+}
+
+/// Piece 10 step 7 rules 3 and 6: Stop returns the queue and the half-written
+/// draft to the composer and the next idle sends nothing. This is the method
+/// the Stop button's action invokes, so it also proves the window reaches
+/// `return_queue_to_draft`.
+#[gpui_kit::test]
+async fn stop_puts_the_queue_and_the_draft_back_in_the_composer(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    // A message is in flight, one waits in the queue, and the composer holds
+    // a half-written draft.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.send("in-flight", window, cx);
+            v.send("queued", window, cx);
+            v.textarea
+                .update(cx, |t, cx| t.set_value("half-written", window, cx));
+        });
+    })
+    .unwrap();
+
+    // Stop through the real path the button takes.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.stop(window, cx));
+    })
+    .unwrap();
+
+    let active =
+        cx.update(|app| view.update(app, |v, _| v.active.clone().expect("an active session")));
+    let (queue, draft) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let queue = v.sessions.get(&active).expect("the chat").queue.clone();
+            let draft = v.textarea.update(cx, |t, _| t.value().to_string());
+            (queue, draft)
+        })
+    });
+    assert!(queue.is_empty(), "Stop did not empty the queue: {queue:?}");
+    assert_eq!(
+        draft, "queued\n\nhalf-written",
+        "Stop did not return the queue and the draft to the composer"
+    );
+
+    // The next idle sends nothing: the queue is empty.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(status_notification(&active, "idle"), cx);
+        })
+    });
+    let draft = cx.update(|app| {
+        view.update(app, |v, cx| v.textarea.update(cx, |t, _| t.value().to_string()))
+    });
+    assert_eq!(
+        draft, "queued\n\nhalf-written",
+        "the idle after Stop changed the composer"
+    );
+}
+
+/// Piece 10 step 7 rule 3: a failed turn returns the queue to the composer
+/// instead of dispatching it.
+#[gpui_kit::test]
+async fn a_failed_turn_returns_the_queue_to_the_composer(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    let active = cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v.active.clone().expect("an active session");
+            let chat = v.sessions.get_mut(&id).expect("the chat");
+            chat.queue.push("remember me".to_string());
+            chat.state.last_turn_failed = true;
+            id
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea
+                .update(cx, |t, cx| t.set_value("and this", window, cx));
+        });
+    })
+    .unwrap();
+
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(status_notification(&active, "idle"), cx);
+        })
+    });
+
+    let (queue, draft) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let queue = v.sessions.get(&active).expect("the chat").queue.clone();
+            let draft = v.textarea.update(cx, |t, _| t.value().to_string());
+            (queue, draft)
+        })
+    });
+    assert!(
+        queue.is_empty(),
+        "the failed turn left the queue in place: {queue:?}"
+    );
+    assert_eq!(
+        draft, "remember me\n\nand this",
+        "the failed turn did not return the queue to the composer"
+    );
+}
+
+/// Piece 10 step 7 rule 6: "Send now" on a queue row moves it to the front
+/// (the next one out); the rest of the queue stays put.
+#[gpui_kit::test]
+async fn send_now_moves_a_row_to_the_front_and_keeps_the_rest(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    let active = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            // Put the session in flight so the sends queue.
+            v.on_server_msg(status_notification(&id, "running"), cx);
+            id
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            for text in ["a", "b", "c"] {
+                v.send(text, window, cx);
+            }
+        });
+    })
+    .unwrap();
+
+    let before = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.sessions.get(&active).expect("the chat").queue.clone()
+        })
+    });
+    assert_eq!(
+        before,
+        vec!["a".to_string(), "b".to_string(), "c".to_string()],
+        "the setup did not queue three messages"
+    );
+
+    cx.update(|app| {
+        view.update(app, |v, cx| v.send_now(1, cx));
+    });
+
+    let after = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.sessions.get(&active).expect("the chat").queue.clone()
+        })
+    });
+    assert_eq!(
+        after,
+        vec!["b".to_string(), "a".to_string(), "c".to_string()],
+        "Send now did not move the row to the front and keep the rest"
+    );
+}
+
+/// Piece 10 step 7 rule 7: "x" on a queue row removes only that row.
+#[gpui_kit::test]
+async fn the_x_removes_only_its_row(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    let active = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            v.on_server_msg(status_notification(&id, "running"), cx);
+            id
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            for text in ["a", "b", "c"] {
+                v.send(text, window, cx);
+            }
+        });
+    })
+    .unwrap();
+
+    cx.update(|app| {
+        view.update(app, |v, cx| v.drop_queued(1, cx));
+    });
+
+    let after = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.sessions.get(&active).expect("the chat").queue.clone()
+        })
+    });
+    assert_eq!(
+        after,
+        vec!["a".to_string(), "c".to_string()],
+        "the x removed the wrong row"
+    );
+}
+
+/// Piece 10 step 7 rule 2: a session that is not on screen sends its queue on
+/// its own idle; the session on screen keeps its draft.
+#[gpui_kit::test]
+async fn a_hidden_sessions_queue_goes_out_on_its_own_idle(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            // B appears the way a notification for an unknown session does.
+            v.ensure_session("session-b");
+            let b = v.sessions.get_mut("session-b").expect("session-b");
+            b.running = true;
+            b.queue.push("hidden msg".to_string());
+        });
+    });
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea
+                .update(cx, |t, cx| t.set_value("on-screen draft", window, cx));
+        });
+    })
+    .unwrap();
+
+    // The hidden session's own idle sends its queue.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(status_notification("session-b", "idle"), cx);
+        })
+    });
+
+    let (b_queue, b_running, a_draft) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let b = v.sessions.get("session-b").expect("session-b");
+            let b_queue = b.queue.clone();
+            let b_running = b.running;
+            let a_draft = v.textarea.update(cx, |t, _| t.value().to_string());
+            (b_queue, b_running, a_draft)
+        })
+    });
+    assert!(
+        b_queue.is_empty(),
+        "the hidden session's queue did not go out: {b_queue:?}"
+    );
+    assert!(
+        b_running,
+        "the hidden session did not go running after its idle sent the queue"
+    );
+    assert_eq!(
+        a_draft, "on-screen draft",
+        "the hidden session's idle touched the session on screen"
+    );
+}
+
+/// Piece 10 step 7 rules 1 and 2 over the wire: messages typed while a turn
+/// runs wait in the queue and each idle sends the next one; every message
+/// reaches the server exactly once, in order.
+#[gpui_kit::test]
+async fn queued_messages_go_out_in_order_one_prompt_each(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    // The fake server answers from its own thread; see open_bare_view.
+    cx.executor().allow_parking();
+    let rec = std::env::temp_dir().join(format!(
+        "dsh-rs-queue-{}-order.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&rec);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None);
+
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let capture = probe();
+    let cap = capture.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(WIDTH), px(HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        ChatView::new(window, cx, Some(client), CWD.into(), cap.clone())
+                    });
+                    *s.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    let view = slot.borrow().as_ref().expect("the view was never built").clone();
+
+    // send() waits for initialize.
+    pump_view_until(cx, &view, "the initialize answer", |v| v.initialized);
+
+    // The first message goes out; the next two wait. All three sends happen
+    // before any answer is pumped, so the session is still running when the
+    // second and third are typed.
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            v.send("msg-one", window, cx);
+            v.send("msg-two", window, cx);
+            v.send("msg-three", window, cx);
+        });
+    })
+    .unwrap();
+
+    // Each idle sends the next queued message until the queue empties and the
+    // last turn ends.
+    pump_view_until(cx, &view, "the queue to drain", |v| {
+        v.active_chat()
+            .is_some_and(|c| c.queue.is_empty() && !c.running)
+    });
+
+    let frames = std::fs::read_to_string(&rec).expect("the record file");
+    let pos = |m: &str| {
+        frames
+            .find(m)
+            .unwrap_or_else(|| panic!("no {m} frame reached the server"))
+    };
+    assert_eq!(
+        frames.matches("session/prompt").count(),
+        3,
+        "the three messages did not go out as three prompts: {frames}"
+    );
+    let (one, two, three) = (
+        pos("\"text\":\"msg-one\""),
+        pos("\"text\":\"msg-two\""),
+        pos("\"text\":\"msg-three\""),
+    );
+    assert!(
+        one < two && two < three,
+        "the queued messages did not go out in order: one={one} two={two} three={three}"
+    );
+    for text in ["msg-one", "msg-two", "msg-three"] {
+        assert_eq!(
+            frames.matches(&format!("\"text\":\"{text}\"")).count(),
+            1,
+            "the message {text} went out more than once: {frames}"
+        );
+    }
+
+    leak_client(cx, &view);
+}
+
+/// Piece 10 step 7: a 600x400 window with six messages waiting keeps the
+/// composer, the Send button, the queue card and the footer fully inside the
+/// window, stacked without overlap.
+#[gpui_kit::test]
+async fn six_queued_messages_fit_in_a_600x400_window(cx: &mut TestAppContext) {
+    const W: f32 = 600.;
+    const H: f32 = 400.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    // Put the session in flight (the footer shows while it runs) and queue six
+    // messages; the card shows at most three rows.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            v.on_server_msg(status_notification(&id, "running"), cx);
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            for text in ["q1", "q2", "q3", "q4", "q5", "q6"] {
+                v.send(text, window, cx);
+            }
+        });
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let bounds = capture.borrow();
+    for name in ["composer", "send", "queue", "footer"] {
+        let b = bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"));
+        assert!(
+            b.origin.x >= px(0.)
+                && b.origin.y >= px(0.)
+                && b.origin.x + b.size.width <= px(W)
+                && b.origin.y + b.size.height <= px(H),
+            "`{name}` is outside the {W}x{H} window: {b:?}"
+        );
+    }
+    let composer = bounds.get("composer").cloned().expect("composer");
+    let queue = bounds.get("queue").cloned().expect("queue");
+    let footer = bounds.get("footer").cloned().expect("footer");
+    assert!(
+        queue.origin.y + queue.size.height <= composer.origin.y,
+        "the queue card overlaps the composer: {queue:?} vs {composer:?}"
+    );
+    assert!(
+        composer.origin.y + composer.size.height <= footer.origin.y,
+        "the footer overlaps the composer: {footer:?} vs {composer:?}"
+    );
+}

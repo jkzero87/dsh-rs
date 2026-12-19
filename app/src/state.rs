@@ -11,6 +11,7 @@
 
 use serde_json::Value;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// What one conversation row is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -194,6 +195,24 @@ pub struct ChatState {
     /// approval request id -> Approval item index, to answer a card.
     approvals: HashMap<i64, usize>,
     turn_active: bool,
+
+    /// Piece 10 step 7: the status bar's data. Filled in `apply_event` (and
+    /// `apply_delta` for the tok/s mark), so a session opened from the
+    /// sidebar — whose log folds through the same events — shows them too.
+    /// Total prompt + completion tokens of the last assistant/message.
+    pub context_tokens: Option<u64>,
+    /// Cache-read share of the prompt, in percent, of the last usage.
+    pub cache_percent: Option<u8>,
+    /// The step the current turn is on (from `step/start`; 0 at `turn/start`).
+    pub step: u64,
+    /// True when the last turn ended with reason kind `error`.
+    pub last_turn_failed: bool,
+    /// Output tokens per second of the step that just finished.
+    pub tok_per_s: Option<u32>,
+    /// Instant of the first delta of the current step, for `tok_per_s`.
+    /// `step/start` and a `reset` delta clear it; the first delta of a step
+    /// (any kind, `tool` included) sets it.
+    delta_start: Option<Instant>,
 }
 
 impl ChatState {
@@ -210,6 +229,12 @@ impl ChatState {
             tool_index: HashMap::new(),
             approvals: HashMap::new(),
             turn_active: false,
+            context_tokens: None,
+            cache_percent: None,
+            step: 0,
+            last_turn_failed: false,
+            tok_per_s: None,
+            delta_start: None,
         }
     }
 
@@ -257,6 +282,12 @@ impl ChatState {
     /// the render effect (text to push, rows created, text cleared).
     pub fn apply_delta(&mut self, step: u64, kind: &str, text: &str) -> (Changes, DeltaEffect) {
         let mut ch = Changes::default();
+        // Piece 10 step 7: the first delta of a step marks the output start
+        // for tok/s. Any kind counts (a tool's deltas stream too); a "reset"
+        // restarts the step's output, so it clears the mark instead.
+        if kind != "reset" && self.delta_start.is_none() {
+            self.delta_start = Some(Instant::now());
+        }
         if step != self.partial_step {
             // A delta from a step we never saw start (or a late frame after
             // finalization): treat it as a new step boundary.
@@ -270,6 +301,8 @@ impl ChatState {
                 // text. Rows stay (indices are stable); their text empties.
                 // The step->row mappings stay too, so the retried call's
                 // deltas refill the same rows instead of appending new ones.
+                // The tok/s mark restarts with the next delta (step 7).
+                self.delta_start = None;
                 let mut indices = Vec::new();
                 if let Some(idx) = self.partial_text {
                     self.items[idx].text.clear();
@@ -377,7 +410,13 @@ impl ChatState {
         };
         let data = env.get("data").cloned().unwrap_or(Value::Null);
         match ty {
-            "turn/start" => self.turn_active = true,
+            "turn/start" => {
+                self.turn_active = true;
+                // Step 7: a new turn restarts the step counter and clears the
+                // previous turn's failure flag.
+                self.step = 0;
+                self.last_turn_failed = false;
+            }
             "turn/end" => {
                 self.turn_active = false;
                 // The turn is over: anything still waiting for an answer
@@ -388,6 +427,9 @@ impl ChatState {
                     .and_then(|r| r.get("kind"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                // Step 7: only an `error` reason failed the turn; the footer
+                // returns a failed turn's queue to the composer on this.
+                self.last_turn_failed = kind == "error";
                 // The muted end-of-turn line (Juan 2026-12-18). The wire kinds
                 // come from session_log.rs `turn_end`: dsh's `completed`,
                 // `max-tokens` and `error` (with `error.message`), dsh-rs's
@@ -429,6 +471,10 @@ impl ChatState {
                 self.partial_step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
                 self.partial_reasoning = None;
                 self.partial_text = None;
+                // Step 7: the status bar's step counter follows step/start,
+                // and the new step's output time starts at its first delta.
+                self.step = self.partial_step;
+                self.delta_start = None;
             }
             "user/message" => {
                 // dsh tags every user/message with the producer's
@@ -457,7 +503,12 @@ impl ChatState {
                     );
                 }
             }
-            "assistant/message" => self.finalize_assistant(&data, ch),
+            "assistant/message" => {
+                // Step 7: the status bar's context, cache and tok/s come from
+                // this message's usage (and the step's first-delta mark).
+                self.record_usage(&data);
+                self.finalize_assistant(&data, ch);
+            }
             "tool/call" => {
                 let call_id = data
                     .get("callId")
@@ -550,6 +601,33 @@ impl ChatState {
             // from the `approval/request` JSON-RPC request itself, not from
             // the `approval/asked` event.
             _ => {}
+        }
+    }
+
+    /// Step 7: fold one `assistant/message`'s usage into the status bar. The
+    /// wire shape comes from session_log.rs `usage_of` / dsh-protocol's
+    /// `Usage`: `inputTokens`, `outputTokens`, and `cacheReadTokens` only
+    /// when positive. A message without usage leaves context, cache and
+    /// tok/s at their old values; so does a zero cache-read denominator.
+    fn record_usage(&mut self, data: &Value) {
+        let Some(usage) = data.get("usage").filter(|u| u.is_object()) else {
+            return;
+        };
+        let field = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let input = field("inputTokens");
+        let cache_read = field("cacheReadTokens");
+        let output = field("outputTokens");
+        self.context_tokens = Some(input + cache_read + output);
+        let prompt = input + cache_read;
+        if let Some(percent) = cache_read.saturating_mul(100).checked_div(prompt) {
+            self.cache_percent = Some(percent as u8);
+        }
+        // tok/s needs the step's output mark; a message with no deltas (a
+        // replayed log) has none, so the rate keeps its old value.
+        if let Some(start) = self.delta_start {
+            if let Some(rate) = tok_rate(output, start.elapsed()) {
+                self.tok_per_s = Some(rate);
+            }
         }
     }
 
@@ -943,6 +1021,136 @@ fn first_short_string(args: &Value) -> String {
                 .to_string()
         })
         .unwrap_or_default()
+}
+
+/// Step 7: output tokens per second, rounded to the nearest whole number.
+/// A rate needs a real sample: under 20 tokens or under 200 ms it is `None`,
+/// so a short blip never puts a noisy number in the status bar.
+fn tok_rate(tokens: u64, elapsed: Duration) -> Option<u32> {
+    if tokens < 20 {
+        return None;
+    }
+    let ms = elapsed.as_millis() as u64;
+    if ms < 200 {
+        return None;
+    }
+    let per_mille = tokens.saturating_mul(1000);
+    Some(((per_mille + ms / 2) / ms) as u32)
+}
+
+/// Step 7: one status bar segment. `amber` marks the context part, which the
+/// view paints `nn_amber` from 80 % up; the rest keep the muted footer
+/// colour.
+pub struct FooterPart {
+    pub text: String,
+    pub amber: bool,
+}
+
+/// Step 7: tokens in thousands of 1000 — `42310 -> "42K"`, `131072 -> "131K"`
+/// — and below 1000 the plain number, so a tiny context never reads "0K".
+pub fn thousands(n: u64) -> String {
+    if n < 1000 {
+        format!("{n}")
+    } else {
+        format!("{}K", n / 1000)
+    }
+}
+
+/// Step 7: the status bar footer's parts, in order, joined later with " · ".
+/// A part is left out when it has no value: the step shows only while the
+/// turn runs, and context, cache and tok/s need their usage sample. Pure so
+/// the tests can check it; the view paints the parts and the text probe
+/// stores the joined line.
+#[allow(clippy::too_many_arguments)]
+pub fn footer_parts(
+    status: &str,
+    elapsed_s: Option<u64>,
+    running: bool,
+    step: u64,
+    context_tokens: Option<u64>,
+    cache_percent: Option<u8>,
+    tok_per_s: Option<u32>,
+    context_window: u64,
+    model: &str,
+) -> Vec<FooterPart> {
+    let mut parts = Vec::new();
+    let mut status_text = status.to_string();
+    if let Some(seconds) = elapsed_s {
+        status_text.push_str(&format!(" ({seconds}s)"));
+    }
+    parts.push(FooterPart {
+        text: status_text,
+        amber: false,
+    });
+    if running {
+        parts.push(FooterPart {
+            text: format!("step {step}"),
+            amber: false,
+        });
+    }
+    if let Some(context_tokens) = context_tokens {
+        let percent = context_tokens
+            .saturating_mul(100)
+            .checked_div(context_window)
+            .unwrap_or(0);
+        parts.push(FooterPart {
+            text: format!(
+                "{} / {} ({}%)",
+                thousands(context_tokens),
+                thousands(context_window),
+                percent
+            ),
+            amber: percent >= 80,
+        });
+    }
+    if let Some(cache_percent) = cache_percent {
+        parts.push(FooterPart {
+            text: format!("cache {cache_percent}%"),
+            amber: false,
+        });
+    }
+    if let Some(tok_per_s) = tok_per_s {
+        parts.push(FooterPart {
+            text: format!("{tok_per_s} tok/s"),
+            amber: false,
+        });
+    }
+    parts.push(FooterPart {
+        text: model.to_string(),
+        amber: false,
+    });
+    parts
+}
+
+/// Step 7: the footer's whole line — the parts joined with " · " — the text
+/// the view stores in the text probe.
+#[allow(clippy::too_many_arguments)]
+pub fn footer_text(
+    status: &str,
+    elapsed_s: Option<u64>,
+    running: bool,
+    step: u64,
+    context_tokens: Option<u64>,
+    cache_percent: Option<u8>,
+    tok_per_s: Option<u32>,
+    context_window: u64,
+    model: &str,
+) -> String {
+    footer_parts(
+        status,
+        elapsed_s,
+        running,
+        step,
+        context_tokens,
+        cache_percent,
+        tok_per_s,
+        context_window,
+        model,
+    )
+    .iter()
+    .map(|part| part.text.as_str())
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 #[cfg(test)]
@@ -1843,5 +2051,150 @@ mod tests {
         assert_eq!(escape_display("\u{200f}"), "\\u{200f}");
         assert_eq!(escape_display("\u{2066}x\u{2069}"), "\\u{2066}x\\u{2069}");
         assert_eq!(escape_display("plain text"), "plain text");
+    }
+
+    // ---- Piece 10 step 7: the status bar's state ----
+
+    fn assistant_message_with_usage(usage: Value) -> AppMsg {
+        AppMsg::Event(env(
+            "assistant/message",
+            json!({
+                "turn": 1,
+                "step": 1,
+                "message": { "role": "assistant", "content": [
+                    { "type": "text", "text": "hi" }
+                ] },
+                "usage": usage
+            }),
+        ))
+    }
+
+    #[test]
+    fn usage_fills_context_and_cache() {
+        let mut st = ChatState::new("");
+        st.apply(assistant_message_with_usage(json!({
+            "inputTokens": 100,
+            "cacheReadTokens": 300,
+            "outputTokens": 50
+        })));
+        // context = input + cache-read + output = 100 + 300 + 50 = 450.
+        assert_eq!(st.context_tokens, Some(450));
+        // cache = cache-read / (input + cache-read) = 300 / 400 = 75 %.
+        assert_eq!(st.cache_percent, Some(75));
+    }
+
+    #[test]
+    fn a_message_without_usage_keeps_them() {
+        let mut st = ChatState::new("");
+        st.context_tokens = Some(450);
+        st.cache_percent = Some(75);
+        st.tok_per_s = Some(180);
+        // Same message with the `usage` object left out entirely.
+        st.apply(AppMsg::Event(env(
+            "assistant/message",
+            json!({
+                "turn": 1,
+                "step": 1,
+                "message": { "role": "assistant", "content": [
+                    { "type": "text", "text": "hi" }
+                ] }
+            }),
+        )));
+        assert_eq!(st.context_tokens, Some(450));
+        assert_eq!(st.cache_percent, Some(75));
+        assert_eq!(st.tok_per_s, Some(180));
+    }
+
+    #[test]
+    fn step_and_last_turn_failed_follow_the_events() {
+        let mut st = ChatState::new("");
+        // A fresh turn restarts the step counter and clears the failure flag.
+        st.step = 9;
+        st.last_turn_failed = true;
+        st.apply(AppMsg::Event(env("turn/start", json!({ "turn": 2 }))));
+        assert_eq!(st.step, 0);
+        assert!(!st.last_turn_failed);
+        // step/start moves the counter.
+        st.apply(AppMsg::Event(env(
+            "step/start",
+            json!({ "turn": 2, "step": 3 }),
+        )));
+        assert_eq!(st.step, 3);
+        // An `error` reason failed the turn.
+        st.apply(AppMsg::Event(env(
+            "turn/end",
+            json!({ "turn": 2, "reason": { "kind": "error" } }),
+        )));
+        assert!(st.last_turn_failed);
+        // A new turn clears the failure again.
+        st.apply(AppMsg::Event(env("turn/start", json!({ "turn": 3 }))));
+        assert!(!st.last_turn_failed);
+        // A completed turn ends with no failure.
+        st.apply(AppMsg::Event(env(
+            "turn/end",
+            json!({ "turn": 3, "reason": { "kind": "completed" } }),
+        )));
+        assert!(!st.last_turn_failed);
+    }
+
+    #[test]
+    fn tok_rate_limits() {
+        use std::time::Duration;
+        // Under 20 tokens: no rate, however long it ran.
+        assert_eq!(tok_rate(19, Duration::from_secs(10)), None);
+        // Under 200 ms: no rate, however many tokens.
+        assert_eq!(tok_rate(500, Duration::from_millis(199)), None);
+        // A real sample: 200 tokens in 1000 ms = 200 tok/s.
+        assert_eq!(tok_rate(200, Duration::from_millis(1000)), Some(200));
+        // Rounded to the nearest whole number: 100 tokens in 300 ms ≈ 333.
+        assert_eq!(tok_rate(100, Duration::from_millis(300)), Some(333));
+    }
+
+    #[test]
+    fn footer_text_with_all_parts_and_none() {
+        // Every part present: status + elapsed, step (running), context,
+        // cache, tok/s and the model, joined with " · ".
+        assert_eq!(
+            footer_text(
+                "running",
+                Some(12),
+                true,
+                7,
+                Some(42_310),
+                Some(96),
+                Some(182),
+                131_072,
+                "qwen4-35b-a3b-nvfp4"
+            ),
+            "running (12s) · step 7 · 42K / 131K (32%) · cache 96% · 182 tok/s · qwen4-35b-a3b-nvfp4"
+        );
+        // Nothing but status and model: not running (no elapsed, no step) and
+        // no usage sample.
+        assert_eq!(
+            footer_text(
+                "idle",
+                None,
+                false,
+                0,
+                None,
+                None,
+                None,
+                131_072,
+                "qwen4-35b-a3b-nvfp4"
+            ),
+            "idle · qwen4-35b-a3b-nvfp4"
+        );
+        // The context part turns amber from 80 % up.
+        let context_part = |tokens: u64| {
+            footer_parts("idle", None, false, 0, Some(tokens), None, None, 131_072, "m")
+                .into_iter()
+                .find(|part| part.text.contains('/'))
+                .unwrap()
+        };
+        assert!(context_part(110_000).amber); // 83 %
+        assert!(!context_part(42_310).amber); // 32 %
+        // Below 1000 tokens the plain number, never "0K".
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1000), "1K");
     }
 }

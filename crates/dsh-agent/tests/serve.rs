@@ -1840,7 +1840,12 @@ fn an_interrupt_during_the_model_call_drops_the_socket_and_ends_the_turn() {
             .any(|f| f["id"] == json!(3) && f["result"] == json!({})),
         "session/interrupt answers {{}}: {frames:?}"
     );
-    // The socket was dropped: the server saw the client close it.
+    // The socket was dropped: the server sees the client's close only in its
+    // 20 ms read loop, so wait (bounded) for the flag instead of asserting at once.
+    let drop_deadline = Instant::now() + Duration::from_secs(5);
+    while !server.client_dropped.load(Ordering::SeqCst) && Instant::now() < drop_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         server.client_dropped.load(Ordering::SeqCst),
         "the interrupt dropped the model connection"

@@ -2439,3 +2439,61 @@ gated test passed every run; a different pre-existing race surfaced —
 `an_interrupt_during_the_model_call_drops_the_socket_and_ends_the_turn`
 (30/100 failed, panic "the interrupt dropped the model connection" at
 serve.rs:1844); reported, not fixed.
+
+## Piece 10 step 7 — queue and status bar (2026-12-19)
+
+Typing the next message while the agent works, and a status line that says
+what the current turn is doing. Both live in the client; the serve wire from
+piece 8c did not change.
+
+### The queue (app/src/main.rs)
+
+Each session carries a `queue: Vec<String>`. `send` dispatches only when the
+session is idle; while a turn is in flight every message waits its turn. The
+rules, each pinned by a layout test in app/src/layout_test.rs:
+
+1. Messages typed while running wait in order; every `session.status idle`
+   sends the next one, head first.
+2. An idle older than the prompt just sent (a `prompt_id` still set) sends
+   nothing; the queue keeps waiting.
+3. A failed turn returns the queue to the composer instead of dispatching it.
+4. Stop returns the queue and the half-written draft to the composer, and the
+   next idle sends nothing.
+5. A session that is not on screen sends its queue on its own idle; the
+   session on screen keeps its draft.
+6. Over the wire, each message reaches the server exactly once and in order
+   (a fake server records every frame).
+7. The queue card shows at most three rows; "Send now" moves a row to the
+   front and "x" removes only that row.
+
+A 600x400 window with six messages waiting keeps the composer, the Send
+button, the queue card and the footer fully inside the window, stacked with
+no overlap.
+
+### The status bar (app/src/state.rs)
+
+`footer_parts` and `footer_text` are pure functions over the chat state: the
+step number, the context fill (`context / window (p%)`), tokens and tok/s.
+The footer is hidden when the session is empty and idle, and becomes a
+status-only line when it is empty and connecting, stopped or errored.
+
+### The racy interrupt test, fixed
+
+`an_interrupt_during_the_model_call_drops_the_socket_and_ends_the_turn`
+asserted `client_dropped` right after the interrupt answer. The server only
+sees the client's close in its 20 ms read loop, so the flag could still be
+false; under CPU load it failed 30/100 (see "Tests fast and stable" above).
+The fix waits, bounded at 5 s, for the flag instead of asserting at once.
+Stress under load (`tools/stress.sh dsh-agent serve 100 <name>`): 100/100.
+
+### Battery
+
+- app `cargo test --release`: 66 passed / 0 failed (9 new layout tests;
+  state::tests 29).
+- workspace `cargo test --release --workspace`: 244 passed / 3 ignored /
+  0 failed.
+- clippy `--release --all-targets -- -D warnings` clean in app and workspace.
+  The only edit it forced was two `checked_div` calls in state.rs (usage and
+  footer percentages); behavior unchanged.
+- `cargo build --release` clean.
+- Live window check: not run here; Juan checks it live.
