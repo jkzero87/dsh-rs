@@ -1,0 +1,740 @@
+//! dsh-app: a thin GPUI chat client for `dsh-rs serve` (piece 10 step 2).
+//!
+//! One window: a virtualized transcript (markdown with code highlighting,
+//! collapsed reasoning rows, tool-call lines), a streaming input box, and a
+//! Send/Stop button. The server is a subprocess speaking NDJSON JSON-RPC on
+//! stdio (see `client.rs`); events are folded into items by `state.rs`.
+
+// The kit re-exports gpui under its own name; examples alias it so the
+// component docs' `use gpui::...` paths keep working.
+extern crate gpui_kit as gpui;
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use gpui::*;
+use gpui_kit::assets::Assets;
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Escape as InputEscape, InputEvent, Textarea, TextareaState};
+use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::{ActiveTheme, Theme, ThemeMode};
+use serde_json::Value;
+
+mod client;
+mod state;
+
+use client::{Client, ClientOpts, ServerMsg};
+use state::{AppMsg, ChatState, Changes, DeltaEffect, ItemKind, Status};
+
+actions!(chat, [Stop]);
+
+/// Context for app-level key bindings (Escape -> Stop when the input is not
+/// focused; the input's own "Input" context handles Escape while focused and
+/// propagates it here when there is nothing to dismiss).
+const CHAT_CONTEXT: &str = "Chat";
+
+/// Event pump polling interval. Deltas arrive in bursts; 16ms keeps typing
+/// latency imperceptible without waking the main thread more than a frame.
+const POLL_INTERVAL: Duration = Duration::from_millis(16);
+const TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+const PROVIDER: &str = "basalt-local";
+const MODEL: &str = "qwen4-35b-a3b-nvfp4";
+const MAX_TOKENS: u64 = 16384;
+
+struct ChatView {
+    state: ChatState,
+    client: Client,
+    /// Session cwd, shown in the footer (folder basename).
+    cwd: String,
+    scroller: Entity<MessageScrollerState>,
+    textarea: Entity<TextareaState>,
+    /// Markdown state per assistant-text item, keyed by item index
+    /// (items are append-only, so indices stay stable).
+    text_states: HashMap<usize, Entity<TextViewState>>,
+    /// True between sending a prompt and the server's `idle` status.
+    running: bool,
+    initialized: bool,
+    /// When the current turn started (for the footer's elapsed seconds).
+    started: Option<Instant>,
+    init_id: i64,
+    prompt_id: Option<i64>,
+}
+
+impl ChatView {
+    fn new(window: &mut Window, cx: &mut Context<Self>, client: Client, cwd: String) -> Self {
+        let init_id = client.init_id();
+        let scroller =
+            cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
+        let textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Ask something…  (Enter sends, Shift+Enter newline)")
+                .submit_on_enter(true)
+                .auto_grow(1, 8)
+        });
+
+        let mut view = Self {
+            state: ChatState::new(),
+            client,
+            cwd,
+            scroller,
+            textarea: textarea.clone(),
+            text_states: HashMap::new(),
+            running: false,
+            initialized: false,
+            started: None,
+            init_id,
+            prompt_id: None,
+        };
+
+        // Input events: Enter sends (submit_on_enter means a plain Enter
+        // emits PressEnter without inserting a newline; Shift+Enter inserts
+        // one and emits with shift: true), any change re-renders the button.
+        cx.subscribe_in(&textarea, window, {
+            let textarea = textarea.clone();
+            move |this: &mut ChatView, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { shift, .. } if !shift => {
+                    let text = textarea.read(cx).value().to_string();
+                    this.send(&text, window, cx);
+                }
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }
+        })
+        .detach();
+
+        // Event pump: the client's threads own the server pipes; this task
+        // drains their channel into the state on the main thread. A std mpsc
+        // Receiver is Send + 'static, so the task owns it; when the view is
+        // gone (window closed) the update fails and the task ends.
+        let rx = view.client.events();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            loop {
+                while let Ok(msg) = rx.try_recv() {
+                    if this.update(cx, |view, cx| view.on_server_msg(msg, cx)).is_err() {
+                        return;
+                    }
+                }
+                cx.background_executor().timer(POLL_INTERVAL).await;
+            }
+        })
+        .detach();
+
+        // 1 Hz tick while a turn runs: refreshes the footer's elapsed seconds.
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor().timer(TICK_INTERVAL).await;
+                let alive = this.update(cx, |view, cx| {
+                    if view.running && view.started.is_some() {
+                        cx.notify();
+                    }
+                    true
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+
+        // Start with the keyboard in the input.
+        view.textarea.update(cx, |s, cx| s.focus(window, cx));
+        view
+    }
+
+    fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.trim().to_string();
+        if text.is_empty() || self.running || !self.initialized {
+            return;
+        }
+        self.textarea.update(cx, |s, cx| {
+            s.clean(window, cx);
+            s.focus(window, cx);
+        });
+        self.running = true;
+        if self.started.is_none() {
+            self.started = Some(Instant::now());
+        }
+        self.prompt_id = Some(self.client.prompt(&text));
+        cx.notify();
+    }
+
+    fn stop(&mut self, _cx: &mut Context<Self>) {
+        if self.running {
+            self.client.interrupt();
+            // The server ends the turn with an interrupted assistant message
+            // and an `idle` status; the UI follows those.
+        }
+    }
+
+    fn on_stop(&mut self, _action: &Stop, _window: &mut Window, cx: &mut Context<Self>) {
+        self.stop(cx);
+    }
+
+    /// Escape propagated out of the focused input (nothing to dismiss):
+    /// stop the running turn.
+    fn on_input_escape(
+        &mut self,
+        _action: &InputEscape,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop(cx);
+    }
+
+    fn on_server_msg(&mut self, msg: ServerMsg, cx: &mut Context<Self>) {
+        match msg {
+            ServerMsg::Response { id, result, error } => {
+                if id == self.init_id {
+                    self.initialized = error.is_none();
+                    let ch = match error {
+                        Some(e) => self.state.apply(AppMsg::Init(Err(e))),
+                        None => {
+                            self.state.apply(AppMsg::Init(Ok(result.unwrap_or_default())))
+                        }
+                    };
+                    self.sync(ch, cx);
+                } else if Some(id) == self.prompt_id {
+                    self.prompt_id = None;
+                    match error {
+                        Some(e) => {
+                            self.running = false;
+                            self.started = None;
+                            let ch = self.state.apply(AppMsg::PromptAck(Err(e)));
+                            self.sync(ch, cx);
+                        }
+                        None => {
+                            let ch = self.state.apply(AppMsg::PromptAck(Ok(
+                                result.unwrap_or_default(),
+                            )));
+                            self.sync(ch, cx);
+                        }
+                    }
+                }
+                // Other ids (interrupt acks) need no handling.
+            }
+            ServerMsg::Notification { method, params } => match method.as_str() {
+                "session.status" => {
+                    let status = params
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    match status.as_str() {
+                        "running" => {
+                            self.running = true;
+                            if self.started.is_none() {
+                                self.started = Some(Instant::now());
+                            }
+                        }
+                        "idle" => {
+                            self.running = false;
+                            self.started = None;
+                        }
+                        _ => {}
+                    }
+                    let ch = self.state.apply(AppMsg::Status(status));
+                    self.sync(ch, cx);
+                }
+                "session.event" => {
+                    if let Some(env) = params.get("event") {
+                        let ch = self.state.apply(AppMsg::Event(env.clone()));
+                        self.sync(ch, cx);
+                    }
+                }
+                "session.delta" => {
+                    let step = params.get("step").and_then(Value::as_u64).unwrap_or(0);
+                    let kind = params
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let text = params
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let (ch, effect) = self.state.apply_delta(step, &kind, &text);
+                    self.sync_delta(ch, effect, cx);
+                }
+                _ => {}
+            },
+            ServerMsg::Died { reason } => {
+                self.state.stderr_tail = self.client.stderr_tail();
+                self.running = false;
+                self.started = None;
+                let ch = self.state.apply(AppMsg::Died { reason });
+                self.sync(ch, cx);
+            }
+        }
+    }
+
+    /// Fold non-delta changes into the entities.
+    fn sync(&mut self, ch: Changes, cx: &mut Context<Self>) {
+        self.sync_appended(ch.appended, cx);
+        for idx in ch.finalized {
+            if let Some(ts) = self.text_states.get(&idx).cloned() {
+                let text = self.state.items[idx].text.clone();
+                ts.update(cx, |s, cx| s.set_text(&text, cx));
+            }
+        }
+        for idx in ch.cleared {
+            if let Some(ts) = self.text_states.get(&idx).cloned() {
+                ts.update(cx, |s, cx| s.set_text("", cx));
+            }
+        }
+        // tools_changed / status / error: the notify below redraws them.
+        cx.notify();
+    }
+
+    /// Fold a delta's changes: append new rows, push streamed text, and
+    /// re-measure the rows whose height just grew (the GPUI list does not
+    /// re-measure changed heights on its own).
+    fn sync_delta(&mut self, ch: Changes, effect: DeltaEffect, cx: &mut Context<Self>) {
+        self.sync_appended(ch.appended, cx);
+        match effect {
+            DeltaEffect::Text {
+                index,
+                text,
+                created,
+            } => {
+                if !created {
+                    // The state was created with the first delta's text
+                    // already in it; later deltas push.
+                    if let Some(ts) = self.text_states.get(&index).cloned() {
+                        let text = text.clone();
+                        ts.update(cx, |s, cx| s.push_str(&text, cx));
+                    }
+                }
+                self.remeasure(index, cx);
+            }
+            DeltaEffect::Reasoning { index } => {
+                self.remeasure(index, cx);
+            }
+            DeltaEffect::Reset { indices } => {
+                for idx in indices {
+                    if let Some(ts) = self.text_states.get(&idx).cloned() {
+                        ts.update(cx, |s, cx| s.set_text("", cx));
+                    }
+                    self.remeasure(idx, cx);
+                }
+            }
+            DeltaEffect::Ignored => {}
+        }
+        cx.notify();
+    }
+
+    fn sync_appended(&mut self, count: usize, cx: &mut Context<Self>) {
+        if count == 0 {
+            return;
+        }
+        // Create markdown states for new assistant-text rows before the
+        // list renders them.
+        for idx in (self.state.items.len() - count)..self.state.items.len() {
+            if self.state.items[idx].kind == ItemKind::AssistantText
+                && !self.text_states.contains_key(&idx)
+            {
+                let text = self.state.items[idx].text.clone();
+                let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
+                self.text_states.insert(idx, ts);
+            }
+        }
+        self.scroller.update(cx, |s, cx| s.append(count, cx));
+    }
+
+    fn remeasure(&self, index: usize, cx: &mut Context<Self>) {
+        self.scroller.update(cx, |s, cx| {
+            s.remeasure_items(index..index + 1, cx);
+        });
+    }
+
+    fn toggle_reasoning(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.state.toggle_reasoning(index);
+        cx.notify();
+    }
+}
+
+impl Render for ChatView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = cx.theme().semantic_tokens();
+        let weak = cx.entity().downgrade();
+
+        let conversation = MessageScroller::new(
+            "conversation",
+            self.scroller.clone(),
+            {
+                let weak = weak.clone();
+                move |index: usize, _window: &mut Window, cx: &mut App| {
+                    // read_with ends the entity borrow before the element
+                    // tree escapes; rows clone what they need (Item, the
+                    // markdown entity) so nothing borrows across the call.
+                    let Some(entity) = weak.upgrade() else {
+                        return div().into_any_element();
+                    };
+                    entity
+                        .read_with(cx, |view, cx| {
+                            view.render_item(index, &weak, cx).into_any_element()
+                        })
+                }
+            },
+        )
+        .flex_1();
+
+        let error_banner = self.state.error.as_ref().map(|err| {
+            let mut banner_bg = tokens.colors.destructive;
+            banner_bg.a = 0.12;
+            let tail: Vec<String> = self
+                .state
+                .stderr_tail
+                .iter()
+                .rev()
+                .take(5)
+                .cloned()
+                .rev()
+                .collect();
+            div().flex_col()
+                .mx_4()
+                .mb_1()
+                .p_3()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(tokens.colors.destructive)
+                .bg(banner_bg)
+                .child(
+                    div()
+                        .text_color(tokens.colors.destructive_foreground)
+                        .child(format!("Server stopped: {err}")),
+                )
+                .children(tail.into_iter().map(|line| {
+                    div()
+                        .text_sm()
+                        .text_color(tokens.colors.muted)
+                        .child(line)
+                }))
+        });
+
+        let send_disabled =
+            !self.running && (!self.initialized || self.state.error.is_some());
+        let send_button = if self.running {
+            Button::new("send")
+                .label("Stop")
+                .danger()
+        } else {
+            Button::new("send")
+                .label("Send")
+                .primary()
+        };
+
+        let input_row = div().flex_row()
+            .gap_2()
+            .px_4()
+            .pt_1()
+            .pb_2()
+            .items_end()
+            .w_full()
+            .child(
+                div()
+                    .flex_1()
+                    .child(Textarea::new(&self.textarea)),
+            )
+            .child(
+                send_button
+                    .disabled(send_disabled)
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                            let Some(view) = weak.upgrade() else {
+                                return;
+                            };
+                            view.update(cx, |view, cx| {
+                                if view.running {
+                                    view.stop(cx);
+                                } else {
+                                    let text = view.textarea.read(cx).value().to_string();
+                                    view.send(&text, window, cx);
+                                }
+                            });
+                        }
+                    }),
+            );
+
+        let folder = std::path::Path::new(&self.cwd)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".into());
+        let status_text = if !self.initialized && self.state.error.is_none() {
+            "connecting…".to_string()
+        } else if self.state.error.is_some() {
+            "server stopped".to_string()
+        } else {
+            match self.state.status {
+                Status::Compacting => "compacting".to_string(),
+                Status::Running => "running".to_string(),
+                Status::Idle => "idle".to_string(),
+            }
+        };
+        let elapsed = if self.running {
+            self.started
+                .map(|t| format!(" ({}s)", t.elapsed().as_secs()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let footer = div().flex_row()
+            .px_4()
+            .pb_2()
+            .gap_2()
+            .text_sm()
+            .text_color(tokens.colors.muted)
+            .child(folder)
+            .child("·")
+            .child(format!("{status_text}{elapsed}"))
+            .child("·")
+            .child(MODEL);
+
+        let mut root = div()
+            .key_context(CHAT_CONTEXT)
+            .on_action(cx.listener(Self::on_stop))
+            .on_action(cx.listener(Self::on_input_escape))
+            .size_full()
+            .bg(tokens.colors.background)
+            .text_color(tokens.colors.foreground)
+            .flex_col()
+            .child(conversation);
+        if let Some(banner) = error_banner {
+            root = root.child(banner);
+        }
+        root.child(input_row).child(footer)
+    }
+}
+
+impl ChatView {
+    fn render_item(
+        &self,
+        index: usize,
+        weak: &WeakEntity<ChatView>,
+        cx: &App,
+    ) -> impl IntoElement {
+        let Some(item) = self.state.items.get(index) else {
+            return div();
+        };
+        let tokens = cx.theme().semantic_tokens();
+        match item.kind {
+            ItemKind::User => div()
+                .w_full()
+                .px_4()
+                .py_1()
+                .child(
+                    div()
+                        .ml_auto()
+                        .max_w(px(620.))
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(tokens.colors.accent)
+                        .child(div().text_sm().child(item.text.clone())),
+                ),
+            ItemKind::Reasoning => {
+                let preview = first_line_preview(&item.text, 90);
+                let marker = if item.open { "▾" } else { "▸" };
+                let header = Button::new(format!("reasoning-{index}"))
+                    .label(format!("{marker} reasoning · {preview}"))
+                    .ghost()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |v, cx| {
+                                    v.toggle_reasoning(index, cx);
+                                });
+                            }
+                        }
+                    });
+                if item.open {
+                    div()
+                        .child(header)
+                        .child(
+                            div()
+                                .px_6()
+                                .pb_2()
+                                .text_sm()
+                                .text_color(tokens.colors.muted)
+                                .child(item.text.clone()),
+                        )
+                } else {
+                    div().child(header)
+                }
+            }
+            ItemKind::AssistantText => div()
+                .w_full()
+                .px_4()
+                .py_1()
+                .child(
+                    self.text_states
+                        .get(&index)
+                        .map(|ts| TextView::new(ts).selectable(true).stream_fade(true).into_any_element())
+                        .unwrap_or_else(|| div().into_any_element()),
+                ),
+            ItemKind::ToolCall => {
+                let Some(tool) = &item.tool else {
+                    return div();
+                };
+                let (marker, color) = match tool.status {
+                    state::ToolStatus::Running => ("⋯", tokens.colors.muted),
+                    state::ToolStatus::Ok => ("✓", tokens.colors.muted),
+                    state::ToolStatus::Error => ("✗", tokens.colors.destructive),
+                };
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_1()
+                    .text_sm()
+                    .child(
+                        div()
+                            .text_color(color)
+                            .child(format!("{marker} {} {}", tool.name, tool.args)),
+                    )
+            }
+            ItemKind::Notice => div()
+                .w_full()
+                .px_4()
+                .py_1()
+                .text_sm()
+                .text_color(tokens.colors.muted)
+                .child(item.text.clone()),
+        }
+    }
+}
+
+/// First non-empty line of `text`, truncated for the collapsed row.
+fn first_line_preview(text: &str, max_chars: usize) -> String {
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut out: String = line.trim().chars().take(max_chars).collect();
+    if line.trim().chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+struct Args {
+    cwd: String,
+    server: Option<String>,
+    effort: String,
+}
+
+fn parse_args() -> Args {
+    let mut cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".into());
+    let mut server = None;
+    let mut effort = "low".to_string();
+    let mut argv = std::env::args().skip(1);
+    while let Some(arg) = argv.next() {
+        match arg.as_str() {
+            "--cwd" => {
+                if let Some(v) = argv.next() {
+                    cwd = resolve_cwd(&v);
+                }
+            }
+            "--server" => {
+                if let Some(v) = argv.next() {
+                    server = Some(v);
+                }
+            }
+            "--effort" => {
+                if let Some(v) = argv.next() {
+                    effort = v;
+                }
+            }
+            other => eprintln!("dsh-app: ignoring unknown argument {other}"),
+        }
+    }
+    Args {
+        cwd,
+        server,
+        effort,
+    }
+}
+
+/// Absolute-ize a --cwd argument against the current directory.
+fn resolve_cwd(value: &str) -> String {
+    let path = std::path::Path::new(value);
+    if path.is_absolute() {
+        value.to_string()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Where to find the server binary: explicit path, else walk up from the
+/// executable's directory for target/release/dsh-rs, then target/debug/dsh-rs
+/// (the app lives in app/, the server in the repo root's target/), else PATH.
+fn resolve_server(explicit: Option<String>) -> String {
+    if let Some(p) = explicit {
+        return p;
+    }
+    let mut dir: std::path::PathBuf = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    loop {
+        for sub in ["release", "debug"] {
+            let candidate = dir.join("target").join(sub).join("dsh-rs");
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    "dsh-rs".to_string()
+}
+
+fn main() {
+    let args = parse_args();
+    let server_path = resolve_server(args.server);
+    let opts = ClientOpts {
+        cwd: args.cwd.clone(),
+        provider: PROVIDER.to_string(),
+        model: MODEL.to_string(),
+        reasoning_effort: args.effort.clone(),
+        max_tokens: MAX_TOKENS,
+    };
+    let client = match Client::spawn(&server_path, &opts) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("dsh-app: cannot start {server_path}: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    gpui_kit::application()
+        .with_assets(Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            cx.bind_keys([KeyBinding::new("escape", Stop, Some(CHAT_CONTEXT))]);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::centered(
+                        None,
+                        size(px(960.), px(700.)),
+                        cx,
+                    )),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| ChatView::new(window, cx, client, args.cwd.clone()))
+                },
+            )
+            .detach_and_log_err(cx);
+        });
+}

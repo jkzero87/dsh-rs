@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# The desktop app (piece 10) is its own workspace: it pins Rust 1.100.0 and
+# gpui-kit =1.0.0 from crates.io, which must not leak into this workspace's
+# dependency graph or lockfile.
+exclude = ["app"]
 
 # Release profile tuning for shipped size (dsh-rs piece 3b).
 #

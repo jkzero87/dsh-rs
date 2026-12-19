@@ -1,0 +1,808 @@
+//! Maps `dsh-rs serve` NDJSON frames onto conversation items.
+//!
+//! Pure data: no GPUI, no I/O. The UI feeds [`AppMsg`]s (the client's event
+//! pump produces them), then reads [`ChatState::items`] for rendering and
+//! applies [`Changes`]/[`DeltaEffect`] to sync its entities.
+//!
+//! The same final items come out whether the server streamed `session.delta`
+//! frames during generation or not: deltas append to per-step partial rows
+//! that `assistant/message` finalizes in place (or replaces with fresh rows
+//! when no partial existed). Tests below check both paths converge.
+
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// What one conversation row is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ItemKind {
+    User,
+    Reasoning,
+    AssistantText,
+    ToolCall,
+    Notice,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToolStatus {
+    Running,
+    Ok,
+    Error,
+}
+
+/// Footer status. The wire `session.status` only carries `running` and
+/// `idle`; `Compacting` is derived from the `compaction/start` and
+/// `compaction/end` events, which bracket a compaction inside a running turn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Idle,
+    Running,
+    Compacting,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolInfo {
+    pub name: String,
+    /// Compact one-line rendering of the tool's JSON arguments.
+    pub args: String,
+    pub status: ToolStatus,
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub kind: ItemKind,
+    pub text: String,
+    pub tool: Option<ToolInfo>,
+    /// Reasoning rows start collapsed; the UI flips this on click.
+    pub open: bool,
+}
+
+/// What [`ChatState::apply`] / [`ChatState::apply_delta`] changed, so the UI
+/// can sync its entities (markdown states, scroller, footer) without
+/// re-deriving anything.
+#[derive(Default, Debug)]
+pub struct Changes {
+    /// Items appended at the end of `items`, in order.
+    pub appended: usize,
+    /// Rows whose text was finalized in place (`assistant/message` after
+    /// streaming): the UI sets the markdown state to `Item::text`.
+    pub finalized: Vec<usize>,
+    /// Rows whose text was cleared in place (a `reset` delta).
+    pub cleared: Vec<usize>,
+    /// Rows whose tool status changed (running -> ok/error).
+    pub tools_changed: Vec<usize>,
+    pub status_changed: bool,
+    pub error_changed: bool,
+}
+
+/// Effect of one `session.delta` frame on the item list.
+#[derive(Debug)]
+pub enum DeltaEffect {
+    /// The assistant-text row grew: push `text` into its markdown state.
+    /// `created` means the row itself is new (the UI creates the state from
+    /// `Item::text`, which already holds this delta).
+    Text {
+        index: usize,
+        text: String,
+        created: bool,
+    },
+    /// The reasoning row grew; its text already lives in `Item::text`
+    /// (reasoning renders as plain text, no markdown state).
+    Reasoning { index: usize },
+    /// A `reset` delta cleared the partial text of this step's rows.
+    Reset { indices: Vec<usize> },
+    /// Nothing renderable (`kind: "tool"` carries no text in this UI; tool
+    /// rows come from `tool/call` events), or a frame before anything exists.
+    Ignored,
+}
+
+/// One message from the client's event pump.
+pub enum AppMsg {
+    /// Response to `initialize`.
+    Init(Result<Value, String>),
+    /// Response to `session/prompt`.
+    PromptAck(Result<Value, String>),
+    /// `session.status` notification: `"running"` or `"idle"`.
+    Status(String),
+    /// `session.event` notification: the event envelope `{type, seq, time, data}`.
+    Event(Value),
+    /// Server process died (stdout EOF): show the error, never close silently.
+    Died { reason: String },
+}
+
+pub struct ChatState {
+    pub items: Vec<Item>,
+    pub status: Status,
+    pub error: Option<String>,
+    /// Last stderr lines of the server process, for the death banner.
+    pub stderr_tail: Vec<String>,
+
+    /// Step the current partial rows belong to (from `step/start` or the
+    /// first delta of the step).
+    partial_step: u64,
+    partial_reasoning: Option<usize>,
+    partial_text: Option<usize>,
+    /// callId -> ToolCall item index, to match `tool/result` back.
+    tool_index: HashMap<String, usize>,
+    turn_active: bool,
+}
+
+impl ChatState {
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            status: Status::Idle,
+            error: None,
+            stderr_tail: Vec::new(),
+            partial_step: 0,
+            partial_reasoning: None,
+            partial_text: None,
+            tool_index: HashMap::new(),
+            turn_active: false,
+        }
+    }
+
+    /// Apply one non-delta message. Deltas go through [`apply_delta`].
+    pub fn apply(&mut self, msg: AppMsg) -> Changes {
+        let mut ch = Changes::default();
+        match msg {
+            AppMsg::Init(Ok(_)) => {
+                self.error = None;
+                ch.error_changed = true;
+            }
+            AppMsg::Init(Err(e)) => {
+                self.error = Some(format!("initialize failed: {e}"));
+                ch.error_changed = true;
+            }
+            AppMsg::PromptAck(Ok(_)) => {}
+            AppMsg::PromptAck(Err(e)) => {
+                self.error = Some(format!("prompt failed: {e}"));
+                ch.error_changed = true;
+            }
+            AppMsg::Status(s) => self.set_wire_status(&s, &mut ch),
+            AppMsg::Event(env) => self.apply_event(&env, &mut ch),
+            AppMsg::Died { reason } => {
+                self.error = Some(reason);
+                self.status = Status::Idle;
+                self.turn_active = false;
+                ch.status_changed = true;
+                ch.error_changed = true;
+            }
+        }
+        ch
+    }
+
+    /// Apply one `session.delta` frame. Returns the item-list change plus
+    /// the render effect (text to push, rows created, text cleared).
+    pub fn apply_delta(&mut self, step: u64, kind: &str, text: &str) -> (Changes, DeltaEffect) {
+        let mut ch = Changes::default();
+        if step != self.partial_step {
+            // A delta from a step we never saw start (or a late frame after
+            // finalization): treat it as a new step boundary.
+            self.partial_step = step;
+            self.partial_reasoning = None;
+            self.partial_text = None;
+        }
+        match kind {
+            "reset" => {
+                // The model restarted output for this step: drop the partial
+                // text. Rows stay (indices are stable); their text empties.
+                // The step->row mappings stay too, so the retried call's
+                // deltas refill the same rows instead of appending new ones.
+                let mut indices = Vec::new();
+                if let Some(idx) = self.partial_text {
+                    self.items[idx].text.clear();
+                    indices.push(idx);
+                    ch.cleared.push(idx);
+                }
+                if let Some(idx) = self.partial_reasoning {
+                    self.items[idx].text.clear();
+                    indices.push(idx);
+                }
+                let effect = if indices.is_empty() {
+                    DeltaEffect::Ignored
+                } else {
+                    DeltaEffect::Reset { indices }
+                };
+                (ch, effect)
+            }
+            "text" => {
+                let created = self.partial_text.is_none();
+                let idx = match self.partial_text {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = self.items.len();
+                        self.items.push(Item {
+                            kind: ItemKind::AssistantText,
+                            text: String::new(),
+                            tool: None,
+                            open: false,
+                        });
+                        ch.appended += 1;
+                        self.partial_text = Some(idx);
+                        idx
+                    }
+                };
+                self.items[idx].text.push_str(text);
+                (
+                    ch,
+                    DeltaEffect::Text {
+                        index: idx,
+                        text: text.to_string(),
+                        created,
+                    },
+                )
+            }
+            "reasoning" => {
+                let idx = match self.partial_reasoning {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = self.items.len();
+                        self.items.push(Item {
+                            kind: ItemKind::Reasoning,
+                            text: String::new(),
+                            tool: None,
+                            open: false,
+                        });
+                        ch.appended += 1;
+                        self.partial_reasoning = Some(idx);
+                        idx
+                    }
+                };
+                self.items[idx].text.push_str(text);
+                (
+                    ch,
+                    DeltaEffect::Reasoning { index: idx },
+                )
+            }
+            // `tool` deltas stream tool-call progress; this UI renders tool
+            // rows from `tool/call` events, so there is nothing to draw.
+            _ => (ch, DeltaEffect::Ignored),
+        }
+    }
+
+    pub fn toggle_reasoning(&mut self, index: usize) {
+        if let Some(item) = self.items.get_mut(index) {
+            if item.kind == ItemKind::Reasoning {
+                item.open = !item.open;
+            }
+        }
+    }
+
+    fn set_wire_status(&mut self, s: &str, ch: &mut Changes) {
+        let next = match s {
+            "running" => Status::Running,
+            "idle" => Status::Idle,
+            _ => return,
+        };
+        if next == Status::Idle {
+            self.turn_active = false;
+        } else {
+            // A running status means a turn is in progress, even if the
+            // turn/start event has not been seen yet.
+            self.turn_active = true;
+        }
+        if self.status != next {
+            self.status = next;
+            ch.status_changed = true;
+        }
+    }
+
+    fn apply_event(&mut self, env: &Value, ch: &mut Changes) {
+        let Some(ty) = env.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        let data = env.get("data").cloned().unwrap_or(Value::Null);
+        match ty {
+            "turn/start" => self.turn_active = true,
+            "turn/end" => {
+                self.turn_active = false;
+                let kind = data
+                    .get("reason")
+                    .and_then(|r| r.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let text = match kind {
+                    "error" => Some("Turn ended with an error.".to_string()),
+                    "max-tokens" => Some("Turn ended: max tokens reached.".to_string()),
+                    "step-limit" => Some("Turn ended: step limit reached.".to_string()),
+                    // completed / aborted / interrupted are visible in the
+                    // transcript itself (final or partial assistant message).
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    self.push_item(
+                        Item {
+                            kind: ItemKind::Notice,
+                            text,
+                            tool: None,
+                            open: false,
+                        },
+                        ch,
+                    );
+                }
+            }
+            "step/start" => {
+                // Partials from the previous step are done; this step starts
+                // fresh rows when its deltas or final message arrive.
+                self.partial_step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
+                self.partial_reasoning = None;
+                self.partial_text = None;
+            }
+            "user/message" => {
+                let text = join_content(data.get("content"));
+                if !text.is_empty() {
+                    self.push_item(
+                        Item {
+                            kind: ItemKind::User,
+                            text,
+                            tool: None,
+                            open: false,
+                        },
+                        ch,
+                    );
+                }
+            }
+            "assistant/message" => self.finalize_assistant(&data, ch),
+            "tool/call" => {
+                let call_id = data
+                    .get("callId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let name = data
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let args = compact_args(data.get("arguments"));
+                let idx = self.items.len();
+                self.items.push(Item {
+                    kind: ItemKind::ToolCall,
+                    text: String::new(),
+                    tool: Some(ToolInfo {
+                        name,
+                        args,
+                        status: ToolStatus::Running,
+                    }),
+                    open: false,
+                });
+                if !call_id.is_empty() {
+                    self.tool_index.insert(call_id, idx);
+                }
+                ch.appended += 1;
+            }
+            "tool/result" => {
+                let call_id = data
+                    .get("message")
+                    .and_then(|m| m.get("toolCallId"))
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        data.get("source")
+                            .and_then(|s| s.get("callId"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or_default();
+                let is_error = data
+                    .get("message")
+                    .and_then(|m| m.get("isError"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || data.get("error").is_some();
+                if let Some(&idx) = self.tool_index.get(call_id) {
+                    if let Some(tool) = &mut self.items[idx].tool {
+                        tool.status = if is_error {
+                            ToolStatus::Error
+                        } else {
+                            ToolStatus::Ok
+                        };
+                        ch.tools_changed.push(idx);
+                    }
+                }
+            }
+            "compaction/start" => {
+                self.status = Status::Compacting;
+                ch.status_changed = true;
+            }
+            "compaction/end" => {
+                self.status = if self.turn_active {
+                    Status::Running
+                } else {
+                    Status::Idle
+                };
+                ch.status_changed = true;
+            }
+            // Everything else (request headers, step/end, approval/*) has no
+            // row in this step's UI.
+            _ => {}
+        }
+    }
+
+    /// Finalize a step's `assistant/message`: partial rows (deltas on) get
+    /// the final text in place; without partials (deltas off) fresh rows are
+    /// appended. `tool-call` blocks are skipped: the `tool/call` event owns
+    /// the tool row, and rendering both would duplicate every call.
+    fn finalize_assistant(&mut self, data: &Value, ch: &mut Changes) {
+        let Some(message) = data.get("message") else {
+            return;
+        };
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            return;
+        };
+        for block in blocks {
+            let bty = block.get("type").and_then(Value::as_str).unwrap_or_default();
+            let text = block
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            match bty {
+                "reasoning" => {
+                    if let Some(idx) = self.partial_reasoning.take() {
+                        self.items[idx].text = text;
+                        ch.finalized.push(idx);
+                    } else {
+                        self.push_item(
+                            Item {
+                                kind: ItemKind::Reasoning,
+                                text,
+                                tool: None,
+                                open: false,
+                            },
+                            ch,
+                        );
+                    }
+                }
+                "text" => {
+                    if let Some(idx) = self.partial_text.take() {
+                        self.items[idx].text = text;
+                        ch.finalized.push(idx);
+                    } else {
+                        self.push_item(
+                            Item {
+                                kind: ItemKind::AssistantText,
+                                text,
+                                tool: None,
+                                open: false,
+                            },
+                            ch,
+                        );
+                    }
+                }
+                "tool-call" => {}
+                _ => {}
+            }
+        }
+    }
+
+    fn push_item(&mut self, item: Item, ch: &mut Changes) {
+        self.items.push(item);
+        ch.appended += 1;
+    }
+}
+
+/// Concatenate the text blocks of a message `content` array.
+fn join_content(content: Option<&Value>) -> String {
+    let Some(Value::Array(blocks)) = content else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(t);
+            }
+        }
+    }
+    out
+}
+
+/// One-line rendering of a tool's JSON arguments, truncated.
+fn compact_args(args: Option<&Value>) -> String {
+    let Some(args) = args else {
+        return String::new();
+    };
+    let s = serde_json::to_string(args).unwrap_or_default();
+    if s.chars().count() > 120 {
+        let cut: String = s.chars().take(117).collect();
+        format!("{cut}...")
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn env(ty: &str, data: Value) -> Value {
+        json!({ "type": ty, "seq": 1, "time": "2026-12-18T00:00:00Z", "data": data })
+    }
+
+    /// One feed item. Deltas are not `AppMsg`s — production code calls
+    /// `apply_delta` directly; the test interleaves both kinds.
+    enum Feed {
+        Msg(AppMsg),
+        Delta(u64, String, String),
+    }
+
+    fn feed(state: &mut ChatState, msgs: Vec<Feed>) {
+        for msg in msgs {
+            match msg {
+                Feed::Delta(step, kind, text) => {
+                    state.apply_delta(step, &kind, &text);
+                }
+                Feed::Msg(msg) => {
+                    state.apply(msg);
+                }
+            }
+        }
+    }
+
+    fn summarize(items: &[Item]) -> Vec<(ItemKind, String)> {
+        items
+            .iter()
+            .map(|i| (i.kind, i.text.clone()))
+            .collect()
+    }
+
+    /// The same turn as the wire would send it, with and without deltas.
+    fn turn_with_deltas() -> Vec<Feed> {
+        vec![
+            Feed::Msg(AppMsg::Status("running".into())),
+            Feed::Msg(AppMsg::Event(env(
+                "turn/start",
+                json!({ "turn": 1 }),
+            ))),
+            Feed::Msg(AppMsg::Event(env(
+                "step/start",
+                json!({ "turn": 1, "step": 1 }),
+            ))),
+            Feed::Msg(AppMsg::Event(env(
+                "user/message",
+                json!({ "turn": 1, "step": 1, "content": [
+                    { "type": "text", "text": "hi" }
+                ] }),
+            ))),
+            Feed::Delta(1, "reasoning".into(), "Think".into()),
+            Feed::Delta(1, "reasoning".into(), "ing...".into()),
+            Feed::Delta(1, "text".into(), "Hello, ".into()),
+            Feed::Delta(1, "text".into(), "world!".into()),
+            Feed::Msg(AppMsg::Event(env(
+                "assistant/message",
+                json!({ "turn": 1, "step": 1, "message": { "role": "assistant", "content": [
+                    { "type": "reasoning", "text": "Thinking..." },
+                    { "type": "text", "text": "Hello, world!" }
+                ] } }),
+            ))),
+            Feed::Msg(AppMsg::Event(env("step/end", json!({ "turn": 1, "step": 1 })))),
+            Feed::Msg(AppMsg::Event(env(
+                "turn/end",
+                json!({ "turn": 1, "reason": { "kind": "completed" } }),
+            ))),
+            Feed::Msg(AppMsg::Status("idle".into())),
+        ]
+    }
+
+    fn turn_without_deltas() -> Vec<Feed> {
+        vec![
+            Feed::Msg(AppMsg::Status("running".into())),
+            Feed::Msg(AppMsg::Event(env(
+                "turn/start",
+                json!({ "turn": 1 }),
+            ))),
+            Feed::Msg(AppMsg::Event(env(
+                "step/start",
+                json!({ "turn": 1, "step": 1 }),
+            ))),
+            Feed::Msg(AppMsg::Event(env(
+                "user/message",
+                json!({ "turn": 1, "step": 1, "content": [
+                    { "type": "text", "text": "hi" }
+                ] }),
+            ))),
+            Feed::Msg(AppMsg::Event(env(
+                "assistant/message",
+                json!({ "turn": 1, "step": 1, "message": { "role": "assistant", "content": [
+                    { "type": "reasoning", "text": "Thinking..." },
+                    { "type": "text", "text": "Hello, world!" }
+                ] } }),
+            ))),
+            Feed::Msg(AppMsg::Event(env("step/end", json!({ "turn": 1, "step": 1 })))),
+            Feed::Msg(AppMsg::Event(env(
+                "turn/end",
+                json!({ "turn": 1, "reason": { "kind": "completed" } }),
+            ))),
+            Feed::Msg(AppMsg::Status("idle".into())),
+        ]
+    }
+
+    #[test]
+    fn deltas_match_no_deltas() {
+        let mut on = ChatState::new();
+        let mut off = ChatState::new();
+        feed(&mut on, turn_with_deltas());
+        feed(&mut off, turn_without_deltas());
+        assert_eq!(summarize(&on.items), summarize(&off.items));
+        assert_eq!(on.items.len(), 3);
+        assert_eq!(on.items[0].kind, ItemKind::User);
+        assert_eq!(on.items[1].kind, ItemKind::Reasoning);
+        assert_eq!(on.items[1].text, "Thinking...");
+        assert_eq!(on.items[2].kind, ItemKind::AssistantText);
+        assert_eq!(on.items[2].text, "Hello, world!");
+        assert_eq!(on.status, Status::Idle);
+    }
+
+    #[test]
+    fn reset_clears_partial_text() {
+        let mut st = ChatState::new();
+        st.apply(AppMsg::Event(env(
+            "step/start",
+            json!({ "turn": 1, "step": 1 }),
+        )));
+        st.apply_delta(1, "text", "abc");
+        let (ch, effect) = st.apply_delta(1, "reset", "");
+        assert!(matches!(effect, DeltaEffect::Reset { .. }));
+        assert_eq!(ch.cleared.len(), 1);
+        assert_eq!(st.items[0].text, "");
+        st.apply_delta(1, "text", "xyz");
+        st.apply(AppMsg::Event(env(
+            "assistant/message",
+            json!({ "turn": 1, "step": 1, "message": { "role": "assistant", "content": [
+                { "type": "text", "text": "xyz" }
+            ] } }),
+        )));
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items[0].text, "xyz");
+    }
+
+    #[test]
+    fn interrupt_mid_text_keeps_partial() {
+        let mut st = ChatState::new();
+        st.apply(AppMsg::Event(env(
+            "step/start",
+            json!({ "turn": 1, "step": 1 }),
+        )));
+        st.apply_delta(1, "text", "part");
+        // The server logs the interrupted reply with what was streamed.
+        st.apply(AppMsg::Event(env(
+            "assistant/message",
+            json!({ "turn": 1, "step": 1, "interrupted": true, "message": {
+                "role": "assistant",
+                "content": [ { "type": "text", "text": "part" } ]
+            } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "turn/end",
+            json!({ "turn": 1, "reason": { "kind": "interrupted" } }),
+        )));
+        st.apply(AppMsg::Status("idle".into()));
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items[0].text, "part");
+        assert_eq!(st.status, Status::Idle);
+    }
+
+    #[test]
+    fn tool_result_status() {
+        let mut st = ChatState::new();
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "c1", "name": "bash",
+                    "arguments": { "command": "ls" } }),
+        )));
+        assert_eq!(st.items.len(), 1);
+        let tool = st.items[0].tool.as_ref().unwrap();
+        assert_eq!(tool.name, "bash");
+        assert_eq!(tool.args, "{\"command\":\"ls\"}");
+        assert_eq!(tool.status, ToolStatus::Running);
+        st.apply(AppMsg::Event(env(
+            "tool/result",
+            json!({ "turn": 1, "step": 1, "message": {
+                "role": "tool", "toolCallId": "c1", "isError": true,
+                "content": [ { "type": "text", "text": "boom" } ]
+            } }),
+        )));
+        assert_eq!(st.items[0].tool.as_ref().unwrap().status, ToolStatus::Error);
+
+        // A successful call, matched by callId across steps.
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 2, "callId": "c2", "name": "read",
+                    "arguments": { "path": "PLAN.md" } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "tool/result",
+            json!({ "turn": 1, "step": 2, "message": {
+                "role": "tool", "toolCallId": "c2", "isError": false, "content": []
+            } }),
+        )));
+        assert_eq!(st.items[1].tool.as_ref().unwrap().status, ToolStatus::Ok);
+    }
+
+    #[test]
+    fn tool_call_blocks_do_not_duplicate_tool_rows() {
+        // assistant/message carries the tool-call blocks; the tool/call
+        // event owns the row. Only one row may exist per call.
+        let mut st = ChatState::new();
+        st.apply(AppMsg::Event(env(
+            "assistant/message",
+            json!({ "turn": 1, "step": 1, "message": { "role": "assistant", "content": [
+                { "type": "text", "text": "let me look" },
+                { "type": "tool-call", "id": "c1", "name": "read", "arguments": {} }
+            ] } }),
+        )));
+        assert_eq!(st.items.len(), 1);
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "c1", "name": "read", "arguments": {} }),
+        )));
+        assert_eq!(st.items.len(), 2);
+        assert_eq!(st.items[1].kind, ItemKind::ToolCall);
+    }
+
+    #[test]
+    fn user_message_and_turn_error_notice() {
+        let mut st = ChatState::new();
+        st.apply(AppMsg::Event(env(
+            "user/message",
+            json!({ "turn": 1, "step": 1, "content": [
+                { "type": "text", "text": "Read PLAN.md" }
+            ] }),
+        )));
+        assert_eq!(st.items[0].kind, ItemKind::User);
+        assert_eq!(st.items[0].text, "Read PLAN.md");
+        st.apply(AppMsg::Event(env(
+            "turn/end",
+            json!({ "turn": 1, "reason": { "kind": "error" } }),
+        )));
+        assert_eq!(st.items[1].kind, ItemKind::Notice);
+        assert!(st.items[1].text.contains("error"));
+    }
+
+    #[test]
+    fn compaction_status_bracket() {
+        let mut st = ChatState::new();
+        st.apply(AppMsg::Status("running".into()));
+        st.apply(AppMsg::Event(env("compaction/start", json!({ "turn": 1 }))));
+        assert_eq!(st.status, Status::Compacting);
+        st.apply(AppMsg::Event(env("compaction/end", json!({ "turn": 1 }))));
+        // The turn is still active: back to running, not idle.
+        assert_eq!(st.status, Status::Running);
+        st.apply(AppMsg::Status("idle".into()));
+        assert_eq!(st.status, Status::Idle);
+    }
+
+    #[test]
+    fn died_sets_error_and_idle() {
+        let mut st = ChatState::new();
+        st.apply(AppMsg::Status("running".into()));
+        st.apply(AppMsg::Died {
+            reason: "the server closed the connection".into(),
+        });
+        assert!(st.error.is_some());
+        assert_eq!(st.status, Status::Idle);
+    }
+
+    #[test]
+    fn changes_track_appends_and_finalization() {
+        let mut st = ChatState::new();
+        let (ch, effect) = st.apply_delta(1, "text", "a");
+        assert_eq!(ch.appended, 1);
+        assert!(matches!(effect, DeltaEffect::Text { created: true, .. }));
+        let (ch, effect) = st.apply_delta(1, "text", "b");
+        assert_eq!(ch.appended, 0);
+        assert!(matches!(effect, DeltaEffect::Text { created: false, .. }));
+        // Finalization replaces the partial in place: no new item.
+        let ch2 = st.apply(AppMsg::Event(env(
+            "assistant/message",
+            json!({ "turn": 1, "step": 1, "message": { "role": "assistant",
+                "content": [ { "type": "text", "text": "ab" } ] } }),
+        )));
+        assert_eq!(ch2.appended, 0);
+        assert_eq!(ch2.finalized, vec![0]);
+        assert_eq!(st.items[0].text, "ab");
+    }
+}

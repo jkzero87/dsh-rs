@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "dsh-app"
+version = "0.1.0"
+edition = "2021"
+description = "Thin GPUI chat client for dsh-rs serve (piece 10 step 2)"
+
+[dependencies]
+# The kit re-exports gpui, gpui-component and gpui-base; `syntect` adds
+# Markdown code highlighting (kit feature -> gpui-component/syntect).
+gpui-kit = { version = "=1.0.0", features = ["syntect"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+strip = true
