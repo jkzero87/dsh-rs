@@ -340,6 +340,14 @@ impl SessionWriter {
         self.listener = Some(listener);
     }
 
+    /// Piece 10 step 6: the effort the next turn's `request/header` records.
+    /// The flag reset in `turn_start` makes the writer log the header again
+    /// on the next turn, so a session that changed its effort mid-run logs
+    /// the new value from that turn on.
+    pub fn set_reasoning_effort(&mut self, effort: &str) {
+        self.reasoning_effort = effort.to_string();
+    }
+
     /// Writes one record as one line. A write failure warns once on stderr
     /// and silences the writer: the task never fails on the log.
     fn emit(&mut self, record: Record) {

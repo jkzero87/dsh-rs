@@ -182,7 +182,7 @@ pub struct ChatState {
     /// Last stderr lines of the server process, for the death banner.
     pub stderr_tail: Vec<String>,
     /// Session folder: tool rows show `file_path` relative to it.
-    cwd: String,
+    pub(crate) cwd: String,
 
     /// Step the current partial rows belong to (from `step/start` or the
     /// first delta of the step).
@@ -211,6 +211,13 @@ impl ChatState {
             approvals: HashMap::new(),
             turn_active: false,
         }
+    }
+
+    /// Piece 10 step 6: the session's folder changed (the folder control
+    /// picked one, or a sidebar row supplied it). Tool rows fold later
+    /// events' paths relative to it from now on.
+    pub fn set_cwd(&mut self, cwd: impl Into<String>) {
+        self.cwd = cwd.into();
     }
 
     /// Apply one non-delta message. Deltas go through [`apply_delta`].

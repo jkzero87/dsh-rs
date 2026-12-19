@@ -2187,3 +2187,71 @@ photo are both absolute now (the wash covers the photo instead of being
 clipped away at the window edge), the photo is window-sized and lifted by the
 title bar height so it lines up with the main wallpaper (the sidebar clips
 it), and `nn_dim_ink` lightened from #8CA7AD to #B4CACD.
+
+## Piece 10 step 6 — per-session folder and effort (2026-12-19)
+
+`session/prompt` gained two optional params, both applied before any state
+change: `cwd` names the session's folder and `reasoningEffort` the session's
+reasoning effort (`off`, `low`, `high`, `xhigh`). A prompt that carries
+neither is byte-identical to before the step — the route's effort drives the
+request and the route's folder hosts the session (serve test 1 asserts the
+request still ends `"reasoning_effort":"low"}` and the log header names the
+route folder).
+
+The folder is recorded on the first prompt only. A later prompt may repeat
+the same folder or omit `cwd` and the session keeps running where it ran; a
+different folder is refused with both named: `session/prompt: the session
+runs in {recorded}, not {requested}`. A cwd that does not exist or is not a
+directory is refused with `session/prompt: cwd {v} is not a directory`. An
+invalid effort is refused with `session/prompt: reasoningEffort must be one
+of off, low, high, xhigh`. All three are `INTERNAL_ERROR` (-32603), and
+nothing is created: no session, no log, no queue entry (serve tests 3 and 4
+assert the root stays empty after each refusal).
+
+The effort applies at claim time: a turn already running keeps the effort it
+was claimed with, and a queued prompt changes the session's effort only when
+it is itself claimed. From that turn on the conversation's tail and the
+writer's header carry it. A resumed session starts with the effort its log
+last recorded — the last `request/header` event wins (serve test 6: A runs
+with `high` through the param, B initialized on the `low` route resumes and
+its next request ends `"reasoning_effort":"high"}`). Tests 2 and 7 pin the
+rest: a prompt param and a route value at the same effort produce
+byte-identical requests in two processes, and two sessions in two folders
+resolve a relative `read` of `marker.txt` to their own folder's file.
+
+The window grew a control row above the composer: the folder control (a
+button that opens a directories-only picker while the session has no
+messages — the first prompt records the folder server-side — and a plain
+label once it locks) and the effort dropdown (Low, High, xHigh; a new
+session starts on High unless `--effort` says otherwise). A new session
+inherits the folder and effort on screen; a sidebar row supplies the folder
+on resume; the title bar and the footer show the on-screen session's folder.
+The sidebar lists every session — no cwd filter. Three new headless layout
+tests cover the row's bounds, the inheritance, and the row-to-log folder.
+
+Tests: `cargo test --workspace` 239 passed, 0 failed, 3 ignored (serve suite
+33, 7 new); `cargo test` in app/ 49 passed (3 new); `cargo clippy
+--all-targets -- -D warnings` clean in both; `cargo build --release` green in
+both.
+
+### Live check on 8094 (2026-12-19)
+
+`scratch/p10_step6_live.py`, one `dsh-rs serve` process against the live
+model (the server itself never touched). One session, three prompts: the
+first carries `reasoningEffort: low` and `cwd` = the live folder, the other
+two carry `high` and no cwd:
+
+| prompt | effort | answer | inputTokens | cacheReadTokens | outputTokens |
+|---|---|---|---|---|---|
+| 1, with cwd | low | 4728 | 38 | 4156 | 78 |
+| 2 | high | 7153 | 4304 | 0 | 49 |
+| 3 | high | 4728 | 29 | 4352 | 27 |
+
+The log recorded `['low', 'high', 'high']` and the session header names the
+live folder; prompt 3 recalled prompt 1's number, so the conversation stays
+whole across an effort change. Prompt 2's `cacheReadTokens: 0` is the effort
+change invalidating the prefix cache; prompt 3 hits it again (4352).
+
+The window is open for Juan's check: `app/target/release/dsh-app --cwd
+~/dsh-rs`, PID in `scratch/app_pid_step6.txt`, stderr in
+`scratch/app_step6_stderr.txt`.

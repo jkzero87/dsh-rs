@@ -15,6 +15,15 @@
 //!   stays continuous across turns. The receipt `{messageId}` returns as
 //!   soon as the prompt is queued — dsh returns the receipt the moment the
 //!   message is admitted, before the turn runs.
+//!   Two optional params (piece 10 step 6) route a single session without
+//!   re-initializing: `cwd` names the session's folder — it must exist, the
+//!   first prompt of a session id records it, a later prompt may repeat the
+//!   same folder but a different one is refused — and `reasoningEffort`
+//!   sets the session's effort (`off`, `low`, `high` or `xhigh`) from the
+//!   prompt's turn on. Both validate before anything is created or queued:
+//!   an invalid value answers the request and leaves the session map, the
+//!   queue and the notifications untouched. Without them the wire is
+//!   byte-identical to before the step.
 //! - `session/wait`: resolves when the session has no queued prompt and no
 //!   turn is running (dsh's whenIdle). Waits run on their own thread: the
 //!   reader never blocks, so approval answers keep arriving mid-turn.
@@ -62,6 +71,9 @@
 //!   nothing is created on any of those paths. The resumed session keeps its
 //!   logged directory, not the current route's, and a log that never opened
 //!   a turn takes its fresh opening at the first prompt.
+//!   A resumed session also keeps its last logged effort (piece 10 step 6):
+//!   the last `request/header` of its log seeds the session's effort, so
+//!   the route's current default does not silently change how it runs.
 //! - `session/list` and `session/events` (piece 10 step 4a): dsh-rs
 //!   extensions dsh does not have. `session/list` takes an optional `cwd`
 //!   and lists the session root's sessions, optionally filtered by that
@@ -94,8 +106,8 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -119,12 +131,17 @@ use crate::local_tools::LocalTools;
 use crate::session_log::{AttachOptions, SessionWriter, WriterOptions, resolve_root};
 use crate::session_store;
 use crate::{Message, RequestHead};
+use dsh_protocol::{EventData, Record, parse_line};
 
 /// JSON-RPC error codes, as dsh's transport uses them.
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
+
+/// The reasoning efforts a prompt may carry (piece 10 step 6): the four
+/// dsh accepts, the same list `initialize` takes.
+const PROMPT_EFFORTS: [&str; 4] = ["off", "low", "high", "xhigh"];
 
 /// The one locked writer for every stdout message: one compact JSON line
 /// per message, flushed. Nothing else may print to stdout while it lives.
@@ -172,6 +189,11 @@ struct State {
     route: Option<Route>,
     /// Client session id -> the session's working directory.
     sessions: HashMap<String, PathBuf>,
+    /// Client session id -> the session's current reasoning effort (piece
+    /// 10 step 6). A prompt carrying `reasoningEffort` sets it when the
+    /// worker claims the prompt; a resume seeds it from the log's last
+    /// `request/header`. Absent means the route's effort.
+    efforts: HashMap<String, String>,
     /// Prompts accepted but not yet claimed by the worker.
     pending: HashMap<String, usize>,
     /// Sessions with a turn running (or a queued prompt continuing it).
@@ -200,6 +222,7 @@ impl Shared {
                 initialized: false,
                 route: None,
                 sessions: HashMap::new(),
+                efforts: HashMap::new(),
                 pending: HashMap::new(),
                 running: HashSet::new(),
                 interrupts: HashMap::new(),
@@ -230,7 +253,14 @@ struct PendingCalls {
 /// worker claims them in arrival order, so a resume queued before a prompt
 /// of the same session runs first.
 enum WorkItem {
-    Prompt { session_id: String, text: String },
+    /// `effort` (piece 10 step 6) is the prompt's `reasoningEffort` when it
+    /// carried one: the worker applies it at claim time, so a running turn
+    /// keeps its own and the new effort starts with this prompt's turn.
+    Prompt {
+        session_id: String,
+        text: String,
+        effort: Option<String>,
+    },
     Resume { session_id: String, request_id: Value },
 }
 
@@ -712,13 +742,97 @@ fn handle_prompt(
             return;
         }
     };
+    // Piece 10 step 6: the optional per-session folder and effort. Both
+    // validate before anything is created or queued: an invalid value
+    // answers the request and leaves the session map, the queue and the
+    // notifications untouched.
+    let requested_cwd = match params.get("cwd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.is_empty() => {
+            let mut path = PathBuf::from(value);
+            if path.is_relative() {
+                path = std::env::current_dir().unwrap_or_default().join(path);
+            }
+            match path.canonicalize() {
+                Ok(path) if path.is_dir() => Some(path),
+                Ok(_) => {
+                    drop(state_guard);
+                    output.send(&error_frame(
+                        id,
+                        INTERNAL_ERROR,
+                        format!("session/prompt: cwd {value} is not a directory"),
+                    ));
+                    return;
+                }
+                Err(e) => {
+                    drop(state_guard);
+                    output.send(&error_frame(
+                        id,
+                        INTERNAL_ERROR,
+                        format!("session/prompt: cwd {value}: {e}"),
+                    ));
+                    return;
+                }
+            }
+        }
+        Some(_) => {
+            drop(state_guard);
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/prompt: cwd must be a string".to_string(),
+            ));
+            return;
+        }
+    };
+    let requested_effort = match params.get("reasoningEffort") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if PROMPT_EFFORTS.contains(&value.as_str()) => {
+            Some(value.clone())
+        }
+        Some(_) => {
+            drop(state_guard);
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/prompt: reasoningEffort must be one of off, low, high, xhigh"
+                    .to_string(),
+            ));
+            return;
+        }
+    };
     // The first prompt of a session id creates it (dsh creates the session
     // on the first prompt too); the worker opens the conversation and the
-    // log when it claims the prompt.
-    state_guard
-        .sessions
-        .entry(session_id.clone())
-        .or_insert_with(|| route.cwd.clone());
+    // log when it claims the prompt. The folder (piece 10 step 6): the
+    // request's `cwd` when it carries one, else the route's. A later prompt
+    // may repeat the same folder; a different one is refused — a session
+    // runs where it ran.
+    let is_new = !state_guard.sessions.contains_key(&session_id);
+    if let Some(requested) = requested_cwd.as_ref() {
+        if is_new {
+            state_guard.sessions.insert(session_id.clone(), requested.clone());
+        } else if state_guard.sessions.get(&session_id) != Some(requested) {
+            let recorded = state_guard
+                .sessions
+                .get(&session_id)
+                .cloned()
+                .unwrap_or_default();
+            drop(state_guard);
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                format!(
+                    "session/prompt: the session runs in {}, not {}",
+                    recorded.display(),
+                    requested.display()
+                ),
+            ));
+            return;
+        }
+    } else if is_new {
+        state_guard.sessions
+            .insert(session_id.clone(), route.cwd.clone());
+    }
     let pending = state_guard.pending.entry(session_id.clone()).or_insert(0);
     *pending += 1;
     // dsh wakes the agent inside the prompt handler: the running status
@@ -739,6 +853,7 @@ fn handle_prompt(
     let item = WorkItem::Prompt {
         session_id: session_id.clone(),
         text: texts.join("\n"),
+        effort: requested_effort,
     };
     // The receipt goes out before the worker is woken. Waking it first lets a
     // fast turn race ahead and put its first event in front of the receipt;
@@ -1394,13 +1509,33 @@ fn worker_loop(
                     &config,
                 );
             }
-            WorkItem::Prompt { session_id, text } => {
+            WorkItem::Prompt {
+                session_id,
+                text,
+                effort,
+            } => {
                 // The prompt left the queue: it is claimed now.
                 {
                     let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
                     if let Some(pending) = state.pending.get_mut(&session_id) {
                         *pending = pending.saturating_sub(1);
                     }
+                    // Piece 10 step 6: the prompt's effort applies from this
+                    // turn on. The worker is single and claims one item at a
+                    // time, so a turn already running keeps the effort it was
+                    // claimed with; a queued prompt changes the session's
+                    // effort only when it is itself claimed.
+                    if let Some(effort) = &effort {
+                        state.efforts.insert(session_id.clone(), effort.clone());
+                    }
+                }
+                // An open runtime follows the effort now: the conversation's
+                // tail and the writer's header carry it from this turn on.
+                if let (Some(effort), Some(runtime)) =
+                    (effort.as_ref(), sessions.get_mut(&session_id))
+                {
+                    runtime.conversation.set_reasoning_effort(effort);
+                    runtime.writer.set_reasoning_effort(effort);
                 }
                 shared.cv.notify_all();
 
@@ -1535,20 +1670,35 @@ fn ensure_runtime<'a>(
     config: &ServeConfig,
 ) -> Result<&'a mut SessionRuntime, String> {
     if !sessions.contains_key(session_id) {
-        let route = {
+        let (route, session_cwd, effort) = {
             let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            state
+            let route = state
                 .route
                 .clone()
-                .ok_or("the server lost its route".to_string())?
+                .ok_or("the server lost its route".to_string())?;
+            // Piece 10 step 6: the session's folder and effort — the first
+            // prompt's folder (recorded by `session/prompt`), else the
+            // route's; the session's effort (a resume seeds it from the
+            // log), else the route's.
+            let cwd = state
+                .sessions
+                .get(session_id)
+                .cloned()
+                .unwrap_or_else(|| route.cwd.clone());
+            let effort = state
+                .efforts
+                .get(session_id)
+                .cloned()
+                .unwrap_or_else(|| route.effort.clone());
+            (route, cwd, effort)
         };
         let head = RequestHead {
             model: route.model.clone(),
             max_completion_tokens: route.max_tokens,
-            reasoning_effort: route.effort.clone(),
+            reasoning_effort: effort.clone(),
         };
         let (conversation, opening) =
-            live::opening_conversation(&head, &route.cwd, first_text)?;
+            live::opening_conversation(&head, &session_cwd, first_text)?;
         // The session writer streams every event to the client: the line it
         // builds once is written to the log and sent as the session.event
         // notification, the same bytes both places. Piece 10 step 4b: when
@@ -1556,9 +1706,9 @@ fn ensure_runtime<'a>(
         // takes that id, so the listing shows the id the client sent.
         let mut writer = SessionWriter::open(WriterOptions {
             sessions_root: config.sessions_root.as_deref(),
-            cwd: &route.cwd,
+            cwd: &session_cwd,
             model: &route.model,
-            reasoning_effort: &route.effort,
+            reasoning_effort: &effort,
             max_completion_tokens: route.max_tokens,
             session_id: Some(session_id),
         });
@@ -1617,25 +1767,29 @@ fn turn_opening(
     }
     // The resumed-log edge: the session was resumed from a log that holds
     // no turn, so its first prompt opens it fresh.
-    let route = {
+    let (route, cwd, effort) = {
         let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        state
+        let route = state
             .route
             .clone()
-            .ok_or("the server lost its route".to_string())?
-    };
-    let cwd = {
-        let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        state
+            .ok_or("the server lost its route".to_string())?;
+        let cwd = state
             .sessions
             .get(session_id)
             .cloned()
-            .unwrap_or_else(|| route.cwd.clone())
+            .unwrap_or_else(|| route.cwd.clone());
+        // Piece 10 step 6: the session's effort, else the route's.
+        let effort = state
+            .efforts
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| route.effort.clone());
+        (route, cwd, effort)
     };
     let head = RequestHead {
         model: route.model.clone(),
         max_completion_tokens: route.max_tokens,
-        reasoning_effort: route.effort.clone(),
+        reasoning_effort: effort,
     };
     let (_, opening) = live::opening_conversation(&head, &cwd, text)?;
     for message in &opening {
@@ -1714,6 +1868,10 @@ fn resume_session(
         ));
         return;
     }
+    // Piece 10 step 6: the effort the log last recorded. A resumed session
+    // continues with it, not with the route's current default: the log is
+    // the session's memory of how it ran.
+    let effort = last_logged_effort(&path).unwrap_or_else(|| route.effort.clone());
     // The replay: the conversation, the closers of an open tail, the seq and
     // the turn to continue after.
     let replay = match session_store::replay_log(&path) {
@@ -1730,7 +1888,7 @@ fn resume_session(
         path: &path,
         last_seq: replay.last_seq,
         model: &route.model,
-        reasoning_effort: &route.effort,
+        reasoning_effort: &effort,
         max_completion_tokens: route.max_tokens,
     }) {
         Ok(writer) => writer,
@@ -1743,7 +1901,7 @@ fn resume_session(
     let head = RequestHead {
         model: route.model.clone(),
         max_completion_tokens: route.max_tokens,
-        reasoning_effort: route.effort.clone(),
+        reasoning_effort: effort.clone(),
     };
     let mut conversation = Conversation::new(&head);
     for message in &replay.messages {
@@ -1799,9 +1957,49 @@ fn resume_session(
     {
         let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
         state.sessions.insert(session_id.to_string(), cwd);
+        // Piece 10 step 6: the resumed effort seeds the session, so the
+        // next prompt's `ensure_runtime`-free turn keeps it too.
+        state.efforts.insert(session_id.to_string(), effort);
     }
     shared.cv.notify_all();
     output.send(&response_frame(request_id.clone(), json!({})));
+}
+
+/// Piece 10 step 6: the effort the last `request/header` of a log recorded
+/// — the session's memory of how it ran. `None` when the log holds no
+/// request header yet (a writer killed between the header and the first
+/// step): the caller falls back to the route's effort.
+fn last_logged_effort(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut last = None;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let Ok(Record::Event(event)) = parse_line(&line) else {
+            continue;
+        };
+        if event.ty != "request/header" {
+            continue;
+        }
+        let EventData::Unknown(data) = &event.data else {
+            continue;
+        };
+        if let Some(effort) = data
+            .get("header")
+            .and_then(|header| header.get("config"))
+            .and_then(|config| config.get("reasoningEffort"))
+            .and_then(Value::as_str)
+        {
+            last = Some(effort.to_string());
+        }
+    }
+    last
 }
 
 /// Runs one prompt as one turn of its session.

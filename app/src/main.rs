@@ -23,8 +23,10 @@ use gpui_kit::assets::Assets;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{Escape as InputEscape, InputEvent, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, TitleBar, TITLE_BAR_HEIGHT};
 use serde_json::{json, Value};
@@ -54,6 +56,24 @@ const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const PROVIDER: &str = "basalt-local";
 const MODEL: &str = "qwen4-35b-a3b-nvfp4";
 const MAX_TOKENS: u64 = 16384;
+
+/// Piece 10 step 6: the effort a new session starts with when `--effort`
+/// was not given. `--effort` overrides it (and the route the server was
+/// initialized with); the selector offers the three visible choices.
+const DEFAULT_NEW_SESSION_EFFORT: &str = "high";
+const EFFORT_CHOICES: [(&str, &str); 3] = [("Low", "low"), ("High", "high"), ("xHigh", "xhigh")];
+
+/// The selector's label for an effort value; unknown values show as they
+/// are, so a session resumed with an effort outside the three stays legible.
+fn effort_label(effort: &str) -> String {
+    match effort {
+        "off" => "Off".into(),
+        "low" => "Low".into(),
+        "high" => "High".into(),
+        "xhigh" => "xHigh".into(),
+        other => other.to_string(),
+    }
+}
 
 /// How a session entered the view (piece 10 step 4b).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,13 +112,24 @@ struct SessionChat {
     /// `Loaded` sessions only: the resume went out and answered OK, so
     /// further prompts go straight out (piece 10 step 4b).
     resumed: bool,
+    /// Piece 10 step 6: the folder this session runs in. `None` until the
+    /// folder control picks one (a created session) or the sidebar row
+    /// supplies it (a loaded session); the first prompt of a created
+    /// session carries it and the server records it.
+    folder: Option<String>,
+    /// Piece 10 step 6: the session's reasoning effort. Every prompt
+    /// carries it, so a change applies from the next message on.
+    effort: String,
+    /// True once the first prompt went out: the folder locks with it,
+    /// because the server records the session's folder on its first prompt.
+    prompted: bool,
     /// A muted line above the input: the last resume's error, or a log that
     /// would not load. Cleared on the next successful message.
     notice: Option<String>,
 }
 
 impl SessionChat {
-    fn new(state: ChatState, kind: SessionKind) -> Self {
+    fn new(state: ChatState, kind: SessionKind, folder: Option<String>, effort: String) -> Self {
         Self {
             state,
             kind,
@@ -112,6 +143,9 @@ impl SessionChat {
             text_states: HashMap::new(),
             approval_shown_at: HashMap::new(),
             resumed: false,
+            folder,
+            effort,
+            prompted: false,
             notice: None,
         }
     }
@@ -161,9 +195,13 @@ struct ChatView {
     pending_requests: HashMap<i64, PendingRequest>,
     /// `None` in layout tests (no server needed); the real app always has one.
     client: Option<Client>,
-    /// Session cwd, shown in the footer (folder basename) and used to filter
-    /// the session list.
+    /// Session cwd, shown in the footer (folder basename) and the default
+    /// for sessions that never pick a folder.
     cwd: String,
+    /// Piece 10 step 6: the effort new sessions inherit unless the session
+    /// on screen carries one. `main` sets it from `--effort`; the default
+    /// is [`DEFAULT_NEW_SESSION_EFFORT`].
+    default_effort: String,
     scroller: Entity<MessageScrollerState>,
     textarea: Entity<TextareaState>,
     initialized: bool,
@@ -211,7 +249,12 @@ impl ChatView {
         let mut sessions = HashMap::new();
         sessions.insert(
             first_id.clone(),
-            SessionChat::new(ChatState::new(cwd.clone()), SessionKind::Created),
+            SessionChat::new(
+                ChatState::new(cwd.clone()),
+                SessionKind::Created,
+                None,
+                DEFAULT_NEW_SESSION_EFFORT.to_string(),
+            ),
         );
 
         let mut view = Self {
@@ -222,6 +265,7 @@ impl ChatView {
             pending_requests: HashMap::new(),
             client,
             cwd,
+            default_effort: DEFAULT_NEW_SESSION_EFFORT.to_string(),
             scroller,
             textarea: textarea.clone(),
             initialized: false,
@@ -344,13 +388,23 @@ impl ChatView {
         let Some(session_id) = self.active.clone() else {
             return;
         };
-        let needs_resume = {
+        let (needs_resume, prompt_cwd, prompt_effort) = {
             let Some(chat) = self.sessions.get_mut(&session_id) else {
                 return;
             };
             if chat.running {
                 return;
             }
+            // Piece 10 step 6: what the prompt carries besides its text —
+            // the folder on the created session's first prompt (the server
+            // records the session's folder then), and the session's effort
+            // on every prompt, so a change applies from the next message
+            // on.
+            let prompt_cwd = match chat.kind {
+                SessionKind::Created if !chat.prompted => chat.folder.clone(),
+                _ => None,
+            };
+            let prompt_effort = Some(chat.effort.clone());
             let needs_resume = chat.kind == SessionKind::Loaded && !chat.resumed;
             if needs_resume {
                 // A session opened from the sidebar resumes before its first
@@ -373,7 +427,7 @@ impl ChatView {
                 chat.started = Some(Instant::now());
             }
             chat.notice = None;
-            needs_resume
+            (needs_resume, prompt_cwd, prompt_effort)
         };
         if let Some(client) = &self.client {
             if needs_resume {
@@ -387,9 +441,17 @@ impl ChatView {
                     },
                 );
             } else {
-                let prompt_id = client.prompt(&session_id, &text);
+                let prompt_id = client.prompt(
+                    &session_id,
+                    &text,
+                    prompt_cwd.as_deref(),
+                    prompt_effort.as_deref(),
+                );
                 if let Some(chat) = self.sessions.get_mut(&session_id) {
                     chat.prompt_id = Some(prompt_id);
+                    // The folder locks with the first prompt out (piece 10
+                    // step 6): the server records the session's folder then.
+                    chat.prompted = true;
                 }
                 self.pending_requests.insert(
                     prompt_id,
@@ -415,11 +477,75 @@ impl ChatView {
     /// brings it back.
     fn new_session(&mut self, cx: &mut Context<Self>) {
         let id = new_session_id();
-        let chat = SessionChat::new(ChatState::new(self.cwd.clone()), SessionKind::Created);
+        // Piece 10 step 6: a new session inherits the folder and the effort
+        // of the session on screen; with none on screen it starts with the
+        // view's default effort.
+        let (folder, effort) = self
+            .active
+            .as_deref()
+            .and_then(|id| self.sessions.get(id))
+            .map(|chat| (chat.folder.clone(), chat.effort.clone()))
+            .unwrap_or((None, self.default_effort.clone()));
+        let chat = SessionChat::new(
+            ChatState::new(self.cwd.clone()),
+            SessionKind::Created,
+            folder,
+            effort,
+        );
         self.sessions.insert(id.clone(), chat);
         self.activate(&id, cx);
         // Refresh rule (piece 10 step 4b): a new session refreshes the list.
         self.request_list();
+        cx.notify();
+    }
+
+    /// Piece 10 step 6: the folder control's button. A directories-only
+    /// picker; the session on screen takes the first folder chosen, while
+    /// it still has no messages — a late answer never overwrites a session
+    /// that has started, because the server records the folder on the
+    /// first prompt.
+    fn pick_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active.clone() else {
+            return;
+        };
+        let options = PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose the session's folder".into()),
+        };
+        let answer = cx.prompt_for_paths(options);
+        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
+            let Ok(Ok(Some(paths))) = answer.await else {
+                return;
+            };
+            let Some(path) = paths.first() else {
+                return;
+            };
+            let folder = path.to_string_lossy().into_owned();
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            view.update(cx, |view, cx| {
+                if let Some(chat) = view.sessions.get_mut(&session_id) {
+                    if chat.state.items.is_empty() {
+                        chat.folder = Some(folder.clone());
+                        chat.state.set_cwd(folder);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Piece 10 step 6: the effort selector's choice. Every prompt carries
+    /// the session's effort, so a change applies from the next message on;
+    /// a running turn keeps the effort it was claimed with.
+    fn set_effort(&mut self, effort: &str, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            chat.effort = effort.to_string();
+        }
         cx.notify();
     }
 
@@ -437,9 +563,24 @@ impl ChatView {
             .is_some_and(|chat| chat.loaded);
         if needs_load {
             let cwd = self.cwd.clone();
-            self.sessions
-                .entry(id.to_string())
-                .or_insert_with(|| SessionChat::new(ChatState::new(cwd), SessionKind::Loaded));
+            // Piece 10 step 6: a loaded session's folder is the sidebar
+            // row's — the log's header carries it — and the transcript
+            // folds tool paths relative to it.
+            let folder = self
+                .rows
+                .iter()
+                .find(|row| row.id == id)
+                .map(|row| row.cwd.clone())
+                .filter(|cwd| !cwd.is_empty());
+            let default_effort = self.default_effort.clone();
+            self.sessions.entry(id.to_string()).or_insert_with(|| {
+                SessionChat::new(
+                    ChatState::new(folder.clone().unwrap_or(cwd)),
+                    SessionKind::Loaded,
+                    folder,
+                    default_effort,
+                )
+            });
             if let Some(client) = &self.client {
                 let request_id = client.request("session/events", json!({ "sessionId": id }));
                 self.pending_requests.insert(
@@ -497,7 +638,9 @@ impl ChatView {
     /// three refresh points of piece 10 step 4b. No polling.
     fn request_list(&mut self) {
         if let Some(client) = &self.client {
-            let id = client.request("session/list", json!({ "cwd": self.cwd }));
+            // Piece 10 step 6: the list spans every folder — no cwd filter,
+            // the sidebar shows all of the server's sessions.
+            let id = client.request("session/list", json!({}));
             self.pending_requests.insert(id, PendingRequest::List);
         }
     }
@@ -812,9 +955,20 @@ impl ChatView {
     /// step 4b).
     fn ensure_session(&mut self, id: &str) -> &mut SessionChat {
         let cwd = self.cwd.clone();
+        // Piece 10 step 6: a placeholder session has no folder until its
+        // row (or the folder control) supplies one; it inherits the
+        // view's default effort.
+        let default_effort = self.default_effort.clone();
         self.sessions
             .entry(id.to_string())
-            .or_insert_with(|| SessionChat::new(ChatState::new(cwd), SessionKind::Loaded))
+            .or_insert_with(|| {
+                SessionChat::new(
+                    ChatState::new(cwd),
+                    SessionKind::Loaded,
+                    None,
+                    default_effort,
+                )
+            })
     }
 
     /// Fold non-delta changes into the session's entities. The scroller and
@@ -1015,9 +1169,17 @@ impl ChatView {
                 chat.draft = String::new();
             }
             if let Some(client) = &self.client {
-                let prompt_id = client.prompt(session, &text);
+                // Piece 10 step 6: the prompt after a successful resume
+                // carries the session's effort; a loaded session never
+                // carries a folder — it runs where its log says.
+                let effort = self
+                    .sessions
+                    .get(session)
+                    .map(|chat| chat.effort.clone());
+                let prompt_id = client.prompt(session, &text, None, effort.as_deref());
                 if let Some(chat) = self.sessions.get_mut(session) {
                     chat.prompt_id = Some(prompt_id);
+                    chat.prompted = true;
                 }
                 self.pending_requests.insert(
                     prompt_id,
@@ -1071,6 +1233,27 @@ impl ChatView {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                // Piece 10 step 6: the session's effort is the last
+                // `request/header` the log recorded; a log without one
+                // keeps the inherited effort.
+                let mut logged_effort = None;
+                for env in &events {
+                    if env.get("type").and_then(Value::as_str) != Some("request/header") {
+                        continue;
+                    }
+                    if let Some(effort) = env
+                        .get("data")
+                        .and_then(|data| data.get("header"))
+                        .and_then(|header| header.get("config"))
+                        .and_then(|config| config.get("reasoningEffort"))
+                        .and_then(Value::as_str)
+                    {
+                        logged_effort = Some(effort.to_string());
+                    }
+                }
+                if let Some(effort) = logged_effort {
+                    chat.effort = effort;
+                }
                 for env in events {
                     chat.state.apply(AppMsg::Event(env));
                 }
@@ -1187,16 +1370,22 @@ impl Render for ChatView {
         let weak = cx.entity().downgrade();
         let probe = self.bounds_probe.clone();
 
-        // The title bar and the footer follow the session on screen (piece 10
-        // step 4b): the folder of its sidebar row when the list knows it, else
-        // the app's own cwd.
-        let folder_cwd = self
-            .active
-            .as_deref()
-            .and_then(|id| self.rows.iter().find(|row| row.id == id))
-            .map(|row| row.cwd.clone())
-            .filter(|cwd| !cwd.is_empty())
-            .unwrap_or_else(|| self.cwd.clone());
+        // The title bar and the footer follow the session on screen: the
+        // session's own folder (piece 10 step 6 — picked, inherited, or
+        // from its sidebar row), else the row's cwd when the list knows it,
+        // else the app's own cwd.
+        let folder_cwd = {
+            let chat_folder = self
+                .active_chat()
+                .and_then(|chat| chat.folder.clone());
+            let row_cwd = self
+                .active
+                .as_deref()
+                .and_then(|id| self.rows.iter().find(|row| row.id == id))
+                .map(|row| row.cwd.clone())
+                .filter(|cwd| !cwd.is_empty());
+            chat_folder.or(row_cwd).unwrap_or_else(|| self.cwd.clone())
+        };
         let folder = folder_name(&folder_cwd);
 
         let conversation_scroller = MessageScroller::new(
@@ -1379,6 +1568,91 @@ impl Render for ChatView {
                 probe.borrow_mut().insert("send".into(), bounds);
             }
         });
+
+        // Piece 10 step 6: the control row above the composer — the
+        // session's folder and its reasoning effort. The folder is a
+        // button while the session has no messages (the first prompt
+        // records it server-side) and a plain label after; the effort
+        // dropdown rides every prompt, so a change applies from the next
+        // message on.
+        let folder_editable = self
+            .active_chat()
+            .is_some_and(|chat| chat.state.items.is_empty());
+        let folder_path = self
+            .active_chat()
+            .and_then(|chat| chat.folder.clone())
+            .unwrap_or_else(|| self.cwd.clone());
+        let effort_value = self
+            .active_chat()
+            .map(|chat| chat.effort.clone())
+            .unwrap_or_else(|| self.default_effort.clone());
+        let folder_control: AnyElement = if folder_editable {
+            let weak_pick = weak.clone();
+            let folder_label: SharedString = if folder_path == self.cwd {
+                "Choose folder…".into()
+            } else {
+                folder_name(&folder_path).into()
+            };
+            Button::new("folder-control")
+                .label(folder_label)
+                .ghost()
+                .xsmall()
+                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    if let Some(view) = weak_pick.upgrade() {
+                        view.update(cx, |view, cx| view.pick_folder(cx));
+                    }
+                })
+                .into_any_element()
+        } else {
+            div()
+                .id("folder-control")
+                .text_sm()
+                .text_color(tokens.colors.muted_foreground)
+                .child(folder_name(&folder_path))
+                .into_any_element()
+        };
+        let weak_effort = weak.clone();
+        let effort_control = Button::new("effort-control")
+            .label(format!("Effort: {}", effort_label(&effort_value)))
+            .ghost()
+            .xsmall()
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for (label, value) in EFFORT_CHOICES {
+                    let weak_item = weak_effort.clone();
+                    let value = value.to_string();
+                    let checked = value == effort_value;
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(checked)
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                if let Some(view) = weak_item.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        view.set_effort(&value, cx);
+                                    });
+                                }
+                            }),
+                    );
+                }
+                menu
+            });
+        let control_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .pb_1()
+            .flex_shrink_0()
+            .w_full()
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("control-row".into(), bounds);
+                }
+            })
+            .child(folder_control)
+            .child(effort_control);
 
         let input_row = div().flex().flex_row()
             .gap_2()
@@ -1781,7 +2055,10 @@ impl Render for ChatView {
         if let Some(banner) = error_banner {
             chat_column = chat_column.child(banner);
         }
-        let chat_column = chat_column.child(input_row).child(footer);
+        let chat_column = chat_column
+            .child(control_row)
+            .child(input_row)
+            .child(footer);
 
         let mut body = div().flex().flex_row().flex_1().min_h_0();
         if let Some(sidebar) = sidebar {
@@ -2249,6 +2526,9 @@ struct Args {
     cwd: String,
     server: Option<String>,
     effort: String,
+    /// True when `--effort` was given: the new-session effort then is the
+    /// flag's value, else [`DEFAULT_NEW_SESSION_EFFORT`] (piece 10 step 6).
+    effort_explicit: bool,
 }
 
 fn parse_args() -> Args {
@@ -2257,6 +2537,7 @@ fn parse_args() -> Args {
         .unwrap_or_else(|_| ".".into());
     let mut server = None;
     let mut effort = "low".to_string();
+    let mut effort_explicit = false;
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
         match arg.as_str() {
@@ -2273,6 +2554,7 @@ fn parse_args() -> Args {
             "--effort" => {
                 if let Some(v) = argv.next() {
                     effort = v;
+                    effort_explicit = true;
                 }
             }
             other => eprintln!("dsh-app: ignoring unknown argument {other}"),
@@ -2282,6 +2564,7 @@ fn parse_args() -> Args {
         cwd,
         server,
         effort,
+        effort_explicit,
     }
 }
 
@@ -2389,13 +2672,25 @@ fn main() {
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
-                        ChatView::new(
+                        let mut view = ChatView::new(
                             window,
                             cx,
                             Some(client),
                             args.cwd.clone(),
                             Rc::new(RefCell::new(HashMap::new())),
-                        )
+                        );
+                        // Piece 10 step 6: `--effort` sets the new-session
+                        // effort (the first session included); without it
+                        // new sessions start at DEFAULT_NEW_SESSION_EFFORT.
+                        if args.effort_explicit {
+                            view.default_effort = args.effort.clone();
+                            if let Some(active) = view.active.clone() {
+                                if let Some(chat) = view.sessions.get_mut(&active) {
+                                    chat.effort = args.effort.clone();
+                                }
+                            }
+                        }
+                        view
                     })
                 },
             )

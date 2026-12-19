@@ -56,6 +56,9 @@ pub struct Conversation {
     /// request reuses the same tail with a different token cap.
     tail_prefix: String,
     tail_suffix: String,
+    /// The tail's token cap, kept so [`Conversation::set_reasoning_effort`]
+    /// (piece 10 step 6) can rebuild the tail without reparsing it.
+    max_completion_tokens: u32,
 }
 
 impl Conversation {
@@ -82,12 +85,7 @@ impl Conversation {
         tail_prefix.push_str(",\"store\":false");
         tail_prefix.push_str(",\"max_completion_tokens\":");
         let mut tail_suffix = String::new();
-        tail_suffix.push_str(",\"tools\":");
-        // Inserted as raw JSON; never re-serialized.
-        tail_suffix.push_str(tools);
-        tail_suffix.push_str(",\"reasoning_effort\":");
-        tail_suffix.push_str(&json_string(&head.reasoning_effort));
-        tail_suffix.push('}');
+        build_tail_suffix(&mut tail_suffix, tools, &head.reasoning_effort);
         let tail = format!(
             "{tail_prefix}{}{tail_suffix}",
             head.max_completion_tokens
@@ -100,7 +98,24 @@ impl Conversation {
             tail,
             tail_prefix,
             tail_suffix,
+            max_completion_tokens: head.max_completion_tokens,
         }
+    }
+
+    /// Piece 10 step 6: changes the conversation's `reasoning_effort` for
+    /// every request from now on. Only the tail is rebuilt — the messages
+    /// keep their bytes, and the summarization tail follows the new effort
+    /// too, because it reuses `tail_suffix`. A running turn is untouched:
+    /// the caller applies this when the worker claims the next prompt.
+    pub fn set_reasoning_effort(&mut self, effort: &str) {
+        let tools = include_str!("assets/tools.json");
+        let mut tail_suffix = String::new();
+        build_tail_suffix(&mut tail_suffix, tools, effort);
+        self.tail = format!(
+            "{}{}{}",
+            self.tail_prefix, self.max_completion_tokens, tail_suffix
+        );
+        self.tail_suffix = tail_suffix;
     }
 
     /// Appends one message after the last one: truncates the text back to
@@ -138,6 +153,7 @@ impl Conversation {
             tail,
             tail_prefix: _,
             tail_suffix: _,
+            max_completion_tokens: _,
         } = self;
         text.truncate(messages_end);
         text.push_str(&tail);
@@ -244,6 +260,19 @@ fn kind_of(message: &Message) -> MessageKind {
         },
         Message::ToolResult { .. } => MessageKind::ToolResult,
     }
+}
+
+/// The tail from `,"tools":` to the final "}" (piece 9): the tools asset
+/// and the reasoning effort, in dsh's key order. Shared by
+/// [`Conversation::new`] and [`Conversation::set_reasoning_effort`] so a
+/// rebuilt tail keeps the same bytes apart from the effort value.
+fn build_tail_suffix(out: &mut String, tools: &str, effort: &str) {
+    out.push_str(",\"tools\":");
+    // Inserted as raw JSON; never re-serialized.
+    out.push_str(tools);
+    out.push_str(",\"reasoning_effort\":");
+    out.push_str(&json_string(effort));
+    out.push('}');
 }
 
 /// Writes one message after the developer one, in dsh's exact key order and

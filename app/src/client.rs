@@ -55,7 +55,16 @@ pub enum ServerMsg {
 
 /// Commands from the UI to the writer thread.
 enum Cmd {
-    Prompt { id: i64, session_id: String, text: String },
+    /// Piece 10 step 6: `cwd` and `effort` are the prompt's optional
+    /// per-session params — `None` leaves the key off the frame, so a
+    /// prompt without them is byte-identical to before the step.
+    Prompt {
+        id: i64,
+        session_id: String,
+        text: String,
+        cwd: Option<String>,
+        effort: Option<String>,
+    },
     Interrupt { id: i64, session_id: String },
     /// A generic client-to-server request (piece 10 step 4b): the writer
     /// sends `{id, method, params}` and the answer comes back on the event
@@ -162,8 +171,17 @@ impl Client {
 
     /// Queue a prompt for `session_id`; returns the request id (matched on
     /// the response). The session id is the UI's: the server logs the run
-    /// under it when it has the `session-<uuid v4>` form.
-    pub fn prompt(&self, session_id: &str, text: &str) -> i64 {
+    /// under it when it has the `session-<uuid v4>` form. `cwd` and
+    /// `effort` ride the frame when present (piece 10 step 6): the first
+    /// prompt of a created session names its folder, and every prompt
+    /// carries the session's effort.
+    pub fn prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+        cwd: Option<&str>,
+        effort: Option<&str>,
+    ) -> i64 {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let _ = self
             .cmd_tx
@@ -171,6 +189,8 @@ impl Client {
                 id,
                 session_id: session_id.to_string(),
                 text: text.to_string(),
+                cwd: cwd.map(str::to_string),
+                effort: effort.map(str::to_string),
             });
         id
     }
@@ -295,15 +315,32 @@ fn spawn_writer(
         let mut child = child;
         for cmd in cmd_rx {
             let req = match cmd {
-                Cmd::Prompt { id, session_id, text } => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "method": "session/prompt",
-                    "params": {
+                Cmd::Prompt {
+                    id,
+                    session_id,
+                    text,
+                    cwd,
+                    effort,
+                } => {
+                    let mut params = json!({
                         "sessionId": session_id,
                         "contentBlocks": [ { "type": "text", "text": text } ],
+                    });
+                    // Piece 10 step 6: the optional keys appear only when
+                    // the UI carries them.
+                    if let Some(cwd) = cwd {
+                        params["cwd"] = json!(cwd);
                     }
-                }),
+                    if let Some(effort) = effort {
+                        params["reasoningEffort"] = json!(effort);
+                    }
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "session/prompt",
+                        "params": params,
+                    })
+                }
                 Cmd::Interrupt { id, session_id } => json!({
                     "jsonrpc": "2.0",
                     "id": id,

@@ -51,7 +51,7 @@ fn assert_regions_inside_window(probe: &Probe) {
         !bounds.is_empty(),
         "the draw captured no bounds; the probes never ran"
     );
-    for name in ["title-bar", "input-row", "send", "footer"] {
+    for name in ["title-bar", "control-row", "input-row", "send", "footer"] {
         let Some(b) = bounds.get(name) else {
             panic!(
                 "no bounds captured for `{name}`; captured: {:?}",
@@ -1197,3 +1197,177 @@ async fn two_hundred_rows_scroll_the_sidebar_in_a_900x600_window(cx: &mut TestAp
     );
 }
 
+/// Piece 10 step 6: the control row sits between the transcript and the
+/// composer. Its probe must exist, keep a positive size inside the window
+/// (assert_regions_inside_window), and lie above the input row.
+#[gpui_kit::test]
+async fn control_row_sits_above_the_composer(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+    assert_regions_inside_window(&capture);
+    let bounds = capture.borrow();
+    let control = match bounds.get("control-row") {
+        Some(b) => b,
+        None => panic!(
+            "no bounds captured for `control-row`; captured: {:?}",
+            bounds.keys().collect::<Vec<_>>()
+        ),
+    };
+    let input = bounds.get("input-row").expect("input-row bounds");
+    assert!(
+        control.origin.y + control.size.height <= input.origin.y,
+        "the control row is not above the input row: {control:?} vs {input:?}"
+    );
+}
+
+/// Piece 10 step 6: a new session inherits the folder and the effort of
+/// the session on screen; the first session starts with the view's
+/// default effort and no folder until the folder control picks one.
+#[gpui_kit::test]
+async fn a_new_session_inherits_folder_and_effort(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    // The first session starts with the view's default effort, no folder.
+    let (first_effort, first_folder) = cx.update(|app| {
+        let view = view.clone();
+        view.update(app, |v, _| {
+            let active = v.active.clone().expect("the first session");
+            let chat = v.sessions.get(&active).expect("the active chat");
+            (chat.effort.clone(), chat.folder.clone())
+        })
+    });
+    assert_eq!(first_effort, super::DEFAULT_NEW_SESSION_EFFORT);
+    assert_eq!(
+        first_folder, None,
+        "the first session starts without a folder"
+    );
+
+    // The session on screen takes a folder and an effort; the next session
+    // inherits both.
+    cx.update(|app| {
+        let view = view.clone();
+        view.update(app, |v, cx| {
+            let active = v.active.clone().expect("the first session");
+            let chat = v.sessions.get_mut(&active).expect("the active chat");
+            chat.folder = Some("/tmp/inherited".into());
+            chat.effort = "xhigh".into();
+            v.new_session(cx);
+        });
+    });
+
+    let (folder, effort) = cx.update(|app| {
+        let view = view.clone();
+        view.update(app, |v, _| {
+            let active = v.active.clone().expect("a session on screen");
+            let chat = v.sessions.get(&active).expect("the active chat");
+            (chat.folder.clone(), chat.effort.clone())
+        })
+    });
+    assert_eq!(folder.as_deref(), Some("/tmp/inherited"));
+    assert_eq!(effort, "xhigh");
+}
+
+/// Piece 10 step 6: a loaded session takes its folder from the sidebar row
+/// — the log's header carries it — and the folder locks once the session
+/// has messages, because the server records the folder on the first prompt.
+#[gpui_kit::test]
+async fn the_folder_comes_from_the_row_and_locks_with_the_first_message(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    cx.update(|app| {
+        let view = view.clone();
+        view.update(app, |v, cx| {
+            v.rows.push(SessionRow {
+                id: "sess-loaded".into(),
+                title: "Session".into(),
+                cwd: "/tmp/from-row".into(),
+                updated: 0,
+                running: false,
+                waiting_approval: false,
+            });
+            v.open_session("sess-loaded", cx);
+        });
+    });
+
+    let (folder, state_cwd, items) = cx.update(|app| {
+        let view = view.clone();
+        view.update(app, |v, _| {
+            let chat = v.sessions.get("sess-loaded").expect("the loaded session");
+            (
+                chat.folder.clone(),
+                chat.state.cwd.to_string(),
+                chat.state.items.len(),
+            )
+        })
+    });
+    assert_eq!(folder.as_deref(), Some("/tmp/from-row"));
+    assert_eq!(
+        state_cwd, "/tmp/from-row",
+        "the transcript did not follow the row's folder"
+    );
+    assert_eq!(items, 0, "a freshly opened session starts empty");
+
+    // The session's first message: the folder locks with it.
+    cx.update(|app| {
+        let view = view.clone();
+        view.update(app, |v, _| {
+            let state = v.active_state_mut().expect("the active state");
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "user/message",
+                "seq": 1,
+                "time": "2026-12-18T00:00:00Z",
+                "data": {
+                    "turn": 1,
+                    "step": 1,
+                    "source": { "kind": "user" },
+                    "content": [ { "type": "text", "text": "hi" } ]
+                }
+            })));
+        });
+    });
+
+    let items = cx.update(|app| {
+        let view = view.clone();
+        view.update(app, |v, _| {
+            v.sessions
+                .get("sess-loaded")
+                .expect("the loaded session")
+                .state
+                .items
+                .len()
+        })
+    });
+    assert_eq!(items, 1, "the user message did not fold into the session");
+
+    // The locked control row still renders inside the window, above the
+    // composer.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let control = bounds
+        .get("control-row")
+        .expect("control-row bounds after the first message");
+    let input = bounds.get("input-row").expect("input-row bounds");
+    assert!(
+        control.origin.y + control.size.height <= input.origin.y,
+        "the locked control row is not above the input row: {control:?} vs {input:?}"
+    );
+}

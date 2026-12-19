@@ -3026,3 +3026,413 @@ fn a_plain_session_id_gets_a_fresh_log_id_in_the_list() {
     server.close_stdin();
     server.join();
 }
+
+// ---------------------------------------------------------------------------
+// Piece 10 step 6: the prompt's per-session folder and effort
+// ---------------------------------------------------------------------------
+
+/// A prompt frame carrying the optional piece-10-step-6 params: `cwd`
+/// names the session's folder, `effort` the session's reasoning effort.
+/// `None` leaves the key off the frame, so a prompt without them is
+/// byte-identical to before the step.
+fn prompt_with(
+    server: &Server,
+    id: i64,
+    session: &str,
+    text: &str,
+    cwd: Option<&Path>,
+    effort: Option<&str>,
+) {
+    let mut params = json!({
+        "sessionId": session,
+        "contentBlocks": [{"type": "text", "text": text}],
+    });
+    if let Some(cwd) = cwd {
+        params["cwd"] = json!(cwd.to_string_lossy());
+    }
+    if let Some(effort) = effort {
+        params["reasoningEffort"] = json!(effort);
+    }
+    server.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "session/prompt",
+        "params": params,
+    }));
+}
+
+/// True when the session root does not exist or holds no entry.
+fn root_is_empty(root: &Path) -> bool {
+    match fs::read_dir(root) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => true,
+    }
+}
+
+/// The first line of a session log: the session header.
+fn log_header(log: &Path) -> Value {
+    let body = fs::read_to_string(log).expect("the log reads");
+    let line = body.lines().next().expect("the log carries a header line");
+    serde_json::from_str(line).expect("the header line parses")
+}
+
+/// Test 1 — the prompt without the new params: the wire is byte-identical
+/// to before the step, the route's effort drives the request, and the
+/// session runs in the route's folder.
+#[test]
+fn a_prompt_without_the_new_params_uses_the_route_effort_and_folder() {
+    let dir = workspace("serve-step6-default");
+    let root = dir.join("sessions");
+    let mut server = spawn_server(vec![text_turn("hi")], root.clone());
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 1, "s1", "hello");
+    wait(&server, 2, "s1");
+    collect_until_idle(&server, "s1");
+
+    let requests = server.request_log();
+    assert_eq!(requests.len(), 1, "one request per prompt");
+    assert!(
+        requests[0].ends_with(r#","reasoning_effort":"low"}"#),
+        "the request ends with the route effort: {}",
+        &requests[0][requests[0].len().saturating_sub(60)..]
+    );
+
+    // The log: the session runs in the route's folder, and the
+    // request/header carries the same effort.
+    let log = find_session_log(&root);
+    let header = log_header(&log);
+    assert_eq!(
+        header["cwd"],
+        Value::String(dir.to_string_lossy().into_owned()),
+        "the session header names the route's folder"
+    );
+    let body = fs::read_to_string(&log).expect("the log reads");
+    assert!(
+        body.contains(r#""reasoningEffort":"low""#),
+        "the log's request/header carries the route effort"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+/// Test 2 — the effort from the prompt's param and from the route: same
+/// folder, same script, same effort value — the two processes' requests
+/// are byte-identical apart from the opening's wall clock (normalized).
+#[test]
+fn a_prompt_effort_and_a_route_effort_produce_identical_requests() {
+    let dir = workspace("serve-step6-identity");
+    fs::write(dir.join("seed.txt"), "seed content\nline two\n").expect("seed.txt");
+    let root_a = dir.join("sessions-a");
+    let root_b = dir.join("sessions-b");
+    let script = || read_then_text_turns();
+
+    // A: the route is low, the prompt carries high.
+    let mut server_a = spawn_server(script(), root_a.clone());
+    initialize(&mut server_a, &dir, false);
+    prompt_with(&server_a, 1, "s1", "read the seed", None, Some("high"));
+    wait(&server_a, 2, "s1");
+    collect_until_idle(&server_a, "s1");
+
+    // B: the route carries high at initialize; the prompt carries nothing.
+    let mut server_b = spawn_server(script(), root_b.clone());
+    let mut params = init_params(&dir, false);
+    params["reasoningEffort"] = json!("high");
+    server_b.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params,
+    }));
+    let frame = server_b.recv();
+    assert_eq!(frame["id"], json!(1), "the initialize answer: {frame}");
+    prompt(&server_b, 2, "s1", "read the seed");
+    wait(&server_b, 3, "s1");
+    collect_until_idle(&server_b, "s1");
+
+    let req_a = server_a.request_log();
+    let req_b = server_b.request_log();
+    assert_eq!(req_a.len(), 2, "A sent two model requests");
+    assert_eq!(req_b.len(), 2, "B sent two model requests");
+    for (a, b) in req_a.iter().zip(&req_b) {
+        assert_eq!(
+            normalize_time_line(a),
+            normalize_time_line(b),
+            "the two processes' requests differ"
+        );
+    }
+    assert!(
+        req_a[0].ends_with(r#","reasoning_effort":"high"}"#),
+        "A's request carries the prompt's effort"
+    );
+
+    server_a.close_stdin();
+    server_a.join();
+    server_b.close_stdin();
+    server_b.join();
+}
+
+/// Test 3 — an invalid effort: the prompt answers an error and creates
+/// nothing — no session, no log, no queue entry; the route stays usable.
+#[test]
+fn an_invalid_effort_answers_and_creates_nothing() {
+    let dir = workspace("serve-step6-bad-effort");
+    let root = dir.join("sessions");
+    let mut server = spawn_server(vec![text_turn("x")], root.clone());
+    initialize(&mut server, &dir, false);
+
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+        "params": {
+            "sessionId": "s1",
+            "contentBlocks": [{"type": "text", "text": "hello"}],
+            "reasoningEffort": "medium",
+        },
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(1));
+    assert_eq!(frame["error"]["code"], json!(-32603));
+    assert_eq!(
+        frame["error"]["message"],
+        json!("session/prompt: reasoningEffort must be one of off, low, high, xhigh")
+    );
+    assert!(root_is_empty(&root), "the refused prompt created nothing");
+
+    // The route stays usable: a valid prompt runs and reaches the model.
+    prompt(&server, 2, "s1", "hello");
+    wait(&server, 3, "s1");
+    collect_until_idle(&server, "s1");
+    let requests = server.request_log();
+    assert_eq!(requests.len(), 1, "only the valid prompt reached the model");
+    assert!(requests[0].ends_with(r#","reasoning_effort":"low"}"#));
+
+    server.close_stdin();
+    server.join();
+}
+
+/// Test 4 — a cwd that is not a folder: the prompt answers an error and
+/// creates nothing; a file is not a folder either.
+#[test]
+fn a_cwd_that_is_not_a_directory_answers_and_creates_nothing() {
+    let dir = workspace("serve-step6-bad-cwd");
+    fs::write(dir.join("seed.txt"), "seed\n").expect("seed.txt");
+    let root = dir.join("sessions");
+    let mut server = spawn_server(vec![text_turn("x")], root.clone());
+    initialize(&mut server, &dir, false);
+
+    // A path that does not exist.
+    let missing = dir.join("no-such-folder");
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+        "params": {
+            "sessionId": "s1",
+            "contentBlocks": [{"type": "text", "text": "hello"}],
+            "cwd": missing.to_string_lossy(),
+        },
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(1));
+    assert_eq!(frame["error"]["code"], json!(-32603));
+    assert!(
+        frame["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("session/prompt: cwd ")),
+        "the error names the cwd: {frame}"
+    );
+    assert!(root_is_empty(&root), "the refused prompt created nothing");
+
+    // A file: not a folder.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+        "params": {
+            "sessionId": "s1",
+            "contentBlocks": [{"type": "text", "text": "hello"}],
+            "cwd": dir.join("seed.txt").to_string_lossy(),
+        },
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(2));
+    assert_eq!(frame["error"]["code"], json!(-32603));
+    assert_eq!(
+        frame["error"]["message"],
+        json!(format!(
+            "session/prompt: cwd {} is not a directory",
+            dir.join("seed.txt").to_string_lossy()
+        ))
+    );
+    assert!(root_is_empty(&root), "the refused prompt created nothing");
+
+    server.close_stdin();
+    server.join();
+}
+
+/// Test 5 — the folder of a session: the first prompt names it, the same
+/// folder again is fine, a different one is refused — and the session
+/// keeps running where it ran.
+#[test]
+fn a_session_keeps_its_folder_and_refuses_a_switch() {
+    let dir = workspace("serve-step6-switch");
+    let folder_a = dir.join("folder-a");
+    let folder_b = dir.join("folder-b");
+    fs::create_dir_all(&folder_a).expect("folder-a");
+    fs::create_dir_all(&folder_b).expect("folder-b");
+    let root = dir.join("sessions");
+    let mut server = spawn_server(
+        vec![text_turn("one"), text_turn("two"), text_turn("three")],
+        root.clone(),
+    );
+    initialize(&mut server, &dir, false);
+
+    // The first prompt names the session's folder.
+    prompt_with(&server, 1, "s1", "hello", Some(&folder_a), None);
+    wait(&server, 2, "s1");
+    collect_until_idle(&server, "s1");
+
+    // The same folder again: fine.
+    prompt_with(&server, 3, "s1", "again", Some(&folder_a), None);
+    wait(&server, 4, "s1");
+    collect_until_idle(&server, "s1");
+    // The second prompt's wait answer lands before the refusal's frame.
+    drain_until_response(&server, 4);
+
+    // A different folder: refused with both folders named.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+        "params": {
+            "sessionId": "s1",
+            "contentBlocks": [{"type": "text", "text": "move"}],
+            "cwd": folder_b.to_string_lossy(),
+        },
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(5));
+    assert_eq!(frame["error"]["code"], json!(-32603));
+    assert_eq!(
+        frame["error"]["message"],
+        json!(format!(
+            "session/prompt: the session runs in {}, not {}",
+            folder_a.display(),
+            folder_b.display()
+        ))
+    );
+
+    // The session keeps running in its folder: a third prompt, without a
+    // cwd, still runs — and the log names folder A.
+    prompt(&server, 6, "s1", "third");
+    wait(&server, 7, "s1");
+    collect_until_idle(&server, "s1");
+    assert_eq!(server.request_log().len(), 3, "the refusal left no request");
+    let header = log_header(&find_session_log(&root));
+    assert_eq!(
+        header["cwd"],
+        Value::String(folder_a.to_string_lossy().into_owned()),
+        "the session header names the first folder"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+/// Test 6 — the resumed session starts with the effort its log last
+/// recorded: A ran with high through the prompt's param; B, initialized
+/// with the low route, resumes and its next prompt carries high.
+#[test]
+fn a_resumed_session_starts_with_the_last_logged_effort() {
+    let dir = workspace("serve-step6-resume-effort");
+    let root = dir.join("sessions");
+
+    // A: the route is low, the prompt carries high.
+    let mut server_a = spawn_server(vec![text_turn("a")], root.clone());
+    initialize(&mut server_a, &dir, false);
+    prompt_with(&server_a, 1, "s1", "hello", None, Some("high"));
+    wait(&server_a, 2, "s1");
+    collect_until_idle(&server_a, "s1");
+    server_a.close_stdin();
+    server_a.join();
+    let id = only_session_id(&root);
+
+    // B: the route is low; the resume finds the log, and the next prompt
+    // carries the effort the log last recorded.
+    let mut server_b = spawn_server(vec![text_turn("b")], root.clone());
+    initialize(&mut server_b, &dir, false);
+    let frame = resume(&server_b, 1, &id);
+    assert_eq!(frame["result"], json!({}), "the resume answers ok: {frame}");
+    prompt(&server_b, 2, &id, "again");
+    wait(&server_b, 3, &id);
+    drain_until_response(&server_b, 3);
+    let req_b = server_b.request_log();
+    assert_eq!(req_b.len(), 1, "B sent one model request");
+    assert!(
+        req_b[0].ends_with(r#","reasoning_effort":"high"}"#),
+        "the resumed request carries the logged effort: {}",
+        &req_b[0][req_b[0].len().saturating_sub(60)..]
+    );
+    server_b.close_stdin();
+    server_b.join();
+}
+
+/// Test 7 — two sessions in two folders: each tool runs in its session's
+/// folder, so a relative read of `marker.txt` finds a different file per
+/// session.
+#[test]
+fn two_sessions_read_their_own_folders() {
+    let dir = workspace("serve-step6-two-folders");
+    let folder_a = dir.join("folder-a");
+    let folder_b = dir.join("folder-b");
+    fs::create_dir_all(&folder_a).expect("folder-a");
+    fs::create_dir_all(&folder_b).expect("folder-b");
+    fs::write(folder_a.join("marker.txt"), "content-a\n").expect("marker-a");
+    fs::write(folder_b.join("marker.txt"), "content-b\n").expect("marker-b");
+    let root = dir.join("sessions");
+
+    // A turn that reads the relative `marker.txt` in the session's folder.
+    let read_marker = |call_id: &str| Turn {
+        content: vec![
+            Block::Reasoning("I should read the marker file.".to_string()),
+            Block::ToolCall {
+                id: call_id.to_string(),
+                name: "read".to_string(),
+                arguments: "{\"file_path\":\"marker.txt\"}".to_string(),
+            },
+        ],
+        stop_reason: "toolUse".to_string(),
+        usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+    };
+    // One server, two sessions: the script's turns run in prompt order —
+    // A's read, A's answer, B's read, B's answer.
+    let script = vec![
+        read_marker("call-read-a"),
+        text_turn("read a"),
+        read_marker("call-read-b"),
+        text_turn("read b"),
+    ];
+    let mut server = spawn_server(script, root.clone());
+    initialize(&mut server, &dir, false);
+
+    prompt_with(&server, 1, "sa", "read A", Some(&folder_a), None);
+    wait(&server, 2, "sa");
+    collect_until_idle(&server, "sa");
+    prompt_with(&server, 3, "sb", "read B", Some(&folder_b), None);
+    wait(&server, 4, "sb");
+    collect_until_idle(&server, "sb");
+
+    let requests = server.request_log();
+    assert_eq!(requests.len(), 4, "two turns per session");
+    // A's tool result carries A's marker, and never B's.
+    assert!(
+        requests[1].contains("content-a"),
+        "session A's tool result carries its folder's marker"
+    );
+    assert!(
+        !requests[1].contains("content-b"),
+        "session A's request never sees B's folder"
+    );
+    // B's tool result carries B's marker, and never A's.
+    assert!(
+        requests[3].contains("content-b"),
+        "session B's tool result carries its folder's marker"
+    );
+    assert!(
+        !requests[3].contains("content-a"),
+        "session B's request never sees A's folder"
+    );
+
+    server.close_stdin();
+    server.join();
+}
