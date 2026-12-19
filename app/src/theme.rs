@@ -39,9 +39,10 @@ pub fn nn_ink() -> Hsla {
 
 /// Dimmed ink for secondary text. skin.css has no dedicated dim variable
 /// (the lab dims `--nn-ink` with opacity); this is a fixed blend kept close
-/// to that, tuned to stay readable on `#050E14`.
+/// to that. `#B4CACD` (Juan 2026-12-19): the darker `#8CA7AD` read too dim
+/// over the sidebar photo, so the blend leans toward `--nn-ink`.
 pub fn nn_dim_ink() -> Hsla {
-    Hsla::from(rgb(0x8CA7AD))
+    Hsla::from(rgb(0xB4CACD))
 }
 
 /// `--nn-card` `#081820E0`: the composer and user-bubble card, over the

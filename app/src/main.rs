@@ -26,7 +26,7 @@ use gpui_kit::component::input::{Escape as InputEscape, InputEvent, Textarea, Te
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{TextView, TextViewState};
-use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, TitleBar};
+use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, TitleBar, TITLE_BAR_HEIGHT};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -1182,7 +1182,7 @@ impl ChatView {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = cx.theme().semantic_tokens();
         let weak = cx.entity().downgrade();
         let probe = self.bounds_probe.clone();
@@ -1578,15 +1578,27 @@ impl Render for ChatView {
                 .flex_col()
                 .min_h_0()
                 .flex_shrink_0()
+                // The window-sized photo inside is clipped to the sidebar
+                // (Juan 2026-12-19); GPUI clips rectangularly, so the wash
+                // and the edge keep their own corners.
+                .overflow_hidden()
                 .on_prepaint({
                     let probe = probe.clone();
                     move |bounds, _, _| {
                         probe.borrow_mut().insert("sidebar".into(), bounds);
                     }
                 })
-                // The frosted layer: behind the content, full size. GPUI
-                // has no object-position, so the crop is centred instead of
-                // the skin's `center 55%` (RESULTS.md, piece 10 step 5).
+                // The frosted layer: behind the content, full size. The
+                // photo and the wash are both absolute, so the wash covers
+                // the photo instead of being laid out below it and clipped
+                // away at the window edge (Juan 2026-12-19). The photo is
+                // window-sized and pulled up by the title bar height, so
+                // the blurred picture lines up with the wallpaper behind
+                // the chat; the sidebar's overflow-hidden clips it (and it
+                // follows window resizes, read from `window.bounds()` every
+                // frame). GPUI has no object-position, so the crop is
+                // centred instead of the skin's `center 55%` (RESULTS.md,
+                // piece 10 step 5).
                 .child(
                     div()
                         .absolute()
@@ -1594,12 +1606,39 @@ impl Render for ChatView {
                         .left_0()
                         .size_full()
                         .child(
-                            img(sidebar_photo)
-                                .size_full()
-                                .object_fit(ObjectFit::Cover)
-                                .with_fallback(|| div().into_any_element()),
+                            div()
+                                .absolute()
+                                .top(TITLE_BAR_HEIGHT * -1.)
+                                .left_0()
+                                .w(window.bounds().size.width)
+                                .h(window.bounds().size.height)
+                                .child(
+                                    img(sidebar_photo)
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover)
+                                        .with_fallback(|| div().into_any_element()),
+                                )
+                                .on_prepaint({
+                                    let probe = probe.clone();
+                                    move |bounds, _, _| {
+                                        probe.borrow_mut().insert("photo".into(), bounds);
+                                    }
+                                }),
                         )
-                        .child(div().size_full().bg(theme::nn_sidebar_overlay())),
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .bg(theme::nn_sidebar_overlay())
+                                .on_prepaint({
+                                    let probe = probe.clone();
+                                    move |bounds, _, _| {
+                                        probe.borrow_mut().insert("wash".into(), bounds);
+                                    }
+                                }),
+                        ),
                 )
                 // The neon edge: GPUI gradients take two stops, so the
                 // skin's cyan→magenta→amber fade keeps the first two.
@@ -1740,6 +1779,14 @@ impl Render for ChatView {
                     .top_0()
                     .left_0()
                     .size_full()
+                    // Layout test: the sidebar photo must line up with this
+                    // layer, so both bounds are captured and compared.
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert("wallpaper".into(), bounds);
+                        }
+                    })
                     .child(
                         img(wallpaper)
                             .size_full()

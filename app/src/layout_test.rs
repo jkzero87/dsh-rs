@@ -166,6 +166,43 @@ async fn missing_theme_files_keep_the_layout(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn wash_covers_sidebar_and_photo_lines_up_with_wallpaper(
+    cx: &mut TestAppContext,
+) {
+    // Piece 10 step 5 fixes (Juan 2026-12-19): the wash must sit over the
+    // photo (both absolute now) and cover exactly the sidebar; the photo is
+    // window-sized and lifted by the title bar height, so its bounds equal
+    // the main wallpaper's — the sidebar clips the overflow.
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+    let bounds = capture.borrow();
+    for name in ["sidebar", "wash", "photo", "wallpaper"] {
+        assert!(
+            bounds.contains_key(name),
+            "no bounds captured for `{name}`; captured: {:?}",
+            bounds.keys().collect::<Vec<_>>()
+        );
+    }
+    let sidebar = bounds["sidebar"];
+    let wash = bounds["wash"];
+    assert_eq!(
+        wash, sidebar,
+        "the wash does not cover the sidebar: wash {wash:?}, sidebar {sidebar:?}"
+    );
+    let photo = bounds["photo"];
+    let wallpaper = bounds["wallpaper"];
+    assert_eq!(
+        photo, wallpaper,
+        "the sidebar photo does not line up with the main wallpaper: \
+         photo {photo:?}, wallpaper {wallpaper:?}"
+    );
+}
+
+#[gpui_kit::test]
 async fn fifty_items_keep_controls_inside_the_window(cx: &mut TestAppContext) {
     let capture = probe();
     let cap = capture.clone();
