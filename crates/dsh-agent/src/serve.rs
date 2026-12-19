@@ -43,12 +43,41 @@
 //!   client; an error answer, a closed stdin, or an unknown outcome rejects
 //!   it (the ask fails closed, as dsh does without an answerer).
 //!
-//! Everything else — `session/query`, `session/resume`,
-//! `session/working-directory/set`, `shutdown`, image content blocks,
-//! subagents — answers a JSON-RPC error with dsh's unsupported-method code
-//! -32601, never a silent success. A malformed line answers `-32700` and
-//! the server keeps running (dsh ignores malformed lines; dsh-rs answers
-//! them, as the task requires).
+//! - `session/resume` (piece 10 step 4a): reopens a killed session by id,
+//!   with dsh's name and params: `sessionId` (a non-empty string) and an
+//!   optional `permissionMode`. dsh-rs has no permission-presets service, so
+//!   a resume that carries one is an error, as dsh's is without the service.
+//!   The reader validates the frame, refuses a session this server already
+//!   has open, and enqueues the resume; the worker finds the session's log
+//!   under the session root, replays it into a conversation (dsh's repair
+//!   contract: a dangling tool call of an open tail turn is closed with
+//!   dsh's interrupted text in the conversation and the log, and the open
+//!   step and turn get their closing events), attaches to the log for append
+//!   under its file lock, and answers `{}`. The seq continues after the last
+//!   event, the next prompt is the turn after the last logged one, and no
+//!   second header is written. A log that cannot be rebuilt (no header, a
+//!   corrupt middle line, a compaction range the log does not carry) answers
+//!   an error naming what is missing; so do an unknown id, a session folder
+//!   that no longer exists, and a log another process holds open — and
+//!   nothing is created on any of those paths. The resumed session keeps its
+//!   logged directory, not the current route's, and a log that never opened
+//!   a turn takes its fresh opening at the first prompt.
+//! - `session/list` and `session/events` (piece 10 step 4a): dsh-rs
+//!   extensions dsh does not have. `session/list` takes an optional `cwd`
+//!   and lists the session root's sessions, optionally filtered by that
+//!   exact directory, newest first: id, title (the first line of the first
+//!   user-typed message, cut at 80 characters), cwd, createdAt, updatedAt
+//!   (the log's mtime). Unreadable logs and logs without a user-typed
+//!   message are skipped, never fatal. `session/events` takes a `sessionId`
+//!   and returns the session's log events as JSON, header excluded; an
+//!   unparseable line is skipped, so a killed log's half-written tail never
+//!   fails it. Neither needs `initialize`: they only read the session root.
+//!
+//! Everything else — `session/query`, `session/working-directory/set`,
+//! `shutdown`, image content blocks, subagents — answers a JSON-RPC error
+//! with dsh's unsupported-method code -32601, never a silent success. A
+//! malformed line answers `-32700` and the server keeps running (dsh
+//! ignores malformed lines; dsh-rs answers them, as the task requires).
 //!
 //! Threading: one reader thread parses and routes (requests to the worker,
 //! responses to the id waiters, never blocks on a turn); one worker thread
@@ -78,7 +107,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::agent_loop::{
-    DeltaAttachment, DeltaChannel, Model, StopState, run_logged_interruptible,
+    DeltaAttachment, DeltaChannel, Model, SessionLog, StopState, TurnEnd,
+    run_logged_interruptible,
 };
 use crate::approval::{Approver, DenyAllApprover, EscalationAsk};
 use crate::compaction::Compactor;
@@ -86,7 +116,8 @@ use crate::conversation::Conversation;
 use crate::escalation::escalation_reason;
 use crate::live::{self, LiveSummarizer, TimedTools};
 use crate::local_tools::LocalTools;
-use crate::session_log::{SessionWriter, WriterOptions};
+use crate::session_log::{AttachOptions, SessionWriter, WriterOptions, resolve_root};
+use crate::session_store;
 use crate::{Message, RequestHead};
 
 /// JSON-RPC error codes, as dsh's transport uses them.
@@ -194,10 +225,23 @@ struct PendingCalls {
     waiters: Mutex<HashMap<Value, Waiter>>,
 }
 
-/// A prompt the reader admitted and the worker must run.
-struct PromptItem {
-    session_id: String,
-    text: String,
+/// What the reader admits for the worker: a prompt to run as a turn, or a
+/// resume to rebuild (piece 10 step 4a). Both name a session, and the
+/// worker claims them in arrival order, so a resume queued before a prompt
+/// of the same session runs first.
+enum WorkItem {
+    Prompt { session_id: String, text: String },
+    Resume { session_id: String, request_id: Value },
+}
+
+impl WorkItem {
+    fn session_id(&self) -> &str {
+        match self {
+            WorkItem::Prompt { session_id, .. } | WorkItem::Resume { session_id, .. } => {
+                session_id
+            }
+        }
+    }
 }
 
 /// What `serve` needs beyond the wire: the model endpoint, the step cap,
@@ -228,12 +272,15 @@ pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeC
         next_id: AtomicU64::new(1),
         waiters: Mutex::new(HashMap::new()),
     });
-    let (prompt_tx, prompt_rx) = mpsc::channel::<PromptItem>();
+    let (prompt_tx, prompt_rx) = mpsc::channel::<WorkItem>();
 
     let reader_out = Arc::clone(&output);
     let reader_shared = Arc::clone(&shared);
     let reader_pending = Arc::clone(&pending_calls);
     let reader_interrupted = Arc::clone(&config.interrupted);
+    // `session/list` and `session/events` read the session root on the
+    // reader thread, so the root travels with it (piece 10 step 4a).
+    let reader_sessions_root = config.sessions_root.clone();
     let reader = thread::spawn(move || {
         reader_loop(
             input,
@@ -242,6 +289,7 @@ pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeC
             reader_pending,
             prompt_tx,
             reader_interrupted,
+            reader_sessions_root,
         )
     });
 
@@ -264,8 +312,9 @@ fn reader_loop(
     output: Arc<OutWriter>,
     shared: Arc<Shared>,
     pending_calls: Arc<PendingCalls>,
-    prompt_tx: Sender<PromptItem>,
+    prompt_tx: Sender<WorkItem>,
     interrupted: Arc<AtomicBool>,
+    sessions_root: Option<PathBuf>,
 ) {
     let mut buf: Vec<u8> = Vec::new();
     let mut line_reader = LineBuffer::new(&mut input);
@@ -322,7 +371,16 @@ fn reader_loop(
         let params = obj.get("params").cloned();
         match (id, method) {
             (Some(id), Some(method)) => {
-                handle_request(id, params, method, &output, &shared, &prompt_tx, &pending_calls);
+                handle_request(
+                    id,
+                    params,
+                    method,
+                    &output,
+                    &shared,
+                    &prompt_tx,
+                    &pending_calls,
+                    &sessions_root,
+                );
             }
             (Some(id), None) => {
                 // A response to one of the server's requests.
@@ -356,14 +414,16 @@ fn reader_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_request(
     id: Value,
     params: Option<Value>,
     method: &str,
     output: &Arc<OutWriter>,
     shared: &Arc<Shared>,
-    prompt_tx: &Sender<PromptItem>,
+    prompt_tx: &Sender<WorkItem>,
     pending_calls: &Arc<PendingCalls>,
+    sessions_root: &Option<PathBuf>,
 ) {
     match method {
         "initialize" => handle_initialize(id, params, output, shared),
@@ -373,6 +433,12 @@ fn handle_request(
         // Piece 10 step 1: stop the session's running turn. The reader
         // answers it directly — it never waits on the worker.
         "session/interrupt" => handle_interrupt(id, params, output, shared, pending_calls),
+        // Piece 10 step 4a: resume is enqueued for the worker (it rebuilds
+        // the session and answers the request); list and events read the
+        // session root and are answered by the reader directly.
+        "session/resume" => handle_resume(id, params, output, shared, prompt_tx),
+        "session/list" => handle_list(id, params, output, sessions_root),
+        "session/events" => handle_events(id, params, output, sessions_root),
         // Everything else: dsh's unsupported-method code, never a silent
         // success. `shutdown` is among them: dsh-rs serve exits on stdin
         // close instead.
@@ -532,7 +598,7 @@ fn handle_prompt(
     params: Option<Value>,
     output: &Arc<OutWriter>,
     shared: &Arc<Shared>,
-    prompt_tx: &Sender<PromptItem>,
+    prompt_tx: &Sender<WorkItem>,
 ) {
     let mut state_guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
     if !state_guard.initialized {
@@ -666,7 +732,7 @@ fn handle_prompt(
         drop(state_guard);
     }
 
-    let item = PromptItem {
+    let item = WorkItem::Prompt {
         session_id: session_id.clone(),
         text: texts.join("\n"),
     };
@@ -780,6 +846,232 @@ fn handle_interrupt(
         }
     }
     output.send(&response_frame(id, json!({})));
+}
+
+/// Piece 10 step 4a: `session/resume`, the reader half. dsh's wire contract
+/// (server.ts): `sessionId` a non-empty string, `permissionMode` an optional
+/// non-empty string, no other keys — dsh validates the params first, then
+/// refuses an uninitialized server and an already-open session; this follows
+/// the same order. The frame is enqueued for the worker, which rebuilds the
+/// session and answers the request (`{}` or an error frame); the reader sends
+/// no receipt.
+fn handle_resume(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    shared: &Arc<Shared>,
+    prompt_tx: &Sender<WorkItem>,
+) {
+    let Some(params) = params.and_then(|p| p.as_object().cloned()) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/resume: params are required".to_string(),
+        ));
+        return;
+    };
+    let session_id = match params.get("sessionId").and_then(Value::as_str) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/resume: sessionId is required".to_string(),
+            ));
+            return;
+        }
+    };
+    // dsh rejects unknown keys; same answer here.
+    if let Some(key) = params
+        .keys()
+        .find(|key| key.as_str() != "sessionId" && key.as_str() != "permissionMode")
+    {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            format!(
+                "session/resume: unknown parameter {key:?}; expected sessionId and optional permissionMode"
+            ),
+        ));
+        return;
+    }
+    // dsh-rs has no permission-presets service, so a resume that carries one
+    // fails as dsh's does without the service.
+    if params.contains_key("permissionMode") {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/resume permissionMode requires the permission-presets service".to_string(),
+        ));
+        return;
+    }
+    {
+        let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.initialized {
+            drop(state);
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "SDK server is not initialized".to_string(),
+            ));
+            return;
+        }
+        // A session this server has open (prompted or resumed) is dsh's
+        // "already open or opening" error; the worker re-checks its own map
+        // when it claims the resume.
+        if state.sessions.contains_key(&session_id) {
+            drop(state);
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                format!("SDK session is already open or opening: {session_id}"),
+            ));
+            return;
+        }
+    }
+    if prompt_tx
+        .send(WorkItem::Resume {
+            session_id: session_id.clone(),
+            request_id: id.clone(),
+        })
+        .is_err()
+    {
+        // The worker is gone: nothing can rebuild this session.
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/resume: the server is shutting down".to_string(),
+        ));
+    }
+}
+
+/// Piece 10 step 4a: `session/list`, a dsh-rs extension dsh does not have.
+/// Params: none, or an object with an optional `cwd` (an exact directory
+/// match); unknown keys are rejected. No `initialize` needed: it only reads
+/// the session root.
+fn handle_list(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    sessions_root: &Option<PathBuf>,
+) {
+    let cwd_filter = match params {
+        None | Some(Value::Null) => None,
+        Some(params) => {
+            let Some(object) = params.as_object() else {
+                output.send(&error_frame(
+                    id,
+                    INTERNAL_ERROR,
+                    "session/list: params must be an object".to_string(),
+                ));
+                return;
+            };
+            if let Some(key) = object.keys().find(|key| key.as_str() != "cwd") {
+                output.send(&error_frame(
+                    id,
+                    INTERNAL_ERROR,
+                    format!("session/list: unknown parameter {key:?}; expected optional cwd"),
+                ));
+                return;
+            }
+            match object.get("cwd") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_str() {
+                    Some(cwd) => Some(cwd.to_string()),
+                    None => {
+                        output.send(&error_frame(
+                            id,
+                            INTERNAL_ERROR,
+                            "session/list: cwd must be a string".to_string(),
+                        ));
+                        return;
+                    }
+                },
+            }
+        }
+    };
+    let root = match resolve_root(sessions_root.as_deref()) {
+        Ok(root) => root,
+        Err(e) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                format!("session/list: {e}"),
+            ));
+            return;
+        }
+    };
+    let items: Vec<Value> = session_store::list_sessions(&root, cwd_filter.as_deref())
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "sessionId": entry.session_id,
+                "title": entry.title,
+                "cwd": entry.cwd,
+                "createdAt": entry.created_at,
+                "updatedAt": entry.updated_at,
+            })
+        })
+        .collect();
+    output.send(&response_frame(id, json!({"items": items})));
+}
+
+/// Piece 10 step 4a: `session/events`, a dsh-rs extension dsh does not have.
+/// Params: `sessionId` (a non-empty string), no other keys. Returns the
+/// session's log events as JSON, the header excluded. No `initialize`
+/// needed: it only reads the session root.
+fn handle_events(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    sessions_root: &Option<PathBuf>,
+) {
+    let Some(params) = params.and_then(|p| p.as_object().cloned()) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/events: params are required".to_string(),
+        ));
+        return;
+    };
+    let session_id = match params.get("sessionId").and_then(Value::as_str) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/events: sessionId is required".to_string(),
+            ));
+            return;
+        }
+    };
+    if let Some(key) = params.keys().find(|key| key.as_str() != "sessionId") {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            format!("session/events: unknown parameter {key:?}; expected sessionId"),
+        ));
+        return;
+    }
+    let root = match resolve_root(sessions_root.as_deref()) {
+        Ok(root) => root,
+        Err(e) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                format!("session/events: {e}"),
+            ));
+            return;
+        }
+    };
+    match session_store::read_events(&root, &session_id) {
+        Ok(events) => output.send(&response_frame(id, json!({"events": events}))),
+        Err(e) => output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            format!("session/events: {e}"),
+        )),
+    }
 }
 
 fn handle_working_directory_get(
@@ -1051,7 +1343,7 @@ impl DeltaChannel for DeltaSink {
 }
 
 fn worker_loop(
-    prompt_rx: Receiver<PromptItem>,
+    prompt_rx: Receiver<WorkItem>,
     shared: Arc<Shared>,
     output: Arc<OutWriter>,
     pending_calls: Arc<PendingCalls>,
@@ -1075,72 +1367,107 @@ fn worker_loop(
         if interrupted.load(Ordering::SeqCst) {
             break;
         }
-        let session_id = next.session_id.clone();
+        let session_id = next.session_id().to_string();
 
-        // The prompt left the queue: it is claimed now.
-        {
-            let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(pending) = state.pending.get_mut(&session_id) {
-                *pending = pending.saturating_sub(1);
+        match next {
+            // Piece 10 step 4a: the worker half of `session/resume`. The
+            // resume answers its own request (`{}` or an error frame); no
+            // turn runs, so the queue decides what happens next right after.
+            WorkItem::Resume {
+                session_id,
+                request_id,
+            } => {
+                resume_session(
+                    &session_id,
+                    &request_id,
+                    &mut sessions,
+                    &shared,
+                    &output,
+                    &config,
+                );
             }
-        }
-        shared.cv.notify_all();
-
-        // The session's runtime: opened at the first prompt.
-        let runtime = match ensure_runtime(
-            &mut sessions,
-            &session_id,
-            &next.text,
-            &shared,
-            &output,
-            &config,
-        ) {
-            Ok(runtime) => runtime,
-            Err(message) => {
-                // Unreachable without a broken fixture or clock; the turn
-                // is skipped and the session goes idle again.
-                eprintln!("dsh-rs serve: {message}");
-                match follow_up(&prompt_rx, &session_id, &shared, &output, &interrupted) {
-                    Some(item) => {
-                        next = item;
-                        continue;
+            WorkItem::Prompt { session_id, text } => {
+                // The prompt left the queue: it is claimed now.
+                {
+                    let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(pending) = state.pending.get_mut(&session_id) {
+                        *pending = pending.saturating_sub(1);
                     }
-                    None => break,
                 }
+                shared.cv.notify_all();
+
+                // The session's runtime: opened at the first prompt.
+                let runtime = match ensure_runtime(
+                    &mut sessions,
+                    &session_id,
+                    &text,
+                    &shared,
+                    &output,
+                    &config,
+                ) {
+                    Ok(runtime) => runtime,
+                    Err(message) => {
+                        // Unreachable without a broken fixture or clock; the
+                        // turn is skipped and the session goes idle again.
+                        eprintln!("dsh-rs serve: {message}");
+                        match follow_up(
+                            &prompt_rx,
+                            &session_id,
+                            &shared,
+                            &output,
+                            &interrupted,
+                        ) {
+                            Some(item) => {
+                                next = item;
+                                continue;
+                            }
+                            None => break,
+                        }
+                    }
+                };
+
+                // The turn number: every prompt of a session is one turn,
+                // and the session log's seq stays continuous across them.
+                runtime.turn += 1;
+                let turn = runtime.turn;
+                if turn > 1 {
+                    // dsh appends the new prompt to the same conversation;
+                    // the log keeps appending to the same file.
+                    runtime.conversation.push(&Message::User(text.clone()));
+                }
+                let opening = match turn_opening(runtime, &session_id, turn, &text, &shared) {
+                    Ok(opening) => opening,
+                    Err(message) => {
+                        eprintln!("dsh-rs serve: {message}");
+                        match follow_up(
+                            &prompt_rx,
+                            &session_id,
+                            &shared,
+                            &output,
+                            &interrupted,
+                        ) {
+                            Some(item) => {
+                                next = item;
+                                continue;
+                            }
+                            None => break,
+                        }
+                    }
+                };
+
+                run_turn(
+                    runtime,
+                    &session_id,
+                    turn,
+                    &opening,
+                    &shared,
+                    &output,
+                    &config,
+                    &pending_calls,
+                    &interrupted,
+                );
             }
-        };
-
-        // The turn number: every prompt of a session is one turn, and the
-        // session log's seq stays continuous across them.
-        runtime.turn += 1;
-        let turn = runtime.turn;
-        if turn > 1 {
-            // dsh appends the new prompt to the same conversation; the log
-            // keeps appending to the same file.
-            runtime
-                .conversation
-                .push(&Message::User(next.text.clone()));
         }
-        let opening = if turn == 1 {
-            runtime.opening.clone()
-        } else {
-            vec![live::OpeningMessage {
-                text: next.text.clone(),
-                kind: "user",
-            }]
-        };
-
-        run_turn(
-            runtime,
-            &session_id,
-            turn,
-            &opening,
-            &shared,
-            &output,
-            &config,
-            &pending_calls,
-            &interrupted,
-        );
 
         // After the turn: the queue decides what happens next.
         match follow_up(&prompt_rx, &session_id, &shared, &output, &interrupted) {
@@ -1163,14 +1490,14 @@ fn worker_loop(
 /// the answer, and a later prompt still starts a new turn of the same
 /// session.
 fn follow_up(
-    prompt_rx: &Receiver<PromptItem>,
+    prompt_rx: &Receiver<WorkItem>,
     session_id: &str,
     shared: &Arc<Shared>,
     output: &Arc<OutWriter>,
     interrupted: &AtomicBool,
-) -> Option<PromptItem> {
+) -> Option<WorkItem> {
     match prompt_rx.try_recv() {
-        Ok(item) if item.session_id == session_id => return Some(item),
+        Ok(item) if item.session_id() == session_id => return Some(item),
         Ok(item) => {
             // Another session's prompt: idle this one first.
             mark_idle(session_id, shared, output);
@@ -1252,6 +1579,216 @@ fn ensure_runtime<'a>(
         );
     }
     Ok(sessions.get_mut(session_id).expect("just inserted"))
+}
+
+/// The step-1 opening messages of a turn: a later prompt's single user
+/// message, a new session's three, or — for a resumed log that never opened
+/// a turn (killed between the header and the first event) — a fresh opening
+/// built now from this prompt. The fresh opening is pushed into the
+/// conversation and remembered, exactly as [`ensure_runtime`] does for a new
+/// session, so the step logs it and the next turn builds on it.
+fn turn_opening(
+    runtime: &mut SessionRuntime,
+    session_id: &str,
+    turn: u64,
+    text: &str,
+    shared: &Arc<Shared>,
+) -> Result<Vec<live::OpeningMessage>, String> {
+    if turn > 1 {
+        return Ok(vec![live::OpeningMessage {
+            text: text.to_string(),
+            kind: "user",
+        }]);
+    }
+    if !runtime.opening.is_empty() {
+        return Ok(runtime.opening.clone());
+    }
+    // The resumed-log edge: the session was resumed from a log that holds
+    // no turn, so its first prompt opens it fresh.
+    let route = {
+        let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .route
+            .clone()
+            .ok_or("the server lost its route".to_string())?
+    };
+    let cwd = {
+        let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .sessions
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| route.cwd.clone())
+    };
+    let head = RequestHead {
+        model: route.model.clone(),
+        max_completion_tokens: route.max_tokens,
+        reasoning_effort: route.effort.clone(),
+    };
+    let (_, opening) = live::opening_conversation(&head, &cwd, text)?;
+    for message in &opening {
+        runtime
+            .conversation
+            .push(&Message::User(message.text.clone()));
+    }
+    runtime.opening = opening.clone();
+    Ok(opening)
+}
+
+/// Piece 10 step 4a: the worker half of `session/resume`. Rebuilds one
+/// killed session and answers its request: `{}` when the session is open
+/// again, an error frame naming what is missing when it is not. Every
+/// failure path creates nothing.
+fn resume_session(
+    session_id: &str,
+    request_id: &Value,
+    sessions: &mut HashMap<String, SessionRuntime>,
+    shared: &Arc<Shared>,
+    output: &Arc<OutWriter>,
+    config: &ServeConfig,
+) {
+    let fail = |message: String| {
+        output.send(&error_frame(request_id.clone(), INTERNAL_ERROR, message));
+    };
+    // The route: the reader checked initialization; the resumed conversation
+    // runs on the current head (the writer records the model of every
+    // `request/header`, so the head is the client's current one).
+    let route = {
+        let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        match state.route.clone() {
+            Some(route) => route,
+            None => {
+                fail("SDK server is not initialized".to_string());
+                return;
+            }
+        }
+    };
+    // The reader refused a session this server has open; the worker's map is
+    // authoritative (a resume queued behind a prompt of the same session
+    // lands here).
+    if sessions.contains_key(session_id) {
+        fail(format!("SDK session is already open or opening: {session_id}"));
+        return;
+    }
+    // The log: found under the session root, by its header id.
+    let root = match resolve_root(config.sessions_root.as_deref()) {
+        Ok(root) => root,
+        Err(e) => {
+            fail(format!("session/resume: {e}"));
+            return;
+        }
+    };
+    let path = match session_store::find_session_log(&root, session_id) {
+        Ok(path) => path,
+        Err(e) => {
+            fail(format!("session/resume: {e}"));
+            return;
+        }
+    };
+    // The session's own directory, from its header: a session runs its tools
+    // where it ran them, not wherever this server's route points now. A
+    // folder that no longer exists is an error (dsh's rule).
+    let Some((_, _, cwd_text)) = session_store::read_header(&path) else {
+        fail(format!(
+            "session/resume: {} has no readable session header",
+            path.display()
+        ));
+        return;
+    };
+    let cwd = PathBuf::from(&cwd_text);
+    if !cwd.is_dir() {
+        fail(format!(
+            "session/resume: the session folder {cwd_text} no longer exists"
+        ));
+        return;
+    }
+    // The replay: the conversation, the closers of an open tail, the seq and
+    // the turn to continue after.
+    let replay = match session_store::replay_log(&path) {
+        Ok(replay) => replay,
+        Err(e) => {
+            fail(format!("session/resume: {e}"));
+            return;
+        }
+    };
+    // The writer: append mode, the seq continues after the last event, and
+    // the log's file lock is taken. A log another process holds open is an
+    // error, not a second writer.
+    let mut writer = match SessionWriter::attach(AttachOptions {
+        path: &path,
+        last_seq: replay.last_seq,
+        model: &route.model,
+        reasoning_effort: &route.effort,
+        max_completion_tokens: route.max_tokens,
+    }) {
+        Ok(writer) => writer,
+        Err(e) => {
+            fail(format!("session/resume: {e}"));
+            return;
+        }
+    };
+    // The conversation: the developer message, then the replayed messages.
+    let head = RequestHead {
+        model: route.model.clone(),
+        max_completion_tokens: route.max_tokens,
+        reasoning_effort: route.effort.clone(),
+    };
+    let mut conversation = Conversation::new(&head);
+    for message in &replay.messages {
+        conversation.push(message);
+    }
+    // The listener before the closers: the closers are session events like
+    // any other and stream to the client.
+    let event_output = Arc::clone(output);
+    let event_session = session_id.to_string();
+    writer.set_listener(Box::new(move |line: &str| {
+        // The log line is the event envelope; parse it back so the
+        // notification carries exactly what the log recorded.
+        let event: Value = match serde_json::from_str(line) {
+            Ok(event) => event,
+            Err(_) => return,
+        };
+        event_output.send(&notification(
+            "session.event",
+            json!({"sessionId": event_session, "event": event}),
+        ));
+    }));
+    // The open tail's closers (dsh's repair contract): every dangling call
+    // gets dsh's interrupted text — in the conversation and the log — then
+    // the open step and turn close.
+    for closer in &replay.closers {
+        let text = session_store::closer_text(closer.started);
+        writer.tool_result(closer.turn, closer.step, &closer.call_id, text, true);
+        conversation.push(&Message::ToolResult {
+            content: text.to_string(),
+            tool_call_id: closer.call_id.clone(),
+        });
+    }
+    if let (Some(open_turn), Some(open_step)) = (replay.open_turn, replay.open_step) {
+        writer.step_end(open_turn, open_step);
+    }
+    if let Some(open_turn) = replay.open_turn {
+        writer.turn_end(open_turn, TurnEnd::Aborted);
+    }
+    // Register: the worker's runtime — the next prompt is the turn after the
+    // last logged one, and a log that never opened a turn takes its fresh
+    // opening at the first prompt — the session directory for the tools, and
+    // the server's session map.
+    sessions.insert(
+        session_id.to_string(),
+        SessionRuntime {
+            conversation,
+            writer,
+            turn: replay.last_turn,
+            opening: Vec::new(),
+        },
+    );
+    {
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.sessions.insert(session_id.to_string(), cwd);
+    }
+    shared.cv.notify_all();
+    output.send(&response_frame(request_id.clone(), json!({})));
 }
 
 /// Runs one prompt as one turn of its session.

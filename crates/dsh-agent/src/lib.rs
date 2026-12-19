@@ -20,6 +20,7 @@ pub mod local_tools;
 pub mod read_output;
 pub mod serve;
 pub mod session_log;
+pub mod session_store;
 
 /// The parts of a request head that stay fixed within a conversation.
 pub struct RequestHead {

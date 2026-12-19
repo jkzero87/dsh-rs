@@ -66,7 +66,9 @@ use dsh_llm::{Block, Turn};
 /// The dsh format generation this writer produces.
 const VERSION: u64 = 4;
 /// The log file name inside a session directory.
-const FILE_NAME: &str = "session.v4.jsonl";
+/// The log file name inside a session directory. The store (piece 10 step
+/// 4a) walks the root for this name; one definition, both users.
+pub const FILE_NAME: &str = "session.v4.jsonl";
 /// The default session root under the home directory.
 const DEFAULT_ROOT: &str = ".local/share/dsh-rs/sessions";
 /// The dsh tree dsh-rs must never write into.
@@ -85,6 +87,22 @@ pub struct WriterOptions<'a> {
     /// The reasoning effort of the run.
     pub reasoning_effort: &'a str,
     /// The token budget of the run, as `maxTokens`.
+    pub max_completion_tokens: u32,
+}
+
+/// What [`SessionWriter::attach`] needs to resume one existing log: its
+/// path, the seq to continue after, and the head the resumed conversation
+/// runs on (the writer records the model in every `request/header`, so the
+/// resumed head is the client's current one).
+pub struct AttachOptions<'a> {
+    /// The existing `session.v4.jsonl`, found by
+    /// [`crate::session_store::find_session_log`].
+    pub path: &'a Path,
+    /// The highest event seq in the log; the first written event is the one
+    /// after it.
+    pub last_seq: u64,
+    pub model: &'a str,
+    pub reasoning_effort: &'a str,
     pub max_completion_tokens: u32,
 }
 
@@ -138,13 +156,7 @@ impl SessionWriter {
 /// the dsh tree, creates the session directory, opens the log 0600 and
 /// writes the session header.
 fn build(options: WriterOptions) -> Result<SessionWriter, String> {
-    let root = match options.sessions_root {
-        Some(root) => root.to_path_buf(),
-        None => home_dir()
-            .ok_or("no home directory; pass --sessions-dir DIR")?
-            .join(DEFAULT_ROOT),
-    };
-    guard_not_dsh_tree(&root)?;
+    let root = resolve_root(options.sessions_root)?;
 
     let cwd = options.cwd;
     let session_id = format!(
@@ -164,6 +176,17 @@ fn build(options: WriterOptions) -> Result<SessionWriter, String> {
         .mode(0o600)
         .open(&file_path)
         .map_err(|e| format!("opening {}: {e}", file_path.display()))?;
+    // The lock the resume path checks: a new writer holds the log for as
+    // long as it lives, so no second process can resume (or open) the same
+    // session while this one runs. A new session's directory carries a
+    // fresh uuid, so this cannot conflict in practice; a failure falls back
+    // to the silent writer like any other open failure.
+    if let Err(e) = file.try_lock() {
+        return Err(format!(
+            "session log {} is open in another process: {e}",
+            file_path.display()
+        ));
+    }
     // The create mode is masked by umask; pin 0600 like the grep spill does.
     if file.set_permissions(std::fs::Permissions::from_mode(0o600)).is_err() {
         return Err(format!("setting 0600 on {}: permission failed", file_path.display()));
@@ -210,6 +233,44 @@ fn build(options: WriterOptions) -> Result<SessionWriter, String> {
 }
 
 impl SessionWriter {
+    /// Resumes an existing log (piece 10 step 4a): opens it for append,
+    /// takes its file lock, continues the seq after `last_seq`, and writes
+    /// no second header — the header the killed writer left is the session's
+    /// one and only header.
+    ///
+    /// The lock is `flock(LOCK_EX | LOCK_NB)` on the open file description:
+    /// it is held for as long as the writer lives (the whole `serve` process,
+    /// since the runtime keeps the writer) and released when the process
+    /// exits. A second server — even in the same process, where two open
+    /// file descriptions conflict — that resumes the same session gets a
+    /// clear error here instead of two writers interleaving lines.
+    pub fn attach(options: AttachOptions) -> Result<SessionWriter, String> {
+        let file = OpenOptions::new()
+            // Append implies write; the log keeps its size and gains lines.
+            .append(true)
+            .open(options.path)
+            .map_err(|e| format!("opening {}: {e}", options.path.display()))?;
+        if let Err(e) = file.try_lock() {
+            return Err(format!(
+                "session log {} is open in another process: {e}",
+                options.path.display()
+            ));
+        }
+        Ok(SessionWriter {
+            file: Some(file),
+            path: Some(options.path.to_path_buf()),
+            // The seq continues after the killed writer's last event.
+            seq: options.last_seq + 1,
+            // No second header: `turn_start` resets this flag so the next
+            // turn logs its `request/header` like any continuing session.
+            header_logged: true,
+            model: options.model.to_string(),
+            reasoning_effort: options.reasoning_effort.to_string(),
+            max_completion_tokens: options.max_completion_tokens,
+            listener: None,
+        })
+    }
+
     /// A writer with no log: every method is a no-op, `path` is `None`.
     fn silent() -> SessionWriter {
         SessionWriter {
@@ -791,6 +852,22 @@ fn guard_not_dsh_tree(root: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// The session root a run uses: `--sessions-dir DIR`, or
+/// `~/.local/share/dsh-rs/sessions` when none is given. The writer opens
+/// logs under it and the store (piece 10 step 4a: `session/list`,
+/// `session/events`, `session/resume`) reads them through the same
+/// resolution, so the dsh-tree guard and the default apply to both exactly.
+pub fn resolve_root(sessions_root: Option<&Path>) -> Result<PathBuf, String> {
+    let root = match sessions_root {
+        Some(root) => root.to_path_buf(),
+        None => home_dir()
+            .ok_or("no home directory; pass --sessions-dir DIR")?
+            .join(DEFAULT_ROOT),
+    };
+    guard_not_dsh_tree(&root)?;
+    Ok(root)
 }
 
 /// Creates `path` and every missing parent with mode 0700. `create_dir_all`

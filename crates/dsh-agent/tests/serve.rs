@@ -339,11 +339,12 @@ fn spawn_server(script: Vec<Turn>, sessions_root: PathBuf) -> Server {
             Box::new(ScriptModel {
                 turns: Arc::clone(&factory_script),
                 requests: Arc::clone(&factory_requests),
-            })
+            }) as Box<dyn Model>
         }),
         Arc::clone(&requests),
         interrupted,
         sessions_root,
+        dsh_agent::compaction::DEFAULT_COMPACT_AT,
     )
 }
 
@@ -367,6 +368,7 @@ fn spawn_server_live(base_url: String, sessions_root: PathBuf) -> Server {
         Arc::clone(&requests),
         interrupted,
         sessions_root,
+        dsh_agent::compaction::DEFAULT_COMPACT_AT,
     )
 }
 
@@ -379,6 +381,7 @@ fn spawn_with_factory(
     requests: Arc<Mutex<Vec<String>>>,
     interrupted: Arc<AtomicBool>,
     sessions_root: PathBuf,
+    compact_at: u64,
 ) -> Server {
     pin_empty_instructions_home();
     let (client_end, server_in) = Chan::pair();
@@ -387,7 +390,7 @@ fn spawn_with_factory(
     let config = ServeConfig {
         base_url,
         max_steps: 50,
-        compact_at: dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        compact_at,
         sessions_root: Some(sessions_root),
         model_factory,
         interrupted: Arc::clone(&interrupted),
@@ -1047,9 +1050,10 @@ fn a_malformed_line_draws_a_parse_error_and_the_server_keeps_running() {
 
     // The methods this server does not implement: -32601, never a silent
     // success. `shutdown` is not one of them: stdin close ends the server.
+    // (`session/resume` left this list in piece 10 step 4a: it is implemented
+    // now, with its own tests below.)
     for (id, method) in [
         (4, "session/query"),
-        (5, "session/resume"),
         (6, "session/working-directory/set"),
         (7, "shutdown"),
     ] {
@@ -1535,4 +1539,1012 @@ fn an_interrupt_of_a_session_with_no_running_turn_is_not_an_error() {
 
     client.close_stdin();
     client.join();
+}
+
+// ---------------------------------------------------------------------------
+// Piece 10 step 4a: session/list, session/events, session/resume
+// ---------------------------------------------------------------------------
+
+/// Sends `session/resume` and returns its answer frame, draining the
+/// notifications the resume streams first (the closers, the open step and
+/// turn closing, the writer's own events).
+fn resume(server: &Server, id: i64, session: &str) -> Value {
+    server.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "session/resume",
+        "params": {"sessionId": session},
+    }));
+    loop {
+        let frame = server.recv();
+        if frame.get("id") == Some(&json!(id)) {
+            return frame;
+        }
+    }
+}
+
+/// Collects the `session.event` notifications up to and including the
+/// frame with `id`, returning the events in wire order.
+fn resume_events(server: &Server, id: i64, session: &str) -> Vec<Value> {
+    server.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "session/resume",
+        "params": {"sessionId": session},
+    }));
+    let mut events = Vec::new();
+    loop {
+        let frame = server.recv();
+        if frame.get("id") == Some(&json!(id)) {
+            assert!(
+                frame.get("error").is_none(),
+                "the resume answered with an error: {frame}"
+            );
+            return events;
+        }
+        if frame.get("method").and_then(Value::as_str) == Some("session.event")
+            && let Some(event) = frame["params"].get("event").cloned()
+        {
+            events.push(event);
+        }
+    }
+}
+
+/// Receives frames until the one with `id` arrives (the resume's trailing
+/// idle notification must not cut this short: it belongs to the resume's
+/// own follow-up, before the prompt ran).
+fn drain_until_response(server: &Server, id: i64) -> Value {
+    loop {
+        let frame = server.recv();
+        if frame.get("id") == Some(&json!(id)) {
+            assert!(
+                frame.get("error").is_none(),
+                "the frame answered with an error: {frame}"
+            );
+            return frame;
+        }
+    }
+}
+
+/// The wall clock of the opening's time-context line: two processes'
+/// openings can differ by a second, so the byte-identity comparisons
+/// normalize exactly that one line and compare everything else byte for
+/// byte.
+fn normalize_time_line(body: &str) -> String {
+    let marker = "Time sampled while preparing turn 1, step 1: ";
+    let Some(start) = body.find(marker) else {
+        return body.to_string();
+    };
+    let ts_start = start + marker.len();
+    let Some(rel) = body[ts_start..].find('[') else {
+        return body.to_string();
+    };
+    let mut out = String::with_capacity(body.len());
+    out.push_str(&body[..ts_start]);
+    out.push_str("TS");
+    out.push_str(&body[ts_start + rel..]);
+    out
+}
+
+/// The session id of the only log under a fresh root: the writer names the
+/// session directory `session-<uuid>` and the header id matches. A resume
+/// finds a log by that id, not by the client's prompt key.
+fn only_session_id(root: &Path) -> String {
+    let projects: Vec<PathBuf> = fs::read_dir(root)
+        .expect("the session root")
+        .map(|e| e.expect("the entry").path())
+        .collect();
+    assert_eq!(projects.len(), 1, "one project key under the root");
+    let sessions: Vec<PathBuf> = fs::read_dir(&projects[0])
+        .expect("the project directory")
+        .map(|e| e.expect("the entry").path())
+        .collect();
+    assert_eq!(sessions.len(), 1, "one session under the project");
+    let name = sessions[0]
+        .file_name()
+        .expect("the file name")
+        .to_string_lossy()
+        .into_owned();
+    let (id, _, _) = dsh_agent::session_store::read_header(&sessions[0].join("session.v4.jsonl"))
+        .expect("the session header");
+    assert_eq!(id, name, "the header id is the session directory name");
+    id
+}
+
+/// Writes one hand-crafted session log under `root/<key>/<dir>/`, each line
+/// JSON plus a newline, and returns the path. `tail` is written without a
+/// newline: the half-written line of a killed writer.
+fn write_log(root: &Path, key: &str, dir: &str, lines: &[Value], tail: Option<&str>) -> PathBuf {
+    let dir = root.join(key).join(dir);
+    fs::create_dir_all(&dir).expect("the session directory");
+    let path = dir.join("session.v4.jsonl");
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&serde_json::to_string(line).expect("the line serializes"));
+        text.push('\n');
+    }
+    if let Some(tail) = tail {
+        text.push_str(tail);
+    }
+    fs::write(&path, text).expect("the log writes");
+    path
+}
+
+/// The header line of a hand-crafted log.
+fn header_line(id: &str, created_at: u64, cwd: &Path) -> Value {
+    json!({
+        "type": "session", "version": 4, "id": id,
+        "createdAt": created_at, "cwd": cwd.to_string_lossy(),
+        "isSeeded": false, "delegationDepth": 0,
+    })
+}
+
+/// One turn of the plain byte-identity script: a reasoning block plus a
+/// `read` of `seed.txt` (a relative path, so the two processes' arguments
+/// and results are identical), then the tool turn.
+fn read_then_text_turns() -> Vec<Turn> {
+    vec![
+        Turn {
+            content: vec![
+                Block::Reasoning("I should read the seed file.".to_string()),
+                Block::ToolCall {
+                    id: "call-read-1".to_string(),
+                    name: "read".to_string(),
+                    arguments: "{\"file_path\":\"seed.txt\"}".to_string(),
+                },
+            ],
+            stop_reason: "toolUse".to_string(),
+            usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+        },
+        text_turn("I read it"),
+    ]
+}
+
+/// The write turn of the plain script: `other.txt` exists on disk and was
+/// never read, so the tool refuses in every process with the same error —
+/// a deterministic result for the conversation.
+fn write_refused_then_done_turns() -> Vec<Turn> {
+    vec![
+        Turn {
+            content: vec![
+                Block::Reasoning("Now I will write the note.".to_string()),
+                Block::ToolCall {
+                    id: "call-write-1".to_string(),
+                    name: "write".to_string(),
+                    arguments: "{\"file_path\":\"other.txt\",\"content\":\"x\"}".to_string(),
+                },
+            ],
+            stop_reason: "toolUse".to_string(),
+            usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+        },
+        text_turn("tried to write"),
+        Turn {
+            content: vec![
+                Block::Reasoning("Nothing left to do.".to_string()),
+                Block::Text("done".to_string()),
+            ],
+            stop_reason: "stop".to_string(),
+            usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+        },
+    ]
+}
+
+/// A turn with the given content and a fixed usage.
+fn usage_turn(content: Vec<Block>, usage: Value, stop: &str) -> Turn {
+    Turn {
+        content,
+        stop_reason: stop.to_string(),
+        usage,
+    }
+}
+
+/// A `read` tool-call turn of one big file.
+fn read_big_turn(file: &str, call_id: &str, usage: Value) -> Turn {
+    usage_turn(
+        vec![Block::ToolCall {
+            id: call_id.to_string(),
+            name: "read".to_string(),
+            arguments: format!("{{\"file_path\":\"{file}\"}}"),
+        }],
+        usage,
+        "toolUse",
+    )
+}
+
+#[test]
+fn resume_replays_the_log_and_the_next_request_matches_the_original_process() {
+    // One workspace, three servers: A runs three prompts and dies; C runs
+    // the same four prompts without any resume; B resumes A's log and runs
+    // the fourth prompt. B's fourth request must be the fourth request C
+    // would have sent: the replay rebuilt the conversation exactly.
+    let dir = workspace("serve-resume-plain");
+    fs::write(dir.join("seed.txt"), "seed content\nline two\n").expect("seed.txt");
+    fs::write(dir.join("other.txt"), "do not touch\n").expect("other.txt");
+    let root_a = dir.join("sessions");
+    let root_c = dir.join("sessions-c");
+
+    let plain_script = || {
+        let mut script = read_then_text_turns();
+        script.extend(write_refused_then_done_turns());
+        script
+    };
+
+    // A: three prompts, then the process ends.
+    let mut server_a = spawn_server(plain_script(), root_a.clone());
+    initialize(&mut server_a, &dir, false);
+    prompt(&server_a, 1, "s1", "first");
+    wait(&server_a, 2, "s1");
+    collect_until_idle(&server_a, "s1");
+    prompt(&server_a, 3, "s1", "second");
+    wait(&server_a, 4, "s1");
+    collect_until_idle(&server_a, "s1");
+    prompt(&server_a, 5, "s1", "third");
+    wait(&server_a, 6, "s1");
+    collect_until_idle(&server_a, "s1");
+    let req_a = server_a.request_log();
+    assert_eq!(req_a.len(), 5, "A sent five model requests: {req_a:#?}");
+    server_a.close_stdin();
+    server_a.join();
+    let id_a = only_session_id(&root_a);
+
+    // C: the same four prompts in one process, the reference.
+    let mut script_c = plain_script();
+    script_c.push(text_turn("fourth"));
+    let mut server_c = spawn_server(script_c, root_c.clone());
+    initialize(&mut server_c, &dir, false);
+    prompt(&server_c, 1, "s1", "first");
+    wait(&server_c, 2, "s1");
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 3, "s1", "second");
+    wait(&server_c, 4, "s1");
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 5, "s1", "third");
+    wait(&server_c, 6, "s1");
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 7, "s1", "fourth");
+    wait(&server_c, 8, "s1");
+    collect_until_idle(&server_c, "s1");
+    let req_c = server_c.request_log();
+    assert_eq!(req_c.len(), 6, "C sent six model requests: {req_c:#?}");
+    server_c.close_stdin();
+    server_c.join();
+
+    // B: resume A's log, then the fourth prompt.
+    let mut server_b = spawn_server(vec![text_turn("fourth-b")], root_a.clone());
+    initialize(&mut server_b, &dir, false);
+    let frame = resume(&server_b, 1, &id_a);
+    assert_eq!(frame["result"], json!({}), "the resume answers {{}}: {frame}");
+    prompt(&server_b, 2, &id_a, "fourth");
+    wait(&server_b, 3, &id_a);
+    drain_until_response(&server_b, 3);
+    let req_b = server_b.request_log();
+    assert_eq!(req_b.len(), 1, "B sent one model request: {req_b:#?}");
+    server_b.close_stdin();
+    server_b.join();
+
+    // The fourth request of the resumed process equals the fourth request
+    // of the process that never resumed — apart from the wall clock of the
+    // opening's time-context line, which is normalized.
+    assert_eq!(
+        normalize_time_line(&req_b[0]),
+        normalize_time_line(&req_c[5]),
+        "the resumed fourth request differs from the reference"
+    );
+    // The conversation really carries the replayed turns: the refused
+    // write's error and the read's content are both in it.
+    assert!(
+        req_b[0].contains("file has not been read"),
+        "the resumed request carries the replayed tool result"
+    );
+    assert!(
+        req_b[0].contains("seed content"),
+        "the resumed request carries the replayed read result"
+    );
+}
+
+#[test]
+fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches() {
+    // The compaction variant: A's second turn compacts at its second call
+    // (the compactor is per prompt: the first call prices the basis at 3000
+    // input tokens, the second call's pre-check is above the trigger), so
+    // the log carries a `compaction/summary`. B resumes that log and runs a
+    // fourth prompt; its request must equal C's fourth request — the replay
+    // spliced the same checkpoint the in-process compactor built. The
+    // summary answers come from a test SSE server; the model is scripted.
+    let dir = workspace("serve-resume-compact");
+    let big = format!("{}{}\n", "x".repeat(1080), "tail");
+    fs::write(dir.join("big1.txt"), &big).expect("big1.txt");
+    fs::write(dir.join("big2.txt"), &big).expect("big2.txt");
+    let root_a = dir.join("sessions");
+    let root_c = dir.join("sessions-c");
+    let compact_at = 2000u64;
+
+    // The script: turn 1 reads two big files and answers. Turn 2's first
+    // call reads big1 with the usage that prices the next call above the
+    // trigger; its second call is the compacted one. Turn 3 is cheap.
+    let small = json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15});
+    let priced = json!({"inputTokens": 3000, "outputTokens": 5, "totalTokens": 3005});
+    let compact_script = || vec![
+        read_big_turn("big1.txt", "call-read-1", small.clone()),
+        read_big_turn("big2.txt", "call-read-2", small.clone()),
+        usage_turn(vec![Block::Text("both read".to_string())], small.clone(), "stop"),
+        read_big_turn("big1.txt", "call-read-3", priced.clone()),
+        usage_turn(vec![Block::Text("second done".to_string())], small.clone(), "stop"),
+        usage_turn(vec![Block::Text("third".to_string())], small.clone(), "stop"),
+    ];
+    let summary_script = || vec![SseScript {
+        chunks: vec![
+            text_chunk("Progress: two big files were read in turn one."),
+            final_chunk("stop"),
+            SSE_DONE.to_string(),
+        ],
+        hold: false,
+    }];
+
+    // A: three prompts, one compaction, one summary call.
+    let model_a = ModelServer::spawn(summary_script());
+    let requests_a = Arc::new(Mutex::new(Vec::new()));
+    let interrupted_a = Arc::new(AtomicBool::new(false));
+    let factory_a = {
+        let script = Arc::new(Mutex::new(VecDeque::from(compact_script())));
+        let requests = Arc::clone(&requests_a);
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&script),
+                requests: Arc::clone(&requests),
+            }) as Box<dyn Model>
+        }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
+    };
+    let mut server_a = spawn_with_factory(
+        model_a.base_url.clone(),
+        factory_a,
+        Arc::clone(&requests_a),
+        Arc::clone(&interrupted_a),
+        root_a.clone(),
+        compact_at,
+    );
+    initialize(&mut server_a, &dir, false);
+    prompt(&server_a, 1, "s1", "first");
+    wait(&server_a, 2, "s1");
+    collect_until_idle(&server_a, "s1");
+    prompt(&server_a, 3, "s1", "second");
+    wait(&server_a, 4, "s1");
+    collect_until_idle(&server_a, "s1");
+    prompt(&server_a, 5, "s1", "third");
+    wait(&server_a, 6, "s1");
+    collect_until_idle(&server_a, "s1");
+    let req_a = server_a.request_log();
+    assert_eq!(req_a.len(), 6, "A sent six model requests: {req_a:#?}");
+    assert_eq!(
+        model_a.connection_count(),
+        1,
+        "exactly one summary call reached the SSE server"
+    );
+    assert!(
+        req_a[4].contains(dsh_agent::compaction::CHECKPOINT_PREAMBLE),
+        "A's compacted second-turn request carries the checkpoint"
+    );
+    server_a.close_stdin();
+    server_a.join();
+    drop(model_a);
+    let id_a = only_session_id(&root_a);
+
+    // C: the same four prompts without any resume — the reference.
+    let model_c = ModelServer::spawn(summary_script());
+    let mut script_c = compact_script();
+    script_c.push(usage_turn(
+        vec![Block::Text("fourth".to_string())],
+        json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+        "stop",
+    ));
+    let requests_c = Arc::new(Mutex::new(Vec::new()));
+    let interrupted_c = Arc::new(AtomicBool::new(false));
+    let factory_c = {
+        let script = Arc::new(Mutex::new(VecDeque::from(script_c)));
+        let requests = Arc::clone(&requests_c);
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&script),
+                requests: Arc::clone(&requests),
+            }) as Box<dyn Model>
+        }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
+    };
+    let mut server_c = spawn_with_factory(
+        model_c.base_url.clone(),
+        factory_c,
+        Arc::clone(&requests_c),
+        Arc::clone(&interrupted_c),
+        root_c.clone(),
+        compact_at,
+    );
+    initialize(&mut server_c, &dir, false);
+    prompt(&server_c, 1, "s1", "first");
+    wait(&server_c, 2, "s1");
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 3, "s1", "second");
+    wait(&server_c, 4, "s1");
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 5, "s1", "third");
+    wait(&server_c, 6, "s1");
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 7, "s1", "fourth");
+    wait(&server_c, 8, "s1");
+    collect_until_idle(&server_c, "s1");
+    let req_c = server_c.request_log();
+    assert_eq!(req_c.len(), 7, "C sent seven model requests: {req_c:#?}");
+    server_c.close_stdin();
+    server_c.join();
+    drop(model_c);
+
+    // B: resume A's compacted log, then the fourth prompt. The summarizer
+    // URL points at an SSE server with no scripts: any summary call would
+    // fail the turn, so B's run proves the replay needed no compaction.
+    let model_b = ModelServer::spawn(vec![]);
+    let requests_b = Arc::new(Mutex::new(Vec::new()));
+    let interrupted_b = Arc::new(AtomicBool::new(false));
+    let factory_b = {
+        let script = Arc::new(Mutex::new(VecDeque::from(vec![text_turn(
+            "fourth-b",
+        )])));
+        let requests = Arc::clone(&requests_b);
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&script),
+                requests: Arc::clone(&requests),
+            }) as Box<dyn Model>
+        }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
+    };
+    let mut server_b = spawn_with_factory(
+        model_b.base_url.clone(),
+        factory_b,
+        Arc::clone(&requests_b),
+        Arc::clone(&interrupted_b),
+        root_a.clone(),
+        compact_at,
+    );
+    initialize(&mut server_b, &dir, false);
+    let frame = resume(&server_b, 1, &id_a);
+    assert_eq!(frame["result"], json!({}), "the resume answers {{}}: {frame}");
+    prompt(&server_b, 2, &id_a, "fourth");
+    wait(&server_b, 3, &id_a);
+    drain_until_response(&server_b, 3);
+    assert_eq!(
+        model_b.connection_count(),
+        0,
+        "the resumed run needed no summary call"
+    );
+    server_b.close_stdin();
+    server_b.join();
+    drop(model_b);
+
+    // B's request equals C's fourth request: the replayed conversation —
+    // checkpoint included — produced the same bytes.
+    let req_b = server_b.request_log();
+    assert_eq!(req_b.len(), 1, "B sent one model request: {req_b:#?}");
+    assert!(
+        req_b[0].contains(dsh_agent::compaction::CHECKPOINT_PREAMBLE),
+        "B's request carries the replayed checkpoint"
+    );
+    assert_eq!(
+        normalize_time_line(&req_b[0]),
+        normalize_time_line(&req_c[6]),
+        "the resumed fourth request differs from the reference"
+    );
+}
+
+#[test]
+fn resume_of_a_killed_log_closes_the_open_tail_and_continues_the_seq() {
+    // A hand-crafted log that ends inside a turn: an assistant message
+    // registered a `read`, a `tool/call` marked it started, and then the
+    // writer died (the half-written last line is the crash tail). The
+    // resume closes the call with dsh's interrupted text, closes the open
+    // step and turn, continues the seq, writes no second header, and the
+    // next prompt is the turn after the last logged one.
+    let dir = workspace("serve-resume-killed");
+    fs::write(dir.join("seed.txt"), "seed content\n").expect("seed.txt");
+    let root = dir.join("sessions");
+    let path = write_log(
+        &root,
+        "proj-key",
+        "session-killed-1",
+        &[
+            header_line("session-killed-1", 1_700_000_000_000, &dir),
+            json!({"type": "turn/start", "seq": 0, "time": 1, "data": {"turn": 1}}),
+            json!({"type": "step/start", "seq": 1, "time": 1, "data": {"turn": 1, "step": 1}}),
+            json!({"type": "user/message", "seq": 2, "time": 1, "data": {
+                "content": [{"type": "text", "text": "hello killed world"}],
+                "source": {"kind": "user"},
+                "role": "user",
+                "id": "msg-1",
+            }}),
+            json!({"type": "assistant/message", "seq": 3, "time": 1, "data": {
+                "turn": 1, "step": 1,
+                "stream": [],
+                "message": {"role": "assistant", "content": [
+                    {"type": "text", "text": "let me read"},
+                    {"type": "tool-call", "id": "call-9", "name": "read",
+                     "arguments": "{\"file_path\":\"seed.txt\"}"},
+                ]},
+            }}),
+            json!({"type": "tool/call", "seq": 4, "time": 1, "data": {
+                "turn": 1, "step": 1, "callId": "call-9", "name": "read",
+                "arguments": "{\"file_path\":\"seed.txt\"}"
+            }}),
+        ],
+        // The killed writer's half-written last line: ignored by the replay.
+        Some("{\"type\":\"tool/result\",\"seq\":5,\"time\":1700000000999,\"data\":{\"turn\":1,\"st"),
+    );
+
+    let mut server = spawn_server(vec![text_turn("after resume")], root.clone());
+    initialize(&mut server, &dir, false);
+    let events = resume_events(&server, 1, "session-killed-1");
+
+    // The closers in wire order: the interrupted result of the started
+    // call, the open step closing, the open turn ending as aborted.
+    assert_eq!(events.len(), 3, "three closing events, got {events:#?}");
+    assert_eq!(events[0]["type"], json!("tool/result"));
+    assert_eq!(events[0]["data"]["turn"], json!(1));
+    assert_eq!(events[0]["data"]["step"], json!(1));
+    let message = &events[0]["data"]["message"];
+    assert_eq!(message["toolCallId"], json!("call-9"));
+    assert_eq!(message["isError"], json!(true));
+    assert_eq!(
+        message["content"][0]["text"],
+        json!(dsh_agent::agent_loop::INTERRUPTED_STARTED),
+        "a started call closes with the started interrupted text"
+    );
+    assert_eq!(events[1]["type"], json!("step/end"));
+    assert_eq!(events[1]["data"]["turn"], json!(1));
+    assert_eq!(events[1]["data"]["step"], json!(1));
+    assert_eq!(events[2]["type"], json!("turn/end"));
+    assert_eq!(events[2]["data"]["turn"], json!(1));
+    assert_eq!(events[2]["data"]["reason"]["kind"], json!("aborted"));
+    assert_eq!(events[2]["data"]["reason"]["reason"]["kind"], json!("user"));
+
+    // The next prompt is the turn after the last logged one, the seq
+    // continues after the last parsed event, and the log carries one
+    // header. The request carries the closer's text.
+    prompt(&server, 2, "session-killed-1", "next");
+    wait(&server, 3, "session-killed-1");
+    drain_until_response(&server, 3);
+    server.close_stdin();
+    server.join();
+
+    let req = server.request_log();
+    assert_eq!(req.len(), 1, "the resumed prompt sent one request");
+    assert!(
+        req[0].contains(dsh_agent::agent_loop::INTERRUPTED_STARTED),
+        "the next request carries the closer's interrupted text"
+    );
+
+    let text = fs::read_to_string(&path).expect("the log reads back");
+    let lines: Vec<&str> = text.lines().collect();
+    let headers = lines
+        .iter()
+        .filter(|line| line.trim_start().starts_with("{\"type\":\"session\""))
+        .count();
+    assert_eq!(headers, 1, "the resumed log carries exactly one header");
+    let turn_starts: Vec<(u64, u64)> = lines
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value.get("type").and_then(Value::as_str) == Some("turn/start"))
+        .filter_map(|value| {
+            Some((
+                value.get("seq").and_then(Value::as_u64)?,
+                value["data"]["turn"].as_u64()?,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        turn_starts,
+        vec![(0, 1), (8, 2)],
+        "the seq continued after the last parsed event (4): the three \
+         closers took 5-7 and the new turn started at 8, turn 2"
+    );
+}
+
+#[test]
+fn resume_of_a_killed_log_closes_an_unstarted_call() {
+    // The same killed tail, but the call was never marked started (no
+    // `tool/call`): the closer is dsh's not-started interrupted text.
+    let dir = workspace("serve-resume-killed-unstarted");
+    let root = dir.join("sessions");
+    write_log(
+        &root,
+        "proj-key",
+        "session-killed-2",
+        &[
+            header_line("session-killed-2", 1_700_000_000_000, &dir),
+            json!({"type": "turn/start", "seq": 0, "time": 1, "data": {"turn": 1}}),
+            json!({"type": "step/start", "seq": 1, "time": 1, "data": {"turn": 1, "step": 1}}),
+            json!({"type": "user/message", "seq": 2, "time": 1, "data": {
+                "content": [{"type": "text", "text": "hello again"}],
+                "source": {"kind": "user"},
+                "role": "user",
+                "id": "msg-1",
+            }}),
+            json!({"type": "assistant/message", "seq": 3, "time": 1, "data": {
+                "turn": 1, "step": 1,
+                "stream": [],
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool-call", "id": "call-8", "name": "read",
+                     "arguments": "{\"file_path\":\"seed.txt\"}"},
+                ]},
+            }}),
+        ],
+        None,
+    );
+
+    let mut server = spawn_server(vec![text_turn("after resume")], root.clone());
+    initialize(&mut server, &dir, false);
+    let events = resume_events(&server, 1, "session-killed-2");
+    assert_eq!(events.len(), 3, "three closing events, got {events:#?}");
+    assert_eq!(events[0]["type"], json!("tool/result"));
+    assert_eq!(
+        events[0]["data"]["message"]["content"][0]["text"],
+        json!(dsh_agent::agent_loop::INTERRUPTED_NOT_STARTED),
+        "an unstarted call closes with the not-started interrupted text"
+    );
+    assert_eq!(events[2]["data"]["reason"]["kind"], json!("aborted"));
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn resume_errors_name_what_is_missing() {
+    // dsh's wire contract (server.ts): params validated first, then the
+    // initialization check, then the already-open check. Every failure
+    // answers an error frame and creates nothing.
+    let dir = workspace("serve-resume-errors");
+    let root = dir.join("sessions");
+    let mut server = spawn_server(vec![text_turn("x")], root.clone());
+
+    // Not initialized: the resume fails before it looks at anything.
+    let frame = resume(&server, 1, "s1");
+    assert_eq!(frame["error"]["message"], json!("SDK server is not initialized"));
+
+    initialize(&mut server, &dir, false);
+
+    // The params: sessionId required and non-empty, no unknown keys, and a
+    // permissionMode fails as dsh's does without the permission-presets
+    // service.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/resume", "params": {},
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(2));
+    assert_eq!(
+        frame["error"]["message"],
+        json!("session/resume: sessionId is required")
+    );
+
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "session/resume",
+        "params": {"sessionId": ""},
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(3));
+    assert_eq!(
+        frame["error"]["message"],
+        json!("session/resume: sessionId is required")
+    );
+
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "session/resume",
+        "params": {"sessionId": "s1", "extra": 1},
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(4));
+    assert_eq!(
+        frame["error"]["message"],
+        json!(
+            "session/resume: unknown parameter \"extra\"; expected sessionId and optional permissionMode"
+        )
+    );
+
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 5, "method": "session/resume",
+        "params": {"sessionId": "s1", "permissionMode": "default"},
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(5));
+    assert_eq!(
+        frame["error"]["message"],
+        json!("session/resume permissionMode requires the permission-presets service")
+    );
+
+    // An unknown id: the error names it, and nothing is created.
+    let before: Vec<_> = match fs::read_dir(&root) {
+        Ok(entries) => entries.map(|e| e.expect("entry").path()).collect(),
+        Err(_) => Vec::new(),
+    };
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 6, "method": "session/resume",
+        "params": {"sessionId": "no-such-session"},
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(6));
+    assert!(
+        frame["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no session log for no-such-session")),
+        "the unknown id error names the id: {frame}"
+    );
+    let after: Vec<_> = match fs::read_dir(&root) {
+        Ok(entries) => entries.map(|e| e.expect("entry").path()).collect(),
+        Err(_) => Vec::new(),
+    };
+    assert_eq!(before.len(), after.len(), "the failed resume created nothing");
+
+    // A session the server has open: the dsh "already open or opening"
+    // error. The prompt below opens s1.
+    prompt(&server, 7, "s1", "hello");
+    wait(&server, 8, "s1");
+    collect_until_idle(&server, "s1");
+    let frame = resume(&server, 9, "s1");
+    assert_eq!(
+        frame["error"]["message"],
+        json!("SDK session is already open or opening: s1")
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn a_second_process_cannot_resume_a_log_the_first_holds_open() {
+    // The session log carries a file lock: while one server holds a
+    // session's writer open, another server's resume of the same session
+    // fails naming the lock. When the first server exits, the lock is
+    // released and the resume works.
+    let dir = workspace("serve-resume-lock");
+    let root = dir.join("sessions");
+
+    // A: one prompt opens the session; the writer stays open with the server.
+    let mut server_a = spawn_server(vec![text_turn("lock test")], root.clone());
+    initialize(&mut server_a, &dir, false);
+    prompt(&server_a, 1, "s-lock", "hold");
+    wait(&server_a, 2, "s-lock");
+    collect_until_idle(&server_a, "s-lock");
+    let id_a = only_session_id(&root);
+
+    // B: the same root, the same session: the lock refuses it.
+    let mut server_b = spawn_server(vec![text_turn("b")], root.clone());
+    initialize(&mut server_b, &dir, false);
+    let frame = resume(&server_b, 1, &id_a);
+    assert!(
+        frame["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("is open in another process")),
+        "the locked log refuses the resume: {frame}"
+    );
+    server_b.close_stdin();
+    server_b.join();
+
+    // A exits: the lock goes with it, and a third server can resume.
+    server_a.close_stdin();
+    server_a.join();
+    let mut server_c = spawn_server(vec![text_turn("c")], root.clone());
+    initialize(&mut server_c, &dir, false);
+    let frame = resume(&server_c, 1, &id_a);
+    assert_eq!(frame["result"], json!({}), "the released log resumes: {frame}");
+    server_c.close_stdin();
+    server_c.join();
+}
+
+#[test]
+fn session_list_orders_titles_filters_and_skips() {
+    // `session/list` is dsh-rs's own extension: every readable log under
+    // the root becomes one entry — title from the first eligible user
+    // message, cwd and createdAt from the header, updatedAt from the file's
+    // mtime — sorted by updatedAt descending (ties: session id ascending).
+    // Unreadable logs, headerless logs and titleless logs are skipped.
+    let dir = workspace("serve-resume-list");
+    let root = dir.join("sessions");
+    let w1 = dir.join("w1");
+    let w2 = dir.join("w2");
+    fs::create_dir_all(&w1).expect("w1");
+    fs::create_dir_all(&w2).expect("w2");
+
+    // One user/message line of a hand-crafted log.
+    let user_msg = |seq: u64, text: &str, source: Option<Value>| {
+        let mut data = json!({
+            "content": [{"type": "text", "text": text}],
+            "role": "user",
+            "id": format!("msg-{seq}"),
+        });
+        if let Some(source) = source {
+            data["source"] = source;
+        }
+        json!({"type": "user/message", "seq": seq, "time": 1, "data": data})
+    };
+
+    // Written oldest first, so the mtimes order the listing; the sleeps
+    // keep the order deterministic on any filesystem.
+    let write = |id: &str, cwd: &Path, title_lines: Option<(&str, Option<Value>)>| {
+        let mut lines = vec![header_line(id, 1_600_000_000_000, cwd)];
+        if let Some((text, source)) = title_lines {
+            lines.push(user_msg(1, text, source));
+        }
+        write_log(&root, "proj-key", id, &lines, None);
+        thread::sleep(Duration::from_millis(15));
+    };
+    write("s-alpha", &w1, Some(("Alpha first\nsecond line", Some(json!({"kind": "user"})))));
+    write("s-beta", &w1, Some(("Beta session", Some(json!({"kind": "user"})))));
+    write("s-gamma", &w2, Some(("Gamma", Some(json!({"kind": "user"})))));
+    // No user message at all: skipped.
+    write("s-notitle", &w1, None);
+    // A log whose first line is not a header: skipped.
+    write_log(&root, "proj-key", "s-corrupt", &[json!({"type": "nonsense"})], None);
+    thread::sleep(Duration::from_millis(15));
+    // The first user message is not eligible (agent-instructions); the
+    // second one titles the session.
+    write_log(
+        &root,
+        "proj-key",
+        "s-agenttitle",
+        &[
+            header_line("s-agenttitle", 1_600_000_000_000, &w1),
+            user_msg(1, "ignore me", Some(json!({"kind": "agent-instructions"}))),
+            user_msg(2, "Real title", Some(json!({"kind": "user"}))),
+        ],
+        None,
+    );
+    thread::sleep(Duration::from_millis(15));
+    // A user message without a source: eligible (dsh's loader reads the
+    // source as optional).
+    write("s-missing", &w1, Some(("Missing source title", None)));
+
+    let mut server = spawn_server(vec![], root.clone());
+    // No initialize: the list only reads the session root.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "session/list",
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(1), "the list answer: {frame}");
+    let items = frame["result"]["items"].as_array().expect("the items");
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|item| item["sessionId"].as_str().expect("the id"))
+        .collect();
+    // updatedAt descending: the newest written first; s-notitle and
+    // s-corrupt are skipped.
+    assert_eq!(
+        ids,
+        vec!["s-missing", "s-agenttitle", "s-gamma", "s-beta", "s-alpha"],
+        "the listing orders by updatedAt descending"
+    );
+    assert_eq!(items[0]["title"], json!("Missing source title"));
+    assert_eq!(items[1]["title"], json!("Real title"));
+    assert_eq!(items[2]["title"], json!("Gamma"));
+    assert_eq!(items[3]["title"], json!("Beta session"));
+    assert_eq!(items[4]["title"], json!("Alpha first"));
+    assert_eq!(items[0]["cwd"], json!(w1.to_string_lossy()));
+    assert_eq!(items[0]["createdAt"], json!(1_600_000_000_000u64));
+    assert!(items[0]["updatedAt"].as_u64().is_some(), "the updatedAt is set");
+
+    // The cwd filter: an exact directory match.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/list",
+        "params": {"cwd": w2.to_string_lossy()},
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(2));
+    let ids: Vec<&str> = frame["result"]["items"]
+        .as_array()
+        .expect("the items")
+        .iter()
+        .map(|item| item["sessionId"].as_str().expect("the id"))
+        .collect();
+    assert_eq!(ids, vec!["s-gamma"], "the cwd filter keeps one session");
+
+    // A cwd with no sessions: an empty list, not an error.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "session/list",
+        "params": {"cwd": "/nonexistent-directory"},
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["result"]["items"], json!([]));
+
+    // Unknown parameters and non-object params are errors.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "session/list",
+        "params": {"limit": 5},
+    }));
+    let frame = server.recv();
+    assert_eq!(
+        frame["error"]["message"],
+        json!("session/list: unknown parameter \"limit\"; expected optional cwd")
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 5, "method": "session/list",
+        "params": 5,
+    }));
+    let frame = server.recv();
+    assert_eq!(
+        frame["error"]["message"],
+        json!("session/list: params must be an object")
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn session_events_returns_the_log_without_the_header() {
+    // `session/events` is dsh-rs's own extension too: the session's log
+    // events as parsed JSON, the header excluded, unparseable lines skipped
+    // (a killed log's tail never fails the endpoint).
+    let dir = workspace("serve-resume-events");
+    let root = dir.join("sessions");
+    let path = write_log(
+        &root,
+        "proj-key",
+        "session-ev",
+        &[
+            header_line("session-ev", 1_600_000_000_000, &dir),
+            json!({"type": "turn/start", "seq": 0, "time": 1, "data": {"turn": 1}}),
+            json!({"type": "user/message", "seq": 1, "time": 1, "data": {
+                "content": [{"type": "text", "text": "events please"}],
+                "source": {"kind": "user"},
+                "role": "user",
+                "id": "msg-1",
+            }}),
+            // A line that does not parse: skipped, never fatal.
+            json!({"type": "step/start", "seq": 2, "time": 1, "data": {"turn": 1, "step": 1}}),
+        ],
+        Some("{\"type\":\"step/end\",\"seq\":3,\"time\":1,\"data\":{\"tu"),
+    );
+    assert!(path.exists());
+
+    let mut server = spawn_server(vec![], root.clone());
+    // No initialize: the events endpoint only reads the session root.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "session/events",
+        "params": {"sessionId": "session-ev"},
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(1), "the events answer: {frame}");
+    let events = frame["result"]["events"].as_array().expect("the events");
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["type"].as_str().expect("the type"))
+        .collect();
+    assert_eq!(
+        types,
+        vec!["turn/start", "user/message", "step/start"],
+        "the header is excluded and the killed tail is skipped"
+    );
+    assert_eq!(events[1]["data"]["content"][0]["text"], json!("events please"));
+
+    // The params: sessionId required, no unknown keys. An unknown id is an
+    // error naming it.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/events",
+        "params": {},
+    }));
+    let frame = server.recv();
+    assert_eq!(
+        frame["error"]["message"],
+        json!("session/events: sessionId is required")
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "session/events",
+        "params": {"sessionId": "session-ev", "limit": 1},
+    }));
+    let frame = server.recv();
+    assert_eq!(
+        frame["error"]["message"],
+        json!("session/events: unknown parameter \"limit\"; expected sessionId")
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "session/events",
+        "params": {"sessionId": "no-such-session"},
+    }));
+    let frame = server.recv();
+    assert!(
+        frame["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no session log for no-such-session")),
+        "the unknown id error names the id: {frame}"
+    );
+
+    server.close_stdin();
+    server.join();
 }

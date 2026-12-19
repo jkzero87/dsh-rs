@@ -1766,3 +1766,123 @@ not touch the idle loop — pump and footer tick unchanged — so it stands.
 --bin dsh-app`: 36 passed / 0 failed. `cargo clippy --all-targets -- -D
 warnings` clean in both workspaces; both release builds ok. Cleanup after
 verification: `~/dsh-app-approval` and `scratch/gpui-kit` deleted.
+
+## Piece 10 step 4a — session list, events and resume (2026-12-18)
+
+`dsh-rs serve` gained three methods (server side only; the GPUI client does
+not use them yet): `session/list` and `session/events` (dsh-rs extensions
+dsh does not have) and `session/resume` (dsh's method, dsh's name and
+params). The session store is a new module,
+`crates/dsh-agent/src/session_store.rs`; the writer grew `attach`, and both
+`open` and `attach` now take the log's `flock(LOCK_EX | LOCK_NB)`.
+
+### The three methods
+
+- `session/list`: optional `cwd` filter (exact directory match); newest
+  first (log mtime, ties by session id). One entry per readable log: id,
+  title (first line of the first user-typed message, cut at 80 chars), cwd,
+  createdAt (header), updatedAt (mtime). Headerless, corrupt and
+  titleless logs are skipped, never fatal. Needs no `initialize`.
+- `session/events`: takes a `sessionId`, returns the log's events as JSON,
+  header excluded; an unparseable line is skipped, so a killed log's
+  half-written tail never fails it. Needs no `initialize`.
+- `session/resume`: `sessionId` (non-empty) plus an optional
+  `permissionMode`, which is an error — dsh-rs has no permission-presets
+  service. The reader validates the frame, refuses a session this server
+  already has open (`SDK session is already open or opening: <id>`, dsh's
+  order: params, then initialized, then already-open), and the worker finds
+  the log by its header id, replays it, attaches for append under the lock
+  and answers `{}`.
+
+### The replay (dsh's repair contract)
+
+`replay_log` rebuilds the conversation from the log and reports the open
+tail, the seq to continue after and the turn to continue after:
+
+- Assistant messages enter the conversation only when they carry tool
+  calls — the loop's own rule (`calls.is_empty()` returns before the
+  push), so a resumed request equals the request the original process
+  would have sent. This was the last byte-diff in the A/B/C test.
+- A dangling tool call of an open tail turn is closed with dsh's
+  interrupted text in the conversation and the log (`tool/result` with
+  `isError`), then the open step gets its `step/end` and the open turn its
+  `turn/end` of kind `aborted` (`reason: user`).
+- A `compaction/summary` is spliced at its `shadowedRange`; a range the
+  log does not carry fails the resume.
+- No header is no log, a corrupt middle line fails, and the next prompt is
+  the turn after the last logged one; a log that never opened a turn takes
+  its fresh opening at the first prompt.
+- The resumed session keeps its logged directory, not the current route's;
+  a folder that no longer exists is an error naming it.
+
+`UserMessageData.source` in dsh-protocol got `#[serde(default)]`: dsh
+always writes a source, but a hand-built log may omit it, and the listing
+counts a source-less message as user-typed.
+
+### Tests (8 new, suite 20 passed / 0 failed)
+
+`crates/dsh-agent/tests/serve.rs`:
+
+1. `resume_replays_the_log_and_the_next_request_matches_the_original_process`
+   — A runs three prompts and dies; C runs the same four prompts in one
+   process; B resumes A's log and runs the fourth. B's request equals C's
+   fourth request byte-for-byte apart from the time-context line's wall
+   clock (normalized).
+2. `resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches`
+   — A compacts at its second turn's second call (the compactor is per
+   prompt: the first call prices the basis at 3000 input tokens); B
+   resumes the compacted log and its fourth request equals C's, checkpoint
+   spliced. B's summarizer URL points at an SSE server with no scripts, so
+   the run proves the replay needed no compaction.
+3. Two killed-log tests: an open tail is closed with dsh's interrupted
+   texts and the seq continues after the last event; a hand-written log
+   (INTERRUPTED_STARTED / INTERRUPTED_NOT_STARTED closers, turn/start seqs
+   [(0,1),(8,2)]) replays the same way.
+4. `resume_errors_name_what_is_missing` — unknown id, missing session
+   folder, headerless log, corrupt middle line, permissionMode, and the
+   dsh order of checks.
+5. `a_second_process_cannot_resume_a_log_the_first_holds_open` — while one
+   server holds the writer (and the lock), another's resume answers
+   "session log … is open in another process"; after the first exits, the
+   lock goes with it and the resume works.
+6. `session_list_orders_titles_filters_and_skips` — order, the 80-char
+   title cut, the cwd filter, and the skips (headerless, corrupt,
+   titleless), with mtime ordering checked by 15 ms sleeps.
+7. `session_events_returns_log_events_without_the_header` — header
+   excluded, wire order, bad lines skipped.
+
+The old method list test no longer answers -32601 for `session/resume`.
+
+### Timing on the real sessions folder (2026-12-18)
+
+`~/.local/share/dsh-rs/sessions`: 15 logs, 459,864 bytes total.
+
+| call | result |
+| --- | --- |
+| `session/list` (real folder) | 15 entries in 0.9–1.0 ms |
+| `session/resume`, small log | 0.6 ms |
+| `session/resume`, largest resumable log (61,759 bytes) | 1.3 ms |
+
+The folder itself is read-only in the agent sandbox, so the resume timings
+ran on a byte-identical copy under `scratch/p10-real-sessions` via
+`--sessions-dir`; one real session (cwd `/home/jkzero/dsh-app-approval`,
+deleted after its piece) is refused by resume with a clear error, as
+designed.
+
+### Live check on 8094 (2026-12-18)
+
+The 4817 memory test, two `dsh-rs serve` processes against the live model:
+
+1. P1: `initialize` + prompt "my number is 4817", waited to idle, closed.
+2. P2: `initialize` + `session/resume` of P1's session + prompt "what is
+   my number?" → **"You told me it's \*\*4817\*\*. …"** — recalled.
+
+The resumed run's first model call reported
+`cacheReadTokens: 4048` (of a 4,062-token prompt; `inputTokens: 14`): the
+replayed conversation hit the provider's prompt cache built by P1. Full
+usage progression in P1+P2's shared log: call 1 `inputTokens: 3782` (no
+cache), calls 2–3 of P1's turn cache-read 3,916–4,037, P2's resumed call
+cache-read 4,048.
+
+Verification: `cargo test` workspace-wide 0 failed (serve suite 20 passed),
+`cargo clippy --all-targets -- -D warnings` clean, release build ok.

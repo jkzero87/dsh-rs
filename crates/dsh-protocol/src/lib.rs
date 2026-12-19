@@ -278,6 +278,10 @@ pub struct StepEndData {
 pub struct UserMessageData {
     pub role: String,
     pub content: Value,
+    /// dsh always writes a source; a hand-built log may omit it, and the
+    /// session listing counts a source-less message as user (dsh-rs's
+    /// rule for `session/list`).
+    #[serde(default)]
     pub source: Value,
     pub id: String,
     #[serde(flatten)]
