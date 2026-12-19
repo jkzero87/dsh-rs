@@ -72,6 +72,11 @@ struct ChatView {
     /// This view's window. The event pump asks the window for attention
     /// (X11 urgency) when an approval card appears while unfocused.
     window_handle: AnyWindowHandle,
+    /// Generation counter for the 1 Hz footer tick. The tick task exists
+    /// only while a turn runs: it refreshes the elapsed seconds and exits
+    /// when the generation moves (stop, or a newer tick superseded it), so
+    /// an idle app wakes on nothing but server messages (piece 10 step 3).
+    tick_generation: u64,
     /// Bounds captured during paint by the `on_prepaint` probes in `render`
     /// (input row, Send/Stop button, footer). The layout tests read this
     /// after a draw; in normal use it is written but never read.
@@ -110,6 +115,7 @@ impl ChatView {
             prompt_id: None,
             approval_shown_at: HashMap::new(),
             window_handle: window.window_handle(),
+            tick_generation: 0,
             bounds_probe,
         };
 
@@ -169,26 +175,47 @@ impl ChatView {
             .detach();
         }
 
-        // 1 Hz tick while a turn runs: refreshes the footer's elapsed seconds.
+        // Start with the keyboard in the input.
+        view.textarea.update(cx, |s, cx| s.focus(window, cx));
+        view
+    }
+
+    /// Start the 1 Hz footer tick for the running turn. The tick refreshes
+    /// the footer's elapsed seconds; it exists only while a turn runs, so an
+    /// idle app wakes on nothing but server messages (piece 10 step 3). A
+    /// superseded tick notices its stale generation at its next wake and
+    /// exits, so at most one tick is ever notifying.
+    fn ensure_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.running {
+            return;
+        }
+        self.tick_generation += 1;
+        let generation = self.tick_generation;
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             loop {
                 cx.background_executor().timer(TICK_INTERVAL).await;
                 let alive = this.update(cx, |view, cx| {
+                    if view.tick_generation != generation {
+                        // Stopped, or superseded by a newer tick.
+                        return false;
+                    }
                     if view.running && view.started.is_some() {
                         cx.notify();
                     }
                     true
                 });
-                if alive.is_err() {
+                if !matches!(alive, Ok(true)) {
                     return;
                 }
             }
         })
         .detach();
+    }
 
-        // Start with the keyboard in the input.
-        view.textarea.update(cx, |s, cx| s.focus(window, cx));
-        view
+    /// Retire the footer tick: nothing is running, so nothing needs
+    /// refreshing every second. Any in-flight tick exits at its next wake.
+    fn stop_tick(&mut self) {
+        self.tick_generation += 1;
     }
 
     fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -204,6 +231,7 @@ impl ChatView {
         if self.started.is_none() {
             self.started = Some(Instant::now());
         }
+        self.ensure_tick(cx);
         if let Some(client) = &self.client {
             self.prompt_id = Some(client.prompt(&text));
         }
@@ -309,6 +337,7 @@ impl ChatView {
                         Some(e) => {
                             self.running = false;
                             self.started = None;
+                            self.stop_tick();
                             let ch = self.state.apply(AppMsg::PromptAck(Err(e)));
                             self.sync(ch, cx);
                         }
@@ -337,10 +366,12 @@ impl ChatView {
                             if self.started.is_none() {
                                 self.started = Some(Instant::now());
                             }
+                            self.ensure_tick(cx);
                         }
                         "idle" => {
                             self.running = false;
                             self.started = None;
+                            self.stop_tick();
                         }
                         _ => {}
                     }
@@ -391,6 +422,7 @@ impl ChatView {
                 }
                 self.running = false;
                 self.started = None;
+                self.stop_tick();
                 let ch = self.state.apply(AppMsg::Died { reason });
                 self.sync(ch, cx);
                 false
