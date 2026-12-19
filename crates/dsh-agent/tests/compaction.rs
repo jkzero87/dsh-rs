@@ -17,6 +17,7 @@ use dsh_agent::agent_loop::{
 };
 use dsh_agent::compaction::{
     CHECKPOINT_PREAMBLE, Compactor, Summarizer, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG,
+    USER_MESSAGES_HEADING, USER_MESSAGES_LIMIT, UserEntry, UserLedger, user_messages_block,
 };
 use dsh_agent::conversation::Conversation;
 use dsh_agent::live::OpeningMessage;
@@ -238,6 +239,7 @@ impl SessionLog for CountingLog {
         _shadowed_token_count: u64,
         _max_tokens: u64,
         _usage: &Value,
+        _user_block: &str,
     ) {
         self.events.push("compaction/summary".to_string());
     }
@@ -477,6 +479,7 @@ fn below_the_trigger_the_requests_are_byte_identical() {
         1,
         &opening_messages(),
         &mut compacting_log,
+        None,
         &mut compactor,
         &mut summarizer,
     )
@@ -551,6 +554,7 @@ fn above_the_trigger_one_checkpoint_sits_between_the_untouched_opening_and_tail(
         1,
         &opening_messages(),
         &mut log,
+        None,
         &mut compactor,
         &mut summarizer,
     )
@@ -684,6 +688,7 @@ fn the_summary_request_is_the_previous_request_prefix_plus_the_instruction() {
         1,
         &opening_messages(),
         &mut log,
+        None,
         &mut compactor,
         &mut summarizer,
     )
@@ -765,6 +770,7 @@ fn a_second_compaction_still_leaves_one_checkpoint() {
         1,
         &opening_messages(),
         &mut log,
+        None,
         &mut compactor,
         &mut summarizer,
     )
@@ -827,6 +833,7 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
             1,
             &opening_messages(),
             &mut log,
+            None,
             &mut compactor,
             &mut summarizer,
         )
@@ -877,6 +884,7 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
             1,
             &opening_messages(),
             &mut log,
+            None,
             &mut compactor,
             &mut summarizer,
         )
@@ -938,6 +946,7 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
             1,
             &opening_messages(),
             &mut log,
+            None,
             &mut compactor,
             &mut summarizer,
         )
@@ -993,6 +1002,7 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
             1,
             &opening_messages(),
             &mut log,
+            None,
             &mut compactor,
             &mut summarizer,
         )
@@ -1019,4 +1029,497 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
         assert_eq!(final_request.matches(SUMMARY_OPEN_TAG).count(), 1);
         tool_results_keep_their_calls(final_request);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Piece 9b: the ledger of user-typed messages and the checkpoint's
+// verbatim user-messages block.
+
+/// A tool step whose usage prices the estimate: `input` tokens for the
+/// request the step answers. The estimate right after one such response is
+/// `input` plus a positive amount, so with `input` at the trigger the next
+/// pre-call check is over it whatever the request's byte size; with a tiny
+/// `input` the estimate stays far below and no compaction can fire.
+fn priced_tool_step(step: u32, input: i64) -> Scripted {
+    Scripted::Turn(Turn {
+        content: vec![
+            Block::Text(format!("working on step {step}")),
+            Block::ToolCall {
+                id: format!("call-{step}"),
+                name: "read".to_string(),
+                arguments: "{}".to_string(),
+            },
+        ],
+        stop_reason: "toolUse".to_string(),
+        usage: usage(input, 0),
+    })
+}
+
+/// A turn-1 opening with the production kinds: the task is the user's, the
+/// injected openings are not, so only the task enters the ledger.
+fn typed_opening(task: &str) -> Vec<OpeningMessage> {
+    vec![
+        OpeningMessage {
+            text: task.to_string(),
+            kind: "user",
+        },
+        OpeningMessage {
+            text: "runtime context".to_string(),
+            kind: "runtime-context",
+        },
+        OpeningMessage {
+            text: "time context".to_string(),
+            kind: "time-context",
+        },
+    ]
+}
+
+fn push_opening(conversation: &mut Conversation, opening: &[OpeningMessage]) {
+    for message in opening {
+        conversation.push(&Message::User(message.text.clone()));
+    }
+}
+
+fn summarizer_with_checkpoints() -> ScriptSummarizer {
+    ScriptSummarizer {
+        script: VecDeque::from(
+            (0..8)
+                .map(|i| summary_turn(&format!("checkpoint {i}")))
+                .collect::<Vec<Turn>>(),
+        ),
+        events: Events::new(),
+        requests: Vec::new(),
+    }
+}
+
+/// The block region of a request: from the heading on. The checkpoint is
+/// the only place the heading appears, and the tail holds only tool text,
+/// so everything from the heading to the request's end is the block.
+fn block_region(request: &str) -> &str {
+    let at = request
+        .find(USER_MESSAGES_HEADING)
+        .unwrap_or_else(|| panic!("the request carries no user-messages block"));
+    &request[at..]
+}
+
+#[test]
+fn the_block_is_numbered_turn_stamped_and_verbatim() {
+    let entries = vec![
+        UserEntry {
+            turn: 1,
+            text: "do the thing".to_string(),
+        },
+        UserEntry {
+            turn: 2,
+            text: "now the second thing".to_string(),
+        },
+    ];
+    assert_eq!(
+        user_messages_block(&entries),
+        format!(
+            "{USER_MESSAGES_HEADING}\n\n1. (turn 1) do the thing\n\n2. (turn 2) now the second thing"
+        ),
+        "the block is the heading plus numbered, turn-stamped entries"
+    );
+    assert!(user_messages_block(&[]).is_empty(), "no entries, no block");
+}
+
+#[test]
+fn the_block_limit_cuts_the_oldest_messages_and_keeps_every_entry() {
+    // Ten long entries (2908 characters each) plus ten short ones: the
+    // whole block stands over the 24,000-character limit, and the oldest
+    // entries are the ones cut — to their first and last 500 characters
+    // with a cut mark between them. No entry is ever dropped.
+    let mut entries = Vec::new();
+    for i in 1..=10 {
+        entries.push(UserEntry {
+            turn: i,
+            text: format!("H{i:02}-{}-T{i:02}", "L".repeat(2900)),
+        });
+    }
+    for i in 1..=10 {
+        entries.push(UserEntry {
+            turn: 100 + i,
+            text: format!("short prompt {i}"),
+        });
+    }
+    let block = user_messages_block(&entries);
+    assert!(
+        block.chars().count() <= USER_MESSAGES_LIMIT,
+        "the block respects the character limit: {} > {USER_MESSAGES_LIMIT}",
+        block.chars().count()
+    );
+    // Every entry is still in the block: none dropped.
+    for n in 1..=20 {
+        assert!(
+            block.contains(&format!("{n}. (turn ")),
+            "entry {n} is in the block"
+        );
+    }
+    // Intact entries carry their full text; cut ones carry their first and
+    // last 500 characters around a cut mark, and the marks count.
+    let mut cuts = 0;
+    for entry in &entries {
+        if block.contains(&entry.text) {
+            continue;
+        }
+        cuts += 1;
+        let chars: Vec<char> = entry.text.chars().collect();
+        let head: String = chars[..500].iter().collect();
+        let tail: String = chars[chars.len() - 500..].iter().collect();
+        assert!(block.contains(&head), "a cut entry keeps its first 500 characters");
+        assert!(block.contains(&tail), "a cut entry keeps its last 500 characters");
+    }
+    assert!(cuts >= 1, "the over-limit block cuts at least one entry");
+    assert_eq!(
+        block.matches("[... ").count(),
+        cuts,
+        "every cut carries exactly one cut mark"
+    );
+    assert_eq!(
+        block.matches(" characters cut ...]").count(),
+        cuts,
+        "the cut marks close"
+    );
+    // The newest stay whole: the last entry is intact, and the cuts land
+    // on the oldest end — the first short prompt is untouched.
+    assert!(block.contains(entries[19].text.as_str()), "the newest entry is whole");
+    assert!(
+        block.contains("short prompt 1"),
+        "the cuts land on the oldest long entries, not on the short ones"
+    );
+}
+
+#[test]
+fn short_entries_are_never_cut_even_over_the_limit() {
+    // Entries of exactly the two kept parts' length are never cut: the
+    // limit may stand when only such entries remain — the block is never
+    // shortened by dropping a message.
+    let entries: Vec<UserEntry> = (0..25)
+        .map(|i| UserEntry {
+            turn: i as u64 + 1,
+            text: "m".repeat(1000),
+        })
+        .collect();
+    let block = user_messages_block(&entries);
+    assert!(
+        !block.contains("[... "),
+        "a 1000-character entry is never cut"
+    );
+    let region = &block[USER_MESSAGES_HEADING.len()..];
+    assert_eq!(
+        region.matches('m').count(),
+        25 * 1000,
+        "every character of every entry survives"
+    );
+}
+
+#[test]
+fn a_single_message_run_adds_no_block() {
+    // exec runs one user message: the task. The ledger holds one entry,
+    // which the block skips as the protected first message, so even a run
+    // that compacts never grows a block.
+    let events = Events::new();
+    let mut conversation = Conversation::new(&head());
+    let opening = typed_opening("ZEBRA-TASK-ONE");
+    push_opening(&mut conversation, &opening);
+    let mut ledger = UserLedger::new();
+    let mut model = ScriptModel {
+        script: VecDeque::from(vec![
+            priced_tool_step(1, 12_000),
+            priced_tool_step(2, 12_000),
+            finish_step("done"),
+        ]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let mut tools = EchoTools {
+        calls: Vec::new(),
+        filler: VecDeque::new(),
+    };
+    let mut log = CountingLog { events: Vec::new() };
+    let mut compactor = Compactor::new(3, 12_000);
+    let mut summarizer = summarizer_with_checkpoints();
+    let outcome = run_logged_compacting(
+        &mut conversation,
+        &mut model,
+        &mut tools,
+        10,
+        1,
+        &opening,
+        &mut log,
+        Some(&mut ledger),
+        &mut compactor,
+        &mut summarizer,
+    )
+    .expect("the loop runs");
+    assert_eq!(outcome.stop, Stop::Finished);
+    assert_eq!(ledger.entries().len(), 1, "only the task entered the ledger");
+    assert!(
+        log.count("compaction/start") >= 1,
+        "the run compacted: {}",
+        log.count("compaction/start")
+    );
+    for request in &model.requests {
+        assert!(
+            !request.contains(USER_MESSAGES_HEADING),
+            "a single-message run never carries a user-messages block"
+        );
+    }
+}
+
+#[test]
+fn the_checkpoint_carries_the_verbatim_block_of_later_prompts() {
+    // Two prompts: the task opens turn 1 (no compaction there), a second
+    // prompt opens turn 2, which crosses the trigger. The checkpoint's
+    // block holds the second prompt verbatim, stamped with its turn — and
+    // not the task, which the conversation keeps as the protected first
+    // message.
+    let events = Events::new();
+    let mut conversation = Conversation::new(&head());
+    let opening_one = typed_opening("ZEBRA-TASK-ONE");
+    push_opening(&mut conversation, &opening_one);
+    let mut ledger = UserLedger::new();
+    let mut log = CountingLog { events: Vec::new() };
+    let mut summarizer = summarizer_with_checkpoints();
+
+    // Turn 1: one cheap step and the answer — far below the trigger.
+    let mut model_one = ScriptModel {
+        script: VecDeque::from(vec![priced_tool_step(1, 1), finish_step("turn one done")]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let mut tools_one = EchoTools {
+        calls: Vec::new(),
+        filler: VecDeque::new(),
+    };
+    let mut compactor_one = Compactor::new(3, 12_000);
+    run_logged_compacting(
+        &mut conversation,
+        &mut model_one,
+        &mut tools_one,
+        10,
+        1,
+        &opening_one,
+        &mut log,
+        Some(&mut ledger),
+        &mut compactor_one,
+        &mut summarizer,
+    )
+    .expect("turn one runs");
+    assert_eq!(
+        ledger.entries().len(),
+        1,
+        "only the task entered the ledger: {:?}",
+        ledger.entries()
+    );
+    assert_eq!(
+        log.count("compaction/start"),
+        0,
+        "turn one stayed below the trigger"
+    );
+
+    // Turn 2: the second prompt, then steps priced at the trigger — the
+    // next pre-call check is over it, and the compaction lands.
+    let prompt_two = "ZEBRA-PROMPT-BETA";
+    conversation.push(&Message::User(prompt_two.to_string()));
+    let opening_two = vec![OpeningMessage {
+        text: prompt_two.to_string(),
+        kind: "user",
+    }];
+    let mut model_two = ScriptModel {
+        script: VecDeque::from(vec![
+            priced_tool_step(2, 12_000),
+            priced_tool_step(3, 12_000),
+            finish_step("turn two done"),
+        ]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let mut tools_two = EchoTools {
+        calls: Vec::new(),
+        filler: VecDeque::new(),
+    };
+    let mut compactor_two = Compactor::new(1, 12_000);
+    let outcome = run_logged_compacting(
+        &mut conversation,
+        &mut model_two,
+        &mut tools_two,
+        10,
+        2,
+        &opening_two,
+        &mut log,
+        Some(&mut ledger),
+        &mut compactor_two,
+        &mut summarizer,
+    )
+    .expect("turn two runs");
+    assert_eq!(outcome.stop, Stop::Finished);
+    assert_eq!(ledger.entries().len(), 2, "the second prompt entered the ledger");
+    assert!(
+        log.count("compaction/start") >= 1,
+        "turn two compacted: {}",
+        log.count("compaction/start")
+    );
+
+    let final_request = model_two.requests.last().expect("a final request");
+    let region = block_region(final_request);
+    assert!(
+        region.contains(&format!("1. (turn 2) {prompt_two}")),
+        "the block holds the second prompt verbatim, stamped with its turn: {region}"
+    );
+    assert!(
+        !region.contains("ZEBRA-TASK-ONE"),
+        "the block skips the task, which the conversation keeps"
+    );
+    assert!(
+        final_request.contains(CHECKPOINT_PREAMBLE),
+        "the checkpoint still carries its summary"
+    );
+}
+
+#[test]
+fn two_compactions_keep_every_user_message_exactly_once() {
+    // Three prompts, at least two compactions: every user message appears
+    // exactly once in the final request — the task as the protected first
+    // message, the shadowed prompts once each in the last checkpoint's
+    // block. Nothing is duplicated, nothing is missing.
+    let events = Events::new();
+    let mut conversation = Conversation::new(&head());
+    let opening_one = typed_opening("ZEBRA-TASK-ONE");
+    push_opening(&mut conversation, &opening_one);
+    let mut ledger = UserLedger::new();
+    let mut log = CountingLog { events: Vec::new() };
+    let mut summarizer = summarizer_with_checkpoints();
+
+    // Turn 1: cheap, no compaction.
+    let mut model_one = ScriptModel {
+        script: VecDeque::from(vec![priced_tool_step(1, 1), finish_step("turn one done")]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let mut tools_one = EchoTools {
+        calls: Vec::new(),
+        filler: VecDeque::new(),
+    };
+    let mut compactor_one = Compactor::new(3, 12_000);
+    run_logged_compacting(
+        &mut conversation,
+        &mut model_one,
+        &mut tools_one,
+        10,
+        1,
+        &opening_one,
+        &mut log,
+        Some(&mut ledger),
+        &mut compactor_one,
+        &mut summarizer,
+    )
+    .expect("turn one runs");
+    assert_eq!(log.count("compaction/start"), 0, "turn one did not compact");
+
+    // Turn 2: the second prompt, priced steps, a compaction.
+    let prompt_two = "ZEBRA-PROMPT-BETA";
+    conversation.push(&Message::User(prompt_two.to_string()));
+    let opening_two = vec![OpeningMessage {
+        text: prompt_two.to_string(),
+        kind: "user",
+    }];
+    let mut model_two = ScriptModel {
+        script: VecDeque::from(vec![
+            priced_tool_step(2, 12_000),
+            priced_tool_step(3, 12_000),
+            finish_step("turn two done"),
+        ]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let mut tools_two = EchoTools {
+        calls: Vec::new(),
+        filler: VecDeque::new(),
+    };
+    let mut compactor_two = Compactor::new(1, 12_000);
+    run_logged_compacting(
+        &mut conversation,
+        &mut model_two,
+        &mut tools_two,
+        10,
+        2,
+        &opening_two,
+        &mut log,
+        Some(&mut ledger),
+        &mut compactor_two,
+        &mut summarizer,
+    )
+    .expect("turn two runs");
+
+    // Turn 3: the third prompt, priced steps, another compaction.
+    let prompt_three = "ZEBRA-PROMPT-GAMMA";
+    conversation.push(&Message::User(prompt_three.to_string()));
+    let opening_three = vec![OpeningMessage {
+        text: prompt_three.to_string(),
+        kind: "user",
+    }];
+    let mut model_three = ScriptModel {
+        script: VecDeque::from(vec![
+            priced_tool_step(3, 12_000),
+            priced_tool_step(4, 12_000),
+            finish_step("turn three done"),
+        ]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let mut tools_three = EchoTools {
+        calls: Vec::new(),
+        filler: VecDeque::new(),
+    };
+    let mut compactor_three = Compactor::new(1, 12_000);
+    let outcome = run_logged_compacting(
+        &mut conversation,
+        &mut model_three,
+        &mut tools_three,
+        10,
+        3,
+        &opening_three,
+        &mut log,
+        Some(&mut ledger),
+        &mut compactor_three,
+        &mut summarizer,
+    )
+    .expect("turn three runs");
+    assert_eq!(outcome.stop, Stop::Finished);
+    assert_eq!(ledger.entries().len(), 3);
+    assert!(
+        log.count("compaction/start") >= 2,
+        "at least two compactions happened: {}",
+        log.count("compaction/start")
+    );
+
+    let final_request = model_three.requests.last().expect("a final request");
+    assert_eq!(
+        final_request.matches(SUMMARY_OPEN_TAG).count(),
+        1,
+        "the final request carries exactly one checkpoint"
+    );
+    assert_eq!(
+        final_request.matches("ZEBRA-TASK-ONE").count(),
+        1,
+        "the task appears exactly once"
+    );
+    assert_eq!(
+        final_request.matches(prompt_two).count(),
+        1,
+        "the second prompt appears exactly once across both checkpoints"
+    );
+    assert_eq!(
+        final_request.matches(prompt_three).count(),
+        1,
+        "the third prompt appears exactly once"
+    );
+    let region = block_region(final_request);
+    assert!(
+        region.contains(&format!("1. (turn 2) {prompt_two}"))
+            && region.contains(&format!("2. (turn 3) {prompt_three}")),
+        "the last checkpoint's block holds both later prompts, in order: {region}"
+    );
 }

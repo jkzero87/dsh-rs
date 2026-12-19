@@ -27,6 +27,14 @@
 //! conversation's message indices (dsh carries session seqs), and the summary
 //! event omits `rawOutput`, `llmStreamCall`, `provider` and `diagnostics`
 //! (dsh-rs has no source for them).
+//!
+//! Piece 9b — the user-messages block: the checkpoint carries dsh's summary
+//! plus a block dsh-rs writes itself, the session's user-typed messages word
+//! for word (the [`UserLedger`]), so later prompts of the session never lose
+//! the user's exact instructions to a compaction. The block is a third
+//! divergence, documented: the `compaction/summary` event carries it as a
+//! `userMessagesBlock` field (absent when the block is empty) so a resumed
+//! session rebuilds its checkpoints byte-identically.
 
 use dsh_llm::{Block, Turn};
 use serde_json::Value;
@@ -68,6 +76,118 @@ pub const CHECKPOINT_PREAMBLE: &str = "This is an automatically generated checkp
 /// `SUMMARY_OPEN_TAG`/`SUMMARY_CLOSE_TAG`).
 pub const SUMMARY_OPEN_TAG: &str = "<compacted-summary>";
 pub const SUMMARY_CLOSE_TAG: &str = "</compacted-summary>";
+
+/// The heading of the user-messages block a checkpoint carries after the
+/// summary (piece 9b).
+pub const USER_MESSAGES_HEADING: &str = "## The user's messages, word for word";
+/// The block's character limit: over it, the oldest messages are cut to
+/// their first and last [`CUT_KEEP_CHARS`] characters with a cut mark
+/// between them. The block is never shortened by dropping a message.
+pub const USER_MESSAGES_LIMIT: usize = 24_000;
+/// The characters kept at each end of a cut message.
+const CUT_KEEP_CHARS: usize = 500;
+
+/// One user-typed message of the session's ledger: the task of the first
+/// prompt and every later prompt, in typing order. The injected openings
+/// (agent instructions, runtime context, time line) are not the user's, so
+/// they never enter the ledger.
+#[derive(Debug, Clone)]
+pub struct UserEntry {
+    /// The turn the message opened.
+    pub turn: u64,
+    /// The message exactly as the user typed it.
+    pub text: String,
+}
+
+/// The session's ledger of user-typed messages (piece 9b): every message
+/// the user typed, in order, kept for the whole session and never pruned,
+/// so entries shadowed by earlier compactions are still there. Compaction
+/// reads it to write each checkpoint's verbatim block.
+///
+/// `checkpoint_index` is the message index where the last compaction's
+/// checkpoint landed: a later compaction whose replaced range ends before
+/// it knows the old checkpoint sits in its tail and must not count it as a
+/// user-typed message there. It is stable between compactions (nothing is
+/// ever removed before a checkpoint except by a range that contains it).
+#[derive(Debug, Default)]
+pub struct UserLedger {
+    entries: Vec<UserEntry>,
+    pub checkpoint_index: Option<usize>,
+}
+
+impl UserLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records one user-typed message.
+    pub fn push(&mut self, turn: u64, text: &str) {
+        self.entries.push(UserEntry {
+            turn,
+            text: text.to_string(),
+        });
+    }
+
+    pub fn entries(&self) -> &[UserEntry] {
+        &self.entries
+    }
+}
+
+/// The block written into a checkpoint after the summary (piece 9b): every
+/// entry, numbered and stamped with its turn, word for word. Over
+/// [`USER_MESSAGES_LIMIT`] characters, the oldest entries are cut to their
+/// first and last [`CUT_KEEP_CHARS`] characters with
+/// `[... N characters cut ...]` between them — newest stay whole first,
+/// and no entry is ever dropped. Entries shorter than the two kept parts
+/// are never cut, so the limit may stand when only short entries remain;
+/// the block is then returned as it is.
+pub fn user_messages_block(entries: &[UserEntry]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut cut = vec![false; entries.len()];
+    let mut block = render_block(entries, &cut);
+    if char_count(&block) <= USER_MESSAGES_LIMIT {
+        return block;
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        if char_count(&block) <= USER_MESSAGES_LIMIT {
+            break;
+        }
+        if char_count(&entry.text) > 2 * CUT_KEEP_CHARS {
+            cut[index] = true;
+            block = render_block(entries, &cut);
+        }
+    }
+    block
+}
+
+/// The block with the given cut flags applied, in entry order.
+fn render_block(entries: &[UserEntry], cut: &[bool]) -> String {
+    let mut out = String::from(USER_MESSAGES_HEADING);
+    for (index, (entry, was_cut)) in entries.iter().zip(cut).enumerate() {
+        out.push_str("\n\n");
+        out.push_str(&format!("{}. (turn {}) ", index + 1, entry.turn));
+        if *was_cut {
+            let chars: Vec<char> = entry.text.chars().collect();
+            out.push_str(&chars[..CUT_KEEP_CHARS].iter().collect::<String>());
+            out.push_str(&format!(
+                "[... {} characters cut ...]",
+                chars.len() - 2 * CUT_KEEP_CHARS
+            ));
+            out.push_str(&chars[chars.len() - CUT_KEEP_CHARS..].iter().collect::<String>());
+        } else {
+            out.push_str(&entry.text);
+        }
+    }
+    out
+}
+
+/// The length of a message in characters, not bytes (the limits are
+/// character limits, as the summary's own limits are).
+fn char_count(text: &str) -> usize {
+    text.chars().count()
+}
 
 /// The summarization side of the loop: one checkpoint call per request,
 /// through the same channel the main model calls use.
@@ -167,12 +287,18 @@ impl Compactor {
     /// The pre-call check (requirement 5): compact when the estimate crosses
     /// the trigger. Returns `Err` when the loop must stop — the next request
     /// cannot fit the window and nothing could be compacted.
+    ///
+    /// `user_ledger` is the session's ledger of user-typed messages
+    /// (piece 9b): `Some` to write the checkpoint's verbatim block, `None`
+    /// (`--no-keep-user-messages`) to leave the checkpoint as the summary
+    /// alone.
     pub fn before_call(
         &mut self,
         conversation: &mut Conversation,
         summarizer: &mut dyn Summarizer,
         log: &mut impl SessionLog,
         turn: u64,
+        user_ledger: Option<&mut UserLedger>,
     ) -> Result<(), String> {
         let Some(estimate) = self.estimate(conversation) else {
             return Ok(());
@@ -180,7 +306,7 @@ impl Compactor {
         if estimate <= self.compact_at as f64 {
             return Ok(());
         }
-        match self.compact(conversation, summarizer, log, turn) {
+        match self.compact(conversation, summarizer, log, turn, user_ledger) {
             CompactOutcome::Done => {
                 let after = self.estimate(conversation).unwrap_or(estimate);
                 eprintln!(
@@ -224,9 +350,10 @@ impl Compactor {
         summarizer: &mut dyn Summarizer,
         log: &mut impl SessionLog,
         turn: u64,
+        user_ledger: Option<&mut UserLedger>,
     ) -> bool {
         matches!(
-            self.compact(conversation, summarizer, log, turn),
+            self.compact(conversation, summarizer, log, turn, user_ledger),
             CompactOutcome::Done
         )
     }
@@ -241,6 +368,7 @@ impl Compactor {
         summarizer: &mut dyn Summarizer,
         log: &mut impl SessionLog,
         turn: u64,
+        mut user_ledger: Option<&mut UserLedger>,
     ) -> CompactOutcome {
         let Some(range) = self.select_range(conversation) else {
             return CompactOutcome::EmptyRange;
@@ -256,6 +384,40 @@ impl Compactor {
             last = range.last,
             tokens = range.tokens,
         );
+
+        // The verbatim block (piece 9b): every ledger entry before the
+        // replaced range's end except the first message — the protected
+        // opening task, which the conversation keeps — and except the
+        // entries sitting in the retained tail, which stay as they are.
+        // Entries shadowed by earlier compactions are in the ledger too,
+        // so they reappear here even though their messages are gone.
+        let block = match user_ledger.as_deref() {
+            Some(ledger) => {
+                let spans = conversation.message_spans();
+                let tail_user_spans = spans[range.last + 1..]
+                    .iter()
+                    .filter(|span| span.kind == MessageKind::User)
+                    .count();
+                // A checkpoint can sit in the tail only when the tail
+                // budget swallowed the whole opening; the ledger says
+                // where the last one landed, so it is not counted as a
+                // user-typed message.
+                let checkpoint_in_tail =
+                    usize::from(ledger.checkpoint_index.is_some_and(|index| index > range.last));
+                let in_tail = tail_user_spans.saturating_sub(checkpoint_in_tail);
+                let entries = ledger.entries();
+                // The block holds every entry after the first (the task,
+                // which the conversation keeps) up to the last entry that
+                // is not in the retained tail: entries[1..len - in_tail].
+                let keep = entries.len().saturating_sub(in_tail);
+                if keep <= 1 {
+                    String::new()
+                } else {
+                    user_messages_block(&entries[1..keep])
+                }
+            }
+            None => String::new(),
+        };
 
         // The summary request: the conversation's exact bytes up to the end
         // of the range, dsh's instruction as the final user message, and the
@@ -302,9 +464,15 @@ impl Compactor {
                 continue;
             }
             // dsh's framing: preamble, open tag, the summary, close tag —
-            // one user message, spliced in place.
-            let checkpoint_text =
+            // one user message, spliced in place. Piece 9b: the verbatim
+            // user-messages block follows the close tag, written by
+            // dsh-rs, not the model.
+            let mut checkpoint_text =
                 format!("{CHECKPOINT_PREAMBLE}\n\n{SUMMARY_OPEN_TAG}{summary}{SUMMARY_CLOSE_TAG}");
+            if !block.is_empty() {
+                checkpoint_text.push_str("\n\n");
+                checkpoint_text.push_str(&block);
+            }
             let checkpoint_bytes = checkpoint_message_len(&checkpoint_text);
             if checkpoint_bytes >= range.bytes {
                 rejection = format!(
@@ -318,6 +486,9 @@ impl Compactor {
                 range.end_offset,
                 &Message::User(checkpoint_text),
             );
+            if let Some(ledger) = user_ledger.as_deref_mut() {
+                ledger.checkpoint_index = Some(range.first);
+            }
             log.compaction_summary(
                 &compaction_id,
                 &summary,
@@ -326,6 +497,7 @@ impl Compactor {
                 range.tokens,
                 SUMMARY_MAX_TOKENS as u64,
                 &reply.usage,
+                &block,
             );
             log.compaction_end(turn, &compaction_id);
             return CompactOutcome::Done;

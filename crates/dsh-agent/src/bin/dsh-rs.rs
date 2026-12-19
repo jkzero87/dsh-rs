@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 use dsh_agent::agent_loop::{self, Stop};
-use dsh_agent::compaction::{Compactor, DEFAULT_COMPACT_AT};
+use dsh_agent::compaction::{Compactor, DEFAULT_COMPACT_AT, UserLedger};
 use dsh_agent::local_tools::LocalTools;
 use dsh_agent::live::{
     self, LiveModel, LiveSummarizer, TimedTools, DEFAULT_BASE_URL, DEFAULT_MAX_STEPS,
@@ -59,6 +59,10 @@ struct Args {
     sessions_dir: Option<PathBuf>,
     /// The compaction trigger (piece 9): `--compact-at TOKENS`.
     compact_at: u64,
+    /// Piece 9b: write the session's user-typed messages into every
+    /// checkpoint verbatim. On by default; `--no-keep-user-messages` turns
+    /// it off for measurement.
+    keep_user_messages: bool,
     task: String,
 }
 
@@ -90,6 +94,7 @@ fn run_serve(args: &Args) -> Result<(), String> {
             ))
         }),
         interrupted: Arc::clone(&interrupted),
+        keep_user_messages: args.keep_user_messages,
     };
     // stdin behind a mutex: the reader thread owns it, and `Stdin` itself
     // is not `Send`.
@@ -160,6 +165,10 @@ fn run_exec(args: &Args) -> Result<(), String> {
     // messages; the summarizer goes through the same endpoint as the model.
     let mut compactor = Compactor::new(opening_user_messages.len(), args.compact_at);
     let mut summarizer = LiveSummarizer::new(args.base_url.clone(), Arc::clone(&interrupted));
+    // Piece 9b: the run's ledger of user-typed messages. A single-message
+    // exec run keeps one entry — the task — which the block skips as the
+    // protected first message, so no block ever appears.
+    let mut user_ledger = UserLedger::new();
     let mut tools = TimedTools::with_state(
         LocalTools::new(cwd),
         Rc::clone(&shared),
@@ -174,6 +183,11 @@ fn run_exec(args: &Args) -> Result<(), String> {
         1,
         &opening_user_messages,
         &mut log,
+        if args.keep_user_messages {
+            Some(&mut user_ledger)
+        } else {
+            None
+        },
         &mut compactor,
         &mut summarizer,
     );
@@ -226,11 +240,15 @@ fn parse_args() -> Result<Args, String> {
         base_url: DEFAULT_BASE_URL.to_string(),
         sessions_dir: None,
         compact_at: DEFAULT_COMPACT_AT,
+        keep_user_messages: true,
         task: String::new(),
     };
     let mut task_given = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--no-keep-user-messages" => {
+                parsed.keep_user_messages = false;
+            }
             "--cwd" | "--effort" | "--max-steps" | "--base-url" | "--sessions-dir"
             | "--compact-at" => {
                 let Some(value) = args.next() else {
@@ -274,8 +292,9 @@ fn parse_args() -> Result<Args, String> {
 fn usage() -> String {
     "usage: dsh-rs exec [--cwd DIR] [--effort low] [--max-steps 50] \
      [--base-url http://127.0.0.1:8094/v1] [--sessions-dir DIR] \
-     [--compact-at 107520] \"TASK\"\n\
+     [--compact-at 107520] [--no-keep-user-messages] \"TASK\"\n\
      \x20      dsh-rs serve [--base-url http://127.0.0.1:8094/v1] \
-     [--max-steps 50] [--sessions-dir DIR] [--compact-at 107520]"
+     [--max-steps 50] [--sessions-dir DIR] [--compact-at 107520] \
+     [--no-keep-user-messages]"
         .to_string()
 }

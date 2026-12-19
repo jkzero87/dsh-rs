@@ -2,7 +2,9 @@
 //! 4 tool calls. The recorded model replies and tool results go in; every
 //! request the loop produces must equal dsh's recorded request byte for byte.
 
-use dsh_agent::agent_loop::{Model, Stop, ToolOutcome, Tools, run};
+use dsh_agent::agent_loop::{
+    ApprovalRecord, Model, SessionLog, Stop, ToolOutcome, Tools, TurnEnd, run, run_logged,
+};
 use dsh_agent::conversation::Conversation;
 use dsh_agent::{Message, RequestHead, ToolCall};
 use dsh_llm::{Block, Turn, parse_stream};
@@ -181,6 +183,119 @@ fn a_reply_cut_by_the_token_limit_never_runs_its_tools() {
     let outcome = run(&mut opened_conversation(), &mut model, &mut tools, 10).expect("loop runs");
     assert_eq!((outcome.stop, outcome.steps), (Stop::TokenLimit, 1));
     assert!(tools.0.is_empty());
+}
+
+/// Piece 9b point 5: a reply cut by the token limit keeps its text and
+/// reasoning — in the session log and in the conversation — but never its
+/// tool calls. dsh's assembler drops tool calls that max-token truncation
+/// may have cut mid-JSON (packages/llm/llm/src/assembler.ts), so the next
+/// request never sees a call without a result.
+#[test]
+fn a_cut_reply_keeps_its_text_and_drops_its_tool_calls() {
+    let mut conversation = opened_conversation();
+    let mut model = ScriptedModel::new(vec![Ok(Turn {
+        content: vec![
+            Block::Reasoning("thinking about the cut".to_string()),
+            Block::Text("half a thought".to_string()),
+            tool_call("cut"),
+        ],
+        stop_reason: "length".to_string(),
+        usage: Value::Null,
+    })]);
+    let mut tools = EchoTools::default();
+    let mut log = CapturingLog::default();
+    let outcome =
+        run_logged(&mut conversation, &mut model, &mut tools, 10, &[], &mut log)
+            .expect("loop runs");
+    assert_eq!(outcome.stop, Stop::TokenLimit);
+    assert_eq!(outcome.text, "half a thought");
+    assert!(tools.0.is_empty(), "the cut tool call never ran");
+
+    // The logged assistant message carries the text and the reasoning, and
+    // no tool-call block.
+    let logged = log.replies.last().expect("one logged reply");
+    let texts: Vec<&str> = logged
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            Block::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["half a thought"], "the logged reply keeps its text");
+    assert!(
+        !logged
+            .content
+            .iter()
+            .any(|block| matches!(block, Block::ToolCall { .. })),
+        "the logged reply drops its tool calls"
+    );
+    let reasonings: Vec<&str> = logged
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            Block::Reasoning(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasonings, ["thinking about the cut"], "the reasoning stays");
+
+    // The conversation's last message is the cut reply without its calls:
+    // the next request of the session would see text and empty tool_calls.
+    let request: Value =
+        serde_json::from_str(conversation.request()).expect("the request is valid JSON");
+    let messages = request["messages"].as_array().expect("messages");
+    let last = messages.last().expect("a message");
+    assert_eq!(last["role"], "assistant");
+    assert_eq!(last["content"], "half a thought");
+    assert_eq!(last["reasoning_content"], "thinking about the cut");
+    assert_eq!(last["tool_calls"], serde_json::json!([]));
+    assert!(
+        !conversation.request().contains("\"cut\""),
+        "the cut call id appears nowhere in the next request"
+    );
+}
+
+/// Records every logged reply, so a test can check what the session log
+/// saw; every other event is ignored.
+#[derive(Default)]
+struct CapturingLog {
+    replies: Vec<Turn>,
+}
+
+impl SessionLog for CapturingLog {
+    fn turn_start(&mut self, _turn: u64) {}
+    fn user_message(&mut self, _turn: u64, _content: &str, _kind: &str) {}
+    fn request_header(&mut self) {}
+    fn step_start(&mut self, _turn: u64, _step: u64) {}
+    fn assistant_message(&mut self, _turn: u64, _step: u64, reply: &Turn) {
+        self.replies.push(Turn {
+            content: reply.content.clone(),
+            stop_reason: reply.stop_reason.clone(),
+            usage: reply.usage.clone(),
+        });
+    }
+    fn tool_call(&mut self, _turn: u64, _step: u64, _call: &ToolCall) {}
+    fn tool_result(&mut self, _turn: u64, _step: u64, _call_id: &str, _content: &str, _is_error: bool) {}
+    fn approval_asked(&mut self, _record: &ApprovalRecord) {}
+    fn approval_decided(&mut self, _record: &ApprovalRecord) {}
+    fn compaction_start(&mut self, _turn: u64, _compaction_id: &str) {}
+    fn compaction_summary(
+        &mut self,
+        _compaction_id: &str,
+        _summary: &str,
+        _shadowed_first: u64,
+        _shadowed_last: u64,
+        _shadowed_token_count: u64,
+        _max_tokens: u64,
+        _usage: &Value,
+        _user_block: &str,
+    ) {
+    }
+    fn compaction_end(&mut self, _turn: u64, _compaction_id: &str) {}
+    fn compaction_end_error(&mut self, _turn: u64, _compaction_id: &str, _error: &str) {}
+    fn step_end(&mut self, _turn: u64, _step: u64) {}
+    fn turn_end(&mut self, _turn: u64, _end: TurnEnd) {}
 }
 
 #[test]

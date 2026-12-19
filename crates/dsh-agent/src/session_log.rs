@@ -655,29 +655,35 @@ impl SessionLog for SessionWriter {
         shadowed_token_count: u64,
         max_tokens: u64,
         usage: &Value,
+        user_block: &str,
     ) {
         // dsh records the summary as text blocks; dsh-rs produces one text
         // block per checkpoint. `rawOutput`, `llmStreamCall`, `provider`,
         // `model` and `diagnostics` are omitted: dsh-rs has no source for
         // them. `shadowedRange`/`shadowedSeqs` carry the conversation's
         // message indices (dsh carries session seqs).
+        //
+        // Piece 9b: the checkpoint's verbatim user-messages block rides
+        // along as `userMessagesBlock`, a dsh-rs-only field dsh readers
+        // ignore, so a resumed session rebuilds its checkpoints
+        // byte-identically. Absent when the block is empty.
         let mut extra = Extra::new();
         extra.insert(
             "summary".to_string(),
             json!([{"type": "text", "text": summary}]),
         );
-        let keys: Vec<String> = [
-            "compactionId",
-            "summary",
-            "shadowedRange",
-            "shadowedSeqs",
-            "shadowedTokenCount",
-            "maxTokens",
-            "usage",
-        ]
-        .iter()
-        .map(|k| k.to_string())
-        .collect();
+        let mut keys: Vec<String> = vec!["compactionId".into(), "summary".into()];
+        if !user_block.is_empty() {
+            extra.insert("userMessagesBlock".to_string(), json!(user_block));
+            keys.push("userMessagesBlock".into());
+        }
+        keys.extend([
+            "shadowedRange".into(),
+            "shadowedSeqs".into(),
+            "shadowedTokenCount".into(),
+            "maxTokens".into(),
+            "usage".into(),
+        ]);
         let data = CompactionSummaryData {
             compaction_id: compaction_id.to_string(),
             source_command_id: None,

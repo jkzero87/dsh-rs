@@ -111,7 +111,7 @@ use crate::agent_loop::{
     run_logged_interruptible,
 };
 use crate::approval::{Approver, DenyAllApprover, EscalationAsk};
-use crate::compaction::Compactor;
+use crate::compaction::{Compactor, UserLedger};
 use crate::conversation::Conversation;
 use crate::escalation::escalation_reason;
 use crate::live::{self, LiveSummarizer, TimedTools};
@@ -262,6 +262,10 @@ pub struct ServeConfig {
     /// Set by the reader when stdin closes; the wrappers stop at the next
     /// model or tool step.
     pub interrupted: Arc<AtomicBool>,
+    /// Piece 9b: keep the session's user-typed messages in a ledger and
+    /// write them into every checkpoint verbatim. `--no-keep-user-messages`
+    /// turns it off for measurement; the default is on.
+    pub keep_user_messages: bool,
 }
 
 /// Runs the server until stdin closes: blocks until the reader and the
@@ -1192,6 +1196,10 @@ struct SessionRuntime {
     writer: SessionWriter,
     turn: u64,
     opening: Vec<live::OpeningMessage>,
+    /// The session's ledger of user-typed messages (piece 9b): lives with
+    /// the session, not with the per-prompt compactor, so entries shadowed
+    /// by earlier compactions and by earlier prompts are still there.
+    user_ledger: UserLedger,
 }
 
 /// Bridges the boxed model the factory produces to the loop's `impl Model`
@@ -1575,6 +1583,7 @@ fn ensure_runtime<'a>(
                 writer,
                 turn: 0,
                 opening,
+                user_ledger: UserLedger::new(),
             },
         );
     }
@@ -1781,6 +1790,7 @@ fn resume_session(
             writer,
             turn: replay.last_turn,
             opening: Vec::new(),
+            user_ledger: replay.user_ledger,
         },
     );
     {
@@ -1883,6 +1893,11 @@ fn run_turn(
         turn,
         opening,
         &mut runtime.writer,
+        if config.keep_user_messages {
+            Some(&mut runtime.user_ledger)
+        } else {
+            None
+        },
         &mut compactor,
         &mut summarizer,
         &mut stop,

@@ -394,6 +394,7 @@ fn spawn_with_factory(
         sessions_root: Some(sessions_root),
         model_factory,
         interrupted: Arc::clone(&interrupted),
+        keep_user_messages: true,
     };
 
     let serve_thread = thread::spawn(move || {
@@ -1984,7 +1985,10 @@ fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches()
     // spliced the same checkpoint the in-process compactor built. The
     // summary answers come from a test SSE server; the model is scripted.
     let dir = workspace("serve-resume-compact");
-    let big = format!("{}{}\n", "x".repeat(1080), "tail");
+    // The results are big enough that the tail budget keeps only the last
+    // tool pair: the second prompt sits inside the compacted range, so the
+    // checkpoint's block carries it (piece 9b).
+    let big = format!("{}{}\n", "x".repeat(20_000), "tail");
     fs::write(dir.join("big1.txt"), &big).expect("big1.txt");
     fs::write(dir.join("big2.txt"), &big).expect("big2.txt");
     let root_a = dir.join("sessions");
@@ -2055,6 +2059,18 @@ fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches()
     assert!(
         req_a[4].contains(dsh_agent::compaction::CHECKPOINT_PREAMBLE),
         "A's compacted second-turn request carries the checkpoint"
+    );
+    // Piece 9b: the checkpoint carries the session's user-typed messages
+    // verbatim — the second prompt, stamped with its turn; the task stays
+    // out of the block because the conversation keeps it.
+    assert!(
+        req_a[4].contains(dsh_agent::compaction::USER_MESSAGES_HEADING),
+        "A's compacted request carries the user-messages block"
+    );
+    assert!(
+        req_a[4].contains("(turn 2) second"),
+        "the block holds the second prompt verbatim: {}",
+        &req_a[4][req_a[4].find(dsh_agent::compaction::USER_MESSAGES_HEADING).expect("the heading")..]
     );
     server_a.close_stdin();
     server_a.join();
@@ -2156,6 +2172,14 @@ fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches()
     assert!(
         req_b[0].contains(dsh_agent::compaction::CHECKPOINT_PREAMBLE),
         "B's request carries the replayed checkpoint"
+    );
+    assert!(
+        req_b[0].contains(dsh_agent::compaction::USER_MESSAGES_HEADING),
+        "B's replayed checkpoint carries the user-messages block"
+    );
+    assert!(
+        req_b[0].contains("(turn 2) second"),
+        "the replayed block matches the one the live session wrote"
     );
     assert_eq!(
         normalize_time_line(&req_b[0]),

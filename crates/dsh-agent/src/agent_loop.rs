@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::Value;
 
 use crate::conversation::Conversation;
-use crate::compaction::{self, Compactor, Summarizer};
+use crate::compaction::{self, Compactor, Summarizer, UserLedger};
 use crate::live::OpeningMessage;
 use crate::{Message, ToolCall};
 
@@ -215,6 +215,10 @@ pub trait SessionLog {
     /// summary was rejected closes with [`SessionLog::compaction_end_error`],
     /// dsh's `compaction/end` with an `error`.
     fn compaction_start(&mut self, turn: u64, compaction_id: &str);
+    /// Piece 9b: `user_block` is the checkpoint's verbatim user-messages
+    /// block (empty when the block is disabled or empty); the writer
+    /// records it on the `compaction/summary` event so a resumed session
+    /// rebuilds its checkpoints byte-identically.
     #[allow(clippy::too_many_arguments)]
     fn compaction_summary(
         &mut self,
@@ -225,6 +229,7 @@ pub trait SessionLog {
         shadowed_token_count: u64,
         max_tokens: u64,
         usage: &Value,
+        user_block: &str,
     );
     fn compaction_end(&mut self, turn: u64, compaction_id: &str);
     fn compaction_end_error(&mut self, turn: u64, compaction_id: &str, error: &str);
@@ -283,7 +288,9 @@ pub struct Outcome {
 /// enters the conversation before the turn ends, as dsh appends the
 /// assistant/message event before its max-tokens and completed checks
 /// (agent.ts). A reply cut by the token limit stops with [`Stop::TokenLimit`]
-/// without running its tool calls; a reply without tool calls stops with
+/// without running its tool calls; a cut reply enters the conversation with
+/// its text and reasoning only — dsh's assembler drops the tool calls of a
+/// max-tokens-truncated reply (assembler.ts), and so does this loop; a reply without tool calls stops with
 /// [`Stop::Finished`]; otherwise the calls are run in order and one tool
 /// result is pushed per call. A reply with neither text nor tool calls is
 /// not pushed: dsh's wire skips assistant messages with no content and no
@@ -358,6 +365,7 @@ pub fn run_logged_from(
         log,
         None,
         None,
+        None,
     )
 }
 
@@ -370,6 +378,11 @@ pub fn run_logged_from(
 /// the same count it used to build the conversation. Without a compactor
 /// the loop behaves exactly as before: the requests are byte-identical and
 /// no compaction event is logged.
+///
+/// `user_ledger` is the session's ledger of user-typed messages
+/// (piece 9b): `Some` to record the opening user messages of the turn and
+/// write each checkpoint's verbatim user-messages block, `None`
+/// (`--no-keep-user-messages`) to leave checkpoints as the summary alone.
 #[allow(clippy::too_many_arguments)]
 pub fn run_logged_compacting(
     conversation: &mut Conversation,
@@ -379,6 +392,7 @@ pub fn run_logged_compacting(
     start_turn: u64,
     opening_user_messages: &[OpeningMessage],
     log: &mut impl SessionLog,
+    user_ledger: Option<&mut UserLedger>,
     compactor: &mut Compactor,
     summarizer: &mut impl Summarizer,
 ) -> Result<Outcome, String> {
@@ -390,6 +404,7 @@ pub fn run_logged_compacting(
         start_turn,
         opening_user_messages,
         log,
+        user_ledger,
         Some((compactor, summarizer as &mut dyn Summarizer)),
         None,
     )
@@ -422,6 +437,7 @@ pub fn run_logged_interruptible(
     start_turn: u64,
     opening_user_messages: &[OpeningMessage],
     log: &mut impl SessionLog,
+    user_ledger: Option<&mut UserLedger>,
     compactor: &mut Compactor,
     summarizer: &mut impl Summarizer,
     stop: &mut StopState,
@@ -434,6 +450,7 @@ pub fn run_logged_interruptible(
         start_turn,
         opening_user_messages,
         log,
+        user_ledger,
         Some((compactor, summarizer as &mut dyn Summarizer)),
         Some(stop),
     )
@@ -448,6 +465,7 @@ fn run_logged_inner(
     start_turn: u64,
     opening_user_messages: &[OpeningMessage],
     log: &mut impl SessionLog,
+    mut user_ledger: Option<&mut UserLedger>,
     mut compaction: Option<(&mut Compactor, &mut dyn Summarizer)>,
     stop: Option<&mut StopState>,
 ) -> Result<Outcome, String> {
@@ -464,6 +482,12 @@ fn run_logged_inner(
             // message as user/message, then the first request's header.
             for message in opening_user_messages {
                 log.user_message(turn, &message.text, message.kind);
+                // Piece 9b: the user-typed messages of the ledger. The
+                // injected openings (agent instructions, runtime context,
+                // time line) are not the user's, so they never enter it.
+                if message.kind == "user" && let Some(ledger) = user_ledger.as_deref_mut() {
+                    ledger.push(turn, &message.text);
+                }
             }
             log.request_header();
         }
@@ -483,7 +507,8 @@ fn run_logged_inner(
         // request still fits the window; an over-window one ends the turn
         // with a clear error.
         if let Some((compactor, summarizer)) = compaction.as_mut()
-            && let Err(error) = compactor.before_call(conversation, *summarizer, log, turn)
+            && let Err(error) =
+                compactor.before_call(conversation, *summarizer, log, turn, user_ledger.as_deref_mut())
         {
             // A stop during the compaction (the summarization call was
             // interrupted) ends the turn as interrupted, not as an error.
@@ -510,7 +535,8 @@ fn run_logged_inner(
             if let Some(stop) = stop.as_ref() {
                 stop.deltas.borrow_mut().reset();
             }
-            let compacted = compactor.compact_after_rejection(conversation, *summarizer, log, turn);
+            let compacted =
+                compactor.compact_after_rejection(conversation, *summarizer, log, turn, user_ledger.as_deref_mut());
             reply = if compacted {
                 request_messages_end = conversation.messages_end();
                 let request = conversation.request();
@@ -538,7 +564,7 @@ fn run_logged_inner(
         } else {
             reply
         };
-        let reply = match reply {
+        let mut reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 // dsh closes the failed step (its finally) and ends the
@@ -557,6 +583,19 @@ fn run_logged_inner(
         // window before the assistant/message event that seals the step.
         if let Some(stop) = stop.as_ref() {
             stop.deltas.borrow_mut().flush();
+        }
+        // Piece 9b point 5: a reply cut by the token limit drops its tool
+        // calls before it is logged or enters the conversation, as dsh's
+        // assembler does (packages/llm/llm/src/assembler.ts,
+        // `assembled()`: "max-token truncation drops tool calls that
+        // cannot be executed safely" — their arguments may be cut
+        // mid-JSON). The logged message and the conversation both carry
+        // the reply's text and reasoning only, so the next request never
+        // sees a tool call without a result.
+        if reply.stop_reason == "length" {
+            reply
+                .content
+                .retain(|block| !matches!(block, Block::ToolCall { .. }));
         }
         log.assistant_message(turn, step, &reply);
         // Split the reply by moving the strings out of the blocks, without
@@ -581,18 +620,15 @@ fn run_logged_inner(
         // A reply cut by the token limit may have cut tool-call arguments:
         // stop without running them. dsh appends the reply to the session
         // before the max-tokens check (agent.ts), so the cut reply enters
-        // the conversation like any reply — its text, its reasoning and
-        // its calls — and the next request sees it.
+        // the conversation like any reply — its text and its reasoning;
+        // its tool calls were dropped above, as dsh's assembler drops
+        // them, and the next request sees them no more.
         if reply.stop_reason == "length" {
-            if !text.is_empty() || !calls.is_empty() {
+            if !text.is_empty() {
                 conversation.push(&Message::Assistant {
-                    content: if text.is_empty() {
-                        None
-                    } else {
-                        Some(text.clone())
-                    },
+                    content: Some(text.clone()),
                     reasoning_content: reasoning,
-                    tool_calls: calls,
+                    tool_calls: Vec::new(),
                 });
             }
             log.step_end(turn, step);
@@ -854,6 +890,7 @@ impl SessionLog for SilentLog {
         _shadowed_token_count: u64,
         _max_tokens: u64,
         _usage: &Value,
+        _user_block: &str,
     ) {
     }
     fn compaction_end(&mut self, _turn: u64, _compaction_id: &str) {}

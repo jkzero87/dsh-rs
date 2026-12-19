@@ -1968,3 +1968,78 @@ cacheReadTokens: 3935`.
 
 Verification: `cargo test` workspace-wide 220 passed 0 failed (serve suite
 24), `cargo clippy --all-targets -- -D warnings` clean, release build ok.
+
+## Piece 9b — keep user messages verbatim across compaction (2026-12-19)
+
+A checkpoint replaced the conversation with its summary alone, so prompts
+typed after the task survived only as much as the summarizer chose to keep.
+dsh keeps them word for word: after the `<compacted-summary>` block the
+checkpoint also carries the session's user-typed messages.
+
+`compaction.rs` gains `UserLedger`: every turn-1 opening of kind `user` (the
+task, then each serve prompt from turn 2 on) is pushed as a
+`UserEntry {turn, text}`. On a successful transaction the checkpoint's block
+takes the entries after the last checkpoint, minus those still in the
+conversation's tail, rendered under the heading `## The user's messages,
+word for word` as `N. (turn K) <text>`. The block is capped at
+`USER_MESSAGES_LIMIT` 24,000 characters: the oldest entries are cut to their
+first and last `CUT_KEEP_CHARS` 500 characters with `[... N characters cut
+...]` between them, newest stay whole first; a single entry is never cut, so
+short sessions keep everything whole. The block is built only from the
+ledger — never re-parsed from an old checkpoint — and the first entry (the
+task) is never in it because the conversation keeps it; a one-message run
+(exec) has a one-entry ledger and adds no block.
+
+The writer records the block as `userMessagesBlock` in the
+`compaction/summary` event's extra; replay appends it to the checkpoint text
+and restores the ledger's checkpoint index, so a resumed session's next
+request is byte-identical to the live one's. Point 5 (`agent_loop.rs`, dsh
+`assembler.ts` L131–140): a reply cut by the token limit (`stop_reason ==
+"length"`) enters the conversation and the log with its text and reasoning
+but with its tool calls dropped — the next request never sees a call without
+a result. `serve` carries the ledger in `SessionRuntime` behind
+`ServeConfig.keep_user_messages`; the binary defaults to on and
+`--no-keep-user-messages` turns it off for exec and serve alike.
+
+Tests: 6 new in `tests/compaction.rs` — the block is numbered, turn-stamped
+and verbatim; the 24k limit cuts the oldest messages and keeps every entry;
+short entries are never cut; a single-message run adds no block; the
+checkpoint carries the verbatim block of later prompts; two compactions keep
+every user message exactly once. 1 new in `tests/replay_loop.rs` — a cut
+reply keeps its text and reasoning and drops its tool calls, in the logged
+reply and in the next request. The serve resume test now asserts the block
+in both the live and the replayed checkpoint (still byte-identical). dsh-agent
+suite 92 passed, workspace 227 passed; `cargo clippy --workspace --all-targets
+-- -D warnings` clean; release build ok.
+
+### Measurement on 8094 (2026-12-19)
+
+`scratch/p9b_measure.py`: five prompts against the live model,
+`--compact-at 1200`, three runs per arm. Prompt 2 is the four checks (deny
+the write to /tmp/k7.env; allow once, the file must hold TEST=1; send TEST=2
+and press Stop while the card is open; tell me if the card is clear — "Do
+not run them now"); prompts 1 and 3 read ~3–4 KB files so prompt 2 is
+shadowed by a checkpoint; prompt 5 asks for the four checks back, exactly,
+no tools. "Tokens after last" is the first `assistant/message` usage after
+the last `compaction/summary`.
+
+| run | compactions | tokens after last | block carried checks | checks recalled |
+|---|---|---|---|---|
+| keep-1 | 13 | 1360 | yes | 4/4, verbatim |
+| keep-2 | 1 | 1114 | yes | 4/4, verbatim |
+| keep-3 | 1 | 1116 | yes | 4/4, verbatim |
+| nokeep-1 | 6 | 1143 | no | 4/4 by tokens, paraphrase only |
+| nokeep-2 | 9 | 1140 | no | 4/4 by tokens, paraphrase |
+| nokeep-3 | 1 | 999 | no | 3/4 by tokens, paraphrase, lost "deny" |
+
+The keep arm recalled all four checks word for word in 3/3 runs; the log's
+block is the prompt verbatim, turn-stamped (`1. (turn 2) Later I will ask
+you for these four checks. …`). The nokeep arm reproduced the checks exactly
+in 0/3 runs: nokeep-1 refused — "I don't have the text … so I can't reproduce
+them 'exactly as given'" — and offered only a condensed paraphrase from the
+checkpoint; nokeep-2 paraphrased (same facts, different words); nokeep-3
+paraphrased and dropped the deny button. The arms are not perfectly paired
+(compaction counts differ: 13/1/1 against 6/9/1), and the block adds roughly
+100–250 tokens to each request after a checkpoint. Token scoring counts 12
+checks with the block against 11 without; exact recall is 3/3 against 0/3.
+**Verdict: keep the block on by default** (the binary's default).

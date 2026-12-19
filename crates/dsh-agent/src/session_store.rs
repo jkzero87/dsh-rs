@@ -48,7 +48,7 @@ use dsh_protocol::{EventData, Record, parse_line};
 use serde_json::Value;
 
 use crate::agent_loop::{INTERRUPTED_NOT_STARTED, INTERRUPTED_STARTED};
-use crate::compaction::{CHECKPOINT_PREAMBLE, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG};
+use crate::compaction::{CHECKPOINT_PREAMBLE, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG, UserLedger};
 use crate::session_log::FILE_NAME;
 use crate::{Message, ToolCall};
 
@@ -181,6 +181,11 @@ pub struct Replay {
     /// The highest turn number seen: the resumed session's next prompt is
     /// the turn after it.
     pub last_turn: u64,
+    /// The session's ledger of user-typed messages (piece 9b), rebuilt
+    /// from the `user/message` events whose `source.kind` is `user` (or
+    /// missing, the module's title rule): the resumed session's compactions
+    /// write the same verbatim blocks the live ones did.
+    pub user_ledger: UserLedger,
 }
 
 /// Rebuilds one log's conversation (see the module docs). Errors name what
@@ -206,6 +211,8 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
     let mut last_seq: u64 = 0;
     let mut last_turn: u64 = 0;
     let mut saw_header = false;
+    // Piece 9b: the ledger of user-typed messages, rebuilt in log order.
+    let mut user_ledger = UserLedger::new();
 
     for (index, line) in lines.iter().enumerate() {
         let line_no = index + 1;
@@ -261,7 +268,17 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
                         pending.clear();
                     }
                     EventData::UserMessage(data) => {
-                        messages.push(Message::User(block_text(&data.content)));
+                        let text = block_text(&data.content);
+                        messages.push(Message::User(text.clone()));
+                        // The ledger takes what the user typed — the same
+                        // `source.kind` rule as the title above: `user` or
+                        // missing counts, producer kinds (agent
+                        // instructions, runtime context, time line) do
+                        // not. The turn is the one the event belongs to.
+                        match data.source.get("kind").and_then(Value::as_str) {
+                            Some("user") | None => user_ledger.push(last_turn, &text),
+                            Some(_) => {}
+                        }
                     }
                     EventData::AssistantMessage(data) => {
                         let (content, reasoning_content, tool_calls) = assistant_parts(&data.message);
@@ -324,7 +341,7 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
                         });
                     }
                     EventData::CompactionSummary(data) => {
-                        apply_checkpoint(&mut messages, data, event.seq, path)?;
+                        apply_checkpoint(&mut messages, &mut user_ledger, data, event.seq, path)?;
                     }
                     _ => {}
                 }
@@ -357,6 +374,7 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
         open_step,
         last_seq,
         last_turn,
+        user_ledger,
     })
 }
 
@@ -367,6 +385,7 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
 /// messages seen so far) is an error naming what is missing.
 fn apply_checkpoint(
     messages: &mut Vec<Message>,
+    user_ledger: &mut UserLedger,
     data: &dsh_protocol::CompactionSummaryData,
     seq: u64,
     path: &Path,
@@ -402,11 +421,27 @@ fn apply_checkpoint(
             messages.len()
         ));
     }
-    let checkpoint = Message::User(format!(
-        "{CHECKPOINT_PREAMBLE}\n\n{SUMMARY_OPEN_TAG}{summary}{SUMMARY_CLOSE_TAG}"
-    ));
+    // Piece 9b: the checkpoint's verbatim user-messages block rode along on
+    // the event, so the rebuilt checkpoint is byte-for-byte what the live
+    // compactor spliced — no re-derivation from the ledger.
+    let block = data
+        .extra
+        .get("userMessagesBlock")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut checkpoint_text =
+        format!("{CHECKPOINT_PREAMBLE}\n\n{SUMMARY_OPEN_TAG}{summary}{SUMMARY_CLOSE_TAG}");
+    if !block.is_empty() {
+        checkpoint_text.push_str("\n\n");
+        checkpoint_text.push_str(block);
+    }
+    let checkpoint = Message::User(checkpoint_text);
     messages.drain(start..=end);
     messages.insert(start, checkpoint);
+    // The ledger remembers where the checkpoint landed: a later compaction
+    // of the resumed session must not count it as a user-typed message in
+    // its tail.
+    user_ledger.checkpoint_index = Some(start);
     Ok(())
 }
 
