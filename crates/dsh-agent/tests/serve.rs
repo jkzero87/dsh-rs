@@ -2943,3 +2943,86 @@ fn session_events_returns_the_log_without_the_header() {
     server.close_stdin();
     server.join();
 }
+
+// ---------------------------------------------------------------------------
+// Piece 10 step 4b: the client's sessionId becomes the log id when it has
+// the `session-<uuid v4>` form, so the id the client sent is the id the
+// listing shows. Any other id leaves the log to a fresh uuid.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_uuid_form_session_id_from_the_client_is_the_listed_id() {
+    let dir = workspace("serve-client-session-id");
+    let root = dir.join("sessions");
+    let mut server = spawn_server(vec![text_turn("hi there")], root.clone());
+    initialize(&mut server, &dir, false);
+
+    let sent = "session-550e8400-e29b-41d4-a716-446655440000";
+    prompt(&server, 2, sent, "hello");
+    wait(&server, 3, sent);
+    collect_until_idle(&server, sent);
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(3), "the wait answer: {frame}");
+    assert!(frame.get("error").is_none(), "the wait answered clean: {frame}");
+
+    server.send(json!({"jsonrpc": "2.0", "id": 4, "method": "session/list"}));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(4), "the list answer: {frame}");
+    let items = frame["result"]["items"].as_array().expect("the items");
+    assert_eq!(items.len(), 1, "the one session of the run: {frame}");
+    assert_eq!(items[0]["sessionId"], json!(sent), "the listed id is the sent id");
+    assert_eq!(
+        items[0]["cwd"],
+        json!(dir.to_string_lossy().as_ref()),
+        "the entry carries the run's cwd"
+    );
+    let title = items[0]["title"].as_str().unwrap_or_default();
+    assert!(!title.is_empty(), "the entry carries a title: {}", items[0]);
+    // The log directory is the one the id names.
+    let log = find_session_log(&root);
+    assert!(
+        log.to_string_lossy().contains("550e8400"),
+        "the log lives under the sent id: {}",
+        log.display()
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn a_plain_session_id_gets_a_fresh_log_id_in_the_list() {
+    let dir = workspace("serve-plain-session-id");
+    let root = dir.join("sessions");
+    let mut server = spawn_server(vec![text_turn("a"), text_turn("b")], root.clone());
+    initialize(&mut server, &dir, false);
+
+    // The app's old shape and a near miss: both leave the log id to the
+    // writer, which generates a fresh `session-<uuid v4>`.
+    prompt(&server, 2, "app-1734576000000", "first");
+    collect_until_idle(&server, "app-1734576000000");
+    prompt(&server, 3, "session-not-a-uuid", "second");
+    collect_until_idle(&server, "session-not-a-uuid");
+
+    server.send(json!({"jsonrpc": "2.0", "id": 4, "method": "session/list"}));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(4), "the list answer: {frame}");
+    let items = frame["result"]["items"].as_array().expect("the items");
+    assert_eq!(items.len(), 2, "both runs listed: {frame}");
+    let ids: Vec<String> = items
+        .iter()
+        .map(|item| item["sessionId"].as_str().expect("the id").to_string())
+        .collect();
+    for id in &ids {
+        assert!(
+            id.starts_with("session-"),
+            "the listed id is a fresh session id: {id}"
+        );
+        assert_ne!(id, "app-1734576000000", "the sent id is not reused");
+        assert_ne!(id, "session-not-a-uuid", "the sent id is not reused");
+    }
+    assert_ne!(ids[0], ids[1], "the two logs carry different ids");
+
+    server.close_stdin();
+    server.join();
+}

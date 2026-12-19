@@ -15,6 +15,10 @@ gpui-kit = { version = "=1.0.0", features = ["syntect"] }
 async-channel = "2.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Session ids the UI mints are `session-<uuid v4>` (piece 10 step 4b); the
+# server adopts the id when it has that form. v4 only: no fetch beyond the
+# crate already in the lock.
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 # `test-support` brings in TestAppContext and the #[gpui::test] machinery for

@@ -154,6 +154,7 @@ fn run_exec(args: &Args) -> Result<(), String> {
         model: MODEL,
         reasoning_effort: &args.effort,
         max_completion_tokens: MAX_COMPLETION_TOKENS,
+        session_id: None,
     });
     let mut model = LiveModel::with_state(
         args.base_url.clone(),

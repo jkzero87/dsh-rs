@@ -1061,6 +1061,111 @@ mod tests {
         assert_eq!(on.status, Status::Idle);
     }
 
+    /// Piece 10 step 4b: opening a sidebar row folds the stored log. The
+    /// log arrives as complete events — no deltas — across several turns,
+    /// tools included; the transcript must come out in wire order with each
+    /// turn's items in place.
+    #[test]
+    fn old_log_folds_in_wire_order() {
+        let mut st = ChatState::new("");
+        feed(
+            &mut st,
+            vec![
+                // Turn 1: a plain exchange.
+                Feed::Msg(AppMsg::Event(env(
+                    "turn/start",
+                    json!({ "turn": 1 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "step/start",
+                    json!({ "turn": 1, "step": 1 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "user/message",
+                    json!({ "turn": 1, "step": 1, "source": { "kind": "user" }, "content": [
+                        { "type": "text", "text": "hi" }
+                    ] }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "assistant/message",
+                    json!({ "turn": 1, "step": 1, "message": { "role": "assistant", "content": [
+                        { "type": "text", "text": "Hello!" }
+                    ] } }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "step/end",
+                    json!({ "turn": 1, "step": 1 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "turn/end",
+                    json!({ "turn": 1, "reason": { "kind": "completed" } }),
+                ))),
+                // Turn 2: a tool turn.
+                Feed::Msg(AppMsg::Event(env(
+                    "turn/start",
+                    json!({ "turn": 2 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "step/start",
+                    json!({ "turn": 2, "step": 1 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "user/message",
+                    json!({ "turn": 2, "step": 1, "source": { "kind": "user" }, "content": [
+                        { "type": "text", "text": "run ls" }
+                    ] }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "tool/call",
+                    json!({ "turn": 2, "step": 1, "callId": "c1", "name": "bash",
+                            "arguments": { "command": "ls", "description": "list files" } }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "tool/result",
+                    json!({ "turn": 2, "step": 1, "message": {
+                        "role": "tool", "toolCallId": "c1", "isError": false,
+                        "content": [ { "type": "text", "text": "PLAN.md" } ]
+                    } }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "assistant/message",
+                    json!({ "turn": 2, "step": 1, "message": { "role": "assistant", "content": [
+                        { "type": "text", "text": "Done." }
+                    ] } }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "step/end",
+                    json!({ "turn": 2, "step": 1 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "turn/end",
+                    json!({ "turn": 2, "reason": { "kind": "completed" } }),
+                ))),
+            ],
+        );
+        let kinds: Vec<ItemKind> = st.items.iter().map(|i| i.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ItemKind::User,          // hi
+                ItemKind::AssistantText, // Hello!
+                ItemKind::User,          // run ls
+                ItemKind::ToolCall,      // bash ls
+                ItemKind::AssistantText, // Done.
+            ],
+            "the log did not fold in wire order: {:?}",
+            summarize(&st.items)
+        );
+        // The tool row carries the call and its result in one item.
+        let tool = st.items[3].tool.as_ref().expect("the tool row");
+        assert_eq!(tool.name, "bash");
+        assert_eq!(tool.args, "list files");
+        assert_eq!(tool.status, ToolStatus::Ok);
+        // Text lands where the wire put it.
+        assert_eq!(st.items[1].text, "Hello!");
+        assert_eq!(st.items[4].text, "Done.");
+    }
+
     #[test]
     fn reset_clears_partial_text() {
         let mut st = ChatState::new("");

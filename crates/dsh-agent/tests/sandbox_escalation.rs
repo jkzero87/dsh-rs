@@ -372,6 +372,7 @@ fn run_logged_records_the_rejected_escalation() {
         model: "qwen4-35b-a3b-nvfp4",
         reasoning_effort: "low",
         max_completion_tokens: 16384,
+        session_id: None,
     });
     let outcome = run_logged(
         &mut conversation,

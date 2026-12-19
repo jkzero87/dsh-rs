@@ -88,6 +88,41 @@ pub struct WriterOptions<'a> {
     pub reasoning_effort: &'a str,
     /// The token budget of the run, as `maxTokens`.
     pub max_completion_tokens: u32,
+    /// The session id the client sent with the prompt (piece 10 step 4b).
+    /// When it has the `session-<uuid v4>` form the log takes it as its id,
+    /// so the client's id and the listing agree; any other value (or `None`)
+    /// leaves the id to [`build`], which generates a fresh v4 uuid.
+    pub session_id: Option<&'a str>,
+}
+
+/// Whether `id` is a session id in the form `session-<uuid v4>`: the prefix
+/// plus 8-4-4-4-12 hex digits with version nibble `4` and variant nibble
+/// one of `8`, `9`, `a`, `b` (piece 10 step 4b).
+pub fn is_session_v4_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("session-") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    // 36 characters: 8-4-4-4-12 with hyphens at 8, 13, 18, 23.
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, b) in bytes.iter().enumerate() {
+        let hyphen = matches!(i, 8 | 13 | 18 | 23);
+        if hyphen {
+            if *b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    // Version 4: the first nibble of the third group.
+    if bytes[14] != b'4' {
+        return false;
+    }
+    // Variant: the first nibble of the fourth group is 8, 9, a or b.
+    matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
 }
 
 /// What [`SessionWriter::attach`] needs to resume one existing log: its
@@ -159,10 +194,16 @@ fn build(options: WriterOptions) -> Result<SessionWriter, String> {
     let root = resolve_root(options.sessions_root)?;
 
     let cwd = options.cwd;
-    let session_id = format!(
-        "session-{}",
-        uuid_v4().ok_or("cannot read /dev/urandom for a session id")?
-    );
+    // Piece 10 step 4b: a client that sent a `session-<uuid v4>` sessionId
+    // keeps its own id for the log, so `session/list` shows the id the
+    // client already knows. Any other id (or none) gets a fresh uuid.
+    let session_id = match options.session_id {
+        Some(id) if is_session_v4_id(id) => id.to_string(),
+        _ => format!(
+            "session-{}",
+            uuid_v4().ok_or("cannot read /dev/urandom for a session id")?
+        ),
+    };
     let session_dir = root
         .join(project_key(&cwd.to_string_lossy()))
         .join(encode_segment(&session_id));
@@ -178,8 +219,9 @@ fn build(options: WriterOptions) -> Result<SessionWriter, String> {
         .map_err(|e| format!("opening {}: {e}", file_path.display()))?;
     // The lock the resume path checks: a new writer holds the log for as
     // long as it lives, so no second process can resume (or open) the same
-    // session while this one runs. A new session's directory carries a
-    // fresh uuid, so this cannot conflict in practice; a failure falls back
+    // session while this one runs. A new session's directory carries a fresh
+    // uuid (piece 10 step 4b: the client's own `session-<uuid v4>` id when it
+    // sent one), so this cannot conflict in practice; a failure falls back
     // to the silent writer like any other open failure.
     if let Err(e) = file.try_lock() {
         return Err(format!(

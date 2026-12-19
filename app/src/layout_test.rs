@@ -29,9 +29,9 @@ use gpui_kit::{
     px, size,
 };
 
-use super::client::{Client, ClientOpts};
+use super::client::{Client, ClientOpts, ServerMsg};
 use super::state::{Item, ItemKind, ToolInfo, ToolStatus};
-use super::ChatView;
+use super::{ChatView, SessionRow};
 
 const CWD: &str = "/tmp/dsh-layout-test";
 const WIDTH: f32 = 960.;
@@ -134,7 +134,7 @@ async fn fifty_items_keep_controls_inside_the_window(cx: &mut TestAppContext) {
         cx.new(|cx| {
             let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
             for i in 0..50 {
-                view.state.items.push(Item {
+                view.active_state_mut().unwrap().items.push(Item {
                     // AssistantText rows without a markdown state render as
                     // empty rows, so this exercises 50 list rows without
                     // needing the markdown text system.
@@ -172,7 +172,7 @@ async fn approval_card_with_200_line_target_keeps_the_layout(cx: &mut TestAppCon
                 .map(|i| format!("echo line {i} with some padding text to wrap"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            view.state.apply(super::state::AppMsg::ApprovalRequest {
+            view.active_state_mut().unwrap().apply(super::state::AppMsg::ApprovalRequest {
                 id: 7,
                 params: serde_json::json!({
                     "sessionId": "s1",
@@ -248,16 +248,18 @@ async fn pump_delivers_the_initialize_response_to_the_view(cx: &mut TestAppConte
     // consuming the channel (only the pump may do that).
     let done = std::env::temp_dir().join(format!("dsh-app-pump-test-{}.done", std::process::id()));
     let _ = std::fs::remove_file(&done);
-    // The fake server answers the first line it reads, signals, then
-    // blocks on the next read until stdin closes, so it stays alive like
-    // a real server. The settle sleep lets the client's reader thread
-    // deliver the answer into the channel before the test looks away.
+    // The fake server answers the first line it reads, signals, then keeps
+    // reading lines until stdin closes, so it stays alive like a real
+    // server: the view now sends a startup `session/list` request (piece 10
+    // step 4b), which the old single trailing read would consume before
+    // exiting. The settle sleep lets the client's reader thread deliver
+    // the answer into the channel before the test looks away.
     let client = Client::spawn_with(
         "/bin/sh",
         &[
             "-c",
             &format!(
-                "read _line; printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"ok\":true}}}}'; sleep 0.1; touch '{}'; read _rest",
+                "read _line; printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"ok\":true}}}}'; sleep 0.1; touch '{}'; while read _rest; do :; done",
                 done.display()
             ),
         ],
@@ -363,7 +365,7 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
         cx.new(|cx| {
             let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
             for i in 0..6 {
-                view.state.items.push(Item {
+                view.active_state_mut().unwrap().items.push(Item {
                     kind: if i % 2 == 0 {
                         ItemKind::ToolCall
                     } else {
@@ -416,3 +418,642 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
         );
     }
 }
+
+/// Fake server for the sidebar wire tests (piece 10 step 4b): it records
+/// every frame it reads into `record`, answers `initialize`, `session/list`
+/// (the session ids seen in the recorded frames plus `sess-loaded`),
+/// `session/events`, `session/resume` and `session/prompt`, and after every
+/// prompt sends a `session.status` idle notification for that session — the
+/// turn end that refreshes the sidebar list. With `resume_error`,
+/// `session/resume` answers with that error instead of OK.
+fn spawn_fake_sidebar_server(record: &str, resume_error: Option<&str>) -> Client {
+    let opts = ClientOpts {
+        // The fake server never touches the directory; /tmp always exists.
+        cwd: "/tmp".into(),
+        provider: "test".into(),
+        model: "test-model".into(),
+        reasoning_effort: "xhigh".into(),
+        max_tokens: 8192,
+    };
+    let resume_resp = match resume_error {
+        Some(msg) => format!(
+            "resp=\"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"error\\\":{{\\\"message\\\":\\\"{msg}\\\"}}}}\"; printf '%s\\n' \"$resp\""
+        ),
+        None => "resp=\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{\\\"ok\\\":true}}\"; printf '%s\\n' \"$resp\"".to_string(),
+    };
+    let script = r#"REC='__REC__'
+while read -r line; do
+  printf '%s\n' "$line" >> "$REC"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*)
+      resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"; printf '%s\n' "$resp"
+      ;;
+    *session/list*)
+      items=''
+      for sid in $(grep -o '"sessionId":"[^"]*"' "$REC" | cut -d'"' -f4 | sort -u) sess-loaded; do
+        if [ -n "$items" ]; then items="$items,"; fi
+        items="$items{\"sessionId\":\"$sid\",\"title\":\"Session\",\"cwd\":\"/tmp/dsh-layout-test\",\"updatedAt\":0}"
+      done
+      resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"items\":[$items]}}"; printf '%s\n' "$resp"
+      ;;
+    *session/resume*)
+      __RESUME__
+      ;;
+    *session/prompt*)
+      resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"; printf '%s\n' "$resp"
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      resp="{\"jsonrpc\":\"2.0\",\"method\":\"session.status\",\"params\":{\"sessionId\":\"$sid\",\"status\":\"idle\"}}"; printf '%s\n' "$resp"
+      ;;
+    *)
+      resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"; printf '%s\n' "$resp"
+      ;;
+  esac
+done"#
+    .replace("__REC__", record)
+    .replace("__RESUME__", &resume_resp);
+    Client::spawn_with("/bin/sh", &["-c", &script], &opts).expect("spawn fake server")
+}
+
+/// Pump the executor until `pred` holds for the view, or panic after 5 s.
+/// The client's reader thread delivers answers into the channel; only the
+/// pump moves them into the view.
+fn pump_view_until<F: Fn(&ChatView) -> bool>(
+    cx: &mut TestAppContext,
+    view: &Entity<ChatView>,
+    what: &str,
+    pred: F,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        let ok = {
+            let view = view.clone();
+            cx.update(|app| view.update(app, |v, _| pred(v)))
+        };
+        if ok {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Leak the client after a wire test, like the initialize pump test:
+/// dropping it would send Shutdown, the fake server would exit and the
+/// reader thread's `Died` wake-up would trip the scheduler's thread
+/// assertion once the test body is over.
+fn leak_client(cx: &mut TestAppContext, view: &Entity<ChatView>) {
+    let taken = cx.update(|app| {
+        let view = view.clone();
+        view.update(app, |v, _| v.client.take())
+    });
+    std::mem::forget(taken);
+}
+
+/// Open a `width`x`height` window with a `ChatView` (no client) and hand
+/// back the view entity through the slot.
+async fn open_bare_view(
+    cx: &mut TestAppContext,
+    width: f32,
+    height: f32,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<ChatView> + 'static,
+) -> (Entity<ChatView>, gpui_kit::AnyWindowHandle) {
+    cx.update(gpui_kit::init);
+    // The fake server answers from its own thread, so the client's reader
+    // thread wakes the event pump off the test thread. The scheduler records
+    // that as non-determinism and panics at end_test unless parking is
+    // allowed; this is the escape hatch for tests that mix real I/O with the
+    // deterministic scheduler (see gpui::executor::allow_parking).
+    cx.executor().allow_parking();
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(width), px(height)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = build(window, cx);
+                    *s.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    let view = slot.borrow().as_ref().expect("the view was never built").clone();
+    (view, handle)
+}
+
+/// Piece 10 step 4b: an event for a session that is not on screen folds
+/// into that session only; the session on screen keeps its transcript.
+#[gpui_kit::test]
+async fn background_events_touch_only_their_session(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    let a_id = cx.update(|app| {
+        view.update(app, |v, _| {
+            let a = v.active.clone().expect("the first session");
+            // B appears the way a notification for an unknown session does.
+            v.ensure_session("session-b");
+            a
+        })
+    });
+
+    let event = serde_json::json!({
+        "type": "user/message",
+        "seq": 1,
+        "time": "2026-12-18T00:00:00Z",
+        "data": {
+            "content": [ { "type": "text", "text": "hola desde B" } ],
+            "source": { "kind": "user" }
+        }
+    });
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(
+                ServerMsg::Notification {
+                    method: "session.event".into(),
+                    params: serde_json::json!({ "sessionId": "session-b", "event": event }),
+                },
+                cx,
+            );
+        })
+    });
+
+    let (active, a_items, b_items) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let a = v.sessions.get(&a_id).expect("session A");
+            let b = v.sessions.get("session-b").expect("session B");
+            (v.active.clone(), a.state.items.len(), b.state.items.len())
+        })
+    });
+    assert_eq!(active.as_deref(), Some(a_id.as_str()), "the active session changed");
+    assert_eq!(
+        a_items, 0,
+        "the session on screen folded an event that belongs to another session"
+    );
+    assert_eq!(
+        b_items, 1,
+        "the hidden session did not fold its own event"
+    );
+}
+
+/// Piece 10 step 4b: opening a sidebar row loads its log with
+/// `session/events`; the first message resumes exactly once, and the resume
+/// answer lands before the prompt goes out.
+#[gpui_kit::test]
+async fn opening_a_row_resumes_once_before_the_first_prompt(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    // The fake server answers from its own thread; see open_bare_view.
+    cx.executor().allow_parking();
+    let rec = std::env::temp_dir().join(format!(
+        "dsh-rs-sidebar-{}-resume-order.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&rec);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None);
+
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let capture = probe();
+    let cap = capture.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(WIDTH), px(HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        ChatView::new(window, cx, Some(client), CWD.into(), cap.clone())
+                    });
+                    *s.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    let view = slot.borrow().as_ref().expect("the view was never built").clone();
+
+    // The startup list brings the row for sess-loaded.
+    pump_view_until(cx, &view, "the startup session/list answer", |v| {
+        v.rows.iter().any(|r| r.id == "sess-loaded")
+    });
+
+    // Click the row: the log loads with session/events.
+    cx.update(|app| {
+        view.update(app, |v, cx| v.open_session("sess-loaded", cx));
+    });
+    pump_view_until(cx, &view, "the session/events answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.loaded)
+    });
+
+    // First message: the resume goes out before the prompt.
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            // Type the message, then send what Enter would send.
+            v.textarea.update(cx, |t, cx| t.set_value("hola", window, cx));
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            v.send(&text, window, cx);
+        });
+    })
+    .unwrap();
+    // `resumed` is set only by the resume-OK branch, and that branch is
+    // what sends the prompt; the prompt's own answer clears prompt_id
+    // again, often within the same pump, so the frame order in the record
+    // file (asserted below) is the stable evidence for resume-before-prompt.
+    pump_view_until(cx, &view, "the resume answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.resumed)
+    });
+    pump_view_until(cx, &view, "the prompt answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| !c.running)
+    });
+
+    let frames = std::fs::read_to_string(&rec).expect("the record file");
+    let pos = |m: &str| {
+        frames
+            .find(m)
+            .unwrap_or_else(|| panic!("no {m} frame reached the server"))
+    };
+    let (events, resume, prompt) = (pos("session/events"), pos("session/resume"), pos("session/prompt"));
+    assert!(
+        events < resume && resume < prompt,
+        "the resume did not happen before the prompt: events={events} resume={resume} prompt={prompt}"
+    );
+    assert_eq!(frames.matches("session/events").count(), 1, "the log loaded twice");
+    assert_eq!(
+        frames.matches("session/resume").count(),
+        1,
+        "the session resumed more than once"
+    );
+    assert_eq!(frames.matches("session/prompt").count(), 1, "the prompt went out twice");
+    assert!(
+        frames.contains("\"text\":\"hola\""),
+        "the prompt did not carry the draft text: {frames}"
+    );
+    let (draft, resumed, running) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            let c = v.sessions.get("sess-loaded").expect("sess-loaded");
+            (text, c.resumed, c.running)
+        })
+    });
+    assert_eq!(draft, "", "the textarea kept the draft after the prompt went out");
+    assert!(resumed && !running, "the session did not finish the resume+prompt flow");
+
+    leak_client(cx, &view);
+}
+
+/// Piece 10 step 4b: a failed resume keeps the draft in the textarea and
+/// the session idle; no prompt goes out.
+#[gpui_kit::test]
+async fn a_failed_resume_keeps_the_draft(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    // The fake server answers from its own thread; see open_bare_view.
+    cx.executor().allow_parking();
+    let rec = std::env::temp_dir().join(format!(
+        "dsh-rs-sidebar-{}-resume-fail.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&rec);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), Some("no log for this session"));
+
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let capture = probe();
+    let cap = capture.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(WIDTH), px(HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        ChatView::new(window, cx, Some(client), CWD.into(), cap.clone())
+                    });
+                    *s.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    let view = slot.borrow().as_ref().expect("the view was never built").clone();
+
+    pump_view_until(cx, &view, "the startup session/list answer", |v| {
+        v.rows.iter().any(|r| r.id == "sess-loaded")
+    });
+    cx.update(|app| {
+        view.update(app, |v, cx| v.open_session("sess-loaded", cx));
+    });
+    pump_view_until(cx, &view, "the session/events answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.loaded)
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            // Type the message, then send what Enter would send.
+            v.textarea.update(cx, |t, cx| t.set_value("keep me", window, cx));
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            v.send(&text, window, cx);
+        });
+    })
+    .unwrap();
+    pump_view_until(cx, &view, "the failed resume answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.notice.is_some() && !c.running)
+    });
+
+    let (draft, notice, resumed, running) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            let c = v.sessions.get("sess-loaded").expect("sess-loaded");
+            (text, c.notice.clone(), c.resumed, c.running)
+        })
+    });
+    assert_eq!(
+        notice.as_deref(),
+        Some("Could not resume the session: no log for this session"),
+        "the failed resume did not surface its notice: {notice:?}"
+    );
+    assert_eq!(draft, "keep me", "the failed resume lost the draft");
+    assert!(!resumed && !running, "the session did not stay idle after the failed resume");
+
+    let frames = std::fs::read_to_string(&rec).expect("the record file");
+    assert_eq!(frames.matches("session/resume").count(), 1, "the resume went out twice");
+    assert!(
+        !frames.contains("session/prompt"),
+        "a prompt went out after the failed resume: {frames}"
+    );
+
+    leak_client(cx, &view);
+}
+
+/// Piece 10 step 4b: "New session" plus the first message: the row appears
+/// in the sidebar exactly once, after the turn-end list refresh brings it
+/// back from the server.
+#[gpui_kit::test]
+async fn a_new_session_appears_once_in_the_list_after_its_first_message(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    // The fake server answers from its own thread; see open_bare_view.
+    cx.executor().allow_parking();
+    let rec = std::env::temp_dir().join(format!(
+        "dsh-rs-sidebar-{}-new-session.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&rec);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None);
+
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let capture = probe();
+    let cap = capture.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(WIDTH), px(HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        ChatView::new(window, cx, Some(client), CWD.into(), cap.clone())
+                    });
+                    *s.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    let view = slot.borrow().as_ref().expect("the view was never built").clone();
+
+    pump_view_until(cx, &view, "the startup session/list answer", |v| {
+        v.rows.iter().any(|r| r.id == "sess-loaded")
+    });
+
+    let c_id = cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.new_session(cx);
+            v.active.clone().expect("the new session is active")
+        })
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            // Type the message, then send what Enter would send.
+            v.textarea.update(cx, |t, cx| t.set_value("hola", window, cx));
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            v.send(&text, window, cx);
+        });
+    })
+    .unwrap();
+    // The prompt's turn end sends a session.status idle notification, which
+    // refreshes the list: the server has now seen the session and lists it.
+    pump_view_until(cx, &view, "the refreshed list", |v| {
+        v.rows.iter().any(|r| r.id == c_id)
+    });
+
+    let rows = cx.update(|app| {
+        view.update(app, |v, _| v.rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>())
+    });
+    assert_eq!(
+        rows.iter().filter(|id| **id == c_id).count(),
+        1,
+        "the new session's row appears more than once: {rows:?}"
+    );
+    assert_eq!(rows.len(), 2, "the list lost or duplicated rows: {rows:?}");
+
+    leak_client(cx, &view);
+}
+
+/// Piece 10 step 4b: an approval request for a session that is not on
+/// screen sets that row's dot; the session on screen stays untouched.
+#[gpui_kit::test]
+async fn an_approval_in_a_hidden_session_sets_its_dot(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    // The list brings one row for the hidden session; the view keeps its
+    // first session on screen.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_list_response(
+                Some(serde_json::json!({ "items": [
+                    {
+                        "sessionId": "session-b",
+                        "title": "Hidden",
+                        "cwd": "/tmp/dsh-layout-test",
+                        "updatedAt": 0
+                    }
+                ] })),
+                cx,
+            );
+        })
+    });
+
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(
+                ServerMsg::Request {
+                    id: 7,
+                    method: "approval/request".into(),
+                    params: serde_json::json!({
+                        "sessionId": "session-b",
+                        "toolName": "bash",
+                        "target": "ls",
+                        "mode": "danger-full-access",
+                    }),
+                },
+                cx,
+            );
+        })
+    });
+
+    let (row_dot, hidden_waiting, active_clean) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let row = v.rows.iter().find(|r| r.id == "session-b").expect("the row");
+            let hidden = v.sessions.get("session-b").expect("hidden session");
+            let active = v.active_chat().expect("active session");
+            (
+                row.waiting_approval,
+                hidden.state.waiting_for_approval(),
+                !active.state.waiting_for_approval(),
+            )
+        })
+    });
+    assert!(row_dot, "the hidden session's row has no approval dot");
+    assert!(hidden_waiting, "the hidden session has no pending approval");
+    assert!(active_clean, "the session on screen picked up the approval");
+}
+
+/// Piece 10 step 4b: in a 900x600 window with 200 rows, the sidebar keeps
+/// its 240 px and its row container inside the window (the rows scroll),
+/// the controls stay inside the window, and hiding the sidebar widens the
+/// input row.
+#[gpui_kit::test]
+async fn two_hundred_rows_scroll_the_sidebar_in_a_900x600_window(cx: &mut TestAppContext) {
+    const W: f32 = 900.;
+    const H: f32 = 600.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.rows = (0..200)
+                .map(|i| SessionRow {
+                    id: format!("session-{i}"),
+                    title: format!("Session {i}"),
+                    cwd: CWD.into(),
+                    updated: i as u64,
+                    running: false,
+                    waiting_approval: false,
+                })
+                .collect();
+            view
+        })
+    })
+    .await;
+
+    let bounds = |name: &str| {
+        capture
+            .borrow()
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+
+    // First frame: the sidebar is shown.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let sidebar = bounds("sidebar");
+    let rows_box = bounds("session-rows");
+    // The probe measures the sidebar div inside its 1 px right border.
+    assert!(
+        (f32::from(sidebar.size.width) - 240.).abs() <= 1.,
+        "the sidebar is not ~240 px wide: {}",
+        sidebar.size.width
+    );
+    assert!(
+        rows_box.origin.y + rows_box.size.height <= px(H),
+        "the row container extends below the window: {rows_box:?}"
+    );
+    for name in ["input-row", "send", "footer"] {
+        let b = bounds(name);
+        assert!(
+            b.origin.x + b.size.width <= px(W) && b.origin.y + b.size.height <= px(H),
+            "`{name}` is outside the window: {b:?}"
+        );
+    }
+    let input_with_sidebar = bounds("input-row").size.width;
+
+    // Second frame: the sidebar is hidden.
+    cx.update(|app| {
+        view.update(app, |v, _| v.sidebar = false);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let input_without_sidebar = bounds("input-row").size.width;
+    assert!(
+        input_without_sidebar > input_with_sidebar,
+        "hiding the sidebar did not widen the input row: {input_with_sidebar} -> {input_without_sidebar}"
+    );
+    let b = bounds("input-row");
+    assert!(
+        b.origin.x + b.size.width <= px(W),
+        "the widened input row extends past the window: {b:?}"
+    );
+}
+

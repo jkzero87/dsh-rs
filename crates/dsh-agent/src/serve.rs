@@ -1551,13 +1551,16 @@ fn ensure_runtime<'a>(
             live::opening_conversation(&head, &route.cwd, first_text)?;
         // The session writer streams every event to the client: the line it
         // builds once is written to the log and sent as the session.event
-        // notification, the same bytes both places.
+        // notification, the same bytes both places. Piece 10 step 4b: when
+        // the client's sessionId has the `session-<uuid v4>` form, the log
+        // takes that id, so the listing shows the id the client sent.
         let mut writer = SessionWriter::open(WriterOptions {
             sessions_root: config.sessions_root.as_deref(),
             cwd: &route.cwd,
             model: &route.model,
             reasoning_effort: &route.effort,
             max_completion_tokens: route.max_tokens,
+            session_id: Some(session_id),
         });
         if let Some(path) = writer.path() {
             eprintln!("dsh-rs serve: session {session_id} log: {}", path.display());

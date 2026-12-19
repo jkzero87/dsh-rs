@@ -2043,3 +2043,51 @@ paraphrased and dropped the deny button. The arms are not perfectly paired
 100–250 tokens to each request after a checkpoint. Token scoring counts 12
 checks with the block against 11 without; exact recall is 3/3 against 0/3.
 **Verdict: keep the block on by default** (the binary's default).
+
+## Piece 10 step 4b — session list in the window (2026-12-19)
+
+The sidebar lists sessions and opens them. `session/list` fills the rows at
+startup; clicking a row sends `session/resume`, and on OK the carried text
+goes out as the first prompt ("New session" starts one with an empty
+transcript and no resume; a failed resume keeps the draft and shows a muted
+notice). Each session keeps its own chat: reducer state, textarea draft,
+running flag and resume state travel with it, so switching sessions carries
+each draft. The footer follows the session on screen (status, elapsed
+seconds); a background session's status updates its row's dot only, and an
+approval in a hidden session sets its row's dot. Send stays disabled while
+not running unless the initialize handshake completed without error; the
+session on screen decides once it is up.
+
+Server side: the client mints `session-<uuid v4>` ids. `session_log` takes an
+id of that form (validated: `session-` + 8-4-4-4-12 hex, version nibble 4,
+variant nibble 8/9/a/b) as the log's id, so a new session appears exactly
+once in the listing after its first message — the id the client sent is the
+id listed; any other value gets a fresh v4 uuid as before.
+
+Tests: app suite 43 passed, 0 failed (`cargo test` in app/). Six new layout
+tests against a fake sidebar server over stdio (list, resume, prompt, idle
+notification): `opening_a_row_resumes_once_before_the_first_prompt`,
+`a_failed_resume_keeps_the_draft`, `background_events_touch_only_their_session`,
+`a_new_session_appears_once_in_the_list_after_its_first_message`,
+`an_approval_in_a_hidden_session_sets_its_dot`,
+`two_hundred_rows_scroll_the_sidebar_in_a_900x600_window` (sidebar width
+240 px measured by a probe; rows container fits the window). One new
+state.rs test folds a two-turn old log in wire order. Five new server tests
+for id adoption (suite 232 passed, 0 failed at the root).
+
+### Measurements
+
+| what | how | result |
+|---|---|---|
+| idle CPU | settled app (120 s), 20 s of jiffies, `scratch/measure_step4b.sh` | 0.000% of one core (0 jiffies over 20 s) |
+| time-to-window | exec -> AMD render node fd | 0.020 s |
+| PSS / RSS at idle | `/proc/PID/smaps_rollup` | Pss: 109114 kB, Rss: 191516 kB |
+| click-to-draw, headless proxy | row click -> loaded, 198-item log, fake server, 3 runs | 64.4 / 64.4 / 66.6 ms |
+| click-to-draw, real click | — | not measurable here: no GUI input automation on this machine (same limit as step 2); Juan's live check |
+
+The proxy number carries the /bin/sh fake server's own per-request overhead
+and the 20 ms pump granularity; the real server replayed the largest real
+log in 1.3 ms (step 4a), so the client fold is the smaller part. The drawn
+frame follows `loaded` on the next frame. Verification before the numbers:
+root workspace `cargo test` 232 passed, `cargo clippy --all-targets -- -D
+warnings` clean, `cargo build --release` finished; app same three, 43 passed.

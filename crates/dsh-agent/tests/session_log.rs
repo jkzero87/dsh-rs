@@ -15,7 +15,7 @@ use dsh_agent::{Message, RequestHead, ToolCall};
 use dsh_llm::{Block, Turn, parse_stream};
 use dsh_protocol::{EventData, Record, parse_line};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -159,6 +159,7 @@ fn writer_options<'a>(root: &'a Path) -> WriterOptions<'a> {
         model: "qwen4-35b-a3b-nvfp4",
         reasoning_effort: "low",
         max_completion_tokens: 16384,
+        session_id: None,
     }
 }
 
@@ -547,5 +548,84 @@ fn a_mid_run_error_keeps_the_log_and_ends_the_turn_with_the_error() {
         other => panic!("event 10: {other:?}"),
     }
 
+    fs::remove_dir_all(&root).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Piece 10 step 4b: the client's sessionId becomes the log id when it has
+// the `session-<uuid v4>` form; anything else leaves the id to the writer.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn is_session_v4_id_accepts_only_the_uuid_form() {
+    use dsh_agent::session_log::is_session_v4_id;
+    // The app's own id shape: lowercase, version 4, variant 8/9/a/b.
+    assert!(is_session_v4_id("session-550e8400-e29b-41d4-a716-446655440000"));
+    assert!(is_session_v4_id("session-00000000-0000-4000-8000-000000000000"));
+    assert!(is_session_v4_id("session-ffffffff-ffff-4fff-bfff-ffffffffffff"));
+    // Not the form: no prefix, wrong length, non-hex, wrong version,
+    // wrong variant, uppercase.
+    assert!(!is_session_v4_id("550e8400-e29b-41d4-a716-446655440000"));
+    assert!(!is_session_v4_id("app-550e8400-e29b-41d4-a716-446655440000"));
+    assert!(!is_session_v4_id("session-550e8400-e29b-41d4-a716-44665544000"));
+    assert!(!is_session_v4_id("session-550e8400-e29b-41d4-a716-4466554400000"));
+    assert!(!is_session_v4_id("session-550e8400-e29b-41d4-a716-44665544000g"));
+    assert!(!is_session_v4_id("session-550e8400-e29b-31d4-a716-446655440000"));
+    assert!(!is_session_v4_id("session-550e8400-e29b-41d4-c716-446655440000"));
+    assert!(!is_session_v4_id("session-550E8400-e29b-41D4-A716-446655440000"));
+    assert!(!is_session_v4_id("session-"));
+    assert!(!is_session_v4_id(""));
+}
+
+#[test]
+fn the_client_session_id_of_uuid_form_becomes_the_log_id() {
+    let root = temp_root("client-id-kept");
+    let sent = "session-550e8400-e29b-41d4-a716-446655440000";
+    let mut options = writer_options(&root);
+    options.session_id = Some(sent);
+    let writer = SessionWriter::open(options);
+    assert!(writer.path().is_some(), "the log opened");
+    let (session, file) = sole_session(&root);
+    // The directory carries the sent id (encoded), the header too.
+    assert!(
+        session.file_name().unwrap().to_string_lossy().contains("550e8400"),
+        "the session directory carries the sent id: {session:?}"
+    );
+    let (header, _events) = read_log(&file);
+    assert_eq!(header.id, sent, "the header id is the one the client sent");
+    assert!(writer.path().is_some());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_plain_client_session_id_gets_a_fresh_uuid_log_id() {
+    let root = temp_root("client-id-replaced");
+    // The app's old shape ("app-<millis>") and a near miss both leave the
+    // id to the writer: a fresh `session-<uuid v4>`.
+    for sent in ["app-1734576000000", "session-not-a-uuid", ""] {
+        let mut options = writer_options(&root);
+        options.session_id = if sent.is_empty() {
+            None
+        } else {
+            Some(sent)
+        };
+        let writer = SessionWriter::open(options);
+        assert!(writer.path().is_some(), "the log opened for {sent:?}");
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for entry in fs::read_dir(root.join("--home-jkzero-dsh-rs--")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        ids.push(name);
+    }
+    assert_eq!(ids.len(), 3, "three logs under the project directory");
+    for id in &ids {
+        // The writer mints its own id for every non-conforming value.
+        assert!(
+            id.starts_with("session-"),
+            "the directory id is a fresh session id: {id}"
+        );
+    }
+    let unique: HashSet<&String> = ids.iter().collect();
+    assert_eq!(unique.len(), 3, "the three fresh ids differ");
     fs::remove_dir_all(&root).unwrap();
 }

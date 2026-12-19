@@ -12,7 +12,7 @@ extern crate gpui_kit as gpui;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::base::ElementExt as _;
 use gpui::*;
@@ -24,7 +24,8 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, TitleBar};
-use serde_json::Value;
+use serde_json::{json, Value};
+use uuid::Uuid;
 
 mod client;
 mod state;
@@ -50,28 +51,119 @@ const PROVIDER: &str = "basalt-local";
 const MODEL: &str = "qwen4-35b-a3b-nvfp4";
 const MAX_TOKENS: u64 = 16384;
 
-struct ChatView {
+/// How a session entered the view (piece 10 step 4b).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionKind {
+    /// Created here with "New session": an empty transcript, no resume.
+    Created,
+    /// Opened from the sidebar: the log's events are folded into the state.
+    Loaded,
+}
+
+/// One session's chat: its reducer state and everything the transcript needs
+/// that is not the state itself. The textarea draft lives here so switching
+/// sessions carries each draft with it (piece 10 step 4b).
+struct SessionChat {
     state: ChatState,
-    /// `None` in layout tests (no server needed); the real app always has one.
-    client: Option<Client>,
-    /// Session cwd, shown in the footer (folder basename).
-    cwd: String,
-    scroller: Entity<MessageScrollerState>,
-    textarea: Entity<TextareaState>,
+    kind: SessionKind,
+    /// The transcript is ready to show: `Created` immediately, `Loaded` once
+    /// the events response has been folded in.
+    loaded: bool,
+    /// The textarea draft belonging to this session.
+    draft: String,
+    /// True between sending a prompt (or a resume that will send one) and
+    /// the server's `idle` status.
+    running: bool,
+    /// When the current turn started (for the footer's elapsed seconds).
+    started: Option<Instant>,
+    /// The in-flight prompt's request id, matched on the response.
+    prompt_id: Option<i64>,
     /// Markdown state per assistant-text item, keyed by item index
     /// (items are append-only, so indices stay stable).
     text_states: HashMap<usize, Entity<TextViewState>>,
-    /// True between sending a prompt and the server's `idle` status.
-    running: bool,
-    initialized: bool,
-    /// When the current turn started (for the footer's elapsed seconds).
-    started: Option<Instant>,
-    init_id: i64,
-    prompt_id: Option<i64>,
     /// When each approval card was appended, keyed by item index. The
     /// "Allow once" button ignores clicks within 500 ms of this: a click
     /// landing right as the card appears is a misclick (piece 10 step 3).
     approval_shown_at: HashMap<usize, Instant>,
+    /// `Loaded` sessions only: the resume went out and answered OK, so
+    /// further prompts go straight out (piece 10 step 4b).
+    resumed: bool,
+    /// A muted line above the input: the last resume's error, or a log that
+    /// would not load. Cleared on the next successful message.
+    notice: Option<String>,
+}
+
+impl SessionChat {
+    fn new(state: ChatState, kind: SessionKind) -> Self {
+        Self {
+            state,
+            kind,
+            // A created session is ready to show at once; a loaded one waits
+            // for its events response.
+            loaded: kind == SessionKind::Created,
+            draft: String::new(),
+            running: false,
+            started: None,
+            prompt_id: None,
+            text_states: HashMap::new(),
+            approval_shown_at: HashMap::new(),
+            resumed: false,
+            notice: None,
+        }
+    }
+}
+
+/// One row of the sidebar: a `session/list` entry plus the live dots
+/// (piece 10 step 4b).
+struct SessionRow {
+    id: String,
+    title: String,
+    cwd: String,
+    /// `updatedAt` in epoch milliseconds, for the age line.
+    updated: u64,
+    /// Live: the session's last known status.
+    running: bool,
+    /// Live: the session has a pending approval card.
+    waiting_approval: bool,
+}
+
+/// What a pending request id is waiting for, so responses and errors route
+/// back to the right session (piece 10 step 4b).
+enum PendingRequest {
+    Prompt { session: String },
+    /// The resume of a `Loaded` session: on OK the carried text prompts.
+    Resume { session: String, text: String },
+    Events { session: String },
+    /// Interrupt acks need no handling: the server ends the turn with an
+    /// `idle` status like any other end (piece 10 step 3).
+    Interrupt,
+    List,
+}
+
+struct ChatView {
+    /// Every session the view knows about, keyed by session id. The first
+    /// session is created at startup; sidebar rows open more (piece 10 step
+    /// 4b).
+    sessions: HashMap<String, SessionChat>,
+    /// The session on screen. Always `Some` after `new`.
+    active: Option<String>,
+    /// The sidebar rows from the last `session/list` response, plus the live
+    /// dots (piece 10 step 4b).
+    rows: Vec<SessionRow>,
+    /// Whether the sidebar is shown.
+    sidebar: bool,
+    /// In-flight client requests by their id, so responses route back to the
+    /// right session (piece 10 step 4b).
+    pending_requests: HashMap<i64, PendingRequest>,
+    /// `None` in layout tests (no server needed); the real app always has one.
+    client: Option<Client>,
+    /// Session cwd, shown in the footer (folder basename) and used to filter
+    /// the session list.
+    cwd: String,
+    scroller: Entity<MessageScrollerState>,
+    textarea: Entity<TextareaState>,
+    initialized: bool,
+    init_id: i64,
     /// This view's window. The event pump asks the window for attention
     /// (X11 urgency) when an approval card appears while unfocused.
     window_handle: AnyWindowHandle,
@@ -104,19 +196,27 @@ impl ChatView {
                 .auto_grow(1, 8)
         });
 
+        // The first session: created here, empty, no resume (piece 10 step
+        // 4b). Its id has the UUID form the server adopts as the log id.
+        let first_id = new_session_id();
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            first_id.clone(),
+            SessionChat::new(ChatState::new(cwd.clone()), SessionKind::Created),
+        );
+
         let mut view = Self {
-            state: ChatState::new(cwd.clone()),
+            sessions,
+            active: Some(first_id),
+            rows: Vec::new(),
+            sidebar: true,
+            pending_requests: HashMap::new(),
             client,
             cwd,
             scroller,
             textarea: textarea.clone(),
-            text_states: HashMap::new(),
-            running: false,
             initialized: false,
-            started: None,
             init_id,
-            prompt_id: None,
-            approval_shown_at: HashMap::new(),
             window_handle: window.window_handle(),
             tick_generation: 0,
             bounds_probe,
@@ -178,6 +278,11 @@ impl ChatView {
             .detach();
         }
 
+        // Startup list refresh (piece 10 step 4b): the sidebar fills from
+        // the server's session list; the response routes through
+        // pending_requests like every other answer.
+        view.request_list();
+
         // Start with the keyboard in the input.
         view.textarea.update(cx, |s, cx| s.focus(window, cx));
         view
@@ -189,7 +294,7 @@ impl ChatView {
     /// superseded tick notices its stale generation at its next wake and
     /// exits, so at most one tick is ever notifying.
     fn ensure_tick(&mut self, cx: &mut Context<Self>) {
-        if !self.running {
+        if !self.active_running() {
             return;
         }
         self.tick_generation += 1;
@@ -202,7 +307,7 @@ impl ChatView {
                         // Stopped, or superseded by a newer tick.
                         return false;
                     }
-                    if view.running && view.started.is_some() {
+                    if view.active_running() && view.active_started().is_some() {
                         cx.notify();
                     }
                     true
@@ -223,37 +328,194 @@ impl ChatView {
 
     fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
-        if text.is_empty() || self.running || !self.initialized {
+        if text.is_empty() || !self.initialized {
             return;
         }
-        self.textarea.update(cx, |s, cx| {
-            s.clean(window, cx);
-            s.focus(window, cx);
-        });
-        self.running = true;
-        if self.started.is_none() {
-            self.started = Some(Instant::now());
+        let Some(session_id) = self.active.clone() else {
+            return;
+        };
+        let needs_resume = {
+            let Some(chat) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            if chat.running {
+                return;
+            }
+            let needs_resume = chat.kind == SessionKind::Loaded && !chat.resumed;
+            if needs_resume {
+                // A session opened from the sidebar resumes before its first
+                // prompt (piece 10 step 4b). The draft stays in the textarea
+                // until the resume answers OK, so a failed resume keeps it
+                // exactly as typed; `running` blocks a second Enter while the
+                // resume is in flight.
+                chat.draft = text.clone();
+                chat.running = true;
+            } else {
+                // The prompt goes out now: the input cleans with it.
+                self.textarea.update(cx, |s, cx| {
+                    s.clean(window, cx);
+                    s.focus(window, cx);
+                });
+                chat.draft = String::new();
+                chat.running = true;
+            }
+            if chat.started.is_none() {
+                chat.started = Some(Instant::now());
+            }
+            chat.notice = None;
+            needs_resume
+        };
+        if let Some(client) = &self.client {
+            if needs_resume {
+                let request_id =
+                    client.request("session/resume", json!({ "sessionId": session_id }));
+                self.pending_requests.insert(
+                    request_id,
+                    PendingRequest::Resume {
+                        session: session_id.clone(),
+                        text: text.clone(),
+                    },
+                );
+            } else {
+                let prompt_id = client.prompt(&session_id, &text);
+                if let Some(chat) = self.sessions.get_mut(&session_id) {
+                    chat.prompt_id = Some(prompt_id);
+                }
+                self.pending_requests.insert(
+                    prompt_id,
+                    PendingRequest::Prompt {
+                        session: session_id.clone(),
+                    },
+                );
+            }
+        } else if needs_resume {
+            // No wire (layout tests): nothing can resume; leave the session
+            // idle so Send stays usable.
+            if let Some(chat) = self.sessions.get_mut(&session_id) {
+                chat.running = false;
+            }
         }
         self.ensure_tick(cx);
-        if let Some(client) = &self.client {
-            self.prompt_id = Some(client.prompt(&text));
-        }
         cx.notify();
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        if self.running {
+    /// "New session" (piece 10 step 4b): a fresh `session-<uuid>` chat on
+    /// screen with an empty draft. The transcript stays empty until the
+    /// first message; the row appears in the sidebar once the list refresh
+    /// brings it back.
+    fn new_session(&mut self, cx: &mut Context<Self>) {
+        let id = new_session_id();
+        let chat = SessionChat::new(ChatState::new(self.cwd.clone()), SessionKind::Created);
+        self.sessions.insert(id.clone(), chat);
+        self.activate(&id, cx);
+        // Refresh rule (piece 10 step 4b): a new session refreshes the list.
+        self.request_list();
+        cx.notify();
+    }
+
+    /// A sidebar row was clicked (piece 10 step 4b). A session whose log was
+    /// never folded in loads it with `session/events`; the transcript shows
+    /// empty until the answer lands. The session's own draft returns to the
+    /// textarea.
+    fn open_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.active.as_deref() == Some(id) {
+            return;
+        }
+        let needs_load = !self
+            .sessions
+            .get(id)
+            .is_some_and(|chat| chat.loaded);
+        if needs_load {
+            let cwd = self.cwd.clone();
+            self.sessions
+                .entry(id.to_string())
+                .or_insert_with(|| SessionChat::new(ChatState::new(cwd), SessionKind::Loaded));
             if let Some(client) = &self.client {
-                client.interrupt();
+                let request_id = client.request("session/events", json!({ "sessionId": id }));
+                self.pending_requests.insert(
+                    request_id,
+                    PendingRequest::Events {
+                        session: id.to_string(),
+                    },
+                );
+            }
+        }
+        self.activate(id, cx);
+    }
+
+    /// Make `id` the session on screen: the outgoing draft goes back to its
+    /// session, the transcript resets to the incoming one, and the textarea
+    /// carries the incoming draft (piece 10 step 4b).
+    fn activate(&mut self, id: &str, cx: &mut Context<Self>) {
+        // The outgoing draft returns to its session before anything changes.
+        if let Some(current) = self.active.clone() {
+            if current != id {
+                let draft = self.textarea.read(cx).value().to_string();
+                if let Some(chat) = self.sessions.get_mut(&current) {
+                    chat.draft = draft;
+                }
+            }
+        }
+        self.active = Some(id.to_string());
+        let count = self
+            .sessions
+            .get(id)
+            .map(|chat| chat.state.items.len())
+            .unwrap_or(0);
+        self.scroller.update(cx, |s, cx| {
+            s.reset(count, cx);
+            s.scroll_to_end(cx);
+        });
+        let draft = self
+            .sessions
+            .get(id)
+            .map(|chat| chat.draft.clone())
+            .unwrap_or_default();
+        let textarea = self.textarea.clone();
+        let window_handle = self.window_handle;
+        let _ = cx.update_window(window_handle, |_, window, cx| {
+            textarea.update(cx, |s, cx| {
+                s.set_value(draft, window, cx);
+                s.focus(window, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    /// Refresh the sidebar's rows from the server's session list. Called at
+    /// startup, after "New session", and at every turn end (idle) — the
+    /// three refresh points of piece 10 step 4b. No polling.
+    fn request_list(&mut self) {
+        if let Some(client) = &self.client {
+            let id = client.request("session/list", json!({ "cwd": self.cwd }));
+            self.pending_requests.insert(id, PendingRequest::List);
+        }
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        // Stop acts on the session on screen only (piece 10 step 4b).
+        let Some(session_id) = self.active.clone() else {
+            return;
+        };
+        let running = self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|chat| chat.running);
+        if running {
+            if let Some(client) = &self.client {
+                let request_id = client.interrupt(&session_id);
+                self.pending_requests.insert(request_id, PendingRequest::Interrupt);
             }
             // An interrupt makes the server reject a pending approval
             // (the waiter fails closed); cancel the card now so it never
             // waits on an answer that can no longer arrive. The server's
             // `aborted` turn/end confirms it (piece 10 step 3).
-            let mut ch = Changes::default();
-            self.state.cancel_pending_approvals(&mut ch);
-            if !ch.approvals_changed.is_empty() {
-                cx.notify();
+            if let Some(chat) = self.sessions.get_mut(&session_id) {
+                let mut ch = Changes::default();
+                chat.state.cancel_pending_approvals(&mut ch);
+                if !ch.approvals_changed.is_empty() {
+                    cx.notify();
+                }
             }
             // The server ends the turn with an interrupted assistant message
             // and an `idle` status; the UI follows those.
@@ -290,24 +552,25 @@ impl ChatView {
     ) {
         if allow {
             let shown_at = self
-                .approval_shown_at
-                .get(&index)
-                .copied()
+                .active_chat()
+                .and_then(|chat| chat.approval_shown_at.get(&index).copied())
                 .unwrap_or_else(Instant::now);
             if shown_at.elapsed() < Duration::from_millis(500) {
                 return;
             }
         }
         let Some(request_id) = self
-            .state
-            .items
-            .get(index)
+            .active_chat()
+            .and_then(|chat| chat.state.items.get(index))
             .and_then(|item| item.approval.as_ref())
             .map(|card| card.request_id)
         else {
             return;
         };
-        if !self.state.answer_approval(request_id, allow) {
+        let answered = self
+            .active_chat_mut()
+            .is_some_and(|chat| chat.state.answer_approval(request_id, allow));
+        if !answered {
             return; // already answered or cancelled: nothing goes out
         }
         if let Some(client) = &self.client {
@@ -316,6 +579,11 @@ impl ChatView {
         // Keep the keyboard in the input: a clicked button must not hold
         // focus, or Enter/Space would fire it again.
         self.textarea.update(cx, |s, cx| s.focus(window, cx));
+        // The card's verdict clears the row's approval dot (piece 10 step
+        // 4b).
+        if let Some(active) = self.active.clone() {
+            self.refresh_row(&active);
+        }
         cx.notify();
     }
 
@@ -327,67 +595,101 @@ impl ChatView {
             ServerMsg::Response { id, result, error } => {
                 if id == self.init_id {
                     self.initialized = error.is_none();
-                    let ch = match error {
-                        Some(e) => self.state.apply(AppMsg::Init(Err(e))),
-                        None => {
-                            self.state.apply(AppMsg::Init(Ok(result.unwrap_or_default())))
+                    if let Some(active) = self.active.clone() {
+                        let ch = {
+                            let chat = self.ensure_session(&active);
+                            match error {
+                                Some(e) => chat.state.apply(AppMsg::Init(Err(e))),
+                                None => {
+                                    chat.state.apply(AppMsg::Init(Ok(result.unwrap_or_default())))
+                                }
+                            }
+                        };
+                        self.sync(&active, ch, cx);
+                    }
+                } else if let Some(pending) = self.pending_requests.remove(&id) {
+                    match pending {
+                        PendingRequest::Prompt { session } => {
+                            self.on_prompt_response(&session, result, error, cx)
                         }
-                    };
-                    self.sync(ch, cx);
-                } else if Some(id) == self.prompt_id {
-                    self.prompt_id = None;
-                    match error {
-                        Some(e) => {
-                            self.running = false;
-                            self.started = None;
-                            self.stop_tick();
-                            let ch = self.state.apply(AppMsg::PromptAck(Err(e)));
-                            self.sync(ch, cx);
+                        PendingRequest::Resume { session, text } => {
+                            self.on_resume_response(&session, text, error, cx)
                         }
-                        None => {
-                            let ch = self.state.apply(AppMsg::PromptAck(Ok(
-                                result.unwrap_or_default(),
-                            )));
-                            self.sync(ch, cx);
+                        PendingRequest::Events { session } => {
+                            self.on_events_response(&session, result, error, cx)
                         }
+                        PendingRequest::List => self.on_list_response(result, cx),
+                        PendingRequest::Interrupt => {}
                     }
                 }
-                // Other ids (interrupt acks) need no handling.
+                // Interrupt acks need no handling: the server ends the turn
+                // with an `idle` status like any other end.
                 false
             }
             ServerMsg::Notification { method, params } => {
                 match method.as_str() {
                 "session.status" => {
+                    // Every notification carries the session it belongs to
+                    // (piece 10 step 4b); without an id there is nothing to
+                    // route.
+                    let Some(raw) = params.get("sessionId").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let session_id = raw.to_string();
                     let status = params
                         .get("status")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
-                    match status.as_str() {
-                        "running" => {
-                            self.running = true;
-                            if self.started.is_none() {
-                                self.started = Some(Instant::now());
+                    let ch = {
+                        let chat = self.ensure_session(&session_id);
+                        match status.as_str() {
+                            "running" => {
+                                chat.running = true;
+                                if chat.started.is_none() {
+                                    chat.started = Some(Instant::now());
+                                }
                             }
-                            self.ensure_tick(cx);
+                            "idle" => {
+                                chat.running = false;
+                                chat.started = None;
+                            }
+                            _ => {}
                         }
+                        chat.state.apply(AppMsg::Status(status.clone()))
+                    };
+                    match status.as_str() {
+                        "running" => self.ensure_tick(cx),
                         "idle" => {
-                            self.running = false;
-                            self.started = None;
-                            self.stop_tick();
+                            if !self.active_running() {
+                                self.stop_tick();
+                            }
+                            // Turn end (piece 10 step 4b): the sidebar list
+                            // refreshes, no polling.
+                            self.request_list();
                         }
                         _ => {}
                     }
-                    let ch = self.state.apply(AppMsg::Status(status));
-                    self.sync(ch, cx);
+                    self.sync(&session_id, ch, cx);
                 }
                 "session.event" => {
                     if let Some(env) = params.get("event") {
-                        let ch = self.state.apply(AppMsg::Event(env.clone()));
-                        self.sync(ch, cx);
+                        let Some(raw) = params.get("sessionId").and_then(Value::as_str) else {
+                            return false;
+                        };
+                        let session_id = raw.to_string();
+                        let ch = {
+                            let chat = self.ensure_session(&session_id);
+                            chat.state.apply(AppMsg::Event(env.clone()))
+                        };
+                        self.sync(&session_id, ch, cx);
                     }
                 }
                 "session.delta" => {
+                    let Some(raw) = params.get("sessionId").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let session_id = raw.to_string();
                     let step = params.get("step").and_then(Value::as_u64).unwrap_or(0);
                     let kind = params
                         .get("kind")
@@ -399,8 +701,11 @@ impl ChatView {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
-                    let (ch, effect) = self.state.apply_delta(step, &kind, &text);
-                    self.sync_delta(ch, effect, cx);
+                    let (ch, effect) = {
+                        let chat = self.ensure_session(&session_id);
+                        chat.state.apply_delta(step, &kind, &text)
+                    };
+                    self.sync_delta(&session_id, ch, effect, cx);
                 }
                 _ => {}
                 }
@@ -408,66 +713,193 @@ impl ChatView {
             }
             ServerMsg::Request { id, method, params } => {
                 // The one server-initiated request of this step: an
-                // approval. The card lands at the end of the transcript,
-                // where the tool call it guards is about to appear; the
-                // answer goes back on the same id (piece 10 step 3).
+                // approval. The card lands at the end of that session's
+                // transcript, where the tool call it guards is about to
+                // appear; the answer goes back on the same id (piece 10
+                // step 3). Session routing (piece 10 step 4b): a card that
+                // lands in a session that is not on screen sets that row's
+                // dot instead of scrolling the visible transcript.
                 if method == "approval/request" {
-                    let ch = self.state.apply(AppMsg::ApprovalRequest { id, params });
+                    let Some(raw) = params.get("sessionId").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let session_id = raw.to_string();
+                    let ch = {
+                        let chat = self.ensure_session(&session_id);
+                        chat.state.apply(AppMsg::ApprovalRequest { id, params })
+                    };
                     let approval_shown = ch.approval_shown;
-                    self.sync(ch, cx);
+                    self.sync(&session_id, ch, cx);
                     return approval_shown;
                 }
                 false
             }
             ServerMsg::Died { reason } => {
                 if let Some(client) = &self.client {
-                    self.state.stderr_tail = client.stderr_tail();
+                    let tail = client.stderr_tail();
+                    for chat in self.sessions.values_mut() {
+                        chat.state.stderr_tail = tail.clone();
+                    }
                 }
-                self.running = false;
-                self.started = None;
+                for chat in self.sessions.values_mut() {
+                    chat.running = false;
+                    chat.started = None;
+                }
                 self.stop_tick();
-                let ch = self.state.apply(AppMsg::Died { reason });
-                self.sync(ch, cx);
+                if let Some(active) = self.active.clone() {
+                    let ch = {
+                        let chat = self.ensure_session(&active);
+                        chat.state.apply(AppMsg::Died { reason })
+                    };
+                    self.sync(&active, ch, cx);
+                }
                 false
             }
         }
     }
 
-    /// Fold non-delta changes into the entities.
-    /// Send/Stop availability: the single source of truth for render and
-    /// the step-3 path test. Disabled while not running unless the
-    /// initialize handshake completed without error.
-    fn send_enabled(&self) -> bool {
-        self.running || (self.initialized && self.state.error.is_none())
+    /// The session on screen, if any (piece 10 step 4b).
+    fn active_chat(&self) -> Option<&SessionChat> {
+        self.active
+            .as_deref()
+            .and_then(|id| self.sessions.get(id))
     }
 
-    fn sync(&mut self, ch: Changes, cx: &mut Context<Self>) {
-        self.sync_appended(ch.appended, cx);
+    fn active_chat_mut(&mut self) -> Option<&mut SessionChat> {
+        let id = self.active.as_deref()?;
+        self.sessions.get_mut(id)
+    }
+
+    /// The active session's chat state, for tests and the few callers that
+    /// only need the transcript/error (piece 10 step 4b).
+    #[cfg(test)]
+    fn active_state_mut(&mut self) -> Option<&mut state::ChatState> {
+        self.active_chat_mut().map(|chat| &mut chat.state)
+    }
+
+    /// True while the session on screen has a turn in flight. The footer's
+    /// elapsed seconds and the Stop button follow this session only; a
+    /// background session's status updates its row's dot, nothing else
+    /// (piece 10 step 4b).
+    fn active_running(&self) -> bool {
+        self.active_chat().is_some_and(|chat| chat.running)
+    }
+
+    fn active_started(&self) -> Option<Instant> {
+        self.active_chat().and_then(|chat| chat.started)
+    }
+
+    /// The active session's transcript (piece 10 step 4b).
+    fn active_items(&self) -> &[Item] {
+        self.active_chat()
+            .map(|chat| chat.state.items.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// The session's chat, created as a `Loaded` placeholder when the server
+    /// names a session this view does not know yet (a notification before
+    /// the user opens the row). Routing never loses a message (piece 10
+    /// step 4b).
+    fn ensure_session(&mut self, id: &str) -> &mut SessionChat {
+        let cwd = self.cwd.clone();
+        self.sessions
+            .entry(id.to_string())
+            .or_insert_with(|| SessionChat::new(ChatState::new(cwd), SessionKind::Loaded))
+    }
+
+    /// Fold non-delta changes into the session's entities. The scroller and
+    /// text states follow the session that is on screen: a background
+    /// session's transcript updates its own state but never the visible
+    /// list (piece 10 step 4b).
+    fn sync(&mut self, session: &str, ch: Changes, cx: &mut Context<Self>) {
+        let is_active = self.active.as_deref() == Some(session);
+        if ch.appended > 0 {
+            if let Some(chat) = self.sessions.get_mut(session) {
+                // Create markdown states for new assistant-text rows before
+                // the list renders them.
+                let start = chat.state.items.len() - ch.appended;
+                for idx in start..chat.state.items.len() {
+                    match chat.state.items[idx].kind {
+                        ItemKind::AssistantText if !chat.text_states.contains_key(&idx) => {
+                            let text = chat.state.items[idx].text.clone();
+                            let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
+                            chat.text_states.insert(idx, ts);
+                        }
+                        // Start the card's click guard from the moment it
+                        // appears (piece 10 step 3).
+                        ItemKind::Approval => {
+                            chat.approval_shown_at
+                                .entry(idx)
+                                .or_insert_with(Instant::now);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if is_active {
+                self.scroller.update(cx, |s, cx| s.append(ch.appended, cx));
+            }
+        }
         for idx in ch.finalized {
-            if let Some(ts) = self.text_states.get(&idx).cloned() {
-                let text = self.state.items[idx].text.clone();
-                ts.update(cx, |s, cx| s.set_text(&text, cx));
+            if let Some(chat) = self.sessions.get_mut(session) {
+                if let Some(ts) = chat.text_states.get(&idx).cloned() {
+                    let text = chat.state.items[idx].text.clone();
+                    ts.update(cx, |s, cx| s.set_text(&text, cx));
+                }
             }
         }
         for idx in ch.cleared {
-            if let Some(ts) = self.text_states.get(&idx).cloned() {
-                ts.update(cx, |s, cx| s.set_text("", cx));
+            if let Some(chat) = self.sessions.get_mut(session) {
+                if let Some(ts) = chat.text_states.get(&idx).cloned() {
+                    ts.update(cx, |s, cx| s.set_text("", cx));
+                }
             }
         }
-        if ch.approval_shown {
+        if is_active && ch.approval_shown {
             // The new card sits at the end of the list: follow it even when
             // the user had scrolled up to read older messages.
             self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         }
         // tools_changed / status / error: the notify below redraws them.
+        self.refresh_row(session);
         cx.notify();
     }
 
     /// Fold a delta's changes: append new rows, push streamed text, and
     /// re-measure the rows whose height just grew (the GPUI list does not
     /// re-measure changed heights on its own).
-    fn sync_delta(&mut self, ch: Changes, effect: DeltaEffect, cx: &mut Context<Self>) {
-        self.sync_appended(ch.appended, cx);
+    fn sync_delta(
+        &mut self,
+        session: &str,
+        ch: Changes,
+        effect: DeltaEffect,
+        cx: &mut Context<Self>,
+    ) {
+        let is_active = self.active.as_deref() == Some(session);
+        if ch.appended > 0 {
+            if let Some(chat) = self.sessions.get_mut(session) {
+                let start = chat.state.items.len() - ch.appended;
+                for idx in start..chat.state.items.len() {
+                    match chat.state.items[idx].kind {
+                        ItemKind::AssistantText if !chat.text_states.contains_key(&idx) => {
+                            let text = chat.state.items[idx].text.clone();
+                            let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
+                            chat.text_states.insert(idx, ts);
+                        }
+                        ItemKind::Approval => {
+                            chat.approval_shown_at
+                                .entry(idx)
+                                .or_insert_with(Instant::now);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if is_active {
+                self.scroller.update(cx, |s, cx| s.append(ch.appended, cx));
+            }
+        }
+        let mut remeasure: Vec<usize> = Vec::new();
         match effect {
             DeltaEffect::Text {
                 index,
@@ -477,63 +909,264 @@ impl ChatView {
                 if !created {
                     // The state was created with the first delta's text
                     // already in it; later deltas push.
-                    if let Some(ts) = self.text_states.get(&index).cloned() {
-                        let text = text.clone();
-                        ts.update(cx, |s, cx| s.push_str(&text, cx));
+                    if let Some(chat) = self.sessions.get_mut(session) {
+                        if let Some(ts) = chat.text_states.get(&index).cloned() {
+                            let text = text.clone();
+                            ts.update(cx, |s, cx| s.push_str(&text, cx));
+                        }
                     }
                 }
-                self.remeasure(index, cx);
+                remeasure.push(index);
             }
-            DeltaEffect::Reasoning { index } => {
-                self.remeasure(index, cx);
-            }
+            DeltaEffect::Reasoning { index } => remeasure.push(index),
             DeltaEffect::Reset { indices } => {
-                for idx in indices {
-                    if let Some(ts) = self.text_states.get(&idx).cloned() {
-                        ts.update(cx, |s, cx| s.set_text("", cx));
+                if let Some(chat) = self.sessions.get_mut(session) {
+                    for idx in &indices {
+                        if let Some(ts) = chat.text_states.get(idx).cloned() {
+                            ts.update(cx, |s, cx| s.set_text("", cx));
+                        }
                     }
-                    self.remeasure(idx, cx);
                 }
+                remeasure.extend(indices);
             }
             DeltaEffect::Ignored => {}
         }
+        // Only the visible transcript needs re-measuring (piece 10 step
+        // 4b): a background session's rows grow in their own state.
+        if is_active {
+            for idx in remeasure {
+                self.scroller.update(cx, |s, cx| {
+                    s.remeasure_items(idx..idx + 1, cx);
+                });
+            }
+        }
+        self.refresh_row(session);
         cx.notify();
     }
 
-    fn sync_appended(&mut self, count: usize, cx: &mut Context<Self>) {
-        if count == 0 {
-            return;
-        }
-        // Create markdown states for new assistant-text rows before the
-        // list renders them.
-        for idx in (self.state.items.len() - count)..self.state.items.len() {
-            match self.state.items[idx].kind {
-                ItemKind::AssistantText if !self.text_states.contains_key(&idx) => {
-                    let text = self.state.items[idx].text.clone();
-                    let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
-                    self.text_states.insert(idx, ts);
+    /// A prompt's response (piece 10 step 4b).
+    fn on_prompt_response(
+        &mut self,
+        session: &str,
+        result: Option<Value>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let failed = error.is_some();
+        let ch = {
+            let Some(chat) = self.sessions.get_mut(session) else {
+                return;
+            };
+            chat.prompt_id = None;
+            match error {
+                Some(e) => {
+                    chat.running = false;
+                    chat.started = None;
+                    chat.state.apply(AppMsg::PromptAck(Err(e)))
                 }
-                // Start the card's click guard from the moment it appears
-                // (piece 10 step 3).
+                None => chat.state.apply(AppMsg::PromptAck(Ok(result.unwrap_or_default()))),
+            }
+        };
+        if failed && !self.active_running() {
+            // A failed prompt ends the visible turn: the footer tick stops
+            // (piece 10 step 3). A background session's failure never stops
+            // the visible turn's tick.
+            self.stop_tick();
+        }
+        self.sync(session, ch, cx);
+    }
+
+    /// The resume of a `Loaded` session answered (piece 10 step 4b). On OK
+    /// the carried prompt goes out now and the textarea cleans with it; on
+    /// error the turn never starts: the draft stays exactly as typed and a
+    /// muted line explains why.
+    fn on_resume_response(
+        &mut self,
+        session: &str,
+        text: String,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(error) = error else {
+            if let Some(chat) = self.sessions.get_mut(session) {
+                chat.resumed = true;
+                chat.notice = None;
+            }
+            // The prompt goes out now: the input cleans with it.
+            let textarea = self.textarea.clone();
+            let window_handle = self.window_handle;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                textarea.update(cx, |s, cx| {
+                    s.clean(window, cx);
+                    s.focus(window, cx);
+                });
+            });
+            if let Some(chat) = self.sessions.get_mut(session) {
+                chat.draft = String::new();
+            }
+            if let Some(client) = &self.client {
+                let prompt_id = client.prompt(session, &text);
+                if let Some(chat) = self.sessions.get_mut(session) {
+                    chat.prompt_id = Some(prompt_id);
+                }
+                self.pending_requests.insert(
+                    prompt_id,
+                    PendingRequest::Prompt {
+                        session: session.to_string(),
+                    },
+                );
+            }
+            self.refresh_row(session);
+            cx.notify();
+            return;
+        };
+        // Resume failed: the draft stays in the textarea and the session
+        // stays idle, so the user can fix and retry (piece 10 step 4b).
+        if let Some(chat) = self.sessions.get_mut(session) {
+            chat.running = false;
+            chat.started = None;
+            chat.notice = Some(format!("Could not resume the session: {error}"));
+        }
+        if !self.active_running() {
+            self.stop_tick();
+        }
+        self.refresh_row(session);
+        cx.notify();
+    }
+
+    /// The log of a `Loaded` session arrived (piece 10 step 4b): fold its
+    /// events into the state, build the transcript's markdown states, and —
+    /// when the session is on screen — rebuild the list and sit at the
+    /// bottom.
+    fn on_events_response(
+        &mut self,
+        session: &str,
+        result: Option<Value>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.sessions.get_mut(session) else {
+            return;
+        };
+        chat.loaded = true;
+        match error {
+            Some(e) => {
+                chat.notice = Some(format!("Could not open the session log: {e}"));
+            }
+            None => {
+                chat.notice = None;
+                let events = result
+                    .as_ref()
+                    .and_then(|r| r.get("events"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for env in events {
+                    chat.state.apply(AppMsg::Event(env));
+                }
+            }
+        }
+        // The transcript's markdown states and approval guards follow the
+        // folded items.
+        let count = chat.state.items.len();
+        for idx in 0..count {
+            match chat.state.items[idx].kind {
+                ItemKind::AssistantText if !chat.text_states.contains_key(&idx) => {
+                    let text = chat.state.items[idx].text.clone();
+                    let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
+                    chat.text_states.insert(idx, ts);
+                }
                 ItemKind::Approval => {
-                    self.approval_shown_at
+                    chat.approval_shown_at
                         .entry(idx)
                         .or_insert_with(Instant::now);
                 }
                 _ => {}
             }
         }
-        self.scroller.update(cx, |s, cx| s.append(count, cx));
+        let is_active = self.active.as_deref() == Some(session);
+        if is_active {
+            self.scroller.update(cx, |s, cx| {
+                s.reset(count, cx);
+                s.scroll_to_end(cx);
+            });
+        }
+        cx.notify();
     }
 
-    fn remeasure(&self, index: usize, cx: &mut Context<Self>) {
-        self.scroller.update(cx, |s, cx| {
-            s.remeasure_items(index..index + 1, cx);
-        });
+    /// The session list arrived (piece 10 step 4b): replace the rows, then
+    /// re-apply the live dots from the sessions this view knows about.
+    fn on_list_response(&mut self, result: Option<Value>, cx: &mut Context<Self>) {
+        let items = result
+            .as_ref()
+            .and_then(|r| r.get("items"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(id) = item.get("sessionId").and_then(Value::as_str) else {
+                continue;
+            };
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("untitled");
+            let cwd = item.get("cwd").and_then(Value::as_str).unwrap_or("");
+            let updated = item
+                .get("updatedAt")
+                .and_then(Value::as_u64)
+                .or_else(|| item.get("createdAt").and_then(Value::as_u64))
+                .unwrap_or(0);
+            rows.push(SessionRow {
+                id: id.to_string(),
+                title: title.to_string(),
+                cwd: cwd.to_string(),
+                updated,
+                running: false,
+                waiting_approval: false,
+            });
+        }
+        // Live dots: the sessions this view already knows (piece 10 step
+        // 4b) carry their own status and approval state.
+        for row in &mut rows {
+            if let Some(chat) = self.sessions.get(&row.id) {
+                row.running = chat.running;
+                row.waiting_approval = chat.state.waiting_for_approval();
+            }
+        }
+        self.rows = rows;
+        cx.notify();
+    }
+
+    /// Re-apply one session's live dots to its sidebar row (piece 10 step
+    /// 4b). Rows without this session (the list has not arrived yet) are
+    /// skipped.
+    fn refresh_row(&mut self, session: &str) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == session) {
+            if let Some(chat) = self.sessions.get(session) {
+                row.running = chat.running;
+                row.waiting_approval = chat.state.waiting_for_approval();
+            }
+        }
+    }
+
+    /// Send/Stop availability: the single source of truth for render and
+    /// the step-3 path test. Disabled while not running unless the
+    /// initialize handshake completed without error; the session on screen
+    /// decides (piece 10 step 4b).
+    fn send_enabled(&self) -> bool {
+        self.active_running()
+            || (self.initialized
+                && self
+                    .active_chat()
+                    .is_none_or(|chat| chat.state.error.is_none()))
     }
 
     fn toggle_reasoning(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.state.toggle_reasoning(index);
+        if let Some(chat) = self.active_chat_mut() {
+            chat.state.toggle_reasoning(index);
+        }
         cx.notify();
     }
 }
@@ -544,7 +1177,17 @@ impl Render for ChatView {
         let weak = cx.entity().downgrade();
         let probe = self.bounds_probe.clone();
 
-        let folder = folder_name(&self.cwd);
+        // The title bar and the footer follow the session on screen (piece 10
+        // step 4b): the folder of its sidebar row when the list knows it, else
+        // the app's own cwd.
+        let folder_cwd = self
+            .active
+            .as_deref()
+            .and_then(|id| self.rows.iter().find(|row| row.id == id))
+            .map(|row| row.cwd.clone())
+            .filter(|cwd| !cwd.is_empty())
+            .unwrap_or_else(|| self.cwd.clone());
+        let folder = folder_name(&folder_cwd);
 
         let conversation_scroller = MessageScroller::new(
             "conversation",
@@ -561,7 +1204,7 @@ impl Render for ChatView {
                     entity.read_with(cx, |view, cx| {
                         // One place for row spacing: the wrapper carries the
                         // top margin so render_item stays about content.
-                        let gap = row_gap(&view.state.items, index);
+                        let gap = row_gap(view.active_items(), index);
                         div()
                             .w_full()
                             .mt(gap)
@@ -585,7 +1228,7 @@ impl Render for ChatView {
         // min_h_0 lets it shrink below its content so those two never fall
         // outside the window. When the conversation is empty, a centered hint
         // stands in for the scroller.
-        let conversation = if self.state.items.is_empty() {
+        let conversation = if self.active_items().is_empty() {
             div()
                 .flex()
                 .flex_col()
@@ -610,11 +1253,33 @@ impl Render for ChatView {
                 .into_any_element()
         };
 
-        // The kit title bar (Juan 2026-12-18): the folder name as the label
-        // and working minimize/maximize/close on Linux. Closing removes the
-        // window, which drops this ChatView and its Client; the client's Drop
-        // closes the server's stdin pipe, so the server exits. The wrapper
-        // carries the layout probe so the test can assert the bar's bounds.
+        // The kit title bar (Juan 2026-12-18): the sidebar toggle, the folder
+        // name as the label, and working minimize/maximize/close on Linux.
+        // Closing removes the window, which drops this ChatView and its
+        // Client; the client's Drop closes the server's stdin pipe, so the
+        // server exits. The wrapper carries the layout probe so the test can
+        // assert the bar's bounds.
+        let sidebar_toggle = div()
+            .id("sidebar-toggle")
+            .px_2()
+            .py_1()
+            .mx_1()
+            .my_1()
+            .cursor_pointer()
+            .rounded(px(4.))
+            .on_click({
+                let weak = weak.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.sidebar = !view.sidebar;
+                            cx.notify();
+                        });
+                    }
+                }
+            })
+            .text_sm()
+            .child("☰");
         let title_bar = div()
             .flex_shrink_0()
             .on_prepaint({
@@ -624,18 +1289,35 @@ impl Render for ChatView {
                 }
             })
             .child(
-                TitleBar::new().child(
-                    div()
-                        .text_sm()
-                        .text_color(tokens.colors.muted_foreground)
-                        .child(folder.clone()),
-                ),
+                TitleBar::new()
+                    .child(sidebar_toggle)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(tokens.colors.muted_foreground)
+                            .child(folder.clone()),
+                    ),
             );
 
-        let error_banner = self.state.error.as_ref().map(|err| {
+        // The notice and the error banner follow the session on screen
+        // (piece 10 step 4b): a hidden session's notice or failure never
+        // touches the visible transcript.
+        let notice = self
+            .active_chat()
+            .and_then(|chat| chat.notice.as_ref())
+            .map(|notice| {
+                div()
+                    .px_4()
+                    .pt_1()
+                    .text_sm()
+                    .text_color(tokens.colors.muted_foreground)
+                    .child(notice.clone())
+            });
+        let error_banner = self.active_chat().and_then(|chat| {
+            let err = chat.state.error.as_ref()?;
             let mut banner_bg = tokens.colors.destructive;
             banner_bg.a = 0.12;
-            let tail: Vec<String> = self
+            let tail: Vec<String> = chat
                 .state
                 .stderr_tail
                 .iter()
@@ -644,29 +1326,31 @@ impl Render for ChatView {
                 .cloned()
                 .rev()
                 .collect();
-            div().flex().flex_col()
-                .mx_4()
-                .mb_1()
-                .p_3()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(tokens.colors.destructive)
-                .bg(banner_bg)
-                .child(
-                    div()
-                        .text_color(tokens.colors.destructive_foreground)
-                        .child(format!("Server stopped: {err}")),
-                )
-                .children(tail.into_iter().map(|line| {
-                    div()
-                        .text_sm()
-                        .text_color(tokens.colors.muted_foreground)
-                        .child(line)
-                }))
+            Some(
+                div().flex().flex_col()
+                    .mx_4()
+                    .mb_1()
+                    .p_3()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(tokens.colors.destructive)
+                    .bg(banner_bg)
+                    .child(
+                        div()
+                            .text_color(tokens.colors.destructive_foreground)
+                            .child(format!("Server stopped: {err}")),
+                    )
+                    .children(tail.into_iter().map(|line| {
+                        div()
+                            .text_sm()
+                            .text_color(tokens.colors.muted_foreground)
+                            .child(line)
+                    })),
+            )
         });
 
         let send_disabled = !self.send_enabled();
-        let send_button = if self.running {
+        let send_button = if self.active_running() {
             Button::new("send")
                 .label("Stop")
                 .danger()
@@ -711,7 +1395,7 @@ impl Render for ChatView {
                                 return;
                             };
                             view.update(cx, |view, cx| {
-                                if view.running {
+                                if view.active_running() {
                                     view.stop(cx);
                                 } else {
                                     let text = view.textarea.read(cx).value().to_string();
@@ -722,21 +1406,36 @@ impl Render for ChatView {
                     }),
             );
 
-        let status_text = if !self.initialized && self.state.error.is_none() {
+        // The footer follows the session on screen (piece 10 step 4b): its
+        // status, its elapsed seconds. A background session's status updates
+        // its row's dot only.
+        let status_text = if !self.initialized
+            && self
+                .active_chat()
+                .is_none_or(|chat| chat.state.error.is_none())
+        {
             "connecting…".to_string()
-        } else if self.state.error.is_some() {
+        } else if self
+            .active_chat()
+            .is_some_and(|chat| chat.state.error.is_some())
+        {
             "server stopped".to_string()
-        } else if self.state.waiting_for_approval() {
+        } else if self
+            .active_chat()
+            .is_some_and(|chat| chat.state.waiting_for_approval())
+        {
             "waiting for your approval".to_string()
         } else {
-            match self.state.status {
-                Status::Compacting => "compacting".to_string(),
-                Status::Running => "running".to_string(),
-                Status::Idle => "idle".to_string(),
-            }
+            self.active_chat()
+                .map(|chat| match chat.state.status {
+                    Status::Compacting => "compacting".to_string(),
+                    Status::Running => "running".to_string(),
+                    Status::Idle => "idle".to_string(),
+                })
+                .unwrap_or_else(|| "idle".to_string())
         };
-        let elapsed = if self.running {
-            self.started
+        let elapsed = if self.active_running() {
+            self.active_started()
                 .map(|t| format!(" ({}s)", t.elapsed().as_secs()))
                 .unwrap_or_default()
         } else {
@@ -761,20 +1460,166 @@ impl Render for ChatView {
             .child("·")
             .child(MODEL);
 
-        let mut root = div()
+        // The sidebar (piece 10 step 4b): a 240 px column with the new-session
+        // button and the session rows. The rows container scrolls on its own;
+        // the layout test guards it inside the window. Each row shows a status
+        // dot (waiting approval: destructive, running: accent, idle: none), a
+        // first-line title preview, and the folder · age line.
+        let sidebar = self.sidebar.then(|| {
+            let rows: Vec<_> = self
+                .rows
+                .iter()
+                .map(|row| {
+                    let active = self.active.as_deref() == Some(row.id.as_str());
+                    let title = first_line_preview(&row.title, 34);
+                    let sub = format!(
+                        "{} · {}",
+                        folder_name(&row.cwd),
+                        age_label(row.updated)
+                    );
+                    let dot_color = if row.waiting_approval {
+                        Some(tokens.colors.destructive)
+                    } else if row.running {
+                        Some(tokens.colors.accent)
+                    } else {
+                        None
+                    };
+                    let weak_row = weak.clone();
+                    let session_id = row.id.clone();
+                    let row_bg = if active {
+                        tokens.colors.accent
+                    } else {
+                        Hsla::transparent_black()
+                    };
+                    div()
+                        .id(format!("session-row-{}", row.id))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .cursor_pointer()
+                        .bg(row_bg)
+                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak_row.upgrade() {
+                                view.update(cx, |v, cx| v.open_session(&session_id, cx));
+                            }
+                        })
+                        .child(
+                            div()
+                                .size(px(8.))
+                                .rounded_full()
+                                .bg(dot_color.unwrap_or(Hsla::transparent_black())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_sm().child(title))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(tokens.colors.muted_foreground)
+                                        .child(sub),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .w(px(240.))
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .flex_shrink_0()
+                .border_r_1()
+                .border_color(tokens.colors.border)
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("sidebar".into(), bounds);
+                    }
+                })
+                .child(
+                    div()
+                        .p_2()
+                        .child(
+                            Button::new("new-session")
+                                .label("New session")
+                                .secondary()
+                                .on_click({
+                                    let weak = weak.clone();
+                                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                        if let Some(view) = weak.upgrade() {
+                                            view.update(cx, |view, cx| {
+                                                view.new_session(cx)
+                                            });
+                                        }
+                                    }
+                                }),
+                        ),
+                )
+                // The probed flex item wraps the scrollable: the probe then
+                // measures the sidebar's row region (the layout the test
+                // checks), not the scroll content inside it.
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .on_prepaint({
+                            let probe = probe.clone();
+                            move |bounds, _, _| {
+                                probe.borrow_mut().insert("session-rows".into(), bounds);
+                            }
+                        })
+                        .child(
+                            div()
+                                .size_full()
+                                .overflow_y_scrollbar()
+                                .children(rows),
+                        ),
+                )
+                .into_any_element()
+        });
+
+        // The chat column: transcript, then the optional notice and error
+        // banner, then the input row and footer. min_w_0 lets it shrink beside
+        // the sidebar without pushing the input row outside the window.
+        let mut chat_column = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(conversation);
+        if let Some(notice) = notice {
+            chat_column = chat_column.child(notice);
+        }
+        if let Some(banner) = error_banner {
+            chat_column = chat_column.child(banner);
+        }
+        let chat_column = chat_column.child(input_row).child(footer);
+
+        let mut body = div().flex().flex_row().flex_1().min_h_0();
+        if let Some(sidebar) = sidebar {
+            body = body.child(sidebar);
+        }
+        let body = body.child(chat_column);
+
+        div()
             .key_context(CHAT_CONTEXT)
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::on_input_escape))
             .size_full()
             .bg(tokens.colors.background)
             .text_color(tokens.colors.foreground)
-            .flex().flex_col()
+            .flex()
+            .flex_col()
             .child(title_bar)
-            .child(conversation);
-        if let Some(banner) = error_banner {
-            root = root.child(banner);
-        }
-        root.child(input_row).child(footer)
+            .child(body)
     }
 }
 
@@ -785,7 +1630,13 @@ impl ChatView {
         weak: &WeakEntity<ChatView>,
         cx: &App,
     ) -> impl IntoElement {
-        let Some(item) = self.state.items.get(index) else {
+        // Piece 10 step 4b: rows render the session on screen; the other
+        // sessions' transcripts live in their own SessionChat and are only
+        // drawn when their row is opened.
+        let Some(chat) = self.active_chat() else {
+            return div();
+        };
+        let Some(item) = chat.state.items.get(index) else {
             return div();
         };
         let tokens = cx.theme().semantic_tokens();
@@ -866,7 +1717,7 @@ impl ChatView {
                 .w_full()
                 .px_4()
                 .child(
-                    self.text_states
+                    chat.text_states
                         .get(&index)
                         .map(|ts| TextView::new(ts).selectable(true).stream_fade(true).into_any_element())
                         .unwrap_or_else(|| div().into_any_element()),
@@ -1116,6 +1967,31 @@ fn first_line_preview(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// A session id in the UUID form the server adopts as the log id
+/// (piece 10 step 4b).
+fn new_session_id() -> String {
+    format!("session-{}", Uuid::new_v4())
+}
+
+/// Age of a session's last activity for the row's second line: now / 5m /
+/// 3h / 2d (piece 10 step 4b).
+fn age_label(updated_ms: u64) -> String {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let age_s = now_ms.saturating_sub(updated_ms) / 1000;
+    if age_s < 60 {
+        "now".to_string()
+    } else if age_s < 3_600 {
+        format!("{}m", age_s / 60)
+    } else if age_s < 172_800 {
+        format!("{}h", age_s / 3_600)
+    } else {
+        format!("{}d", age_s / 86_400)
+    }
 }
 
 struct Args {

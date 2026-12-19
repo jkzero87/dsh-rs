@@ -2,7 +2,10 @@
 //!
 //! Three threads per server process:
 //! - **writer**: owns the child and its stdin; sends `initialize` at spawn,
-//!   then requests queued by the UI (`session/prompt`, `session/interrupt`).
+//!   then requests queued by the UI. Every request carries the session id
+//!   the UI picked (piece 10 step 4b): prompts and interrupts name their
+//!   session, and generic requests (`session/list`, `session/events`,
+//!   `session/resume`) go through the same queue.
 //!   On `Shutdown` (or a write error) it drops stdin, waits up to 3s, kills.
 //! - **reader**: stdout lines -> [`ServerMsg`] on the event channel; the
 //!   first EOF sends [`ServerMsg::Died`] (the UI must never close silently).
@@ -24,7 +27,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// One decoded frame from the server's stdout.
 #[derive(Debug)]
@@ -52,8 +55,12 @@ pub enum ServerMsg {
 
 /// Commands from the UI to the writer thread.
 enum Cmd {
-    Prompt { id: i64, text: String },
-    Interrupt { id: i64 },
+    Prompt { id: i64, session_id: String, text: String },
+    Interrupt { id: i64, session_id: String },
+    /// A generic client-to-server request (piece 10 step 4b): the writer
+    /// sends `{id, method, params}` and the answer comes back on the event
+    /// channel as `ServerMsg::Response` under the same `id`.
+    Request { id: i64, method: String, params: Value },
     /// Answer a server-to-client request: `{"result": {"outcome": ...}}`
     /// under the request's `id`.
     Answer { id: i64, outcome: String },
@@ -116,7 +123,6 @@ impl Client {
             .take()
             .ok_or_else(|| std::io::Error::other("no stderr"))?;
 
-        let session_id = format!("app-{}", now_millis());
         let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
 
         // Request ids: 1 is initialize; prompts and interrupts follow.
@@ -128,7 +134,7 @@ impl Client {
         // the pump drains the queue in one pass per wakeup.
         let (ev_tx, ev_rx) = async_channel::unbounded::<ServerMsg>();
 
-        spawn_writer(cmd_rx, child, stdin, opts.clone(), session_id.clone(), init_id);
+        spawn_writer(cmd_rx, child, stdin, opts.clone(), init_id);
         spawn_reader(stdout, ev_tx);
         spawn_stderr(stderr, stderr_tail.clone());
 
@@ -154,19 +160,43 @@ impl Client {
         self.init_id
     }
 
-    /// Queue a prompt; returns the request id (matched on the response).
-    pub fn prompt(&self, text: &str) -> i64 {
+    /// Queue a prompt for `session_id`; returns the request id (matched on
+    /// the response). The session id is the UI's: the server logs the run
+    /// under it when it has the `session-<uuid v4>` form.
+    pub fn prompt(&self, session_id: &str, text: &str) -> i64 {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let _ = self
             .cmd_tx
-            .send(Cmd::Prompt { id, text: text.to_string() });
+            .send(Cmd::Prompt {
+                id,
+                session_id: session_id.to_string(),
+                text: text.to_string(),
+            });
         id
     }
 
-    /// Queue an interrupt; returns the request id.
-    pub fn interrupt(&self) -> i64 {
+    /// Queue an interrupt for `session_id`; returns the request id.
+    pub fn interrupt(&self, session_id: &str) -> i64 {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let _ = self.cmd_tx.send(Cmd::Interrupt { id });
+        let _ = self
+            .cmd_tx
+            .send(Cmd::Interrupt {
+                id,
+                session_id: session_id.to_string(),
+            });
+        id
+    }
+
+    /// Queue a generic request (`session/list`, `session/events`,
+    /// `session/resume`, …); returns the request id the answer arrives
+    /// under. The UI correlates the answer by id.
+    pub fn request(&self, method: &str, params: Value) -> i64 {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(Cmd::Request {
+            id,
+            method: method.to_string(),
+            params,
+        });
         id
     }
 
@@ -223,9 +253,10 @@ pub async fn next_batch(rx: &EventReceiver<ServerMsg>) -> Option<Vec<ServerMsg>>
     Some(batch)
 }
 
+#[cfg(test)]
 fn now_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
 }
@@ -235,7 +266,6 @@ fn spawn_writer(
     child: Child,
     mut stdin: std::process::ChildStdin,
     opts: ClientOpts,
-    session_id: String,
     init_id: i64,
 ) {
     thread::spawn(move || {
@@ -265,7 +295,7 @@ fn spawn_writer(
         let mut child = child;
         for cmd in cmd_rx {
             let req = match cmd {
-                Cmd::Prompt { id, text } => json!({
+                Cmd::Prompt { id, session_id, text } => json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "method": "session/prompt",
@@ -274,11 +304,17 @@ fn spawn_writer(
                         "contentBlocks": [ { "type": "text", "text": text } ],
                     }
                 }),
-                Cmd::Interrupt { id } => json!({
+                Cmd::Interrupt { id, session_id } => json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "method": "session/interrupt",
                     "params": { "sessionId": session_id },
+                }),
+                Cmd::Request { id, method, params } => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": params,
                 }),
                 Cmd::Answer { id, outcome } => json!({
                     "jsonrpc": "2.0",
