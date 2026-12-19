@@ -215,9 +215,14 @@ struct ChatView {
     /// an idle app wakes on nothing but server messages (piece 10 step 3).
     tick_generation: u64,
     /// Bounds captured during paint by the `on_prepaint` probes in `render`
-    /// (input row, Send/Stop button, footer). The layout tests read this
+    /// (composer card, Send/Stop button, footer). The layout tests read this
     /// after a draw; in normal use it is written but never read.
     bounds_probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// Piece 10 step 6b: strings captured during paint (the folder
+    /// control's label). The bounds probes carry no text, so the layout
+    /// tests read the rendered label from here; in normal use it is
+    /// written but never read.
+    text_probe: Rc<RefCell<HashMap<String, String>>>,
     /// Where the wallpapers live (piece 10 step 5): `wallpaper.jpg` behind
     /// the whole window, `wallpaper-blur.jpg` behind the sidebar. Copied
     /// from the lab theme into `~/.local/share/dsh-rs/theme` (RESULTS.md);
@@ -240,7 +245,9 @@ impl ChatView {
             TextareaState::new(window, cx)
                 .placeholder("Ask something…  (Enter sends, Shift+Enter newline)")
                 .submit_on_enter(true)
-                .auto_grow(1, 8)
+                // Piece 10 step 6b: the composer starts at 2 lines and
+                // grows with the text up to 8, then scrolls inside.
+                .auto_grow(2, 8)
         });
 
         // The first session: created here, empty, no resume (piece 10 step
@@ -273,6 +280,7 @@ impl ChatView {
             window_handle: window.window_handle(),
             tick_generation: 0,
             bounds_probe,
+            text_probe: Rc::new(RefCell::new(HashMap::new())),
             theme_dir: theme::default_theme_dir(),
         };
 
@@ -287,6 +295,10 @@ impl ChatView {
                     this.send(&text, window, cx);
                 }
                 InputEvent::Change => cx.notify(),
+                // Piece 10 step 6b: the composer card's edge turns cyan
+                // while the textarea has focus, so a focus change repaints
+                // the view.
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
             }
         })
@@ -1423,34 +1435,10 @@ impl Render for ChatView {
         .with_row_style(StyleRefinement::default().pb(px(0.)))
         .flex_1();
 
-        // The scroller area takes the space left by the input row and footer;
-        // min_h_0 lets it shrink below its content so those two never fall
-        // outside the window. When the conversation is empty, a centered hint
-        // stands in for the scroller.
-        let conversation = if self.active_items().is_empty() {
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(tokens.colors.muted_foreground)
-                        .child(format!("Ask something about {folder}")),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .child(conversation_scroller)
-                .into_any_element()
-        };
+        // The conversation area (piece 10 step 6b) is built further down,
+        // once the composer card exists: the empty session shows the card
+        // inside one centred block, the session with messages shows the
+        // scroller here and the card at the bottom of the column.
 
         // The kit title bar (Juan 2026-12-18): the sidebar toggle, the folder
         // name as the label, and working minimize/maximize/close on Linux.
@@ -1569,12 +1557,13 @@ impl Render for ChatView {
             }
         });
 
-        // Piece 10 step 6: the control row above the composer — the
-        // session's folder and its reasoning effort. The folder is a
-        // button while the session has no messages (the first prompt
-        // records it server-side) and a plain label after; the effort
-        // dropdown rides every prompt, so a change applies from the next
-        // message on.
+        // Piece 10 step 6b: the folder and effort controls move into the
+        // composer card's bottom row. The folder always shows the folder
+        // name (also for the default folder) and keeps a down chevron and
+        // a click while the session has no messages — the first prompt
+        // records the folder server-side — and becomes a plain label
+        // after; the effort dropdown rides every prompt, so a change
+        // applies from the next message on.
         let folder_editable = self
             .active_chat()
             .is_some_and(|chat| chat.state.items.is_empty());
@@ -1586,17 +1575,24 @@ impl Render for ChatView {
             .active_chat()
             .map(|chat| chat.effort.clone())
             .unwrap_or_else(|| self.default_effort.clone());
+        let folder_label: SharedString = folder_name(&folder_path).into();
+        let text_probe = self.text_probe.clone();
+        let label_probe = folder_label.clone();
         let folder_control: AnyElement = if folder_editable {
             let weak_pick = weak.clone();
-            let folder_label: SharedString = if folder_path == self.cwd {
-                "Choose folder…".into()
-            } else {
-                folder_name(&folder_path).into()
-            };
             Button::new("folder-control")
-                .label(folder_label)
+                .label(folder_label.clone())
                 .ghost()
                 .xsmall()
+                .dropdown_caret(true)
+                .on_prepaint({
+                    let text_probe = text_probe.clone();
+                    move |_, _, _| {
+                        text_probe
+                            .borrow_mut()
+                            .insert("folder-label".into(), label_probe.to_string());
+                    }
+                })
                 .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     if let Some(view) = weak_pick.upgrade() {
                         view.update(cx, |view, cx| view.pick_folder(cx));
@@ -1608,14 +1604,20 @@ impl Render for ChatView {
                 .id("folder-control")
                 .text_sm()
                 .text_color(tokens.colors.muted_foreground)
-                .child(folder_name(&folder_path))
+                .on_prepaint(move |_, _, _| {
+                    text_probe
+                        .borrow_mut()
+                        .insert("folder-label".into(), label_probe.to_string());
+                })
+                .child(folder_label.clone())
                 .into_any_element()
         };
         let weak_effort = weak.clone();
         let effort_control = Button::new("effort-control")
-            .label(format!("Effort: {}", effort_label(&effort_value)))
+            .label(effort_label(&effort_value))
             .ghost()
             .xsmall()
+            .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;
                 for (label, value) in EFFORT_CHOICES {
@@ -1636,85 +1638,164 @@ impl Render for ChatView {
                 }
                 menu
             });
-        let control_row = div()
+        // Piece 10 step 6b: one composer card used in both states. The
+        // card carries the skin's surfaces — `#081820E0` over the
+        // wallpaper, a 10 px rounding, the `--nn-line` edge and the drop
+        // shadow (`0 8px 30px #00000066`) — and the edge turns
+        // `--nn-cyan` while the textarea has focus (the kit paints no
+        // focus band of its own once the appearance is off). Two parts:
+        // the textarea on top — the kit turns its own border, background
+        // and focus ring off with `appearance(false)` — and a bottom row
+        // with the folder and effort controls, a flexible spacer, and
+        // Send/Stop.
+        let composer_focused = self
+            .textarea
+            .read(cx)
+            .presentation()
+            .focus_handle()
+            .is_focused(window);
+        let composer_border = if composer_focused {
+            theme::nn_cyan()
+        } else {
+            theme::nn_line()
+        };
+        let composer_card = div()
             .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .pb_1()
-            .flex_shrink_0()
+            .flex_col()
             .w_full()
+            .rounded(px(10.))
+            .bg(theme::nn_card())
+            .border_1()
+            .border_color(composer_border)
+            .shadow(vec![BoxShadow::new(
+                px(0.),
+                px(8.),
+                Hsla::from(rgb(0x000000)).alpha(0.4),
+            )
+            .blur_radius(px(30.))])
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
-                    probe.borrow_mut().insert("control-row".into(), bounds);
-                }
-            })
-            .child(folder_control)
-            .child(effort_control);
-
-        let input_row = div().flex().flex_row()
-            .gap_2()
-            .px_4()
-            .pt_1()
-            .pb_2()
-            .items_end()
-            .flex_shrink_0()
-            .w_full()
-            .on_prepaint({
-                let probe = probe.clone();
-                move |bounds, _, _| {
-                    probe.borrow_mut().insert("input-row".into(), bounds);
+                    probe.borrow_mut().insert("composer".into(), bounds);
                 }
             })
             .child(
-                div()
-                    .flex_1()
-                    .child(
-                        // Piece 10 step 5: the composer card — `#081820E0`
-                        // over the wallpaper, a `--nn-line` edge rounded to
-                        // the skin's 10 px, and the skin's drop shadow
-                        // (`0 8px 30px #00000066`). On focus the kit turns
-                        // the edge cyan and paints its focus band in
-                        // `--nn-cyan`; GPUI has no blur glow for that.
-                        Textarea::new(&self.textarea)
-                            .bg(theme::nn_card())
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(theme::nn_line())
-                            .shadow(vec![BoxShadow::new(
-                                px(0.),
-                                px(8.),
-                                Hsla::from(rgb(0x000000)).alpha(0.4),
-                            )
-                            .blur_radius(px(30.))]),
-                    ),
+                Textarea::new(&self.textarea)
+                    .appearance(false)
+                    .px_3()
+                    .pt_3(),
             )
             .child(
-                send_button
-                    .disabled(send_disabled)
-                    .on_click({
-                        let weak = weak.clone();
-                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                            let Some(view) = weak.upgrade() else {
-                                return;
-                            };
-                            view.update(cx, |view, cx| {
-                                if view.active_running() {
-                                    view.stop(cx);
-                                } else {
-                                    let text = view.textarea.read(cx).value().to_string();
-                                    view.send(&text, window, cx);
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .pb_2()
+                    .child(folder_control)
+                    .child(effort_control)
+                    .child(div().flex_1())
+                    .child(
+                        send_button
+                            .disabled(send_disabled)
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                    let Some(view) = weak.upgrade() else {
+                                        return;
+                                    };
+                                    view.update(cx, |view, cx| {
+                                        if view.active_running() {
+                                            view.stop(cx);
+                                        } else {
+                                            let text = view.textarea.read(cx).value().to_string();
+                                            view.send(&text, window, cx);
+                                        }
+                                    });
                                 }
-                            });
-                        }
-                    }),
+                            }),
+                    ),
             );
+
+        // Piece 10 step 6b: the empty session shows one centred block —
+        // the question line and the composer card 20 px below it — at
+        // most 640 px wide, with 16 px margins when the column is
+        // narrower; the session with messages shows the transcript and
+        // puts the same card at the bottom, full width with the current
+        // side margins. The same TextareaState backs both placements, so
+        // the draft, the focus and the cursor survive the move.
+        let empty_session = self.active_items().is_empty();
+        let (conversation, composer_bottom): (AnyElement, Option<AnyElement>) = if empty_session {
+            (
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
+                    .px_4()
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert("conversation".into(), bounds);
+                        }
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(640.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_center()
+                                    .text_size(px(22.))
+                                    .text_color(theme::nn_ink())
+                                    .child("What do you want to do?"),
+                            )
+                            .child(div().mt(px(20.)).child(composer_card)),
+                    )
+                    .into_any_element(),
+                None,
+            )
+        } else {
+            (
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert("conversation".into(), bounds);
+                        }
+                    })
+                    .child(conversation_scroller)
+                    .into_any_element(),
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .w_full()
+                        .px_4()
+                        .pt_1()
+                        .pb_2()
+                        .child(composer_card)
+                        .into_any_element(),
+                ),
+            )
+        };
 
         // The footer follows the session on screen (piece 10 step 4b): its
         // status, its elapsed seconds. A background session's status updates
-        // its row's dot only.
+        // its row's dot only. Piece 10 step 6b: the folder leaves the
+        // footer — the title bar and the composer card already show it. A
+        // session with messages shows status and model; an empty session
+        // hides the footer while the status is idle and shows only the
+        // status text while connecting, stopped or in error.
         let status_text = if !self.initialized
             && self
                 .active_chat()
@@ -1747,24 +1828,41 @@ impl Render for ChatView {
         } else {
             String::new()
         };
-        let footer = div().flex().flex_row()
-            .px_4()
-            .pb_2()
-            .gap_2()
-            .flex_shrink_0()
-            .text_sm()
-            .text_color(tokens.colors.muted_foreground)
-            .on_prepaint({
-                let probe = probe.clone();
-                move |bounds, _, _| {
-                    probe.borrow_mut().insert("footer".into(), bounds);
-                }
-            })
-            .child(folder)
-            .child("·")
-            .child(format!("{status_text}{elapsed}"))
-            .child("·")
-            .child(MODEL);
+        let footer_idle_and_empty = empty_session
+            && self.initialized
+            && self
+                .active_chat()
+                .is_none_or(|chat| {
+                    chat.state.error.is_none()
+                        && !chat.state.waiting_for_approval()
+                        && matches!(chat.state.status, Status::Idle)
+                });
+        let footer = if footer_idle_and_empty {
+            None
+        } else {
+            let mut footer = div().flex().flex_row()
+                .px_4()
+                .pb_2()
+                .gap_2()
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(tokens.colors.muted_foreground)
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("footer".into(), bounds);
+                    }
+                });
+            if empty_session {
+                footer = footer.child(status_text);
+            } else {
+                footer = footer
+                    .child(format!("{status_text}{elapsed}"))
+                    .child("·")
+                    .child(MODEL);
+            }
+            Some(footer)
+        };
 
         // The sidebar (piece 10 step 4b): a 240 px column with the new-session
         // button and the session rows. The rows container scrolls on its own;
@@ -2009,8 +2107,9 @@ impl Render for ChatView {
         });
 
         // The chat column: transcript, then the optional notice and error
-        // banner, then the input row and footer. min_w_0 lets it shrink beside
-        // the sidebar without pushing the input row outside the window.
+        // banner, then the composer card (session with messages) and the
+        // footer. min_w_0 lets it shrink beside the sidebar without pushing
+        // the card outside the window.
         let mut chat_column = div()
             .flex()
             .flex_col()
@@ -2027,27 +2126,25 @@ impl Render for ChatView {
             });
         // Piece 10 step 5 fix (Juan 2026-12-19): over the bright parts of
         // the wallpaper the chat text measured 2.0:1 (muted) and 3.0:1
-        // (body) against the 4.5:1 target. When the session on screen has
-        // at least one transcript item, one absolute layer of nn_chat_wash
-        // sits behind the whole column — messages, input box and footer
-        // included — above the wallpaper and the main veil. An empty
-        // transcript keeps the photo as bright as now.
-        if !self.active_items().is_empty() {
-            chat_column = chat_column.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .bg(theme::nn_chat_wash())
-                    .on_prepaint({
-                        let probe = probe.clone();
-                        move |bounds, _, _| {
-                            probe.borrow_mut().insert("chat-wash".into(), bounds);
-                        }
-                    }),
-            );
-        }
+        // (body) against the 4.5:1 target, so one absolute layer of
+        // nn_chat_wash sits behind the whole column — messages, composer
+        // and footer included — above the wallpaper and the main veil.
+        // Piece 10 step 6b: the layer draws in both states, so the photo
+        // stays equally calm and does not jump at the first message.
+        chat_column = chat_column.child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(theme::nn_chat_wash())
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("chat-wash".into(), bounds);
+                    }
+                }),
+        );
         let mut chat_column = chat_column.child(conversation);
         if let Some(notice) = notice {
             chat_column = chat_column.child(notice);
@@ -2055,10 +2152,12 @@ impl Render for ChatView {
         if let Some(banner) = error_banner {
             chat_column = chat_column.child(banner);
         }
-        let chat_column = chat_column
-            .child(control_row)
-            .child(input_row)
-            .child(footer);
+        if let Some(bottom) = composer_bottom {
+            chat_column = chat_column.child(bottom);
+        }
+        if let Some(footer) = footer {
+            chat_column = chat_column.child(footer);
+        }
 
         let mut body = div().flex().flex_row().flex_1().min_h_0();
         if let Some(sidebar) = sidebar {

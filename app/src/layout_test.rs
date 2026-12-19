@@ -3,15 +3,17 @@
 //! They open a real 960x700 test window with the production `ChatView` (no
 //! client: `ChatView::new` takes `Option<Client>`), render one frame through
 //! the test platform, and read the bounds that the `on_prepaint` probes in
-//! `ChatView::render` captured: the title bar, the input row, the Send/Stop
-//! button and the footer must all have a positive size and lie fully inside
-//! the window, and the title bar must sit flush against the window top.
+//! `ChatView::render` captured: the title bar, the composer card and the
+//! Send/Stop button must all have a positive size and lie fully inside the
+//! window, and the title bar must sit flush against the window top. The
+//! footer joins them when it draws (piece 10 step 6b: an empty idle session
+//! hides it).
 //!
 //! The probes are layout-neutral (zero-size canvas elements), so these tests
 //! exercise the real render tree. Before the flex fixes they failed:
 //! `div().flex_col()` / `div().flex_row()` without `.flex()` leave
 //! `display: block`, the message scroller took the whole window height and
-//! the input row and footer fell below the window bottom.
+//! the composer card and footer fell below the window bottom.
 //!
 //! Per the Kit testing guide: import types explicitly and write
 //! `#[gpui_kit::test]`. A `use gpui_kit::*;` glob here would import the
@@ -39,19 +41,25 @@ const HEIGHT: f32 = 700.;
 
 type Probe = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
 
+/// Piece 10 step 6b: the text probes the view writes during paint (the
+/// folder control's label); the layout tests read them after a draw.
+type TextProbe = Rc<RefCell<HashMap<String, String>>>;
+
 fn probe() -> Probe {
     Rc::new(RefCell::new(HashMap::new()))
 }
 
-/// Assert every probed region has a positive size and lies inside a
-/// `WIDTH`x`HEIGHT` window anchored at the origin.
+/// Assert every required probed region has a positive size and lies inside a
+/// `WIDTH`x`HEIGHT` window anchored at the origin. The footer is required
+/// only when it draws (piece 10 step 6b: an empty idle session hides it);
+/// when present it must also lie inside the window.
 fn assert_regions_inside_window(probe: &Probe) {
     let bounds = probe.borrow();
     assert!(
         !bounds.is_empty(),
         "the draw captured no bounds; the probes never ran"
     );
-    for name in ["title-bar", "control-row", "input-row", "send", "footer"] {
+    for name in ["title-bar", "composer", "send"] {
         let Some(b) = bounds.get(name) else {
             panic!(
                 "no bounds captured for `{name}`; captured: {:?}",
@@ -73,6 +81,19 @@ fn assert_regions_inside_window(probe: &Probe) {
         assert!(
             b.origin.y + b.size.height <= px(HEIGHT),
             "`{name}` extends below the window bottom: {b:?}"
+        );
+    }
+    if let Some(b) = bounds.get("footer") {
+        assert!(
+            b.size.width > px(0.) && b.size.height > px(0.),
+            "`footer` collapsed to zero size: {b:?}"
+        );
+        assert!(
+            b.origin.x >= px(0.)
+                && b.origin.y >= px(0.)
+                && b.origin.x + b.size.width <= px(WIDTH)
+                && b.origin.y + b.size.height <= px(HEIGHT),
+            "`footer` extends outside the window: {b:?}"
         );
     }
     // The kit title bar is the first row of the window, so it sits flush
@@ -202,12 +223,12 @@ async fn wash_covers_sidebar_and_photo_lines_up_with_wallpaper(
     );
 }
 
-/// Piece 10 step 5 fix (Juan 2026-12-19): the chat column's wash layer
-/// exists only when the session on screen has at least one transcript item.
-/// With an empty transcript the layer must be absent (the photo stays as
-/// bright as now); with one item, its bounds must equal the chat column's.
+/// Piece 10 step 5 fix (Juan 2026-12-19), step 6b update: the chat
+/// column's wash layer draws in both states, so the photo stays equally
+/// calm and does not jump at the first message. Its bounds must equal the
+/// chat column's — with an empty transcript and with one item.
 #[gpui_kit::test]
-async fn chat_wash_follows_the_transcript(cx: &mut TestAppContext) {
+async fn chat_wash_covers_the_column_in_both_states(cx: &mut TestAppContext) {
     let capture = probe();
     let cap = capture.clone();
     let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
@@ -215,21 +236,24 @@ async fn chat_wash_follows_the_transcript(cx: &mut TestAppContext) {
     })
     .await;
 
-    // Frame 1: empty transcript — no wash.
+    // Frame 1: empty transcript — the wash covers the chat column.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
     })
     .unwrap();
     let bounds = capture.borrow();
-    assert!(
-        !bounds.contains_key("chat-wash"),
-        "the wash drew over an empty transcript: {:?}",
-        bounds.get("chat-wash")
-    );
-    assert!(
-        bounds.contains_key("chat-column"),
-        "no bounds captured for `chat-column`; captured: {:?}",
-        bounds.keys().collect::<Vec<_>>()
+    let wash = bounds
+        .get("chat-wash")
+        .cloned()
+        .expect("no chat-wash bounds with an empty transcript");
+    let column = bounds
+        .get("chat-column")
+        .cloned()
+        .expect("no chat-column bounds");
+    assert_eq!(
+        wash, column,
+        "the chat wash does not cover the chat column with an empty transcript: \
+         wash {wash:?}, column {column:?}"
     );
     drop(bounds);
 
@@ -262,7 +286,8 @@ async fn chat_wash_follows_the_transcript(cx: &mut TestAppContext) {
         .expect("no chat-column bounds");
     assert_eq!(
         wash, column,
-        "the chat wash does not cover the chat column: wash {wash:?}, column {column:?}"
+        "the chat wash does not cover the chat column after the first item: \
+         wash {wash:?}, column {column:?}"
     );
 }
 
@@ -1168,14 +1193,14 @@ async fn two_hundred_rows_scroll_the_sidebar_in_a_900x600_window(cx: &mut TestAp
         rows_box.origin.y + rows_box.size.height <= px(H),
         "the row container extends below the window: {rows_box:?}"
     );
-    for name in ["input-row", "send", "footer"] {
+    for name in ["composer", "send", "footer"] {
         let b = bounds(name);
         assert!(
             b.origin.x + b.size.width <= px(W) && b.origin.y + b.size.height <= px(H),
             "`{name}` is outside the window: {b:?}"
         );
     }
-    let input_with_sidebar = bounds("input-row").size.width;
+    let composer_with_sidebar = bounds("composer").size.width;
 
     // Second frame: the sidebar is hidden.
     cx.update(|app| {
@@ -1185,42 +1210,199 @@ async fn two_hundred_rows_scroll_the_sidebar_in_a_900x600_window(cx: &mut TestAp
         window.render_frame(cx);
     })
     .unwrap();
-    let input_without_sidebar = bounds("input-row").size.width;
+    let composer_without_sidebar = bounds("composer").size.width;
     assert!(
-        input_without_sidebar > input_with_sidebar,
-        "hiding the sidebar did not widen the input row: {input_with_sidebar} -> {input_without_sidebar}"
+        composer_without_sidebar > composer_with_sidebar,
+        "hiding the sidebar did not widen the composer card: {composer_with_sidebar} -> {composer_without_sidebar}"
     );
-    let b = bounds("input-row");
+    let b = bounds("composer");
     assert!(
         b.origin.x + b.size.width <= px(W),
-        "the widened input row extends past the window: {b:?}"
+        "the widened composer card extends past the window: {b:?}"
     );
 }
 
-/// Piece 10 step 6: the control row sits between the transcript and the
-/// composer. Its probe must exist, keep a positive size inside the window
-/// (assert_regions_inside_window), and lie above the input row.
+/// Piece 10 step 6b: the empty session shows one centred block — the
+/// question line and the composer card, at most 640 px wide — inside the
+/// chat column; the card sits centred and fully inside the window, and an
+/// idle empty session hides the footer.
 #[gpui_kit::test]
-async fn control_row_sits_above_the_composer(cx: &mut TestAppContext) {
+async fn empty_session_centers_the_composer_card(cx: &mut TestAppContext) {
     let capture = probe();
     let cap = capture.clone();
-    open_draw_and_check(cx, move |window, cx| {
-        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    let (_view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // Idle: without a client the status stays "connecting…", and
+            // the footer-hide only applies to the initialized idle state.
+            view.initialized = true;
+            view
+        })
     })
     .await;
-    assert_regions_inside_window(&capture);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
     let bounds = capture.borrow();
-    let control = match bounds.get("control-row") {
-        Some(b) => b,
-        None => panic!(
-            "no bounds captured for `control-row`; captured: {:?}",
-            bounds.keys().collect::<Vec<_>>()
-        ),
-    };
-    let input = bounds.get("input-row").expect("input-row bounds");
+    let composer = bounds
+        .get("composer")
+        .cloned()
+        .expect("no composer bounds in the empty session");
+    let column = bounds
+        .get("chat-column")
+        .cloned()
+        .expect("no chat-column bounds");
     assert!(
-        control.origin.y + control.size.height <= input.origin.y,
-        "the control row is not above the input row: {control:?} vs {input:?}"
+        composer.size.width <= px(640.),
+        "the composer card is wider than 640 px: {}",
+        composer.size.width
+    );
+    let card_center = composer.origin.x + composer.size.width / 2.;
+    let column_center = column.origin.x + column.size.width / 2.;
+    assert!(
+        (card_center - column_center).abs() <= px(1.),
+        "the composer card is not centred in the chat column: card {composer:?}, \
+         column {column:?}"
+    );
+    assert!(
+        composer.origin.x >= px(0.)
+            && composer.origin.y >= px(0.)
+            && composer.origin.x + composer.size.width <= px(WIDTH)
+            && composer.origin.y + composer.size.height <= px(HEIGHT),
+        "the composer card is outside the window: {composer:?}"
+    );
+    assert!(
+        !bounds.contains_key("footer"),
+        "an idle empty session shows the footer: {:?}",
+        bounds.get("footer")
+    );
+}
+
+/// Piece 10 step 6b: the session with messages keeps the transcript and
+/// puts the same composer card at the bottom of the column, below the
+/// transcript, with the footer under it.
+#[gpui_kit::test]
+async fn one_item_puts_the_composer_at_the_bottom(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let composer = bounds
+        .get("composer")
+        .cloned()
+        .expect("no composer bounds with one item");
+    let conversation = bounds
+        .get("conversation")
+        .cloned()
+        .expect("no conversation bounds with one item");
+    assert!(
+        composer.origin.y >= conversation.origin.y + conversation.size.height,
+        "the composer card is not below the transcript: {composer:?} vs {conversation:?}"
+    );
+    let footer = bounds
+        .get("footer")
+        .cloned()
+        .expect("no footer bounds with one item");
+    assert!(
+        footer.origin.y >= composer.origin.y + composer.size.height,
+        "the footer is not below the composer card: {footer:?} vs {composer:?}"
+    );
+    assert!(
+        composer.origin.x + composer.size.width <= px(WIDTH)
+            && composer.origin.y + composer.size.height <= px(HEIGHT),
+        "the composer card is outside the window: {composer:?}"
+    );
+}
+
+/// Piece 10 step 6b: a 600x400 window keeps the composer card and the
+/// Send button fully inside the window — the centred block's 16 px margins
+/// hold in a narrow window.
+#[gpui_kit::test]
+async fn a_600x400_window_keeps_composer_and_send_inside(cx: &mut TestAppContext) {
+    const W: f32 = 600.;
+    const H: f32 = 400.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    for name in ["composer", "send"] {
+        let b = bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"));
+        assert!(
+            b.origin.x >= px(0.)
+                && b.origin.y >= px(0.)
+                && b.origin.x + b.size.width <= px(W)
+                && b.origin.y + b.size.height <= px(H),
+            "`{name}` is outside the {W}x{H} window: {b:?}"
+        );
+    }
+}
+
+/// Piece 10 step 6b: the folder control always shows the folder name,
+/// also for the default folder — no "Choose folder…" placeholder.
+#[gpui_kit::test]
+async fn the_folder_label_shows_the_default_folder_name(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let label_out: Rc<RefCell<Option<TextProbe>>> = Rc::new(RefCell::new(None));
+    let out = label_out.clone();
+    let (_view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            *out.borrow_mut() = Some(view.text_probe.clone());
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let labels = label_out
+        .borrow()
+        .clone()
+        .expect("the view was never built");
+    let label = labels
+        .borrow()
+        .get("folder-label")
+        .cloned()
+        .expect("no folder label captured during paint");
+    assert_eq!(
+        label, "dsh-layout-test",
+        "the folder control did not show the default folder's name"
     );
 }
 
@@ -1279,14 +1461,22 @@ async fn a_new_session_inherits_folder_and_effort(cx: &mut TestAppContext) {
 /// Piece 10 step 6: a loaded session takes its folder from the sidebar row
 /// — the log's header carries it — and the folder locks once the session
 /// has messages, because the server records the folder on the first prompt.
+/// Piece 10 step 6b: after the lock the composer card still renders, and
+/// its folder label names the session's folder.
 #[gpui_kit::test]
 async fn the_folder_comes_from_the_row_and_locks_with_the_first_message(
     cx: &mut TestAppContext,
 ) {
     let capture = probe();
     let cap = capture.clone();
+    let label_out: Rc<RefCell<Option<TextProbe>>> = Rc::new(RefCell::new(None));
+    let out = label_out.clone();
     let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
-        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+        cx.new(|cx| {
+            let view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            *out.borrow_mut() = Some(view.text_probe.clone());
+            view
+        })
     })
     .await;
 
@@ -1355,19 +1545,30 @@ async fn the_folder_comes_from_the_row_and_locks_with_the_first_message(
     });
     assert_eq!(items, 1, "the user message did not fold into the session");
 
-    // The locked control row still renders inside the window, above the
-    // composer.
+    // The locked composer card still renders inside the window, and its
+    // folder label now names the session's folder.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
     })
     .unwrap();
     let bounds = capture.borrow();
-    let control = bounds
-        .get("control-row")
-        .expect("control-row bounds after the first message");
-    let input = bounds.get("input-row").expect("input-row bounds");
+    let composer = bounds
+        .get("composer")
+        .cloned()
+        .expect("no composer bounds after the first message");
     assert!(
-        control.origin.y + control.size.height <= input.origin.y,
-        "the locked control row is not above the input row: {control:?} vs {input:?}"
+        composer.origin.x + composer.size.width <= px(WIDTH)
+            && composer.origin.y + composer.size.height <= px(HEIGHT),
+        "the locked composer card is outside the window: {composer:?}"
+    );
+    drop(bounds);
+    let labels = label_out
+        .borrow()
+        .clone()
+        .expect("the view was never built");
+    assert_eq!(
+        labels.borrow().get("folder-label").map(String::as_str),
+        Some("from-row"),
+        "the folder control did not show the session's folder after the lock"
     );
 }

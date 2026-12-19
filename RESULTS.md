@@ -2255,3 +2255,63 @@ change invalidating the prefix cache; prompt 3 hits it again (4352).
 The window is open for Juan's check: `app/target/release/dsh-app --cwd
 ~/dsh-rs`, PID in `scratch/app_pid_step6.txt`, stderr in
 `scratch/app_step6_stderr.txt`.
+
+## Piece 10 step 6b — composer card and new-session screen (2026-12-19)
+
+The empty session no longer shows a one-line hint: it shows one centred
+block inside the chat column — a 22 px `nn_ink` "What do you want to do?"
+and, 20 px below it, the composer card — at most 640 px wide, with 16 px
+margins when the column is narrower. The session with messages keeps the
+transcript and puts the same card at the bottom of the column, full width
+with the current side margins. Both placements are the same element tree
+and the same `TextareaState`, so draft, focus and cursor survive the move
+at the first message. The textarea starts at 2 rows and grows to 8
+(`.auto_grow(2, 8)`).
+
+The card is one composer: the kit textarea turns its own border,
+background and focus ring off (`.appearance(false)`), and the card carries
+the skin's surfaces — `nn_card()` background, 10 px rounding, a 1 px
+`nn_line()` edge and the same drop shadow (`0 8px 30px #00000066`). The
+edge turns `nn_cyan()` while the textarea has focus; the subscription now
+notifies on `InputEvent::Focus` and `InputEvent::Blur` so the edge follows
+focus both ways. The card's bottom row holds the folder and effort
+controls, a flexible spacer, and Send/Stop. The folder control always
+shows the folder name (also for the default folder — no "Choose folder…"
+placeholder); while the session has no messages it keeps the dropdown
+chevron and the directories-only picker click, and after the lock it is a
+plain label without chevron. The effort button shows the effort label
+alone ("High", not "Effort: High") with the kit's dropdown caret; the
+menu is unchanged (Low, High, xHigh).
+
+The footer loses the folder — the title bar and the composer card already
+show it. A session with messages shows status + elapsed · model; an empty
+session hides the footer while the status is idle (initialized, no error,
+nothing waiting) and shows only the status text while connecting, stopped
+or in error. The chat wash (`nn_chat_wash`) now draws in both states: the
+photo stays equally calm and does not jump at the first message (the step
+5 comment in theme.rs says so now).
+
+Layout tests: 52 passed in app/ (49 before). Four new:
+`empty_session_centers_the_composer_card` (card ≤ 640 px, centred in the
+column, inside the window, no footer when idle),
+`one_item_puts_the_composer_at_the_bottom` (card below the transcript,
+footer below the card),
+`a_600x400_window_keeps_composer_and_send_inside` (narrow window: card
+and Send fully inside), and
+`the_folder_label_shows_the_default_folder_name` (the folder control
+renders the default folder's name — read from a new paint-time text
+probe, since the bounds probes carry no text).
+`control_row_sits_above_the_composer` is removed with the old design;
+`chat_wash_follows_the_transcript` becomes
+`chat_wash_covers_the_column_in_both_states` (wash asserted in both
+frames); `assert_regions_inside_window` requires title-bar/composer/send
+and treats the footer as optional; `two_hundred_rows…` and the folder-lock
+test read the composer probe (the latter also the folder-label text
+probe).
+
+Tests: `cargo test` in app/ 52 passed, 0 failed (49 before); `cargo
+clippy --all-targets -- -D warnings` clean; `cargo build --release`
+green. Juan's live check green on 2026-12-19: window
+`app/target/release/dsh-app --cwd ~/dsh-rs` (stderr in
+`scratch/app_step6b_stderr.txt`, MESA fallback warnings only), exited
+cleanly on close.
