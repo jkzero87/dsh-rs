@@ -2174,3 +2174,16 @@ cp local-llm-lab/themes/neon-nocturno/assets/wallpaper.jpg \
 
 `brand.svg` is embedded in the binary (`app/assets/brand.svg`), so it needs
 no setup. Open the window with `app/target/release/dsh-app`.
+
+Juan's live check measured the chat text over the bright parts of the photo
+at 2.0:1 (muted) and 3.0:1 (body) against the 4.5:1 target. The fix is
+`nn_chat_wash` (#03090D at alpha 0x78): one absolute layer behind the whole
+chat column — messages, input box and footer included — above the wallpaper
+and the main veil, drawn only when the session on screen has at least one
+transcript item, so an empty transcript keeps the photo as bright as now.
+
+The sidebar fixes of c897a41 came from the same live check: the wash and the
+photo are both absolute now (the wash covers the photo instead of being
+clipped away at the window edge), the photo is window-sized and lifted by the
+title bar height so it lines up with the main wallpaper (the sidebar clips
+it), and `nn_dim_ink` lightened from #8CA7AD to #B4CACD.

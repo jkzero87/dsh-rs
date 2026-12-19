@@ -1743,7 +1743,38 @@ impl Render for ChatView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(conversation);
+            // Layout test: the chat-wash layer must equal this column's
+            // bounds.
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("chat-column".into(), bounds);
+                }
+            });
+        // Piece 10 step 5 fix (Juan 2026-12-19): over the bright parts of
+        // the wallpaper the chat text measured 2.0:1 (muted) and 3.0:1
+        // (body) against the 4.5:1 target. When the session on screen has
+        // at least one transcript item, one absolute layer of nn_chat_wash
+        // sits behind the whole column — messages, input box and footer
+        // included — above the wallpaper and the main veil. An empty
+        // transcript keeps the photo as bright as now.
+        if !self.active_items().is_empty() {
+            chat_column = chat_column.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(theme::nn_chat_wash())
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert("chat-wash".into(), bounds);
+                        }
+                    }),
+            );
+        }
+        let mut chat_column = chat_column.child(conversation);
         if let Some(notice) = notice {
             chat_column = chat_column.child(notice);
         }

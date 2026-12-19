@@ -87,6 +87,14 @@ pub fn nn_veil() -> Hsla {
     nn_hex(0x03090D, 0x66)
 }
 
+/// The wash behind the chat column when the transcript has items (Juan
+/// 2026-12-19): `#03090D` at alpha `0x78`. Over the bright parts of the
+/// wallpaper the chat text measured 2.0:1 (muted) and 3.0:1 (body) against
+/// the 4.5:1 target; the layer only draws with a non-empty transcript.
+pub fn nn_chat_wash() -> Hsla {
+    nn_hex(0x03090D, 0x78)
+}
+
 /// The wash over the sidebar's pre-blurred photo: `#040E14C7`.
 pub fn nn_sidebar_overlay() -> Hsla {
     nn_hex(0x040E14, 0xC7)

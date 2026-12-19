@@ -202,6 +202,70 @@ async fn wash_covers_sidebar_and_photo_lines_up_with_wallpaper(
     );
 }
 
+/// Piece 10 step 5 fix (Juan 2026-12-19): the chat column's wash layer
+/// exists only when the session on screen has at least one transcript item.
+/// With an empty transcript the layer must be absent (the photo stays as
+/// bright as now); with one item, its bounds must equal the chat column's.
+#[gpui_kit::test]
+async fn chat_wash_follows_the_transcript(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    // Frame 1: empty transcript — no wash.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    assert!(
+        !bounds.contains_key("chat-wash"),
+        "the wash drew over an empty transcript: {:?}",
+        bounds.get("chat-wash")
+    );
+    assert!(
+        bounds.contains_key("chat-column"),
+        "no bounds captured for `chat-column`; captured: {:?}",
+        bounds.keys().collect::<Vec<_>>()
+    );
+    drop(bounds);
+
+    // Frame 2: one item arrives — the wash covers exactly the chat column.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+            });
+            v.scroller.update(cx, |s, cx| s.append(1, cx));
+        });
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let bounds = capture.borrow();
+    let wash = bounds
+        .get("chat-wash")
+        .cloned()
+        .expect("no chat-wash bounds after the first item");
+    let column = bounds
+        .get("chat-column")
+        .cloned()
+        .expect("no chat-column bounds");
+    assert_eq!(
+        wash, column,
+        "the chat wash does not cover the chat column: wash {wash:?}, column {column:?}"
+    );
+}
+
 #[gpui_kit::test]
 async fn fifty_items_keep_controls_inside_the_window(cx: &mut TestAppContext) {
     let capture = probe();
