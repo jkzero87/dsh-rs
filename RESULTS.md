@@ -12,6 +12,7 @@
 | 3d dsh-guard judge_fast in the plugin (wasm-fast engine) | 0 verdict (outcome + rule) mismatches and 0 target diffs over 79,493 cases through decideRequest (js vs wasm-fast); plugin suite 59/59 under js, wasm-fast and wasm | cold first verdict 4.777 ms median; 60.679 us/decision e2e on 200 real requests; 20.811 us/decision on the 45276-case corpus; 73.7 MiB after load | cold 12.578 ms median (compile 1.388, instantiate 0.587); 114.882 us/decision e2e; 19.286 us/decision corpus; 78.3 MiB after load | KEEP JS (correctness 0/79,493 but worse than JS on the measured protocol: e2e +89%, cold +163%; beats the 3b engine on every metric; opt-in via DSH_AUTO_APPROVE_ENGINE=wasm-fast; 3e: warm-up measured — 5-cycle e2e-warm (min/median of 4) + --no-liftoff eager opt-in: steady state (cycle 5) 21.624 vs 37.332 us/decision but cold 51.714 vs 4.151 ms — KEEP JS confirmed) |
 | 4b real-use A/B (installed app) | same app, same call types, only the runner changes | bash p50 251 ms, grep p50 243 ms (JS runner) | bash p50 77 ms, grep p50 52 ms (dsh-runner) | Rust, in use (DSH_NATIVE_RUNNER); PR jkzero87/dsh-desktop-linux#31 |
 | E1 engine-prompt | 131/131 cases identical (102 segment outputs + 29 error texts, byte-identical incl. Python repr inside errors); live oracle re-diff: 0 mismatches, 0 drifts | Basalt's own code (the oracle): 0.16 s per 131-case run (median of 3), ~0.14 s of it interpreter + module import; ~0.15 ms marginal per case | 0.174 ms median per full 131-case render (1.3 us/case), min 0.156 ms | Rust (~100x faster per case than Basalt's Python encoder and no import cost for one-shot renders; text-only segments, deviations documented) |
+| E2 tokenizer | ids identical to the oracle everywhere: 130 real prompts 2,628,560/2,628,560; 20,000-line fuzz 1,895,054/1,895,054; token_bytes 248,320/248,320; GPU counts reproduced: req-E 58,494, req-S5 48,108 | the oracle (Basalt's tokenizer.py): cold 41.498 ms, warm 25.253 ms median (50 runs, req-E), peak 248,876 kB | cold 5.362 ms, warm 2.735 ms median (50 runs, req-E); vocabulary load 483.2 ms; peak 67,188 kB | Rust (7.7x faster cold, 9.2x faster warm, 3.7x less peak memory; two deviations documented: memo capped at 64 B/piece, token_bytes lenient off-alphabet) |
 
 Piece 2 measured 2026-12-17 on scratch/sessions-snapshot (864 files, 159438
 lines), 3 runs each, /usr/bin/time -v; wall times are medians of 3 (min within
@@ -2677,3 +2678,70 @@ Battery: `cargo test --release -p engine-prompt`: 7 passed, 3 ignored
 (oracle_diff, real_requests, real_request_speed — each passes with its
 env var set; real_requests: 130 lines, 33097 segments, 0 errors).
 `cargo clippy -p engine-prompt --all-targets`: clean.
+
+## E2 — Qwen4 tokenizer: crates/engine-tokenizer
+
+The tokenizer rewritten after Basalt's tools/tokenizer.py (MIT, Jesús Gulfo)
+and the qwen35 pre-tokenizer splitting rules of its pretok_qwen35.cpp, which
+come from llama.cpp (MIT, Kabir Potdar's unicode_regex_split_custom_qwen35).
+One dependency, serde_json; the NOTICE carries both license notices. The API:
+`Tokenizer::load(dir)` (refuses any "pre" other than "qwen4"), `encode` over
+(text, special) segment pairs, `token_bytes(id)`, `clear_memo`.
+
+Correctness, all against tools/token_oracle.py running Basalt's own code on
+the vocabulary extracted from the real model directory (scratch/e2/tok):
+
+| check | compared | result |
+| --- | --- | --- |
+| tiny vocabulary, self-written by the test (tests/tiny.rs) | 14 tests + 1 trie unit test | all pass |
+| real prompts (test b) | 130 lines, 2,628,560 tokens | identical |
+| fixed-seed fuzz (test c, gen_fuzz.py: code, Spanish, Chinese, Arabic, emoji, combining marks, every whitespace, \r\n runs, digits, control chars, literals) | 20,000 lines, 1,895,054 tokens | identical |
+| token_bytes for every id (test d) | 248,320 ids | identical |
+| GPU counts (test e) | req-E.json, req-S5.json | 58,494 and 48,108 exactly |
+
+Three differences were found and fixed in the crate, never in the expected
+data:
+
+1. `decode_cp` returns (code point, next index), but the literal trie and the
+   raw-byte build treated it as a length (`q += nlen`): literals never matched
+   and multi-byte tokens were truncated. The tiny test and a direct trie unit
+   test caught it (the walk jumped q=1 -> q=3 on ASCII).
+2. The byte-alphabet table included byte 0xAD in the printable range; GPT-2's
+   range is 0xA1..0xAC, so 0xAD (soft hyphen) must map to code point 0x143.
+   With 0xAD treated as printable it had no one-byte token and the fuzz hit
+   "BPE produced a token outside the vocabulary". Fixed to match Basalt's
+   bytes_to_unicode exactly.
+3. `push_cp_utf8` lacked the 4-byte branch, so the surrogate pair in a
+   vocabulary entry (<|\u{10000}|>) produced invalid UTF-8. The non-BMP tiny
+   test caught it.
+
+Two deviations from the oracle, both documented here and nowhere else:
+
+- The piece memo is capped at 64 bytes per piece (the task's bound); Python
+  caches every piece. Ids are identical either way (tests b and c pass with
+  the cap), and the cap bounds the memo's memory.
+- `token_bytes` for a non-special token whose text holds a character off the
+  byte alphabet: the oracle raises KeyError; the crate truncates at that
+  character and pushes the spelling bytes of the remaining tokens. The real
+  vocabulary never reaches it (test d: all 248,320 ids identical), and for
+  special tokens both return the literal UTF-8 of the token text.
+
+Speed on req-E.json, segments already built (563 segments, 206,459 bytes,
+58,494 tokens), release build, 50 runs, median ms; cold = a new memo in each
+run, warm = the same memo; loading the vocabulary is not counted:
+
+| | Rust | Python (the oracle) |
+| --- | --- | --- |
+| cold | 5.362 | 41.498 |
+| warm | 2.735 | 25.253 |
+| vocabulary load | 483.2 ms | not counted |
+| peak memory (VmHWM) | 67,188 kB | 248,876 kB |
+
+Rust is 7.7x faster cold and 9.2x faster warm, at 3.7x less peak memory. The
+Python side is scratch/e2/py_speed.py on the same segments the Rust test
+dumps; both sides encode one to one.
+
+Battery: `cargo test --release -p engine-tokenizer`: 15 passed (1 lib unit +
+14 tiny), 5 ignored — real_segments, fuzz_segments, token_bytes_all,
+real_counts, speed_req_e — each passing with its environment set (the commands
+are at the top of tests/real.rs and tests/speed.rs).

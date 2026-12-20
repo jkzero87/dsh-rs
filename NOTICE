@@ -10,4 +10,6 @@ node-addon-landlock-run is licensed under the BSD 3-Clause License, Copyright (c
 
 Basalt is licensed under the MIT License, Copyright (c) 2026 Jesús Gulfo. crates/engine-prompt is a port of Basalt's serve/frontend.py and serve/models/qwen4_encoding.py (the Qwen4 chat template and prompt-segment rendering) and keeps that license.
 
+Basalt's tools/tokenizer.py is licensed under the MIT License, Copyright (c) 2026 Jesús Gulfo. crates/engine-tokenizer is a rewrite of it (Qwen4's byte-alphabet BPE, the segment and literal handling, the piece memo) and keeps that license. Its pre-tokenizer splitting rules come from Basalt's src/program/tokenizer/pretok_qwen35.cpp, reworked from llama.cpp's src/unicode.cpp (unicode_regex_split_custom_qwen35, by Kabir Potdar); llama.cpp is MIT licensed, Copyright (c) 2023-2026 The ggml authors, and keeps that notice.
+
 Basalt's serve/models/qwen4_encoding.py is vendored from Qwen/Qwen4-35B-A3B's encoding_qwen4.py, Apache License 2.0, Copyright Qwen. crates/engine-prompt, which ports it, keeps that notice.
