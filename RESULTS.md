@@ -2745,3 +2745,45 @@ Battery: `cargo test --release -p engine-tokenizer`: 15 passed (1 lib unit +
 14 tiny), 5 ignored — real_segments, fuzz_segments, token_bytes_all,
 real_counts, speed_req_e — each passing with its environment set (the commands
 are at the top of tests/real.rs and tests/speed.rs).
+
+## E3a — Reply parser: crates/engine-reply
+
+The reply parser rewritten after Basalt 0.9.0's Qwen4 output parser
+(serve/models/qwen4.py, serve/output_parser.py, serve/tool_calls.py and
+serve/util/text.py; MIT, Jesús Gulfo). Dependencies: engine-tokenizer and
+serde_json (preserve_order). The API: `ReplyParser::new(tok, thinking,
+tools)` scans the vocabulary for the four control tags (`<think>`,
+`</think>`, `<tool_call>`, `</tool_call>`) and reads the tool schemas;
+`push(id)` takes one token id and returns the events it produced — reasoning,
+content and finished tool calls (name + arguments, decoded against the tool
+schema); `finish(capped)` ends the reply. The control tags are recognized by
+id, never by their text.
+
+Correctness, all against tools/reply_oracle.py running Basalt's own parser on
+the same ids:
+
+| check | compared | result |
+| --- | --- | --- |
+| probe tests, tiny vocabularies (tests/probes.rs) | 189 tests | all pass |
+| real replies (tests/real_replies.rs, ignored) | 223 replies, 187,550 tokens: every assistant message in the last step's msgs of the six engine-ab runs; merged reasoning, merged content and ordered tool calls (name + arguments) | identical |
+
+Speed on the 223 real replies (187,550 tokens), release build, 20 runs,
+median microseconds per token; parser construction and the vocabulary load
+(484.1 ms) are not counted:
+
+| | Rust (push + finish) | Python (the oracle: feed + finish) |
+| --- | --- | --- |
+| median | 1.242 µs/token | 3.096 µs/token |
+
+The Python side is scratch/e3/speed_py.py: the same parser and detokenizer
+tools/reply_oracle.py uses (Qwen4's parser with stream_tools and
+Detokenizer), on the same 223 replies. It emits 177,158 events against the
+Rust 144,487: Python also streams tool_start/tool_args, which E3a does not
+emit.
+
+Not done (E3c): streaming of tool arguments while they are written — the
+tool_start/tool_args events and Basalt's streaming parameter scan.
+
+Battery: `cargo test --release -p engine-reply`: 189 passed (probes), 2
+ignored — real_replies, speed_replies — each passing with its environment set
+(the commands are at the top of tests/real_replies.rs and tests/speed.rs).

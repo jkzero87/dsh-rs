@@ -3,8 +3,9 @@
 //! NOT run by default (`#[ignore]`). Run with:
 //!   cargo test --release -p engine-reply --test real_replies -- --ignored
 //!
-//! The replies are the LAST assistant message of each of the six engine-ab sessions
-//! (scratch/engine-ab/runs/{A-1,A-2,A-3,B-1,B-2,B-3}). Each was encoded with Basalt's own
+//! The replies are every assistant message in the last step's msgs of the six runs
+//! (scratch/engine-ab/runs/{A-1,A-2,A-3,B-1,B-2,B-3}): 223 replies, 187,550 tokens. Each was
+//! encoded with Basalt's own
 //! chat encoder (tools/prompt_oracle.py), cut to what follows its `<think>` up to (not
 //! incl.) `<|im_end|>`, and tokenised with Basalt's tokenizer (tools/token_oracle.py), so
 //! `scratch/e3/real.jsonl` holds {"ids", "tools", "thinking", "capped"} per reply and

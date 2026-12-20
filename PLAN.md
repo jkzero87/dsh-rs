@@ -74,7 +74,8 @@ Not copied: subagents and teams (0 uses), DeepSeek account and telemetry, chat c
 Base: Basalt at 4 bits, plus 16-token copy windows after qwen4_fast. See local-llm-lab notes/2026-12-20-engine-ab.md.
 - [x] E1 prompt segments
 - [x] E2 tokenizer
-- [ ] E3 reply parser (thinking, text, tool calls)
+- [x] E3a reply parser (thinking, text, tool calls)
+- [ ] E3c: stream tool arguments while they are written (tool_start / tool_args), identical to Basalt
 - [ ] E4 HTTP server in front of Basalt's engine process
 - [ ] E5 engine core
 
