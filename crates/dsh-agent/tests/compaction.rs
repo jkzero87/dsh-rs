@@ -1646,6 +1646,7 @@ fn prune_alone_lands_under_ninety_percent_without_a_summary() {
     let mut log = CountingLog {
         events: Vec::new(),
     };
+    let before = conversation.request().to_string();
     compactor
         .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
         .expect("the pruned conversation lands under 90% of the trigger");
@@ -1685,6 +1686,42 @@ fn prune_alone_lands_under_ninety_percent_without_a_summary() {
     assert!(
         !request.contains(CHECKPOINT_PREAMBLE),
         "no checkpoint was spliced"
+    );
+    // The opening is byte-identical: the same head plus the three opening
+    // messages start every request, pruned or not.
+    let opening = opening_prefix();
+    assert!(
+        request.starts_with(&opening),
+        "the opening survived byte-identical"
+    );
+    // The tail is byte-identical: from the second assistant message's text
+    // on, the request carries the same bytes as before the prune — only the
+    // pruned result's region differs.
+    let a2 = before
+        .find("working on 2")
+        .expect("A2 in the request before the prune");
+    assert!(
+        request.ends_with(&before[a2..]),
+        "the tail survived byte-identical"
+    );
+    // The pruned result keeps its tool_call_id: the request's JSON carries
+    // "call-1" on the message that holds the marker.
+    let value: Value = serde_json::from_str(request).expect("the request is valid JSON");
+    let messages = value["messages"]
+        .as_array()
+        .expect("the request carries a messages array");
+    let pruned = messages
+        .iter()
+        .find(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains(PRUNE_MARK))
+        })
+        .expect("the pruned result is in the request");
+    assert_eq!(
+        pruned["tool_call_id"],
+        json!("call-1"),
+        "the pruned result kept its tool_call_id"
     );
 }
 
@@ -1727,6 +1764,20 @@ fn prune_not_enough_falls_through_to_the_summary() {
     assert!(
         !request.contains(PRUNE_MARK),
         "the range was replaced by the checkpoint, not pruned"
+    );
+    // The summary request carries the conversation's exact bytes up to the
+    // end of the range: nothing was pruned or spliced before the summary, so
+    // the first result sits in it whole and the request keeps its cached
+    // prefix — the summary request is the previous request's bytes plus the
+    // instruction.
+    let summary_request = &summarizer.requests[0];
+    assert!(
+        summary_request.contains(&"x".repeat(43_000)),
+        "the summary saw the first result whole: nothing was pruned before it"
+    );
+    assert!(
+        !summary_request.contains(PRUNE_MARK),
+        "the summary request carries no prune marker"
     );
 }
 
