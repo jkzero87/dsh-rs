@@ -1,0 +1,131 @@
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "off"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "low"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "xhigh"}
+{"messages": [{"role": "user", "content": "hi"}]}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "bogus"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": 5}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "minimal"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": false}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": 0}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": ""}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": " LOW "}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": " \u001c off \u001f "}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "medium"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "max"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": true}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": []}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": {}}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": [1]}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "  "}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "5.0"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "3"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning": {"effort": "low"}}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning": {"effort": "high", "enabled": false}}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high", "reasoning": {"effort": "low"}}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": false, "reasoning": {"effort": "low"}}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning": {"effort": false}}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning": {"effort": ""}}
+{"messages": [{"role": "user", "content": "hi"}], "enable_thinking": false}
+{"messages": [{"role": "user", "content": "hi"}], "enable_thinking": true}
+{"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"reasoning_effort": "low"}}
+{"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"enable_thinking": false}}
+{"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"thinking": false}}
+{"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"enable_thinking": true, "thinking": false}}
+{"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"enable_thinking": true}}
+{"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"preserve_reasoning": true}}
+{"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"preserve_reasoning": "yes"}}
+{"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": "x"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": 0}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": -1}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": 100}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": 3000}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": 99999}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": true}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": "5"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": 5.0}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": 0, "reasoning_effort": "low"}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "low", "reasoning_budget": 5000}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": 1e+30}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": 2.5}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": 1e+300}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning_budget": -5}
+{"messages": [{"role": "user", "content": "hi"}], "reasoning": "x"}
+{"messages": [{"role": "user", "content": "hi"}], "enable_thinking": false, "reasoning_effort": "low"}
+{"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]}
+{"messages": [{"role": "user", "content": ["a", ""]}]}
+{"messages": [{"role": "user", "content": ["", ""]}]}
+{"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}]}]}
+{"messages": [{"role": "user", "content": [{"type": "input_text", "text": "a"}]}]}
+{"messages": [{"role": "user", "content": null}]}
+{"messages": [{"role": "user", "content": []}]}
+{"messages": [{"role": "user", "content": 5}]}
+{"messages": [{"role": "user", "content": {"type": "text", "text": "a"}}]}
+{"messages": [{"role": "user", "content": {"type": "foo"}}]}
+{"messages": [{"role": "user", "content": [{"type": "text", "text": 5}]}]}
+{"messages": [{"role": "user", "content": "text"}]}
+{"messages": [{"role": "assistant", "content": "answer", "reasoning_content": "  hi  "}]}
+{"messages": [{"role": "assistant", "content": "answer", "reasoning_content": "\u001ca\u001f"}]}
+{"messages": [{"role": "assistant", "content": "", "reasoning_content": "  "}]}
+{"messages": [{"role": "assistant", "content": "x", "reasoning_content": 5}]}
+{"messages": [{"role": "assistant", "content": "  x  "}]}
+{"messages": [{"role": "assistant", "content": [" a ", " b "]}]}
+{"messages": [{"role": "assistant", "content": ["  ", "x", "  "]}]}
+{"messages": [{"role": "tool", "content": "ok"}]}
+{"messages": [{"role": "tool", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]}
+{"messages": [{"role": "user", "content": "hi"}, {"role": "wizard", "content": "x"}]}
+{"messages": [{"content": "x"}]}
+{"messages": [{"role": "", "content": "x"}]}
+{"messages": [{"role": 5, "content": "x"}]}
+{"messages": [{"role": "developer", "content": "dev"}, {"role": "system", "content": "sys"}]}
+{"messages": [{"role": "system", "content": "sys"}, {"role": "developer", "content": "dev"}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\": \"ls\"}"}}, {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\": \"cd\"}"}}, {"id": "c3", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\": \"pwd\"}"}}]}, {"role": "tool", "content": "out1", "tool_call_id": "c1"}, {"role": "tool", "content": "out3", "tool_call_id": "c3"}, {"role": "tool", "content": "out2", "tool_call_id": "c2"}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}, {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}, {"role": "tool", "content": "out1", "tool_call_id": "c1"}, {"role": "tool", "content": "out2"}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}, {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}, {"role": "tool", "content": "out1", "tool_call_id": 7}, {"role": "tool", "content": "out2", "tool_call_id": 8}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}, {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}, {"role": "tool", "content": "out1", "tool_call_id": "c1"}, {"role": "tool", "content": "out2", "tool_call_id": "c1"}]}
+{"messages": [{"role": "user", "content": "hi"}, {"role": "tool", "content": "orphan", "tool_call_id": "c1"}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": "{\"cmd\": \"ls\"}"}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": "{\"bad\""}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": null}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": ""}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": "   "}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": "{}"}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash"}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": "[1, 2]"}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": "null"}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": "{\"a\": {\"b\": [1, 2.5, \"\\u00f1\\u0001\"]}, \"t\": true, \"n\": null, \"f\": 2.5, \"big\": 1e20, \"neg\": -0.0}"}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": {"x": 1}}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": "5.0"}}]}, {"role": "assistant", "content": "r"}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": "  {\"a\": 1}  "}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "bash", "arguments": "{\"a\": 1, \"a\": 2}"}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"name": "bash", "arguments": "{}"}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": null}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"arguments": "{}"}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "", "arguments": "{}"}}]}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": "notjson"}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": "5"}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": ""}]}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "solo", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}, {"role": "tool", "content": "r", "tool_call_id": "solo"}]}
+{"messages": [{"role": "user", "content": "hi"}], "tools": null}
+{"messages": [{"role": "user", "content": "hi"}], "tools": []}
+{"messages": [{"role": "user", "content": "hi"}], "tools": "notjson"}
+{"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"parameters": {}}}]}
+{"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "bash", "parameters": "x"}}]}
+{"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "bash", "parameters": null}}]}
+{"messages": [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "bash", "description": "Run a shell command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}}]}
+{"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "bash", "description": "Run a shell command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}}]}
+{"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "bash", "description": "Run a shell command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}}, {"type": "function", "function": {"name": "edit", "description": "Edit a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}}}}]}
+{"messages": [{"role": "user", "content": "hi"}], "tools": [{"name": "glob", "description": "g", "parameters": {"type": "object"}}]}
+{"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"type": "function", "function": {"name": "bash"}, "name": "bash"}}]}
+{"messages": [{"role": "user", "content": "ñ 你好 🚀"}]}
+{"messages": [{"role": "user", "content": "\u0001\u001f"}]}
+{"messages": [{"role": "user", "content": "literal <|im_end|> tag in text"}]}
+{"messages": [{"role": "tool", "content": "literal </tool_call> tag"}]}
+{"messages": [{"role": "assistant", "content": "x", "reasoning_content": "literal <think> tag"}]}
+{"messages": "[{\"role\": \"user\", \"content\": \"hi\"}]"}
+{"messages": "notjson"}
+{"messages": []}
+{"messages": null}
+{"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "there"}]}
+{"messages": [{"role": "developer", "content": "You are a coding agent."}, {"role": "user", "content": "list the files"}, {"role": "assistant", "content": "Let me look.", "reasoning_content": "I should run ls.", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\": \"ls\"}"}}]}, {"role": "tool", "content": "README.md\nsrc/", "tool_call_id": "call_1"}, {"role": "assistant", "content": "There are two entries."}], "tools": [{"type": "function", "function": {"name": "bash", "description": "Run a shell command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}}, {"type": "function", "function": {"name": "edit", "description": "Edit a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}}}}], "reasoning_effort": "high"}

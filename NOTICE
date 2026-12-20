@@ -7,3 +7,5 @@ DeepSeek Harness (dsh) is licensed under the MIT License, Copyright 2026 DeepSee
 OpenAI codex-rs contains apply-patch code licensed under the Apache License 2.0. Any Rust tool code derived from or rewritten after packages/fs/fs-patch keeps the Apache-2.0 notice.
 
 node-addon-landlock-run is licensed under the BSD 3-Clause License, Copyright (c) 2026 node-addon-landlock-run contributors. Any rewrite of landlock-run (native/system/packages/entry/src/main.c) keeps that notice.
+
+Basalt is licensed under the MIT License, Copyright (c) 2026 Jesús Gulfo. crates/engine-prompt is a port of Basalt's serve/frontend.py and serve/models/qwen4_encoding.py (the Qwen4 chat template and prompt-segment rendering) and keeps that license.

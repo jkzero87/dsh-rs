@@ -11,6 +11,7 @@
 | 3c dsh-guard judge_fast (Rust-shaped) | 0 mismatches over 79,493 cases vs JS and vs literal | 22,755 ns/decision (node, median of 3 interleaved rounds, loadavg ~8) | 7,958 ns/decision (median, 3 rounds), 19.8 allocs/decision, 1 thread | Rust core 2.9x faster than JS under the same load; zero-copy hot path wired (part 5); not wired into the plugin yet (boundary cost decides, see 3b) |
 | 3d dsh-guard judge_fast in the plugin (wasm-fast engine) | 0 verdict (outcome + rule) mismatches and 0 target diffs over 79,493 cases through decideRequest (js vs wasm-fast); plugin suite 59/59 under js, wasm-fast and wasm | cold first verdict 4.777 ms median; 60.679 us/decision e2e on 200 real requests; 20.811 us/decision on the 45276-case corpus; 73.7 MiB after load | cold 12.578 ms median (compile 1.388, instantiate 0.587); 114.882 us/decision e2e; 19.286 us/decision corpus; 78.3 MiB after load | KEEP JS (correctness 0/79,493 but worse than JS on the measured protocol: e2e +89%, cold +163%; beats the 3b engine on every metric; opt-in via DSH_AUTO_APPROVE_ENGINE=wasm-fast; 3e: warm-up measured — 5-cycle e2e-warm (min/median of 4) + --no-liftoff eager opt-in: steady state (cycle 5) 21.624 vs 37.332 us/decision but cold 51.714 vs 4.151 ms — KEEP JS confirmed) |
 | 4b real-use A/B (installed app) | same app, same call types, only the runner changes | bash p50 251 ms, grep p50 243 ms (JS runner) | bash p50 77 ms, grep p50 52 ms (dsh-runner) | Rust, in use (DSH_NATIVE_RUNNER); PR jkzero87/dsh-desktop-linux#31 |
+| E1 engine-prompt | 131/131 cases identical (102 segment outputs + 29 error texts, byte-identical incl. Python repr inside errors); live oracle re-diff: 0 mismatches, 0 drifts | Basalt's own code (the oracle): 0.16 s per 131-case run (median of 3), ~0.14 s of it interpreter + module import; ~0.15 ms marginal per case | 0.174 ms median per full 131-case render (1.3 us/case), min 0.156 ms | Rust (~100x faster per case than Basalt's Python encoder and no import cost for one-shot renders; text-only segments, deviations documented) |
 
 Piece 2 measured 2026-12-17 on scratch/sessions-snapshot (864 files, 159438
 lines), 3 runs each, /usr/bin/time -v; wall times are medians of 3 (min within
@@ -2606,3 +2607,50 @@ the scope-bus connection error, so the agent worked through read and glob.
 `cargo clippy --release --workspace --all-targets -- -D warnings`: clean.
 `cargo build --release`: clean. `tools/stress.sh dsh-agent serve 100`:
 100/100. App: 66 passed, clippy clean, release build clean.
+
+## Piece E1 — engine-prompt: Qwen4 prompt segments (2026-12-20)
+
+crates/engine-prompt turns an OpenAI-shaped request body into Qwen4 prompt
+segments (text + whether protocol delimiters in it are recognized control
+tokens), porting Basalt's serve/frontend.py (openai_to_messages, _text_of /
+_parts_of, effort_level, tool normalization) and serve/models/qwen4_encoding.py
+(the Qwen4 chat template and tool-call rendering). No server, no GPU, no
+network: JSON in, segments out. tools/prompt_oracle.py imports Basalt's own
+modules and runs the same corpus through them.
+
+Correctness: 131 cases (scratch/e1/make_cases.py; expected.jsonl is the oracle
+output) — 102 segment outputs and 29 error texts. All 131 identical: segment
+text and special flags byte-for-byte, error messages byte-for-byte including
+the Python repr inside them (str quoting, True/None, \x01 escapes).
+`PROMPT_ORACLE_BASALT=~/engines/basalt-0.9.0 cargo test -p engine-prompt
+--test oracle_diff -- --ignored` re-diffs the corpus against the live Basalt
+tree: 131 cases, 0 crate-vs-oracle mismatches, 0 oracle-vs-committed drifts.
+
+Coverage: system / user / assistant / tool roles; system, tool and developer
+messages; string, list and JSON-null content; text and input_text parts;
+tool_calls and function-calling shapes; tool choice (none / auto / specific /
+allowed_tools); reasoning_effort in every dialect (minimal, low, medium, high,
+max, none, digit keys); reasoning_budget (0 off, negative max, int and float
+tiers, huge floats, non-integer floats error); bool / int / str / float
+rejection of effort values; tool schema normalization (strict,
+additionalProperties, defaults); image / video / audio / document parts error
+by design.
+
+Deviations (also in lib.rs): image / video / audio / document parts error
+instead of being rendered, dropped or expanded (text-only renderer);
+stable_tool_order is skipped (same order renders identically, reordered set
+renders as sent); preserve_reasoning is validated like Basalt but never reaches
+the prompt; errors are message strings, the oracle prefixes "ValueError: ";
+Python str.isdigit() accepts Unicode digits, this crate treats only ASCII
+digits as numeric effort keys; serde_json rejects NaN/Infinity where Basalt's
+json module accepts them (not reachable from real request bodies).
+
+Timing: 131 cases x 20 rounds: median 0.174 ms per full corpus render
+(1.3 us/case), min 0.156 ms. Basalt's own code on the same machine: 0.16 s per
+131-case run (median of 3), ~0.14 s of that is interpreter + module import,
+leaving ~0.15 ms marginal per case — Rust is ~100x faster per case and pays no
+import cost for one-shot renders.
+
+Battery: `cargo test --release -p engine-prompt`: 7 passed, 1 ignored
+(oracle_diff, passes with PROMPT_ORACLE_BASALT set). `cargo clippy
+-p engine-prompt --all-targets`: clean.
