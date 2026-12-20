@@ -1,6 +1,14 @@
 //! Mirrors `serve/frontend.py`'s `openai_to_messages`: request body -> internal
 //! messages, unwrapped tool specs and the thinking effort. Error messages are
 //! the same strings Basalt's ValueError would carry.
+//!
+//! Everything the request body already holds (message contents, text parts,
+//! reasoning, ids and names) is carried as `Cow<'a, str>` / `&'a Value` with
+//! `'a` the lifetime of the body, so the encoder borrows it without copying.
+//! Only decoded values (a list or arguments sent as a JSON string) and the
+//! tool specs are owned.
+
+use std::borrow::Cow;
 
 use serde_json::Value;
 
@@ -8,54 +16,134 @@ use crate::pyfmt;
 
 // ---------------------------------------------------------------- roles
 
-pub enum Role {
+pub enum Role<'a> {
     System,
     User,
     Assistant,
     Tool,
     /// Any other string; the encoder rejects it (validate first, like Basalt).
-    Other(String),
+    Other(Cow<'a, str>),
 }
 
 // -------------------------------------------------------------- content
 
-pub enum Content {
+pub enum Content<'a> {
     /// One text blob (`_text_of` joining a one-part list, or a plain string).
-    Text(String),
+    Text(Cow<'a, str>),
     /// Several text parts (`TextParts`), rendered one data segment each.
-    Parts(Vec<String>),
+    Parts(Vec<Cow<'a, str>>),
 }
 
 // ----------------------------------------------------------- tool calls
 
-pub enum ArgVal {
-    /// A parsed or literal JSON value (rendered with py_json unless a string).
-    J(Value),
+pub enum ArgVal<'a> {
+    /// A value parsed from a JSON-string argument (built, owned).
+    Parsed(Value),
+    /// A value taken straight from the request body (never copied).
+    FromBody(&'a Value),
     /// A raw unparsable argument string (rendered verbatim).
-    R(String),
+    Raw(Cow<'a, str>),
 }
 
-pub enum Args {
+pub enum Args<'a> {
     Empty,
-    Pairs(Vec<(String, ArgVal)>),
+    Pairs(Vec<(Cow<'a, str>, ArgVal<'a>)>),
 }
 
-pub struct ToolCall {
+pub struct ToolCall<'a> {
     /// `c.get("id")`, kept only when a non-empty string (reordering key).
-    pub id: Option<String>,
-    pub name: String,
-    pub args: Args,
+    pub id: Option<Cow<'a, str>>,
+    pub name: Cow<'a, str>,
+    pub args: Args<'a>,
 }
 
 // ----------------------------------------------------------------- msg
 
-pub struct IntMsg {
-    pub role: Role,
-    pub content: Content,
-    pub reasoning: Option<String>,
-    pub tool_calls: Vec<ToolCall>,
+pub struct IntMsg<'a> {
+    pub role: Role<'a>,
+    pub content: Content<'a>,
+    pub reasoning: Option<Cow<'a, str>>,
+    pub tool_calls: Vec<ToolCall<'a>>,
     /// Tool messages: `tool_call_id`, kept only when a non-empty string.
-    pub call_id: Option<String>,
+    pub call_id: Option<Cow<'a, str>>,
+}
+
+// --------------------------------------------------------------- owning
+//
+// Messages whose text was borrowed from the request body stay borrowed. The
+// only messages that must be owned are the ones decoded from a list or
+// argument sent as a JSON string, where the parsed values outlive the body;
+// those are deep-owned here.
+
+impl Role<'_> {
+    fn own_deep(self) -> Role<'static> {
+        match self {
+            Role::System => Role::System,
+            Role::User => Role::User,
+            Role::Assistant => Role::Assistant,
+            Role::Tool => Role::Tool,
+            Role::Other(c) => Role::Other(Cow::Owned(c.into_owned())),
+        }
+    }
+}
+
+impl Content<'_> {
+    fn own_deep(self) -> Content<'static> {
+        match self {
+            Content::Text(c) => Content::Text(Cow::Owned(c.into_owned())),
+            Content::Parts(ps) => Content::Parts(
+                ps.into_iter()
+                    .map(|c| Cow::Owned(c.into_owned()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl ArgVal<'_> {
+    fn own_deep(self) -> ArgVal<'static> {
+        match self {
+            ArgVal::Parsed(v) => ArgVal::Parsed(v),
+            ArgVal::FromBody(v) => ArgVal::Parsed(v.clone()),
+            ArgVal::Raw(c) => ArgVal::Raw(Cow::Owned(c.into_owned())),
+        }
+    }
+}
+
+impl Args<'_> {
+    fn own_deep(self) -> Args<'static> {
+        match self {
+            Args::Empty => Args::Empty,
+            Args::Pairs(pairs) => Args::Pairs(
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (Cow::Owned(k.into_owned()), v.own_deep()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl ToolCall<'_> {
+    fn own_deep(self) -> ToolCall<'static> {
+        ToolCall {
+            id: self.id.map(|c| Cow::Owned(c.into_owned())),
+            name: Cow::Owned(self.name.into_owned()),
+            args: self.args.own_deep(),
+        }
+    }
+}
+
+impl IntMsg<'_> {
+    fn own_deep(self) -> IntMsg<'static> {
+        IntMsg {
+            role: self.role.own_deep(),
+            content: self.content.own_deep(),
+            reasoning: self.reasoning.map(|c| Cow::Owned(c.into_owned())),
+            tool_calls: self.tool_calls.into_iter().map(|tc| tc.own_deep()).collect(),
+            call_id: self.call_id.map(|c| Cow::Owned(c.into_owned())),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- tools
@@ -79,10 +167,11 @@ pub enum Effort {
 
 // ------------------------------------------------------------- convert
 
-/// (internal messages, tool specs or None, thinking effort).
-pub type Converted = (Vec<IntMsg>, Option<Vec<ToolSpec>>, Effort);
+/// (internal messages, tool specs or None, thinking effort). The messages
+/// borrow their text from the request body.
+pub type Converted<'a> = (Vec<IntMsg<'a>>, Option<Vec<ToolSpec>>, Effort);
 
-pub fn convert(body: &Value) -> Result<Converted, String> {
+pub fn convert<'a>(body: &'a Value) -> Result<Converted<'a>, String> {
     let msgs = convert_messages(body)?;
     let tools = convert_tools(body)?;
     let effort = thinking_effort(body)?;
@@ -91,97 +180,128 @@ pub fn convert(body: &Value) -> Result<Converted, String> {
 
 // ------------------------------------------------------------- messages
 
-fn convert_messages(body: &Value) -> Result<Vec<IntMsg>, String> {
+fn convert_messages<'a>(body: &'a Value) -> Result<Vec<IntMsg<'a>>, String> {
     let list = object_list(body.get("messages"), "messages")?;
-    let mut msgs: Vec<IntMsg> = Vec::with_capacity(list.len());
-    for m in &list {
-        let role_raw = m
-            .get("role")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or("each message must have a string role")?;
-        let role = match role_raw {
-            "developer" | "system" => Role::System,
-            "user" => Role::User,
-            "assistant" => Role::Assistant,
-            "tool" => Role::Tool,
-            other => Role::Other(other.to_string()),
-        };
-        let content = parts_of(m.get("content"))?;
-        let call_id = if matches!(role, Role::Tool) {
-            id_str(m.get("tool_call_id"))
-        } else {
-            None
-        };
-        let reasoning = match m.get("reasoning_content") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if s.is_empty() => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(_) => return Err("reasoning_content must be a string".to_string()),
-        };
-        let tool_calls = if pyfmt::py_truthy(m.get("tool_calls").unwrap_or(&Value::Null)) {
-            let tc_list = object_list(m.get("tool_calls"), "tool_calls")?;
-            let mut calls = Vec::with_capacity(tc_list.len());
-            for c in &tc_list {
-                let fn_ = c.get("function").unwrap_or(c);
-                if !fn_.is_object() {
-                    return Err(
-                        "tool_calls must be a list of objects (each with a \"function\" object)"
-                            .to_string(),
-                    );
-                }
-                let name = fn_
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("each tool call must have a string name")?;
-                let args = normalize_args(fn_.get("arguments"));
-                calls.push(ToolCall {
-                    id: id_str(c.get("id")),
-                    name: name.to_string(),
-                    args,
-                });
+    let mut msgs: Vec<IntMsg<'a>> = Vec::with_capacity(list.len());
+    match list {
+        MsgList::Borrowed(items) => {
+            for m in items {
+                msgs.push(convert_msg(m)?);
             }
-            calls
-        } else {
-            Vec::new()
-        };
-        msgs.push(IntMsg {
-            role,
-            content,
-            reasoning,
-            tool_calls,
-            call_id,
-        });
+        }
+        MsgList::Owned(items) => {
+            // A list sent as a JSON string is decoded here, so its messages
+            // are owned too.
+            for m in &items {
+                msgs.push(convert_msg(m)?.own_deep());
+            }
+        }
     }
     order_tool_results(&mut msgs);
     late_system_to_user(&mut msgs);
     Ok(msgs)
 }
 
+fn convert_msg<'a>(m: &'a Value) -> Result<IntMsg<'a>, String> {
+    let role_raw = m
+        .get("role")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("each message must have a string role")?;
+    let role = match role_raw {
+        "developer" | "system" => Role::System,
+        "user" => Role::User,
+        "assistant" => Role::Assistant,
+        "tool" => Role::Tool,
+        other => Role::Other(Cow::Borrowed(other)),
+    };
+    let content = parts_of(m.get("content"))?;
+    let call_id = if matches!(role, Role::Tool) {
+        id_str(m.get("tool_call_id"))
+    } else {
+        None
+    };
+    let reasoning: Option<Cow<'a, str>> = match m.get("reasoning_content") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::String(s)) => Some(Cow::Borrowed(s)),
+        Some(_) => return Err("reasoning_content must be a string".to_string()),
+    };
+    let tool_calls = if pyfmt::py_truthy(m.get("tool_calls").unwrap_or(&Value::Null)) {
+        let tc_list = object_list(m.get("tool_calls"), "tool_calls")?;
+        let mut calls: Vec<ToolCall<'a>> = Vec::with_capacity(tc_list.len());
+        match tc_list {
+            MsgList::Borrowed(items) => {
+                for c in items {
+                    calls.push(tool_call_of(c)?);
+                }
+            }
+            MsgList::Owned(items) => {
+                for c in &items {
+                    calls.push(tool_call_of(c)?.own_deep());
+                }
+            }
+        }
+        calls
+    } else {
+        Vec::new()
+    };
+    Ok(IntMsg {
+        role,
+        content,
+        reasoning,
+        tool_calls,
+        call_id,
+    })
+}
+
+fn tool_call_of<'a>(c: &'a Value) -> Result<ToolCall<'a>, String> {
+    let fn_ = c.get("function").unwrap_or(c);
+    if !fn_.is_object() {
+        return Err(
+            "tool_calls must be a list of objects (each with a \"function\" object)"
+                .to_string(),
+        );
+    }
+    let name = fn_
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("each tool call must have a string name")?;
+    let args = normalize_args(fn_.get("arguments"));
+    Ok(ToolCall {
+        id: id_str(c.get("id")),
+        name: Cow::Borrowed(name),
+        args,
+    })
+}
+
 /// `_parts_of` + `_text_of`: the one form of message content in every API.
 /// Media and document parts are outside this piece's text-only scope; Basalt
 /// renders them, this crate errors (documented deviation).
-fn parts_of(content: Option<&Value>) -> Result<Content, String> {
+fn parts_of<'a>(content: Option<&'a Value>) -> Result<Content<'a>, String> {
     let content = match content {
         // _parts_of: None (missing key or JSON null) -> _text_of(None) -> "".
-        None | Some(Value::Null) => return Ok(Content::Text(String::new())),
+        None | Some(Value::Null) => return Ok(Content::Text(Cow::Borrowed(""))),
         Some(c) => c,
     };
     match content {
         Value::Object(_) => {
-            let one = vec![content.clone()];
+            let one = [content];
             parts_from_list(&one)
         }
-        Value::String(s) => Ok(Content::Text((*s).to_string())),
-        Value::Array(a) => parts_from_list(a),
+        Value::String(s) => Ok(Content::Text(Cow::Borrowed(s))),
+        Value::Array(a) => {
+            let parts: Vec<&'a Value> = a.iter().collect();
+            parts_from_list(&parts)
+        }
         _ => Err("content must be a string, list, or object".to_string()),
     }
 }
 
-fn parts_from_list(list: &[Value]) -> Result<Content, String> {
+fn parts_from_list<'a>(parts: &[&'a Value]) -> Result<Content<'a>, String> {
     // has_document: Basalt expands document parts to text + page images.
-    for p in list {
+    for p in parts {
         if let Some(t) = p.get("type").and_then(Value::as_str) {
             if matches!(t, "document" | "file" | "input_file") {
                 return Err("document parts are not supported".to_string());
@@ -189,7 +309,7 @@ fn parts_from_list(list: &[Value]) -> Result<Content, String> {
         }
     }
     // _has_image: image and video parts become vision segments in Basalt.
-    for p in list {
+    for p in parts {
         if let Some(t) = p.get("type").and_then(Value::as_str) {
             if matches!(t, "image_url" | "input_image" | "image") {
                 return Err("image parts are not supported".to_string());
@@ -200,7 +320,7 @@ fn parts_from_list(list: &[Value]) -> Result<Content, String> {
         }
     }
     // Audio: Basalt drops audio parts silently; this crate refuses them.
-    for p in list {
+    for p in parts {
         if let Some(t) = p.get("type").and_then(Value::as_str) {
             if matches!(t, "audio" | "audio_url") {
                 return Err("audio parts are not supported".to_string());
@@ -208,8 +328,8 @@ fn parts_from_list(list: &[Value]) -> Result<Content, String> {
         }
     }
     // _text_of: text parts only; anything else is dropped.
-    let mut out: Vec<String> = Vec::new();
-    for p in list {
+    let mut out: Vec<Cow<'a, str>> = Vec::new();
+    for p in parts {
         if let Some(obj) = p.as_object() {
             let is_text = match obj.get("type") {
                 None | Some(Value::Null) => true,
@@ -217,8 +337,8 @@ fn parts_from_list(list: &[Value]) -> Result<Content, String> {
             };
             if is_text {
                 match obj.get("text") {
-                    None | Some(Value::Null) => out.push(String::new()),
-                    Some(Value::String(s)) => out.push(s.clone()),
+                    None | Some(Value::Null) => out.push(Cow::Borrowed("")),
+                    Some(Value::String(s)) => out.push(Cow::Borrowed(s)),
                     Some(_) => return Err("content text must be a string".to_string()),
                 }
             }
@@ -227,7 +347,11 @@ fn parts_from_list(list: &[Value]) -> Result<Content, String> {
     if out.len() > 1 {
         Ok(Content::Parts(out))
     } else {
-        Ok(Content::Text(out.join("")))
+        // _text_of joins the parts; a 0- or 1-part list joins to the empty
+        // string or to its only element, which needs no new allocation.
+        Ok(Content::Text(
+            out.into_iter().next().unwrap_or(Cow::Borrowed("")),
+        ))
     }
 }
 
@@ -235,7 +359,7 @@ fn parts_from_list(list: &[Value]) -> Result<Content, String> {
 /// arguments decoding: None/missing -> {}, a blank string -> {}, a JSON string
 /// -> parsed (dict kept as pairs, non-dict wrapped as {"arguments": ...},
 /// "null" -> {}), an unparsable string kept verbatim as {"arguments": raw}.
-fn normalize_args(args: Option<&Value>) -> Args {
+fn normalize_args<'a>(args: Option<&'a Value>) -> Args<'a> {
     match args {
         None => Args::Empty,
         Some(Value::Null) => Args::Empty,
@@ -247,23 +371,28 @@ fn normalize_args(args: Option<&Value>) -> Args {
                 match serde_json::from_str::<Value>(s) {
                     Ok(Value::Object(map)) => Args::Pairs(
                         map.into_iter()
-                            .map(|(k, v)| (k, ArgVal::J(v)))
+                            .map(|(k, v)| (Cow::Owned(k), ArgVal::Parsed(v)))
                             .collect(),
                     ),
                     Ok(Value::Null) => Args::Empty,
-                    Ok(other) => Args::Pairs(vec![("arguments".to_string(), ArgVal::J(other))]),
+                    Ok(other) => {
+                        Args::Pairs(vec![(Cow::Borrowed("arguments"), ArgVal::Parsed(other))])
+                    }
                     Err(_) => {
-                        Args::Pairs(vec![("arguments".to_string(), ArgVal::R(s.to_string()))])
+                        Args::Pairs(vec![(
+                            Cow::Borrowed("arguments"),
+                            ArgVal::Raw(Cow::Borrowed(s)),
+                        )])
                     }
                 }
             } else if let Some(obj) = v.as_object() {
                 Args::Pairs(
                     obj.iter()
-                        .map(|(k, val)| (k.clone(), ArgVal::J(val.clone())))
+                        .map(|(k, val)| (Cow::Borrowed(k.as_str()), ArgVal::FromBody(val)))
                         .collect(),
                 )
             } else {
-                Args::Pairs(vec![("arguments".to_string(), ArgVal::J(v.clone()))])
+                Args::Pairs(vec![(Cow::Borrowed("arguments"), ArgVal::FromBody(v))])
             }
         }
     }
@@ -271,9 +400,9 @@ fn normalize_args(args: Option<&Value>) -> Args {
 
 /// A tool-call / tool-result association id, usable for reordering only when a
 /// non-empty string (Basalt's `isinstance(cid, str) and cid`).
-fn id_str(v: Option<&Value>) -> Option<String> {
+fn id_str<'a>(v: Option<&'a Value>) -> Option<Cow<'a, str>> {
     match v {
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::String(s)) if !s.is_empty() => Some(Cow::Borrowed(s)),
         _ => None,
     }
 }
@@ -282,7 +411,7 @@ fn id_str(v: Option<&Value>) -> Option<String> {
 /// results to its assistant's call order. A complete run = same number of
 /// results as the preceding assistant's calls, every id a non-empty string,
 /// no duplicates on either side, identical id sets.
-fn order_tool_results(msgs: &mut Vec<IntMsg>) {
+fn order_tool_results(msgs: &mut Vec<IntMsg<'_>>) {
     use std::collections::{HashMap, HashSet};
     let mut i = 0;
     while i < msgs.len() {
@@ -294,12 +423,19 @@ fn order_tool_results(msgs: &mut Vec<IntMsg>) {
         while j < msgs.len() && matches!(msgs[j].role, Role::Tool) {
             j += 1;
         }
-        let calls: Vec<Option<String>> = if i > 0 && matches!(msgs[i - 1].role, Role::Assistant) {
-            msgs[i - 1].tool_calls.iter().map(|c| c.id.clone()).collect()
-        } else {
-            Vec::new()
-        };
-        let results: Vec<Option<String>> = msgs[i..j].iter().map(|m| m.call_id.clone()).collect();
+        // Cloned as Cows: borrowed ids copy nothing.
+        let calls: Vec<Option<Cow<'_, str>>> =
+            if i > 0 && matches!(msgs[i - 1].role, Role::Assistant) {
+                msgs[i - 1]
+                    .tool_calls
+                    .iter()
+                    .map(|c| c.id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let results: Vec<Option<Cow<'_, str>>> =
+            msgs[i..j].iter().map(|m| m.call_id.clone()).collect();
         if calls.len() == results.len()
             && !calls.is_empty()
             && calls.iter().all(|c| c.is_some())
@@ -316,7 +452,7 @@ fn order_tool_results(msgs: &mut Vec<IntMsg>) {
             {
                 let rank: HashMap<&str, usize> =
                     cs.iter().enumerate().map(|(n, c)| (*c, n)).collect();
-                let mut run: Vec<IntMsg> = msgs.drain(i..j).collect();
+                let mut run: Vec<IntMsg<'_>> = msgs.drain(i..j).collect();
                 run.sort_by(|a, b| {
                     let ka = rank[a.call_id.as_deref().unwrap()];
                     let kb = rank[b.call_id.as_deref().unwrap()];
@@ -330,7 +466,7 @@ fn order_tool_results(msgs: &mut Vec<IntMsg>) {
 }
 
 /// `_late_system_to_user`: the template allows system only first.
-fn late_system_to_user(msgs: &mut [IntMsg]) {
+fn late_system_to_user(msgs: &mut [IntMsg<'_>]) {
     for (i, m) in msgs.iter_mut().enumerate() {
         if i > 0 && matches!(m.role, Role::System) {
             m.role = Role::User;
@@ -360,7 +496,7 @@ fn convert_tools(body: &Value) -> Result<Option<Vec<ToolSpec>>, String> {
         }
     };
     let mut specs = Vec::with_capacity(list.len());
-    for (i, t) in list.iter().enumerate() {
+    for (i, t) in list.as_slice().iter().enumerate() {
         let fn_ = if t.get("type").and_then(Value::as_str) == Some("function") {
             t.get("function").unwrap_or(t)
         } else {
@@ -649,26 +785,54 @@ fn apply_effort(v: &Value, off: &mut bool, level: &mut Option<String>) -> Result
 
 // --------------------------------------------------------- object lists
 
+/// `_object_list` result: a list already in the body is borrowed; a list sent
+/// as a JSON string is decoded and owned (the decoded values outlive the body).
+enum MsgList<'a> {
+    Borrowed(&'a [Value]),
+    Owned(Vec<Value>),
+}
+
+impl MsgList<'_> {
+    fn len(&self) -> usize {
+        match self {
+            MsgList::Borrowed(b) => b.len(),
+            MsgList::Owned(o) => o.len(),
+        }
+    }
+
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            MsgList::Borrowed(b) => b,
+            MsgList::Owned(o) => o,
+        }
+    }
+}
+
 /// `_object_list`: a list of objects; a double-encoded JSON string is decoded;
-/// None is empty. Elements are cloned (the string case needs ownership; Basalt
-/// deep-copies messages in the encoder anyway).
-fn object_list(value: Option<&Value>, name: &str) -> Result<Vec<Value>, String> {
+/// None is empty. A list already in the body is borrowed, so messages keep
+/// borrowing their text; only a decoded string list is owned.
+fn object_list<'a>(value: Option<&'a Value>, name: &str) -> Result<MsgList<'a>, String> {
     // None (missing key or JSON null) is empty.
     let Some(value) = value.filter(|v| !v.is_null()) else {
-        return Ok(Vec::new());
+        return Ok(MsgList::Borrowed(&[]));
     };
-    let v: Value = if let Some(s) = value.as_str() {
-        serde_json::from_str::<Value>(s).map_err(|_| {
+    if let Some(s) = value.as_str() {
+        let parsed: Value = serde_json::from_str::<Value>(s).map_err(|_| {
             format!("{name} must be a list of objects (a string was sent that is not JSON)")
-        })?
-    } else {
-        value.clone()
-    };
-    let arr = v
+        })?;
+        let arr = parsed
+            .as_array()
+            .ok_or_else(|| format!("{name} must be a list of objects"))?;
+        if !arr.iter().all(Value::is_object) {
+            return Err(format!("{name} must be a list of objects"));
+        }
+        return Ok(MsgList::Owned(arr.clone()));
+    }
+    let arr = value
         .as_array()
         .ok_or_else(|| format!("{name} must be a list of objects"))?;
     if !arr.iter().all(Value::is_object) {
         return Err(format!("{name} must be a list of objects"));
     }
-    Ok(arr.clone())
+    Ok(MsgList::Borrowed(arr))
 }

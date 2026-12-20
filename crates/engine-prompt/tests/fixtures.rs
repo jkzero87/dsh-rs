@@ -81,10 +81,10 @@ fn every_case_matches_the_committed_oracle_output() {
             );
             for (k, (s, w)) in segs.iter().zip(&want).enumerate() {
                 assert_eq!(
-                    (&s.text, s.special),
-                    (&w.0, w.1),
+                    (&*s.text, s.special),
+                    (w.0.as_str(), w.1),
                     "case {i}: segment {k} differs\n  got:  {:?}\n  want: {:?}",
-                    (&s.text, s.special),
+                    (&*s.text, s.special),
                     w
                 );
             }

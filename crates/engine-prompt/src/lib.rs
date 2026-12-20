@@ -5,6 +5,12 @@
 //! segment is text plus `special` (protocol delimiters recognize control tokens;
 //! data segments cannot inject them).
 //!
+//! Segment text borrows from the request body (`Cow<'a, str>`): message
+//! contents, text parts, reasoning and the fixed protocol text are borrowed;
+//! only the tool schemas and the tool-call bodies are owned, because they are
+//! built. `tests/borrow.rs` checks that split on a request with every message
+//! kind.
+//!
 //! Verified against the Basalt oracle (`tools/prompt_oracle.py` runs Basalt's own
 //! `serve.frontend` + `Qwen4ChatEncoder`): `tests/fixtures` holds committed
 //! expectations, `tests/oracle_diff.rs` (ignored; needs `PROMPT_IN` and
@@ -29,17 +35,21 @@ mod encoder;
 mod frontend;
 mod pyfmt;
 
+use std::borrow::Cow;
+
 /// One rendered segment: `text` plus whether protocol delimiters in it are
 /// recognized as control tokens (`special`) or must stay plain data.
+/// `text` borrows from the request body unless it was built (a tool schema or
+/// a tool-call body).
 #[derive(Debug)]
-pub struct Segment {
-    pub text: String,
+pub struct Segment<'a> {
+    pub text: Cow<'a, str>,
     pub special: bool,
 }
 
 /// Render a chat completion request body into Qwen4 prompt segments.
 /// `Err` carries the same message Basalt's ValueError would carry.
-pub fn render(body: &serde_json::Value) -> Result<Vec<Segment>, String> {
+pub fn render(body: &serde_json::Value) -> Result<Vec<Segment<'_>>, String> {
     if !body.is_object() {
         return Err("request body must be an object".to_string());
     }

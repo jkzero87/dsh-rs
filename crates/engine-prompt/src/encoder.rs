@@ -1,47 +1,52 @@
 //! Mirrors `serve/models/qwen4_encoding.py`'s `Qwen4ChatEncoder`: internal
 //! messages + tools + effort -> ordered segments. Only the text and the
 //! `allow_special` flag matter for the oracle comparison.
+//!
+//! Segment text borrows from the request body: contents, text parts, reasoning
+//! and the fixed protocol text are borrowed (`Cow::Borrowed`); only the tool
+//! schemas and the tool-call bodies are owned, because they are built here.
+
+use std::borrow::Cow;
+
+use serde_json::Value;
 
 use crate::frontend::{Args, ArgVal, Content, Effort, IntMsg, Role, ToolCall, ToolSpec};
 use crate::pyfmt;
 use crate::Segment;
 
-fn sp(segs: &mut Vec<Segment>, text: &str) {
+fn sp<'a>(segs: &mut Vec<Segment<'a>>, text: &'a str) {
     if text.is_empty() {
         return;
     }
     segs.push(Segment {
-        text: text.to_string(),
+        text: Cow::Borrowed(text),
         special: true,
     });
 }
 
-fn dt(segs: &mut Vec<Segment>, text: &str) {
+fn dt<'a>(segs: &mut Vec<Segment<'a>>, text: Cow<'a, str>) {
     if text.is_empty() {
         return;
     }
-    segs.push(Segment {
-        text: text.to_string(),
-        special: false,
-    });
+    segs.push(Segment { text, special: false });
 }
 
-fn push_content(segs: &mut Vec<Segment>, content: &Content) {
+fn push_content<'a>(segs: &mut Vec<Segment<'a>>, content: &Content<'a>) {
     match content {
-        Content::Text(t) => dt(segs, t),
+        Content::Text(t) => dt(segs, t.clone()),
         Content::Parts(ps) => {
             for p in ps {
-                dt(segs, p);
+                dt(segs, p.clone());
             }
         }
     }
 }
 
-pub fn render(
+pub fn render<'a>(
     effort: Effort,
-    msgs: &[IntMsg],
+    msgs: &[IntMsg<'a>],
     tools: Option<&[ToolSpec]>,
-) -> Result<Vec<Segment>, String> {
+) -> Result<Vec<Segment<'a>>, String> {
     // normalize_messages: role validation (developer -> system already applied).
     for m in msgs {
         if let Role::Other(r) = &m.role {
@@ -66,11 +71,11 @@ pub fn render(
         .unwrap_or_default();
     render_system(
         &mut segs,
-        &Content::Text(instruction.to_string()),
+        &Content::Text(Cow::Borrowed(instruction)),
         if tools_norm.is_empty() {
             None
         } else {
-            Some(&tools_norm)
+            Some(tools_norm)
         },
     );
     for m in msgs {
@@ -100,9 +105,13 @@ pub fn render(
     Ok(segs)
 }
 
-fn render_system(segs: &mut Vec<Segment>, content: &Content, tools: Option<&[String]>) {
+fn render_system<'a>(
+    segs: &mut Vec<Segment<'a>>,
+    content: &Content<'a>,
+    tools: Option<Vec<String>>,
+) {
     sp(segs, "<|im_start|>system\n");
-    let content_segs: Vec<Segment> = {
+    let content_segs: Vec<Segment<'a>> = {
         let mut v = Vec::new();
         push_content(&mut v, content);
         v // only non-empty parts are pushed, so !is_empty() == any(text)
@@ -119,19 +128,19 @@ fn render_system(segs: &mut Vec<Segment>, content: &Content, tools: Option<&[Str
     sp(segs, "<|im_end|>\n");
 }
 
-fn render_assistant(segs: &mut Vec<Segment>, m: &IntMsg) {
+fn render_assistant<'a>(segs: &mut Vec<Segment<'a>>, m: &IntMsg<'a>) {
     sp(segs, "<|im_start|>assistant\n");
     // The content block is canonicalized at its outer data-text boundaries:
     // leading whitespace of the first non-empty segment, trailing whitespace of
     // the last. Special segments never appear here (data only), so the
     // allow_special break in Basalt's loops is unreachable.
-    let mut block: Vec<Segment> = Vec::new();
+    let mut block: Vec<Segment<'a>> = Vec::new();
     push_content(&mut block, &m.content);
     for s in &mut block {
         if s.text.is_empty() {
             continue;
         }
-        s.text = pyfmt::py_lstrip(&s.text).to_string();
+        trim_front(&mut s.text);
         if !s.text.is_empty() {
             break;
         }
@@ -140,7 +149,7 @@ fn render_assistant(segs: &mut Vec<Segment>, m: &IntMsg) {
         if s.text.is_empty() {
             continue;
         }
-        s.text = pyfmt::py_rstrip(&s.text).to_string();
+        trim_back(&mut s.text);
         if !s.text.is_empty() {
             break;
         }
@@ -148,11 +157,11 @@ fn render_assistant(segs: &mut Vec<Segment>, m: &IntMsg) {
     // Every historical assistant turn has exactly one tight think block; empty
     // reasoning is <think></think>. Reasoning outer whitespace is normalized.
     sp(segs, "<think>");
-    let reasoning = m
-        .reasoning
-        .as_deref()
-        .map(pyfmt::py_strip)
-        .unwrap_or("");
+    let reasoning: Cow<'a, str> = match m.reasoning.as_ref() {
+        Some(Cow::Borrowed(s)) => Cow::Borrowed(pyfmt::py_strip(s)),
+        Some(Cow::Owned(s)) => Cow::Owned(pyfmt::py_strip(s).to_string()),
+        None => Cow::Borrowed(""),
+    };
     dt(segs, reasoning);
     sp(segs, "</think>");
     // Emptied segments are kept in Basalt (cache flags) but carry no text; the
@@ -169,15 +178,41 @@ fn render_assistant(segs: &mut Vec<Segment>, m: &IntMsg) {
     sp(segs, "\n");
 }
 
-fn render_tool_call(segs: &mut Vec<Segment>, tc: &ToolCall) {
+/// Outer-whitespace trims that keep the borrow when the text comes from the
+/// request body: a trimmed `&str` is still a borrow of the same string.
+fn trim_front(text: &mut Cow<'_, str>) {
+    match text {
+        Cow::Borrowed(t) => {
+            let cur = *t;
+            *t = pyfmt::py_lstrip(cur);
+        }
+        Cow::Owned(t) => {
+            *t = pyfmt::py_lstrip(t).to_string();
+        }
+    }
+}
+
+fn trim_back(text: &mut Cow<'_, str>) {
+    match text {
+        Cow::Borrowed(t) => {
+            let cur = *t;
+            *t = pyfmt::py_rstrip(cur);
+        }
+        Cow::Owned(t) => {
+            *t = pyfmt::py_rstrip(t).to_string();
+        }
+    }
+}
+
+fn render_tool_call<'a>(segs: &mut Vec<Segment<'a>>, tc: &ToolCall<'a>) {
     // The whole body is one data segment so its token IDs are exactly those of
     // continuously tokenizing the rendered text.
     sp(segs, "<tool_call>\n");
-    dt(segs, &tool_call_body(tc));
+    dt(segs, Cow::Owned(tool_call_body(tc)));
     sp(segs, "</tool_call>");
 }
 
-fn tool_call_body(tc: &ToolCall) -> String {
+fn tool_call_body(tc: &ToolCall<'_>) -> String {
     let mut body = String::new();
     body.push_str("<function=");
     body.push_str(&tc.name);
@@ -188,11 +223,9 @@ fn tool_call_body(tc: &ToolCall) -> String {
             body.push_str(k);
             body.push_str(">\n");
             match v {
-                ArgVal::R(s) => body.push_str(s),
-                ArgVal::J(val) => match val.as_str() {
-                    Some(s) => body.push_str(s),
-                    None => body.push_str(&pyfmt::py_json(val)),
-                },
+                ArgVal::Raw(s) => body.push_str(s),
+                ArgVal::Parsed(val) => push_arg_value(val, &mut body),
+                ArgVal::FromBody(val) => push_arg_value(val, &mut body),
             }
             body.push_str("\n</parameter>\n");
         }
@@ -201,7 +234,14 @@ fn tool_call_body(tc: &ToolCall) -> String {
     body
 }
 
-fn render_tools_block(segs: &mut Vec<Segment>, tools: &[String]) {
+fn push_arg_value(val: &Value, body: &mut String) {
+    match val.as_str() {
+        Some(s) => body.push_str(s),
+        None => body.push_str(&pyfmt::py_json(val)),
+    }
+}
+
+fn render_tools_block<'a>(segs: &mut Vec<Segment<'a>>, tools: Vec<String>) {
     sp(
         segs,
         "# Tools\n\n\
@@ -210,7 +250,7 @@ You are provided with function signatures within <tools></tools> XML tags:\n\
 <tools>\n",
     );
     for schema in tools {
-        dt(segs, schema);
+        dt(segs, Cow::Owned(schema));
         sp(segs, "\n");
     }
     sp(
@@ -220,11 +260,13 @@ You are provided with function signatures within <tools></tools> XML tags:\n\
     sp(segs, "<tool_call>\n");
     dt(
         segs,
-        "<function={function-name}>\n\
+        Cow::Borrowed(
+            "<function={function-name}>\n\
 <parameter={parameter-name}>\n\
 {parameter-value}\n\
 </parameter>\n\
 </function>\n",
+        ),
     );
     sp(segs, "</tool_call>");
 }

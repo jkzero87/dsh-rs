@@ -35,7 +35,10 @@ fn segments_of(v: &Value) -> Vec<(String, bool)> {
         .unwrap_or_default()
 }
 
-fn same_output(got: Result<Vec<engine_prompt::Segment>, String>, exp: &Value) -> Result<(), String> {
+fn same_output(
+    got: Result<Vec<engine_prompt::Segment<'_>>, String>,
+    exp: &Value,
+) -> Result<(), String> {
     if let Some(err) = exp.get("error").and_then(Value::as_str) {
         let want = err.strip_prefix("ValueError: ").unwrap_or(err);
         return match got {
@@ -57,10 +60,10 @@ fn same_output(got: Result<Vec<engine_prompt::Segment>, String>, exp: &Value) ->
         ));
     }
     for (k, (s, w)) in segs.iter().zip(&want).enumerate() {
-        if (&s.text, s.special) != (&w.0, w.1) {
+        if (&*s.text, s.special) != (w.0.as_str(), w.1) {
             return Err(format!(
                 "segment {k} differs:\n  got:  {:?}\n  want: {:?}",
-                (&s.text, s.special),
+                (&*s.text, s.special),
                 w
             ));
         }

@@ -70,6 +70,14 @@ Useful, after those: questions with options; root terminal; images and attachmen
 Later: skills; plan mode; files and terminal beside the chat; scheduled tasks; time per step panel; worktree per agent.
 Not copied: subagents and teams (0 uses), DeepSeek account and telemetry, chat connectors, Windows and Mac, remote hosts, plugin market, MCP client (for now).
 
+## Own engine
+Base: Basalt at 4 bits, plus 16-token copy windows after qwen4_fast. See local-llm-lab notes/2026-12-20-engine-ab.md.
+- [x] E1 prompt segments
+- [ ] E2 tokenizer
+- [ ] E3 reply parser (thinking, text, tool calls)
+- [ ] E4 HTTP server in front of Basalt's engine process
+- [ ] E5 engine core
+
 ## Risks to watch
 
 - Tauri: OpenCode moved its desktop app back from Tauri to Electron; Tauri is only fast when the app's logic is in Rust. That is why piece 10 comes after piece 8.

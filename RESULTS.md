@@ -2651,6 +2651,29 @@ Timing: 131 cases x 20 rounds: median 0.174 ms per full corpus render
 leaving ~0.15 ms marginal per case — Rust is ~100x faster per case and pays no
 import cost for one-shot renders.
 
-Battery: `cargo test --release -p engine-prompt`: 7 passed, 1 ignored
-(oracle_diff, passes with PROMPT_ORACLE_BASALT set). `cargo clippy
--p engine-prompt --all-targets`: clean.
+Real data: scratch/e1/real.jsonl holds 130 request bodies — every prefix of
+"messages" in req-E/req-N/req-S5 that ends in a user or tool message, with the
+same tools and reasoning_effort. The real_requests test diffs the crate against
+the oracle on them: 130 lines, 33097 segments compared, 0 errors.
+
+Speed on one real body (req-E.json: 563 segments, 206459 bytes; 200 renders,
+release; Python times only the work after json.loads — openai_to_messages +
+encode, as the oracle runs them):
+
+| renderer | median ms |
+| --- | --- |
+| Python (Basalt's code) | 0.9949 |
+| Rust, copying segment text | 0.3241 |
+| Rust, segments borrow from the body | 0.1055 |
+
+Borrowing: segment text is `Cow<'a, str>` borrowed from the request body —
+message contents, text parts, reasoning (trimmed in place, still a borrow) and
+the fixed protocol text. Only the tool schemas and the tool-call bodies are
+owned, because they are built; frontend.rs carries the same lifetime, so
+nothing is copied on the way. 3.07x faster than copying, 9.43x faster than
+Basalt's Python on this body.
+
+Battery: `cargo test --release -p engine-prompt`: 7 passed, 3 ignored
+(oracle_diff, real_requests, real_request_speed — each passes with its
+env var set; real_requests: 130 lines, 33097 segments, 0 errors).
+`cargo clippy -p engine-prompt --all-targets`: clean.
