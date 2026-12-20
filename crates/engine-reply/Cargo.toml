@@ -1,0 +1,9 @@
+[package]
+name = "engine-reply"
+version = "0.1.0"
+edition = "2021"
+description = "Piece E3a: Qwen4's reply events in Rust, identical to Basalt 0.9.0's output parser."
+
+[dependencies]
+engine-tokenizer = { path = "../engine-tokenizer" }
+serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision"] }

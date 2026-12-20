@@ -190,6 +190,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-reply"
+version = "0.1.0"
+dependencies = [
+ "engine-tokenizer",
+ "serde_json",
+]
+
+[[package]]
 name = "engine-tokenizer"
 version = "0.1.0"
 dependencies = [
