@@ -53,13 +53,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dsh_protocol::{
     ApprovalAskedData, ApprovalDecidedData, AssistantMessageData, CompactionEndData,
-    CompactionStartData, CompactionSummaryData, Event, EventData, Extra, Record, SessionHeader,
-    SessionRecordType, Skeleton, StepEndData, StepStartData, ToolCallData, ToolResultData,
-    TurnEndData, TurnEndReason, TurnStartData, Usage, UserMessageData, to_line,
+    CompactionPruneData, CompactionStartData, CompactionSummaryData, Event, EventData, Extra,
+    Record, SessionHeader, SessionRecordType, Skeleton, StepEndData, StepStartData, ToolCallData,
+    ToolResultData, TurnEndData, TurnEndReason, TurnStartData, Usage, UserMessageData, to_line,
 };
 use serde_json::{Value, json};
 
-use crate::agent_loop::{ApprovalRecord, DecidedBy, SessionLog, TurnEnd};
+use crate::agent_loop::{ApprovalRecord, DecidedBy, RetryRecord, SessionLog, TurnEnd};
 use crate::ToolCall;
 use dsh_llm::{Block, Turn};
 
@@ -784,6 +784,71 @@ impl SessionLog for SessionWriter {
             "compaction/end",
             EventData::CompactionEnd(data),
             vec!["compactionId".into(), "turn".into(), "error".into()],
+        );
+    }
+
+    fn compaction_prune(
+        &mut self,
+        message_index: u64,
+        shadowed_token_count: u64,
+        head_chars: u64,
+        tail_chars: u64,
+    ) {
+        // Piece 9c: dsh's shadow-price event for one pruned tool result
+        // (compaction-tool-result-pruner's `compaction/prune`). dsh carries
+        // session seqs; dsh-rs carries the conversation's message indices,
+        // as `compaction/summary` does. `headChars`/`tailChars` are
+        // dsh-rs-only fields dsh readers ignore, so a resumed session
+        // rebuilds the pruned message byte-identically. The log keeps the
+        // full original `tool/result` — dsh replaces the event, dsh-rs does
+        // not (a documented divergence).
+        let mut extra = Extra::new();
+        extra.insert("headChars".to_string(), json!(head_chars));
+        extra.insert("tailChars".to_string(), json!(tail_chars));
+        let keys: Vec<String> = vec![
+            "shadowedRange".into(),
+            "shadowedSeqs".into(),
+            "shadowedTokenCount".into(),
+            "headChars".into(),
+            "tailChars".into(),
+        ];
+        let data = CompactionPruneData {
+            shadowed_range: json!({"start": message_index, "end": message_index}),
+            shadowed_seqs: json!([message_index]),
+            shadowed_token_count,
+            extra,
+            keys: keys.clone(),
+        };
+        self.event("compaction/prune", EventData::CompactionPrune(data), keys);
+    }
+
+    fn llm_retry(&mut self, turn: u64, step: u64, record: &RetryRecord) {
+        // Piece 9d: one `llm/retry` per failed model attempt the live model
+        // retried. dsh's llm-retry plugin writes the event before the wait;
+        // dsh-rs's model records the attempts and the loop writes them after
+        // the call, in the same order, the last attempt's failure included.
+        // `failure` carries the message; the other dsh fields (provider,
+        // policyKey, retryId, mode) have no dsh-rs source. Untyped: the
+        // replay ignores events it has no typed handler for.
+        let data = json!({
+            "turn": turn,
+            "step": step,
+            "retry": record.retry,
+            "maxRetries": record.max_retries,
+            "delayMs": record.delay_ms,
+            "failure": {"message": record.failure},
+        });
+        self.event(
+            "llm/retry",
+            EventData::Unknown(data),
+            vec![
+                "turn".into(),
+                "step".into(),
+                "retry".into(),
+                "maxRetries".into(),
+                "delayMs".into(),
+                "failure".into(),
+            ],
         );
     }
 

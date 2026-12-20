@@ -15,12 +15,12 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dsh_llm::Turn;
 
-use crate::agent_loop::{DeltaAttachment, Model, ToolOutcome, Tools};
-use crate::compaction::Summarizer;
+use crate::agent_loop::{DeltaAttachment, Model, RetryRecord, ToolOutcome, Tools};
+use crate::compaction::{self, Summarizer};
 use crate::conversation::Conversation;
 use crate::escalation;
 use crate::instructions;
@@ -35,6 +35,19 @@ pub const DEFAULT_MAX_STEPS: u32 = 50;
 /// The reasoning effort both entry points default to (initialize may
 /// override it for a serve session).
 pub const DEFAULT_EFFORT: &str = "low";
+
+/// Piece 9d: the default retry waits — 0.5, 1, 2, 4 and 8 seconds — so a
+/// failed model call gets five retries (six attempts) before the step ends
+/// with the last error.
+pub fn default_retry_delays() -> Vec<Duration> {
+    vec![
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(4),
+        Duration::from_secs(8),
+    ]
+}
 
 /// What one step cost: the model call and the tools it ran.
 #[derive(Default)]
@@ -79,6 +92,15 @@ pub struct LiveModel {
     /// tests, which do not stream: the call is then the piece 8 one,
     /// byte-for-byte unchanged.
     deltas: Option<DeltaAttachment>,
+    /// Piece 9d: the retry waits for failed model calls, in order — after
+    /// the Nth failed attempt the model waits this long before attempt N+1;
+    /// the last attempt failed ends the step without waiting. The schedule
+    /// `exec` uses; serve's turns carry one through
+    /// [`DeltaAttachment::retry_delays`].
+    retry_delays: Vec<Duration>,
+    /// Piece 9d: the retry records of the last [`Model::turn`] call, in
+    /// order; [`Model::take_retries`] drains them for the loop.
+    retries: Vec<RetryRecord>,
 }
 
 impl LiveModel {
@@ -108,7 +130,16 @@ impl LiveModel {
             totals,
             interrupted,
             deltas: None,
+            retry_delays: default_retry_delays(),
+            retries: Vec::new(),
         }
+    }
+
+    /// Piece 9d: replace the retry waits — the tests build short schedules
+    /// (a few milliseconds) so a retry does not stretch the test.
+    pub fn with_retry_delays(mut self, retry_delays: Vec<Duration>) -> Self {
+        self.retry_delays = retry_delays;
+        self
     }
 }
 
@@ -119,6 +150,11 @@ impl Model for LiveModel {
     /// the tests never do, so their calls stay the piece 8 ones.
     fn attach_deltas(&mut self, attachment: DeltaAttachment) {
         self.deltas = Some(attachment);
+    }
+
+    /// Piece 9d: drain the retry records of the last call.
+    fn take_retries(&mut self) -> Vec<RetryRecord> {
+        std::mem::take(&mut self.retries)
     }
 
     fn turn(&mut self, request: &str) -> Result<Turn, String> {
@@ -132,37 +168,116 @@ impl Model for LiveModel {
         }
         self.current += 1;
         *self.shared.borrow_mut() = StepState::default();
-        // Piece 10 step 1: with the stop state attached, the call is the live
-        // one — the session's interrupt flag closes the socket between reads
-        // when `session/interrupt` lands, and every parsed piece feeds the
-        // turn's channel. Without an attachment the call is the piece 8 one.
-        let (turn, stats) = match &self.deltas {
-            Some(attachment) => {
-                let channel = Rc::clone(&attachment.channel);
-                let hook: dsh_llm::DeltaHook = Box::new(move |kind, text| {
-                    channel.borrow_mut().piece(kind, text);
-                });
-                dsh_llm::client::call_live(
-                    request.as_bytes(),
-                    &self.base_url,
-                    &attachment.interrupted,
-                    hook,
-                )
-                .map_err(client_error)?
-            }
-            None => {
-                dsh_llm::client::call(request.as_bytes(), &self.base_url).map_err(client_error)?
-            }
+        // Piece 9d: the call, retried while the failure is retryable. The
+        // step counter and the step log above run once per step, not per
+        // attempt. The waits come from the turn's attachment when there is
+        // one (serve carries them from ServeConfig), else from the field.
+        // Piece 10 step 1: with the stop state attached, the call is the
+        // live one — the session's interrupt flag closes the socket between
+        // reads when `session/interrupt` lands, and every parsed piece feeds
+        // the turn's channel. Without an attachment the call is the piece 8
+        // one.
+        let delays: &Vec<Duration> = match &self.deltas {
+            Some(attachment) => &attachment.retry_delays,
+            None => &self.retry_delays,
         };
-        self.shared.borrow_mut().model_ms = stats.total_ms;
-        {
-            let mut t = self.totals.borrow_mut();
-            t.model_ms += stats.total_ms;
-            t.prompt_tokens += usage_field(&turn.usage, "inputTokens")
-                + usage_field(&turn.usage, "cacheReadTokens");
-            t.completion_tokens += usage_field(&turn.usage, "outputTokens");
+        let max_retries = delays.len() as u32;
+        let mut attempt = 0u32;
+        loop {
+            let result = match &self.deltas {
+                Some(attachment) => {
+                    let channel = Rc::clone(&attachment.channel);
+                    let hook: dsh_llm::DeltaHook = Box::new(move |kind, text| {
+                        channel.borrow_mut().piece(kind, text);
+                    });
+                    dsh_llm::client::call_live(
+                        request.as_bytes(),
+                        &self.base_url,
+                        &attachment.interrupted,
+                        hook,
+                    )
+                }
+                None => dsh_llm::client::call(request.as_bytes(), &self.base_url),
+            };
+            match result {
+                Ok((turn, stats)) => {
+                    self.shared.borrow_mut().model_ms = stats.total_ms;
+                    {
+                        let mut t = self.totals.borrow_mut();
+                        t.model_ms += stats.total_ms;
+                        t.prompt_tokens += usage_field(&turn.usage, "inputTokens")
+                            + usage_field(&turn.usage, "cacheReadTokens");
+                        t.completion_tokens += usage_field(&turn.usage, "outputTokens");
+                    }
+                    return Ok(turn);
+                }
+                Err(failure) => {
+                    let retryable = failure.retryable;
+                    let error = client_error(failure);
+                    // A length rejection is never retried here: the loop
+                    // handles that one (compaction, then one retry). Neither
+                    // is a failure the client marked unretryable.
+                    if !retryable || compaction::is_length_rejection(&error) {
+                        return Err(error);
+                    }
+                    // The last allowed attempt failed: record it (no wait
+                    // follows) and end the step with the error.
+                    if attempt >= max_retries {
+                        self.retries.push(RetryRecord {
+                            retry: attempt + 1,
+                            max_retries,
+                            delay_ms: 0,
+                            failure: error.clone(),
+                        });
+                        return Err(error);
+                    }
+                    let delay = delays[attempt as usize];
+                    self.retries.push(RetryRecord {
+                        retry: attempt + 1,
+                        max_retries,
+                        delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                        failure: error.clone(),
+                    });
+                    // Drop the failed attempt's partial text before the
+                    // retry, so the window shows the retry alone.
+                    if let Some(attachment) = &self.deltas {
+                        attachment.channel.borrow_mut().reset();
+                    }
+                    // Wait the delay; either stop flag — the session's or
+                    // stdin closed — ends the wait at once, with the last
+                    // error.
+                    if !self.wait_for_retry(delay) {
+                        return Err(error);
+                    }
+                    attempt += 1;
+                }
+            }
         }
-        Ok(turn)
+    }
+}
+
+impl LiveModel {
+    /// The wait before one retry (piece 9d): checks both stop flags — the
+    /// session's interrupt flag and stdin closed — at least every 100 ms,
+    /// and returns false at once when one of them is set.
+    fn wait_for_retry(&self, delay: Duration) -> bool {
+        let deadline = Instant::now() + delay;
+        loop {
+            if self.interrupted.load(Ordering::SeqCst) {
+                return false;
+            }
+            if let Some(attachment) = &self.deltas
+                && attachment.interrupted.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let until = std::cmp::min(now + Duration::from_millis(100), deadline);
+            std::thread::sleep(until - now);
+        }
     }
 }
 

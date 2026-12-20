@@ -68,6 +68,12 @@ const CONTEXT_WINDOW: u64 = 131_072;
 const DEFAULT_NEW_SESSION_EFFORT: &str = "high";
 const EFFORT_CHOICES: [(&str, &str); 3] = [("Low", "low"), ("High", "high"), ("xHigh", "xhigh")];
 
+/// Piece 10 step 7 (queue card): one row's height in pixels — py_1 around
+/// the taller of the row's text (text_sm) and the xsmall buttons (h_5).
+/// Measured: the layout test that fits six queued messages in a 600x400
+/// window reads a row's bounds and pins the card to three of these rows.
+const QUEUE_ROW_H: Pixels = px(30.5);
+
 /// The selector's label for an effort value; unknown values show as they
 /// are, so a session resumed with an effort outside the three stays legible.
 fn effort_label(effort: &str) -> String {
@@ -1904,14 +1910,17 @@ impl Render for ChatView {
             );
 
         // Piece 10 step 7: the queue card sits above the composer. Messages
-        // typed while the session runs wait here, in order, at most 3 rows
-        // showing; each row carries the queued text, a ghost "Send now" that
+        // typed while the session runs wait here, in order. Every row is
+        // drawn — the index given to send_now and drop_queued is the real
+        // queue index — but the card is at most three rows high and the rest
+        // scrolls inside it (the same overflow_y_scrollbar the sidebar rows
+        // use). Each row carries the queued text, a ghost "Send now" that
         // jumps it to the front and an "x" that drops it. The card carries
         // the composer's surfaces so the two read as one stack.
         let queue_slot: AnyElement = {
             let queue: Vec<String> = self
                 .active_chat()
-                .map(|chat| chat.queue.iter().take(3).cloned().collect())
+                .map(|chat| chat.queue.clone())
                 .unwrap_or_default();
             if queue.is_empty() {
                 div().into_any_element()
@@ -1931,10 +1940,18 @@ impl Render for ChatView {
                             probe.borrow_mut().insert("queue".into(), bounds);
                         }
                     });
+                // The rows live in a scroll region capped at three rows;
+                // more than three and the overflow scrolls inside the card.
+                let mut rows = div()
+                    .max_h(QUEUE_ROW_H * 3.)
+                    .overflow_y_scrollbar();
                 for (index, text) in queue.into_iter().enumerate() {
                     let weak_send = weak.clone();
                     let weak_drop = weak.clone();
-                    card = card.child(
+                    let text_probe = self.text_probe.clone();
+                    let row_text = first_line_preview(&text, 80);
+                    let row_text_probe = row_text.clone();
+                    rows = rows.child(
                         div()
                             .flex()
                             .flex_row()
@@ -1942,13 +1959,27 @@ impl Render for ChatView {
                             .gap_2()
                             .px_3()
                             .py_1()
+                            .on_prepaint({
+                                let probe = probe.clone();
+                                let text_probe = text_probe.clone();
+                                move |bounds, _, _| {
+                                    probe.borrow_mut().insert(
+                                        format!("queue-row-{index}"),
+                                        bounds,
+                                    );
+                                    text_probe.borrow_mut().insert(
+                                        format!("queue-row-{index}"),
+                                        row_text_probe.clone(),
+                                    );
+                                }
+                            })
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .text_sm()
                                     .text_color(tokens.colors.foreground)
-                                    .child(first_line_preview(&text, 80)),
+                                    .child(row_text.clone()),
                             )
                             .child(
                                 Button::new(format!("queue-send-now-{index}"))
@@ -1978,6 +2009,7 @@ impl Render for ChatView {
                             ),
                     );
                 }
+                card = card.child(rows);
                 card.into_any_element()
             }
         };

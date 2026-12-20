@@ -376,6 +376,8 @@ fn spawn_gated_server(
         Arc::new(AtomicBool::new(false)),
         sessions_root,
         dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        // Piece 9d: a scripted model never retries.
+        dsh_agent::live::default_retry_delays(),
     );
     (server, requests)
 }
@@ -581,6 +583,9 @@ fn spawn_server(script: Vec<Turn>, sessions_root: PathBuf) -> Server {
         interrupted,
         sessions_root,
         dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        // Piece 9d: a scripted model never retries, so the schedule is
+        // irrelevant here.
+        dsh_agent::live::default_retry_delays(),
     )
 }
 
@@ -589,6 +594,25 @@ fn spawn_server(script: Vec<Turn>, sessions_root: PathBuf) -> Server {
 /// worker's global stop flag is shared with every `LiveModel` the factory
 /// hands out, exactly as the binary wires it.
 fn spawn_server_live(base_url: String, sessions_root: PathBuf) -> Server {
+    spawn_server_live_with(
+        base_url,
+        sessions_root,
+        dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        // Piece 9d: the test schedule — five retries with millisecond waits,
+        // so a retry does not stretch the test.
+        vec![Duration::from_millis(5); 5],
+    )
+}
+
+/// Piece 9d: the same live server with the trigger and the retry schedule
+/// the test scripts — the retry tests wait out long schedules through an
+/// interrupt, the length-rejection test needs the default trigger.
+fn spawn_server_live_with(
+    base_url: String,
+    sessions_root: PathBuf,
+    compact_at: u64,
+    retry_delays: Vec<Duration>,
+) -> Server {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let interrupted = Arc::new(AtomicBool::new(false));
     let factory_interrupted = Arc::clone(&interrupted);
@@ -604,7 +628,8 @@ fn spawn_server_live(base_url: String, sessions_root: PathBuf) -> Server {
         Arc::clone(&requests),
         interrupted,
         sessions_root,
-        dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        compact_at,
+        retry_delays,
     )
 }
 
@@ -618,6 +643,7 @@ fn spawn_with_factory(
     interrupted: Arc<AtomicBool>,
     sessions_root: PathBuf,
     compact_at: u64,
+    retry_delays: Vec<Duration>,
 ) -> Server {
     pin_empty_instructions_home();
     let (client_end, server_in) = Chan::pair();
@@ -631,6 +657,7 @@ fn spawn_with_factory(
         model_factory,
         interrupted: Arc::clone(&interrupted),
         keep_user_messages: true,
+        retry_delays,
     };
 
     let serve_thread = thread::spawn(move || {
@@ -1489,9 +1516,21 @@ fn collect_until_idle(server: &Server, session: &str) -> Vec<Value> {
 /// One scripted model response: the SSE lines to write, then either close the
 /// connection (the call ends with EOF) or hold it open and watch for the
 /// client dropping it, so an interrupt can be seen closing the socket.
+#[derive(Clone)]
 struct SseScript {
     chunks: Vec<String>,
     hold: bool,
+}
+
+/// Piece 9d: one scripted connection behavior. `Sse` is the scripted
+/// response; `Drop` reads the request and closes without answering (the
+/// client sees the stream end before a status line — a retryable failure);
+/// `Status` answers with a non-200 code and a body the client excerpts.
+#[derive(Clone)]
+enum Behavior {
+    Sse(SseScript),
+    Drop,
+    Status { code: u16, reason: &'static str, body: String },
 }
 
 /// One `data: {...}` SSE line for a chat-completion chunk.
@@ -1540,23 +1579,30 @@ struct ModelServer {
 
 impl ModelServer {
     fn spawn(scripts: Vec<SseScript>) -> ModelServer {
+        ModelServer::spawn_behaviors(scripts.into_iter().map(Behavior::Sse).collect())
+    }
+
+    /// Piece 9d: the same server with per-connection failure behaviors, so
+    /// the retry tests can script drops and error statuses between good
+    /// responses.
+    fn spawn_behaviors(behaviors: Vec<Behavior>) -> ModelServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the model server");
         let port = listener.local_addr().expect("the port").port();
         let base_url = format!("http://127.0.0.1:{port}/v1");
-        let scripts = Arc::new(Mutex::new(VecDeque::from(scripts)));
+        let behaviors = Arc::new(Mutex::new(VecDeque::from(behaviors)));
         let connections = Arc::new(AtomicUsize::new(0));
         let client_dropped = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let shared = (
-            Arc::clone(&scripts),
+            Arc::clone(&behaviors),
             Arc::clone(&connections),
             Arc::clone(&client_dropped),
             Arc::clone(&shutdown),
             Arc::clone(&requests),
         );
         let thread = thread::spawn(move || {
-            let (scripts, connections, client_dropped, shutdown, requests) = shared;
+            let (behaviors, connections, client_dropped, shutdown, requests) = shared;
             // Nonblocking accept, so the shutdown flag ends the loop.
             listener
                 .set_nonblocking(true)
@@ -1568,14 +1614,14 @@ impl ModelServer {
                 match listener.accept() {
                     Ok((mut stream, _peer)) => {
                         connections.fetch_add(1, Ordering::SeqCst);
-                        let script = scripts
+                        let behavior = behaviors
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .pop_front();
-                        let Some(script) = script else { break };
+                        let Some(behavior) = behavior else { break };
                         serve_one(
                             &mut stream,
-                            script,
+                            behavior,
                             &client_dropped,
                             &shutdown,
                             &requests,
@@ -1624,52 +1670,73 @@ impl Drop for ModelServer {
     }
 }
 
-/// Serve one connection: read the request, write the scripted SSE, then
-/// either close (EOF ends the call) or hold and watch for the client's drop.
+/// Serve one connection by behavior: read the request and record it, then
+/// answer with the scripted SSE (close, or hold and watch for the client's
+/// drop), close without answering, or write a non-200 status and body.
 fn serve_one(
     stream: &mut TcpStream,
-    script: SseScript,
+    behavior: Behavior,
     client_dropped: &AtomicBool,
     shutdown: &AtomicBool,
     requests: &Arc<Mutex<Vec<String>>>,
 ) {
-    let body = read_request(stream);
+    let request = read_request(stream);
     requests
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .push(body);
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
-    if stream.write_all(head.as_bytes()).is_err() {
-        return;
-    }
-    for chunk in &script.chunks {
-        if stream.write_all(chunk.as_bytes()).is_err() {
-            return;
+        .push(request);
+    match behavior {
+        Behavior::Drop => {
+            // Piece 9d: close without answering. The client's read ends
+            // before a status line — the failure the retry schedule answers.
+            // Returning drops the stream: the connection closes.
         }
-        let _ = stream.flush();
-    }
-    if !script.hold {
-        // Returning closes the stream: the call ends with EOF.
-        return;
-    }
-    // Hold: keep the connection open until the client drops it (an interrupt)
-    // or the test ends. A read that returns 0 or errors is the client's close.
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut buf = [0u8; 1024];
-    while Instant::now() < deadline && !shutdown.load(Ordering::SeqCst) {
-        match stream.read(&mut buf) {
-            Ok(0) => {
-                client_dropped.store(true, Ordering::SeqCst);
-                break;
+        Behavior::Status { code, reason, body } => {
+            let head = format!(
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+        Behavior::Sse(script) => {
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
             }
-            Ok(_) => {}
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(_) => {
-                client_dropped.store(true, Ordering::SeqCst);
-                break;
+            for chunk in &script.chunks {
+                if stream.write_all(chunk.as_bytes()).is_err() {
+                    return;
+                }
+                let _ = stream.flush();
+            }
+            if !script.hold {
+                // Returning closes the stream: the call ends with EOF.
+                return;
+            }
+            // Hold: keep the connection open until the client drops it (an
+            // interrupt) or the test ends. A read that returns 0 or errors
+            // is the client's close.
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut buf = [0u8; 1024];
+            while Instant::now() < deadline && !shutdown.load(Ordering::SeqCst) {
+                match stream.read(&mut buf) {
+                    Ok(0) => {
+                        client_dropped.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(_) => {
+                        client_dropped.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -2297,6 +2364,8 @@ fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches()
         Arc::clone(&interrupted_a),
         root_a.clone(),
         compact_at,
+        // Piece 9d: the test schedule — millisecond waits.
+        vec![Duration::from_millis(5); 5],
     );
     initialize(&mut server_a, &dir, false);
     prompt(&server_a, 1, "s1", "first");
@@ -2363,6 +2432,8 @@ fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches()
         Arc::clone(&interrupted_c),
         root_c.clone(),
         compact_at,
+        // Piece 9d: the test schedule — millisecond waits.
+        vec![Duration::from_millis(5); 5],
     );
     initialize(&mut server_c, &dir, false);
     prompt(&server_c, 1, "s1", "first");
@@ -2408,6 +2479,8 @@ fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches()
         Arc::clone(&interrupted_b),
         root_a.clone(),
         compact_at,
+        // Piece 9d: the test schedule — millisecond waits.
+        vec![Duration::from_millis(5); 5],
     );
     initialize(&mut server_b, &dir, false);
     let frame = resume(&server_b, 1, &id_a);
@@ -4001,6 +4074,8 @@ fn answering_one_session_approval_unblocks_only_that_session() {
         Arc::new(AtomicBool::new(false)),
         dir.join("sessions"),
         dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        // Piece 9d: a scripted model never retries.
+        dsh_agent::live::default_retry_delays(),
     );
     initialize(&mut server, &dir, true);
 
@@ -4119,6 +4194,8 @@ fn closing_stdin_with_two_running_turns_ends_both_and_returns() {
         Arc::new(AtomicBool::new(false)),
         dir.join("sessions"),
         dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        // Piece 9d: a scripted model never retries.
+        dsh_agent::live::default_retry_delays(),
     );
     initialize(&mut server, &dir, true);
 
@@ -4189,4 +4266,681 @@ fn closing_stdin_with_two_running_turns_ends_both_and_returns() {
         "the queued prompt never reached a model call: {log:?}"
     );
     assert!(!target.exists(), "the rejected file was not created");
+}
+
+// ---------------------------------------------------------------------------
+// Piece 9d: the retry schedule — failures between good responses, over a
+// real socket. The scripted server fails a call (a dropped connection or an
+// error status); the live model retries on the schedule the turn carries,
+// the loop writes one `llm/retry` per retried attempt, and the window gets
+// a reset delta before every wait.
+// ---------------------------------------------------------------------------
+
+/// Every event of the one session log under `root`, in file order.
+fn session_log_events(root: &Path) -> Vec<Value> {
+    let log = find_session_log(root);
+    let contents = fs::read_to_string(&log).expect("the session log reads");
+    contents
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+/// The `llm/retry` events of the session log under `root`, in order.
+fn llm_retry_events(root: &Path) -> Vec<Value> {
+    session_log_events(root)
+        .into_iter()
+        .filter(|event| event["type"] == json!("llm/retry"))
+        .collect()
+}
+
+/// The `assistant/message` events of the session log under `root`.
+fn assistant_message_events(root: &Path) -> Vec<Value> {
+    session_log_events(root)
+        .into_iter()
+        .filter(|event| event["type"] == json!("assistant/message"))
+        .collect()
+}
+
+/// A good SSE response as a [`Behavior`].
+fn good_sse(text: &str) -> Behavior {
+    Behavior::Sse(SseScript {
+        chunks: vec![text_chunk(text), final_chunk("stop"), SSE_DONE.to_string()],
+        hold: false,
+    })
+}
+
+/// The `session.delta` frames carrying a reset among `frames`.
+fn reset_delta_frames(frames: &[Value]) -> Vec<&Value> {
+    frames
+        .iter()
+        .filter(|frame| {
+            frame["method"] == json!("session.delta")
+                && frame["params"]["kind"] == json!("reset")
+        })
+        .collect()
+}
+
+/// The reason kind of the turn's `turn/end` event among `frames`.
+fn turn_end_kind(frames: &[Value]) -> Value {
+    for frame in frames {
+        if frame["method"] == json!("session.event")
+            && frame["params"]["event"]["type"] == json!("turn/end")
+        {
+            return frame["params"]["event"]["data"]["reason"]["kind"].clone();
+        }
+    }
+    panic!("no turn/end event among the frames: {frames:#?}");
+}
+
+#[test]
+fn a_dropped_connection_then_a_good_reply_completes_the_turn_once() {
+    let dir = workspace("serve-retry-drop");
+    let sessions = dir.join("sessions");
+    let server = ModelServer::spawn_behaviors(vec![
+        Behavior::Drop,
+        good_sse("hello after retry"),
+    ]);
+    let mut client = spawn_server_live(server.base_url.clone(), sessions.clone());
+    initialize_with_deltas(&mut client, &dir, false, true);
+
+    prompt(&client, 1, "s1", "hello");
+    let frames = collect_until_idle(&client, "s1");
+
+    // The turn completed over the retry: the drop ended one call, the good
+    // reply ended the next.
+    assert_eq!(
+        turn_end_kind(&frames),
+        json!("completed"),
+        "the retried turn completed: {frames:#?}"
+    );
+    assert_eq!(
+        server.connection_count(),
+        2,
+        "two model calls: the drop and the good reply"
+    );
+
+    // The window saw the failed attempt's partial state dropped: one reset
+    // delta before the wait.
+    assert_eq!(
+        reset_delta_frames(&frames).len(),
+        1,
+        "one reset delta before the retry wait: {frames:#?}"
+    );
+
+    // The reply landed once, and the retried attempt is one `llm/retry`.
+    let replies = assistant_message_events(&sessions);
+    assert_eq!(replies.len(), 1, "the reply was logged once: {replies:#?}");
+    let contents = fs::read_to_string(find_session_log(&sessions)).expect("the log");
+    assert_eq!(
+        contents.matches("hello after retry").count(),
+        1,
+        "the reply text landed once: {contents}"
+    );
+    let retries = llm_retry_events(&sessions);
+    assert_eq!(retries.len(), 1, "one llm/retry for the dropped call: {retries:#?}");
+    assert_eq!(retries[0]["data"]["retry"], json!(1));
+    assert_eq!(retries[0]["data"]["maxRetries"], json!(5));
+    assert_eq!(retries[0]["data"]["delayMs"], json!(5));
+    assert!(
+        retries[0]["data"]["failure"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()),
+        "the retry event names the failure: {retries:#?}"
+    );
+
+    client.close_stdin();
+    client.join();
+}
+
+#[test]
+fn two_transient_statuses_then_a_good_reply_retry_twice() {
+    let dir = workspace("serve-retry-503");
+    let sessions = dir.join("sessions");
+    let server = ModelServer::spawn_behaviors(vec![
+        Behavior::Status {
+            code: 503,
+            reason: "Service Unavailable",
+            body: "upstream busy".to_string(),
+        },
+        Behavior::Status {
+            code: 503,
+            reason: "Service Unavailable",
+            body: "upstream busy again".to_string(),
+        },
+        good_sse("third time"),
+    ]);
+    let mut client = spawn_server_live(server.base_url.clone(), sessions.clone());
+    initialize_with_deltas(&mut client, &dir, false, true);
+
+    prompt(&client, 1, "s1", "hello");
+    let frames = collect_until_idle(&client, "s1");
+
+    assert_eq!(
+        turn_end_kind(&frames),
+        json!("completed"),
+        "the twice-retried turn completed: {frames:#?}"
+    );
+    assert_eq!(server.connection_count(), 3, "three model calls");
+    assert_eq!(
+        reset_delta_frames(&frames).len(),
+        2,
+        "a reset delta before each of the two waits: {frames:#?}"
+    );
+    assert_eq!(assistant_message_events(&sessions).len(), 1);
+
+    let retries = llm_retry_events(&sessions);
+    assert_eq!(retries.len(), 2, "two llm/retry events: {retries:#?}");
+    assert_eq!(retries[0]["data"]["retry"], json!(1));
+    assert_eq!(retries[1]["data"]["retry"], json!(2));
+    assert_eq!(retries[0]["data"]["delayMs"], json!(5));
+    assert_eq!(retries[1]["data"]["delayMs"], json!(5));
+    assert!(
+        retries[1]["data"]["failure"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("503")),
+        "the status line names the failure: {retries:#?}"
+    );
+
+    client.close_stdin();
+    client.join();
+}
+
+#[test]
+fn a_bad_request_status_ends_the_turn_without_retrying() {
+    let dir = workspace("serve-retry-400");
+    let sessions = dir.join("sessions");
+    // A 400 is not on the transient list: the turn ends with the server's
+    // error, no retry, no reset.
+    let server = ModelServer::spawn_behaviors(vec![Behavior::Status {
+        code: 400,
+        reason: "Bad Request",
+        body: "invalid model".to_string(),
+    }]);
+    let mut client = spawn_server_live(server.base_url.clone(), sessions.clone());
+    initialize_with_deltas(&mut client, &dir, false, true);
+
+    prompt(&client, 1, "s1", "hello");
+    let frames = collect_until_idle(&client, "s1");
+
+    assert_eq!(
+        turn_end_kind(&frames),
+        json!("error"),
+        "the turn ended with the error: {frames:#?}"
+    );
+    assert_eq!(
+        server.connection_count(),
+        1,
+        "the non-retryable status was called once"
+    );
+    assert!(
+        reset_delta_frames(&frames).is_empty(),
+        "no reset delta: the call never entered a retry wait: {frames:#?}"
+    );
+    assert!(
+        llm_retry_events(&sessions).is_empty(),
+        "no llm/retry for a non-retryable status"
+    );
+    // The error the turn ended with names the server's status and body.
+    let error = frames
+        .iter()
+        .find_map(|frame| {
+            (frame["method"] == json!("session.event")
+                && frame["params"]["event"]["type"] == json!("turn/end"))
+                .then(|| {
+                    frame["params"]["event"]["data"]["reason"]["error"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string()
+                })
+        })
+        .expect("the turn/end error");
+    assert!(
+        error.contains("400") && error.contains("invalid model"),
+        "the error names the status and the body: {error}"
+    );
+
+    client.close_stdin();
+    client.join();
+}
+
+#[test]
+fn a_length_rejection_ends_the_turn_without_a_model_retry() {
+    let dir = workspace("serve-retry-length");
+    let sessions = dir.join("sessions");
+    // The first turn completes; the second is rejected for length. The loop
+    // owns that one: it compacts instead of retrying the model. The
+    // conversation is small, so compaction finds no range to shrink — the
+    // turn ends with the length error, one model call per prompt, and no
+    // `llm/retry` (the live model never retried it).
+    let server = ModelServer::spawn_behaviors(vec![
+        good_sse("first done"),
+        Behavior::Status {
+            code: 400,
+            reason: "Bad Request",
+            body: "request exceeds the context window: prompt (300000 tokens) leaves no room to answer".to_string(),
+        },
+    ]);
+    let mut client = spawn_server_live(server.base_url.clone(), sessions.clone());
+    initialize_with_deltas(&mut client, &dir, false, true);
+
+    prompt(&client, 1, "s1", "first");
+    let frames = collect_until_idle(&client, "s1");
+    assert_eq!(turn_end_kind(&frames), json!("completed"));
+
+    prompt(&client, 2, "s1", "second");
+    let frames = collect_until_idle(&client, "s1");
+    assert_eq!(
+        turn_end_kind(&frames),
+        json!("error"),
+        "the length rejection ended the turn: {frames:#?}"
+    );
+    assert_eq!(
+        server.connection_count(),
+        2,
+        "one model call per prompt; no model retry and no summary call"
+    );
+    assert!(
+        llm_retry_events(&sessions).is_empty(),
+        "the length rejection is not a model retry"
+    );
+    // The loop's rejection path resets the window before compacting.
+    assert!(
+        !reset_delta_frames(&frames).is_empty(),
+        "the rejection path reset the window: {frames:#?}"
+    );
+    let error = frames
+        .iter()
+        .find_map(|frame| {
+            (frame["method"] == json!("session.event")
+                && frame["params"]["event"]["type"] == json!("turn/end"))
+                .then(|| {
+                    frame["params"]["event"]["data"]["reason"]["error"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string()
+                })
+        })
+        .expect("the turn/end error");
+    assert!(
+        error.contains("rejected the request for length"),
+        "the error names the length rejection: {error}"
+    );
+
+    client.close_stdin();
+    client.join();
+}
+
+#[test]
+fn six_dropped_connections_end_the_turn_in_error_after_six_calls() {
+    let dir = workspace("serve-retry-exhausted");
+    let sessions = dir.join("sessions");
+    // Five retries with millisecond waits, then the sixth call ends the
+    // step: six connections, six `llm/retry` events, the last with no wait.
+    let server = ModelServer::spawn_behaviors(vec![Behavior::Drop; 6]);
+    let mut client = spawn_server_live(server.base_url.clone(), sessions.clone());
+    initialize_with_deltas(&mut client, &dir, false, true);
+
+    prompt(&client, 1, "s1", "hello");
+    let frames = collect_until_idle(&client, "s1");
+
+    assert_eq!(
+        turn_end_kind(&frames),
+        json!("error"),
+        "the exhausted schedule ended the turn: {frames:#?}"
+    );
+    assert_eq!(
+        server.connection_count(),
+        6,
+        "six calls: the five retries and the last attempt"
+    );
+    let retries = llm_retry_events(&sessions);
+    assert_eq!(retries.len(), 6, "one llm/retry per failed attempt: {retries:#?}");
+    for (index, retry) in retries.iter().enumerate() {
+        assert_eq!(retry["data"]["retry"], json!(index as u64 + 1));
+        assert_eq!(retry["data"]["maxRetries"], json!(5));
+    }
+    assert!(
+        retries[..5].iter().all(|r| r["data"]["delayMs"] == json!(5)),
+        "the five waits came from the schedule: {retries:#?}"
+    );
+    assert_eq!(
+        retries[5]["data"]["delayMs"],
+        json!(0),
+        "the last attempt's failure records no wait"
+    );
+    assert_eq!(
+        reset_delta_frames(&frames).len(),
+        5,
+        "a reset delta before each of the five waits"
+    );
+
+    client.close_stdin();
+    client.join();
+}
+
+#[test]
+fn an_interrupt_during_a_long_retry_wait_ends_the_turn_quickly() {
+    let dir = workspace("serve-retry-interrupt");
+    let sessions = dir.join("sessions");
+    // The schedule's first wait is a minute long. The interrupt lands inside
+    // the wait: the turn ends as aborted within the poll interval, not after
+    // the minute — and the failed attempt is still one `llm/retry`.
+    let server = ModelServer::spawn_behaviors(vec![Behavior::Drop; 6]);
+    let mut client = spawn_server_live_with(
+        server.base_url.clone(),
+        sessions.clone(),
+        dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        vec![Duration::from_secs(60); 5],
+    );
+    initialize_with_deltas(&mut client, &dir, false, true);
+
+    prompt(&client, 1, "s1", "hello");
+    // Wait for the reset delta: it proves the first call failed, the attempt
+    // was recorded, and the long wait began.
+    let mut saw_reset = false;
+    while !saw_reset {
+        let frame = client.recv();
+        saw_reset = frame["method"] == json!("session.delta")
+            && frame["params"]["kind"] == json!("reset");
+    }
+    assert!(
+        server.connection_count() >= 1,
+        "the first call reached the server"
+    );
+
+    let interrupted_at = Instant::now();
+    client.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/interrupt",
+        "params": {"sessionId": "s1"},
+    }));
+    let frames = collect_until_idle(&client, "s1");
+    let waited = interrupted_at.elapsed();
+
+    assert_eq!(
+        turn_end_kind(&frames),
+        json!("aborted"),
+        "the interrupt ended the waiting turn: {frames:#?}"
+    );
+    assert!(
+        waited < Duration::from_secs(1),
+        "the turn ended within the poll interval, not after the 60 s wait: {waited:?}"
+    );
+    assert_eq!(
+        server.connection_count(),
+        1,
+        "the interrupt ended the wait; no second call"
+    );
+    let retries = llm_retry_events(&sessions);
+    assert_eq!(retries.len(), 1, "the failed attempt is recorded: {retries:#?}");
+    assert_eq!(retries[0]["data"]["delayMs"], json!(60_000));
+
+    client.close_stdin();
+    client.join();
+}
+
+// ---------------------------------------------------------------------------
+// Piece 9c: resume after a prune — the second prompt's pre-check prunes the
+// first prompt's big read result instead of summarizing (the pruned
+// conversation lands under 90% of the trigger on its own). A's log carries
+// the `compaction/prune` event; B resumes that log and runs a fourth prompt;
+// its request must equal C's fourth request — the replay rebuilt the pruned
+// result exactly.
+//
+// The script: prompt 1 reads two big files (24 lines of 1800 chars each —
+// over the 8192-char prune threshold, under the read tool's caps) and
+// answers. Prompt 2's first call reads a small file with the usage that
+// prices the next call above the trigger; its second call is the pruned one:
+// the plan prunes the first big result, the savings land the estimate under
+// 90% of the trigger, and no summary is asked for. Prompt 3 is cheap.
+// ---------------------------------------------------------------------------
+
+// The marker as it lands in a request: the conversation text is JSON, and
+// the marker's newlines are escaped there, so the search string is the
+// bracketed core.
+const PRUNE_MARK: &str = "[... tool result middle pruned ...]";
+
+#[test]
+fn resume_after_pruning_replays_the_pruned_results_and_the_next_request_matches() {
+    let dir = workspace("serve-resume-prune");
+    // The big files: 24 lines of 1800 chars. One read result carries them
+    // all (~43k chars, over the threshold, under the read tool's 2000-char
+    // per-line and 51200-byte caps).
+    let big_line = "x".repeat(1800);
+    let big = format!(
+        "{}\n",
+        std::iter::repeat_n(big_line.as_str(), 24)
+            .collect::<Vec<&str>>()
+            .join("\n")
+    );
+    fs::write(dir.join("big1.txt"), &big).expect("big1.txt");
+    fs::write(dir.join("big2.txt"), &big).expect("big2.txt");
+    fs::write(dir.join("small.txt"), "small file\n").expect("small.txt");
+    let root_a = dir.join("sessions");
+    let root_c = dir.join("sessions-c");
+    let compact_at = 2400u64;
+
+    let small = json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15});
+    let priced = json!({"inputTokens": 3000, "outputTokens": 5, "totalTokens": 3005});
+    let prune_script = || vec![
+        read_big_turn("big1.txt", "call-read-1", small.clone()),
+        read_big_turn("big2.txt", "call-read-2", small.clone()),
+        usage_turn(vec![Block::Text("both read".to_string())], small.clone(), "stop"),
+        read_big_turn("small.txt", "call-read-3", priced.clone()),
+        usage_turn(vec![Block::Text("second done".to_string())], small.clone(), "stop"),
+        usage_turn(vec![Block::Text("third".to_string())], small.clone(), "stop"),
+    ];
+
+    // A: three prompts. Each summarizer URL points at an SSE server with one
+    // answerable turn: a summary call would be answered, splice a checkpoint
+    // and fail the request assertions below — so A's run proves the pre-check
+    // pruned without summarizing.
+    let model_a = ModelServer::spawn(vec![SseScript {
+        chunks: vec![
+            text_chunk("unused summary"),
+            final_chunk("stop"),
+            SSE_DONE.to_string(),
+        ],
+        hold: false,
+    }]);
+    let requests_a = Arc::new(Mutex::new(Vec::new()));
+    let interrupted_a = Arc::new(AtomicBool::new(false));
+    let factory_a = {
+        let script = Arc::new(Mutex::new(VecDeque::from(prune_script())));
+        let requests = Arc::clone(&requests_a);
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&script),
+                requests: Arc::clone(&requests),
+            }) as Box<dyn Model>
+        }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
+    };
+    let mut server_a = spawn_with_factory(
+        model_a.base_url.clone(),
+        factory_a,
+        Arc::clone(&requests_a),
+        Arc::clone(&interrupted_a),
+        root_a.clone(),
+        compact_at,
+        // Piece 9d: the test schedule — millisecond waits.
+        vec![Duration::from_millis(5); 5],
+    );
+    initialize(&mut server_a, &dir, false);
+    prompt(&server_a, 1, "s1", "first");
+    wait(&server_a, 2, "s1");
+    collect_until_idle(&server_a, "s1");
+    prompt(&server_a, 3, "s1", "second");
+    wait(&server_a, 4, "s1");
+    collect_until_idle(&server_a, "s1");
+    prompt(&server_a, 5, "s1", "third");
+    wait(&server_a, 6, "s1");
+    collect_until_idle(&server_a, "s1");
+    let req_a = server_a.request_log();
+    assert_eq!(req_a.len(), 6, "A sent six model requests: {req_a:#?}");
+    assert_eq!(
+        model_a.connection_count(),
+        0,
+        "the pre-check pruned; no summary call was made"
+    );
+    // The pruned second-turn request: the first big result carries the
+    // marker and lost its middle (the request shrank by the pruned bytes);
+    // no checkpoint replaced anything.
+    assert_eq!(
+        req_a[4].matches(PRUNE_MARK).count(),
+        1,
+        "the pruned result carries the marker: {}",
+        &req_a[4][..400.min(req_a[4].len())]
+    );
+    assert!(
+        req_a[3].len() - req_a[4].len() > 30_000,
+        "the request lost the pruned middle: {} -> {}",
+        req_a[3].len(),
+        req_a[4].len()
+    );
+    assert!(
+        !req_a[4].contains(dsh_agent::compaction::CHECKPOINT_PREAMBLE),
+        "the prune replaced no range with a checkpoint"
+    );
+    server_a.close_stdin();
+    server_a.join();
+    drop(model_a);
+
+    // A's log: one prune event, no compaction transaction.
+    let events = session_log_events(&root_a);
+    let prunes: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == json!("compaction/prune"))
+        .collect();
+    assert_eq!(prunes.len(), 1, "one pruned result in the log: {events:#?}");
+    assert!(
+        events.iter().all(|e| e["type"] != json!("compaction/start")),
+        "no compaction transaction ran: {events:#?}"
+    );
+    let id_a = only_session_id(&root_a);
+
+    // C: the same four prompts without any resume — the reference.
+    let model_c = ModelServer::spawn(vec![SseScript {
+        chunks: vec![
+            text_chunk("unused summary"),
+            final_chunk("stop"),
+            SSE_DONE.to_string(),
+        ],
+        hold: false,
+    }]);
+    let mut script_c = prune_script();
+    script_c.push(usage_turn(
+        vec![Block::Text("fourth".to_string())],
+        small.clone(),
+        "stop",
+    ));
+    let requests_c = Arc::new(Mutex::new(Vec::new()));
+    let interrupted_c = Arc::new(AtomicBool::new(false));
+    let factory_c = {
+        let script = Arc::new(Mutex::new(VecDeque::from(script_c)));
+        let requests = Arc::clone(&requests_c);
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&script),
+                requests: Arc::clone(&requests),
+            }) as Box<dyn Model>
+        }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
+    };
+    let mut server_c = spawn_with_factory(
+        model_c.base_url.clone(),
+        factory_c,
+        Arc::clone(&requests_c),
+        Arc::clone(&interrupted_c),
+        root_c.clone(),
+        compact_at,
+        vec![Duration::from_millis(5); 5],
+    );
+    initialize(&mut server_c, &dir, false);
+    prompt(&server_c, 1, "s1", "first");
+    wait(&server_c, 2, "s1");
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 3, "s1", "second");
+    wait(&server_c, 4, "s1");
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 5, "s1", "third");
+    wait(&server_c, 6, "s1");
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 7, "s1", "fourth");
+    wait(&server_c, 8, "s1");
+    collect_until_idle(&server_c, "s1");
+    let req_c = server_c.request_log();
+    assert_eq!(req_c.len(), 7, "C sent seven model requests: {req_c:#?}");
+    assert_eq!(
+        model_c.connection_count(),
+        0,
+        "C pruned too; no summary call"
+    );
+    server_c.close_stdin();
+    server_c.join();
+    drop(model_c);
+
+    // B: resume A's pruned log, then the fourth prompt.
+    let model_b = ModelServer::spawn(vec![SseScript {
+        chunks: vec![
+            text_chunk("unused summary"),
+            final_chunk("stop"),
+            SSE_DONE.to_string(),
+        ],
+        hold: false,
+    }]);
+    let requests_b = Arc::new(Mutex::new(Vec::new()));
+    let interrupted_b = Arc::new(AtomicBool::new(false));
+    let factory_b = {
+        let script = Arc::new(Mutex::new(VecDeque::from(vec![text_turn(
+            "fourth-b",
+        )])));
+        let requests = Arc::clone(&requests_b);
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&script),
+                requests: Arc::clone(&requests),
+            }) as Box<dyn Model>
+        }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
+    };
+    let mut server_b = spawn_with_factory(
+        model_b.base_url.clone(),
+        factory_b,
+        Arc::clone(&requests_b),
+        Arc::clone(&interrupted_b),
+        root_a.clone(),
+        compact_at,
+        vec![Duration::from_millis(5); 5],
+    );
+    initialize(&mut server_b, &dir, false);
+    let frame = resume(&server_b, 1, &id_a);
+    assert_eq!(frame["result"], json!({}), "the resume answers {{}}: {frame}");
+    prompt(&server_b, 2, &id_a, "fourth");
+    wait(&server_b, 3, &id_a);
+    drain_until_response(&server_b, 3);
+    assert_eq!(
+        model_b.connection_count(),
+        0,
+        "the resumed run needed no summary call"
+    );
+    server_b.close_stdin();
+    server_b.join();
+    drop(model_b);
+
+    // B's request equals C's fourth request: the replayed pruned result —
+    // head, marker and tail rebuilt from the log — produced the same bytes.
+    let req_b = server_b.request_log();
+    assert_eq!(req_b.len(), 1, "B sent one model request: {req_b:#?}");
+    assert_eq!(
+        req_b[0].matches(PRUNE_MARK).count(),
+        1,
+        "the replayed request carries the pruned result"
+    );
+    assert!(
+        !req_b[0].contains(dsh_agent::compaction::CHECKPOINT_PREAMBLE),
+        "the replay carried no checkpoint"
+    );
+    assert_eq!(
+        normalize_time_line(&req_b[0]),
+        normalize_time_line(&req_c[6]),
+        "the resumed fourth request differs from the reference"
+    );
 }

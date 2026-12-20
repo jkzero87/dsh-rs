@@ -3,7 +3,8 @@
 //! request the loop produces must equal dsh's recorded request byte for byte.
 
 use dsh_agent::agent_loop::{
-    ApprovalRecord, Model, SessionLog, Stop, ToolOutcome, Tools, TurnEnd, run, run_logged,
+    ApprovalRecord, Model, RetryRecord, SessionLog, Stop, ToolOutcome, Tools, TurnEnd, run,
+    run_logged,
 };
 use dsh_agent::conversation::Conversation;
 use dsh_agent::{Message, RequestHead, ToolCall};
@@ -294,6 +295,15 @@ impl SessionLog for CapturingLog {
     }
     fn compaction_end(&mut self, _turn: u64, _compaction_id: &str) {}
     fn compaction_end_error(&mut self, _turn: u64, _compaction_id: &str, _error: &str) {}
+    fn compaction_prune(
+        &mut self,
+        _message_index: u64,
+        _shadowed_token_count: u64,
+        _head_chars: u64,
+        _tail_chars: u64,
+    ) {
+    }
+    fn llm_retry(&mut self, _turn: u64, _step: u64, _record: &RetryRecord) {}
     fn step_end(&mut self, _turn: u64, _step: u64) {}
     fn turn_end(&mut self, _turn: u64, _end: TurnEnd) {}
 }

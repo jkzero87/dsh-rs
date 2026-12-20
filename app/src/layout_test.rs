@@ -2097,24 +2097,29 @@ async fn queued_messages_go_out_in_order_one_prompt_each(cx: &mut TestAppContext
 
 /// Piece 10 step 7: a 600x400 window with six messages waiting keeps the
 /// composer, the Send button, the queue card and the footer fully inside the
-/// window, stacked without overlap.
+/// window, stacked without overlap. The card stays three rows high — the
+/// rest of the queue scrolls inside it — and every one of the six rows is
+/// built, counted through the text probe each row writes during paint.
 #[gpui_kit::test]
 async fn six_queued_messages_fit_in_a_600x400_window(cx: &mut TestAppContext) {
     const W: f32 = 600.;
     const H: f32 = 400.;
     let capture = probe();
     let cap = capture.clone();
+    let text_out: Rc<RefCell<Option<TextProbe>>> = Rc::new(RefCell::new(None));
+    let out = text_out.clone();
     let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
         cx.new(|cx| {
             let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
             view.initialized = true;
+            *out.borrow_mut() = Some(view.text_probe.clone());
             view
         })
     })
     .await;
 
     // Put the session in flight (the footer shows while it runs) and queue six
-    // messages; the card shows at most three rows.
+    // messages; the card shows three rows and the rest scrolls inside it.
     cx.update(|app| {
         view.update(app, |v, cx| {
             let id = v.active.clone().expect("an active session");
@@ -2159,5 +2164,46 @@ async fn six_queued_messages_fit_in_a_600x400_window(cx: &mut TestAppContext) {
     assert!(
         composer.origin.y + composer.size.height <= footer.origin.y,
         "the footer overlaps the composer: {footer:?} vs {composer:?}"
+    );
+
+    // All six rows are built: each row writes its preview text to the text
+    // probe during paint, rows scrolled out of view included, and the index
+    // in the key is the real queue index.
+    let texts = text_out
+        .borrow()
+        .clone()
+        .expect("the view was never built");
+    let mut row_indices: Vec<usize> = texts
+        .borrow()
+        .keys()
+        .filter_map(|key| key.strip_prefix("queue-row-").and_then(|ix| ix.parse().ok()))
+        .collect();
+    row_indices.sort_unstable();
+    assert_eq!(
+        row_indices,
+        (0..6).collect::<Vec<usize>>(),
+        "the card did not build every queued row: {row_indices:?}"
+    );
+    for (index, text) in ["q1", "q2", "q3", "q4", "q5", "q6"].into_iter().enumerate() {
+        assert_eq!(
+            texts.borrow().get(&format!("queue-row-{index}")).map(String::as_str),
+            Some(text),
+            "queue row {index} does not hold the queued text"
+        );
+    }
+
+    // The card stays three rows high: the measured row height times three,
+    // plus the two hairline borders the card draws around the scroll region.
+    let row0 = bounds
+        .get("queue-row-0")
+        .cloned()
+        .expect("no row bounds captured");
+    assert!(
+        queue.size.height <= row0.size.height * 3. + px(2.),
+        "the queue card grew past three rows: {queue:?} vs row {row0:?}"
+    );
+    assert!(
+        queue.size.height >= row0.size.height * 3.,
+        "the queue card shows fewer than three rows: {queue:?} vs row {row0:?}"
     );
 }

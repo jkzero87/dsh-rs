@@ -124,7 +124,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::agent_loop::{
-    DeltaAttachment, DeltaChannel, Model, SessionLog, StopState, TurnEnd,
+    DeltaAttachment, DeltaChannel, Model, RetryRecord, SessionLog, StopState, TurnEnd,
     run_logged_interruptible,
 };
 use crate::approval::{Approver, DenyAllApprover, EscalationAsk};
@@ -302,6 +302,11 @@ pub struct ServeConfig {
     /// write them into every checkpoint verbatim. `--no-keep-user-messages`
     /// turns it off for measurement; the default is on.
     pub keep_user_messages: bool,
+    /// Piece 9d: the retry waits for failed model calls, carried to every
+    /// turn's model through [`DeltaAttachment::retry_delays`]. The tests
+    /// build short schedules so a retry does not stretch the test; the live
+    /// binary uses [`crate::live::default_retry_delays`].
+    pub retry_delays: Vec<Duration>,
 }
 
 /// Runs the server until stdin closes: blocks until the reader and the
@@ -1419,6 +1424,13 @@ impl Model for BoxedModel {
     fn attach_deltas(&mut self, attachment: DeltaAttachment) {
         self.0.attach_deltas(attachment)
     }
+
+    /// Piece 9d: forward to the inner model, so the loop's drain of the
+    /// retried attempts reaches a live model (a scripted model keeps the
+    /// default, which drains nothing).
+    fn take_retries(&mut self) -> Vec<RetryRecord> {
+        self.0.take_retries()
+    }
 }
 
 /// Piece 10 step 1: the coalescing window. A kind of piece produces at most
@@ -2163,6 +2175,7 @@ fn run_turn(
     model.attach_deltas(DeltaAttachment {
         interrupted: Arc::clone(&session_flag),
         channel: Rc::clone(&channel),
+        retry_delays: config.retry_delays.clone(),
     });
     let mut tools = TimedTools::new(
         LocalTools::with_approver(cwd, approver, true)

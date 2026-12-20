@@ -2497,3 +2497,112 @@ Stress under load (`tools/stress.sh dsh-agent serve 100 <name>`): 100/100.
   footer percentages); behavior unchanged.
 - `cargo build --release` clean.
 - Live window check: not run here; Juan checks it live.
+
+## Pieces 9c and 9d — prune long tool results, retry failed model calls (2026-12-20)
+
+Two features from the chosen list, both on the compaction and model-call path,
+plus the queue-card scroll fix in the window.
+
+### Prune (9c)
+
+`crates/dsh-agent/src/compaction.rs` grew a prune pass that runs before the
+summary pass. Every pre-call check that finds the estimate above the trigger
+first prices a model-free plan: every tool result outside the opening messages
+and the retained tail whose content is longer than 8192 characters
+(`PRUNE_THRESHOLD_CHARS`) is replaced in place by its first 4096 characters,
+the marker, and its last 1024 characters. `prune_text` counts characters, so
+multibyte text is pruned on character boundaries and the result stays valid
+UTF-8. The plan is priced at the last request's tokens-per-byte ratio: when
+`estimate - savings <= 0.9 * compact_at` the plan lands without a summary
+call — the conversation fits under the trigger with room to spare. When
+pruning alone is not enough, the summary runs as before. When the summary
+fails after `COMPACTION_RETRIES`, the plan lands after the failure and the
+run is re-estimated: the pruned conversation usually fits the context window,
+so the turn continues instead of dying on a summary the model could not
+produce.
+
+The tail is the same tail the compaction uses, so a pruned result never sits
+in the retained tail. A pruned result is 5159 characters (4096 + 39 marker +
+1024), under the threshold, so it is never pruned again. Each pruned result
+logs a `compaction/prune` event with the budgets and the shadowed range;
+`session_store.rs` rebuilds the pruned message from the event on resume, so a
+resumed session's next request is byte-identical to the live one's.
+
+Tests: 6 new in tests/compaction.rs — prune alone lands without a summary;
+prune not enough falls through to the summary; a failed summary lands the
+plan after the failure; the 8192/8193 threshold boundary; multibyte
+boundaries; a pruned result is never pruned again — and 1 in tests/serve.rs:
+the resume test reads two 24-line × 1800-character files (~43k characters
+each) through the read tool, so the real tool path feeds the prune pass, then
+restarts and the next request matches byte for byte.
+
+### Retry (9d)
+
+`crates/dsh-llm/src/client.rs` marks a `Failure` retryable: connect, send and
+read errors, a missing or malformed status line, and the transient statuses
+408, 429, 500, 502, 503 and 504; every other status (400, 401 …) is not. The
+bug the excerpt hunt exposed: the non-200 body loop read the body for the
+error excerpt without draining the reader's buffer first, so an excerpt could
+come back short or empty when the body arrived in pieces — fixed by draining
+the buffered bytes before reading more.
+
+`crates/dsh-agent/src/live.rs` retries a retryable failure on the schedule
+0.5, 1, 2, 4 and 8 seconds (five retries, six attempts), waiting
+interruptibly: an interrupt during a wait ends the turn quickly. A length
+rejection never retries the model — it goes to compaction, as piece 9
+designed. Each attempt logs an `llm/retry` event with the attempt number, the
+wait and the error.
+
+Tests: 6 new in tests/serve.rs — a dropped connection then a good reply; two
+transient statuses then a good reply; a 400 ends the turn without retrying; a
+length rejection ends the turn without a model retry; six dropped connections
+end the turn in error after six calls; an interrupt during a long wait ends
+the turn quickly.
+
+### Queue card scrolls (app)
+
+The queue card drew at most three rows (`.take(3)`), so a fourth queued
+message was invisible and unreachable. Every row is now built with its real
+queue index inside a scroll region capped at three rows' height
+(`QUEUE_ROW_H` 30.5 px, the same `overflow_y_scrollbar` the sidebar uses); the
+600×400 layout test counts six rows through the text probe and pins the card
+to three rows plus the two hairline borders.
+
+### Live run on 8094 (2026-12-20)
+
+The piece 9 read-only task (read every .rs file under crates/dsh-agent/src,
+table of file/lines/longest function plus the total) at `--compact-at 45000`,
+the same arm as the piece 9 baseline:
+
+| | baseline (2026-12-18) | pieces 9c+9d (2026-12-20) |
+|---|---|---|
+| steps | 17 | 20 |
+| wall | 164.5 s | 187.1 s (3m07s) |
+| summaries | 3 | 2 |
+| prune-only crossings | — | 4 (9 results, 99880 tokens shadowed) |
+| prompt / completion tokens | 278733 / 11460 | 497608 / 11295 |
+| llm/retry events | — | 0 (no failed model call) |
+
+The tree grew 45% between the two runs (the pieces' own edits are in the
+files the task reads: 10391 lines vs 7187), so wall and token totals are not
+directly comparable; the compaction behaviour is. Six trigger crossings, four
+absorbed by model-free pruning (estimate 49531 → 40194, 63467 → 39490,
+62131 → 39281, 55574 → 26102), two by summaries (46783 → 35635 in 26.9 s,
+60849 → 26853 in 19.5 s). Without pruning, each of the four crossings would
+have been a summary cycle. Per-step wall: 9.36 s vs the baseline's 9.68 s.
+
+Correctness: the run produced a 15-row table (14 files in src plus
+bin/dsh-rs.rs — session_store.rs joined the directory since the baseline).
+14/15 rows match `wc -l` exactly; escalation.rs reads 119 against wc's 118,
+the known off-by-one: the file ends in `}` with no trailing newline. The
+longest-function spans were spot-checked at their endpoints (`run_logged_inner`
+L510–817 in agent_loop.rs, `handle_prompt` L660–904 in serve.rs, `build` at
+L193 in session_log.rs). As in the baseline runs, the bash tool failed with
+the scope-bus connection error, so the agent worked through read and glob.
+
+### Battery
+
+`cargo test --release --workspace`: 257 passed, 0 failed, 3 ignored.
+`cargo clippy --release --workspace --all-targets -- -D warnings`: clean.
+`cargo build --release`: clean. `tools/stress.sh dsh-agent serve 100`:
+100/100. App: 66 passed, clippy clean, release build clean.

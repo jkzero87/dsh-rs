@@ -343,6 +343,9 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
                     EventData::CompactionSummary(data) => {
                         apply_checkpoint(&mut messages, &mut user_ledger, data, event.seq, path)?;
                     }
+                    EventData::CompactionPrune(data) => {
+                        apply_prune(&mut messages, data, event.seq, path)?;
+                    }
                     _ => {}
                 }
             }
@@ -442,6 +445,75 @@ fn apply_checkpoint(
     // of the resumed session must not count it as a user-typed message in
     // its tail.
     user_ledger.checkpoint_index = Some(start);
+    Ok(())
+}
+
+/// Rebuilds one pruned tool result of a `compaction/prune` (piece 9c): the
+/// message at the `shadowedRange`'s single index is rewritten in place with
+/// [`crate::compaction::prune_text`] at the event's `headChars`/`tailChars`
+/// budgets — the same function the live prune used, so the resumed session's
+/// request is byte-identical to the live one. The log keeps the full
+/// original tool/result, so the message at that index is the one to rewrite;
+/// an index out of range, a range that is not one message, or a message that
+/// is not a tool result is an error naming what is missing, as
+/// [`apply_checkpoint`] does. The `tool_call_id` stays as logged: the
+/// pruned message keeps the call id.
+fn apply_prune(
+    messages: &mut [Message],
+    data: &dsh_protocol::CompactionPruneData,
+    seq: u64,
+    path: &Path,
+) -> Result<(), String> {
+    let (start, end) = match (
+        data.shadowed_range.get("start").and_then(Value::as_u64),
+        data.shadowed_range.get("end").and_then(Value::as_u64),
+    ) {
+        (Some(start), Some(end)) if start <= end => (start as usize, end as usize),
+        _ => {
+            return Err(format!(
+                "{}: compaction/prune at seq {seq}: shadowedRange is missing or \
+                 malformed — the log does not say which message was pruned",
+                path.display()
+            ));
+        }
+    };
+    if start != end {
+        return Err(format!(
+            "{}: compaction/prune at seq {seq}: shadowedRange {start}..={end} shadows \
+             more than one message — a prune rewrites a single tool result",
+            path.display()
+        ));
+    }
+    if start >= messages.len() {
+        return Err(format!(
+            "{}: compaction/prune at seq {seq}: message {start} is past the log's {} \
+             messages — the log does not carry the pruned message",
+            path.display(),
+            messages.len()
+        ));
+    }
+    let (Some(head), Some(tail)) = (
+        data.extra.get("headChars").and_then(Value::as_u64),
+        data.extra.get("tailChars").and_then(Value::as_u64),
+    ) else {
+        return Err(format!(
+            "{}: compaction/prune at seq {seq} carries no headChars/tailChars — the log \
+             does not say how the pruned message was cut",
+            path.display()
+        ));
+    };
+    match &mut messages[start] {
+        Message::ToolResult { content, .. } => {
+            *content = crate::compaction::prune_text(content, head as usize, tail as usize);
+        }
+        _ => {
+            return Err(format!(
+                "{}: compaction/prune at seq {seq}: message {start} is not a tool result — \
+                 a prune rewrites a tool result",
+                path.display()
+            ));
+        }
+    }
     Ok(())
 }
 

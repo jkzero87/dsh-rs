@@ -95,6 +95,8 @@ fn run_serve(args: &Args) -> Result<(), String> {
         }),
         interrupted: Arc::clone(&interrupted),
         keep_user_messages: args.keep_user_messages,
+        // Piece 9d: the default retry waits (0.5, 1, 2, 4 and 8 seconds).
+        retry_delays: live::default_retry_delays(),
     };
     // stdin behind a mutex: the reader thread owns it, and `Stdin` itself
     // is not `Send`.

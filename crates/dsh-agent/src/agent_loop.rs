@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -35,6 +36,15 @@ pub trait Model {
     /// delta hook; a model that does not stream keeps the default, which
     /// does nothing, so the scripted models of the tests are unaffected.
     fn attach_deltas(&mut self, _attachment: DeltaAttachment) {}
+
+    /// Piece 9d: the retries the last [`Model::turn`] call made — one
+    /// record per failed attempt, in order, including the last attempt's
+    /// failure when no retry follows it. The loop drains them after the
+    /// call and writes one `llm/retry` event each. The default is empty:
+    /// a model that does not retry keeps it.
+    fn take_retries(&mut self) -> Vec<RetryRecord> {
+        Vec::new()
+    }
 }
 
 /// Piece 10 step 1: the stop state a model receives through
@@ -47,6 +57,24 @@ pub struct DeltaAttachment {
     /// The turn's live-text channel: the model feeds the parser's pieces
     /// here during a call.
     pub channel: Rc<RefCell<dyn DeltaChannel>>,
+    /// Piece 9d: the retry waits for this turn's model calls. `serve`
+    /// carries them from [`ServeConfig`](crate::serve::ServeConfig); a
+    /// model without an attachment uses its own default schedule.
+    pub retry_delays: Vec<Duration>,
+}
+
+/// Piece 9d: one failed model attempt of a retried call. `retry` counts
+/// the attempts (1 is the first); `delay_ms` is the wait that followed it,
+/// 0 when no attempt follows (the last attempt failed). `failure` is the
+/// error text the attempt ended with. The loop records them through
+/// [`Model::take_retries`] and writes one `llm/retry` event each; dsh's
+/// llm-retry plugin writes the event before the wait, and carries fields
+/// (provider, policyKey, retryId, mode) that have no dsh-rs source.
+pub struct RetryRecord {
+    pub retry: u32,
+    pub max_retries: u32,
+    pub delay_ms: u64,
+    pub failure: String,
 }
 
 /// Piece 10 step 1: the live-text channel of one turn. The model feeds the
@@ -66,7 +94,8 @@ pub trait DeltaChannel {
     fn flush(&mut self);
     /// Drop the pending pieces and the accumulation and report a `"reset"`
     /// notification, so the window drops the partial text of a retried
-    /// model call (the length-rejection retry).
+    /// model call: the length-rejection retry and the transient-failure
+    /// retries of piece 9d.
     fn reset(&mut self);
     /// The reasoning and text accumulated from every piece of the current
     /// step, in arrival order: `(reasoning, text)`.
@@ -233,6 +262,27 @@ pub trait SessionLog {
     );
     fn compaction_end(&mut self, turn: u64, compaction_id: &str);
     fn compaction_end_error(&mut self, turn: u64, compaction_id: &str, error: &str);
+    /// Piece 9c: `compaction/prune` for one tool result the pre-call prune
+    /// rewrote — `message_index` in the `shadowedRange`/`shadowedSeqs`
+    /// (message indices, as `compaction/summary` carries), its estimated
+    /// token price, and the character budgets the pruned content keeps. The
+    /// log keeps the full original tool/result: no replacement event is
+    /// written (a documented divergence from dsh, which replaces the event),
+    /// so a resumed session rebuilds the pruned message from the budgets.
+    fn compaction_prune(
+        &mut self,
+        message_index: u64,
+        shadowed_token_count: u64,
+        head_chars: u64,
+        tail_chars: u64,
+    );
+    /// Piece 9d: `llm/retry` for one failed model attempt the live model
+    /// retried — `record` carries the attempt number, the wait before the
+    /// next attempt (0 when no attempt follows), and the failure text.
+    /// The loop drains them after [`Model::turn`] and writes them here,
+    /// so the events land before the assistant/message event, and before
+    /// the step end and turn end when the last attempt failed.
+    fn llm_retry(&mut self, turn: u64, step: u64, record: &RetryRecord);
     fn step_end(&mut self, turn: u64, step: u64);
     fn turn_end(&mut self, turn: u64, end: TurnEnd);
     /// The partial reply of a model call interrupted mid-stream (piece 10
@@ -547,6 +597,13 @@ fn run_logged_inner(
                     "the server rejected the request for length, and compaction could not shrink it: {error}"
                 ))
             };
+        }
+        // Piece 9d: the retries this step's call made, one `llm/retry`
+        // each. Drained here so the events cover both calls above (the
+        // first, and the length-rejection retry) and land before the stop
+        // check, the step end and the turn end below.
+        for record in model.take_retries() {
+            log.llm_retry(turn, step, &record);
         }
         // Piece 10 step 1: the stop check after the model call. A stop
         // during a failed call records the partial state from the delta
@@ -895,6 +952,15 @@ impl SessionLog for SilentLog {
     }
     fn compaction_end(&mut self, _turn: u64, _compaction_id: &str) {}
     fn compaction_end_error(&mut self, _turn: u64, _compaction_id: &str, _error: &str) {}
+    fn compaction_prune(
+        &mut self,
+        _message_index: u64,
+        _shadowed_token_count: u64,
+        _head_chars: u64,
+        _tail_chars: u64,
+    ) {
+    }
+    fn llm_retry(&mut self, _turn: u64, _step: u64, _record: &RetryRecord) {}
     fn step_end(&mut self, _turn: u64, _step: u64) {}
     fn turn_end(&mut self, _turn: u64, _end: TurnEnd) {}
 }

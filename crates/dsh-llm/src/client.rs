@@ -43,6 +43,12 @@ pub struct Failure {
     pub message: String,
     pub status_line: String,
     pub excerpt: String,
+    /// Piece 9d: whether the caller may retry the call. True for connect,
+    /// send and read errors, a connection closed early, parser errors and
+    /// the transient HTTP statuses (408, 429, 500, 502, 503, 504); false
+    /// for a bad base url, a missing API key or HOME, an interrupted call
+    /// and every other status.
+    pub retryable: bool,
 }
 
 fn fail(message: impl Into<String>) -> Failure {
@@ -50,6 +56,18 @@ fn fail(message: impl Into<String>) -> Failure {
         message: message.into(),
         status_line: String::new(),
         excerpt: String::new(),
+        retryable: false,
+    }
+}
+
+/// A failure the caller may retry (piece 9d): connect, send and read
+/// errors, a connection closed early, parser errors, transport framing.
+fn fail_retryable(message: impl Into<String>) -> Failure {
+    Failure {
+        message: message.into(),
+        status_line: String::new(),
+        excerpt: String::new(),
+        retryable: true,
     }
 }
 
@@ -106,7 +124,7 @@ fn call_inner(
 
     let started = Instant::now();
     let mut stream = TcpStream::connect(authority)
-        .map_err(|e| fail(format!("connecting to {authority}: {e}")))?;
+        .map_err(|e| fail_retryable(format!("connecting to {authority}: {e}")))?;
 
     let head = format!(
         "POST {path} HTTP/1.1\r\n\
@@ -124,7 +142,7 @@ fn call_inner(
     request.extend_from_slice(body);
     stream
         .write_all(&request)
-        .map_err(|e| fail(format!("sending request: {e}")))?;
+        .map_err(|e| fail_retryable(format!("sending request: {e}")))?;
 
     let (interrupted, delta_hook) = match live {
         Some((flag, hook)) => (Some(flag), Some(hook)),
@@ -138,11 +156,11 @@ fn call_inner(
     let mut status_words = status_line.split_whitespace();
     let _version = status_words
         .next()
-        .ok_or_else(|| fail("response has no status line"))?;
+        .ok_or_else(|| fail_retryable("response has no status line"))?;
     let status_code: u16 = status_words
         .next()
         .and_then(|code| code.parse().ok())
-        .ok_or_else(|| fail(format!("malformed status line: {status_line}")))?;
+        .ok_or_else(|| fail_retryable(format!("malformed status line: {status_line}")))?;
 
     let mut chunked = false;
     loop {
@@ -151,7 +169,7 @@ fn call_inner(
             break;
         }
         let Ok(line) = std::str::from_utf8(&line) else {
-            return Err(fail("header line is not valid UTF-8"));
+            return Err(fail_retryable("header line is not valid UTF-8"));
         };
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -165,9 +183,19 @@ fn call_inner(
 
     if status_code != 200 {
         // The caller shows the status line and the first 2000 bytes.
+        // Piece 9d: the transient statuses are retryable; every other one
+        // ends the turn.
+        let retryable = matches!(status_code, 408 | 429 | 500 | 502 | 503 | 504);
         let mut excerpt = Vec::new();
-        while excerpt.len() < 2000 {
-            if !reader.fill()? {
+        // Drain what the header reads already buffered first: when the
+        // server's body rode in the same segment as the headers, `fill`
+        // only reports the end of the stream, and the buffered bytes are
+        // the excerpt.
+        loop {
+            if excerpt.len() >= 2000 {
+                break;
+            }
+            if reader.pending.is_empty() && !reader.fill()? {
                 break;
             }
             excerpt.extend_from_slice(&reader.pending);
@@ -178,6 +206,7 @@ fn call_inner(
             message: format!("server returned {status_line}"),
             status_line,
             excerpt: String::from_utf8_lossy(&excerpt).into_owned(),
+            retryable,
         });
     }
 
@@ -192,11 +221,11 @@ fn call_inner(
         loop {
             let size_line = reader.read_line()?;
             let size_text = std::str::from_utf8(&size_line)
-                .map_err(|e| fail(format!("invalid chunk size line: {e}")))?;
+                .map_err(|e| fail_retryable(format!("invalid chunk size line: {e}")))?;
             // Chunk extensions after ';' are ignored.
             let size_text = size_text.split(';').next().unwrap_or("").trim();
             let size = usize::from_str_radix(size_text, 16)
-                .map_err(|e| fail(format!("invalid chunk size {size_text:?}: {e}")))?;
+                .map_err(|e| fail_retryable(format!("invalid chunk size {size_text:?}: {e}")))?;
             if size == 0 {
                 // Trailers, up to the terminating empty line, are ignored.
                 while let Ok(line) = reader.read_line() {
@@ -223,12 +252,19 @@ fn call_inner(
             }
             parser
                 .feed(&data)
-                .map_err(|e| fail(format!("parser: {e}")))?;
+                .map_err(|e| fail_retryable(format!("parser: {e}")))?;
             body_bytes += data.len();
             // Every chunk's data is followed by CRLF.
-            let _crlf = reader
-                .read_exact(2)
-                .map_err(|e| fail(format!("chunk data not followed by CRLF: {}", e.message)))?;
+            // The inner failure keeps its retryable: an interrupted read
+            // stays unretryable even wrapped in the framing message.
+            let _crlf = reader.read_exact(2).map_err(|e| {
+                let message = format!("chunk data not followed by CRLF: {}", e.message);
+                if e.retryable {
+                    fail_retryable(message)
+                } else {
+                    fail(message)
+                }
+            })?;
         }
     } else {
         // Read until EOF, feeding each piece into the parser as it arrives.
@@ -255,12 +291,12 @@ fn call_inner(
             }
             parser
                 .feed(&data)
-                .map_err(|e| fail(format!("parser: {e}")))?;
+                .map_err(|e| fail_retryable(format!("parser: {e}")))?;
             body_bytes += data.len();
         }
     }
 
-    let turn = parser.finish().map_err(|e| fail(format!("parser: {e}")))?;
+    let turn = parser.finish().map_err(|e| fail_retryable(format!("parser: {e}")))?;
     let stats = Stats {
         status_line,
         first_body_ms: first_body.map(|t| (t - started).as_secs_f64() * 1000.0),
@@ -303,7 +339,7 @@ impl<'a> SocketReader<'a> {
     fn new_live(stream: TcpStream, interrupted: &'a AtomicBool) -> Result<Self, Failure> {
         stream
             .set_read_timeout(Some(POLL_SLICE))
-            .map_err(|e| fail(format!("setting read timeout: {e}")))?;
+            .map_err(|e| fail_retryable(format!("setting read timeout: {e}")))?;
         Ok(SocketReader {
             stream,
             pending: Vec::new(),
@@ -343,7 +379,7 @@ impl<'a> SocketReader<'a> {
                     }
                     continue;
                 }
-                Err(e) => return Err(fail(format!("reading response: {e}"))),
+                Err(e) => return Err(fail_retryable(format!("reading response: {e}"))),
             }
         }
     }
@@ -359,7 +395,7 @@ impl<'a> SocketReader<'a> {
             }
             if !self.fill()? {
                 if self.pending.is_empty() {
-                    return Err(fail("connection closed mid-line"));
+                    return Err(fail_retryable("connection closed mid-line"));
                 }
                 return Ok(std::mem::take(&mut self.pending));
             }
@@ -370,7 +406,7 @@ impl<'a> SocketReader<'a> {
     fn read_exact(&mut self, n: usize) -> Result<Vec<u8>, Failure> {
         while self.pending.len() < n {
             if !self.fill()? {
-                return Err(fail(format!(
+                return Err(fail_retryable(format!(
                     "connection closed mid-body (wanted {n} bytes)"
                 )));
             }

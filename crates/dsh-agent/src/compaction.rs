@@ -35,6 +35,20 @@
 //! divergence, documented: the `compaction/summary` event carries it as a
 //! `userMessagesBlock` field (absent when the block is empty) so a resumed
 //! session rebuilds its checkpoints byte-identically.
+//!
+//! Piece 9c — deterministic tool-result pruning: before a compaction is
+//! paid for with a summary call, the old tool results between the opening
+//! messages and the retained tail are pruned in place — the first
+//! [`PRUNE_HEAD_CHARS`] characters and the last [`PRUNE_TAIL_CHARS`] of every
+//! result over [`PRUNE_THRESHOLD_CHARS`] survive, with [`PRUNE_MARKER`]
+//! between (dsh's `compaction-tool-result-pruner` defaults). When the pruned
+//! conversation alone lands at or below 90% of the trigger, no summary is
+//! asked for; when the summary fails, the plan lands after the failure and
+//! the run is re-estimated before deciding. Each pruned message is logged as
+//! one `compaction/prune` event carrying its message index and the character
+//! budgets; the log keeps the full original tool/result (dsh replaces the
+//! event, dsh-rs does not — a fourth divergence, documented), so a resumed
+//! session rebuilds the pruned message byte-identically.
 
 use dsh_llm::{Block, Turn};
 use serde_json::Value;
@@ -60,6 +74,17 @@ const TAIL_RATIO: f64 = 0.17;
 pub const SUMMARY_MAX_TOKENS: u32 = 8_192;
 /// Summary attempts after the first (the preset's `compactionRetries`).
 pub const COMPACTION_RETRIES: u32 = 2;
+/// Piece 9c — the character budgets of the deterministic tool-result prune
+/// (dsh's `compaction-tool-result-pruner` defaults): a tool result over
+/// [`PRUNE_THRESHOLD_CHARS`] characters loses its middle before a summary is
+/// paid for — the first [`PRUNE_HEAD_CHARS`] characters and the last
+/// [`PRUNE_TAIL_CHARS`] survive, with [`PRUNE_MARKER`] between them. The
+/// pruned message stays under the threshold, so a pruned result is never
+/// pruned twice.
+pub const PRUNE_THRESHOLD_CHARS: usize = 8_192;
+pub const PRUNE_HEAD_CHARS: usize = 4_096;
+pub const PRUNE_TAIL_CHARS: usize = 1_024;
+pub const PRUNE_MARKER: &str = "\n\n[... tool result middle pruned ...]\n\n";
 
 /// dsh's summarization directive, exactly as
 /// packages/compaction/compaction-basic/src/summarizer.ts builds it: the
@@ -189,6 +214,24 @@ fn char_count(text: &str) -> usize {
     text.chars().count()
 }
 
+/// Prunes one tool result's text (piece 9c): the first `head` characters,
+/// [`PRUNE_MARKER`], the last `tail` characters. The cut lands on Unicode
+/// character boundaries, never bytes, so multibyte text survives intact.
+/// The live prune and the resume rebuild call this one function, so a
+/// resumed session's request is byte-identical to the live one.
+pub fn prune_text(text: &str, head: usize, tail: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let head_end = head.min(chars.len());
+    // The tail never overlaps the head: when the budgets swallow the whole
+    // text, the tail side is empty.
+    let tail_start = chars.len().saturating_sub(tail).max(head_end);
+    let mut out = String::with_capacity(head_end + PRUNE_MARKER.len() + chars.len() - tail_start);
+    out.extend(chars[..head_end].iter());
+    out.push_str(PRUNE_MARKER);
+    out.extend(chars[tail_start..].iter());
+    out
+}
+
 /// The summarization side of the loop: one checkpoint call per request,
 /// through the same channel the main model calls use.
 pub trait Summarizer {
@@ -218,6 +261,18 @@ struct Range {
     bytes: usize,
     /// The range's estimated tokens, for the session log.
     tokens: u64,
+}
+
+/// One tool result the prune plan would rewrite (piece 9c): its message
+/// index (after the developer one, as `compaction/summary`'s range carries),
+/// its byte span in the conversation text, and the pruned replacement
+/// content with the call id it keeps.
+struct PruneItem {
+    index: usize,
+    start: usize,
+    end: usize,
+    new_content: String,
+    tool_call_id: String,
 }
 
 /// The estimate basis: the last response's usage and the request it
@@ -285,8 +340,12 @@ impl Compactor {
     }
 
     /// The pre-call check (requirement 5): compact when the estimate crosses
-    /// the trigger. Returns `Err` when the loop must stop — the next request
-    /// cannot fit the window and nothing could be compacted.
+    /// the trigger. Piece 9c: the model-free prune pass prices out first —
+    /// when the pruned conversation alone lands at or below 90% of the
+    /// trigger, no summary is asked for; when the summary fails, the plan
+    /// lands after the failure and the run is re-estimated before deciding.
+    /// Returns `Err` when the loop must stop — the next request cannot fit
+    /// the window and nothing could shrink it.
     ///
     /// `user_ledger` is the session's ledger of user-typed messages
     /// (piece 9b): `Some` to write the checkpoint's verbatim block, `None`
@@ -304,6 +363,15 @@ impl Compactor {
             return Ok(());
         };
         if estimate <= self.compact_at as f64 {
+            return Ok(());
+        }
+        // Piece 9c: the model-free pass prices out first. The plan lands
+        // nothing yet, so when pruning alone is not enough the summary
+        // request keeps its cached prefix.
+        let plan = self.prune_plan(conversation);
+        let savings = self.prune_savings(&plan);
+        if !plan.is_empty() && estimate - savings <= 0.9 * self.compact_at as f64 {
+            self.apply_prune_plan(conversation, log, &plan, estimate);
             return Ok(());
         }
         match self.compact(conversation, summarizer, log, turn, user_ledger) {
@@ -328,10 +396,19 @@ impl Compactor {
                 }
             }
             CompactOutcome::Failed(rejection) => {
-                if estimate > CONTEXT_WINDOW as f64 {
+                // Piece 9c: the summary failed. The plan is still untouched:
+                // land it now, price the conversation again, and only then
+                // decide between continuing and the window error.
+                let after = if plan.is_empty() {
+                    estimate
+                } else {
+                    self.apply_prune_plan(conversation, log, &plan, estimate);
+                    self.estimate(conversation).unwrap_or(estimate)
+                };
+                if after > CONTEXT_WINDOW as f64 {
                     Err(format!(
                         "the next request is estimated at {:.0} tokens, above the context window of {CONTEXT_WINDOW}, and compaction could not shrink it ({rejection})",
-                        estimate
+                        after
                     ))
                 } else {
                     // Requirement 6: continue without compacting; the next
@@ -356,6 +433,114 @@ impl Compactor {
             self.compact(conversation, summarizer, log, turn, user_ledger),
             CompactOutcome::Done
         )
+    }
+
+    /// The prune plan (piece 9c): the tool results after the opening messages
+    /// and before the recent tail ([`Compactor::tail_start`] — the same 17%
+    /// of the trigger, tool pairs kept together) whose content is longer than
+    /// [`PRUNE_THRESHOLD_CHARS`] characters, each with its pruned
+    /// replacement. Nothing lands here: the plan prices out before the caller
+    /// decides between pruning and summarizing.
+    fn prune_plan(&self, conversation: &mut Conversation) -> Vec<PruneItem> {
+        let Some(tail_start) = self.tail_start(conversation) else {
+            return Vec::new();
+        };
+        let spans = conversation.message_spans().to_vec();
+        let opening = self.opening_messages.min(spans.len());
+        if opening >= tail_start {
+            return Vec::new();
+        }
+        // The content of a span comes from parsing its JSON slice of the
+        // conversation text.
+        let text = conversation.request();
+        let mut plan = Vec::new();
+        for (offset, span) in spans[opening..tail_start].iter().enumerate() {
+            let index = opening + offset;
+            if span.kind != MessageKind::ToolResult {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(&text[span.start..span.end]) else {
+                continue;
+            };
+            let (Some(content), Some(tool_call_id)) = (
+                value.get("content").and_then(Value::as_str),
+                value.get("tool_call_id").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            if char_count(content) <= PRUNE_THRESHOLD_CHARS {
+                continue;
+            }
+            plan.push(PruneItem {
+                index,
+                start: span.start,
+                end: span.end,
+                new_content: prune_text(content, PRUNE_HEAD_CHARS, PRUNE_TAIL_CHARS),
+                tool_call_id: tool_call_id.to_string(),
+            });
+        }
+        plan
+    }
+
+    /// The tokens the plan would save (piece 9c), priced by the last
+    /// request's tokens-per-byte ratio: (old bytes - new bytes) * ratio over
+    /// the whole plan.
+    fn prune_savings(&self, plan: &[PruneItem]) -> f64 {
+        let Some(basis) = self.basis.as_ref() else {
+            return 0.0;
+        };
+        if basis.request_bytes == 0 || basis.prompt_tokens <= 0 {
+            return 0.0;
+        }
+        let ratio = basis.prompt_tokens as f64 / basis.request_bytes as f64;
+        let old_bytes: usize = plan.iter().map(|item| item.end - item.start).sum();
+        let new_bytes: usize = plan
+            .iter()
+            .map(|item| tool_result_message_len(&item.new_content, &item.tool_call_id))
+            .sum();
+        (old_bytes as f64 - new_bytes as f64) * ratio
+    }
+
+    /// Applies the plan (piece 9c): splices each pruned tool result in place
+    /// — from the last message to the first, so the earlier messages' offsets
+    /// stay valid — and logs one `compaction/prune` event per message. The
+    /// log keeps the full original tool/result: dsh replaces the event,
+    /// dsh-rs rewrites the message in place, and a resumed session rebuilds
+    /// the pruned content from the event's budgets (a documented divergence).
+    fn apply_prune_plan(
+        &self,
+        conversation: &mut Conversation,
+        log: &mut impl SessionLog,
+        plan: &[PruneItem],
+        estimate_before: f64,
+    ) {
+        let ratio = match self.basis.as_ref() {
+            Some(basis) if basis.request_bytes > 0 && basis.prompt_tokens > 0 => {
+                basis.prompt_tokens as f64 / basis.request_bytes as f64
+            }
+            _ => 0.0,
+        };
+        for item in plan.iter().rev() {
+            let message = Message::ToolResult {
+                content: item.new_content.clone(),
+                tool_call_id: item.tool_call_id.clone(),
+            };
+            conversation.splice(item.start, item.end, &message);
+            let tokens = ((item.end - item.start) as f64 * ratio).round().max(0.0) as u64;
+            log.compaction_prune(
+                item.index as u64,
+                tokens,
+                PRUNE_HEAD_CHARS as u64,
+                PRUNE_TAIL_CHARS as u64,
+            );
+        }
+        let estimate_after = self.estimate(conversation).unwrap_or(estimate_before);
+        eprintln!(
+            "compaction/prune: pruned {} tool result(s); estimate {:.0} -> {:.0} tokens",
+            plan.len(),
+            estimate_before,
+            estimate_after
+        );
     }
 
     /// One compaction transaction: select the range, log
@@ -507,13 +692,15 @@ impl Compactor {
         CompactOutcome::Failed(rejection)
     }
 
-    /// The compacted range (piece 9, design step 3): everything between the
-    /// opening messages and the recent tail. The tail budget is 17% of the
-    /// trigger, priced by the estimate; the tail then moves back while it
-    /// would start on a tool result, so an assistant message and all its
-    /// tool results stay on the same side. `None` when nothing can be
-    /// compacted.
-    fn select_range(&self, conversation: &Conversation) -> Option<Range> {
+    /// The index where the retained tail starts (piece 9, design step 3):
+    /// walk back from the last message until the accumulated estimate
+    /// reaches the tail budget — 17% of the trigger — then move back over
+    /// tool results so an assistant message and all its tool results stay on
+    /// the same side. `None` when everything after the opening fits the tail,
+    /// or when rounding lands on the opening. The compaction range and the
+    /// piece 9c prune plan share it, so a pruned result never sits in the
+    /// retained tail.
+    fn tail_start(&self, conversation: &Conversation) -> Option<usize> {
         let basis = self.basis.as_ref()?;
         if basis.request_bytes == 0 || basis.prompt_tokens <= 0 {
             return None;
@@ -546,7 +733,18 @@ impl Compactor {
         if tail_start <= opening {
             return None;
         }
-        let first = opening;
+        Some(tail_start)
+    }
+
+    /// The compacted range (piece 9, design step 3): everything between the
+    /// opening messages and the recent tail ([`Compactor::tail_start`]),
+    /// priced by the estimate. `None` when nothing can be compacted.
+    fn select_range(&self, conversation: &Conversation) -> Option<Range> {
+        let tail_start = self.tail_start(conversation)?;
+        let basis = self.basis.as_ref()?;
+        let ratio = basis.prompt_tokens as f64 / basis.request_bytes as f64;
+        let spans = conversation.message_spans();
+        let first = self.opening_messages.min(spans.len());
         let last = tail_start - 1;
         let start_offset = spans[first].start;
         let end_offset = spans[last].end;
@@ -596,6 +794,18 @@ fn usage_field(usage: &Value, key: &str) -> i64 {
 fn checkpoint_message_len(content: &str) -> usize {
     let mut out = String::from("{\"role\":\"user\",\"content\":");
     out.push_str(&json_string(content));
+    out.push('}');
+    out.len()
+}
+
+/// The exact byte length a pruned tool result's message adds to the request:
+/// the same shape [`crate::conversation`] writes for a tool result (piece
+/// 9c prices the plan's savings with it).
+fn tool_result_message_len(content: &str, tool_call_id: &str) -> usize {
+    let mut out = String::from("{\"role\":\"tool\",\"content\":");
+    out.push_str(&json_string(content));
+    out.push_str(",\"tool_call_id\":");
+    out.push_str(&json_string(tool_call_id));
     out.push('}');
     out.len()
 }

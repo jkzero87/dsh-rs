@@ -12,12 +12,14 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use dsh_agent::agent_loop::{
-    ApprovalRecord, Model, SessionLog, Stop, ToolOutcome, Tools, TurnEnd, run_logged,
+    ApprovalRecord, Model, RetryRecord, SessionLog, Stop, ToolOutcome, Tools, TurnEnd, run_logged,
     run_logged_compacting,
 };
 use dsh_agent::compaction::{
-    CHECKPOINT_PREAMBLE, Compactor, Summarizer, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG,
-    USER_MESSAGES_HEADING, USER_MESSAGES_LIMIT, UserEntry, UserLedger, user_messages_block,
+    CHECKPOINT_PREAMBLE, COMPACTION_RETRIES, Compactor, PRUNE_HEAD_CHARS, PRUNE_MARKER,
+    PRUNE_TAIL_CHARS, PRUNE_THRESHOLD_CHARS, Summarizer, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG,
+    USER_MESSAGES_HEADING, USER_MESSAGES_LIMIT, UserEntry, UserLedger, prune_text,
+    user_messages_block,
 };
 use dsh_agent::conversation::Conversation;
 use dsh_agent::live::OpeningMessage;
@@ -248,6 +250,18 @@ impl SessionLog for CountingLog {
     }
     fn compaction_end_error(&mut self, _turn: u64, _compaction_id: &str, _error: &str) {
         self.events.push("compaction/end-error".to_string());
+    }
+    fn compaction_prune(
+        &mut self,
+        message_index: u64,
+        _shadowed_token_count: u64,
+        _head_chars: u64,
+        _tail_chars: u64,
+    ) {
+        self.events.push(format!("compaction/prune {message_index}"));
+    }
+    fn llm_retry(&mut self, _turn: u64, _step: u64, record: &RetryRecord) {
+        self.events.push(format!("llm/retry {}", record.retry));
     }
     fn step_end(&mut self, _turn: u64, _step: u64) {
         self.events.push("step/end".to_string());
@@ -1521,5 +1535,406 @@ fn two_compactions_keep_every_user_message_exactly_once() {
         region.contains(&format!("1. (turn 2) {prompt_two}"))
             && region.contains(&format!("2. (turn 3) {prompt_three}")),
         "the last checkpoint's block holds both later prompts, in order: {region}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Piece 9c: pruning long tool results before summarizing. The pre-call check
+// prices the model-free prune plan first: when the pruned conversation alone
+// lands at or below 90% of the trigger the plan lands and no summary is
+// asked for; when pruning alone is not enough the summary runs; when the
+// summary fails the plan lands after the failure and the run is re-estimated.
+// ---------------------------------------------------------------------------
+
+/// The marker as it lands in a request: the conversation text is JSON and
+/// the marker's newlines are escaped there, so tests search the bracketed
+/// core.
+const PRUNE_MARK: &str = "[... tool result middle pruned ...]";
+
+/// The piece 9c scenario: the opening, two tool-call/result groups with big
+/// results, and the user message closing the priced request; the basis
+/// prices that request with 3000 prompt tokens and the next user message is
+/// what the estimate counts. `pick` chooses the trigger from the measured
+/// estimate and the savings the first big result alone would give. Returns
+/// the conversation, the compactor, the estimate and the savings.
+fn prune_scenario(
+    pick: impl Fn(f64, f64) -> f64,
+    big_chars: usize,
+) -> (Conversation, Compactor, f64, f64) {
+    let mut conversation = opened_conversation();
+    conversation.push(&Message::Assistant {
+        content: Some("working on 1".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call-1".to_string(),
+            name: "read".to_string(),
+            arguments: "{}".to_string(),
+        }],
+    });
+    let before_r1 = conversation.request().len();
+    conversation.push(&Message::ToolResult {
+        content: "x".repeat(big_chars),
+        tool_call_id: "call-1".to_string(),
+    });
+    let r1_bytes = conversation.request().len() - before_r1;
+    conversation.push(&Message::Assistant {
+        content: Some("working on 2".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call-2".to_string(),
+            name: "read".to_string(),
+            arguments: "{}".to_string(),
+        }],
+    });
+    conversation.push(&Message::ToolResult {
+        content: "y".repeat(big_chars),
+        tool_call_id: "call-2".to_string(),
+    });
+    conversation.push(&Message::User("both read".to_string()));
+
+    // Price the request the way the loop does after the response.
+    let bytes = conversation.request().len();
+    let messages_end = conversation.messages_end();
+    conversation.push(&Message::User("next".to_string()));
+
+    // The savings the first big result alone would give: its message bytes
+    // minus the pruned message's bytes, at the request's tokens-per-byte
+    // ratio — the same price `prune_savings` computes.
+    let pruned = Message::ToolResult {
+        content: prune_text(&"x".repeat(big_chars), PRUNE_HEAD_CHARS, PRUNE_TAIL_CHARS),
+        tool_call_id: "call-1".to_string(),
+    };
+    let mut scratch = opened_conversation();
+    let before_pruned = scratch.request().len();
+    scratch.push(&pruned);
+    let pruned_bytes = scratch.request().len() - before_pruned;
+    let ratio = 3000.0 / bytes as f64;
+    let savings = (r1_bytes - pruned_bytes) as f64 * ratio;
+
+    // The estimate of the next call, from a provisional compactor with the
+    // same basis, before the trigger is chosen.
+    let provisional = {
+        let mut c = Compactor::new(3, 1);
+        c.on_response(bytes, messages_end, &usage(3000, 5));
+        c
+    };
+    let estimate = provisional
+        .estimate(&conversation)
+        .expect("the basis prices the estimate");
+    let compact_at = pick(estimate, savings) as u64;
+    let mut compactor = Compactor::new(3, compact_at);
+    compactor.on_response(bytes, messages_end, &usage(3000, 5));
+    (conversation, compactor, estimate, savings)
+}
+
+/// The pruned conversation alone lands under 90% of the trigger: the plan
+/// lands, no summary is asked for, and the tail's big result survives whole.
+#[test]
+fn prune_alone_lands_under_ninety_percent_without_a_summary() {
+    let (mut conversation, mut compactor, estimate, savings) =
+        prune_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 43_000);
+    assert!(
+        estimate > (estimate - savings) / 0.9,
+        "the prune window must be non-empty (estimate {estimate}, savings {savings})"
+    );
+    let events = Events::new();
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::new(),
+        events,
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog {
+        events: Vec::new(),
+    };
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
+        .expect("the pruned conversation lands under 90% of the trigger");
+    assert_eq!(
+        log.count("compaction/prune"),
+        1,
+        "one result pruned: {:?}",
+        log.events
+    );
+    assert_eq!(
+        log.count("compaction/start"),
+        0,
+        "no compaction transaction ran: {:?}",
+        log.events
+    );
+    assert!(
+        summarizer.requests.is_empty(),
+        "the summary was not asked for"
+    );
+    let request = conversation.request();
+    assert!(
+        request.contains(PRUNE_MARK),
+        "the pruned result carries the marker"
+    );
+    assert!(
+        request.contains(&"x".repeat(PRUNE_HEAD_CHARS)),
+        "the pruned head survived"
+    );
+    assert!(
+        !request.contains(&"x".repeat(43_000)),
+        "the pruned middle is gone"
+    );
+    assert!(
+        request.contains(&"y".repeat(43_000)),
+        "the tail's result survived whole"
+    );
+    assert!(
+        !request.contains(CHECKPOINT_PREAMBLE),
+        "no checkpoint was spliced"
+    );
+}
+
+/// Pruning alone is not enough — the trigger stays above the pruned
+/// estimate, so the summary runs and the plan never lands.
+#[test]
+fn prune_not_enough_falls_through_to_the_summary() {
+    let (mut conversation, mut compactor, estimate, savings) =
+        prune_scenario(|est, sav| (est - sav) / 0.9 - 300.0, 43_000);
+    assert!(
+        estimate - savings > 0.9 * ((estimate - savings) / 0.9 - 300.0),
+        "pruning alone must not land the trigger (estimate {estimate}, savings {savings})"
+    );
+    let events = Events::new();
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::from([summary_turn("the summary")]),
+        events,
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog {
+        events: Vec::new(),
+    };
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
+        .expect("the summary lands the trigger");
+    assert_eq!(
+        log.count("compaction/prune"),
+        0,
+        "the plan never landed: {:?}",
+        log.events
+    );
+    assert_eq!(summarizer.requests.len(), 1, "one summary call");
+    assert_eq!(log.count("compaction/start"), 1);
+    assert_eq!(log.count("compaction/end"), 1);
+    let request = conversation.request();
+    assert!(
+        request.contains(CHECKPOINT_PREAMBLE),
+        "the checkpoint was spliced"
+    );
+    assert!(
+        !request.contains(PRUNE_MARK),
+        "the range was replaced by the checkpoint, not pruned"
+    );
+}
+
+/// The summary fails: the plan lands after the failure, the run is
+/// re-estimated, and the pruned conversation fits the window, so it goes on.
+#[test]
+fn a_failed_summary_lands_the_plan_after_the_failure() {
+    let (mut conversation, mut compactor, _estimate, _savings) =
+        prune_scenario(|est, sav| (est - sav) / 0.9 - 300.0, 43_000);
+    // An empty script: every attempt answers with an empty turn, which the
+    // compactor rejects as a bad summary.
+    let events = Events::new();
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::new(),
+        events,
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog {
+        events: Vec::new(),
+    };
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
+        .expect("the pruned conversation fits the window after the failure");
+    assert_eq!(
+        summarizer.requests.len(),
+        1 + COMPACTION_RETRIES as usize,
+        "every summary attempt was made"
+    );
+    assert_eq!(
+        log.count("compaction/prune"),
+        1,
+        "the plan landed after the failure: {:?}",
+        log.events
+    );
+    assert_eq!(log.count("compaction/start"), 1);
+    assert_eq!(log.count("compaction/end-error"), 1);
+    let request = conversation.request();
+    assert!(
+        request.contains(PRUNE_MARK),
+        "the pruned result carries the marker"
+    );
+    assert!(
+        !request.contains(CHECKPOINT_PREAMBLE),
+        "the failed summary spliced nothing"
+    );
+}
+
+/// The threshold is exclusive: 8192 characters stay whole — the plan skips
+/// the result and the summary runs — while 8193 characters prune alone.
+#[test]
+fn the_prune_threshold_separates_8192_from_8193_characters() {
+    // At the threshold: the result stays whole, the plan is empty and the
+    // summary runs.
+    let (mut conversation, mut compactor, _estimate, _savings) =
+        prune_scenario(|est, _sav| est - 100.0, PRUNE_THRESHOLD_CHARS);
+    let events = Events::new();
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::from([summary_turn("the summary")]),
+        events,
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog {
+        events: Vec::new(),
+    };
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
+        .expect("the summary lands the trigger");
+    assert_eq!(
+        log.count("compaction/prune"),
+        0,
+        "8192 characters stay unpruned: {:?}",
+        log.events
+    );
+    assert_eq!(summarizer.requests.len(), 1);
+    assert!(
+        conversation.request().contains(CHECKPOINT_PREAMBLE),
+        "the checkpoint was spliced"
+    );
+
+    // One over: the plan prunes it alone.
+    let (mut conversation, mut compactor, estimate, savings) =
+        prune_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, PRUNE_THRESHOLD_CHARS + 1);
+    assert!(
+        estimate > (estimate - savings) / 0.9,
+        "the prune window must be non-empty (estimate {estimate}, savings {savings})"
+    );
+    let events = Events::new();
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::new(),
+        events,
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog {
+        events: Vec::new(),
+    };
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
+        .expect("the pruned conversation lands under 90% of the trigger");
+    assert_eq!(
+        log.count("compaction/prune"),
+        1,
+        "8193 characters prune: {:?}",
+        log.events
+    );
+    assert!(
+        summarizer.requests.is_empty(),
+        "the summary was not asked for"
+    );
+    let request = conversation.request();
+    assert!(
+        request.contains(PRUNE_MARK),
+        "the pruned result carries the marker"
+    );
+    assert!(
+        !request.contains(&"x".repeat(PRUNE_THRESHOLD_CHARS + 1)),
+        "the full run is gone"
+    );
+}
+
+/// `prune_text` counts characters, so a multibyte result is pruned on
+/// character boundaries: the head, the marker and the tail stay whole, and
+/// budgets that swallow the text leave it intact with one marker.
+#[test]
+fn prune_text_keeps_character_boundaries_on_multibyte_text() {
+    let text = "á".repeat(10_000); // two bytes per character
+    let pruned = prune_text(&text, PRUNE_HEAD_CHARS, PRUNE_TAIL_CHARS);
+    let head: String = pruned.chars().take(PRUNE_HEAD_CHARS).collect();
+    assert_eq!(
+        head,
+        text.chars().take(PRUNE_HEAD_CHARS).collect::<String>(),
+        "the head is the first 4096 characters, whole"
+    );
+    assert!(pruned.contains(PRUNE_MARKER), "the marker sits between");
+    assert!(
+        pruned.ends_with(&"á".repeat(PRUNE_TAIL_CHARS)),
+        "the tail is the last 1024 characters, whole"
+    );
+    let expected_chars = PRUNE_HEAD_CHARS + PRUNE_MARKER.chars().count() + PRUNE_TAIL_CHARS;
+    assert_eq!(
+        pruned.chars().count(),
+        expected_chars,
+        "head + marker + tail characters only"
+    );
+
+    // Budgets that swallow the whole text: the tail side is empty and the
+    // text survives with the marker after it.
+    assert_eq!(prune_text("ab", 100, 100), format!("ab{PRUNE_MARKER}"));
+    // Budgets that exactly fill the text: no overlap, no duplication.
+    assert_eq!(
+        prune_text(&"c".repeat(20), 10, 10),
+        format!("{}{PRUNE_MARKER}{}", "c".repeat(10), "c".repeat(10))
+    );
+}
+
+/// A pruned result is never pruned again: its 5159 characters are under the
+/// threshold, so the next call's plan skips it — and when that call's
+/// summary fails, the (empty) plan lands nothing.
+#[test]
+fn a_pruned_result_is_never_pruned_again() {
+    let (mut conversation, mut compactor, _estimate, _savings) =
+        prune_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 43_000);
+    // An empty script: if the second call's plan were not empty, the failed
+    // summary would land it and log a second prune.
+    let events = Events::new();
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::new(),
+        events,
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog {
+        events: Vec::new(),
+    };
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
+        .expect("the first call prunes alone");
+    assert_eq!(log.count("compaction/prune"), 1);
+    assert!(
+        summarizer.requests.is_empty(),
+        "the first call asked for no summary"
+    );
+
+    // Price the pruned conversation again and push the next message.
+    let bytes = conversation.request().len();
+    let messages_end = conversation.messages_end();
+    compactor.on_response(bytes, messages_end, &usage(3000, 5));
+    conversation.push(&Message::User("again".to_string()));
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 2, None)
+        .expect("the pruned conversation fits the window");
+    assert_eq!(
+        log.count("compaction/prune"),
+        1,
+        "the pruned result was not re-pruned: {:?}",
+        log.events
+    );
+    assert_eq!(
+        summarizer.requests.len(),
+        1 + COMPACTION_RETRIES as usize,
+        "the second call ran the summary — the plan was empty"
+    );
+    let request = conversation.request();
+    assert_eq!(
+        request.matches(PRUNE_MARK).count(),
+        1,
+        "the marker survived exactly once"
+    );
+    assert!(
+        !request.contains(CHECKPOINT_PREAMBLE),
+        "the failed summary spliced nothing"
     );
 }
