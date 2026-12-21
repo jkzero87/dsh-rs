@@ -13,12 +13,18 @@
 //! The rules are written up in `scratch/e4/notes-e4a.md`; the oracle is the 63
 //! recordings in `scratch/e4/rec` (`tests/recorded.rs`, ignored).
 //!
+//! Piece E4a2 adds the SLOT protocol's two commands (`scratch/e4/notes-e4a2.md`):
+//! `prompt_cmd` — the PROMPT line + body (process_slots.py:277-284) — and
+//! `bgen_cmd` — the BGEN line with sampling keys, the grammar key and the token
+//! cap (process_batch.py:45-73, 311-330). The oracle is the 24 recorded chat
+//! requests in scratch/e4/oracle-1 (`tests/recorded_slots.rs`, ignored).
+//!
 //! Scope: the text path (the engine printed `INFO text_prompt=1`) of a chat
 //! request. `gent` panics when the request body does not render (image parts,
 //! bad tool schemas, ...): the recorded requests all render, and the signature
 //! has no `Result`.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 mod sse;
 pub use sse::ChatStream;
@@ -45,6 +51,17 @@ pub struct WireConfig {
     /// `--fit-max-tokens`: text.clip = unset or fit_max_tokens
     /// (service_prompt.py:257).
     pub fit_max_tokens: bool,
+    /// The grammar system on: the server's `grammar` flag, whose default is
+    /// True (config.py:36, flag_table default), and `grammar_engine`, which
+    /// defaults on with it (service.py:58).
+    pub grammar: bool,
+    /// The server's default thinking budget (`--reasoning-budget-tokens`,
+    /// service_core.py:384 read at 462), used when the request names none.
+    pub reasoning_budget_tokens: Option<i64>,
+    /// The server's default effort when the request names no effort and no
+    /// thinking switch (`--reasoning-effort`; thinking_kwargs,
+    /// service_prompt.py:147-153). None: the server names no default.
+    pub default_reasoning_effort: Option<&'static str>,
 }
 
 /// The values Basalt 0.9.0 used for this model in the E4 recordings: the
@@ -64,6 +81,33 @@ pub const RECORDED_SERVER: WireConfig = WireConfig {
     seed: None,
     max_context: 131072,
     fit_max_tokens: true,
+    grammar: true,
+    reasoning_budget_tokens: None,
+    default_reasoning_effort: None,
+};
+
+/// The server that produced scratch/e4/oracle-1: manifiestate_qwen4 starts
+/// Basalt 0.9.0 with `--max-context 131072 --reasoning-effort medium
+/// --reasoning-budget-tokens 16384 --answer-room 0 --fit-max-tokens`
+/// (~/bin/manifiestate_qwen4:57-63), so the model file's sampling defaults
+/// (temperature=1.0 top_p=0.95 top_k=20) stand. `--answer-room` is not needed:
+/// answer_budget runs only for unclipped prompts (service.py:218), and every
+/// recorded request is clipped.
+pub const ORACLE_SERVER: WireConfig = WireConfig {
+    temperature: Some(1.0),
+    top_p: Some(0.95),
+    top_k: Some(20),
+    min_p: None,
+    presence_penalty: None,
+    frequency_penalty: None,
+    repetition_penalty: None,
+    penalty_last_n: None,
+    seed: None,
+    max_context: 131072,
+    fit_max_tokens: true,
+    grammar: true,
+    reasoning_budget_tokens: Some(16384),
+    default_reasoning_effort: Some("medium"),
 };
 
 /// The engine rejects prompt + max_new + 8 > context (serve/prompt.py:12).
@@ -76,34 +120,7 @@ const THINK_CLOSE_MAX: i64 = (1 << 31) - 1;
 
 /// Build the full engine request (GENT line, newline, body).
 pub fn gent(request: &Value, cfg: &WireConfig) -> Vec<u8> {
-    let segments = engine_prompt::render(request)
-        .unwrap_or_else(|e| panic!("engine-wire: request does not render: {e}"));
-
-    // Body and spans: the segments joined, the plain spans and the cuts of the
-    // model's render_spans (serve/models/qwen4.py:54-63). Empty segments are
-    // skipped everywhere; cuts drop the last segment's end (cuts[:-1]).
-    let mut body: Vec<u8> = Vec::new();
-    let mut plain: Vec<(usize, usize)> = Vec::new();
-    let mut cuts: Vec<usize> = Vec::new();
-    let mut at = 0usize;
-    for seg in &segments {
-        if seg.text.is_empty() {
-            continue;
-        }
-        let start = at;
-        at += seg.text.len();
-        body.extend_from_slice(seg.text.as_bytes());
-        if !seg.special {
-            plain.push((start, at));
-        }
-        cuts.push(at);
-    }
-    cuts.pop();
-    // byte_cuts: sorted set of byte offsets (serve/prompt.py:91-94). Segment
-    // boundaries are already ascending, so the sort is a no-op here; the dedup
-    // guards a hypothetical zero-length gap.
-    cuts.sort_unstable();
-    cuts.dedup();
+    let (body, plain, cuts) = render_spans(request);
 
     // max_new (notes-e4a.md "max_new"): the request's first truthy
     // max_completion_tokens / max_tokens, else ctx - CTX_SLACK.
@@ -129,31 +146,136 @@ pub fn gent(request: &Value, cfg: &WireConfig) -> Vec<u8> {
     }
     out.push(b' ');
     out.extend_from_slice(body.len().to_string().as_bytes());
-    // header_words (serve/prompt.py:97-100): each word carries its leading
-    // space; a word is left out when its list is empty.
-    if !plain.is_empty() {
-        out.extend_from_slice(b" plain=");
-        for (i, (a, b)) in plain.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(a.to_string().as_bytes());
-            out.push(b':');
-            out.extend_from_slice(b.to_string().as_bytes());
-        }
-    }
-    if !cuts.is_empty() {
-        out.extend_from_slice(b" cut=");
-        for (i, c) in cuts.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(c.to_string().as_bytes());
-        }
-    }
+    out.extend_from_slice(header_words(&plain, &cuts).as_bytes());
     out.push(b'\n');
     out.extend_from_slice(&body);
     out
+}
+
+/// Body and spans of the request (serve/prompt.py:79-100): the segments joined,
+/// the plain spans and the cuts of the model's render_spans
+/// (serve/models/qwen4.py:54-63). Empty segments are skipped everywhere; cuts
+/// drop the last segment's end (cuts[:-1]).
+fn render_spans(request: &Value) -> (Vec<u8>, Vec<(usize, usize)>, Vec<usize>) {
+    let segments = engine_prompt::render(request)
+        .unwrap_or_else(|e| panic!("engine-wire: request does not render: {e}"));
+    let mut body: Vec<u8> = Vec::new();
+    let mut plain: Vec<(usize, usize)> = Vec::new();
+    let mut cuts: Vec<usize> = Vec::new();
+    let mut at = 0usize;
+    for seg in &segments {
+        if seg.text.is_empty() {
+            continue;
+        }
+        let start = at;
+        at += seg.text.len();
+        body.extend_from_slice(seg.text.as_bytes());
+        if !seg.special {
+            plain.push((start, at));
+        }
+        cuts.push(at);
+    }
+    cuts.pop();
+    // byte_cuts: sorted set of byte offsets (serve/prompt.py:91-94). Segment
+    // boundaries are already ascending, so the sort is a no-op here; the dedup
+    // guards a hypothetical zero-length gap.
+    cuts.sort_unstable();
+    cuts.dedup();
+    (body, plain, cuts)
+}
+
+/// header_words (serve/prompt.py:97-100): " plain=a:b,c:d cut=x,y,z"; each word
+/// carries its leading space and a word is left out when its list is empty.
+fn header_words(plain: &[(usize, usize)], cuts: &[usize]) -> String {
+    let mut s = String::new();
+    if !plain.is_empty() {
+        s.push_str(" plain=");
+        for (i, (a, b)) in plain.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&a.to_string());
+            s.push(':');
+            s.push_str(&b.to_string());
+        }
+    }
+    if !cuts.is_empty() {
+        s.push_str(" cut=");
+        for (i, c) in cuts.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&c.to_string());
+        }
+    }
+    s
+}
+
+/// E4a2: the PROMPT command Basalt 0.9.0 sends to the SLOT engine for a chat
+/// request (process_slots.py:277-284 `_hold_prompt`):
+///
+/// ```text
+/// PROMPT {len(body)}{header_words}\n{body}
+/// ```
+///
+/// No sampling keys and no max_new on the line; the body has no trailing
+/// newline — the next command byte follows it directly. The engine answers
+/// `PROMPT <handle> <ntok>`; `#<handle>` is the BGEN ref. `cfg` carries nothing
+/// the PROMPT line needs; it is kept for symmetry with `bgen_cmd`.
+pub fn prompt_cmd(request: &Value, cfg: &WireConfig) -> Vec<u8> {
+    let _ = cfg;
+    let (body, plain, cuts) = render_spans(request);
+    let mut out: Vec<u8> = Vec::with_capacity(body.len() + 64);
+    out.extend_from_slice(b"PROMPT ");
+    out.extend_from_slice(body.len().to_string().as_bytes());
+    out.extend_from_slice(header_words(&plain, &cuts).as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(&body);
+    out
+}
+
+/// E4a2: the BGEN command Basalt 0.9.0 sends for the prompt held under
+/// `handle` (process_batch.py:325-330):
+///
+/// ```text
+/// BGEN 0 {left}{keys} #{handle}
+/// ```
+///
+/// Slot 0: the recorded server ran one slot (INFO batch_slots=1). Keys are the
+/// sampling keys plus the grammar key (process.py:784) plus ` clip=1` when
+/// ids.clip (process_batch.py:47-49: unset max_new or --fit-max-tokens).
+/// `left` is the first run's: min(cap_limit - len(out), slot room) with
+/// out = [] (process_batch.py:313-320). The room clamp needs the engine's
+/// prompt token count — the PROMPT reply — which this signature does not take,
+/// so only the n=0 ceiling is applied here (scratch/e4/notes-e4a2.md); no
+/// recorded request is near it. `more=1` (another request waits) and the
+/// continuation ref `+ids` never occur in the oracle and are not built.
+pub fn bgen_cmd(request: &Value, cfg: &WireConfig, handle: i64) -> Vec<u8> {
+    let thinking = thinking_on(request, cfg);
+    let checked = checked_max_tokens(request);
+    let unset = checked <= 0;
+    let ctx = i64::from(cfg.max_context);
+    // service_prompt.py:254-256: max_new = the request's first truthy
+    // max_completion_tokens / max_tokens, else ctx - CTX_SLACK.
+    let mut cap = if unset { ctx - CTX_SLACK } else { checked };
+    // service.py:221-226 (first pass, thought = 0): a thinking budget under
+    // the cap becomes the cap; without thinking there is no budget (service.py:65).
+    if thinking {
+        if let Some(budget) = budget_of(request, cfg) {
+            cap = cap.min(budget);
+        }
+    }
+    // prompt.py:106-117 (settle) clamps against the engine's prompt token count;
+    // bgen_cmd does not receive it, so only the n=0 ceiling is applied.
+    let left = cap.min(ctx - CTX_SLACK);
+    // process_batch.py:47-49: keys, then clip=1 when ids.clip.
+    let clip_text = unset || cfg.fit_max_tokens;
+    let mut keys = sampling_keys(request, cfg);
+    keys.push_str(&grammar_key(request, cfg, thinking));
+    if clip_text {
+        keys.push_str(" clip=1");
+    }
+    format!("BGEN 0 {left}{keys} #{handle}").into_bytes()
 }
 
 /// `_checked_max_tokens` (serve/handler_body.py:26-38): the first key present
@@ -310,6 +432,424 @@ fn sampling_keys(request: &Value, cfg: &WireConfig) -> String {
     keys
 }
 
+/// An effort level a request (or the server default) names: `minimal` is its
+/// own case for a template without that level, every other level thinks.
+enum Effort {
+    Minimal,
+    Thinks,
+}
+
+/// Whether the reply may open a thinking block, as the server decides it
+/// (service_prompt.py:133-153 `thinking_on`/`minimal_off`/`thinking_kwargs` +
+/// frontend.py:724-745): an off from any field wins; else the effort level
+/// decides. Qwen4 (qwen4.py:125 extends Qwen, qwen.py:22-34): minimal_effort
+/// =false and none_effort=false (models/__init__.py:42-43), so `minimal` and
+/// `enable_thinking: false` both turn thinking off. With no field at all the
+/// server's default effort applies (service_prompt.py:151-153).
+fn thinking_on(request: &Value, cfg: &WireConfig) -> bool {
+    // None = not named; the template's default is on (service_prompt.py:137).
+    let mut enable_thinking: Option<bool> = None;
+    let mut effort: Option<Effort> = None;
+    // llama_budget(reasoning_budget) (frontend.py:734, 146-158): 0 is thinking
+    // off, a negative is unbounded (the top level), N > 0 is a token level.
+    if let Some(b) = request.get("reasoning_budget").filter(|v| !v.is_null()) {
+        let n = int_of(b).unwrap_or_else(|| panic!("reasoning_budget: expected a whole number, not {b}"));
+        if n == 0 {
+            enable_thinking = Some(false);
+        } else {
+            effort = Some(Effort::Thinks);
+        }
+    }
+    // effort_kwargs(reasoning_effort or reasoning.effort) (frontend.py:735).
+    let eff = request
+        .get("reasoning_effort")
+        .filter(|v| !v.is_null())
+        .or_else(|| request.get("reasoning").and_then(|r| r.get("effort")).filter(|v| !v.is_null()));
+    apply_effort(eff, &mut enable_thinking, &mut effort);
+    // The generic off switches (frontend.py:736-739).
+    if request.get("reasoning").and_then(|r| r.get("enabled")) == Some(&Value::Bool(false)) {
+        enable_thinking = Some(false);
+    }
+    if request.get("enable_thinking") == Some(&Value::Bool(false)) {
+        enable_thinking = Some(false);
+    }
+    // chat_template_kwargs (frontend.py:740-745): "thinking" is Qwen4's own
+    // name for enable_thinking and wins over it.
+    if let Some(t) = request.get("chat_template_kwargs").and_then(|v| v.as_object()) {
+        apply_effort(t.get("reasoning_effort"), &mut enable_thinking, &mut effort);
+        let switch_off = t.contains_key("enable_thinking") && !t.contains_key("thinking") && !truthy(t.get("enable_thinking"));
+        let thinking_off = t.contains_key("thinking") && !truthy(t.get("thinking"));
+        if switch_off || thinking_off {
+            enable_thinking = Some(false);
+        }
+    }
+    // minimal_off (service_prompt.py:141-145): Qwen4 has no minimal level, so
+    // minimal turns thinking off.
+    if matches!(effort, Some(Effort::Minimal)) {
+        effort = None;
+        enable_thinking = Some(false);
+    }
+    // thinking_kwargs (service_prompt.py:147-153): the server's default effort
+    // when the request names no effort and no thinking switch.
+    if effort.is_none() && enable_thinking.is_none() {
+        if let Some(d) = cfg.default_reasoning_effort {
+            apply_effort(Some(&Value::String(d.to_string())), &mut enable_thinking, &mut effort);
+        }
+    }
+    // thinking_on (service_prompt.py:133-139): enable_thinking not False -> on;
+    // none_effort=false, so an off stays off.
+    enable_thinking != Some(false)
+}
+
+/// `effort_kwargs` (serve/frontend.py:121-133) applied to one field: None or ""
+/// names nothing, False turns thinking off, a level names it, unknown is a 400.
+fn apply_effort(v: Option<&Value>, et: &mut Option<bool>, effort: &mut Option<Effort>) {
+    let Some(v) = v.filter(|v| !v.is_null()) else { return };
+    if v.as_str() == Some("") {
+        return; // frontend.py:123: None or "" names nothing
+    }
+    if v.is_boolean() {
+        // frontend.py:125-126: False turns thinking off; True reaches str(value)
+        // = "true", which is not in EFFORT: a 400.
+        if v.as_bool() == Some(false) {
+            *et = Some(false);
+        } else {
+            panic!("unknown reasoning effort {v}");
+        }
+        return;
+    }
+    // frontend.py:127: str(value).strip().lower().
+    let key = if let Some(s) = v.as_str() {
+        s.trim().to_lowercase()
+    } else if let Some(i) = int_of(v) {
+        i.to_string()
+    } else {
+        // str(float) is never a digit string or an EFFORT key: a 400.
+        panic!("unknown reasoning effort {v}");
+    };
+    // frontend.py:128-129: a digit string 1..100 is a level the dialect takes.
+    if !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = key.parse::<i64>() {
+            if (1..=100).contains(&n) {
+                *effort = Some(Effort::Thinks);
+                return;
+            }
+        }
+    }
+    // EFFORT (frontend.py:116-117).
+    match key.as_str() {
+        "none" | "off" | "disabled" | "false" | "no_think" => *et = Some(false),
+        "minimal" => *effort = Some(Effort::Minimal),
+        "low" | "medium" | "high" | "xhigh" | "max" | "maximum" => *effort = Some(Effort::Thinks),
+        _ => panic!("unknown reasoning effort {v}"),
+    }
+}
+
+/// `Service.reasoning_budget` (service_core.py:448-469): the request's thinking
+/// budget, else the server's default (use_default, service.py:65); 0 or less is
+/// none. Fields: reasoning_budget_tokens, thinking_budget_tokens,
+/// reasoning_budget, then Anthropic's thinking.budget_tokens.
+fn budget_of(request: &Value, cfg: &WireConfig) -> Option<i64> {
+    let mut value = None;
+    for key in ["reasoning_budget_tokens", "thinking_budget_tokens", "reasoning_budget"] {
+        if let Some(v) = request.get(key).filter(|v| !v.is_null()) {
+            value = Some(v);
+            break;
+        }
+    }
+    if value.is_none() {
+        value = request.get("thinking").and_then(|t| t.get("budget_tokens")).filter(|v| !v.is_null());
+    }
+    let Some(v) = value else {
+        return cfg.reasoning_budget_tokens;
+    };
+    let n = if v.is_boolean() {
+        panic!("reasoning budget: expected a whole number, not {v}");
+    } else if let Some(i) = int_of(v) {
+        i
+    } else {
+        match v.as_f64() {
+            Some(f) if f == f.trunc() => f as i64, // service_core.py:465-466
+            _ => panic!("reasoning budget: expected a whole number, not {v}"),
+        }
+    };
+    (n > 0).then_some(n)
+}
+
+/// The ` grammar=<JSON>` key (process.py:784 -> api/grammar.py:119-124
+/// `engine_key`): compact, ASCII, no literal space. Thinking off appends
+/// "think": false to a grammar dict (service.py:57-64).
+fn grammar_key(request: &Value, cfg: &WireConfig, thinking: bool) -> String {
+    let mut spec = grammar_spec(request, cfg);
+    // service.py:57-64: thinking off and the grammar system on, a dict spec gets
+    // dict(spec, think=False). Qwen4: thinks_in_blocks=false
+    // (models/__init__.py:40) and grammar_bans_thinking=true (qwen.py:30), so a
+    // reply without a grammar spec gets no grammar key at all.
+    if !thinking && cfg.grammar {
+        if let Some(s) = spec.as_mut() {
+            s.as_object_mut()
+                .expect("grammar spec is an object")
+                .insert("think".into(), Value::Bool(false));
+        }
+    }
+    match spec {
+        None => String::new(),
+        Some(v) => format!(" grammar={}", py_json_ascii(&v).replace(' ', "\\u0020")),
+    }
+}
+
+/// `grammar_spec` (serve/api/grammar.py:54-79): the request's grammar value, or
+/// None. `enabled` is the server's grammar flag. The tools are the request's as
+/// received: the server's normalization (frontend.py:722-723) unwraps
+/// {"type":"function"} tools and `_as_function` rewraps them (grammar.py:38-51),
+/// so the calls come out the same.
+fn grammar_spec(request: &Value, cfg: &WireConfig) -> Option<Value> {
+    let response_format = request.get("response_format").filter(|v| v.is_object());
+    let mut answer: Option<Value> = None;
+    let kind = response_format.and_then(|rf| rf.get("type")).and_then(|t| t.as_str());
+    if kind == Some("json_schema") {
+        // grammar.py:62: `response_format.get("json_schema") or {}` — a falsy
+        // value is the empty spec; a truthy non-object is malformed (the server
+        // checks the shape earlier, handler_chat.py:36).
+        let spec = response_format
+            .and_then(|rf| rf.get("json_schema"))
+            .filter(|v| truthy(Some(v)) && v.is_object());
+        let fallback = Value::Object(serde_json::Map::new());
+        let spec = spec.unwrap_or(&fallback);
+        let strict = spec.get("strict") == Some(&Value::Bool(true));
+        if cfg.grammar || strict {
+            let schema = spec.get("schema").unwrap_or_else(|| panic!("response_format.json_schema: missing schema"));
+            answer = Some(json!({"kind": "json_schema", "schema": schema.clone()}));
+        }
+    } else if kind == Some("json_object") && cfg.grammar {
+        answer = Some(json!({"kind": "json_object"}));
+    }
+    // grammar.py:67-68: no tools offered -> the answer alone. tool_choice "none"
+    // offers no tools (handler_chat.py:35, tool_calls.py:188-190).
+    let (kind_tc, forced_name) = tool_choice_of(request.get("tool_choice"));
+    let tools: Option<&Vec<Value>> = match kind_tc {
+        "none" => None,
+        _ => request.get("tools").and_then(|t| t.as_array()).filter(|a| !a.is_empty()),
+    };
+    let Some(tools) = tools else { return answer };
+    // grammar.py:70-72: a JSON format under tool_choice auto holds the answer;
+    // with the grammar flag off, only strict tools keep a grammar.
+    let use_answer = answer.is_some() && kind_tc == "auto";
+    if !use_answer && !cfg.grammar && !strict_tools(request.get("tools").unwrap_or(&Value::Null)) {
+        return None;
+    }
+    let calls: Vec<Value> = tools.iter().map(as_function).collect();
+    if use_answer {
+        // grammar.py:74-75: dict(answer, tools=calls) - the tools key is appended.
+        let mut a = answer.take().expect("use_answer needs an answer");
+        a.as_object_mut().expect("answer is an object").insert("tools".into(), Value::Array(calls));
+        return Some(a);
+    }
+    // grammar.py:76-78: the request's tool_choice as received, "auto" when
+    // absent; a namespaced named choice is the bare function object.
+    let tc = match request.get("tool_choice").filter(|v| !v.is_null()) {
+        None => Value::String("auto".into()),
+        Some(v) if kind_tc == "named" && v.is_object() && truthy(v.get("namespace")) => {
+            // tool_choice_of returns the name for a named choice or panics.
+            json!({"type": "function", "function": {"name": forced_name.expect("named choice has a name")}})
+        }
+        Some(v) => v.clone(),
+    };
+    Some(json!({"kind": "tools", "tools": calls, "tool_choice": tc}))
+}
+
+/// `tool_choice_of` (serve/tool_calls.py:161-185): a client's tool_choice in any
+/// API's shape -> ("auto" | "none" | "required" | "named", the forced name). An
+/// unknown value is a 400.
+fn tool_choice_of(v: Option<&Value>) -> (&'static str, Option<String>) {
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return ("auto", None);
+    };
+    if let Some(s) = v.as_str() {
+        match s {
+            "auto" => return ("auto", None),
+            "none" => return ("none", None),
+            "required" => return ("required", None),
+            _ => {}
+        }
+    }
+    if let Some(obj) = v.as_object() {
+        let kind = obj.get("type").and_then(|t| t.as_str());
+        if kind == Some("auto") {
+            return ("auto", None);
+        }
+        if kind == Some("none") {
+            return ("none", None);
+        }
+        if matches!(kind, Some("any") | Some("required")) {
+            return ("required", None);
+        }
+        if matches!(kind, Some("function") | Some("tool") | Some("custom")) {
+            let name = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .or_else(|| obj.get("name").and_then(|n| n.as_str()))
+                .filter(|n| !n.is_empty());
+            if let Some(name) = name {
+                let full = match obj.get("namespace").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                    Some(space) => format!("{space}.{name}"),
+                    None => name.to_string(),
+                };
+                return ("named", Some(full));
+            }
+            panic!("tool_choice: a named choice needs the tool's name");
+        }
+    }
+    panic!("tool_choice: unsupported value");
+}
+
+/// `_as_function` (serve/api/grammar.py:38-51): a tool in the OpenAI
+/// function-object shape, opening non-strict parameters without mutating the
+/// tool. Key order kept: `parameters` replaces in place, appended when absent.
+fn as_function(tool: &Value) -> Value {
+    let wrapped = tool.get("type").and_then(|t| t.as_str()) == Some("function")
+        && tool.get("function").is_some_and(Value::is_object);
+    let src = if wrapped {
+        tool.get("function").expect("wrapped tool has a function object")
+    } else {
+        tool
+    };
+    // grammar.py:43: `if not fn.get("strict")` - any falsy strict is normalised.
+    if truthy(src.get("strict")) {
+        return if wrapped {
+            tool.clone()
+        } else {
+            json!({"type": "function", "function": src})
+        };
+    }
+    let mut fn_obj = src
+        .as_object()
+        .unwrap_or_else(|| panic!("tool: expected an object, not {src}"))
+        .clone();
+    match fn_obj.get("parameters") {
+        // grammar.py:44-47: no parameters -> {"additionalProperties": true}.
+        None => {
+            fn_obj.insert("parameters".into(), json!({"additionalProperties": true}));
+        }
+        // grammar.py:48-50: a parameters dict without additionalProperties gets it.
+        Some(p) if p.is_object() && p.get("additionalProperties").is_none() => {
+            let mut p = p.as_object().expect("parameters is an object").clone();
+            p.insert("additionalProperties".into(), Value::Bool(true));
+            fn_obj.insert("parameters".into(), Value::Object(p));
+        }
+        _ => {}
+    }
+    if wrapped {
+        let mut t = tool.as_object().expect("tool is an object").clone();
+        t.insert("function".into(), Value::Object(fn_obj));
+        Value::Object(t)
+    } else {
+        json!({"type": "function", "function": Value::Object(fn_obj)})
+    }
+}
+
+/// `_strict` (serve/api/grammar.py:21-35): True when a tool list (any API shape)
+/// or a schema spec has strict: true.
+fn strict_tools(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => {
+            if map.get("strict") == Some(&Value::Bool(true)) {
+                return true;
+            }
+            if let Some(f) = map.get("function") {
+                if strict_tools(f) {
+                    return true;
+                }
+            }
+            match map.get("tools") {
+                Some(t) if !t.is_null() => strict_tools(t),
+                _ => false,
+            }
+        }
+        Value::Array(arr) => arr.iter().any(strict_tools),
+        _ => false,
+    }
+}
+
+/// json.dumps(spec, ensure_ascii=True, allow_nan=False, separators=(",",":"))
+/// (api/grammar.py:119-124): compact, ASCII-only — every non-ASCII char as
+/// \\uXXXX (UTF-16 units, surrogate pairs for the rest) — Python's string
+/// escapes. Key order is the Value's (preserve_order).
+fn py_json_ascii(v: &Value) -> String {
+    let mut s = String::new();
+    write_py_json(v, &mut s);
+    s
+}
+
+fn write_py_json(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.push_str(&i.to_string());
+            } else if let Some(u) = n.as_u64() {
+                out.push_str(&u.to_string());
+            } else {
+                let f = n.as_f64().expect("finite number");
+                if f.is_nan() || f.is_infinite() {
+                    panic!("allow_nan=False: {f}");
+                }
+                out.push_str(&py_float_repr(f));
+            }
+        }
+        Value::String(s) => write_py_str(s, out),
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_py_json(x, out);
+            }
+            out.push(']');
+        }
+        Value::Object(m) => {
+            out.push('{');
+            for (i, (k, x)) in m.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_py_str(k, out);
+                out.push(':');
+                write_py_json(x, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_py_str(s: &str, out: &mut String) {
+    out.push('"');
+    let mut buf = [0u16; 2];
+    for c in s.chars() {
+        let u = c as u32;
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _c if u < 0x20 => out.push_str(&format!("\\u{u:04x}")),
+            c if u < 0x80 => out.push(c), // 0x20..=0x7f: ensure_ascii leaves these
+            _ => {
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
 /// The request's value for a sampling field when present and not null, else
 /// the model default (with_defaults, service_core.py:471-481).
 fn field(request: &Value, key: &str, default: Option<Value>) -> Value {
@@ -414,4 +954,160 @@ fn json_f64(v: f64) -> Value {
 
 fn json_i64(v: i64) -> Value {
     Value::from(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // grammar.py:61-64 + service.py:57-64: a json_schema answer with thinking
+    // off gets "think": false appended; engine_key (grammar.py:119-124) sends it
+    // compact and ASCII.
+    #[test]
+    fn json_schema_answer_gets_think_false() {
+        let req = json!({
+            "messages": [],
+            "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}
+        });
+        let spec = grammar_spec(&req, &ORACLE_SERVER).unwrap();
+        assert_eq!(spec, json!({"kind": "json_schema", "schema": {"type": "object"}}));
+        assert_eq!(
+            grammar_key(&req, &ORACLE_SERVER, false),
+            " grammar={\"kind\":\"json_schema\",\"schema\":{\"type\":\"object\"},\"think\":false}"
+        );
+        // Thinking on: no think key (service.py:58: `if not thinking ...`).
+        assert_eq!(
+            grammar_key(&req, &ORACLE_SERVER, true),
+            " grammar={\"kind\":\"json_schema\",\"schema\":{\"type\":\"object\"}}"
+        );
+    }
+
+    // A request without grammar and without tools gets no grammar key: the title
+    // request's BGEN line carries none (service.py:58-59, Qwen4 spec is None).
+    #[test]
+    fn no_grammar_no_key() {
+        let req = json!({"messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(grammar_key(&req, &ORACLE_SERVER, false), "");
+        assert_eq!(grammar_key(&req, &ORACLE_SERVER, true), "");
+    }
+
+    // grammar.py:38-51: a non-strict tool's parameters open with
+    // additionalProperties: true, in place; a strict tool is kept as-is.
+    #[test]
+    fn as_function_opens_parameters() {
+        let tool = json!({"type": "function", "function": {
+            "name": "x", "parameters": {"type": "object", "properties": {}}}});
+        assert_eq!(
+            as_function(&tool),
+            json!({"type": "function", "function": {"name": "x", "parameters": {
+                "type": "object", "properties": {}, "additionalProperties": true}}})
+        );
+        // Key order: parameters stays where it was ({**fn, "parameters": ...}).
+        let got = serde_json::to_string(&as_function(&tool)).unwrap();
+        assert!(got.contains("\"name\":\"x\",\"parameters\":"), "{got}");
+        // No parameters at all: a fresh {"additionalProperties": true}.
+        let bare = json!({"type": "function", "function": {"name": "y"}});
+        assert_eq!(
+            as_function(&bare),
+            json!({"type": "function", "function": {"name": "y", "parameters": {"additionalProperties": true}}})
+        );
+        // strict: true (grammar.py:43): kept as-is.
+        let strict = json!({"type": "function", "function": {"name": "z", "strict": true}});
+        assert_eq!(as_function(&strict), strict);
+    }
+
+    // grammar.py:54-79: tools with an answer under tool_choice auto hold
+    // dict(answer, tools=calls); without one, the tools grammar alone.
+    #[test]
+    fn tools_with_answer() {
+        let req = json!({
+            "messages": [],
+            "tools": [{"type": "function", "function": {"name": "x"}}],
+            "response_format": {"type": "json_object"}
+        });
+        let spec = grammar_spec(&req, &ORACLE_SERVER).unwrap();
+        // dict(answer, tools=calls) (grammar.py:75): the tools key is appended to
+        // the answer; no tool_choice key in this shape.
+        assert_eq!(
+            serde_json::to_string(&spec).unwrap(),
+            "{\"kind\":\"json_object\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"x\",\"parameters\":{\"additionalProperties\":true}}}]}"
+        );
+        // Without the answer, the tools grammar alone: tool_choice "auto" when
+        // the request names none (grammar.py:76).
+        let req = json!({"messages": [],
+                         "tools": [{"type": "function", "function": {"name": "x"}}]});
+        assert_eq!(
+            serde_json::to_string(&grammar_spec(&req, &ORACLE_SERVER).unwrap()).unwrap(),
+            "{\"kind\":\"tools\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"x\",\"parameters\":{\"additionalProperties\":true}}}],\"tool_choice\":\"auto\"}"
+        );
+    }
+
+    // frontend.py:116-117 EFFORT + service_prompt.py:133-153: the levels.
+    #[test]
+    fn thinking_levels() {
+        let cfg = ORACLE_SERVER;
+        let req = |eff: &str| json!({"reasoning_effort": eff});
+        assert!(thinking_on(&req("high"), &cfg));
+        assert!(thinking_on(&req("medium"), &cfg));
+        assert!(thinking_on(&req("xhigh"), &cfg));
+        assert!(!thinking_on(&req("none"), &cfg));
+        assert!(!thinking_on(&req("off"), &cfg));
+        assert!(!thinking_on(&req("minimal"), &cfg)); // minimal_effort=false, models/__init__.py:42
+        assert!(thinking_on(&json!({"enable_thinking": true}), &cfg));
+        assert!(!thinking_on(&json!({"enable_thinking": false}), &cfg));
+        // No field: the server's default effort (medium) keeps thinking on.
+        assert!(thinking_on(&json!({}), &cfg));
+    }
+
+    // service_core.py:448-469: the budget fields and the server default.
+    #[test]
+    fn budget_fields() {
+        let cfg = ORACLE_SERVER; // reasoning_budget_tokens: Some(16384)
+        assert_eq!(budget_of(&json!({}), &cfg), Some(16384));
+        assert_eq!(budget_of(&json!({"reasoning_budget_tokens": 500}), &cfg), Some(500));
+        assert_eq!(budget_of(&json!({"reasoning_budget_tokens": 0}), &cfg), None);
+        assert_eq!(budget_of(&json!({"thinking": {"budget_tokens": 300}}), &cfg), Some(300));
+        assert_eq!(budget_of(&json!({}), &RECORDED_SERVER), None);
+    }
+
+    // service.py:221-226 + process_batch.py:313-320: the first BGEN's left.
+    #[test]
+    fn bgen_left_and_keys() {
+        // max_tokens under the budget stands (oracle-1 #3: BGEN 0 80).
+        let req = json!({"messages": [], "max_tokens": 80, "reasoning_effort": "none"});
+        let line = String::from_utf8(bgen_cmd(&req, &ORACLE_SERVER, 3)).unwrap();
+        assert!(line.starts_with("BGEN 0 80 "), "{line}");
+        assert!(line.ends_with(" clip=1 #3"), "{line}");
+        // max_tokens over the budget with thinking on: the budget caps (oracle-1 #16).
+        let req = json!({"messages": [], "max_tokens": 23552, "reasoning_effort": "high"});
+        assert!(String::from_utf8(bgen_cmd(&req, &ORACLE_SERVER, 12)).unwrap().starts_with("BGEN 0 16384 "));
+        // Thinking off: no budget, max_new stands.
+        let req = json!({"messages": [], "max_tokens": 500, "reasoning_effort": "off"});
+        assert!(String::from_utf8(bgen_cmd(&req, &ORACLE_SERVER, 1)).unwrap().starts_with("BGEN 0 500 "));
+    }
+
+    // process_slots.py:282: PROMPT {nbytes}{header_words}\n{body} - no keys.
+    #[test]
+    fn prompt_line_has_no_keys() {
+        let req = json!({"messages": [{"role": "user", "content": "hola"}]});
+        let cmd = String::from_utf8(prompt_cmd(&req, &ORACLE_SERVER)).unwrap();
+        let (line, body) = cmd.split_once('\n').unwrap();
+        assert!(line.starts_with("PROMPT "), "{line}");
+        assert!(!line.contains("temperature"), "{line}");
+        let nbytes: usize = line["PROMPT ".len()..].split_whitespace().next().unwrap().parse().unwrap();
+        assert_eq!(nbytes, body.len());
+    }
+
+    // grammar.py:119-124: compact, ASCII, no literal space.
+    #[test]
+    fn engine_key_ascii_no_spaces() {
+        assert_eq!(py_json_ascii(&json!({"kind": "json_object"})), "{\"kind\":\"json_object\"}");
+        let v = json!({"s": "a\u{2019}b c\td\u{1f600}"});
+        // Non-ASCII as \uXXXX (UTF-16 units: the emoji is a surrogate pair),
+        // tab escaped, space literal here: the \u0020 spelling is grammar_key's
+        // replace (grammar.py:124).
+        assert_eq!(py_json_ascii(&v), "{\"s\":\"a\\u2019b c\\td\\ud83d\\ude00\"}");
+        let key = format!(" grammar={}", py_json_ascii(&v).replace(' ', "\\u0020"));
+        assert!(!key[" grammar=".len()..].contains(' '), "{key}");
+    }
 }
