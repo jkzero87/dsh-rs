@@ -3069,3 +3069,29 @@ Checks: `cargo test --release -p dsh-agent` every suite 0 failed (compaction 21 
 `cargo clippy --release --all-targets` exits 0 in both workspaces (the three pre-existing lints
 above are the only warnings, all in untouched test files); `cargo build --release -p dsh-agent`
 succeeds.
+
+## Task list: todo_write (2026-12-21)
+
+dsh's `todo_write` tool, ported byte for byte: the name, description, JSON schema and result
+text (`Updated todo list: {p} pending, {i} in progress, {c} completed.`) match dsh's
+`packages/todo/tool-todo` exactly. The list belongs to the session; a resumed session rebuilds
+it from its log the way dsh's restore does ("Context compaction removed your todo list from
+view..."). It is enabled for serve and exec the way web.txt and library.txt are: the binary
+turns it on and passes it down, and with it off every request stays byte-identical, so all
+recorded fixtures pass unchanged. The window shows a task-list card above the composer — one
+line per item (✓ done, ▶ in progress, ○ pending), the done count in the header ("3 of 7"),
+foldable to its header and hidden when the session has no list.
+
+Tokens added: 189. Measured with crates/engine-tokenizer over a real request
+(scratch/todo/count-tokens): without the tool 2015 tokens, with it 2204; the tool definition
+alone is 889 bytes / 189 tokens.
+
+Divergence from dsh: dsh also has a periodic reminder that re-injects the current list into the
+conversation every `intervalSteps` steps (default 64). That reminder is implemented and tested
+as a pure module (render + truncate) but is not wired into the agent loop: dsh ships it disabled
+by default and the loop has five entry points, so wiring it was left out of scope. The
+restore-on-resume path is wired and tested.
+
+Checks: `cargo test --release -p dsh-agent` 173 passed / 0 failed; app tests 79 passed / 0
+failed; `cargo clippy --all-targets` exits 0 in both workspaces (the three pre-existing lints
+are the only warnings); `cargo build --release -p dsh-agent` and the app release build succeed.
