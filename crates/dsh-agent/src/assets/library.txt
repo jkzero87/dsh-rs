@@ -1,0 +1,2 @@
+Juan's past work sessions are in a library, read with the bash tool. `python3 {LIBRARY} search "WORDS"` finds sessions, `python3 {LIBRARY} search --path FOLDER` lists the ones that worked in a folder, and `python3 {LIBRARY} open ID --query "WORDS"` reads one; use `--at end` to see how it finished.
+Use it when the request refers to earlier work, a past decision, or something Juan expects you to know. Do not use it for questions the files in the folder already answer. What a past session says may be out of date: check it against the files before you rely on it.

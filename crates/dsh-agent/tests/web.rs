@@ -51,14 +51,14 @@ fn assistant(content: Option<&str>, tool_calls: Vec<ToolCall>) -> Message {
 fn no_binary_keeps_the_request_byte_identical_to_today() {
     let dir = temp_dir("web-no-binary");
     let exe = fake_exe(&dir);
-    let message = developer_message(Some(&exe));
+    let message = developer_message(Some(&exe), None);
     assert_eq!(
         message,
         include_str!("../src/assets/developer.txt"),
         "the developer message must stay developer.txt exactly"
     );
 
-    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe));
+    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), None);
     conversation.push(&Message::User("hello".to_string()));
     let request = conversation.into_request();
     let body: Value = serde_json::from_str(&request).expect("request JSON");
@@ -74,7 +74,7 @@ fn binary_beside_the_exe_adds_the_web_text() {
     let exe = fake_exe(&dir);
     let binary = write_binary(&dir);
 
-    let message = developer_message(Some(&exe));
+    let message = developer_message(Some(&exe), None);
     let expected_web = include_str!("../src/assets/web.txt")
         .replace("{DSH_WEB}", &binary.to_string_lossy().into_owned());
     let expected = format!("{}\n\n{expected_web}", include_str!("../src/assets/developer.txt"));
@@ -89,7 +89,7 @@ fn binary_beside_the_exe_adds_the_web_text() {
     );
 
     // The request carries the same message.
-    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe));
+    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), None);
     conversation.push(&Message::User("hello".to_string()));
     let body: Value = serde_json::from_str(conversation.request()).expect("request JSON");
     assert_eq!(
@@ -108,7 +108,7 @@ fn binary_with_spaces_is_shell_quoted() {
     let binary = spaced.join("dsh-web");
     fs::write(&binary, "#!/bin/sh\n").expect("write dsh-web stub");
 
-    let message = developer_message(Some(&exe));
+    let message = developer_message(Some(&exe), None);
     let quoted = format!("'{}'", binary.display());
     assert!(
         message.contains(&format!("`{quoted} search \"QUERY\"`")),
@@ -126,7 +126,7 @@ fn two_requests_of_one_session_share_the_same_prefix() {
     let exe = fake_exe(&dir);
     write_binary(&dir);
 
-    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe));
+    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), None);
     conversation.push(&Message::User("first".to_string()));
     let cut = conversation.messages_end();
     let r1 = conversation.request().to_string();
@@ -165,14 +165,14 @@ fn resumed_session_gives_the_same_bytes() {
         },
     ];
 
-    let mut original = Conversation::new_with_exe(&head(), Some(&exe));
+    let mut original = Conversation::new_with_exe(&head(), Some(&exe), None);
     for message in &messages {
         original.push(message);
     }
     let r_original = original.request().to_string();
 
     // session/resume replays the logged messages into a fresh conversation.
-    let mut resumed = Conversation::new_with_exe(&head(), Some(&exe));
+    let mut resumed = Conversation::new_with_exe(&head(), Some(&exe), None);
     for message in &messages {
         resumed.push(message);
     }

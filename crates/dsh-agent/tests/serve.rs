@@ -387,6 +387,7 @@ fn spawn_gated_server(
         dsh_agent::compaction::DEFAULT_COMPACT_AT,
         // Piece 9d: a scripted model never retries.
         dsh_agent::live::default_retry_delays(),
+        None,
     );
     (server, requests)
 }
@@ -595,6 +596,7 @@ fn spawn_server(script: Vec<Turn>, sessions_root: PathBuf) -> Server {
         // Piece 9d: a scripted model never retries, so the schedule is
         // irrelevant here.
         dsh_agent::live::default_retry_delays(),
+        None,
     )
 }
 
@@ -639,12 +641,16 @@ fn spawn_server_live_with(
         sessions_root,
         compact_at,
         retry_delays,
+        None,
     )
 }
 
 /// The shared body of the two spawn helpers: two in-memory channels, `serve`
 /// in one thread, the wire turned into frames in another. `model_factory` is
 /// called once per turn; `interrupted` is the worker's global stop flag.
+// Piece B3 added the `library` argument: 8 in total. The threshold is for
+// production code; this is the test harness every spawn helper shares.
+#[allow(clippy::too_many_arguments)]
 fn spawn_with_factory(
     base_url: String,
     model_factory: Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>,
@@ -653,6 +659,7 @@ fn spawn_with_factory(
     sessions_root: PathBuf,
     compact_at: u64,
     retry_delays: Vec<Duration>,
+    library: Option<PathBuf>,
 ) -> Server {
     pin_empty_instructions_home();
     let (client_end, server_in) = Chan::pair();
@@ -667,6 +674,9 @@ fn spawn_with_factory(
         interrupted: Arc::clone(&interrupted),
         keep_user_messages: true,
         retry_delays,
+        // Piece B3: the library the test sets; `None` keeps the requests
+        // byte-identical to before the piece.
+        library,
     };
 
     let serve_thread = thread::spawn(move || {
@@ -1210,6 +1220,7 @@ fn a_stop_during_the_continued_request_ends_the_turn_interrupted() {
         dir.join("sessions"),
         dsh_agent::compaction::DEFAULT_COMPACT_AT,
         dsh_agent::live::default_retry_delays(),
+        None,
     );
     initialize(&mut server, &dir, false);
 
@@ -2588,6 +2599,7 @@ fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches()
         compact_at,
         // Piece 9d: the test schedule — millisecond waits.
         vec![Duration::from_millis(5); 5],
+        None,
     );
     initialize(&mut server_a, &dir, false);
     prompt(&server_a, 1, "s1", "first");
@@ -2656,6 +2668,7 @@ fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches()
         compact_at,
         // Piece 9d: the test schedule — millisecond waits.
         vec![Duration::from_millis(5); 5],
+        None,
     );
     initialize(&mut server_c, &dir, false);
     prompt(&server_c, 1, "s1", "first");
@@ -2703,6 +2716,7 @@ fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches()
         compact_at,
         // Piece 9d: the test schedule — millisecond waits.
         vec![Duration::from_millis(5); 5],
+        None,
     );
     initialize(&mut server_b, &dir, false);
     let frame = resume(&server_b, 1, &id_a);
@@ -4298,6 +4312,7 @@ fn answering_one_session_approval_unblocks_only_that_session() {
         dsh_agent::compaction::DEFAULT_COMPACT_AT,
         // Piece 9d: a scripted model never retries.
         dsh_agent::live::default_retry_delays(),
+        None,
     );
     initialize(&mut server, &dir, true);
 
@@ -4418,6 +4433,7 @@ fn closing_stdin_with_two_running_turns_ends_both_and_returns() {
         dsh_agent::compaction::DEFAULT_COMPACT_AT,
         // Piece 9d: a scripted model never retries.
         dsh_agent::live::default_retry_delays(),
+        None,
     );
     initialize(&mut server, &dir, true);
 
@@ -4986,6 +5002,7 @@ fn resume_after_pruning_replays_the_pruned_results_and_the_next_request_matches(
         compact_at,
         // Piece 9d: the test schedule — millisecond waits.
         vec![Duration::from_millis(5); 5],
+        None,
     );
     initialize(&mut server_a, &dir, false);
     prompt(&server_a, 1, "s1", "first");
@@ -5075,6 +5092,7 @@ fn resume_after_pruning_replays_the_pruned_results_and_the_next_request_matches(
         root_c.clone(),
         compact_at,
         vec![Duration::from_millis(5); 5],
+        None,
     );
     initialize(&mut server_c, &dir, false);
     prompt(&server_c, 1, "s1", "first");
@@ -5131,6 +5149,7 @@ fn resume_after_pruning_replays_the_pruned_results_and_the_next_request_matches(
         root_a.clone(),
         compact_at,
         vec![Duration::from_millis(5); 5],
+        None,
     );
     initialize(&mut server_b, &dir, false);
     let frame = resume(&server_b, 1, &id_a);
@@ -5284,5 +5303,197 @@ fn real_dsh_web_search_through_the_sandboxed_bash_path() {
     assert!(
         content.lines().any(|line| line.starts_with("1. ")),
         "the tool result must carry a numbered result: {content}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Piece B3: the library index stays fresh
+// ---------------------------------------------------------------------------
+
+/// Waits until `path` carries at least `count` lines, or fails after the
+/// timeout naming what the file held. The refresh writes files, not wire
+/// frames: this is a bounded condition wait, so a broken test never hangs
+/// the suite forever.
+fn wait_for_lines(path: &Path, count: usize, timeout: Duration) -> Vec<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let lines: Vec<String> = fs::read_to_string(path)
+            .ok()
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default();
+        if lines.len() >= count {
+            return lines;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "{} never reached {count} lines within {timeout:?}: {lines:?}",
+                path.display()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A fake library folder for the refresh tests: `src/cli.py` — the file the
+/// binary's test requires — and a `src/refresh.py` that proves its own runs
+/// through a marker file. The script holds an `O_EXCL` lock while it runs:
+/// a second run at the same time appends `OVERLAP` instead of `RUN`, then
+/// sleeps a moment and releases the lock. With `fail` it exits non-zero
+/// without writing a `RUN` line. Returns the folder and the marker file.
+/// The `name` must differ from any `workspace` name in the same test: the
+/// workspace helper removes its folder of the same name.
+fn fake_library_for_refresh(name: &str, fail: bool) -> (PathBuf, PathBuf) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&dir);
+    let src = dir.join("src");
+    fs::create_dir_all(&src).expect("library src");
+    fs::write(src.join("cli.py"), "# the library CLI\n").expect("cli.py");
+    let marker = dir.join("refresh.log");
+    let lock = dir.join("refresh.lock");
+    let py_fail = if fail { "True" } else { "False" };
+    fs::write(
+        src.join("refresh.py"),
+        format!(
+            r#"import os, sys, time
+MARKER = r"{marker}"
+LOCK = r"{lock}"
+try:
+    fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+except FileExistsError:
+    with open(MARKER, "a") as f:
+        f.write("OVERLAP\n")
+    sys.exit(1)
+os.close(fd)
+if {fail}:
+    os.unlink(LOCK)
+    sys.exit(1)
+with open(MARKER, "a") as f:
+    f.write("RUN\n")
+time.sleep(0.3)
+os.unlink(LOCK)
+"#,
+            marker = marker.display(),
+            lock = lock.display(),
+            fail = py_fail,
+        ),
+    )
+    .expect("refresh.py");
+    (dir, marker)
+}
+
+/// Starts `serve` over the in-memory channels with a scripted model and a
+/// library folder (piece B3).
+fn spawn_server_with_library(
+    script: Vec<Turn>,
+    sessions_root: PathBuf,
+    library: PathBuf,
+) -> Server {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let script = Arc::new(Mutex::new(VecDeque::from(script)));
+    let factory_script = Arc::clone(&script);
+    let factory_requests = Arc::clone(&requests);
+    let interrupted = Arc::new(AtomicBool::new(false));
+    spawn_with_factory(
+        "http://127.0.0.1:8094/v1".to_string(),
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&factory_script),
+                requests: Arc::clone(&factory_requests),
+            }) as Box<dyn Model>
+        }),
+        Arc::clone(&requests),
+        interrupted,
+        sessions_root,
+        dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        // Piece 9d: a scripted model never retries, so the schedule is
+        // irrelevant here.
+        dsh_agent::live::default_retry_delays(),
+        Some(library),
+    )
+}
+
+#[test]
+fn the_library_refreshes_at_start_and_after_a_turn() {
+    let (library, marker) = fake_library_for_refresh("b3-refresh-turns-lib", false);
+    let dir = workspace("b3-refresh-turns");
+    let mut server = spawn_server_with_library(
+        vec![text_turn("hi there")],
+        dir.join("sessions"),
+        library,
+    );
+    initialize(&mut server, &dir, false);
+    prompt(&server, 1, "s1", "hello");
+    wait(&server, 2, "s1");
+    collect_until_idle(&server, "s1");
+
+    // One refresh at serve start, one after the turn ended: exactly two
+    // `RUN` lines. The request asked while the first refresh ran queued one
+    // more behind it, so an `OVERLAP` line would fail the test here.
+    let lines = wait_for_lines(&marker, 2, Duration::from_secs(20));
+    assert_eq!(
+        lines,
+        ["RUN", "RUN"],
+        "serve start and the ended turn each refresh once, never at once: {lines:?}"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn a_failing_refresh_changes_nothing_in_the_answers() {
+    let (library, _marker) = fake_library_for_refresh("b3-refresh-fail-lib", true);
+    let dir = workspace("b3-refresh-fail");
+    let mut server = spawn_server_with_library(
+        vec![text_turn("hi there")],
+        dir.join("sessions"),
+        library,
+    );
+    initialize(&mut server, &dir, false);
+    prompt(&server, 1, "s1", "hello");
+    wait(&server, 2, "s1");
+
+    // The turn answers exactly as it would without a library: the failing
+    // refresh is one line on stderr and never touches the session.
+    let frames = collect_until_idle(&server, "s1");
+    let answer = frames
+        .iter()
+        .filter(|frame| frame["method"] == json!("session.event"))
+        .filter_map(|frame| {
+            let event = &frame["params"]["event"];
+            if event["type"] != json!("assistant/message") {
+                return None;
+            }
+            event["data"]["message"]["content"][0]["text"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .next()
+        .expect("an assistant/message event carrying the answer");
+    assert_eq!(answer, "hi there", "the failing refresh left the answer alone");
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn the_refresher_never_runs_two_at_once() {
+    let (library, marker) = fake_library_for_refresh("b3-refresher-queue-lib", false);
+    let refresher = dsh_agent::serve::LibraryRefresher::new(&library);
+    // One runs now; the two requests behind it queue exactly one more —
+    // `request` sets the running flag before it returns, so the order below
+    // is fixed no matter how fast the thread starts.
+    refresher.request();
+    refresher.request();
+    refresher.request();
+
+    // The running refresh and the one queued behind it, and no third: a
+    // queued flag is consumed once per finished run. Two `RUN` lines and no
+    // `OVERLAP` prove no two ran at once.
+    let lines = wait_for_lines(&marker, 2, Duration::from_secs(20));
+    assert_eq!(
+        lines,
+        ["RUN", "RUN"],
+        "the running refresh and the one queued behind it, never two at once: {lines:?}"
     );
 }

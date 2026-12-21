@@ -438,6 +438,7 @@ pub fn opening_conversation(
     head: &RequestHead,
     cwd: &Path,
     task: &str,
+    library: Option<&Path>,
 ) -> Result<(Conversation, Vec<OpeningMessage>), String> {
     let context = runtime_context(cwd);
     let (year, month, day, hour, minute, second) = bogota_now_civil();
@@ -447,7 +448,15 @@ pub fn opening_conversation(
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}-05:00");
     let timeline_text = time_line(1, 1, &timestamp, "America/Bogota");
     let instructions_text = instructions::load_baseline(cwd)?;
-    let mut conversation = Conversation::new(head);
+    // Piece B3: `library` is the library folder the binary resolved (never
+    // `$HOME` read here): it only reaches the developer message of the
+    // returned conversation, so `None` keeps the opening messages — and the
+    // requests built without it — byte-identical to today.
+    let mut conversation = Conversation::new_with_exe(
+        head,
+        std::env::current_exe().ok().as_deref(),
+        library,
+    );
     conversation.push(&Message::User(task.to_string()));
     let mut opening = vec![OpeningMessage {
         text: task.to_string(),

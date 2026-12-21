@@ -66,16 +66,20 @@ impl Conversation {
     /// Opens a conversation with `head`: writes the text from "{" up to and
     /// including the developer message, and builds the tail once.
     pub fn new(head: &RequestHead) -> Self {
-        Self::new_with_exe(head, std::env::current_exe().ok().as_deref())
+        Self::new_with_exe(head, std::env::current_exe().ok().as_deref(), None)
     }
 
     /// Opens the conversation with `exe` as the running executable: when a
     /// `dsh-web` binary sits beside it, the web-access text is appended to
-    /// the developer message (quoted with the absolute path of that binary).
-    /// The text is fixed at creation time and stays the same for the whole
-    /// session and after `session/resume`.
-    pub fn new_with_exe(head: &RequestHead, exe: Option<&Path>) -> Self {
-        let developer = developer_message(exe);
+    /// the developer message (quoted with the absolute path of that binary),
+    /// and when `library` names a library folder (piece B3), the library text
+    /// follows (quoted with the absolute path of its `src/cli.py`). The text
+    /// is fixed at creation time and stays the same for the whole session and
+    /// after `session/resume`. The binary decides where the library is;
+    /// `Conversation::new` and the tests never look at `$HOME` themselves, so
+    /// without a library passed in the requests stay byte-identical.
+    pub fn new_with_exe(head: &RequestHead, exe: Option<&Path>, library: Option<&Path>) -> Self {
+        let developer = developer_message(exe, library);
         let tools = include_str!("assets/tools.json");
 
         let mut text = String::with_capacity(32_000);
@@ -359,14 +363,24 @@ fn shell_quote(path: &str) -> String {
 /// The developer message for one conversation: `developer.txt`, and when a
 /// `dsh-web` binary sits beside `exe` (the running executable) the web-access
 /// text after a blank line, with `{DSH_WEB}` replaced by the absolute path of
-/// that binary. Without a binary, the message is `developer.txt` exactly.
-pub fn developer_message(exe: Option<&Path>) -> String {
-    let developer = include_str!("assets/developer.txt");
-    let Some(binary) = exe.and_then(web_binary_beside) else {
-        return developer.to_string();
-    };
-    let path = binary.to_string_lossy().into_owned();
-    let quoted = shell_quote(&path);
-    let web = include_str!("assets/web.txt").replace("{DSH_WEB}", &quoted);
-    format!("{developer}\n\n{web}")
+/// that binary. When `library` names a library folder (piece B3), the library
+/// text follows the web text (or `developer.txt` when there is no binary),
+/// after a blank line, with `{LIBRARY}` replaced by the shell-quoted absolute
+/// path of the folder's `src/cli.py`. Without a binary and without a library,
+/// the message is `developer.txt` exactly.
+pub fn developer_message(exe: Option<&Path>, library: Option<&Path>) -> String {
+    let mut message = include_str!("assets/developer.txt").to_string();
+    if let Some(binary) = exe.and_then(web_binary_beside) {
+        let path = binary.to_string_lossy().into_owned();
+        let quoted = shell_quote(&path);
+        let web = include_str!("assets/web.txt").replace("{DSH_WEB}", &quoted);
+        message = format!("{message}\n\n{web}");
+    }
+    if let Some(folder) = library {
+        let cli = folder.join("src").join("cli.py");
+        let quoted = shell_quote(&cli.to_string_lossy());
+        let library = include_str!("assets/library.txt").replace("{LIBRARY}", &quoted);
+        message = format!("{message}\n\n{library}");
+    }
+    message
 }

@@ -197,7 +197,8 @@ pub struct ChatState {
     turn_active: bool,
     /// Automatic continues of the current turn: replies cut by the token
     /// limit that the agent went on from by itself. Each one shows a muted
-    /// line "(N of 2)"; a new turn restarts the count.
+    /// line "(N of 2)"; a reply that was not cut — which the `tool/call`
+    /// below marks — or a new turn restarts the count.
     auto_continues: u32,
 
     /// Piece 10 step 7: the status bar's data. Filled in `apply_event` (and
@@ -541,6 +542,14 @@ impl ChatState {
                 self.finalize_assistant(&data, ch);
             }
             "tool/call" => {
+                // A tool call only follows a reply that was not cut —
+                // agent_loop.rs drops the tool calls of a cut reply — so
+                // the run of cut replies is over and the count goes back to
+                // 0, as `continues = 0` does in agent_loop.rs after every
+                // reply that was not cut. Without this the count could say
+                // "3 of 2" in a long turn: it only went back to 0 at
+                // turn/start.
+                self.auto_continues = 0;
                 let call_id = data
                     .get("callId")
                     .and_then(Value::as_str)
@@ -2298,6 +2307,101 @@ mod tests {
                 ),
             ],
             "the continues show as muted lines, never as user bubbles"
+        );
+    }
+
+    /// A reply that was not cut ends the run of cut replies, in the middle
+    /// of a turn: the app follows agent_loop.rs, where `continues` goes
+    /// back to 0 after every reply that was not cut. The app learns of it
+    /// from the `tool/call` — a cut reply drops its tool calls, so a tool
+    /// call only ever follows a reply that was not cut. Cut, normal, cut,
+    /// cut in one turn shows 1 of 2, 1 of 2, 2 of 2 — never "3 of 2".
+    #[test]
+    fn a_reply_that_was_not_cut_resets_the_continue_count() {
+        let mut st = ChatState::new("");
+        let cut_continue = || {
+            AppMsg::Event(env(
+                "user/message",
+                json!({ "turn": 1, "step": 1, "source": { "kind": "auto-continue" },
+                        "content": [ { "type": "text",
+                            "text": "Your last reply was cut by the token limit" } ] }),
+            ))
+        };
+        let assistant = |text: &str| {
+            AppMsg::Event(env(
+                "assistant/message",
+                json!({ "turn": 1, "step": 1, "message": { "role": "assistant", "content": [
+                    { "type": "text", "text": text }
+                ] } }),
+            ))
+        };
+        st.apply(AppMsg::Event(env(
+            "turn/start",
+            json!({ "turn": 1 }),
+        )));
+        // Step 1: cut by the token limit, the agent goes on by itself.
+        st.apply(AppMsg::Event(env(
+            "step/start",
+            json!({ "turn": 1, "step": 1 }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "user/message",
+            json!({ "turn": 1, "step": 1, "source": { "kind": "user" }, "content": [
+                { "type": "text", "text": "hi" }
+            ] }),
+        )));
+        st.apply(assistant("half a thought"));
+        st.apply(cut_continue());
+        // Step 2: a reply that was not cut, with a tool call. The tool/call
+        // is the mark the app has that the reply was not cut.
+        st.apply(AppMsg::Event(env(
+            "step/start",
+            json!({ "turn": 1, "step": 2 }),
+        )));
+        st.apply(assistant("let me read"));
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 2, "callId": "call-1", "name": "read",
+                    "arguments": "{\"file_path\":\"seed.txt\"}" }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "tool/result",
+            json!({ "turn": 1, "step": 2, "message": { "role": "tool",
+                    "toolCallId": "call-1",
+                    "content": [ { "type": "text", "text": "seed" } ] } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "step/end",
+            json!({ "turn": 1, "step": 2 }),
+        )));
+        // Step 3: cut again — the count starts over at 1, not 2.
+        st.apply(AppMsg::Event(env(
+            "step/start",
+            json!({ "turn": 1, "step": 3 }),
+        )));
+        st.apply(assistant("half again"));
+        st.apply(cut_continue());
+        // Step 4: cut once more — the count reaches 2.
+        st.apply(AppMsg::Event(env(
+            "step/start",
+            json!({ "turn": 1, "step": 4 }),
+        )));
+        st.apply(assistant("and again cut"));
+        st.apply(cut_continue());
+
+        let notices: Vec<String> = summarize(&st.items)
+            .into_iter()
+            .filter(|(kind, _)| *kind == ItemKind::Notice)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(
+            notices,
+            vec![
+                "Reply cut, going on by itself (1 of 2)".to_string(),
+                "Reply cut, going on by itself (1 of 2)".to_string(),
+                "Reply cut, going on by itself (2 of 2)".to_string(),
+            ],
+            "the normal reply ended the run: 1, 1, 2 — never 3 of 2"
         );
     }
 }

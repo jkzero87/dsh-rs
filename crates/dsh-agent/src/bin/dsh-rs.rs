@@ -74,6 +74,34 @@ fn run() -> Result<(), String> {
     }
 }
 
+/// Where the library is (piece B3): `$DSH_RS_LIBRARY` when it names a
+/// folder with `src/cli.py`, else `$HOME/biblioteca` under the same test.
+/// An empty `$DSH_RS_LIBRARY` turns the library off. Only the binary reads
+/// the environment for this — `Conversation::new` and the tests never look
+/// at `$HOME` themselves — and the folder is passed down as it is: its
+/// `src/cli.py` reaches the developer message, and its `src/refresh.py` is
+/// refreshed in the background by `serve`.
+fn library_folder() -> Option<PathBuf> {
+    let folder = match std::env::var_os("DSH_RS_LIBRARY") {
+        None => match std::env::var_os("HOME") {
+            Some(home) => PathBuf::from(home).join("biblioteca"),
+            None => return None,
+        },
+        Some(value) => {
+            if value.is_empty() {
+                return None;
+            }
+            PathBuf::from(value)
+        }
+    };
+    if !folder.join("src").join("cli.py").is_file() {
+        return None;
+    }
+    // The text carries an absolute path: resolve the folder once, and keep
+    // the given path when it cannot be resolved.
+    Some(folder.canonicalize().unwrap_or(folder))
+}
+
 /// `dsh-rs serve`: the server until stdin closes. One [`LiveModel`] per
 /// prompt, built by the factory the config carries; the interrupt flag the
 /// reader sets on stdin close stops the running turn at its next boundary.
@@ -97,6 +125,9 @@ fn run_serve(args: &Args) -> Result<(), String> {
         keep_user_messages: args.keep_user_messages,
         // Piece 9d: the default retry waits (0.5, 1, 2, 4 and 8 seconds).
         retry_delays: live::default_retry_delays(),
+        // Piece B3: the binary decides where the library is and passes it
+        // down; `serve` refreshes its index in the background when set.
+        library: library_folder(),
     };
     // stdin behind a mutex: the reader thread owns it, and `Stdin` itself
     // is not `Send`.
@@ -132,13 +163,15 @@ fn run_exec(args: &Args) -> Result<(), String> {
 
     // The three user messages (task, runtime context, time line) and the
     // conversation they open; the same helper `serve` uses per session.
+    // Piece B3: the binary decides where the library is and passes it down.
+    let library = library_folder();
     let head = RequestHead {
         model: MODEL.to_string(),
         max_completion_tokens: MAX_COMPLETION_TOKENS,
         reasoning_effort: args.effort.clone(),
     };
     let (mut conversation, opening_user_messages) =
-        live::opening_conversation(&head, &cwd, &args.task)?;
+        live::opening_conversation(&head, &cwd, &args.task, library.as_deref())?;
 
     // The step state is shared by the model and the tools wrappers so the
     // stderr line of a step can carry both timings.

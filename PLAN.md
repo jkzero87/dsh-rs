@@ -63,7 +63,7 @@ Needed, in this order:
   - [x] W1 fetch
   - [x] W2 search
   - [x] W3 connect to the agent
-- [ ] biblioteca, as a command
+- [x] biblioteca, as a command
 - [ ] task list
 - [ ] background commands
 - [ ] file changes per turn, in colour

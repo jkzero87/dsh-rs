@@ -113,6 +113,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -307,6 +308,14 @@ pub struct ServeConfig {
     /// build short schedules so a retry does not stretch the test; the live
     /// binary uses [`crate::live::default_retry_delays`].
     pub retry_delays: Vec<Duration>,
+    /// Piece B3: the library folder the binary resolved (`$DSH_RS_LIBRARY`,
+    /// else `$HOME/biblioteca`, only when `src/cli.py` sits in it; an empty
+    /// `$DSH_RS_LIBRARY` turns it off). The binary decides where the library
+    /// is and passes it down; `None` keeps every request byte-identical to
+    /// today and starts no refresh. The folder's `src/cli.py` reaches the
+    /// developer message, and the folder's `src/refresh.py` is refreshed in
+    /// the background at serve start and after each turn ends.
+    pub library: Option<PathBuf>,
 }
 
 /// Runs the server until stdin closes: blocks until the reader and the
@@ -321,6 +330,17 @@ pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeC
     // Piece 8c: the config is shared by every session's worker, so it
     // travels as an `Arc`.
     let config = Arc::new(config);
+    // Piece B3: when a library is set, keep its index fresh in the
+    // background — one refresh now (serve start) and one after each turn
+    // ends, asked through the refresher below. Nothing ever waits for one.
+    let refresher = match config.library.as_deref() {
+        Some(library) => {
+            let refresher = Arc::new(LibraryRefresher::new(library));
+            refresher.request();
+            Some(refresher)
+        }
+        None => None,
+    };
     let (prompt_tx, prompt_rx) = mpsc::channel::<WorkItem>();
 
     let reader_out = Arc::clone(&output);
@@ -357,6 +377,7 @@ pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeC
             dispatcher_out,
             dispatcher_pending,
             dispatcher_config,
+            refresher,
         )
     });
 
@@ -365,6 +386,126 @@ pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeC
     // the process dies with the panic.
     let _ = dispatcher.join();
     let _ = reader.join();
+}
+
+// ---------------------------------------------------------------------------
+// Piece B3: the library index refresher
+// ---------------------------------------------------------------------------
+
+/// How long one refresh may run before it is killed (piece B3).
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The library index refresher (piece B3): runs the library's
+/// `src/refresh.py` in the background — at serve start and after each turn
+/// ends — so the library's search stays fresh. It never runs two at once: a
+/// request that arrives while one runs queues exactly one more behind it.
+/// The output is discarded, a failure is one line on stderr and never
+/// touches the session, and nothing waits for a refresh: the worker thread
+/// is detached, so stopping the server or closing the window never waits
+/// for one either.
+pub struct LibraryRefresher {
+    script: PathBuf,
+    state: Arc<Mutex<RefresherState>>,
+}
+
+/// The running/queued state of one refresher, shared by every request.
+struct RefresherState {
+    running: bool,
+    queued: bool,
+}
+
+impl LibraryRefresher {
+    /// The refresher of one library folder: its `src/refresh.py`.
+    pub fn new(library: &Path) -> Self {
+        LibraryRefresher {
+            script: library.join("src").join("refresh.py"),
+            state: Arc::new(Mutex::new(RefresherState {
+                running: false,
+                queued: false,
+            })),
+        }
+    }
+
+    /// Asks for one refresh: now when none runs, or one more right after the
+    /// running one — never two at once, and never more than one behind it.
+    pub fn request(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.running {
+            state.queued = true;
+            return;
+        }
+        state.running = true;
+        drop(state);
+        let script = self.script.clone();
+        let state = Arc::clone(&self.state);
+        // Detached on purpose: no one joins the refresh, so a stop or a
+        // closed window never waits for it.
+        thread::spawn(move || loop {
+            run_refresh(&script);
+            let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.queued {
+                state.queued = false;
+            } else {
+                state.running = false;
+                break;
+            }
+        });
+    }
+}
+
+/// One refresh run: `python3 <script>`, output discarded. A zero exit is
+/// silent; every failure — a spawn error, a non-zero exit, the 60 s limit —
+/// is one line on stderr and never touches the session.
+fn run_refresh(script: &Path) {
+    let child = match Command::new("python3")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("dsh-rs serve: library index refresh failed: {e}");
+            return;
+        }
+    };
+    let mut child = child;
+    let deadline = Instant::now() + REFRESH_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            // Exited: a zero exit is silent, any other one is one line.
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let code = status
+                        .code()
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "signal".to_string());
+                    eprintln!(
+                        "dsh-rs serve: library index refresh failed: {}: exit {code}",
+                        script.display()
+                    );
+                }
+                return;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    eprintln!(
+                        "dsh-rs serve: library index refresh failed: {}: the 60 s limit passed",
+                        script.display()
+                    );
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                eprintln!("dsh-rs serve: library index refresh failed: {e}");
+                return;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,6 +1493,7 @@ fn dispatcher_loop(
     output: Arc<OutWriter>,
     pending_calls: Arc<PendingCalls>,
     config: Arc<ServeConfig>,
+    refresher: Option<Arc<LibraryRefresher>>,
 ) {
     // Session id -> the session's worker queue.
     let mut senders: HashMap<String, Sender<WorkItem>> = HashMap::new();
@@ -1366,8 +1508,18 @@ fn dispatcher_loop(
                 let worker_output = Arc::clone(&output);
                 let worker_pending = Arc::clone(&pending_calls);
                 let worker_config = Arc::clone(&config);
+                // Piece B3: every worker of the server asks through the one
+                // refresher, so two sessions never refresh at once.
+                let worker_refresher = refresher.clone();
                 let handle = thread::spawn(move || {
-                    worker_loop(rx, worker_shared, worker_output, worker_pending, worker_config)
+                    worker_loop(
+                        rx,
+                        worker_shared,
+                        worker_output,
+                        worker_pending,
+                        worker_config,
+                        worker_refresher,
+                    )
                 });
                 workers.push(handle);
                 senders.insert(session_id.clone(), tx.clone());
@@ -1576,6 +1728,7 @@ fn worker_loop(
     output: Arc<OutWriter>,
     pending_calls: Arc<PendingCalls>,
     config: Arc<ServeConfig>,
+    refresher: Option<Arc<LibraryRefresher>>,
 ) {
     // One session per worker: the map holds at most one runtime.
     let mut sessions: HashMap<String, SessionRuntime> = HashMap::new();
@@ -1715,6 +1868,14 @@ fn worker_loop(
                     &pending_calls,
                     &interrupted,
                 );
+
+                // Piece B3: the turn ended — ask for one background refresh
+                // of the library index. It never waits and never touches the
+                // session; a failure is one line on stderr. The skipped-turn
+                // paths above ran no turn, so they ask for none.
+                if let Some(refresher) = &refresher {
+                    refresher.request();
+                }
             }
         }
 
@@ -1801,8 +1962,10 @@ fn ensure_runtime<'a>(
             max_completion_tokens: route.max_tokens,
             reasoning_effort: effort.clone(),
         };
+        // Piece B3: the library the binary resolved reaches the developer
+        // message of every new session's conversation.
         let (conversation, opening) =
-            live::opening_conversation(&head, &session_cwd, first_text)?;
+            live::opening_conversation(&head, &session_cwd, first_text, config.library.as_deref())?;
         // The session writer streams every event to the client: the line it
         // builds once is written to the log and sent as the session.event
         // notification, the same bytes both places. Piece 10 step 4b: when
@@ -1895,7 +2058,11 @@ fn turn_opening(
         max_completion_tokens: route.max_tokens,
         reasoning_effort: effort,
     };
-    let (_, opening) = live::opening_conversation(&head, &cwd, text)?;
+    // `None` for the library (piece B3): only the opening messages are used
+    // here — the returned conversation is dropped — and the runtime's
+    // conversation already carries the library from `ensure_runtime` or
+    // `resume_session`.
+    let (_, opening) = live::opening_conversation(&head, &cwd, text, None)?;
     for message in &opening {
         runtime
             .conversation
@@ -2002,12 +2169,19 @@ fn resume_session(
         }
     };
     // The conversation: the developer message, then the replayed messages.
+    // Piece B3: the library the binary resolved reaches the developer
+    // message here too, so a resumed session gives the same bytes as the
+    // session it resumes.
     let head = RequestHead {
         model: route.model.clone(),
         max_completion_tokens: route.max_tokens,
         reasoning_effort: effort.clone(),
     };
-    let mut conversation = Conversation::new(&head);
+    let mut conversation = Conversation::new_with_exe(
+        &head,
+        std::env::current_exe().ok().as_deref(),
+        config.library.as_deref(),
+    );
     for message in &replay.messages {
         conversation.push(message);
     }

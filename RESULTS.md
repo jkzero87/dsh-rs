@@ -2939,3 +2939,42 @@ No data available" (rc=1 from `systemd-run`). Both pass outside it (the real sea
 After a reply cut by the token limit (`stop_reason` "length") the agent goes on by itself instead of ending the turn: the reply stays as today (its text if any, no tool calls), one user message logged with kind "auto-continue" — "Your last reply was cut by the token limit and nothing after it ran. Do not plan again: take the next action now, in a small step." — and the same turn goes on; a cut reply with no text and reasoning appends "The end of your notes was:" and the last 1500 characters of that reasoning. At most 2 continues in a row per turn, the count resetting after a reply that is not cut; the third ends the turn as today with max-tokens. `exec` inherits it through `run_logged_compacting`.
 `agent_loop.rs` adds the per-turn `continues` counter and the `auto_continue_notice` helper in `run_logged_inner`; `session_store.rs` replays the "auto-continue" message into the conversation like the live one and never titles the session nor keeps it in the UserLedger (a `source.kind` other than "user" is skipped for both); `app/src/state.rs` shows it as one muted line per continue, "Reply cut, going on by itself (N of 2)", never a user bubble.
 Tests cover (a)–(f): six new/updated in `crates/dsh-agent/tests/replay_loop.rs` (one cut then a normal reply completes; three cuts give two continues then the limit; the count is per turn and resets; a cut reply with tool calls runs none; a replay/title/ledger check), three in `tests/serve.rs` (a cut reply stays in the conversation; a stop during the continued request ends the turn interrupted with no further continue; a session with one continue resumes with byte-identical requests), one in `app/src/state.rs`. `cargo test --release -p dsh-agent`: all suites 0 failed; app tests: 69 passed, 0 failed; clippy and release builds clean.
+
+## Piece B3 — the agent can use the library, and serve keeps its index fresh (2026-12-21)
+
+The agent reads Juan's past work sessions with the bash tool: `crates/dsh-agent/src/assets/library.txt`
+(two paragraphs, `{LIBRARY}` placeholder) joins the developer message after web.txt — after developer.txt
+when there is no dsh-web — separated by a blank line, with `{LIBRARY}` replaced by the shell-quoted
+absolute path of `cli.py`. The binary decides where the library is (`library_folder` in
+`crates/dsh-agent/src/bin/dsh-rs.rs`): env `DSH_RS_LIBRARY`, else `$HOME/biblioteca`, only when
+`src/cli.py` exists there; an empty `DSH_RS_LIBRARY` turns it off. The folder goes down through
+`ServeConfig.library` and `opening_conversation` into `Conversation::new_with_exe(head, exe, library)`;
+`Conversation::new` and the tests never look at `$HOME`: without a library passed in, the developer
+message and the requests stay byte-identical to before.
+
+When a library is set, `serve` keeps its index fresh (`LibraryRefresher` in `crates/dsh-agent/src/serve.rs`):
+`python3 <library>/src/refresh.py` runs detached when serve starts and after each turn ends; never two at
+once — a request asked while another runs queues one more behind it — 60 s limit, output discarded, a
+failure is one line on stderr and never touches the session; stopping serve or closing the window does not
+wait for it.
+
+The app's "Reply cut, going on by itself (N of 2)" followed agent_loop.rs: the count only went back to 0
+at turn/start, so a long turn could say "3 of 2". `app/src/state.rs` now resets `auto_continues` on
+`tool/call` — a tool call only follows a reply that was not cut (cut replies drop their tool calls), the
+mark the app has that agent_loop.rs's `continues = 0` applies.
+
+Tests: seven new in `crates/dsh-agent/tests/library.rs` (no library → the message unchanged;
+`Conversation::new` never looks at `$HOME`; both orders with web.txt; a path with spaces shell-quoted;
+same prefix in two requests of one session; same bytes after resume), three new in `tests/serve.rs` with a
+fake library whose `refresh.py` writes a marker file under an `O_EXCL` lock: refresh runs at serve start
+and after a turn (exactly two `RUN` lines), three requests never run two at once (exactly two runs, one
+queued behind), a failing refresh changes nothing in the answers; one new in `app/src/state.rs` (cut,
+normal, cut, cut in one turn shows 1, 1, 2). `cargo test --release -p dsh-agent`: every suite 0 failed
+(serve: 50 passed, 2 ignored; library: 7 passed); app tests: 70 passed, 0 failed. Tokens added: **159**
+(engine-tokenizer count on the exact text with the absolute path substituted into `{LIBRARY}`; 640 bytes).
+
+Clippy note: `cargo clippy --release --workspace --all-targets -- -D warnings` fails on three lint errors
+in code committed before B3 — clippy 1.95.0's `to_string_in_format_args` twice in
+`crates/dsh-web/tests/search_parser.rs` and `unnecessary_to_owned` once in `crates/dsh-agent/tests/web.rs`
+(the W3 line, untouched by B3). Without `--all-targets`, and in the app workspace with `--all-targets`,
+clippy is clean.
