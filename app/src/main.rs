@@ -2240,7 +2240,7 @@ impl Render for ChatView {
                     let dot_color = if row.waiting_approval {
                         Some(tokens.colors.destructive)
                     } else if row.running {
-                        Some(tokens.colors.accent)
+                        Some(theme::nn_cyan())
                     } else {
                         None
                     };

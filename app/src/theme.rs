@@ -69,6 +69,21 @@ pub fn nn_cyan() -> Hsla {
     Hsla::from(rgb(0x22E4F2))
 }
 
+/// The `accent` token: `--nn-cyan` at alpha 0.14. gpui-base paints inline
+/// code's background from `colors.accent`, and full `nn_cyan` behind `code`
+/// read as a solid neon bar (Juan 2026-12-21). The parts that must stay
+/// bright — the running dot, the focus ring — call [`nn_cyan`] directly.
+pub fn nn_accent() -> Hsla {
+    nn_cyan().alpha(0.14)
+}
+
+/// Text over accent-tinted surfaces: a light cyan leaning to white.
+/// `#8BE9F5` measures 13.96:1 against `nn_bg` (WCAG 2.1), well over the
+/// 4.5:1 floor the test at the bottom of this file guards.
+pub fn nn_accent_foreground() -> Hsla {
+    Hsla::from(rgb(0x8BE9F5))
+}
+
 /// `--nn-magenta` `#FF2E88`: the user-bubble edge, the selection colour, the
 /// new-session button.
 pub fn nn_magenta() -> Hsla {
@@ -189,9 +204,11 @@ pub fn apply_neon_nocturno(cx: &mut App) {
         theme.colors.muted_foreground = nn_dim_ink();
         theme.colors.border = nn_line();
         theme.colors.input = nn_line();
-        // Accent: the neon cyan of the sidebar edge, row hovers and dots.
-        theme.colors.accent = nn_cyan();
-        theme.colors.accent_foreground = nn_bg();
+        // Accent: --nn-cyan at alpha 0.14, the faint tint gpui-base paints
+        // behind inline `code` (full nn_cyan read as a neon bar). The bright
+        // uses — the running dot, the focus ring — call nn_cyan() directly.
+        theme.colors.accent = nn_accent();
+        theme.colors.accent_foreground = nn_accent_foreground();
         // Focus ring and caret. skin.css focuses the composer with a cyan
         // border and a cyan caret glow; GPUI paints the caret in one colour,
         // the magenta of the skin's selection.
@@ -228,4 +245,75 @@ pub fn apply_neon_nocturno(cx: &mut App) {
         // Controls round to the skin's 8 px.
         theme.radius = px(8.);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports, no glob: `use super::*;` would pull theme.rs's
+    // `use gpui::*;`, whose `test` macro shadows the built-in `#[test]`
+    // inside its own expansion (see the note at the top of layout_test.rs).
+    use super::{nn_accent, nn_accent_foreground, nn_bg};
+    use gpui::Hsla;
+
+    /// HSL to sRGB channels in 0..=1, the input of the WCAG luminance.
+    fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
+        if s == 0.0 {
+            return (l, l, l);
+        }
+        let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+        let p = 2.0 * l - q;
+        let channel = |t: f32| {
+            let t = t.rem_euclid(1.0);
+            if t < 1.0 / 6.0 {
+                p + (q - p) * 6.0 * t
+            } else if t < 1.0 / 2.0 {
+                q
+            } else if t < 2.0 / 3.0 {
+                p + (q - p) * (2.0 / 3.0 - t) * 6.0
+            } else {
+                p
+            }
+        };
+        (channel(h + 1.0 / 3.0), channel(h), channel(h - 1.0 / 3.0))
+    }
+
+    /// WCAG 2.1 relative luminance of an opaque colour.
+    fn luminance(c: Hsla) -> f32 {
+        let lin = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let (r, g, b) = hsl_to_rgb(c.h, c.s, c.l);
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    /// WCAG 2.1 contrast ratio between two colours.
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn accent_is_a_faint_tint() {
+        // The inline-code tint must stay below 0.2 or it reads as a bar again.
+        assert!(nn_accent().a < 0.2, "accent alpha is {}", nn_accent().a);
+    }
+
+    #[test]
+    fn accent_foreground_reads_over_nn_bg() {
+        let ratio = contrast(nn_accent_foreground(), nn_bg());
+        assert!(
+            ratio >= 4.5,
+            "accent_foreground contrast is {:.2}:1",
+            ratio
+        );
+    }
 }
