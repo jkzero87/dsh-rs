@@ -1,16 +1,22 @@
 //! engine-wire — piece E4b: the SSE body Basalt 0.9.0 returns to dsh-rs.
 //!
 //! `ChatStream` turns what the engine prints on stdout — one `T <id>` line per
-//! reply token, then the `DONE` line — into the OpenAI-style SSE chunks of a
-//! streaming chat completion, byte-identical to Basalt 0.9.0's body except for
-//! the fields that change every run (see scratch/e4/notes-e4b.md). The oracle
-//! is the 63 recordings in `scratch/e4/rec` (`tests/recorded_sse.rs`, ignored).
+//! reply token, then the `DONE` line (the fake engine of the E4b recordings),
+//! or `BT <slot> <id>...` lines and a `BDONE` line (the real slot protocol of
+//! Basalt 0.9.0, oracle-2) — into the OpenAI-style SSE chunks of a streaming
+//! chat completion, byte-identical to Basalt 0.9.0's body except for the
+//! fields that change every run (see scratch/e4/notes-e4b.md and
+//! scratch/e4/notes-e4b2.md). The oracles are the 63 recordings in
+//! `scratch/e4/rec` (`tests/recorded_sse.rs`) and the 129 complete
+//! stream=true pairs of `scratch/e4/oracle-2` (`tests/recorded_sse_real.rs`),
+//! both ignored.
 //!
 //! Every rule cites the Basalt 0.9.0 source it comes from; the rules written
 //! in scratch/e4/notes-e4b.md STEP 3 are the same ones, derived from the data.
-//! What ChatStream does not model (stop ids and stop strings, logprobs,
-//! prompt_progress, ToolMarkupHold, the DONE words error/room/cancel, PT
-//! lines) is listed in that file's last line and in the report.
+//! What ChatStream does not model (the stop branch's three special cases,
+//! stop strings, logprobs, prompt_progress, ToolMarkupHold, the DONE words
+//! error/room/cancel, PT lines) is listed in scratch/e4/notes-e4b2.md and in
+//! the report.
 
 use crate::py_float_repr;
 use engine_reply::{Event, ReplyParser};
@@ -40,8 +46,32 @@ fn shared_tokenizer() -> &'static Tokenizer {
     })
 }
 
+/// The real protocol's pre-generation prompt figures: what the engine said
+/// about the prompt before the first BT line ([`ChatStream::with_prompt_info`]).
+pub struct PromptInfo {
+    /// The engine's token count of the prompt ("PROMPT <handle> <ntok>"
+    /// reply): usage.prompt_tokens.
+    pub ntok: usize,
+    /// Tokens the slot already held ("REUSED <n>" line): the
+    /// cached_tokens source, min-ed with ntok (openai.py:156).
+    pub reused: usize,
+}
+
+/// The real protocol's prompt-phase DONE line: `DONE 0 <prompt_tokens>
+/// <prompt_ms> <decode_ms> <finish> ...` — generated == 0 because the slot
+/// generates the reply and the solo run only reads the prompt (all 139
+/// oracle-2 blocks). It carries the prompt figures the finish chunk's timings
+/// dict takes (service_core.py:156-181); ChatStream saves them at the DONE
+/// line and the BDONE line spends them.
+struct DoneStats {
+    prompt_ms: f64,
+    prompt_read: i64,
+    read_ms: Option<f64>,
+}
+
 /// The streaming reply state machine: one per request. Engine lines in
-/// (`T <id>` and the `DONE` line), SSE events out.
+/// (`T <id>` and the `DONE` line, or `BT`/`BP`/`BDONE` for the real slot
+/// protocol), SSE events out.
 pub struct ChatStream<'a> {
     parser: ReplyParser<'a>,
     /// Whether the reply may open a thinking block (see [`thinking_on`]).
@@ -54,7 +84,8 @@ pub struct ChatStream<'a> {
     /// public state accessor — that is the gap this scans around.
     think_close_id: Option<u32>,
     /// len(ids): the prompt's token count (openai.py:152). The caller supplies
-    /// it — the engine's PT line is not read here (report).
+    /// it (with_prompt_info), or the block's "PROMPT <handle> <ntok>" reply
+    /// line sets it (line()).
     prompt_token_count: usize,
     /// checked_stream_options (openai.py:34-49).
     include_usage: bool,
@@ -76,6 +107,18 @@ pub struct ChatStream<'a> {
     first_sent: bool,
     /// The DONE line went out: nothing may follow it.
     done: bool,
+    /// REUSED: the prefix tokens the slot already held (the real protocol's
+    /// cached_tokens source). None on the fake engine, whose reused figure
+    /// arrives in the DONE words instead (push_done).
+    prompt_reused: Option<i64>,
+    /// The prompt-phase DONE line's figures, saved when it arrives (the real
+    /// protocol) and spent by the BDONE line's timings. None until then.
+    done_stats: Option<DoneStats>,
+    /// The dialect's stop token ids (service_core.py:269-273): a reply token
+    /// in this set ends the reply — counted, never fed (service.py:285-320).
+    stop_ids: Vec<u32>,
+    /// A stop id was seen: the reply ended, no token may follow.
+    stopped: bool,
 }
 
 impl<'a> ChatStream<'a> {
@@ -106,6 +149,14 @@ impl<'a> ChatStream<'a> {
             scan_tag(tok, b"</think>")
                 .expect("engine-wire: the parser opened, so the vocabulary has a </think> token")
         });
+        // service_core.py:269-273: stop_ids = the dialect's stop_texts, each
+        // encoded as a special token; the Qwen dialect stops on ("<|im_end|>",
+        // "<|endoftext|>") (qwen.py:24). A text the vocabulary lacks yields
+        // no id, as encode() would yield none.
+        let stop_ids: Vec<u32> = [b"<|im_end|>".as_slice(), b"<|endoftext|>".as_slice()]
+            .into_iter()
+            .filter_map(|tag| scan_tag(tok, tag))
+            .collect();
         Self {
             parser,
             thinking,
@@ -121,11 +172,34 @@ impl<'a> ChatStream<'a> {
             announced: Vec::new(),
             first_sent: false,
             done: false,
+            prompt_reused: None,
+            done_stats: None,
+            stop_ids,
+            stopped: false,
         }
     }
 
-    /// Feed one engine line (`T <id>` or the `DONE` line); return the SSE
-    /// bytes it produces (possibly more than one event).
+    /// Build a stream for the real slot protocol: the request plus what the
+    /// engine reported about the prompt before the first BT line — the
+    /// "PROMPT <handle> <ntok>" reply and the "REUSED <n>" line of the run
+    /// (oracle-2 stdout.log; the pairing tool records both per pair).
+    /// Feeding the PROMPT/RESUME/REUSED lines to [`ChatStream::line`] sets
+    /// the same figures from the engine's own words.
+    pub fn with_prompt_info(
+        tok: &'a Tokenizer,
+        request: &Value,
+        info: PromptInfo,
+        model_name: &str,
+    ) -> Self {
+        let mut stream =
+            Self::with_tokenizer(tok, request, info.ntok, model_name);
+        stream.prompt_reused = Some(info.reused as i64);
+        stream
+    }
+
+    /// Feed one engine line (`T <id>`, `DONE`, or the real protocol's
+    /// `BT <slot> <id>...`, `BP ...`, `BDONE ...`); return the SSE bytes it
+    /// produces (possibly more than one event).
     pub fn line(&mut self, engine_line: &str) -> Vec<u8> {
         assert!(!self.done, "engine-wire: line() after the DONE line: {engine_line:?}");
         let mut out: Vec<u8> = Vec::new();
@@ -133,22 +207,150 @@ impl<'a> ChatStream<'a> {
             let id: u32 = rest.trim().parse().unwrap_or_else(|e| {
                 panic!("engine-wire: T line {engine_line:?}: {e}")
             });
-            self.n += 1;
-            // service.py:312 counts the token as thinking before feeding it:
-            // the state is Reasoning until the first `</think>` (which emits
-            // no event), so that T line's index is reasoning_tokens.
-            if self.thinking && self.reasoning_n.is_none() && self.think_close_id == Some(id) {
-                self.reasoning_n = Some(self.n);
-            }
-            let events = self.parser.push(id);
+            let events = self.push_token(id).unwrap_or_default();
             self.push_events(&events, &mut out);
             return out;
         }
         if let Some(rest) = engine_line.strip_prefix("DONE") {
+            // The real slot protocol's prompt-phase DONE (generated == 0,
+            // 17 words): the prompt figures the BDONE line's timings needs
+            // (service_core.py:156-181); it yields no chunk — the service's
+            // token loop is still running. The fake engine's DONE (recorded
+            // by tests/recorded_sse.rs) generates the whole reply
+            // (generated > 0, 5 words) and ends the stream there.
+            let f: Vec<&str> = rest.split_whitespace().collect();
+            if f.first() == Some(&"0") && f.len() >= 17 {
+                self.done_stats = Some(DoneStats {
+                    prompt_ms: f[2]
+                        .parse()
+                        .unwrap_or_else(|e| panic!("engine-wire: DONE prompt_ms {:?}: {e}", f[2])),
+                    prompt_read: f[13]
+                        .parse()
+                        .unwrap_or_else(|e| panic!("engine-wire: DONE prompt_read {:?}: {e}", f[13])),
+                    read_ms: Some(
+                        f[16]
+                            .parse()
+                            .unwrap_or_else(|e| panic!("engine-wire: DONE read_ms {:?}: {e}", f[16])),
+                    ),
+                });
+                return out;
+            }
             self.push_done(rest, &mut out);
             return out;
         }
+        if let Some(rest) = engine_line.strip_prefix("BT ") {
+            // BT <slot> <id> <id>...: one slot (0), many ids per line. Every
+            // id is a token of the reply exactly like a T line; the ids are
+            // fed in order, and the block's id count equals the BDONE n (the
+            // pairing tool checks it over all 139 recordings).
+            let mut words = rest.split_whitespace();
+            let slot: u32 = words
+                .next()
+                .and_then(|w| w.parse().ok())
+                .unwrap_or_else(|| panic!("engine-wire: BT line without a slot: {engine_line:?}"));
+            assert_eq!(slot, 0, "engine-wire: BT line for slot {slot}, only slot 0 exists: {engine_line:?}");
+            let mut events: Vec<Event> = Vec::new();
+            for word in words {
+                let id: u32 = word
+                    .parse()
+                    .unwrap_or_else(|e| panic!("engine-wire: BT line {engine_line:?}: {e}"));
+                // service.py:285-320: a stop id ends the reply (counted,
+                // never fed); the engine stops generating there too, so no
+                // token follows it — the stop id is the last token of all
+                // 129 oracle-2 replies.
+                match self.push_token(id) {
+                    Some(ev) => events.extend(ev),
+                    None => break,
+                }
+            }
+            self.push_events(&events, &mut out);
+            return out;
+        }
+        if engine_line.starts_with("BP ") || engine_line == "BP" {
+            // BP lines: engine prompt-batch telemetry; they carry no reply
+            // token and Basalt turns them into no SSE chunk (STEP 4 confirms).
+            return out;
+        }
+        // The real protocol's run lines around the block (the pairing tool
+        // records them per pair): the PROMPT reply carries the prompt's token
+        // count, RESUME/REUSED the prefix the slot already held — the same
+        // figures with_prompt_info sets up front. PMATCH/BADM and the
+        // PP/PL/BWAIT/YIELDED diagnostics carry nothing the body needs.
+        if let Some(rest) = engine_line.strip_prefix("PROMPT ") {
+            let ntok: usize = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|w| w.parse().ok())
+                .unwrap_or_else(|| panic!("engine-wire: PROMPT reply without ntok: {engine_line:?}"));
+            self.prompt_token_count = ntok;
+            return out;
+        }
+        if let Some(rest) = engine_line.strip_prefix("RESUME ") {
+            // "RESUME <reused> <prompt> <cap>": the reused count is the first
+            // word after the prefix.
+            let reused: i64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|w| w.parse().ok())
+                .unwrap_or_else(|| panic!("engine-wire: RESUME line without reused: {engine_line:?}"));
+            self.prompt_reused = Some(reused);
+            return out;
+        }
+        if let Some(rest) = engine_line.strip_prefix("REUSED ") {
+            let reused: i64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|w| w.parse().ok())
+                .unwrap_or_else(|| panic!("engine-wire: REUSED line without count: {engine_line:?}"));
+            self.prompt_reused = Some(reused);
+            return out;
+        }
+        if engine_line.starts_with("PMATCH ")
+            || engine_line.starts_with("BADM ")
+            || engine_line.starts_with("PP ")
+            || engine_line.starts_with("PL ")
+            || engine_line.starts_with("BWAIT ")
+            || engine_line.starts_with("YIELDED ")
+        {
+            return out;
+        }
+        if let Some(rest) = engine_line.strip_prefix("BDONE") {
+            self.push_bdone(rest, &mut out);
+            return out;
+        }
         panic!("engine-wire: unexpected engine line {engine_line:?}");
+    }
+
+    /// One reply token: count it, scan for the `</think>` boundary, feed the
+    /// parser. Returns None when the token is a stop id (service.py:285-320:
+    /// counted, never fed, the reply ends). Shared by the `T <id>` and
+    /// `BT <slot> <id>...` lines.
+    fn push_token(&mut self, id: u32) -> Option<Vec<Event>> {
+        assert!(
+            !self.stopped,
+            "engine-wire: a reply token arrived after the stop id: {id}"
+        );
+        self.n += 1;
+        if self.stop_ids.contains(&id) {
+            // service.py:285-320: the stop id ends the reply. The default
+            // case counts it (n += 1 above), appends it to raw_ids and
+            // breaks: finish "stop", and the token never reaches the parser
+            // or the detokenizer, so it yields no chunk. The three special
+            // cases un-count it (n -= 1): the thinking end, a block-dialect
+            // reopen, a quoted marker. None occurred in oracle-2 —
+            // completion_tokens equals the BDONE n in all 129 pairs, and the
+            // stop id is the last token of every reply — so ChatStream keeps
+            // the counted default (notes-e4b2.md STEP 4).
+            self.stopped = true;
+            return None;
+        }
+        // service.py:312 counts the token as thinking before feeding it:
+        // the state is Reasoning until the first `</think>` (which emits
+        // no event), so that token's index is reasoning_tokens.
+        if self.thinking && self.reasoning_n.is_none() && self.think_close_id == Some(id) {
+            self.reasoning_n = Some(self.n);
+        }
+        Some(self.parser.push(id))
     }
 
     /// One parser event -> the chunk Basalt yields for it (openai.py:124-145),
@@ -298,9 +500,103 @@ impl<'a> ChatStream<'a> {
 
         // openai.py:151-168: the done branch.
         let usage = self.usage_json(drafts.map(|d| d.2));
-        let timings = self.timings_json(generated, prompt_ms, decode_ms, drafts, prompt_read, read_ms);
+        let timings =
+            self.timings_json(generated, prompt_ms, decode_ms, drafts, prompt_read, read_ms, None);
         let last = self.final_chunk(
             "length", // finish_reason("length") (openai.py:52-55); service.py:88
+            if self.include_usage { None } else { Some(&usage) },
+            &timings,
+        );
+        push_sse(out, &last);
+        if self.include_usage {
+            // openai.py:166-168: OpenAI's shape — the counts in a chunk of
+            // their own.
+            push_sse(out, &self.usage_chunk(&usage));
+        }
+        // handler_chat.py:71: after the last chunk.
+        out.extend_from_slice(b"data: [DONE]\n\n");
+    }
+
+    /// The BDONE line: the real protocol's closing line,
+    /// `BDONE <slot> <n> <finish> <ms> <drafts_accepted> <draft_n>
+    /// <decode_windows> ...`. Same closing shape as the fake DONE line: the
+    /// parser's closing events, the finish chunk, the usage chunk when asked
+    /// for, then `data: [DONE]` (handler_chat.py:71). Field meanings are
+    /// pinned against the recordings in scratch/e4/notes-e4b2.md (STEP 4).
+    fn push_bdone(&mut self, rest: &str, out: &mut Vec<u8>) {
+        self.done = true;
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        if f.len() < 8 {
+            panic!("engine-wire: BDONE line without its figures: {rest:?}");
+        }
+        let _slot: u32 = f[0]
+            .parse()
+            .unwrap_or_else(|e| panic!("engine-wire: BDONE slot {:?}: {e}", f[0]));
+        let n: i64 = f[1]
+            .parse()
+            .unwrap_or_else(|e| panic!("engine-wire: BDONE n {:?}: {e}", f[1]));
+        let finish_word = f[2];
+        let decode_ms: f64 = f[3]
+            .parse()
+            .unwrap_or_else(|e| panic!("engine-wire: BDONE ms {:?}: {e}", f[3]));
+        let drafts_accepted: i64 = f[4]
+            .parse()
+            .unwrap_or_else(|e| panic!("engine-wire: BDONE drafts_accepted {:?}: {e}", f[4]));
+        let drafts_offered: i64 = f[5]
+            .parse()
+            .unwrap_or_else(|e| panic!("engine-wire: BDONE draft_n {:?}: {e}", f[5]));
+        let windows: i64 = f[6]
+            .parse()
+            .unwrap_or_else(|e| panic!("engine-wire: BDONE decode_windows {:?}: {e}", f[6]));
+        if n != self.n as i64 {
+            panic!(
+                "engine-wire: BDONE n={n} but {fed} reply tokens fed in the BT lines",
+                fed = self.n
+            );
+        }
+        let stats = self.done_stats.take().unwrap_or_else(|| {
+            panic!("engine-wire: BDONE line without the block's prompt-phase DONE line")
+        });
+        // "length" caps the parser: a call the cap cut is dropped, not sent
+        // as text (the DONE line's rule, service.py:582). finish_reason
+        // (openai.py:52-55): "length" stays, everything else reads "stop";
+        // the done branch (openai.py:148-150) upgrades to "tool_calls" only
+        // when every announced call finished and the engine said "stop".
+        let capped = finish_word == "length";
+        let finish_events = self.parser.finish(capped);
+        self.push_events(&finish_events, out);
+
+        let usage = self.usage_json(self.prompt_reused);
+        let drafts = Some((
+            drafts_accepted,
+            drafts_offered,
+            self.prompt_reused.unwrap_or(0),
+        ));
+        // decode_windows/decode_window_tokens (service_finish.py:141 →
+        // service_core.py:176-178): the slot's draft windows and the tokens
+        // they span; the keys appear only when windows is nonzero, as in all
+        // 129 oracle-2 pairs. prompt_ms/read_ms come from the block's
+        // prompt-phase DONE line (service_core.py:163-165).
+        let win = if windows != 0 { Some((windows, n)) } else { None };
+        let timings = self.timings_json(
+            n,
+            stats.prompt_ms,
+            decode_ms,
+            drafts,
+            stats.prompt_read,
+            stats.read_ms,
+            win,
+        );
+        let whole = self.calls > 0 && self.announced.iter().all(|b| *b);
+        let finish_reason = if capped {
+            "length"
+        } else if whole && finish_word == "stop" {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        let last = self.final_chunk(
+            finish_reason,
             if self.include_usage { None } else { Some(&usage) },
             &timings,
         );
@@ -334,8 +630,11 @@ impl<'a> ChatStream<'a> {
     }
 
     /// request_timings (service_core.py:156-181), in Python's key order.
-    /// `windows`/`window_tokens` are the service's drafter figures: ChatStream
-    /// has none, so the decode_windows keys never appear (report).
+    /// `windows` is the BDONE line's decode_windows figure with the block's n
+    /// as its token span (service_finish.py:141); None on the fake engine,
+    /// whose replies carry no decode_windows keys. One argument per timings
+    /// dict input (service_core.py:156-181): the count stays beside its figure.
+    #[allow(clippy::too_many_arguments)]
     fn timings_json(
         &self,
         generated: i64,
@@ -344,6 +643,7 @@ impl<'a> ChatStream<'a> {
         drafts: Option<(i64, i64, i64)>,
         prompt_read: i64,
         read_ms: Option<f64>,
+        windows: Option<(i64, i64)>,
     ) -> String {
         // cache_n = int(last.get("reused") or 0); the done dict's "reused" is
         // this same cache_n (service.py:599).
@@ -370,6 +670,13 @@ impl<'a> ChatStream<'a> {
                 ", \"read_ms\": {}, \"read_per_second\": {}",
                 py_float_repr(py_round(read_ms, 1)),
                 opt_num(|| read_n != 0 && read_ms > 0.0, || py_round(read_n as f64 / (read_ms / 1000.0), 1)),
+            ));
+        }
+        // decode_windows/decode_window_tokens: the keys only when windows is
+        // nonzero (service_core.py:176-178).
+        if let Some((windows, window_tokens)) = windows {
+            s.push_str(&format!(
+                ", \"decode_windows\": {windows}, \"decode_window_tokens\": {window_tokens}"
             ));
         }
         // draft_n/draft_n_accepted: only when reported (service_core.py:180-181)
@@ -426,7 +733,9 @@ impl<'a> ChatStream<'a> {
 /// Whether the reply may open a thinking block. Basalt reads it from the
 /// request's template kwargs (service_prompt.py:133-139, set by
 /// frontend.py:724-739); ChatStream keeps the main off switches. The 63
-/// recordings all carry a reasoning_effort, so thinking is on in every one.
+/// recordings all carry a reasoning_effort, so thinking is on in every one;
+/// oracle-2 adds the off side: 124 pairs with "high" (thinking on) and 5 with
+/// "off" (thinking off, reasoning_tokens 0).
 fn thinking_on(request: &Value) -> bool {
     if request.get("enable_thinking").and_then(Value::as_bool) == Some(false) {
         return false;
@@ -442,7 +751,15 @@ fn thinking_on(request: &Value) -> bool {
     if request.get("reasoning_budget").and_then(Value::as_i64) == Some(0) {
         return false;
     }
-    if request.get("reasoning_effort").and_then(Value::as_str) == Some("none") {
+    // The real recordings carry "high" (thinking on, reasoning_tokens > 0 in
+    // all 124) and "off" (thinking off, reasoning_tokens 0 in all 5); which
+    // words turn thinking off is pinned against the source in STEP 4
+    // (notes-e4b2.md).
+    if request
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == "none" || s == "off")
+    {
         return false;
     }
     true

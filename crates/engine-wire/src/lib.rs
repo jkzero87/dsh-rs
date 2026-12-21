@@ -27,7 +27,7 @@
 use serde_json::{json, Value};
 
 mod sse;
-pub use sse::ChatStream;
+pub use sse::{ChatStream, PromptInfo};
 
 /// What comes from the server flags and the model, not from the request.
 ///
