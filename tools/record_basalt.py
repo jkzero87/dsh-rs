@@ -165,6 +165,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=str(REPO / "scratch" / "e4" / "rec"))
     ap.add_argument("--limit", type=int, default=0, help="record only the first N requests (0: all)")
+    ap.add_argument("--engine-bin", default=str(FAKE),
+                    help="engine binary the server starts (default: the fake engine; for E4-tee: tools/engine_tee.py)")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -189,7 +191,9 @@ def main() -> int:
                FAKE_ENGINE_LOG=str(stdin_log),
                FAKE_ENGINE_REPLIES=str(REPLIES))
     stdin_log.write_bytes(b"")                         # the recorder's own log starts fresh
-    proc = subprocess.Popen(SERVER_CMD, cwd=BASALT, env=env, stdout=server_log, stderr=subprocess.STDOUT)
+    server_cmd = list(SERVER_CMD)
+    server_cmd[server_cmd.index("--engine-bin") + 1] = a.engine_bin
+    proc = subprocess.Popen(server_cmd, cwd=BASALT, env=env, stdout=server_log, stderr=subprocess.STDOUT)
     recorded = 0
     try:
         wait_ready(proc, api_key)
