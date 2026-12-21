@@ -150,12 +150,6 @@ pub struct ReplyParser<'a> {
     spname: String,
     /// Whether the current parameter is a string type.
     s_is_str: bool,
-    /// A string value closed and its closing quote is not emitted yet: Basalt joins it to
-    /// the next chunk (`","name":"` or the final `"}`), never emits it alone.
-    squote_pending: bool,
-    /// A raw (non-string) value closed and its JSON text is not emitted yet: Basalt joins
-    /// it to the next chunk (`260,"limit":` or the final `200}`), never emits it alone.
-    sraw_pending: Option<String>,
     /// Whether end_call appended the call-close tag to the scan view. Basalt appends it as a
     /// single non-`>` mark, so the appended tag's own `>` must never terminate a name.
     call_close_appended: bool,
@@ -210,8 +204,6 @@ impl ReplyParser<'_> {
             svstart: 0,
             spname: String::new(),
             s_is_str: false,
-            squote_pending: false,
-            sraw_pending: None,
             call_close_appended: false,
         })
     }
@@ -259,18 +251,9 @@ impl ReplyParser<'_> {
             // E3c: final scan on the body (no close tag appended).
             self.call_close_appended = false;
             self.scan(true, &mut events);
-            if self.scall_name.is_some() && self.ss != ScanState::Done {
-                // End of output with an unfinished call: Basalt still emits the pending
-                // closer -- a raw value's JSON or a string value's quote -- never a `}`.
-                // A value still in progress (Str/Raw, never confirmed) emits nothing.
-                if let Some(raw) = self.sraw_pending.take() {
-                    events.push(Event::ToolArgs(raw));
-                }
-                if self.squote_pending {
-                    self.squote_pending = false;
-                    events.push(Event::ToolArgs("\"".to_string()));
-                }
-            }
+            // End of output with an unfinished call: Basalt's finish() emits nothing more
+            // (no closer, and no ToolCall unless the scan reached Done). At raw granularity
+            // every confirmed value was already emitted by the final scan above.
             // Announced and scan reached Done: parse for the ToolCall event.
             if let Some(name) = self.scall_name.as_ref() {
                 if self.ss == ScanState::Done {
@@ -540,17 +523,9 @@ impl ReplyParser<'_> {
             };
             let pname = &after_open[..gt];
             let is_str = self.is_string_prop(pname);
-            // Emit key chunk: [,] "pname": ["]
-            let mut chunk = String::with_capacity(pname.len() + 8);
-            // A closed raw value's JSON joins this chunk, never stands alone.
-            if let Some(raw) = self.sraw_pending.take() {
-                chunk.push_str(&raw);
-            }
-            // A closed string value's quote joins this chunk, never stands alone.
-            if self.squote_pending {
-                chunk.push('"');
-                self.squote_pending = false;
-            }
+            // Key chunk: [,]"pname":  -- one tool_args event (output_parser.py's between
+            // state); a string value's opening quote is a separate event right after it.
+            let mut chunk = String::with_capacity(pname.len() + 4);
             if !self.sfirst {
                 chunk.push(',');
             }
@@ -558,10 +533,10 @@ impl ReplyParser<'_> {
             chunk.push_str(&json_escape_inner(pname));
             chunk.push('"');
             chunk.push(':');
-            if is_str {
-                chunk.push('"');
-            }
             events.push(Event::ToolArgs(chunk));
+            if is_str {
+                events.push(Event::ToolArgs("\"".to_string()));
+            }
             self.sfirst = false;
             self.sp += PARAM_OPEN.len() + gt + 1;
             self.svstart = self.sp;
@@ -570,18 +545,8 @@ impl ReplyParser<'_> {
             self.ss = if is_str { ScanState::Str } else { ScanState::Raw };
             true
         } else if rest.starts_with(FUNC_CLOSE) {
-            // The last value's closer joins this `}` in one chunk: a raw value's JSON,
-            // then a string value's quote (`200}` / `"}`), then the `}`.
-            let mut chunk = String::new();
-            if let Some(raw) = self.sraw_pending.take() {
-                chunk.push_str(&raw);
-            }
-            if self.squote_pending {
-                chunk.push('"');
-                self.squote_pending = false;
-            }
-            chunk.push('}');
-            events.push(Event::ToolArgs(chunk));
+            // Basalt emits the arguments object's closing brace as a single event.
+            events.push(Event::ToolArgs("}".to_string()));
             self.sp += FUNC_CLOSE.len();
             self.ss = ScanState::Done;
             true
@@ -602,12 +567,14 @@ impl ReplyParser<'_> {
             let leading_skip = if value.starts_with('\n') { 1 } else { 0 };
             let emitted = self.sp.saturating_sub(self.svstart + leading_skip);
             let emitted = emitted.min(trimmed.len());
+            // Basalt emits the unstreamed tail and the closing quote as ONE event
+            // (json.dumps(value)[1:-1] + '"'); an empty tail is just the quote.
+            let mut chunk = String::new();
             if emitted < trimmed.len() {
-                let tail = &trimmed[emitted..];
-                events.push(Event::ToolArgs(json_escape_inner(tail)));
+                chunk.push_str(&json_escape_inner(&trimmed[emitted..]));
             }
-            // The closing quote is not emitted alone: it joins the next key chunk or `"}`.
-            self.squote_pending = true;
+            chunk.push('"');
+            events.push(Event::ToolArgs(chunk));
             self.sp = value_end + PARAM_CLOSE.len();
             self.ss = ScanState::Between;
             return true;
@@ -677,15 +644,14 @@ impl ReplyParser<'_> {
     }
 
     /// Raw state: wait for a confirmed </parameter>, then emit the decoded value.
-    fn scan_raw(&mut self, at_end: bool, _events: &mut Vec<Event>) -> bool {
+    fn scan_raw(&mut self, at_end: bool, events: &mut Vec<Event>) -> bool {
         if let Some(at) = self.find_structural_param_close(at_end) {
             let value_end = self.svstart + at;
             let value = &self.body[self.svstart..value_end];
-            // The value is not emitted alone: Basalt joins it to the next chunk (the next
-            // key chunk or the final `}`). Format it as Basalt's raw tool_args path:
-            // json.dumps of the decoded value (ensure_ascii=False) after stripping one
+            // Basalt emits the decoded value's JSON as one immediate event
+            // (json.dumps(_decode_param(value), ensure_ascii=False)), after stripping one
             // leading/trailing newline.
-            self.sraw_pending = Some(py_format_raw(value));
+            events.push(Event::ToolArgs(py_format_raw(value)));
             self.sp = value_end + PARAM_CLOSE.len();
             self.ss = ScanState::Between;
             return true;
@@ -746,46 +712,29 @@ impl ReplyParser<'_> {
         ptype.map(|t| t.as_str() == "string").unwrap_or(true)
     }
 
-    /// Close any open scan state (called at end_call after the final scan).
+    /// Close a call whose JSON ended without a clean `</function>` (end_call path).
+    /// Mirrors Basalt's _close_scan: one tool_args event -- a string value's quote or an
+    /// unconfirmed raw value's JSON, then `}`. Does nothing when the scan reached Done
+    /// (the `</function>` event already closed the object) or no call was announced.
     fn close_scan(&mut self, events: &mut Vec<Event>) {
+        if self.scall_name.is_none() || self.ss == ScanState::Done {
+            return;
+        }
+        let mut tail = String::new();
         match self.ss {
-            ScanState::Str => {
-                // Emit remaining value tail + closing quote.
-                let value = &self.body[self.svstart..];
-                let trimmed = trim_value_newlines(value);
-                let leading_skip = if value.starts_with('\n') { 1 } else { 0 };
-                let emitted = self.sp.saturating_sub(self.svstart + leading_skip);
-                let emitted = emitted.min(trimmed.len());
-                if emitted < trimmed.len() {
-                    events.push(Event::ToolArgs(json_escape_inner(&trimmed[emitted..])));
-                }
-                events.push(Event::ToolArgs("\"".to_string()));
-                self.ss = ScanState::Between;
-            }
+            ScanState::Str => tail.push('"'),
             ScanState::Raw => {
-                let value = &self.body[self.svstart..];
-                let decoded = decode_param(value, None);
-                let json = serde_json::to_string(&decoded).unwrap_or_else(|_| format!("\"{}\"", value));
-                // Joins the `}` emitted below, never stands alone.
-                self.sraw_pending = Some(json);
-                self.ss = ScanState::Between;
+                // json.dumps of the unstreamed value with newlines stripped (ensure_ascii).
+                let value = self.body[self.sp..].trim_matches('\n');
+                tail.push('"');
+                tail.push_str(&json_escape_inner(value));
+                tail.push('"');
             }
             _ => {}
         }
-        // If we announced a call and the scan ended in Between (not Done),
-        // emit } to close the JSON object.
-        if self.ss == ScanState::Between && self.scall_name.is_some() {
-            let mut chunk = String::new();
-            if let Some(raw) = self.sraw_pending.take() {
-                chunk.push_str(&raw);
-            }
-            if self.squote_pending {
-                chunk.push('"');
-                self.squote_pending = false;
-            }
-            chunk.push('}');
-            events.push(Event::ToolArgs(chunk));
-        }
+        tail.push('}');
+        events.push(Event::ToolArgs(tail));
+        self.ss = ScanState::Done;
     }
 
     /// Reset scan state for a new call.
@@ -798,8 +747,6 @@ impl ReplyParser<'_> {
         self.svstart = 0;
         self.spname.clear();
         self.s_is_str = false;
-        self.squote_pending = false;
-        self.sraw_pending = None;
     }
 
     /// Check if a parameter name is a string type in the announced tool.
