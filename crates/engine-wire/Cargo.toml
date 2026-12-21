@@ -1,0 +1,8 @@
+[package]
+name = "engine-wire"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+engine-prompt = { path = "../engine-prompt" }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
