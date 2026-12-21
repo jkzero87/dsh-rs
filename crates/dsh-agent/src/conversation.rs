@@ -32,12 +32,6 @@ pub struct MessageSpan {
     pub kind: MessageKind,
 }
 
-/// The reasoning effort of the summarization request: always "low", whatever
-/// the session uses. The 2026-12-21 audit found a summary that ran 2.5
-/// minutes and hit the token cap because it thought with the session's "high"
-/// effort; the session's own requests keep their effort.
-pub const SUMMARY_EFFORT: &str = "low";
-
 /// The request text of one conversation, grown by appending.
 ///
 /// The text is the request itself: from "{" through the developer message,
@@ -58,10 +52,11 @@ pub struct Conversation {
     /// Everything after the last message, from "]" to the final "}",
     /// built once in [`Conversation::new`].
     tail: String,
-    /// The tail's text up to and including `"max_completion_tokens":`
-    /// (piece 9): the summarization request reuses it with a different token
-    /// cap and the always-low summary effort.
+    /// The tail's text up to and including `"max_completion_tokens":`, and
+    /// the text from `,"tools":` to the final "}" (piece 9): the summarization
+    /// request reuses the same tail with a different token cap.
     tail_prefix: String,
+    tail_suffix: String,
     /// The tail's token cap, kept so [`Conversation::set_reasoning_effort`]
     /// (piece 10 step 6) can rebuild the tail without reparsing it.
     max_completion_tokens: u32,
@@ -116,14 +111,15 @@ impl Conversation {
             spans: Vec::new(),
             tail,
             tail_prefix,
+            tail_suffix,
             max_completion_tokens: head.max_completion_tokens,
         }
     }
 
     /// Piece 10 step 6: changes the conversation's `reasoning_effort` for
     /// every request from now on. Only the tail is rebuilt — the messages
-    /// keep their bytes. The summarization request does not follow: it
-    /// always thinks with [`SUMMARY_EFFORT`]. A running turn is untouched:
+    /// keep their bytes, and the summarization tail follows the new effort
+    /// too, because it reuses `tail_suffix`. A running turn is untouched:
     /// the caller applies this when the worker claims the next prompt.
     pub fn set_reasoning_effort(&mut self, effort: &str) {
         let tools = include_str!("assets/tools.json");
@@ -133,6 +129,7 @@ impl Conversation {
             "{}{}{}",
             self.tail_prefix, self.max_completion_tokens, tail_suffix
         );
+        self.tail_suffix = tail_suffix;
     }
 
     /// Appends one message after the last one: truncates the text back to
@@ -169,6 +166,7 @@ impl Conversation {
             spans: _,
             tail,
             tail_prefix: _,
+            tail_suffix: _,
             max_completion_tokens: _,
         } = self;
         text.truncate(messages_end);
@@ -190,11 +188,12 @@ impl Conversation {
     /// The summarization request of one compaction (piece 9): the exact
     /// bytes of the conversation up to the end of the compacted range
     /// (`end_offset`), then the instruction as the final user message, then
-    /// the same tail with `max_completion_tokens` and the same tools — the
-    /// 2026-12-21 audit: the effort is always [`SUMMARY_EFFORT`], "low",
-    /// whatever the session uses, because a summary that thinks with the
-    /// session's effort spends the token cap on reasoning (dsh's
-    /// summarizer.ts, minus the effort).
+    /// the same tail with `max_completion_tokens` — the same tools and
+    /// effort, so the call is a genuine prefix of the last routed request
+    /// and the provider's KV cache is reused (dsh's summarizer.ts). The
+    /// effort is the session's: Qwen4's chat template renders it into the
+    /// first system message, so a different effort would share no prefix at
+    /// all and the provider would re-read the whole conversation.
     pub fn summary_request(
         &self,
         end_offset: usize,
@@ -207,19 +206,16 @@ impl Conversation {
         out.push_str("{\"role\":\"user\",\"content\":");
         out.push_str(&json_string(instruction));
         out.push('}');
-        out.push_str(&self.tail_with_effort(max_completion_tokens, SUMMARY_EFFORT));
+        out.push_str(&self.tail_with(max_completion_tokens));
         out
     }
 
-    /// The tail with a different `max_completion_tokens` and reasoning
-    /// effort (piece 9): the same tools, rebuilt from the pieces, so the
-    /// session's own tail never moves.
-    pub fn tail_with_effort(&self, max_completion_tokens: u32, effort: &str) -> String {
-        let mut tail_suffix = String::new();
-        build_tail_suffix(&mut tail_suffix, include_str!("assets/tools.json"), effort);
+    /// The tail with a different `max_completion_tokens` (piece 9).
+    pub fn tail_with(&self, max_completion_tokens: u32) -> String {
         format!(
             "{tail_prefix}{max_completion_tokens}{tail_suffix}",
             tail_prefix = self.tail_prefix,
+            tail_suffix = self.tail_suffix,
         )
     }
 

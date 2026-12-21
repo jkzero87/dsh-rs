@@ -11,17 +11,19 @@
 //! preset's threshold); the retained tail is 17% of the trigger, rounded so
 //! an assistant message and all its tool results stay on the same side.
 //!
-//! The summarization request carries the conversation's exact bytes up to
-//! the end of the range, then dsh's instruction as the final user message,
-//! then the same tail with the summary's token cap and the always-low summary
-//! effort (`conversation::SUMMARY_EFFORT`, the 2026-12-21 audit: a summary
-//! that thinks with the session's effort spends the cap on reasoning). A
-//! summary is rejected when it is empty, calls a tool, hits the token limit,
-//! or is not smaller than the range it replaces; up to `compactionRetries`
-//! further
-//! attempts follow. If all fail the run continues without compacting, and
-//! stops with a clear error only when the next request cannot fit the
-//! window. A server rejection for length compacts once and retries once.
+//! The summarization request is a genuine prefix of the last routed request
+//! — the conversation's exact bytes up to the end of the range, then dsh's
+//! instruction as the final user message, then the same tail with the
+//! summary's token cap — so the provider's KV cache is reused. The effort is
+//! the session's: Qwen4's chat template renders it into the first system
+//! message, so a summary that thinks with a different effort shares no
+//! prefix at all. The cap is 16K, so thinking cannot eat the whole budget.
+//! A summary is rejected when it is empty, calls a tool, hits the token
+//! limit, or is not smaller than the range it replaces; up to
+//! `compactionRetries` further attempts follow. If all fail the run
+//! continues without compacting, and stops with a clear error only when the
+//! next request cannot fit the window. A server rejection for length
+//! compacts once and retries once.
 //!
 //! The three session-log events (`compaction/start`, `compaction/summary`,
 //! `compaction/end`) use the dsh-protocol types unchanged. Two divergences
@@ -72,8 +74,10 @@ pub const DEFAULT_COMPACT_AT: u64 =
     CONTEXT_WINDOW - OUTPUT_RESERVE_TOKENS - SAFETY_MARGIN_TOKENS;
 /// The retained recent tail is this fraction of the trigger.
 const TAIL_RATIO: f64 = 0.17;
-/// The summary request's `max_completion_tokens` (the preset's `maxTokens`).
-pub const SUMMARY_MAX_TOKENS: u32 = 8_192;
+/// The summary request's `max_completion_tokens`: 16K, so the summary's
+/// thinking cannot eat the whole budget (the 2026-12-21 audit: a summary
+/// that ran 2.5 minutes spent the old 8K cap on reasoning).
+pub const SUMMARY_MAX_TOKENS: u32 = 16_384;
 /// Summary attempts after the first (the preset's `compactionRetries`).
 pub const COMPACTION_RETRIES: u32 = 2;
 /// Piece 9c — the character budgets of the deterministic tool-result prune
@@ -608,7 +612,7 @@ impl Compactor {
 
         // The summary request: the conversation's exact bytes up to the end
         // of the range, dsh's instruction as the final user message, and the
-        // same tail with the summary's token cap and the always-low effort.
+        // same tail with the summary's token cap.
         let request = conversation.summary_request(
             range.end_offset,
             SUMMARY_MAX_TOKENS,

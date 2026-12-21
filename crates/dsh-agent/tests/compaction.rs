@@ -17,9 +17,9 @@ use dsh_agent::agent_loop::{
 };
 use dsh_agent::compaction::{
     CHECKPOINT_PREAMBLE, COMPACTION_RETRIES, Compactor, PRUNE_HEAD_CHARS, PRUNE_MARKER,
-    PRUNE_TAIL_CHARS, PRUNE_THRESHOLD_CHARS, Summarizer, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG,
-    USER_MESSAGES_HEADING, USER_MESSAGES_LIMIT, UserEntry, UserLedger, prune_text,
-    user_messages_block,
+    PRUNE_TAIL_CHARS, PRUNE_THRESHOLD_CHARS, Summarizer, SUMMARY_CLOSE_TAG, SUMMARY_MAX_TOKENS,
+    SUMMARY_OPEN_TAG, USER_MESSAGES_HEADING, USER_MESSAGES_LIMIT, UserEntry, UserLedger,
+    prune_text, user_messages_block,
 };
 use dsh_agent::conversation::Conversation;
 use dsh_agent::live::OpeningMessage;
@@ -731,7 +731,8 @@ fn the_summary_request_is_the_previous_request_prefix_plus_the_instruction() {
     );
 
     // The tail: the same tools and effort, the summary's token cap instead
-    // of the model's, and the request is valid JSON.
+    // of the model's (SUMMARY_MAX_TOKENS; equal to the model's cap here, so
+    // the replace is the identity), and the request is valid JSON.
     let tail_marker = "],\"stream\":true";
     let before_tail = before
         .rfind(tail_marker)
@@ -739,8 +740,8 @@ fn the_summary_request_is_the_previous_request_prefix_plus_the_instruction() {
     let summary_tail = summary.rfind(tail_marker).expect("a tail");
     assert_eq!(
         before[before_tail..].replace(
-            "\"max_completion_tokens\":16384",
-            "\"max_completion_tokens\":8192"
+            &format!("\"max_completion_tokens\":{}", head().max_completion_tokens),
+            &format!("\"max_completion_tokens\":{}", SUMMARY_MAX_TOKENS),
         ),
         summary[summary_tail..],
         "the summary request carries the same tail with the summary's cap"
@@ -748,13 +749,17 @@ fn the_summary_request_is_the_previous_request_prefix_plus_the_instruction() {
     serde_json::from_str::<Value>(&summary).expect("the summary request is valid JSON");
 }
 
-/// The 2026-12-21 audit: a summary request ran 2.5 minutes and hit
-/// `SUMMARY_MAX_TOKENS` because it thought with the session's effort ("high").
-/// The summary request always carries "low", whatever the session uses, and
-/// the session's own requests — before and after the compaction — keep the
-/// session's effort, byte-identically.
+/// The real cause of the 2026-12-21 audit's slow summaries: Qwen4's chat
+/// template puts "Reasoning effort is set to X." in the FIRST system message
+/// (crates/engine-prompt/src/encoder.rs), so a summary request with a
+/// different effort shares no prefix with the session and the provider
+/// re-reads the whole conversation. The summary request keeps the session's
+/// effort: with the session on "high", it is a genuine prefix of the last
+/// session request up to the end of the range — the session's exact bytes,
+/// then the instruction as the final user message, then the session's own
+/// tail with the summary's token cap.
 #[test]
-fn the_summary_request_thinks_with_low_effort_while_the_session_keeps_its_own() {
+fn the_summary_request_keeps_the_session_effort_so_it_stays_a_prefix() {
     let events = Events::new();
     let high_head = RequestHead {
         model: "test-model".to_string(),
@@ -804,34 +809,52 @@ fn the_summary_request_thinks_with_low_effort_while_the_session_keeps_its_own() 
         log.count("compaction/start") >= 1,
         "at least one compaction happened"
     );
-
-    // Every summary request thinks with low effort...
     assert!(!summarizer.requests.is_empty(), "the summarizer was asked");
-    for request in &summarizer.requests {
-        assert!(
-            request.contains("\"reasoning_effort\":\"low\""),
-            "the summary request carries low effort, whatever the session uses"
-        );
-    }
-    // ...while every request of the session keeps the session's effort.
-    for request in &model.requests {
-        assert!(
-            request.contains("\"reasoning_effort\":\"high\""),
-            "the session's own requests keep the session's effort"
-        );
-    }
-    // The conversation's tail never moved: the request built after the
-    // compaction still gives the session's effort, and a resumed session —
-    // a fresh conversation from the same head — gives the same tail bytes.
+
+    // With the session on "high", the summary request is a genuine prefix of
+    // the last session request: the session's exact bytes up to the end of
+    // the range, then the instruction.
+    let (last_request, summary, _after) = around_first_compaction(&events.snapshot());
+    let marker =
+        ",{\"role\":\"user\",\"content\":\"You are performing a CONTEXT CHECKPOINT COMPACTION.";
+    let instruction_at = summary
+        .find(marker)
+        .expect("the instruction is the final user message");
+    assert!(
+        last_request.len() > instruction_at,
+        "the last session request continued past the range end"
+    );
+    assert!(
+        summary.starts_with(&last_request[..instruction_at]),
+        "the summary request starts with the last session request's exact bytes up to the end of the range"
+    );
+    // The effort lives in the request (Qwen4 renders it into the first
+    // system message): the summary request must carry the session's, or it
+    // shares no prefix with the session at all.
+    assert!(
+        summary.contains("\"reasoning_effort\":\"high\""),
+        "the summary request keeps the session's effort"
+    );
+    // The summary's tail is the session's own tail: same effort, and the
+    // summary's cap (SUMMARY_MAX_TOKENS) equals the session's cap here, so
+    // the bytes are identical end to end.
+    let tail_marker = "],\"stream\":true";
+    let last_tail = &last_request[last_request.rfind(tail_marker).expect("the tail")..];
+    let summary_tail = &summary[summary.rfind(tail_marker).expect("the tail")..];
+    assert_eq!(
+        summary_tail, last_tail,
+        "the summary's tail is byte-identical to the last session request's tail"
+    );
+    // A resumed session — a fresh conversation from the same head — gives
+    // byte-identical request tails, so the cache survives a resume too.
     let after = conversation.request();
     assert!(
         after.contains("\"reasoning_effort\":\"high\""),
         "the session's own requests keep the session's effort after the compaction"
     );
     let mut resumed = Conversation::new(&high_head);
-    let tail_marker = "],\"stream\":true";
-    let after_tail = &after[after.rfind(tail_marker).expect("the tail")..];
     let resumed_request = resumed.request();
+    let after_tail = &after[after.rfind(tail_marker).expect("the tail")..];
     let resumed_tail =
         &resumed_request[resumed_request.rfind(tail_marker).expect("the tail")..];
     assert_eq!(
