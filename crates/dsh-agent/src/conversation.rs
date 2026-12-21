@@ -8,6 +8,7 @@
 //! the tail, so the total work grows linearly with the conversation.
 
 use crate::{Message, RequestHead, json_string};
+use std::path::{Path, PathBuf};
 
 /// What one pushed message was, for the compaction range selection: the
 /// tail of a compacted conversation never starts mid tool-call/result
@@ -65,7 +66,16 @@ impl Conversation {
     /// Opens a conversation with `head`: writes the text from "{" up to and
     /// including the developer message, and builds the tail once.
     pub fn new(head: &RequestHead) -> Self {
-        let developer = include_str!("assets/developer.txt");
+        Self::new_with_exe(head, std::env::current_exe().ok().as_deref())
+    }
+
+    /// Opens the conversation with `exe` as the running executable: when a
+    /// `dsh-web` binary sits beside it, the web-access text is appended to
+    /// the developer message (quoted with the absolute path of that binary).
+    /// The text is fixed at creation time and stays the same for the whole
+    /// session and after `session/resume`.
+    pub fn new_with_exe(head: &RequestHead, exe: Option<&Path>) -> Self {
+        let developer = developer_message(exe);
         let tools = include_str!("assets/tools.json");
 
         let mut text = String::with_capacity(32_000);
@@ -74,7 +84,7 @@ impl Conversation {
         text.push_str(&json_string(&head.model));
         text.push_str(",\"messages\":[");
         text.push_str("{\"role\":\"developer\",\"content\":");
-        text.push_str(&json_string(developer));
+        text.push_str(&json_string(&developer));
         text.push('}');
         let messages_end = text.len();
 
@@ -322,4 +332,41 @@ fn write_message(out: &mut String, message: &Message) {
             out.push('}');
         }
     }
+}
+
+/// The absolute path of the `dsh-web` binary beside `exe`, when it is a
+/// readable file: the web-access text points at it.
+pub fn web_binary_beside(exe: &Path) -> Option<PathBuf> {
+    let binary = exe.parent()?.join("dsh-web");
+    binary.is_file().then_some(binary)
+}
+
+/// Quotes a path for the shell when it needs it: bare when every character
+/// is safe in both position and quoting, single-quoted with escaping
+/// otherwise.
+fn shell_quote(path: &str) -> String {
+    let safe = !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
+    if safe {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// The developer message for one conversation: `developer.txt`, and when a
+/// `dsh-web` binary sits beside `exe` (the running executable) the web-access
+/// text after a blank line, with `{DSH_WEB}` replaced by the absolute path of
+/// that binary. Without a binary, the message is `developer.txt` exactly.
+pub fn developer_message(exe: Option<&Path>) -> String {
+    let developer = include_str!("assets/developer.txt");
+    let Some(binary) = exe.and_then(web_binary_beside) else {
+        return developer.to_string();
+    };
+    let path = binary.to_string_lossy().into_owned();
+    let quoted = shell_quote(&path);
+    let web = include_str!("assets/web.txt").replace("{DSH_WEB}", &quoted);
+    format!("{developer}\n\n{web}")
 }

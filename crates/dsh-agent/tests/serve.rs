@@ -4944,3 +4944,123 @@ fn resume_after_pruning_replays_the_pruned_results_and_the_next_request_matches(
         "the resumed fourth request differs from the reference"
     );
 }
+
+// Piece W3 step 3: the agent can search and read the web through bash.
+// The tests need the normal sandbox (systemd-run + bwrap), so they are
+// ignored; the real search needs the network too.
+
+/// The built `dsh-web` binary: the tests need it built
+/// (`cargo build --release -p dsh-web`).
+fn dsh_web_binary() -> PathBuf {
+    let binary = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("release")
+        .join("dsh-web");
+    assert!(binary.is_file(), "dsh-web is not built: {binary:?}");
+    binary
+}
+
+/// Serves `body` on 127.0.0.1 and returns (body, port). The thread runs
+/// until it answers the first connection.
+fn tiny_page(body: &str) -> (u16, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the tiny page");
+    let port = listener.local_addr().expect("local addr").port();
+    let body = body.to_string();
+    let payload_body = body.clone();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept the tiny page");
+        let mut buf = [0u8; 8192];
+        let _ = stream.read(&mut buf);
+        let mut payload = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload_body.len()
+        );
+        payload.push_str(&payload_body);
+        let _ = stream.write_all(payload.as_bytes());
+    });
+    (port, body)
+}
+
+/// Runs one scripted `bash` call of `dsh-web` and returns the tool result.
+fn run_web_command(command: &str, prompt_text: &str) -> (Vec<Value>, String) {
+    let arguments = json!({
+        "command": command,
+        "description": "run a dsh-web command",
+    })
+    .to_string();
+    let script = vec![
+        Turn {
+            content: vec![Block::ToolCall {
+                id: "call-bash-1".to_string(),
+                name: "bash".to_string(),
+                arguments,
+            }],
+            stop_reason: "toolUse".to_string(),
+            usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+        },
+        text_turn("done"),
+    ];
+    let dir = workspace("web-e2e");
+    let mut server = spawn_server(script, dir.join("sessions"));
+    initialize(&mut server, &dir, false);
+    prompt(&server, 2, "s1", prompt_text);
+    let frames = collect_until_idle(&server, "s1");
+    server.close_stdin();
+    server.join();
+    for frame in &frames {
+        let method = frame.get("method").and_then(Value::as_str);
+        assert_ne!(
+            method,
+            Some("approval/request"),
+            "no approval request: {frame}"
+        );
+    }
+    let requests = server.request_log();
+    assert!(
+        requests.len() >= 2,
+        "the turn asked the model twice so the tool result is in the log: {requests:#?}"
+    );
+    let r2: Value = serde_json::from_str(&requests[1]).expect("request JSON");
+    let tool_result = r2["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("a tool message after the scripted call");
+    let content = tool_result["content"].as_str().expect("tool content").to_string();
+    (frames, content)
+}
+
+#[test]
+#[ignore = "needs systemd-run and bwrap"]
+fn bash_fetches_a_page_inside_the_normal_sandbox() {
+    let body = "dsh-web page body";
+    let (port, body) = tiny_page(body);
+    let url = format!("http://127.0.0.1:{port}/page");
+    let binary = dsh_web_binary();
+    let command = format!("{} fetch {url} --query \"body\"", binary.display());
+    let (_frames, content) = run_web_command(&command, "fetch the page");
+    assert!(
+        content.contains(body.as_str()),
+        "the tool result must contain the page text: {content}"
+    );
+}
+
+#[test]
+#[ignore = "needs systemd-run and bwrap"]
+fn real_dsh_web_search_through_the_sandboxed_bash_path() {
+    let binary = dsh_web_binary();
+    let command = format!("{} search \"rust programming\"", binary.display());
+    let (_frames, content) = run_web_command(&command, "search the web");
+    println!("{content}");
+    assert!(
+        content.contains("[web_search]"),
+        "the tool result must carry the [web_search] line: {content}"
+    );
+    assert!(
+        content.lines().any(|line| line.starts_with("1. ")),
+        "the tool result must carry a numbered result: {content}"
+    );
+}

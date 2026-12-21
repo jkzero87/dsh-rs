@@ -2913,3 +2913,25 @@ W2b verification run, queries 0–9 once each, 3 s apart, `--skip exa` (raw: scr
 queries with at least one hit 6/10, median time 0.82 s — 9/10 keenable+bing-rss, 1/10 bing-rss+parallel (keenable reported "blocked
 page"; the answer was a normal result list — see W3); two engines have
 results every query; exa not consulted.
+
+### W3 — the agent can search and read the web through dsh-web
+
+W3 connects the agent to the two commands: `crates/dsh-agent/src/assets/web.txt` (two paragraphs,
+`{DSH_WEB}` placeholder) is appended to the developer message only when a `dsh-web` binary sits beside the
+current executable (`Conversation::new_with_exe` → `developer_message` in
+`crates/dsh-agent/src/conversation.rs`; `web_binary_beside` + `shell_quote`), with the absolute path quoted
+shell-safe. No binary → the message and the request are byte-identical to before. Tests: five new ones in
+`crates/dsh-agent/tests/web.rs` (byte-identical without a binary, exact message/request with one, spaces
+quoted, shared prefix across the two requests of one session, resumed session gives the same bytes).
+Tokens added: **146** (engine-tokenizer count on the exact text with the absolute binary path substituted
+into `{DSH_WEB}`; 619 bytes). Verified end to end outside the dsh sandbox: two ignored tests in
+`crates/dsh-agent/tests/serve.rs` — `bash_fetches_a_page_inside_the_normal_sandbox` (a tiny page served on
+127.0.0.1 by the test; the tool result contains the page text; no approval request) and
+`real_dsh_web_search_through_the_sandboxed_bash_path` (a real `dsh-web search` through the sandboxed bash
+path). Both need `systemd-run` and the user bus — the code under test keeps its normal bwrap sandbox and
+the outer dsh sandbox has no user manager, so they are run with `sandbox_permissions: danger-full-access`
+outside the dsh sandbox; inside it they fail with "Failed to connect to user scope bus via local transport:
+No data available" (rc=1 from `systemd-run`). Both pass outside it (the real search answered 8 results,
+`keenable, bing-rss` used; exa rate-limited).
+
+`cargo test --release -p dsh-agent --test serve`: 45 passed, 2 ignored (the two new ones). `cargo test --release --workspace`: all suites green. `cargo clippy --release --workspace`: clean.

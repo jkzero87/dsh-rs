@@ -1,0 +1,2 @@
+Web access goes through the bash tool with two commands. `{DSH_WEB} search "QUERY"` returns numbered results with title, URL and snippet. `{DSH_WEB} fetch URL --query "WHAT YOU NEED"` returns only the sections of that page about your query.
+Look up facts that can change (versions, prices, dates, who holds a role) before you state them. If the results already contain the fact, answer from them; fetch a page only when they do not. Cite only URLs that appeared in the output of these commands. If a search fails, say so; never fill the gap from memory.
