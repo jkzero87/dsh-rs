@@ -70,6 +70,43 @@ pub struct ToolInfo {
     pub result_note: Option<String>,
 }
 
+/// The three states a `todo_write` entry can be in (dsh's task list). The
+/// marker is what the card draws in front of the entry's text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl TodoStatus {
+    /// The marker the task-list card shows: ✓ done, ▶ in progress, ○ pending.
+    pub fn marker(self) -> &'static str {
+        match self {
+            TodoStatus::Completed => "✓",
+            TodoStatus::InProgress => "▶",
+            TodoStatus::Pending => "○",
+        }
+    }
+
+    /// Parse a wire status string; unknown strings are not a status.
+    pub fn parse(s: &str) -> Option<TodoStatus> {
+        match s {
+            "pending" => Some(TodoStatus::Pending),
+            "in_progress" => Some(TodoStatus::InProgress),
+            "completed" => Some(TodoStatus::Completed),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of a session's task list, as a `todo_write` call carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodoEntry {
+    pub content: String,
+    pub status: TodoStatus,
+}
+
 /// Everything the approval card shows (piece 10 step 3). The target is
 /// escaped on the way in ([`escape_display`]), so the card can never hide
 /// or reorder text no matter what the command contains.
@@ -135,6 +172,9 @@ pub struct Changes {
     pub approvals_changed: Vec<usize>,
     pub status_changed: bool,
     pub error_changed: bool,
+    /// A `todo_write` call replaced the session's task list: the card above
+    /// the composer redraws from [`ChatState::todos`].
+    pub todos_changed: bool,
 }
 
 /// Effect of one `session.delta` frame on the item list.
@@ -201,6 +241,13 @@ pub struct ChatState {
     /// below marks — or a new turn restarts the count.
     auto_continues: u32,
 
+    /// The session's task list, from its `todo_write` calls (dsh's
+    /// todo_write). `None` until the first `todo_write` of the session: the
+    /// card above the composer is hidden then. A `todo_write` replaces the
+    /// whole list, so the card always mirrors the latest call; a session
+    /// opened from the sidebar rebuilds it by folding the same events.
+    pub todos: Option<Vec<TodoEntry>>,
+
     /// Piece 10 step 7: the status bar's data. Filled in `apply_event` (and
     /// `apply_delta` for the tok/s mark), so a session opened from the
     /// sidebar — whose log folds through the same events — shows them too.
@@ -235,6 +282,7 @@ impl ChatState {
             approvals: HashMap::new(),
             turn_active: false,
             auto_continues: 0,
+            todos: None,
             context_tokens: None,
             cache_percent: None,
             step: 0,
@@ -561,6 +609,18 @@ impl ChatState {
                     .unwrap_or_default()
                     .to_string();
                 let args = summarize_args(&name, data.get("arguments"), &self.cwd);
+                // dsh's todo_write: the call's arguments carry the whole new
+                // list, so the task list is replaced here as the call arrives.
+                // A call whose arguments are not a `todos` array leaves the
+                // list untouched (the tool would answer with an error).
+                if name == "todo_write" {
+                    if let Some(call_args) = parse_args_object(data.get("arguments")) {
+                        if let Some(entries) = parse_todo_entries(&call_args) {
+                            self.todos = Some(entries);
+                            ch.todos_changed = true;
+                        }
+                    }
+                }
                 let idx = self.items.len();
                 self.items.push(Item {
                     kind: ItemKind::ToolCall,
@@ -1022,6 +1082,44 @@ fn parse_args_object(arguments: Option<&Value>) -> Option<Value> {
         value @ Value::Object(_) => Some(value.clone()),
         _ => None,
     }
+}
+
+/// Parse the `todos` array of a `todo_write` call's arguments (dsh's task
+/// list). `None` when the arguments carry no `todos` array: not a list
+/// update, so the caller leaves the list untouched. Each entry needs a
+/// `content` string and a known `status`; an entry missing either is skipped,
+/// so one malformed entry never breaks the card.
+fn parse_todo_entries(args: &Value) -> Option<Vec<TodoEntry>> {
+    let todos = args.get("todos")?.as_array()?;
+    let mut entries = Vec::with_capacity(todos.len());
+    for item in todos {
+        let Some(content) = item.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(status) = item
+            .get("status")
+            .and_then(Value::as_str)
+            .and_then(TodoStatus::parse)
+        else {
+            continue;
+        };
+        entries.push(TodoEntry {
+            content: content.to_string(),
+            status,
+        });
+    }
+    Some(entries)
+}
+
+/// The task-list card's header count: how many entries are done of how many
+/// there are, "3 of 7" (Juan's task list). Pure so the card and its tests
+/// read the same number.
+pub fn todo_header(todos: &[TodoEntry]) -> String {
+    let done = todos
+        .iter()
+        .filter(|t| t.status == TodoStatus::Completed)
+        .count();
+    format!("{done} of {}", todos.len())
 }
 
 fn str_field(args: &Value, key: &str) -> String {
@@ -2436,5 +2534,137 @@ mod tests {
             ],
             "the normal reply ended the run: 1, 1, 2 — never 3 of 2"
         );
+    }
+
+    // --- dsh's todo_write: the session's task list ---
+
+    /// A `todo_write` tool/call event whose arguments carry `todos`.
+    fn todo_write_event(todos: Value) -> AppMsg {
+        AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "tw", "name": "todo_write",
+                    "arguments": { "todos": todos } }),
+        ))
+    }
+
+    #[test]
+    fn todo_write_replaces_the_list() {
+        let mut st = ChatState::new("");
+        assert!(st.todos.is_none(), "no list before the first todo_write");
+
+        // First call: three entries, one of each status.
+        st.apply(todo_write_event(json!([
+            { "content": "read the repo", "status": "completed" },
+            { "content": "write the tool", "status": "in_progress" },
+            { "content": "ship it", "status": "pending" },
+        ])));
+        let list = st.todos.as_ref().expect("the list exists after a todo_write");
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].status, TodoStatus::Completed);
+        assert_eq!(list[1].status, TodoStatus::InProgress);
+        assert_eq!(list[2].status, TodoStatus::Pending);
+        assert_eq!(todo_header(list), "1 of 3");
+
+        // A second call replaces the whole list (dsh replaces, never merges).
+        st.apply(todo_write_event(json!([
+            { "content": "only one", "status": "pending" },
+        ])));
+        let list = st.todos.as_ref().expect("the list exists");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].content, "only one");
+        assert_eq!(todo_header(list), "0 of 1");
+    }
+
+    #[test]
+    fn todo_write_arguments_as_a_string_are_parsed() {
+        // The wire carries the arguments as a JSON string; the card reads them.
+        let mut st = ChatState::new("");
+        let args = json!({ "todos": [ { "content": "from a string", "status": "pending" } ] });
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "tw", "name": "todo_write",
+                    "arguments": args.to_string() }),
+        )));
+        let list = st.todos.as_ref().expect("the list exists");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].content, "from a string");
+    }
+
+    #[test]
+    fn todo_write_without_a_todos_array_leaves_the_list() {
+        let mut st = ChatState::new("");
+        st.apply(todo_write_event(json!([
+            { "content": "keep me", "status": "pending" },
+        ])));
+        // A call with no `todos` array is not a list update: the list stays.
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "tw2", "name": "todo_write",
+                    "arguments": { "note": "no todos here" } }),
+        )));
+        let list = st.todos.as_ref().expect("the list still exists");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].content, "keep me");
+    }
+
+    #[test]
+    fn todo_entries_skip_malformed_items() {
+        let mut st = ChatState::new("");
+        st.apply(todo_write_event(json!([
+            { "content": "good", "status": "pending" },
+            { "status": "pending" },
+            { "content": "bad status", "status": "sideways" },
+        ])));
+        let list = st.todos.as_ref().expect("the list exists");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].content, "good");
+    }
+
+    #[test]
+    fn resumed_session_rebuilds_the_list_from_its_events() {
+        // A session opened from the sidebar folds its whole log through the
+        // same events; the task list rebuilds from the todo_write calls in it.
+        let mut st = ChatState::new("");
+        let log = vec![
+            env("tool/call", json!({ "turn": 1, "step": 1, "callId": "a", "name": "read",
+                    "arguments": { "path": "PLAN.md" } })),
+            env("tool/call", json!({ "turn": 1, "step": 2, "callId": "b", "name": "todo_write",
+                    "arguments": { "todos": [
+                        { "content": "first", "status": "completed" },
+                        { "content": "second", "status": "pending" },
+                    ] } })),
+            env("tool/call", json!({ "turn": 1, "step": 3, "callId": "c", "name": "todo_write",
+                    "arguments": { "todos": [
+                        { "content": "rebuilt", "status": "in_progress" },
+                    ] } })),
+        ];
+        for event in log {
+            st.apply(AppMsg::Event(event));
+        }
+        let list = st.todos.as_ref().expect("the list rebuilds on resume");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].content, "rebuilt");
+        assert_eq!(list[0].status, TodoStatus::InProgress);
+        assert_eq!(todo_header(list), "0 of 1");
+    }
+
+    #[test]
+    fn todo_status_markers_and_header() {
+        assert_eq!(TodoStatus::Completed.marker(), "✓");
+        assert_eq!(TodoStatus::InProgress.marker(), "▶");
+        assert_eq!(TodoStatus::Pending.marker(), "○");
+        assert_eq!(TodoStatus::parse("in_progress"), Some(TodoStatus::InProgress));
+        assert_eq!(TodoStatus::parse("nope"), None);
+
+        let todos = vec![
+            TodoEntry { content: "a".into(), status: TodoStatus::Completed },
+            TodoEntry { content: "b".into(), status: TodoStatus::Completed },
+            TodoEntry { content: "c".into(), status: TodoStatus::Completed },
+            TodoEntry { content: "d".into(), status: TodoStatus::InProgress },
+            TodoEntry { content: "e".into(), status: TodoStatus::Pending },
+            TodoEntry { content: "f".into(), status: TodoStatus::Pending },
+            TodoEntry { content: "g".into(), status: TodoStatus::Pending },
+        ];
+        assert_eq!(todo_header(&todos), "3 of 7");
     }
 }

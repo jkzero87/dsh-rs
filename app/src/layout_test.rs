@@ -32,7 +32,7 @@ use gpui_kit::{
 };
 
 use super::client::{Client, ClientOpts, ServerMsg};
-use super::state::{Item, ItemKind, ToolInfo, ToolStatus};
+use super::state::{Item, ItemKind, TodoEntry, TodoStatus, ToolInfo, ToolStatus};
 use super::{ChatView, SessionRow};
 
 const CWD: &str = "/tmp/dsh-layout-test";
@@ -2406,4 +2406,74 @@ fn send_in_window(
         });
     })
     .unwrap();
+}
+
+/// Juan's task list: the card sits above the composer and below the
+/// transcript. A session with a `todo_write` list — and one row so it is not
+/// empty, because the card lives in the with-messages layout — draws the card
+/// between the transcript and the composer.
+#[gpui_kit::test]
+async fn task_list_card_sits_above_the_composer_below_the_transcript(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            if let Some(active) = view.active.clone() {
+                if let Some(chat) = view.sessions.get_mut(&active) {
+                    chat.state.items.push(Item {
+                        kind: ItemKind::User,
+                        text: "set up the task list".into(),
+                        tool: None,
+                        open: false,
+                        approval: None,
+                    });
+                    chat.state.todos = Some(vec![
+                        TodoEntry {
+                            content: "read the repo".into(),
+                            status: TodoStatus::Completed,
+                        },
+                        TodoEntry {
+                            content: "write the tool".into(),
+                            status: TodoStatus::InProgress,
+                        },
+                        TodoEntry {
+                            content: "add the card".into(),
+                            status: TodoStatus::Pending,
+                        },
+                    ]);
+                }
+            }
+            view
+        })
+    })
+    .await;
+    let bounds = capture.borrow();
+    let todo = match bounds.get("todo-card") {
+        Some(b) => b,
+        None => panic!(
+            "no `todo-card` bounds; captured: {:?}",
+            bounds.keys().collect::<Vec<_>>()
+        ),
+    };
+    let composer = bounds.get("composer").expect("composer bounds");
+    let conversation = bounds.get("conversation").expect("conversation bounds");
+    assert!(
+        todo.size.width > px(0.) && todo.size.height > px(0.),
+        "the task-list card collapsed to zero size: {todo:?}"
+    );
+    // Above the composer: the card's bottom edge is at or above the composer's
+    // top edge.
+    assert!(
+        todo.origin.y + todo.size.height <= composer.origin.y,
+        "the card is not above the composer: card {todo:?}, composer {composer:?}"
+    );
+    // Below the transcript: the card's top edge is at or below the
+    // transcript's bottom edge.
+    assert!(
+        todo.origin.y >= conversation.origin.y + conversation.size.height,
+        "the card is not below the transcript: card {todo:?}, transcript {conversation:?}"
+    );
 }

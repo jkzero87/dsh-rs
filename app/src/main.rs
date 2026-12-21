@@ -40,8 +40,8 @@ mod layout_test;
 
 use client::{next_batch, Client, ClientOpts, ServerMsg};
 use state::{
-    defer_sentence, AppMsg, ApprovalStatus, ChatState, Changes, DeltaEffect, Item, ItemKind,
-    Status,
+    defer_sentence, todo_header, AppMsg, ApprovalStatus, ChatState, Changes, DeltaEffect, Item,
+    ItemKind, Status, TodoStatus,
 };
 
 actions!(chat, [Stop]);
@@ -197,6 +197,9 @@ struct SessionChat {
     /// in order, until an idle sends them one at a time. The queue lives in
     /// the window (a session's chat), never in the engine.
     queue: Vec<String>,
+    /// The task-list card above the composer is folded to its header (Juan's
+    /// task list). Per session: folding one session does not fold another.
+    todo_folded: bool,
 }
 
 impl SessionChat {
@@ -220,6 +223,7 @@ impl SessionChat {
             notice: None,
             repo_warning: None,
             queue: Vec::new(),
+            todo_folded: false,
         }
     }
 }
@@ -2128,6 +2132,115 @@ impl Render for ChatView {
         // puts the same card at the bottom, full width with the current
         // side margins. The same TextareaState backs both placements, so
         // the draft, the focus and the cursor survive the move.
+        // Juan's task list (dsh's todo_write): a small card above the composer
+        // shows the session's list. One line per entry — ✓ done, ▶ in progress,
+        // ○ pending — with the done count in the header ("3 of 7"). It folds to
+        // its header, is hidden when the session has no list, and cuts long
+        // texts to one line. The list is cloned out of the state first so the
+        // click handler and the probes borrow only what they need.
+        let todo_card: Option<AnyElement> = self
+            .active_chat()
+            .map(|chat| (chat.state.todos.clone(), chat.todo_folded))
+            .and_then(|(todos, folded)| {
+                let todos = todos?;
+                let header = todo_header(&todos);
+                let mut card = div()
+                    .id("todo-card")
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .rounded(px(10.))
+                    .bg(theme::nn_card())
+                    .border_1()
+                    .border_color(theme::nn_line())
+                    .px_3()
+                    .py_2()
+                    .overflow_hidden()
+                    .mb_1()
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert("todo-card".into(), bounds);
+                        }
+                    });
+                // The header folds the card to itself: "Task list", the done
+                // count, and a chevron that points down when open, right when
+                // folded.
+                let header_row = div()
+                    .id("todo-header")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .cursor_pointer()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    if let Some(chat) = view.active_chat_mut() {
+                                        chat.todo_folded = !chat.todo_folded;
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::nn_ink())
+                            .child("Task list"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::nn_cyan())
+                            .child(header),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::nn_dim_ink())
+                            .child(if folded { "▸" } else { "▾" }),
+                    );
+                card = card.child(header_row);
+                if !folded {
+                    for entry in &todos {
+                        let (marker_color, text_color) = match entry.status {
+                            TodoStatus::Completed => (theme::nn_cyan(), theme::nn_dim_ink()),
+                            TodoStatus::InProgress => (theme::nn_amber(), theme::nn_ink()),
+                            TodoStatus::Pending => (theme::nn_dim_ink(), theme::nn_ink()),
+                        };
+                        card = card.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .text_sm()
+                                .child(
+                                    div()
+                                        .text_color(marker_color)
+                                        .child(entry.status.marker()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_color(text_color)
+                                        .child(entry.content.clone()),
+                                ),
+                        );
+                    }
+                }
+                Some(card.into_any_element())
+            });
+
         let empty_session = self.active_items().is_empty();
         let (conversation, composer_bottom): (AnyElement, Option<AnyElement>) = if empty_session {
             (
@@ -2180,17 +2293,24 @@ impl Render for ChatView {
                     })
                     .child(conversation_scroller)
                     .into_any_element(),
-                Some(
-                    div()
+                Some({
+                    // The task-list card sits above the composer (and below the
+                    // transcript): first in the bottom stack, before the queue
+                    // and the composer card. Hidden when the session has no list.
+                    let mut bottom = div()
                         .flex_shrink_0()
                         .w_full()
                         .px_4()
                         .pt_1()
-                        .pb_2()
+                        .pb_2();
+                    if let Some(card) = todo_card {
+                        bottom = bottom.child(card);
+                    }
+                    bottom
                         .child(queue_slot)
                         .child(composer_card)
-                        .into_any_element(),
-                ),
+                        .into_any_element()
+                }),
             )
         };
 
