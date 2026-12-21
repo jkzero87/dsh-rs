@@ -437,8 +437,13 @@ impl ChatState {
                 // `completed` needs no line: the finished reply is visible.
                 let text = match kind {
                     "aborted" | "interrupted" => Some("stopped".to_string()),
-                    "max-tokens" => Some("token limit".to_string()),
-                    "step-limit" => Some("step limit".to_string()),
+                    "max-tokens" => Some(
+                        "The reply was cut at its token limit. Write \"continue\" to go on."
+                            .to_string(),
+                    ),
+                    "step-limit" => Some(
+                        "Stopped at the step limit. Write \"continue\" to go on.".to_string(),
+                    ),
                     "error" => {
                         let message = data
                             .get("reason")
@@ -1692,9 +1697,15 @@ mod tests {
         assert_eq!(st.items[0].kind, ItemKind::Notice);
         assert_eq!(st.items[0].text, "stopped");
         st.apply(end("max-tokens"));
-        assert_eq!(st.items[1].text, "token limit");
+        assert_eq!(
+            st.items[1].text,
+            "The reply was cut at its token limit. Write \"continue\" to go on."
+        );
         st.apply(end("step-limit"));
-        assert_eq!(st.items[2].text, "step limit");
+        assert_eq!(
+            st.items[2].text,
+            "Stopped at the step limit. Write \"continue\" to go on."
+        );
         // error carries its message.
         st.apply(AppMsg::Event(env(
             "turn/end",

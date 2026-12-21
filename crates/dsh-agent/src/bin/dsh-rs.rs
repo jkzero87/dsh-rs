@@ -31,7 +31,7 @@ use dsh_agent::compaction::{Compactor, DEFAULT_COMPACT_AT, UserLedger};
 use dsh_agent::local_tools::LocalTools;
 use dsh_agent::live::{
     self, LiveModel, LiveSummarizer, TimedTools, DEFAULT_BASE_URL, DEFAULT_MAX_STEPS,
-    MAX_COMPLETION_TOKENS, MODEL,
+    MAX_COMPLETION_TOKENS, MODEL, SERVE_DEFAULT_MAX_STEPS,
 };
 use dsh_agent::serve::{self, OutWriter, ServeConfig};
 use dsh_agent::session_log::{self, SessionWriter};
@@ -226,7 +226,12 @@ fn run_exec(args: &Args) -> Result<(), String> {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+/// [`parse_args`] over an explicit argv, so the tests can check the
+/// per-command step defaults without touching the process's own arguments.
+fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let Some(command) = args.next() else {
         return Err(usage());
     };
@@ -247,6 +252,7 @@ fn parse_args() -> Result<Args, String> {
         task: String::new(),
     };
     let mut task_given = false;
+    let mut max_steps_given = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--no-keep-user-messages" => {
@@ -261,6 +267,7 @@ fn parse_args() -> Result<Args, String> {
                     "--cwd" => parsed.cwd = PathBuf::from(value),
                     "--effort" => parsed.effort = value,
                     "--max-steps" => {
+                        max_steps_given = true;
                         parsed.max_steps = value
                             .parse()
                             .map_err(|e| format!("--max-steps {value:?}: {e}"))?
@@ -289,6 +296,10 @@ fn parse_args() -> Result<Args, String> {
     if matches!(command, Command::Exec) && !task_given {
         return Err("exec needs a TASK".to_string());
     }
+    // `serve` gets its own step default; `--max-steps` overrides both.
+    if !max_steps_given && matches!(command, Command::Serve) {
+        parsed.max_steps = SERVE_DEFAULT_MAX_STEPS;
+    }
     Ok(parsed)
 }
 
@@ -297,7 +308,36 @@ fn usage() -> String {
      [--base-url http://127.0.0.1:8094/v1] [--sessions-dir DIR] \
      [--compact-at 107520] [--no-keep-user-messages] \"TASK\"\n\
      \x20      dsh-rs serve [--base-url http://127.0.0.1:8094/v1] \
-     [--max-steps 50] [--sessions-dir DIR] [--compact-at 107520] \
+     [--max-steps 1000] [--sessions-dir DIR] [--compact-at 107520] \
      [--no-keep-user-messages]"
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args_from;
+
+    fn argv(args: &[&str]) -> impl Iterator<Item = String> {
+        args.iter().map(|s| s.to_string())
+    }
+
+    #[test]
+    fn exec_keeps_the_fifty_step_default() {
+        let args = parse_args_from(argv(&["exec", "task"])).unwrap();
+        assert_eq!(args.max_steps, 50);
+    }
+
+    #[test]
+    fn serve_defaults_to_a_thousand_steps() {
+        let args = parse_args_from(argv(&["serve"])).unwrap();
+        assert_eq!(args.max_steps, 1000);
+    }
+
+    #[test]
+    fn max_steps_overrides_both_defaults() {
+        let serve = parse_args_from(argv(&["serve", "--max-steps", "7"])).unwrap();
+        assert_eq!(serve.max_steps, 7);
+        let exec = parse_args_from(argv(&["exec", "--max-steps", "9", "task"])).unwrap();
+        assert_eq!(exec.max_steps, 9);
+    }
 }

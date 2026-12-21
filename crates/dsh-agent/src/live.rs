@@ -32,6 +32,10 @@ pub const MODEL: &str = "qwen4-35b-a3b-nvfp4";
 pub const MAX_COMPLETION_TOKENS: u32 = 16384;
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8094/v1";
 pub const DEFAULT_MAX_STEPS: u32 = 50;
+/// `serve` gets its own default (Juan 2026-12-21): a server turn runs up to
+/// this many steps per turn. `exec` keeps [`DEFAULT_MAX_STEPS`], and
+/// `--max-steps` overrides both defaults.
+pub const SERVE_DEFAULT_MAX_STEPS: u32 = 1000;
 /// The reasoning effort both entry points default to (initialize may
 /// override it for a serve session).
 pub const DEFAULT_EFFORT: &str = "low";
