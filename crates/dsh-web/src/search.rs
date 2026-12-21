@@ -138,10 +138,23 @@ fn unparseable(engine_label: &str, text: &str) -> String {
     format!("{engine_label} returned no parseable results: {}", one_line_120(text))
 }
 
+/// Parsed nothing we can use: call the answer blocked only when the body looks like a
+/// block page, otherwise quote what the engine actually said (first 120 characters).
+fn blocked_or_unparseable(engine_label: &str, body: &str, text: &str) -> String {
+    if looks_blocked(body) {
+        format!("blocked page: {engine_label} did not answer")
+    } else {
+        unparseable(engine_label, text)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Blocked / empty detection
 // ---------------------------------------------------------------------------
 
+/// A block page is one with no parseable results whose body looks like a block page.
+/// Checked only after a parse that found nothing, so a result whose text mentions
+/// "blocked" is never mistaken for a block.
 fn looks_blocked(body: &str) -> bool {
     let lower = body.to_lowercase();
     lower.contains("captcha")
@@ -159,13 +172,14 @@ pub fn parse_bing_rss(body: &str) -> Result<Vec<WebResult>, String> {
     if body.trim().is_empty() {
         return Err("Bing returned an empty response".to_string());
     }
-    if looks_blocked(body) {
-        return Err("blocked page: Bing did not answer".to_string());
-    }
     let item_re = Regex::new(r"<item>([\s\S]*?)</item>").unwrap();
     let items = item_re.captures_iter(body).collect::<Vec<_>>();
     if items.is_empty() {
-        return Err("Bing returned no results".to_string());
+        return Err(if looks_blocked(body) {
+            "blocked page: Bing did not answer".to_string()
+        } else {
+            "Bing returned no results".to_string()
+        });
     }
     let title_re = Regex::new(r"<title>([\s\S]*?)</title>").unwrap();
     let link_re = Regex::new(r"<link>([\s\S]*?)</link>").unwrap();
@@ -201,10 +215,7 @@ pub fn parse_exa(body: &str) -> Result<Vec<WebResult>, String> {
     if body.trim().is_empty() {
         return Err("Exa returned an empty response".to_string());
     }
-    if looks_blocked(body) {
-        return Err("blocked page: Exa did not answer".to_string());
-    }
-    let envelope = sse_or_json(body).ok_or_else(|| unparseable("Exa", body))?;
+    let envelope = sse_or_json(body).ok_or_else(|| blocked_or_unparseable("Exa", body, body))?;
     if let Some(e) = envelope.get("error") {
         let msg = e.get("message").and_then(|m| m.as_str()).unwrap_or("unknown error");
         return Err(format!("Exa MCP error: {msg}"));
@@ -250,7 +261,7 @@ pub fn parse_exa(body: &str) -> Result<Vec<WebResult>, String> {
         out.push(WebResult { title, url, snippet });
     }
     if out.is_empty() {
-        return Err(unparseable("Exa", &text));
+        return Err(blocked_or_unparseable("Exa", body, &text));
     }
     Ok(out)
 }
@@ -263,10 +274,8 @@ pub fn parse_keenable(body: &str) -> Result<Vec<WebResult>, String> {
     if body.trim().is_empty() {
         return Err("Keenable returned an empty response".to_string());
     }
-    if looks_blocked(body) {
-        return Err("blocked page: Keenable did not answer".to_string());
-    }
-    let envelope: Value = serde_json::from_str(body).map_err(|_| unparseable("Keenable", body))?;
+    let envelope: Value = serde_json::from_str(body)
+        .map_err(|_| blocked_or_unparseable("Keenable", body, body))?;
     if let Some(e) = envelope.get("error") {
         let msg = e.get("message").and_then(|m| m.as_str()).unwrap_or("unknown error");
         return Err(format!("Keenable MCP error: {msg}"));
@@ -322,7 +331,7 @@ pub fn parse_keenable(body: &str) -> Result<Vec<WebResult>, String> {
         out.push(WebResult { title, url, snippet });
     }
     if out.is_empty() {
-        return Err(unparseable("Keenable", &text));
+        return Err(blocked_or_unparseable("Keenable", body, &text));
     }
     Ok(out)
 }
@@ -335,10 +344,8 @@ pub fn parse_parallel(body: &str) -> Result<Vec<WebResult>, String> {
     if body.trim().is_empty() {
         return Err("Parallel returned an empty response".to_string());
     }
-    if looks_blocked(body) {
-        return Err("blocked page: Parallel did not answer".to_string());
-    }
-    let envelope: Value = serde_json::from_str(body).map_err(|_| unparseable("Parallel", body))?;
+    let envelope: Value = serde_json::from_str(body)
+        .map_err(|_| blocked_or_unparseable("Parallel", body, body))?;
     if let Some(e) = envelope.get("error") {
         let msg = e.get("message").and_then(|m| m.as_str()).unwrap_or("unknown error");
         return Err(format!("Parallel MCP error: {msg}"));
@@ -387,7 +394,7 @@ pub fn parse_parallel(body: &str) -> Result<Vec<WebResult>, String> {
             return Ok(out);
         }
     }
-    Err(unparseable("Parallel", &text))
+    Err(blocked_or_unparseable("Parallel", body, &text))
 }
 
 

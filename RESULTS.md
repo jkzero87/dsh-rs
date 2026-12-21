@@ -2894,8 +2894,9 @@ The default engine of those searches is Bing.
 Final command, the 30 queries once each, 3 s apart (raw: scratch/web/w2-run.json/w2-run.log):
 answered 30/30 (0 errors), hits 10, queries with at least one hit 9/30, answered median time
 0.49 s, max time 2.13 s (query 05). Engine use per query: 21/30 keenable alone (exa returned no
-results in that run), 6/30 keenable+exa, 3/30 bing-rss alone (keenable blocked + exa empty →
-fallback). One full query output: scratch/web/w2-one-query-output.txt.
+results in that run), 6/30 keenable+exa, 3/30 bing-rss alone (keenable reported "blocked
+page" + exa empty → fallback; the keenable answers for queries 02, 19 and 20 were normal result
+lists — the parser misread a result that mentions "blocked"/"unavailable" as a blocked page; see W3). One full query output: scratch/web/w2-one-query-output.txt.
 
 Note for exa (W2b, 2026-12-21): the cause of the 24 of 30 empty exa answers is now known — exa answers 200 with a rate-limit notice,
 not a result list: `_meta: {"ai.exa/rateLimited": true}`, `isError: true`, and content text "You've hit Exa's free MCP rate limit. Create a free Exa account to get your own usage allowance
@@ -2909,5 +2910,6 @@ was not worked around — the keyless exa MCP quota is exhausted; exa is left ou
 `cargo test --release -p dsh-web` (W2b): 18 unit + 14 parser tests pass (notice rule, raw non-JSON body, really-empty answer);
 the 120 ignored oracle cases (`-- --ignored`) pass (120/120 identical); `cargo clippy --release --workspace --all-targets -- -D warnings`: clean.
 W2b verification run, queries 0–9 once each, 3 s apart, `--skip exa` (raw: scratch/web/w2b-run.json/w2b-run.log): 10/10 answered, hits 8,
-queries with at least one hit 6/10, median time 0.82 s — 9/10 keenable+bing-rss, 1/10 bing-rss+parallel (keenable blocked); two engines have
+queries with at least one hit 6/10, median time 0.82 s — 9/10 keenable+bing-rss, 1/10 bing-rss+parallel (keenable reported "blocked
+page"; the answer was a normal result list — see W3); two engines have
 results every query; exa not consulted.

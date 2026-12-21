@@ -222,3 +222,94 @@ fn really_empty_answer_keeps_returned_no_results() {
         assert!(err.contains("no results"), "{name}: really empty answer keeps 'no results': {err}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Small embedded copies of the W2 fixtures that mention "blocked"/"unavailable":
+// a result that contains one of those words is a normal answer, not a block.
+// ---------------------------------------------------------------------------
+
+/// keenable 02.txt (small version, first result of query 02)
+#[test]
+fn keenable_result_mentioning_blocked_is_not_a_block() {
+    let text = "Title: Anthropic Rattle: What a Verified Rust-Like Language Proves\nURL: https://spinny.dev/en/blog/anthropic-rattle-verified-rust-language\nID: srh_x.1\nSnippets:\nAn automated \"Claude Approvals\" bot answered within seconds that it was blocked because the pull request shows 2,000 or more changed files, more than the bot could read.\n";
+    let body = serde_json::json!({"result":{"content":[{"type":"text","text":text}]}}).to_string();
+    let items = parse_keenable(&body).expect("keenable result with 'blocked' must parse");
+    assert!(!items.is_empty());
+    assert!(items[0].url.contains("spinny.dev"), "url: {}", items[0].url);
+}
+
+/// keenable 19.txt (small version, first result of query 19)
+#[test]
+fn keenable_result_mentioning_unavailable_is_not_a_block() {
+    let text = "Title: docs/content/actions/reference/workflows-and-actions/contexts.md at main · github/docs\nURL: https://github.com/github/docs/blob/main/content/actions/reference/workflows-and-actions/contexts.md\nID: srh_x.1\nSnippets:\n- **Contexts:** You can use most contexts at any point in your workflow, including when *default variables* would be unavailable. For example, you can use contexts with expressions to perform initial processing before the job is routed to a runner for execution.\n";
+    let body = serde_json::json!({"result":{"content":[{"type":"text","text":text}]}}).to_string();
+    let items = parse_keenable(&body).expect("keenable result with 'unavailable' must parse");
+    assert!(!items.is_empty());
+    assert!(items[0].url.contains("github.com"), "url: {}", items[0].url);
+}
+
+/// keenable 20.txt (small version, first result of query 20)
+#[test]
+fn keenable_result_mentioning_unavailable_still_parses_second() {
+    let text = "Title: raw.githubusercontent.com/github/docs/main/content/actions/reference/workflows-and-actions/contexts.md\nURL: https://raw.githubusercontent.com/github/docs/main/content/actions/reference/workflows-and-actions/contexts.md\nID: srh_x.1\nSnippets:\n* **Contexts:** You can use most contexts at any point in your workflow, including when _default variables_ would be unavailable. For example, you can use contexts with expressions to perform initial processing before the job is routed to a runner for execution.\n";
+    let body = serde_json::json!({"result":{"content":[{"type":"text","text":text}]}}).to_string();
+    let items = parse_keenable(&body).expect("keenable result with 'unavailable' must parse");
+    assert!(!items.is_empty());
+    assert!(items[0].url.contains("raw.githubusercontent.com"), "url: {}", items[0].url);
+}
+
+/// exa 19.txt (small version, first result of query 19, SSE shape)
+#[test]
+fn exa_result_mentioning_unavailable_is_not_a_block() {
+    let text = "Title: Contexts reference - GitHub Docs\nURL: https://docs.github.com/en/actions/reference/workflows-and-actions/contexts\nPublished: N/A\nAuthor: N/A\nHighlights:\n* **Contexts:** You can use most contexts at any point in your workflow, including when *default variables* would be unavailable. For example, you can use contexts with expressions to perform initial processing before the job is routed to a runner for execution.\n";
+    let body = format!(
+        "event: message\ndata: {}",
+        serde_json::json!({"result":{"content":[{"type":"text","text":text}]}}).to_string()
+    );
+    let items = parse_exa(&body).expect("exa result with 'unavailable' must parse");
+    assert!(!items.is_empty());
+    assert!(items[0].url.contains("docs.github.com"), "url: {}", items[0].url);
+}
+
+/// exa 20.txt (small version, first result of query 20, SSE shape)
+#[test]
+fn exa_result_mentioning_unavailable_still_parses_second() {
+    let text = "Title: Contexts reference - GitHub Docs\nURL: https://docs.github.com/en/actions/reference/workflows-and-actions/contexts\nPublished: N/A\nAuthor: N/A\nHighlights:\n* **Contexts:** You can use most contexts at any point in your workflow, including when *default variables* would be unavailable. For example, you can use contexts with expressions to perform initial processing before the job is routed to a runner for execution.\n";
+    let body = format!(
+        "event: message\ndata: {}",
+        serde_json::json!({"result":{"content":[{"type":"text","text":text}]}}).to_string()
+    );
+    let items = parse_exa(&body).expect("exa result with 'unavailable' must parse");
+    assert!(!items.is_empty());
+    assert!(items[0].url.contains("docs.github.com"), "url: {}", items[0].url);
+}
+
+/// parallel 03.txt (small version, first result of query 03; "blocked"/"BlockEdge" in the URL and title)
+#[test]
+fn parallel_result_mentioning_blocked_is_not_a_block() {
+    let payload = serde_json::json!({"results":[{"url":"https://blockedge.org/2026/12/21/anthropic-releases-rattle-a-rust-like-language-that-aims-to-verify-the-compiled-binary/","title":"Anthropic releases Rattle, a Rust-like language that aims to verify the compiled binary - BlockEdge","publish_date":"2026-12-21","excerpts":["Product Dec 21, 2026, 05:23 UTC\n\nAnthropic has released Rattle, an open-source programming language that lets developers prove their code correct down to the bytes a processor runs."]}]}).to_string();
+    let body = serde_json::json!({"jsonrpc":"2.0","id":1234,"result":{"content":[{"type":"text","text":payload}],"isError":false}}).to_string();
+    let items = parse_parallel(&body).expect("parallel result with 'blocked'/'BlockEdge' must parse");
+    assert!(!items.is_empty());
+    assert!(items[0].url.contains("blockedge.org"), "url: {}", items[0].url);
+}
+
+/// parallel 19.txt (small version, first result of query 19)
+#[test]
+fn parallel_result_mentioning_unavailable_is_not_a_block() {
+    let payload = serde_json::json!({"results":[{"url":"https://docs.github.com/en/actions/reference/workflows-and-actions/contexts","title":"Contexts reference","publish_date":null,"excerpts":["* **Contexts:** You can use most contexts at any point in your workflow, including when *default variables* would be unavailable. For example, you can use contexts with expressions to perform initial processing before the job is routed to a runner for execution."]}]}).to_string();
+    let body = serde_json::json!({"jsonrpc":"2.0","id":1234,"result":{"content":[{"type":"text","text":payload}],"isError":false}}).to_string();
+    let items = parse_parallel(&body).expect("parallel result with 'unavailable' must parse");
+    assert!(!items.is_empty());
+    assert!(items[0].url.contains("docs.github.com"), "url: {}", items[0].url);
+}
+
+/// parallel 20.txt (small version, first result of query 20)
+#[test]
+fn parallel_result_mentioning_unavailable_still_parses_second() {
+    let payload = serde_json::json!({"results":[{"url":"https://docs.github.com/en/actions/reference/workflows-and-actions/contexts","title":"Contexts reference","publish_date":null,"excerpts":["* **Contexts:** You can use most contexts at any point in your workflow, including when *default variables* would be unavailable. For example, you can use contexts with expressions to perform initial processing before the job is routed to a runner for execution."]}]}).to_string();
+    let body = serde_json::json!({"jsonrpc":"2.0","id":1234,"result":{"content":[{"type":"text","text":payload}],"isError":false}}).to_string();
+    let items = parse_parallel(&body).expect("parallel result with 'unavailable' must parse");
+    assert!(!items.is_empty());
+    assert!(items[0].url.contains("docs.github.com"), "url: {}", items[0].url);
+}
