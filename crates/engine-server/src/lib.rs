@@ -11,6 +11,15 @@
 //! sends BSTOP from another thread while a chat is running; the engine ends
 //! the run with a cancelled BDONE and `chat` returns the cut SSE.
 //!
+//! E4c-2b: [`chat_stream_token`](Driver::chat_stream_token) ties a run to a
+//! [`CancelToken`] shared with the HTTP response body: a job whose token was
+//! cancelled before it starts is skipped (nothing reaches the engine — a
+//! BSTOP before its BGEN would be ignored, scratch/e4/notes-e4c2b.md
+//! STEP 1(b)), and a token cancelled while its run is the active one gets
+//! its BSTOP at once ([`cancel_run`](Driver::cancel_run)), never one that
+//! could land on another request's run. [`engine_gone`](Driver::engine_gone)
+//! reports the engine closing its stdout.
+//!
 //! The config is the oracle server's (engine_wire::ORACLE_SERVER) with the
 //! context size parsed from the engine's INFO line at spawn. The tokenizer
 //! loads from DSH_TOKENIZER_DIR at spawn.
@@ -20,7 +29,7 @@ use engine_wire::{ChatStream, WireConfig, bgen_cmd, prompt_cmd, ORACLE_SERVER};
 use serde_json::Value;
 use std::io::{self, BufRead, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -54,6 +63,43 @@ struct Inner {
     reader: Mutex<Option<thread::JoinHandle<()>>>,
     child: Mutex<Option<Child>>,
     stderr: Arc<Mutex<Vec<String>>>,
+    /// E4c-2b: the run whose BSTOP a cancel may write — set right after the
+    /// run's BGEN is written, cleared when the chat ends on any path. A
+    /// token cancels only while its own run is the active one, so a BSTOP
+    /// never lands on another request's run.
+    active_run: Mutex<Option<Arc<CancelToken>>>,
+    /// E4c-2b: set when the engine closed its stdout (or a write to its
+    /// stdin failed): the server exits non-zero once the bodies in flight
+    /// have ended.
+    engine_gone: AtomicBool,
+}
+
+/// E4c-2b: one request's cancel state, shared by the HTTP response body and
+/// the driver thread. The body cancels it when it drops (the client is
+/// gone); the driver checks it before a run starts and right after the run's
+/// BGEN is written (activation).
+pub struct CancelToken {
+    cancelled: AtomicBool,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        CancelToken {
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    /// True once cancelled: the body holding this token dropped (the client
+    /// is gone), or a cancel raced in before the run was activated.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Diagnostic line prefixes the engine interleaves on stdout; the protocol
@@ -86,6 +132,20 @@ impl Drop for FiresWaiters<'_> {
         let waiters = std::mem::take(&mut *self.0.lock().unwrap());
         for tx in waiters {
             let _ = tx.send(());
+        }
+    }
+}
+
+/// E4c-2b: clears the driver's active run when a chat ends on any path, so a
+/// cancel can never write a BSTOP for a run that is no longer active. The
+/// run is also deactivated explicitly when its BDONE is read; this is the
+/// guard for the paths that end without one (errors, the sink-false close).
+struct DeactivateRun<'a>(&'a Mutex<Option<Arc<CancelToken>>>);
+
+impl Drop for DeactivateRun<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.lock() {
+            *active = None;
         }
     }
 }
@@ -204,6 +264,8 @@ impl Driver {
                 reader: Mutex::new(Some(reader)),
                 child: Mutex::new(Some(child)),
                 stderr: stderr_log,
+                active_run: Mutex::new(None),
+                engine_gone: AtomicBool::new(false),
             }),
         })
     }
@@ -229,11 +291,42 @@ impl Driver {
     /// drain the engine lines to the (cancelled) BDONE, PFREE, then return.
     /// A BSTOP after a BDONE that already arrived is a no-op on the engine,
     /// and the drain is skipped because that BDONE was already consumed.
+    ///
+    /// E4c-2b: this is [`chat_stream_token`](Self::chat_stream_token) with a
+    /// throwaway token that is never cancelled — the behaviour is unchanged.
     pub fn chat_stream(
         &mut self,
         request: &Value,
         sink: &mut dyn FnMut(&[u8]) -> bool,
     ) -> io::Result<()> {
+        self.chat_stream_token(request, Arc::new(CancelToken::new()), sink)
+            .map(|_| ())
+    }
+
+    /// The streaming chat tied to a cancel token (E4c-2b): same protocol as
+    /// [`chat`](Self::chat), plus the run's life is tied to `token`:
+    ///
+    /// - a token already cancelled skips the job: nothing is written to the
+    ///   engine (a BSTOP before its BGEN would be ignored — the slot is
+    ///   rebuilt fresh at admission, notes-e4c2b.md STEP 1(b));
+    /// - right after the BGEN is written the run is activated under the run
+    ///   lock; a token cancelled before activation gets its BSTOP there;
+    /// - the run is deactivated when its BDONE is read, and by the guard on
+    ///   every path that ends without one, so [`cancel_run`](Self::cancel_run)
+    ///   can never write a BSTOP for another request's run.
+    ///
+    /// Returns true when the run happened, false when the job was skipped.
+    pub fn chat_stream_token(
+        &mut self,
+        request: &Value,
+        token: Arc<CancelToken>,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> io::Result<bool> {
+        // A cancelled token skips the job: nothing reaches the engine.
+        if token.is_cancelled() {
+            return Ok(false);
+        }
+
         let model = request
             .get("model")
             .and_then(Value::as_str)
@@ -247,6 +340,9 @@ impl Driver {
         // Any first-BT waiter still waiting when this chat ends on any path
         // gets fired, so a cancel thread never waits on a dead request.
         let _guard = FiresWaiters(&self.inner.first_bt_waiters);
+        // The active run is cleared when this chat ends on any path, so a
+        // cancel never writes a BSTOP for a run that is no longer active.
+        let _deactivate = DeactivateRun(&self.inner.active_run);
 
         // 1. PROMPT: the command line plus the request body; the reply names
         //    the slot and the prompt length.
@@ -262,6 +358,19 @@ impl Driver {
         let mut bgen = bgen_cmd(request, &self.inner.cfg, handle);
         bgen.push(b'\n');
         self.write(&bgen)?;
+
+        // 2b. Activate the run under the run lock, right after the BGEN is
+        //     written: from here on a cancel of this token writes its BSTOP
+        //     at once (cancel_run). A token cancelled before this point gets
+        //     its BSTOP here — the cancel raced with the activation. Lock
+        //     order: active_run -> stdin (the same order cancel_run uses).
+        {
+            let mut active = self.inner.active_run.lock().unwrap();
+            *active = Some(Arc::clone(&token));
+            if token.is_cancelled() {
+                self.write(b"BSTOP 0\n")?;
+            }
+        }
 
         // 3. Feed every engine line to ChatStream until BDONE closes the
         //    block. Diagnostics are filtered; the PROMPT reply already served
@@ -301,9 +410,15 @@ impl Driver {
                 }
                 self.write(format!("PFREE {handle}\n").as_bytes())?;
                 self.inner.chats_done.fetch_add(1, Ordering::SeqCst);
-                return Ok(());
+                return Ok(true);
             }
             if line.starts_with("BDONE ") {
+                // Deactivate under the run lock: this run is over; a cancel
+                // can no longer write a BSTOP for it (the guard covers the
+                // paths that end without a BDONE).
+                if let Ok(mut active) = self.inner.active_run.lock() {
+                    *active = None;
+                }
                 break;
             }
         }
@@ -313,7 +428,7 @@ impl Driver {
         self.write(b"BSTOP 0\n")?;
         self.write(format!("PFREE {handle}\n").as_bytes())?;
         self.inner.chats_done.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        Ok(true)
     }
 
     /// Send BSTOP for the running slot: the engine closes the run with a
@@ -321,6 +436,55 @@ impl Driver {
     /// no-op when no run is in flight.
     pub fn cancel(&self) -> io::Result<()> {
         self.write(b"BSTOP 0\n")
+    }
+
+    /// E4c-2b: cancel the run a token owns, at once. Called when the response
+    /// body drops (the client is gone): the token is marked cancelled and, if
+    /// its run is the driver's active one, BSTOP is written right away — no
+    /// waiting for the next SSE piece. The BSTOP is never written for a run
+    /// that is not this token's (a BSTOP before its BGEN would be ignored by
+    /// the engine; the job is skipped instead). Returns true when a BSTOP was
+    /// written here.
+    pub fn cancel_run(&self, token: &Arc<CancelToken>) -> bool {
+        token.cancelled.store(true, Ordering::SeqCst);
+        // Lock order: active_run -> stdin, the same order the activation
+        // block in chat_stream_token uses.
+        let active = self.inner.active_run.lock().unwrap();
+        if active
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(a, token))
+        {
+            // The engine answers a running generation with a cancelled
+            // BDONE, which the driver reads and closes the run with (drain +
+            // PFREE). A failed write means the engine is gone; the driver
+            // sees it on its next read or write.
+            if let Ok(mut stdin) = self.inner.stdin.lock() {
+                let _ = stdin.write_all(b"BSTOP 0\n");
+                let _ = stdin.flush();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// E4c-2b: true once the engine closed its stdout (or a write to its
+    /// stdin failed): the server prints the engine's last stderr lines and
+    /// exits non-zero once the bodies in flight have ended.
+    pub fn engine_gone(&self) -> bool {
+        self.inner.engine_gone.load(Ordering::SeqCst)
+    }
+
+    /// The engine's last stderr lines (at most `n`), for the death report.
+    pub fn engine_stderr_tail(&self, n: usize) -> Vec<String> {
+        let v = self
+            .inner
+            .stderr
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default();
+        let start = v.len().saturating_sub(n);
+        v[start..].to_vec()
     }
 
     /// A receiver fired when chat() feeds the first BT line of the running
@@ -350,8 +514,15 @@ impl Driver {
 
     fn write(&self, bytes: &[u8]) -> io::Result<()> {
         let mut stdin = self.inner.stdin.lock().unwrap();
-        stdin.write_all(bytes)?;
-        stdin.flush()
+        stdin
+            .write_all(bytes)
+            .and_then(|()| stdin.flush())
+            .inspect_err(|_| {
+                // A write failure means the engine is gone (its stdin is
+                // broken); record it so the server can exit once the bodies
+                // in flight have ended.
+                self.inner.engine_gone.store(true, Ordering::SeqCst);
+            })
     }
 
     /// One non-diagnostic engine line, blocking.
@@ -359,8 +530,13 @@ impl Driver {
         loop {
             let line = {
                 let rx = self.inner.lines.lock().unwrap();
-                rx.recv()
-                    .map_err(|_| io::Error::other("the engine closed its stdout"))?
+                rx.recv().map_err(|_| {
+                    // The engine closed its stdout: record it (the server
+                    // exits non-zero once the bodies in flight have ended),
+                    // then error.
+                    self.inner.engine_gone.store(true, Ordering::SeqCst);
+                    io::Error::other("the engine closed its stdout")
+                })?
             };
             if is_diag(&line) {
                 continue;

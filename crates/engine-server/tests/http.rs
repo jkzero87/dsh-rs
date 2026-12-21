@@ -16,9 +16,20 @@
 //!    cut after its first data chunk; the replay engine's stdin log must show
 //!    BSTOP for that slot and PFREE, and the next request must still be
 //!    served identically.
+//! d) `http_disconnect_during_prefill`: with the engine waiting in prefill,
+//!    a client that closes after the response headers must get a BSTOP in the
+//!    engine's stdin log within 500 ms of the close, and the next request must
+//!    still be served identically.
+//! e) `http_disconnect_while_queued`: while a long reply runs, a client that
+//!    closes after the response headers must never reach the engine — the
+//!    queued job is skipped — and the running and following requests must be
+//!    served identically.
+//! f) `http_engine_death_exits`: when the engine dies mid-stream, the response
+//!    body ends without `[DONE]` and the server exits with a non-zero code,
+//!    even while a second client that got one 404 answer keeps its socket open.
 //!
-//! The three tests share port 8297, so each holds a process-wide mutex for
-//! its whole run.
+//! The tests share port 8297, so each holds a process-wide mutex for its
+//! whole run.
 //!
 //! Ignored because they read the recordings and the real tokenizer:
 //!   cargo test --release -p engine-server --test http -- --ignored
@@ -81,6 +92,12 @@ impl Server {
     /// an event, never a sleep. The child's stderr is collected for the
     /// failure message.
     fn start(drip_ms: Option<f64>, tag: &str) -> Server {
+        Server::start_with(drip_ms, &[], tag)
+    }
+
+    /// Like [`start`](Self::start), with extra arguments handed to the replay
+    /// engine (tests d and f: --prefill-ms, --die-after).
+    fn start_with(drip_ms: Option<f64>, engine_extra: &[&str], tag: &str) -> Server {
         fs::write(key_file(), format!("{TEST_KEY}\n"))
             .unwrap_or_else(|e| panic!("cannot write {}: {e}", key_file().display()));
         let stdin_log = workspace(&format!("scratch/e4/http-stdin-{tag}.log"));
@@ -100,6 +117,7 @@ impl Server {
         if let Some(ms) = drip_ms {
             cmd.args(["--drip-ms"]).arg(ms.to_string());
         }
+        cmd.args(engine_extra);
         cmd.env("DSH_TOKENIZER_DIR", tokenizer_dir())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -330,6 +348,96 @@ fn parse_stdin_commands(data: &[u8]) -> Vec<Cmd> {
     cmds
 }
 
+/// Parse as much of the stdin log as has landed completely. Tests d and e
+/// watch the log while the engine is still writing to it, so the scan must
+/// end at the first incomplete command — a line without its newline yet, or
+/// a PROMPT whose body has not fully landed — instead of panicking the way
+/// [`parse_stdin_commands`] does on a truncated log.
+fn parse_stdin_commands_so_far(data: &[u8]) -> Vec<Cmd> {
+    let mut cmds: Vec<Cmd> = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let (line, after) = match data[pos..].iter().position(|b| *b == b'\n') {
+            Some(off) => (&data[pos..pos + off][..], pos + off + 1),
+            None => break, // a line without its newline yet: not complete
+        };
+        if line.is_empty() {
+            pos = after;
+            continue;
+        }
+        if line.starts_with(b"PROMPT ") {
+            let parts: Vec<&[u8]> = line.splitn(3, |b| *b == b' ').collect();
+            if parts.len() != 3 {
+                break;
+            }
+            let Ok(nbytes) = std::str::from_utf8(parts[1])
+                .map(|s| s.parse::<usize>())
+                .unwrap_or(Ok(0))
+            else {
+                break;
+            };
+            let Some(body) = data.get(after..after + nbytes) else {
+                break; // the body has not fully landed
+            };
+            cmds.push(Cmd {
+                kind: "PROMPT".to_string(),
+                line: line.to_vec(),
+                body: Some(body.to_vec()),
+            });
+            pos = after + nbytes;
+        } else {
+            let kind = line
+                .split(|b| *b == b' ')
+                .next()
+                .unwrap()
+                .to_vec();
+            cmds.push(Cmd {
+                kind: String::from_utf8_lossy(&kind).to_string(),
+                line: line.to_vec(),
+                body: None,
+            });
+            pos = after;
+        }
+    }
+    cmds
+}
+
+/// The indices of the PROMPT commands within `cmds`.
+fn prompt_positions(cmds: &[Cmd]) -> Vec<usize> {
+    cmds
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.kind == "PROMPT")
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Wait until the engine's stdin log satisfies `pred` on the commands that
+/// have landed completely, and return how long the wait took. The log is the
+/// event source: the loop ends on the condition, never on a fixed sleep. The
+/// cap only bounds a wait that would never end.
+fn wait_log_condition(
+    log: &Path,
+    cap: Duration,
+    pred: impl Fn(&[Cmd]) -> bool,
+) -> Duration {
+    let started = Instant::now();
+    loop {
+        let data = fs::read(log).unwrap_or_default();
+        let cmds = parse_stdin_commands_so_far(&data);
+        if pred(&cmds) {
+            return started.elapsed();
+        }
+        if started.elapsed() >= cap {
+            panic!(
+                "the engine's stdin log never satisfied the condition within {} ms",
+                cap.as_millis()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The recordings
 // ---------------------------------------------------------------------------
@@ -545,6 +653,32 @@ fn send_request_only(body: &[u8]) -> TcpStream {
         .and_then(|_| stream.flush())
         .unwrap_or_else(|e| panic!("sending request: {e}"));
     stream
+}
+
+/// Read the response's status line and headers up to the blank line: the
+/// receipt that the server took the request. Used by the disconnect tests,
+/// which close the socket right after. The reader is a clone of the stream;
+/// dropping both the reader and the original stream closes the connection.
+fn read_headers_up_to(stream: &TcpStream) {
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .unwrap_or_else(|e| panic!("try_clone: {e}")),
+    );
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .unwrap_or_else(|e| panic!("reading the response headers: {e}"));
+        assert!(
+            n > 0,
+            "the connection closed inside the response headers"
+        );
+        if line.trim_end_matches(['\r', '\n']).is_empty() {
+            return;
+        }
+    }
 }
 
 /// The recorded body's last finish_reason and its last non-null usage chunk
@@ -905,5 +1039,322 @@ fn http_client_disconnect_cancel() {
          closed; the engine saw BSTOP and PFREE; the next request is identical",
         p2.handle, p2.bdone_n
     );
+    drop(server);
+}
+
+// ---------------------------------------------------------------------------
+// d) disconnect during prefill: BSTOP at once, the next request still works
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore]
+fn http_disconnect_during_prefill() {
+    let _lock = port_lock();
+    // The engine waits 5 s after BGEN before its first generation line: the
+    // request is in prefill when the client closes the socket.
+    let server = Server::start_with(None, &["--prefill-ms", "5000"], "d");
+    let pairs = load_pairs(&oracle_dir());
+
+    // 1. One complete request first, so the driver is past its first request
+    //    (the PMATCH once-more rule keys on that).
+    let p1 = &pairs[0];
+    let dir1 = oracle_dir().join("http").join(&p1.request_dir);
+    let body1 = fs::read(dir1.join("req.json")).unwrap();
+    let resp1 = post_dsh_style(&body1);
+    assert_eq!(resp1.status_line, "HTTP/1.1 200 OK", "{}", resp1.status_line);
+    let expected1 = normalize(&fs::read(dir1.join("resp.raw")).unwrap());
+    assert_eq!(
+        normalize(&resp1.body),
+        expected1,
+        "handle {}: the first request is not served identically",
+        p1.handle
+    );
+
+    // 2. The next request: wait for the response headers — the receipt that
+    //    the job was queued — then for the receipt that the run has started:
+    //    the driver's BGEN for this request landing in the engine's stdin
+    //    log. The engine now waits in prefill (5 s) before its first
+    //    generation line. Only then close the socket.
+    let p2 = &pairs[1];
+    let dir2 = oracle_dir().join("http").join(&p2.request_dir);
+    let body2 = fs::read(dir2.join("req.json")).unwrap();
+    let stream2 = send_request_only(&body2);
+    read_headers_up_to(&stream2);
+    wait_log_condition(&server.stdin_log, Duration::from_secs(8), |cmds| {
+        let prompts = prompt_positions(cmds);
+        prompts.len() > 1 && cmds[prompts[1] + 1..].iter().any(|c| c.kind == "BGEN")
+    });
+    drop(stream2);
+
+    // 3. BSTOP must reach the engine's stdin log less than 500 ms after the
+    //    close: the response body's drop cancels its own run at once. The
+    //    log is the event source; the wait ends on the BSTOP, never on a
+    //    fixed sleep.
+    let elapsed = wait_log_condition(&server.stdin_log, Duration::from_secs(8), |cmds| {
+        let prompts = prompt_positions(cmds);
+        prompts.len() > 1 && cmds[prompts[1] + 1..].iter().any(|c| c.kind == "BSTOP")
+    });
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "the BSTOP reached the engine {} ms after the close, not within 500 ms",
+        elapsed.as_millis()
+    );
+
+    // 4. The next request must still be served identically.
+    let p3 = &pairs[2];
+    let dir3 = oracle_dir().join("http").join(&p3.request_dir);
+    let body3 = fs::read(dir3.join("req.json")).unwrap();
+    let resp3 = post_dsh_style(&body3);
+    assert_eq!(resp3.status_line, "HTTP/1.1 200 OK", "{}", resp3.status_line);
+    let expected3 = normalize(&fs::read(dir3.join("resp.raw")).unwrap());
+    assert_eq!(
+        normalize(&resp3.body),
+        expected3,
+        "handle {}: the request after the disconnect is not served identically",
+        p3.handle
+    );
+
+    // 5. The disconnected request's block: BSTOP then PFREE, in that order.
+    let cmds = parse_stdin_commands(
+        &fs::read(&server.stdin_log)
+            .unwrap_or_else(|e| panic!("{}: {e}", server.stdin_log.display())),
+    );
+    let prompts = prompt_positions(&cmds);
+    assert_eq!(
+        prompts.len(),
+        3,
+        "the stdin log has {} PROMPTs, expected 3",
+        prompts.len()
+    );
+    let block = &cmds[prompts[1]..prompts[2]];
+    let bstop = block
+        .iter()
+        .position(|c| c.kind == "BSTOP")
+        .unwrap_or_else(|| panic!("no BSTOP in the disconnected request's block"));
+    assert!(
+        block[bstop + 1..].iter().any(|c| c.kind == "PFREE"),
+        "no PFREE after the BSTOP of the disconnected request"
+    );
+    println!(
+        "prefill disconnect: closed during the 5 s prefill of handle {}; \
+         the BSTOP reached the engine {} ms after the close; the next request \
+         is identical",
+        p2.handle,
+        elapsed.as_millis()
+    );
+    drop(server);
+}
+
+// ---------------------------------------------------------------------------
+// e) disconnect while queued: the queued job is skipped, nothing reaches the
+//    engine for it
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore]
+fn http_disconnect_while_queued() {
+    let _lock = port_lock();
+    // The engine drips its generation lines: the long reply is still running
+    // when the next requests arrive, so they queue behind it.
+    let server = Server::start(Some(20.0), "e");
+    let pairs = load_pairs(&oracle_dir());
+
+    // 1. Request 1: the longest reply. It is served on its own thread so the
+    //    main thread can send request 2 while request 1 is still running.
+    //    The driver's start for request 1 is the event: its PROMPT landing in
+    //    the engine's stdin log.
+    let p1 = pairs
+        .iter()
+        .max_by_key(|p| p.bdone_n)
+        .expect("a complete pair");
+    let dir1 = oracle_dir().join("http").join(&p1.request_dir);
+    let body1 = fs::read(dir1.join("req.json")).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let resp = post_dsh_style(&body1);
+        done_tx.send(resp).unwrap();
+    });
+    wait_log_condition(&server.stdin_log, Duration::from_secs(10), |cmds| {
+        !prompt_positions(cmds).is_empty()
+    });
+
+    // 2. Request 2: queued behind request 1 (the driver is inside it). Wait
+    //    for its response headers — the receipt that the job is queued — then
+    //    close: the client is gone while the job waits.
+    let p2 = pairs
+        .iter()
+        .find(|p| p.handle != p1.handle)
+        .expect("another pair");
+    let dir2 = oracle_dir().join("http").join(&p2.request_dir);
+    let body2 = fs::read(dir2.join("req.json")).unwrap();
+    let stream2 = send_request_only(&body2);
+    read_headers_up_to(&stream2);
+    drop(stream2);
+
+    // 3. Request 1 must be complete and identical.
+    let resp1 = done_rx.recv().unwrap_or_else(|e| panic!("the first request: {e}"));
+    assert_eq!(resp1.status_line, "HTTP/1.1 200 OK", "{}", resp1.status_line);
+    let expected1 = normalize(&fs::read(dir1.join("resp.raw")).unwrap());
+    assert_eq!(
+        normalize(&resp1.body),
+        expected1,
+        "handle {}: the running request is not served identically",
+        p1.handle
+    );
+
+    // 4. Request 3 follows and must be served identically.
+    let p3 = pairs
+        .iter()
+        .find(|p| p.handle != p1.handle && p.handle != p2.handle)
+        .expect("a third pair");
+    let dir3 = oracle_dir().join("http").join(&p3.request_dir);
+    let body3 = fs::read(dir3.join("req.json")).unwrap();
+    let resp3 = post_dsh_style(&body3);
+    assert_eq!(resp3.status_line, "HTTP/1.1 200 OK", "{}", resp3.status_line);
+    let expected3 = normalize(&fs::read(dir3.join("resp.raw")).unwrap());
+    assert_eq!(
+        normalize(&resp3.body),
+        expected3,
+        "handle {}: the request after the queued one is not served identically",
+        p3.handle
+    );
+
+    // 5. The engine's stdin log: exactly two PROMPT blocks — request 1's and
+    //    request 3's, each ending with BSTOP and PFREE. The disconnected,
+    //    skipped job wrote nothing: no PROMPT for it, and no BSTOP or PFREE
+    //    of its own. The engine logs the commands after the driver writes
+    //    them, and request 3's PFREE is logged after its body ends (the
+    //    driver writes it before dropping the pieces), so the wait ends on
+    //    the log event — never on a fixed sleep.
+    wait_log_condition(&server.stdin_log, Duration::from_secs(8), |cmds| {
+        let prompts = prompt_positions(cmds);
+        prompts.len() == 2
+            && cmds.iter().filter(|c| c.kind == "BSTOP").count() == 2
+            && cmds.iter().filter(|c| c.kind == "PFREE").count() == 2
+    });
+    let cmds = parse_stdin_commands(
+        &fs::read(&server.stdin_log)
+            .unwrap_or_else(|e| panic!("{}: {e}", server.stdin_log.display())),
+    );
+    let prompts = prompt_positions(&cmds);
+    assert_eq!(
+        prompts.len(),
+        2,
+        "the stdin log has {} PROMPTs, expected 2: the disconnected request \
+         must not reach the engine",
+        prompts.len()
+    );
+    let bstop_count = cmds.iter().filter(|c| c.kind == "BSTOP").count();
+    let pfree_count = cmds.iter().filter(|c| c.kind == "PFREE").count();
+    assert_eq!(bstop_count, 2, "the stdin log has {bstop_count} BSTOPs, expected 2");
+    assert_eq!(pfree_count, 2, "the stdin log has {pfree_count} PFREEs, expected 2");
+    println!(
+        "queued disconnect: closed handle {} while handle {} ({} dripped \
+         tokens) was running; the engine saw only 2 PROMPT blocks; the running \
+         and following requests are identical",
+        p2.handle,
+        p1.handle,
+        p1.bdone_n
+    );
+    drop(server);
+}
+
+// ---------------------------------------------------------------------------
+// f) engine death: the body ends without [DONE], the server exits non-zero
+//    even while a 404 client keeps its socket open
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore]
+fn http_engine_death_exits() {
+    let _lock = port_lock();
+    // The engine exits with code 3 when the second BGEN arrives.
+    let mut server = Server::start_with(None, &["--die-after", "2"], "f");
+    let pairs = load_pairs(&oracle_dir());
+
+    // 1. The first request: served completely and identically (BGEN #1).
+    let p1 = &pairs[0];
+    let dir1 = oracle_dir().join("http").join(&p1.request_dir);
+    let body1 = fs::read(dir1.join("req.json")).unwrap();
+    let resp1 = post_dsh_style(&body1);
+    assert_eq!(resp1.status_line, "HTTP/1.1 200 OK", "{}", resp1.status_line);
+    let expected1 = normalize(&fs::read(dir1.join("resp.raw")).unwrap());
+    assert_eq!(
+        normalize(&resp1.body),
+        expected1,
+        "handle {}: the first request is not served identically",
+        p1.handle
+    );
+
+    // 2. A second client, while the server is still alive: it gets one 404
+    //    answer and then keeps its socket open. The server must still exit
+    //    while this socket is open — a connection that is never closed
+    //    cannot hold the exit path (the server ends every connection right
+    //    after its answer).
+    let mut kept = TcpStream::connect(LISTEN)
+        .unwrap_or_else(|e| panic!("cannot connect to {LISTEN}: {e}"));
+    kept.set_nodelay(true).unwrap();
+    kept
+        .write_all(
+            format!("GET /nope HTTP/1.1\r\nHost: {LISTEN}\r\n\r\n").as_bytes(),
+        )
+        .unwrap_or_else(|e| panic!("sending the 404 request: {e}"));
+    kept.flush().unwrap();
+    let mut kept_reader = BufReader::new(
+        kept.try_clone()
+            .unwrap_or_else(|e| panic!("try_clone: {e}")),
+    );
+    let mut status_line = String::new();
+    let n = kept_reader
+        .read_line(&mut status_line)
+        .unwrap_or_else(|e| panic!("reading the 404 status line: {e}"));
+    assert!(n > 0, "the 404 client got no status line");
+    assert_eq!(
+        status_line.trim_end(),
+        "HTTP/1.1 404 Not Found",
+        "the second client did not get a 404: {}",
+        status_line.trim_end()
+    );
+    // `kept` stays alive here: the socket is open through the exit window.
+
+    // 3. The second request: the engine dies when its BGEN arrives. The body
+    //    must end — the server ends it when the engine closes its stdout —
+    //    and carry no [DONE].
+    let p2 = &pairs[1];
+    let dir2 = oracle_dir().join("http").join(&p2.request_dir);
+    let body2 = fs::read(dir2.join("req.json")).unwrap();
+    let resp2 = post_dsh_style(&body2);
+    assert_eq!(resp2.status_line, "HTTP/1.1 200 OK", "{}", resp2.status_line);
+    assert!(
+        !resp2.body.windows(7).any(|w| w == b"[DONE]"),
+        "the body of the request after the engine's death carries [DONE]"
+    );
+
+    // 4. The server process must exit with a non-zero code within 2 s of the
+    //    body ending — with the 404 client's socket still open.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        match server.child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the server was still running 2 s after the body ended"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("waiting for the server: {e}"),
+        }
+    };
+    let code = status
+        .code()
+        .unwrap_or_else(|| panic!("the server did not exit with a code: {status}"));
+    assert_ne!(code, 0, "the server exited with code 0 after the engine died");
+    println!(
+        "engine death: the second request's body ended without [DONE]; \
+         the server exited with code {code} while the 404 client's socket \
+         was still open"
+    );
+    drop(kept);
     drop(server);
 }

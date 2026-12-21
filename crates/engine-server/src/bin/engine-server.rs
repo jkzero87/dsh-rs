@@ -8,6 +8,17 @@
 //! (BSTOP, drain, PFREE — the cancel path inside [`Driver::chat_stream`]; no
 //! watchdog thread).
 //!
+//! E4c-2b: each request carries a [`CancelToken`] shared by its response
+//! body and the driver. When the body drops — the client is gone — the token
+//! cancels its own run at once ([`Driver::cancel_run`]: BSTOP only while
+//! that run is the driver's active one), so a disconnect during prefill or
+//! while the job waits in the queue is acted on without waiting for the
+//! next SSE piece. A job whose token was cancelled before it starts is
+//! skipped: nothing is written to the engine. When the engine closes its
+//! stdout, the driver ends every body, prints the engine's last stderr
+//! lines, and the server exits with code 3 once the connections in flight
+//! have finished.
+//!
 //! Routes: POST /v1/chat/completions with stream=true; a Bearer key check
 //! (401 on a wrong key, the key is never logged); anything else 404;
 //! stream=false answers 400 with a JSON error for now. The SSE headers are
@@ -18,7 +29,7 @@
 //!   engine-server --listen HOST:PORT --api-key-file PATH --model-name NAME
 //!                -- ENGINE_CMD [ENGINE_ARGS...]
 
-use engine_server::Driver;
+use engine_server::{CancelToken, Driver};
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -29,6 +40,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::pin::Pin;
 use std::process::exit;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -52,12 +64,62 @@ struct State {
     key: String,
     model_name: String,
     jobs: mpsc::Sender<Job>,
+    /// E4c-2b: the driver handle, so a response body can cancel its own run
+    /// when it drops. Cloning a Driver shares the engine process.
+    driver: Driver,
+    /// E4c-2b: the connection tasks in flight; the server exits once every
+    /// connection has finished, so no response is truncated by the exit.
+    conns: Conns,
+}
+
+/// E4c-2b: the in-flight connection tasks. The server exits once every
+/// connection has finished: the bodies the driver ended are flushed to the
+/// sockets before the process goes.
+struct Conns {
+    n: AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+impl Conns {
+    fn new() -> Self {
+        Conns {
+            n: AtomicUsize::new(0),
+            idle: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn enter(&self) {
+        self.n.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn leave(&self) {
+        if self.n.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.idle.notify_waiters();
+        }
+    }
+
+    /// Wait until no connection task is in flight. The notification is
+    /// registered before the count is read, so a `leave` between the two can
+    /// never be missed.
+    async fn wait_empty(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.n.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 /// One chat request on its way to the driver thread.
 struct Job {
     request: Value,
     pieces: tmc::Sender<Bytes>,
+    /// E4c-2b: the request's cancel token, shared with the response body.
+    token: Arc<CancelToken>,
 }
 
 /// The response body: the SSE pieces as the driver thread produces them. The
@@ -65,6 +127,19 @@ struct Job {
 /// is gone and the driver cancelled it).
 struct ChanBody {
     rx: tmc::Receiver<Bytes>,
+    /// E4c-2b: this request's cancel token and the driver handle. When the
+    /// body drops — the client is gone, the connection ended, or the run
+    /// finished — the token cancels its own run at once: BSTOP is written
+    /// only while that run is the driver's active one, so a BSTOP never
+    /// lands on another request's run.
+    token: Arc<CancelToken>,
+    driver: Driver,
+}
+
+impl Drop for ChanBody {
+    fn drop(&mut self) {
+        self.driver.cancel_run(&self.token);
+    }
 }
 
 /// The response body of a handler: either a streaming channel or one fixed
@@ -156,13 +231,16 @@ fn main() {
     // back before the listener goes up, so a failed engine start is a failed
     // startup, not a 500 on the first request.
     let (job_tx, job_rx) = mpsc::channel::<Job>();
-    let (ready_tx, ready_rx) = mpsc::channel::<io::Result<()>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<io::Result<Driver>>();
+    // E4c-2b: the driver thread signals the engine's death here; the server
+    // stops accepting, lets the connections in flight finish, and exits 3.
+    let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
     std::thread::Builder::new()
         .name("driver".to_string())
-        .spawn(move || driver_loop(config.engine_cmd, job_rx, ready_tx))
+        .spawn(move || driver_loop(config.engine_cmd, job_rx, ready_tx, dead_tx))
         .expect("cannot spawn the driver thread");
-    match ready_rx.recv() {
-        Ok(Ok(())) => {}
+    let driver = match ready_rx.recv() {
+        Ok(Ok(driver)) => driver,
         Ok(Err(e)) => {
             eprintln!("engine-server: the engine failed to start: {e}");
             exit(1);
@@ -171,21 +249,31 @@ fn main() {
             eprintln!("engine-server: the driver thread died before becoming ready");
             exit(1);
         }
-    }
+    };
 
     let state = Arc::new(State {
         key,
         model_name: config.model_name,
         jobs: job_tx,
+        driver,
+        conns: Conns::new(),
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("cannot build the tokio runtime");
-    if let Err(e) = runtime.block_on(serve(config.listen, state)) {
+    let dead_check = dead_rx.clone();
+    if let Err(e) = runtime.block_on(serve(config.listen, state, dead_rx)) {
         eprintln!("engine-server: {e}");
         exit(1);
     }
+    // serve returned because the engine died: the driver ended every body,
+    // printed the engine's last stderr lines, and every connection in flight
+    // has finished. Exit non-zero.
+    if *dead_check.borrow() {
+        exit(3);
+    }
+    exit(0);
 }
 
 /// The driver thread: own the Driver, serve one request at a time from the
@@ -196,7 +284,8 @@ fn main() {
 fn driver_loop(
     engine_cmd: Vec<String>,
     job_rx: mpsc::Receiver<Job>,
-    ready: mpsc::Sender<io::Result<()>>,
+    ready: mpsc::Sender<io::Result<Driver>>,
+    dead: tokio::sync::watch::Sender<bool>,
 ) {
     let driver = match Driver::spawn(&engine_cmd) {
         Ok(driver) => driver,
@@ -205,45 +294,104 @@ fn driver_loop(
             return;
         }
     };
-    let _ = ready.send(Ok(()));
+    // The main thread gets a handle for the response bodies' cancels; this
+    // thread keeps serving with its own clone (they share the engine).
+    let _ = ready.send(Ok(driver.clone()));
     let mut driver = driver;
-    for job in job_rx {
-        let Job { request, pieces } = job;
-        let result = driver.chat_stream(&request, &mut |piece: &[u8]| {
+    loop {
+        let job = match job_rx.recv() {
+            Ok(job) => job,
+            // Every job sender gone: the server is exiting.
+            Err(_) => break,
+        };
+        let Job { request, token, pieces } = job;
+        let result = driver.chat_stream_token(&request, token, &mut |piece: &[u8]| {
             pieces.blocking_send(Bytes::copy_from_slice(piece)).is_ok()
         });
+        // The response body ends as soon as the driver is done with the run,
+        // however it ended — including a skipped job, which wrote nothing to
+        // the engine. Drop the sender here, before the error handling and the
+        // death drain below: `pieces` is a binding of this loop body, so it
+        // would otherwise live until the end of the iteration — past the
+        // drain loop, which blocks — and the channel would never close,
+        // leaving the body hanging.
+        drop(pieces);
         if let Err(e) = result {
             eprintln!("engine-server: chat failed: {e}");
+            if driver.engine_gone() {
+                // E4c-2b: the engine closed its stdout. End every queued
+                // job's body as it is met here (its sender drops), print the
+                // engine's last stderr lines, and tell the server to exit
+                // non-zero once the connections in flight have finished. The
+                // queue keeps being drained after the signal, so no body can
+                // be left hanging.
+                for line in driver.engine_stderr_tail(20) {
+                    eprintln!("engine: {line}");
+                }
+                dead.send_replace(true);
+                while let Ok(job) = job_rx.recv() {
+                    drop(job);
+                }
+                break;
+            }
             for line in driver.engine_stderr() {
                 eprintln!("engine: {line}");
             }
         }
-        // `pieces` drops here: the response body ends, however it ended.
     }
 }
 
-async fn serve(listen: String, state: Arc<State>) -> io::Result<()> {
+async fn serve(
+    listen: String,
+    state: Arc<State>,
+    mut dead: tokio::sync::watch::Receiver<bool>,
+) -> io::Result<()> {
     let listener = TcpListener::bind(&listen).await?;
     println!("engine-server: listening on {listen}");
     io::stdout().flush()?;
     loop {
-        let (stream, _peer) = listener.accept().await?;
-        stream.set_nodelay(true)?;
-        let conn_state = Arc::clone(&state);
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let service = service_fn(move |req| {
-                let state = Arc::clone(&conn_state);
-                async move { handle(req, state).await }
-            });
-            if let Err(e) = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await
-            {
-                eprintln!("engine-server: connection error: {e}");
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _peer) = accepted?;
+                stream.set_nodelay(true)?;
+                let conn_state = Arc::clone(&state);
+                // Enter before spawning: the connection counts from the
+                // moment accept() returns it, so the death path's
+                // wait_empty() can never see an empty registry while this
+                // connection still exists.
+                conn_state.conns.enter();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc_state = Arc::clone(&conn_state);
+                    let service = service_fn(move |req| {
+                        let state = Arc::clone(&svc_state);
+                        async move { handle(req, state).await }
+                    });
+                    // keep_alive(false): a connection serves exactly one
+                    // request and then ends. A client that keeps its socket
+                    // open cannot hold the connection task — and the exit
+                    // path waiting on it — after its answer.
+                    if let Err(e) = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(io, service)
+                        .await
+                    {
+                        eprintln!("engine-server: connection error: {e}");
+                    }
+                    conn_state.conns.leave();
+                });
             }
-        });
+            _ = dead.changed() => {
+                // E4c-2b: the engine died. The driver ended every body it
+                // was serving and queued ones end as they drop. Stop
+                // accepting; the connections in flight finish what the
+                // driver already ended, then the server exits non-zero.
+                break;
+            }
+        }
     }
+    state.conns.wait_empty().await;
+    Ok(())
 }
 
 async fn handle(
@@ -299,9 +447,20 @@ async fn handle(
         value["model"] = Value::from(state.model_name.as_str());
     }
     // Queue the job and return the streaming body: the driver's pieces flow
-    // through the channel into this response as they are produced.
+    // through the channel into this response as they are produced. The job
+    // carries the request's cancel token; the response body cancels it when
+    // it drops (E4c-2b).
     let (tx, rx) = tmc::channel(PIECE_QUEUE);
-    if state.jobs.send(Job { request: value, pieces: tx }).is_err() {
+    let token = Arc::new(CancelToken::new());
+    if state
+        .jobs
+        .send(Job {
+            request: value,
+            pieces: tx,
+            token: Arc::clone(&token),
+        })
+        .is_err()
+    {
         return Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "the engine driver is gone",
@@ -312,7 +471,11 @@ async fn handle(
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
         .header("x-accel-buffering", "no")
-        .body(RespBody::Chan(ChanBody { rx }))
+        .body(RespBody::Chan(ChanBody {
+            rx,
+            token,
+            driver: state.driver.clone(),
+        }))
         .expect("the response builder cannot fail with these parts");
     Ok(response)
 }

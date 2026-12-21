@@ -16,6 +16,10 @@ speaking the slot protocol (scratch/e4/notes-e4c1.md):
       its engine lines (BT, BP, BDONE ...) with handle/slot rewritten. With
       --drip-ms the generation lines are released one per interval, so a
       BSTOP can catch the run mid-stream.
+      With --prefill-ms N it waits N ms after the prompt-phase lines before
+      the first generation line, so a BSTOP can catch a run in prefill; a
+      BSTOP during that wait ends the run at once with the same cancelled
+      BDONE format.
   BSTOP 0
       if generation lines are still pending for slot 0, prints a BDONE with
       finish "cancelled" in the recorded format and stops the run; otherwise
@@ -25,12 +29,14 @@ speaking the slot protocol (scratch/e4/notes-e4c1.md):
   QUIT
       ends the process. Anything else (STATS, ...) prints nothing.
 
+With --die-after N the process exits with code 3 when the Nth BGEN arrives.
+
 Unknown PROMPT body: prints "PROMPT ERR unknown" on stdout and logs it on
 stderr. Never prints anything else.
 
 Usage:
   replay_engine.py --oracle scratch/e4/oracle-2 [--stdin-log PATH]
-                   [--drip-ms FLOAT]
+                   [--drip-ms FLOAT] [--prefill-ms FLOAT] [--die-after N]
 """
 
 import argparse
@@ -159,10 +165,13 @@ class Pair:
 
 
 class Engine:
-    def __init__(self, pairs, stdin_log, drip_ms):
+    def __init__(self, pairs, stdin_log, drip_ms, prefill_ms=0.0, die_after=0):
         self.pairs = pairs
         self.stdin_log = stdin_log
         self.drip_ms = drip_ms
+        self.prefill_ms = prefill_ms
+        self.die_after = die_after
+        self.bgen_seen = 0
         self.next_handle = 1
         self.live = {}          # handle -> Pair
         self.lock = threading.Lock()
@@ -189,6 +198,13 @@ class Engine:
 
     # -- drip printer: releases generation lines one per drip interval -----
     def printer(self, pair):
+        if self.prefill_ms:
+            # The prefill wait: no generation line before it ends. A BSTOP
+            # during the wait ends the run at once — on_bstop prints the same
+            # cancelled BDONE it prints for a dripped run (pending is still
+            # the whole tail, so the format holds).
+            if pair.stop.wait(self.prefill_ms / 1000.0):
+                return
         while not pair.stop.is_set():
             with self.lock:
                 if pair.stop.is_set():
@@ -246,7 +262,7 @@ class Engine:
         tail = pair.engine_lines[1:]   # BT/BP lines, closed by BDONE
         for l in head:
             print(l, flush=True)
-        if self.drip_ms:
+        if self.drip_ms or self.prefill_ms:
             pair.pending = tail
             pair.running = True
             pair.thread = threading.Thread(target=self.printer, args=(pair,),
@@ -305,6 +321,12 @@ class Engine:
             if kind == b"PMATCH":
                 self.on_pmatch(cmd_line.decode())
             elif kind == b"BGEN":
+                self.bgen_seen += 1
+                if self.die_after and self.bgen_seen == self.die_after:
+                    log("replay engine: die-after %d reached, exiting 3"
+                        % self.die_after)
+                    sys.stdout.flush()
+                    sys.exit(3)
                 self.on_bgen(cmd_line.decode())
             elif kind == b"BSTOP":
                 self.on_bstop()
@@ -330,15 +352,24 @@ def main():
     ap.add_argument("--drip-ms", type=float, default=0.0,
                     help="release BGEN generation lines one per this many ms "
                          "(0 = all at once)")
+    ap.add_argument("--prefill-ms", type=float, default=0.0,
+                    help="wait this many ms after BGEN before the first "
+                     "generation line (0 = today's behaviour); a BSTOP "
+                     "during the wait ends the run at once")
+    ap.add_argument("--die-after", type=int, default=0,
+                    help="exit with code 3 when the Nth BGEN arrives "
+                         "(0 = never)")
     args = ap.parse_args()
 
     oracle = args.oracle.rstrip("/")
     run = live_run(oracle)
     pairs = load_pairs(oracle, run)
-    log("replay engine: %d pairs loaded, drip_ms=%g" % (len(pairs), args.drip_ms))
+    log("replay engine: %d pairs loaded, drip_ms=%g prefill_ms=%g die_after=%d"
+        % (len(pairs), args.drip_ms, args.prefill_ms, args.die_after))
 
     stdin_log = open(args.stdin_log, "wb") if args.stdin_log else None
-    engine = Engine(pairs, stdin_log, args.drip_ms)
+    engine = Engine(pairs, stdin_log, args.drip_ms, args.prefill_ms,
+                    args.die_after)
     try:
         engine.run(run)
     finally:
