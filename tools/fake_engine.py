@@ -26,12 +26,18 @@ Environment:
   FAKE_ENGINE_LOG      append every stdin byte, unchanged, to this file (binary).
   FAKE_ENGINE_REPLIES  JSON-lines file of {"ids": [...]}; the ids cycle, one reply per request.
                        Absent or unreadable: a fixed small reply, enough to keep the protocol moving.
+  FAKE_ENGINE_TOKEN_DELAY_MS  sleep this many ms after each "T" line (default 0: instant, the
+                       behavior before this variable existed). With a delay > 0, a STOP that
+                       arrives during generation stops the tokens at once and gets its DONE line,
+                       exactly like the main loop's STOP handler.
 """
 from __future__ import annotations
 
 import json
 import os
+import select
 import sys
+import time
 
 # The engine flags of data/flags.toml's [engine] section, minus --grammar (see the module docstring).
 ENGINE_FLAGS = """
@@ -103,6 +109,7 @@ def serve() -> int:
     log_path = os.environ.get("FAKE_ENGINE_LOG")
     log = open(log_path, "ab") if log_path else None
     replies = load_replies(os.environ.get("FAKE_ENGINE_REPLIES"))
+    delay_s = float(os.environ.get("FAKE_ENGINE_TOKEN_DELAY_MS") or 0) / 1000.0
     state = {"i": 0, "nbytes": 0}
 
     def read_line() -> bytes | None:
@@ -119,12 +126,28 @@ def serve() -> int:
             log.flush()
         return data
 
+    def stop_pending() -> bool:
+        """True when a STOP line waits on stdin; logs it like read_line does.
+        Consulted only while a token delay is set, so the default stays instant."""
+        if delay_s <= 0 or not select.select([sys.stdin], [], [], 0)[0]:
+            return False
+        data = sys.stdin.buffer.readline()
+        if log and data:
+            log.write(data)
+            log.flush()
+        return data.decode("utf-8", "replace").rstrip("\r\n") == "STOP"
+
     def answer(nbytes: int) -> None:
         ids = replies[state["i"] % len(replies)]
         state["i"] += 1
         state["nbytes"] = nbytes
         for token in ids:
+            if stop_pending():                       # the server gave up: stop tokens at once
+                say(f"DONE 0 {nbytes} 1.0 1.0 stop")
+                return
             say(f"T {token}")
+            if delay_s > 0:
+                time.sleep(delay_s)
         say(f"DONE {len(ids)} {nbytes} 1.0 1.0 stop")
 
     try:

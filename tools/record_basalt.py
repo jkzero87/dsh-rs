@@ -17,6 +17,9 @@ saves under scratch/e4/rec/:
 
 then stops only the server it started (SIGTERM; the server QUITs the engine and exits).
 
+--serve-only: start the server, wait until ready, then keep it running until SIGTERM/SIGINT
+(E4-httptee STEP 3 tests the HTTP tee in front of it; the default recording flow is unchanged).
+
 Requests: scratch/engine-ab/req-E.json, req-N.json, req-S5.json, then 60 rebuilt from
 scratch/engine-ab/runs/*/sessions with rebuild.py's load()/steps() — round-robin over the six
 runs, ten steps each, one request per step.
@@ -28,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -167,6 +171,9 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=0, help="record only the first N requests (0: all)")
     ap.add_argument("--engine-bin", default=str(FAKE),
                     help="engine binary the server starts (default: the fake engine; for E4-tee: tools/engine_tee.py)")
+    ap.add_argument("--serve-only", action="store_true",
+                    help="start the server, wait until ready, then keep it running until "
+                         "SIGTERM/SIGINT instead of recording requests (default: record)")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -197,6 +204,17 @@ def main() -> int:
     recorded = 0
     try:
         wait_ready(proc, api_key)
+        if a.serve_only:
+            def _term(signum, _frame):
+                stop(proc)                            # the server QUITs the engine, then exits
+                sys.exit(0)
+            signal.signal(signal.SIGTERM, _term)
+            signal.signal(signal.SIGINT, _term)
+            print(f"serve-only: server ready on {HOST}:{PORT}; SIGTERM/SIGINT stops it", flush=True)
+            rc = proc.wait()
+            print(f"serve-only: server exited with {rc}", flush=True)
+            server_log.close()
+            return rc
         for k, (name, body) in enumerate(requests):
             with open(stdin_log, "rb") as f:
                 before = f.seek(0, os.SEEK_END)
