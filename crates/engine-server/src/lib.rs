@@ -1,0 +1,403 @@
+//! E4c-1: the engine driver.
+//!
+//! Starts an engine process and speaks the slot protocol it recorded on
+//! stdout/stdin (scratch/e4/notes-e4c1.md): PROMPT with the request body, the
+//! PROMPT reply naming the slot and the prompt length, PMATCH (with the
+//! recording's once-more rule), BGEN, then every engine line fed to
+//! `engine_wire::ChatStream` until BDONE, closed with BSTOP and PFREE — the
+//! same sequence Basalt 0.9.0 ran on the oracle recording.
+//!
+//! One request at a time, blocking: `chat` returns the SSE body. `cancel`
+//! sends BSTOP from another thread while a chat is running; the engine ends
+//! the run with a cancelled BDONE and `chat` returns the cut SSE.
+//!
+//! The config is the oracle server's (engine_wire::ORACLE_SERVER) with the
+//! context size parsed from the engine's INFO line at spawn. The tokenizer
+//! loads from DSH_TOKENIZER_DIR at spawn.
+
+use engine_tokenizer::Tokenizer;
+use engine_wire::{ChatStream, WireConfig, bgen_cmd, prompt_cmd, ORACLE_SERVER};
+use serde_json::Value;
+use std::io::{self, BufRead, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+/// The driver handle. Cloning shares the engine process (the cancel test
+/// clones to cancel from another thread); the process is quit when the last
+/// clone drops.
+pub struct Driver {
+    inner: Arc<Inner>,
+}
+
+impl Clone for Driver {
+    fn clone(&self) -> Self {
+        Driver {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+struct Inner {
+    stdin: Mutex<ChildStdin>,
+    lines: Mutex<mpsc::Receiver<String>>,
+    tok: Tokenizer,
+    cfg: WireConfig,
+    /// Requests this driver has completed. The PMATCH retry rule keys on it
+    /// (notes-e4c1.md): the recording re-asked PMATCH only after an earlier
+    /// request had filled the slot.
+    chats_done: AtomicU64,
+    first_bt_waiters: Mutex<Vec<mpsc::Sender<()>>>,
+    last_engine_line: Mutex<Option<String>>,
+    reader: Mutex<Option<thread::JoinHandle<()>>>,
+    child: Mutex<Option<Child>>,
+    stderr: Arc<Mutex<Vec<String>>>,
+}
+
+/// Diagnostic line prefixes the engine interleaves on stdout; the protocol
+/// lines never start with one (DIAG_PREFIXES in tools/pair_recordings.py).
+fn is_diag(line: &str) -> bool {
+    line.trim().is_empty()
+        || [
+            "INFO ",
+            "CONV ",
+            "XMAP ",
+            "XSLOT ",
+            "XGAP ",
+            "VIDEO ",
+            "TRACE ",
+            "CACHE ",
+            "ENC ",
+            "VRAM ",
+            "auto",
+        ]
+        .iter()
+        .any(|p| line.starts_with(p))
+}
+
+/// Fires any first-BT waiter still waiting when a chat() ends on any path, so
+/// a cancel thread never waits on a request that is no longer running.
+struct FiresWaiters<'a>(&'a Mutex<Vec<mpsc::Sender<()>>>);
+
+impl Drop for FiresWaiters<'_> {
+    fn drop(&mut self) {
+        let waiters = std::mem::take(&mut *self.0.lock().unwrap());
+        for tx in waiters {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Driver {
+    /// Start the engine process `cmd` (program plus args), wait for its READY
+    /// line, and parse what the driver needs from the INFO lines around it:
+    /// the context size. The tokenizer loads from DSH_TOKENIZER_DIR.
+    pub fn spawn(cmd: &[String]) -> io::Result<Self> {
+        let Some((program, args)) = cmd.split_first() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "spawn needs at least the program name",
+            ));
+        };
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("no engine stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("no engine stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("no engine stderr"))?;
+
+        // The reader thread owns the engine's stdout and forwards whole lines;
+        // chat() reads from the channel, so a slow consumer never blocks the
+        // engine.
+        let (tx, rx) = mpsc::channel::<String>();
+        let reader = thread::spawn(move || {
+            for line in io::BufReader::new(stdout).lines() {
+                match line {
+                    Ok(line) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // The stderr drain keeps the engine's error pipe from filling up and
+        // keeps the lines for debugging (engine_stderr).
+        let stderr_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let slog = Arc::clone(&stderr_log);
+        thread::spawn(move || {
+            for line in io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Ok(mut v) = slog.lock() {
+                    v.push(line);
+                }
+            }
+        });
+
+        // Startup: the lines up to and including READY, and the context size
+        // from the INFO lines (`INFO logit_bias=… context=131072 …`).
+        let mut context: Option<u32> = None;
+        let lines = rx;
+        loop {
+            let line = match lines.recv() {
+                Ok(line) => line,
+                Err(_) => {
+                    let log = stderr_log.lock().map(|v| v.join("\n")).unwrap_or_default();
+                    return Err(io::Error::other(format!(
+                        "the engine exited before READY: {log}"
+                    )));
+                }
+            };
+            if line.starts_with("READY") {
+                break;
+            }
+            if context.is_none() {
+                context = line
+                    .split_whitespace()
+                    .filter_map(|w| w.strip_prefix("context="))
+                    .next()
+                    .and_then(|v| v.parse().ok());
+            }
+        }
+        let context = context.ok_or_else(|| {
+            io::Error::other("the engine's INFO lines carry no context= size")
+        })?;
+
+        let tok_dir = std::env::var("DSH_TOKENIZER_DIR").map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "DSH_TOKENIZER_DIR is not set: the driver needs the tokenizer directory",
+            )
+        })?;
+        let tok = Tokenizer::load(&tok_dir)
+            .map_err(|e| io::Error::other(format!("tokenizer load failed: {e}")))?;
+
+        // The oracle server's flags, with the context size the engine itself
+        // reported.
+        let mut cfg: WireConfig = ORACLE_SERVER;
+        cfg.max_context = context;
+
+        Ok(Driver {
+            inner: Arc::new(Inner {
+                stdin: Mutex::new(stdin),
+                lines: Mutex::new(lines),
+                tok,
+                cfg,
+                chats_done: AtomicU64::new(0),
+                first_bt_waiters: Mutex::new(Vec::new()),
+                last_engine_line: Mutex::new(None),
+                reader: Mutex::new(Some(reader)),
+                child: Mutex::new(Some(child)),
+                stderr: stderr_log,
+            }),
+        })
+    }
+
+    /// One chat request, start to finish, blocking: PROMPT -> reply -> PMATCH
+    /// (with the recording's once-more rule) -> BGEN -> every engine line fed
+    /// to ChatStream until BDONE -> BSTOP + PFREE. Returns the SSE body.
+    pub fn chat(&mut self, request: &Value) -> io::Result<Vec<u8>> {
+        let model = request
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the request carries no model",
+                )
+            })?;
+
+        // Any first-BT waiter still waiting when this chat ends on any path
+        // gets fired, so a cancel thread never waits on a dead request.
+        let _guard = FiresWaiters(&self.inner.first_bt_waiters);
+
+        // 1. PROMPT: the command line plus the request body; the reply names
+        //    the slot and the prompt length.
+        self.write(&prompt_cmd(request, &self.inner.cfg))?;
+        let (handle, ntok) = self.read_prompt_reply()?;
+
+        // 2. PMATCH (the recording's rule: ask once more when the engine
+        //    answered 0:0 and the slot was not empty from an earlier request),
+        //    then BGEN.
+        self.pmatch(handle)?;
+        // The wire command carries no line terminator; the driver frames it
+        // (the engine reads stdin line by line and would block without one).
+        let mut bgen = bgen_cmd(request, &self.inner.cfg, handle);
+        bgen.push(b'\n');
+        self.write(&bgen)?;
+
+        // 3. Feed every engine line to ChatStream until BDONE closes the
+        //    block. Diagnostics are filtered; the PROMPT reply already served
+        //    its purpose, so it is not fed again.
+        let mut stream = ChatStream::with_tokenizer(&self.inner.tok, request, ntok, model);
+        let mut out: Vec<u8> = Vec::new();
+        let mut first_bt = false;
+        loop {
+            let line = self.read_protocol_line()?;
+            let ev = stream.line(&line);
+            if let Ok(mut last) = self.inner.last_engine_line.lock() {
+                *last = Some(line.clone());
+            }
+            out.extend_from_slice(&ev);
+            if line.starts_with("BT ") && !first_bt {
+                first_bt = true;
+                let waiters = std::mem::take(&mut *self.inner.first_bt_waiters.lock().unwrap());
+                for tx in waiters {
+                    let _ = tx.send(());
+                }
+            }
+            if line.starts_with("BDONE ") {
+                break;
+            }
+        }
+
+        // 4. Close the slot as Basalt does in the recording: BSTOP, then
+        //    PFREE. The engine answers neither.
+        self.write(b"BSTOP 0\n")?;
+        self.write(format!("PFREE {handle}\n").as_bytes())?;
+        self.inner.chats_done.fetch_add(1, Ordering::SeqCst);
+        Ok(out)
+    }
+
+    /// Send BSTOP for the running slot: the engine closes the run with a
+    /// cancelled BDONE, and the chat() blocked on it returns the cut SSE. A
+    /// no-op when no run is in flight.
+    pub fn cancel(&self) -> io::Result<()> {
+        self.write(b"BSTOP 0\n")
+    }
+
+    /// A receiver fired when chat() feeds the first BT line of the running
+    /// request (and when a chat ends without one), so callers act on the
+    /// event, never on a wait.
+    pub fn on_first_bt(&self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        self.inner.first_bt_waiters.lock().unwrap().push(tx);
+        rx
+    }
+
+    /// The last engine line fed to ChatStream (the cancel test reads it to see
+    /// the cancelled BDONE itself).
+    pub fn last_engine_line(&self) -> Option<String> {
+        self.inner.last_engine_line.lock().unwrap().clone()
+    }
+
+    /// The engine's stderr lines so far (logs and diagnostics; they race with
+    /// chat() returning, so no test asserts on their exact arrival).
+    pub fn engine_stderr(&self) -> Vec<String> {
+        self.inner
+            .stderr
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default()
+    }
+
+    fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut stdin = self.inner.stdin.lock().unwrap();
+        stdin.write_all(bytes)?;
+        stdin.flush()
+    }
+
+    /// One non-diagnostic engine line, blocking.
+    fn read_protocol_line(&self) -> io::Result<String> {
+        loop {
+            let line = {
+                let rx = self.inner.lines.lock().unwrap();
+                rx.recv()
+                    .map_err(|_| io::Error::other("the engine closed its stdout"))?
+            };
+            if is_diag(&line) {
+                continue;
+            }
+            return Ok(line);
+        }
+    }
+
+    /// The PROMPT reply: `PROMPT <handle> <ntok>`. The engine answers a body
+    /// it cannot parse with `PROMPT ERR …`.
+    fn read_prompt_reply(&self) -> io::Result<(i64, usize)> {
+        loop {
+            let line = self.read_protocol_line()?;
+            if let Some(rest) = line.strip_prefix("PROMPT ERR ") {
+                return Err(io::Error::other(format!(
+                    "the engine rejected the prompt body: {rest}"
+                )));
+            }
+            if let Some(rest) = line.strip_prefix("PROMPT ") {
+                let mut parts = rest.split_whitespace();
+                let handle: i64 = parts
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| {
+                        io::Error::other(format!("malformed PROMPT reply: {line}"))
+                    })?;
+                let ntok: usize = parts
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| {
+                        io::Error::other(format!("malformed PROMPT reply: {line}"))
+                    })?;
+                return Ok((handle, ntok));
+            }
+        }
+    }
+
+    /// PMATCH for the slot, reading the reply `PMATCH <handle> <lo>:<hi>`.
+    /// The recording's rule (notes-e4c1.md, verified on all 139 pairs): the
+    /// engine answers 0:0 when the slot holds nothing of this prompt; Basalt
+    /// asked once more and only handles 12 and 20 ever got a second PMATCH,
+    /// and only they answered 0:0 first — never the first request (handle 1,
+    /// empty slot). So: re-ask once when the first reply is 0:0 and this is
+    /// not the driver's first request.
+    fn pmatch(&self, handle: i64) -> io::Result<()> {
+        let cmd = format!("PMATCH {handle}\n").into_bytes();
+        self.write(&cmd)?;
+        let range = self.read_pmatch_reply(handle)?;
+        if range == "0:0" && self.inner.chats_done.load(Ordering::SeqCst) > 0 {
+            self.write(&cmd)?;
+            self.read_pmatch_reply(handle)?;
+        }
+        Ok(())
+    }
+
+    fn read_pmatch_reply(&self, handle: i64) -> io::Result<String> {
+        let prefix = format!("PMATCH {handle} ");
+        loop {
+            let line = self.read_protocol_line()?;
+            if let Some(rest) = line.strip_prefix(prefix.as_str()) {
+                return Ok(rest.split_whitespace().next().unwrap_or("").to_string());
+            }
+        }
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // QUIT, then wait for the process; the reader thread ends on the EOF
+        // QUIT produces.
+        if let Ok(mut stdin) = self.stdin.lock() {
+            let _ = stdin.write_all(b"QUIT\n");
+            let _ = stdin.flush();
+        }
+        if let Ok(Some(reader)) = self.reader.lock().map(|mut r| r.take()) {
+            let _ = reader.join();
+        }
+        if let Ok(Some(mut child)) = self.child.lock().map(|mut c| c.take()) {
+            let _ = child.wait();
+        }
+    }
+}
