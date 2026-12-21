@@ -210,6 +210,8 @@ name = "engine-wire"
 version = "0.1.0"
 dependencies = [
  "engine-prompt",
+ "engine-reply",
+ "engine-tokenizer",
  "serde_json",
 ]
 

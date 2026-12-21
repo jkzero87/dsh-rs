@@ -5,4 +5,6 @@ edition = "2021"
 
 [dependencies]
 engine-prompt = { path = "../engine-prompt" }
+engine-reply = { path = "../engine-reply" }
+engine-tokenizer = { path = "../engine-tokenizer" }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }

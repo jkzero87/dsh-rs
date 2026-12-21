@@ -20,6 +20,9 @@
 
 use serde_json::Value;
 
+mod sse;
+pub use sse::ChatStream;
+
 /// What comes from the server flags and the model, not from the request.
 ///
 /// The sampling fields are the model file's defaults
