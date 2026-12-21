@@ -2863,8 +2863,47 @@ https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html with query "when i
 
 ### Not done / documented deviations
 
-- No search subcommand (W2) and no connection to the agent (W3): the task scoped W1 to fetch.
+- No connection to the agent (W3): W2 does not wire the search subcommand to the agent either.
 - Deviations documented in the lib docs, none reachable on the corpus: `utf16_slice` rounds a
   boundary inside a surrogate pair down to the pair start (JS keeps a lone surrogate);
   `serde_json` stands in for `JSON.parse` (rejects `1e999`, lone-surrogate escapes and very deep
   nesting); BM25 uses `f64::ln` where JS uses `Math.log` (ULP-level, can only reorder ties).
+
+
+### W2 search (`dsh-web search QUERY [--max N]`, default 8)
+
+Step 3 probes (30 queries, one request every 2 s per engine, 6 s timeout, no retries, raw in
+scratch/web/search/<engine>/) — answered = 200 with a parseable list; hits = opened URL in the first
+8 results, host + path, no scheme/www/query/final slash:
+
+| Engine | answered | hits | median results | median time |
+|---|---|---|---|---|
+| keenable | 30/30 | 11 | 10 | 0.33 s |
+| exa | 30/30 | 8 | 8 | 0.45 s |
+| bing-rss | 25/30 | 7 | 10 | 0.23 s |
+| parallel | 30/30 | 5 | 10 | 0.52 s |
+
+Drop rule (fixed): engines below 24/30 answered are dropped — the keyless pass dropped no engine
+by that bar; bing-rss answered 25/30 (5 empty channels), which clears the 24/30 bar. Chosen order (hits, then time): **keenable,
+exa, bing-rss, parallel**. Dropped (quota/blocked, no more spend): tavily (429 ip_rate_limit_exceeded
+after one answered request), firecrawl (403, VPN/proxy block). Brave/DDG/searxng/anysearch/mwmbl/
+marginalia: 0–19/30 answered, below the 24/30 rule.
+
+Hits are biased toward Bing: every opened URL in the 30-query corpus (scratch/web/queries.jsonl)
+comes from Bing-powered `web_search` calls, so hit counts measure overlap with Bing's ranking, not
+absolute relevance.
+
+Final command, the 30 queries once each, 3 s apart (raw: scratch/web/w2-run.json/w2-run.log):
+answered 30/30 (0 errors), hits 10, queries with at least one hit 9/30, answered median time
+0.49 s, max time 2.13 s (query 05). Engine use per query: 21/30 keenable alone (exa returned no
+results in that run), 6/30 keenable+exa, 3/30 bing-rss alone (keenable blocked + exa empty →
+fallback). One full query output: scratch/web/w2-one-query-output.txt.
+
+Note for exa: in the final run exa answered 200 with an empty result list for 24 of 30 queries
+(the probe at 13:13 had it returning 8 results on all 30); keenable and bing-rss kept answering,
+so the "first two at once, then the rest in order" design used keenable alone in 21 queries and
+bing-rss alone in 3 queries (exa empty in both phases). The block was not worked around: the 200-empty response is an engine
+behavior, not a block, and it is reported, not patched.
+
+`cargo test --release -p dsh-web`: 18 unit + 10 parser tests pass; the 120 ignored oracle cases
+(`-- --ignored`) pass; `cargo clippy --release --workspace --all-targets -- -D warnings`: clean.

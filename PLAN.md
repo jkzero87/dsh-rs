@@ -61,7 +61,7 @@ Needed, in this order:
 - [x] retry a failed model call
 - [ ] web search and fetch, as commands
   - [x] W1 fetch
-  - [ ] W2 search
+  - [x] W2 search
   - [ ] W3 connect to the agent
 - [ ] biblioteca, as a command
 - [ ] task list

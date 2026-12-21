@@ -1,12 +1,18 @@
-//! dsh-web CLI (piece W1): `dsh-web fetch URL [--query TEXT]`.
+//! dsh-web CLI (piece W1 + piece W2):
+//!   `dsh-web fetch URL [--query TEXT]`
+//!   `dsh-web search QUERY [--max N]`  (piece W2: search over the chosen keyless engines)
 //!
-//! stdout: the focused text, a blank line, and the same `[web_fetch]` render line the plugin
-//! produces: `[web_fetch] {final url} — HTTP {status} — secciones omitidas: {omitted} de {total}`.
-//! stderr: one clear line on failure. Exits: 0 ok, 1 network/HTTP, 2 bad args, 3 body not text.
+//! stdout: the focused text and the `[web_fetch]` render line (fetch), or numbered results and the
+//! `[web_search]` last line (search): `[web_search] engines used, engines failed and why, time`.
+//! stderr: one clear line on failure. fetch exits: 0 ok, 1 network/HTTP, 2 bad args, 3 body not text.
+//! search exits: 0 ok, 1 every engine failed, 2 bad args, 4 engines answered but found nothing.
 //!
 //! Transport mirrors the local fetch provider (web-fetch-http): http/https only, no credentials,
-//! URL ≤ 2048 chars, same-origin redirects ≤ 5 hops, 20 s total budget across hops, 10 MiB body
-//! cap, Content-Type classification and charset decoding with WHATWG labels (encoding_rs).
+//! URL ≤ 2048 chars, same-origin redirects ≤ 5 hops, 20 s total budget across hops (fetch),
+//! 10 MiB body cap, Content-Type classification and charset decoding with WHATWG labels.
+//!
+//! For search, two engines run at the same time (6 s each); if one fails, the other is used.
+//! If both fail, the next engines in the frozen priority order are tried in order.
 
 use std::io::Read;
 use std::process::ExitCode;
@@ -16,9 +22,11 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use url::Url;
 
+use dsh_web::search::{cap_chars, merge_results, Engine, WebResult};
+
 type Resp = ureq::http::Response<ureq::Body>;
 
-/// (exit code, message): 1 network/HTTP, 2 bad args, 3 body not text.
+/// (exit code, message): fetch — 1 network/HTTP, 2 bad args, 3 body not text; search — 1 every engine failed, 2 wrong args, 4 answered but found nothing.
 type Fail = (u8, String);
 
 const MAX_URL_LEN: usize = 2048;
@@ -40,8 +48,14 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Fail> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (url_arg, query) = parse_args(&args)?;
-    let start = Url::parse(&url_arg)
+    match parse_args(&args)? {
+        Command::Fetch { url, query } => fetch_cmd(&url, query),
+        Command::Search { query, max_results } => search_cmd(&query, max_results),
+    }
+}
+
+fn fetch_cmd(url_arg: &str, query: Option<String>) -> Result<(), Fail> {
+    let start = Url::parse(url_arg)
         .map_err(|e| (2, format!("invalid URL \"{url_arg}\": {e}")))?;
     check_url_policy(&start)?;
 
@@ -79,27 +93,285 @@ fn run() -> Result<(), Fail> {
     Ok(())
 }
 
-/// `dsh-web fetch URL [--query TEXT]` — anything else is a usage error (exit 2).
-fn parse_args(args: &[String]) -> Result<(String, Option<String>), Fail> {
-    let usage = "usage: dsh-web fetch URL [--query TEXT]";
-    if args.len() < 2 || args[0] != "fetch" {
-        return Err((2, usage.to_string()));
+// ---------------------------------------------------------------------------
+// dsh-web search (piece W2)
+// ---------------------------------------------------------------------------
+
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_RESULTS_CAP: usize = 20;
+
+/// One engine's answer.
+struct EngineOutcome {
+    engine: Engine,
+    /// Ok(list) — answered with an HTTP 2xx and produced a parseable list;
+    /// Err(why) — answered nothing usable.
+    result: Result<Vec<WebResult>, String>,
+    /// Did the engine answer with an HTTP 2xx?
+    responded: bool,
+}
+
+fn session_id() -> String {
+    Engine::session_id()
+}
+
+fn fetch_engine(
+    engine: Engine,
+    query: &str,
+    session_id: &str,
+    max_results: usize,
+) -> EngineOutcome {
+    let mut req = engine.request(query, session_id);
+    // The exa request publishes numResults (the published shape uses the caller's max).
+    if engine == Engine::Exa {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "web_search_exa", "arguments": { "query": query, "numResults": max_results.min(10) } }
+        });
+        req.body = Some(body.to_string());
     }
-    let url = args[1].clone();
-    let mut query: Option<String> = None;
-    let mut i = 2;
-    while i < args.len() {
-        if args[i] == "--query" {
-            if i + 1 >= args.len() {
-                return Err((2, "--query requires a value".to_string()));
+    let agent = ureq::Agent::from(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(SEARCH_TIMEOUT))
+            .max_redirects(0)
+            .user_agent(if engine == Engine::Parallel {
+                "dsh-free-search (+https://github.com/DDDMUC/dsh-free-search)"
+            } else {
+                "deepseek-harness/0.0.1 (+https://github.com/deepseek-ai)"
+            })
+            .build(),
+    );
+    let send = match req.method {
+        "GET" => {
+            let mut r = agent.get(&req.url);
+            for (name, value) in &req.headers {
+                r = r.header(*name, value.as_str());
             }
-            query = Some(args[i + 1].clone());
-            i += 2;
-        } else {
-            return Err((2, format!("unknown argument \"{}\". {usage}", args[i])));
+            r.call()
+        }
+        _ => {
+            let mut r = agent.post(&req.url);
+            for (name, value) in &req.headers {
+                r = r.header(*name, value.as_str());
+            }
+            match &req.body {
+                Some(body) => r.send(body),
+                None => r.send_empty(),
+            }
+        }
+    };
+    let mut resp = match send {
+        Ok(resp) => resp,
+        Err(e) => {
+            return EngineOutcome {
+                engine,
+                result: Err(format!("{e}")),
+                responded: false,
+            }
+        }
+    };
+    let status = resp.status().as_u16();
+    if !matches!(status, 200..300) {
+        return EngineOutcome {
+            engine,
+            result: Err(format!("HTTP {status}")),
+            responded: false,
+        };
+    }
+    let mut reader = resp.body_mut().as_reader();
+    let mut buf = Vec::new();
+    let read = reader
+        .by_ref()
+        .take((MAX_BODY_BYTES + 1) as u64)
+        .read_to_end(&mut buf);
+    if read.is_err() {
+        return EngineOutcome {
+            engine,
+            result: Err("body read failed".to_string()),
+            responded: true,
+        };
+    }
+    if buf.len() > MAX_BODY_BYTES {
+        buf.truncate(MAX_BODY_BYTES);
+    }
+    let body = String::from_utf8_lossy(&buf).into_owned();
+    EngineOutcome {
+        engine,
+        result: engine.parse(&body),
+        responded: true,
+    }
+}
+
+/// Run `engines` at the same time; each gets SEARCH_TIMEOUT.
+fn run_concurrent(
+    engines: [Engine; 2],
+    query: &str,
+    session_id: &str,
+    max_results: usize,
+) -> (EngineOutcome, EngineOutcome) {
+    std::thread::scope(|s| {
+        let t1 = s.spawn(|| fetch_engine(engines[0], query, session_id, max_results));
+        let t2 = s.spawn(|| fetch_engine(engines[1], query, session_id, max_results));
+        (t1.join().expect("engine thread"), t2.join().expect("engine thread"))
+    })
+}
+
+fn search_cmd(query: &str, max_results: usize) -> Result<(), Fail> {
+    let started = Instant::now();
+    let session_id = session_id();
+    let max_results = max_results.min(MAX_RESULTS_CAP);
+
+    // Phase 1: the first two engines at the same time (keenable, exa).
+    let (keenable, exa) = run_concurrent(
+        [Engine::Keenable, Engine::Exa],
+        query,
+        &session_id,
+        max_results,
+    );
+    let mut outcomes = vec![keenable, exa];
+
+    let mut lists: Vec<Vec<WebResult>> = outcomes
+        .iter()
+        .filter_map(|o| o.result.as_ref().ok().cloned())
+        .collect();
+
+    // Phase 2: if both fail, the next engines in the frozen order (bing-rss, parallel).
+    if lists.is_empty() {
+        for engine in [Engine::BingRss, Engine::Parallel] {
+            let outcome = fetch_engine(engine, query, &session_id, max_results);
+            if outcome.result.is_ok()
+                && let Ok(list) = outcome.result.as_ref()
+            {
+                lists.push(list.clone());
+            }
+            outcomes.push(outcome);
+            if !lists.is_empty() {
+                break;
+            }
         }
     }
-    Ok((url, query))
+
+    let elapsed = started.elapsed();
+    if !lists.is_empty() {
+        let merged = merge_results(&lists);
+        let shown = merged.into_iter().take(max_results).collect::<Vec<_>>();
+        print_results(&shown);
+        print_last_line(&outcomes, elapsed);
+        return Ok(());
+    }
+
+    let any_responded = outcomes.iter().any(|o| o.responded);
+    print_last_line(&outcomes, elapsed);
+    if any_responded {
+        // engines answered (2xx) but found nothing: exit 4
+        Err((4, "engines answered but found nothing".to_string()))
+    } else {
+        // every engine failed: exit 1
+        Err((1, "every engine failed".to_string()))
+    }
+}
+
+fn print_results(shown: &[dsh_web::search::MergedResult]) {
+    for (i, item) in shown.iter().enumerate() {
+        println!("{}. {}", i + 1, item.title.as_deref().unwrap_or("(no title)"));
+        println!("   {}", item.url);
+        if let Some(snippet) = item.snippet.as_deref() {
+            println!("   {}", cap_chars(snippet, 200));
+        }
+        println!();
+    }
+}
+
+fn print_last_line(outcomes: &[EngineOutcome], elapsed: Duration) {
+    let used: Vec<&str> = outcomes
+        .iter()
+        .filter(|o| o.result.is_ok())
+        .map(|o| o.engine.id())
+        .collect();
+    let failed: Vec<String> = outcomes
+        .iter()
+        .filter(|o| o.result.is_err())
+        .map(|o| {
+            let reason = o.result.as_ref().unwrap_err();
+            let reason = reason.chars().take(140).collect::<String>();
+            format!("{} ({})", o.engine.id(), reason)
+        })
+        .collect();
+    println!(
+        "[web_search] engines used: {}; engines failed: {}; time: {:.2}s",
+        if used.is_empty() { "none".to_string() } else { used.join(", ") },
+        if failed.is_empty() { "none".to_string() } else { failed.join(", ") },
+        elapsed.as_secs_f64()
+    );
+}
+
+/// A parsed invocation.
+enum Command {
+    Fetch { url: String, query: Option<String> },
+    Search { query: String, max_results: usize },
+}
+
+/// `dsh-web fetch URL [--query TEXT]` / `dsh-web search QUERY [--max N]` — anything else is a
+/// usage error (exit 2).
+fn parse_args(args: &[String]) -> Result<Command, Fail> {
+    let usage = "usage: dsh-web fetch URL [--query TEXT] | dsh-web search QUERY [--max N]";
+    let Some(first) = args.first() else {
+        return Err((2, usage.to_string()));
+    };
+    match first.as_str() {
+        "fetch" => {
+            if args.len() < 2 {
+                return Err((2, format!("missing URL. {usage}")));
+            }
+            let url = args[1].clone();
+            let mut query: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--query" {
+                    if i + 1 >= args.len() {
+                        return Err((2, "--query requires a value".to_string()));
+                    }
+                    query = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    return Err((2, format!("unknown argument \"{}\". {usage}", args[i])));
+                }
+            }
+            Ok(Command::Fetch { url, query })
+        }
+        "search" => {
+            let mut query: Option<String> = None;
+            let mut max_results: usize = 8;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--max" {
+                    if i + 1 >= args.len() {
+                        return Err((2, "--max requires a value".to_string()));
+                    }
+                    let value = args[i + 1].parse::<usize>().map_err(|_| {
+                        (2, format!("--max value \"{}\" is not an integer", args[i + 1]))
+                    })?;
+                    if value == 0 || value > 20 {
+                        return Err((2, format!("--max must be between 1 and 20 (got {value})")));
+                    }
+                    max_results = value;
+                    i += 2;
+                } else if args[i].starts_with("--") {
+                    return Err((2, format!("unknown argument \"{}\". {usage}", args[i])));
+                } else {
+                    if query.is_some() {
+                        return Err((2, format!("unexpected argument \"{}\". {usage}", args[i])));
+                    }
+                    query = Some(args[i].clone());
+                    i += 1;
+                }
+            }
+            let Some(query) = query else {
+                return Err((2, format!("missing query. {usage}")));
+            };
+            Ok(Command::Search { query, max_results })
+        }
+        _ => Err((2, usage.to_string())),
+    }
 }
 
 /// The provider's pre-network URL policy: bounded length, http/https only, no credentials.

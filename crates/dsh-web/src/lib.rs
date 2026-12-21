@@ -23,6 +23,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+pub mod search;
+
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
