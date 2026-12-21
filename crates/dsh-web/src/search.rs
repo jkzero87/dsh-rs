@@ -126,6 +126,18 @@ pub fn cap_chars(text: &str, max: usize) -> String {
     }
 }
 
+/// One line, at most 120 characters, whitespace-flattened — for errors that quote the
+/// engine's own answer instead of hiding it.
+fn one_line_120(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect()
+}
+
+/// The engine answered 200 with text we cannot turn into results: the error must carry
+/// the first 120 characters of that text (one line).
+fn unparseable(engine_label: &str, text: &str) -> String {
+    format!("{engine_label} returned no parseable results: {}", one_line_120(text))
+}
+
 // ---------------------------------------------------------------------------
 // Blocked / empty detection
 // ---------------------------------------------------------------------------
@@ -192,7 +204,7 @@ pub fn parse_exa(body: &str) -> Result<Vec<WebResult>, String> {
     if looks_blocked(body) {
         return Err("blocked page: Exa did not answer".to_string());
     }
-    let envelope = sse_or_json(body).ok_or_else(|| "not an Exa MCP response (no JSON-RPC envelope)".to_string())?;
+    let envelope = sse_or_json(body).ok_or_else(|| unparseable("Exa", body))?;
     if let Some(e) = envelope.get("error") {
         let msg = e.get("message").and_then(|m| m.as_str()).unwrap_or("unknown error");
         return Err(format!("Exa MCP error: {msg}"));
@@ -238,7 +250,7 @@ pub fn parse_exa(body: &str) -> Result<Vec<WebResult>, String> {
         out.push(WebResult { title, url, snippet });
     }
     if out.is_empty() {
-        return Err("Exa returned no results".to_string());
+        return Err(unparseable("Exa", &text));
     }
     Ok(out)
 }
@@ -254,7 +266,7 @@ pub fn parse_keenable(body: &str) -> Result<Vec<WebResult>, String> {
     if looks_blocked(body) {
         return Err("blocked page: Keenable did not answer".to_string());
     }
-    let envelope: Value = serde_json::from_str(body).map_err(|e| format!("not a Keenable MCP response: {e}"))?;
+    let envelope: Value = serde_json::from_str(body).map_err(|_| unparseable("Keenable", body))?;
     if let Some(e) = envelope.get("error") {
         let msg = e.get("message").and_then(|m| m.as_str()).unwrap_or("unknown error");
         return Err(format!("Keenable MCP error: {msg}"));
@@ -310,7 +322,7 @@ pub fn parse_keenable(body: &str) -> Result<Vec<WebResult>, String> {
         out.push(WebResult { title, url, snippet });
     }
     if out.is_empty() {
-        return Err("Keenable returned no results".to_string());
+        return Err(unparseable("Keenable", &text));
     }
     Ok(out)
 }
@@ -326,7 +338,7 @@ pub fn parse_parallel(body: &str) -> Result<Vec<WebResult>, String> {
     if looks_blocked(body) {
         return Err("blocked page: Parallel did not answer".to_string());
     }
-    let envelope: Value = serde_json::from_str(body).map_err(|e| format!("not a Parallel MCP response: {e}"))?;
+    let envelope: Value = serde_json::from_str(body).map_err(|_| unparseable("Parallel", body))?;
     if let Some(e) = envelope.get("error") {
         let msg = e.get("message").and_then(|m| m.as_str()).unwrap_or("unknown error");
         return Err(format!("Parallel MCP error: {msg}"));
@@ -342,6 +354,10 @@ pub fn parse_parallel(body: &str) -> Result<Vec<WebResult>, String> {
         .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
         .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
         .collect::<Vec<_>>();
+    let text = blocks.join("\n");
+    if text.trim().is_empty() {
+        return Err("Parallel returned no results".to_string());
+    }
     if let Some(is_error) = envelope.get("result").and_then(|r| r.get("isError")).and_then(|v| v.as_bool())
         && is_error
     {
@@ -371,7 +387,7 @@ pub fn parse_parallel(body: &str) -> Result<Vec<WebResult>, String> {
             return Ok(out);
         }
     }
-    Err("Parallel returned no results".to_string())
+    Err(unparseable("Parallel", &text))
 }
 
 
@@ -491,7 +507,8 @@ impl Engine {
     }
 
     /// The exact request shape dsh-free-search uses (see lib/engines/*.js).
-    pub fn request(&self, query: &str, session_id: &str) -> EngineRequest {
+    /// `max_results` is used only by the exa request, which publishes numResults.
+    pub fn request(&self, query: &str, session_id: &str, max_results: usize) -> EngineRequest {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -518,7 +535,7 @@ impl Engine {
                 ],
                 body: Some(serde_json::json!({
                     "jsonrpc": "2.0", "id": id, "method": "tools/call",
-                    "params": { "name": "web_search_exa", "arguments": { "query": query, "numResults": 8 } }
+                    "params": { "name": "web_search_exa", "arguments": { "query": query, "numResults": max_results.min(10) } }
                 }).to_string()),
             },
             Engine::BingRss => EngineRequest {
@@ -557,6 +574,17 @@ impl Engine {
             Engine::Exa => parse_exa(body),
             Engine::BingRss => parse_bing_rss(body),
             Engine::Parallel => parse_parallel(body),
+        }
+    }
+
+    /// Parse the engine id (the `--skip` flag value).
+    pub fn from_id(id: &str) -> Option<Engine> {
+        match id {
+            "keenable" => Some(Engine::Keenable),
+            "exa" => Some(Engine::Exa),
+            "bing-rss" => Some(Engine::BingRss),
+            "parallel" => Some(Engine::Parallel),
+            _ => None,
         }
     }
 

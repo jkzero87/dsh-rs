@@ -2889,9 +2889,7 @@ exa, bing-rss, parallel**. Dropped (quota/blocked, no more spend): tavily (429 i
 after one answered request), firecrawl (403, VPN/proxy block). Brave/DDG/searxng/anysearch/mwmbl/
 marginalia: 0–19/30 answered, below the 24/30 rule.
 
-Hits are biased toward Bing: every opened URL in the 30-query corpus (scratch/web/queries.jsonl)
-comes from Bing-powered `web_search` calls, so hit counts measure overlap with Bing's ranking, not
-absolute relevance.
+The default engine of those searches is Bing.
 
 Final command, the 30 queries once each, 3 s apart (raw: scratch/web/w2-run.json/w2-run.log):
 answered 30/30 (0 errors), hits 10, queries with at least one hit 9/30, answered median time
@@ -2899,11 +2897,17 @@ answered 30/30 (0 errors), hits 10, queries with at least one hit 9/30, answered
 results in that run), 6/30 keenable+exa, 3/30 bing-rss alone (keenable blocked + exa empty →
 fallback). One full query output: scratch/web/w2-one-query-output.txt.
 
-Note for exa: in the final run exa answered 200 with an empty result list for 24 of 30 queries
-(the probe at 13:13 had it returning 8 results on all 30); keenable and bing-rss kept answering,
-so the "first two at once, then the rest in order" design used keenable alone in 21 queries and
-bing-rss alone in 3 queries (exa empty in both phases). The block was not worked around: the 200-empty response is an engine
-behavior, not a block, and it is reported, not patched.
+Note for exa (W2b, 2026-12-21): the cause of the 24 of 30 empty exa answers is now known — exa answers 200 with a rate-limit notice,
+not a result list: `_meta: {"ai.exa/rateLimited": true}`, `isError: true`, and content text "You've hit Exa's free MCP rate limit. Create a free Exa account to get your own usage allowance
+and rate limits. No payment method required. Fix: Create API key at https://dashboard.exa.ai/api-keys , and then update Exa MCP URL to this https://mcp.exa.ai/mcp?exaApiKey=YOUR_EXA_API_KEY"
+(raw: scratch/web/exa-rate-limited.txt; the probe at 13:13, before the quota was exhausted, answered 8 results on all 30 queries).
+The parser hid this message as "Exa returned no results". W2b makes the parser surface the first 120 characters of the engine's text
+for any answer that is text but yields no parseable results (exa, keenable, parallel), keeps "returned no results" only for real empty
+answers, asks the next engines in the frozen order until two have results (10 s total budget), and builds the exa request once. The block
+was not worked around — the keyless exa MCP quota is exhausted; exa is left out of the 10-query verification run via `--skip exa`.
 
-`cargo test --release -p dsh-web`: 18 unit + 10 parser tests pass; the 120 ignored oracle cases
-(`-- --ignored`) pass; `cargo clippy --release --workspace --all-targets -- -D warnings`: clean.
+`cargo test --release -p dsh-web` (W2b): 18 unit + 14 parser tests pass (notice rule, raw non-JSON body, really-empty answer);
+the 120 ignored oracle cases (`-- --ignored`) pass (120/120 identical); `cargo clippy --release --workspace --all-targets -- -D warnings`: clean.
+W2b verification run, queries 0–9 once each, 3 s apart, `--skip exa` (raw: scratch/web/w2b-run.json/w2b-run.log): 10/10 answered, hits 8,
+queries with at least one hit 6/10, median time 0.82 s — 9/10 keenable+bing-rss, 1/10 bing-rss+parallel (keenable blocked); two engines have
+results every query; exa not consulted.

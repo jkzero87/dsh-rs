@@ -11,8 +11,10 @@
 //! URL ≤ 2048 chars, same-origin redirects ≤ 5 hops, 20 s total budget across hops (fetch),
 //! 10 MiB body cap, Content-Type classification and charset decoding with WHATWG labels.
 //!
-//! For search, two engines run at the same time (6 s each); if one fails, the other is used.
-//! If both fail, the next engines in the frozen priority order are tried in order.
+//! For search, the first two engines (keenable, exa) run at the same time (6 s each); if one
+//! of them fails or is empty, the next engines in the frozen order (bing-rss, then parallel)
+//! are asked one at a time until two engines have results or the list ends. The whole search
+//! is bounded by a 10 s total budget.
 
 use std::io::Read;
 use std::process::ExitCode;
@@ -50,7 +52,7 @@ fn run() -> Result<(), Fail> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args)? {
         Command::Fetch { url, query } => fetch_cmd(&url, query),
-        Command::Search { query, max_results } => search_cmd(&query, max_results),
+        Command::Search { query, max_results, skip } => search_cmd(&query, max_results, skip),
     }
 }
 
@@ -98,6 +100,7 @@ fn fetch_cmd(url_arg: &str, query: Option<String>) -> Result<(), Fail> {
 // ---------------------------------------------------------------------------
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(6);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESULTS_CAP: usize = 20;
 
 /// One engine's answer.
@@ -114,24 +117,30 @@ fn session_id() -> String {
     Engine::session_id()
 }
 
+/// Per-call budget: at most SEARCH_TIMEOUT, and bounded by the 10 s total budget.
+fn call_timeout(deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() { None } else { Some(remaining.min(SEARCH_TIMEOUT)) }
+}
+
 fn fetch_engine(
     engine: Engine,
     query: &str,
     session_id: &str,
     max_results: usize,
+    deadline: Instant,
 ) -> EngineOutcome {
-    let mut req = engine.request(query, session_id);
-    // The exa request publishes numResults (the published shape uses the caller's max).
-    if engine == Engine::Exa {
-        let body = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": "web_search_exa", "arguments": { "query": query, "numResults": max_results.min(10) } }
-        });
-        req.body = Some(body.to_string());
-    }
+    let Some(timeout) = call_timeout(deadline) else {
+        return EngineOutcome {
+            engine,
+            result: Err("total time limit (10 s)".to_string()),
+            responded: false,
+        };
+    };
+    let req = engine.request(query, session_id, max_results);
     let agent = ureq::Agent::from(
         ureq::Agent::config_builder()
-            .timeout_global(Some(SEARCH_TIMEOUT))
+            .timeout_global(Some(timeout))
             .max_redirects(0)
             .user_agent(if engine == Engine::Parallel {
                 "dsh-free-search (+https://github.com/DDDMUC/dsh-free-search)"
@@ -201,52 +210,62 @@ fn fetch_engine(
     }
 }
 
-/// Run `engines` at the same time; each gets SEARCH_TIMEOUT.
+/// Run `engines` at the same time; each gets at most SEARCH_TIMEOUT and the 10 s total budget.
 fn run_concurrent(
-    engines: [Engine; 2],
+    engines: &[Engine],
     query: &str,
     session_id: &str,
     max_results: usize,
-) -> (EngineOutcome, EngineOutcome) {
+    deadline: Instant,
+) -> Vec<EngineOutcome> {
+    let mut outcomes = Vec::with_capacity(engines.len());
     std::thread::scope(|s| {
-        let t1 = s.spawn(|| fetch_engine(engines[0], query, session_id, max_results));
-        let t2 = s.spawn(|| fetch_engine(engines[1], query, session_id, max_results));
-        (t1.join().expect("engine thread"), t2.join().expect("engine thread"))
-    })
+        let mut handles = Vec::with_capacity(engines.len());
+        for &engine in engines {
+            handles.push(s.spawn(move || fetch_engine(engine, query, session_id, max_results, deadline)));
+        }
+        for handle in handles {
+            outcomes.push(handle.join().expect("engine thread"));
+        }
+    });
+    outcomes
 }
 
-fn search_cmd(query: &str, max_results: usize) -> Result<(), Fail> {
+fn search_cmd(query: &str, max_results: usize, skip: Option<Engine>) -> Result<(), Fail> {
     let started = Instant::now();
+    let deadline = started + TOTAL_TIMEOUT;
     let session_id = session_id();
     let max_results = max_results.min(MAX_RESULTS_CAP);
 
-    // Phase 1: the first two engines at the same time (keenable, exa).
-    let (keenable, exa) = run_concurrent(
-        [Engine::Keenable, Engine::Exa],
-        query,
-        &session_id,
-        max_results,
-    );
-    let mut outcomes = vec![keenable, exa];
+    // Phase 1: the first two engines at the same time (keenable, exa), unless skipped.
+    let first_two: Vec<Engine> = [Engine::Keenable, Engine::Exa]
+        .into_iter()
+        .filter(|&e| Some(e) != skip)
+        .collect();
+    let mut outcomes = run_concurrent(&first_two, query, &session_id, max_results, deadline);
 
     let mut lists: Vec<Vec<WebResult>> = outcomes
         .iter()
         .filter_map(|o| o.result.as_ref().ok().cloned())
         .collect();
 
-    // Phase 2: if both fail, the next engines in the frozen order (bing-rss, parallel).
-    if lists.is_empty() {
+    // Phase 2: if one of the first two engines fails or is empty, ask the next engines in the
+    // frozen order (bing-rss, then parallel) until two engines have results or the list ends.
+    if lists.len() < 2 {
         for engine in [Engine::BingRss, Engine::Parallel] {
-            let outcome = fetch_engine(engine, query, &session_id, max_results);
-            if outcome.result.is_ok()
-                && let Ok(list) = outcome.result.as_ref()
+            if lists.len() >= 2 || started.elapsed() >= TOTAL_TIMEOUT {
+                break;
+            }
+            if Some(engine) == skip {
+                continue;
+            }
+            let outcome = fetch_engine(engine, query, &session_id, max_results, deadline);
+            if let Ok(list) = outcome.result.as_ref()
+                && !list.is_empty()
             {
                 lists.push(list.clone());
             }
             outcomes.push(outcome);
-            if !lists.is_empty() {
-                break;
-            }
         }
     }
 
@@ -307,7 +326,7 @@ fn print_last_line(outcomes: &[EngineOutcome], elapsed: Duration) {
 /// A parsed invocation.
 enum Command {
     Fetch { url: String, query: Option<String> },
-    Search { query: String, max_results: usize },
+    Search { query: String, max_results: usize, skip: Option<Engine> },
 }
 
 /// `dsh-web fetch URL [--query TEXT]` / `dsh-web search QUERY [--max N]` — anything else is a
@@ -341,6 +360,8 @@ fn parse_args(args: &[String]) -> Result<Command, Fail> {
         "search" => {
             let mut query: Option<String> = None;
             let mut max_results: usize = 8;
+            // hidden option: --skip ENGINE — leaves an exhausted engine out of a run
+            let mut skip: Option<Engine> = None;
             let mut i = 1;
             while i < args.len() {
                 if args[i] == "--max" {
@@ -355,6 +376,14 @@ fn parse_args(args: &[String]) -> Result<Command, Fail> {
                     }
                     max_results = value;
                     i += 2;
+                } else if args[i] == "--skip" {
+                    if i + 1 >= args.len() {
+                        return Err((2, "--skip requires a value".to_string()));
+                    }
+                    skip = Some(Engine::from_id(&args[i + 1]).ok_or_else(|| {
+                        (2, format!("unknown engine \"{}\". {usage}", args[i + 1]))
+                    })?);
+                    i += 2;
                 } else if args[i].starts_with("--") {
                     return Err((2, format!("unknown argument \"{}\". {usage}", args[i])));
                 } else {
@@ -368,7 +397,7 @@ fn parse_args(args: &[String]) -> Result<Command, Fail> {
             let Some(query) = query else {
                 return Err((2, format!("missing query. {usage}")));
             };
-            Ok(Command::Search { query, max_results })
+            Ok(Command::Search { query, max_results, skip })
         }
         _ => Err((2, usage.to_string())),
     }

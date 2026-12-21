@@ -152,3 +152,73 @@ fn merge_dedupes_across_lists_by_normalized_url() {
     assert_eq!(merged.len(), 1);
     assert!(merged[0].url.contains("docs.example.com/a/b"), "url: {}", merged[0].url);
 }
+
+#[test]
+fn exa_rate_limit_notice_surfaces_the_message_not_bare_no_results() {
+    // The exact 200 body the program got on 2026-12-21 (scratch/web/exa-rate-limited.txt).
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let body = std::fs::read_to_string(root.join("scratch/web/exa-rate-limited.txt"))
+        .expect("fixture scratch/web/exa-rate-limited.txt — re-run the program once and copy the Exa dump");
+    let err = parse_exa(&body).expect_err("rate-limit notice must be an error");
+    assert!(!err.contains('\n'), "error must be one line: {err}");
+    // the first 120 characters of the notice text, on one line
+    assert!(
+        err.contains("You've hit Exa's free MCP rate limit. Create a free Exa account to get your own usage allowance and rate limits. No paym"),
+        "error must contain the first 120 chars of the notice: {err}"
+    );
+    assert!(!err.contains("returned no results"), "a non-empty answer must not claim a bare 'no results': {err}");
+}
+
+#[test]
+fn mcp_text_without_parseable_result_is_an_error_with_the_text() {
+    // 200 + one text block that yields no results (e.g. a rate-limit notice).
+    let notice = "You've hit the free MCP rate limit. Create a free account to get your own usage allowance and rate limits. No payment method required.";
+    for (name, parser) in [
+        ("keenable", parse_keenable as fn(&str) -> Result<Vec<WebResult>, String>),
+        ("exa", parse_exa as fn(&str) -> Result<Vec<WebResult>, String>),
+        ("parallel", parse_parallel as fn(&str) -> Result<Vec<WebResult>, String>),
+    ] {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","result":{{"content":[{{"type":"text","text":"{notice}"}}],"isError":true}}}}"#
+        );
+        let err = parser(&body).expect_err(&format!("{name} must reject a non-result text"));
+        assert!(!err.contains('\n'), "{name}: error must be one line: {err}");
+        assert!(
+            err.contains("You've hit the free MCP rate limit"),
+            "{name}: error must contain the first 120 chars of the text: {err}"
+        );
+        assert!(!err.contains("returned no results"), "{name}: must not be a bare 'no results': {err}");
+    }
+}
+
+#[test]
+fn raw_non_json_body_is_an_error_with_the_body_text() {
+    // 200 with text that is neither JSON nor SSE — the engine answered, we cannot use it.
+    let body = "<html><body>Request could not be completed. Please try again later.</body></html>";
+    for (name, parser) in [
+        ("keenable", parse_keenable as fn(&str) -> Result<Vec<WebResult>, String>),
+        ("exa", parse_exa as fn(&str) -> Result<Vec<WebResult>, String>),
+        ("parallel", parse_parallel as fn(&str) -> Result<Vec<WebResult>, String>),
+    ] {
+        let err = parser(body).expect_err(&format!("{name} must reject a non-JSON body"));
+        assert!(!err.contains('\n'), "{name}: error must be one line: {err}");
+        assert!(
+            err.contains("Request could not be completed"),
+            "{name}: error must contain the first 120 chars of the body: {err}"
+        );
+    }
+}
+
+#[test]
+fn really_empty_answer_keeps_returned_no_results() {
+    // An MCP envelope with no text content is a really empty answer: the bare message stays.
+    let empty_text = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","result":{"content":[{"type":"text","text":"  "}]}}"#;
+    for (name, parser) in [
+        ("keenable", parse_keenable as fn(&str) -> Result<Vec<WebResult>, String>),
+        ("exa", parse_exa as fn(&str) -> Result<Vec<WebResult>, String>),
+        ("parallel", parse_parallel as fn(&str) -> Result<Vec<WebResult>, String>),
+    ] {
+        let err = parser(empty_text).expect_err(&format!("{name} must reject an empty text"));
+        assert!(err.contains("no results"), "{name}: really empty answer keeps 'no results': {err}");
+    }
+}
