@@ -3053,6 +3053,14 @@ Of the five failed summaries, four are avoidable by masking (45d7ef29 #1, #2, #3
 called a tool", and #6 "the summary hit the token limit"); one (395e7a74 #2 "the summary hit the
 token limit") is not.
 
+The three back-to-back `45d7ef29` failures — #1, #2 and #3 at 16:51, 16:53 and 16:55, each "the
+summary called a tool", costing 80.9s, 127.7s and 147.8s — are what the retry wait addresses: after
+a failed summary the loop asked for another one at every step above the trigger, spending minutes on
+summaries that kept failing. The `Compactor` now marks the conversation's size at a failed summary
+and asks for no second summary until it has grown by 8192 tokens (`SUMMARY_RETRY_GROWTH_TOKENS`),
+logging one line when the wait holds a step; two steps in a row above the trigger after a failure
+make no second summary call.
+
 Sources: arXiv 2508.21433 (masking tool outputs ≈ LLM summarization at about half the cost);
 JetBrains; NeurIPS 2025 DL4C.
 

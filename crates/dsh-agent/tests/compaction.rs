@@ -18,8 +18,9 @@ use dsh_agent::agent_loop::{
 use dsh_agent::compaction::{
     CHECKPOINT_PREAMBLE, COMPACTION_RETRIES, Compactor, MASK_HEAD_CHARS, MASK_MARKER,
     PRUNE_HEAD_CHARS, PRUNE_MARKER, PRUNE_TAIL_CHARS, PRUNE_THRESHOLD_CHARS, Summarizer,
-    SUMMARY_CLOSE_TAG, SUMMARY_MAX_TOKENS, SUMMARY_OPEN_TAG, USER_MESSAGES_HEADING,
-    USER_MESSAGES_LIMIT, UserEntry, UserLedger, mask_text, prune_text, user_messages_block,
+    SUMMARY_CLOSE_TAG, SUMMARY_MAX_TOKENS, SUMMARY_OPEN_TAG, SUMMARY_RETRY_GROWTH_TOKENS,
+    USER_MESSAGES_HEADING, USER_MESSAGES_LIMIT, UserEntry, UserLedger, mask_text, prune_text,
+    user_messages_block,
 };
 use dsh_agent::conversation::Conversation;
 use dsh_agent::live::OpeningMessage;
@@ -1061,7 +1062,9 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
     }
 
     // Phase C: the same bad summaries, but the request still fits the
-    // window. The run continues and finishes without any checkpoint.
+    // window. The run continues and finishes without any checkpoint — one
+    // failed transaction, then the wait holds the steps that follow it (the
+    // conversation never grows by the retry wait before the run ends).
     {
         let events = Events::new();
         let mut conversation = opened_conversation();
@@ -1099,10 +1102,10 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
         assert_eq!(outcome.stop, Stop::Finished);
         assert_eq!(
             summarizer.requests.len(),
-            6,
-            "two failed transactions of three attempts each"
+            3,
+            "one failed transaction; the wait holds the steps after it"
         );
-        assert_eq!(log.count("compaction/end-error"), 2);
+        assert_eq!(log.count("compaction/end-error"), 1);
         assert_eq!(log.count("compaction/summary"), 0);
         assert!(
             model
@@ -2394,6 +2397,141 @@ fn masking_not_enough_lands_the_plan_and_summarizes_what_remains() {
     assert!(
         request.contains(CHECKPOINT_PREAMBLE),
         "the checkpoint was spliced"
+    );
+}
+
+/// The 2026-12-21 audit: after a failed summary the loop retried at every
+/// step above the trigger, spending minutes on summaries that kept failing.
+/// Now it waits — until the conversation has grown by
+/// [`SUMMARY_RETRY_GROWTH_TOKENS`] since the failure it asks for another one.
+/// Two steps in a row above the trigger after a failure make no second
+/// summary call; once the growth lands, the wait lifts and the summary runs
+/// again.
+///
+/// The scenario carries no tool result, so the rewrite plan stays empty on
+/// every call and the estimate moves only with the bytes pushed after the
+/// basis. The basis prices the request at one token per byte (prompt tokens
+/// equal the request's bytes), which makes the 8192-token wait easy to span
+/// with messages of a known size.
+#[test]
+fn after_a_failed_summary_two_steps_in_a_row_make_no_second_summary() {
+    let mut conversation = opened_conversation();
+    // Enough messages after the opening that the compacted range is never
+    // empty: the tail (17% of the trigger) anchors on the last messages and
+    // everything before it is the range the summary would replace.
+    for index in 0..60 {
+        conversation.push(&Message::User(format!(
+            "message {index} keeps the conversation growing past the tail"
+        )));
+    }
+    // Price the request the way the loop does after the response, then push
+    // the message that takes the next call over the trigger.
+    let bytes = conversation.request().len();
+    let messages_end = conversation.messages_end();
+    conversation.push(&Message::User("the next message".to_string()));
+
+    let provisional = {
+        let mut c = Compactor::new(3, 1);
+        c.on_response(bytes, messages_end, &usage(bytes as i64, 0));
+        c
+    };
+    let estimate = provisional
+        .estimate(&conversation)
+        .expect("the basis prices the estimate");
+    // The trigger sits one token under the first call's estimate, so the
+    // first call is above it and every later call that pushes at least one
+    // byte stays above it.
+    let compact_at = (estimate - 1.0) as u64;
+    let mut compactor = Compactor::new(3, compact_at);
+    compactor.on_response(bytes, messages_end, &usage(bytes as i64, 0));
+    assert!(
+        compactor
+            .estimate(&conversation)
+            .expect("the estimate is priced")
+            > compact_at as f64,
+        "the first call must be above the trigger"
+    );
+
+    let events = Events::new();
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::new(),
+        events,
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog {
+        events: Vec::new(),
+    };
+
+    // Step 1: above the trigger, the summary is asked for and fails — the
+    // empty script answers with empty turns, which the loop rejects. The
+    // failure is marked at this call's estimate.
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
+        .expect("the failed summary continues the loop");
+    let tried = 1 + COMPACTION_RETRIES as usize;
+    assert_eq!(
+        summarizer.requests.len(),
+        tried,
+        "the first call ran the summary with its retries"
+    );
+    assert_eq!(
+        log.count("compaction/start"),
+        1,
+        "the first call opened one compaction"
+    );
+
+    // Steps 2 and 3: two steps in a row above the trigger whose growth since
+    // the failure stays under the wait ask for no second summary — this is
+    // the audit's fix.
+    for (step, text) in [(2, "a little more"), (3, "a bit more still")] {
+        conversation.push(&Message::User(text.to_string()));
+        let now = compactor
+            .estimate(&conversation)
+            .expect("the estimate is priced");
+        assert!(
+            now > compact_at as f64,
+            "step {step} must stay above the trigger (estimate {now}, trigger {compact_at})"
+        );
+        assert!(
+            now - estimate < SUMMARY_RETRY_GROWTH_TOKENS,
+            "step {step}'s growth must be under the wait (growth {}, wait {SUMMARY_RETRY_GROWTH_TOKENS})",
+            now - estimate
+        );
+        compactor
+            .before_call(&mut conversation, &mut summarizer, &mut log, step, None)
+            .expect("the wait continues the loop");
+        assert_eq!(
+            summarizer.requests.len(),
+            tried,
+            "step {step} made no second summary call: {} calls so far",
+            summarizer.requests.len()
+        );
+    }
+    assert_eq!(
+        log.count("compaction/start"),
+        1,
+        "the wait opened no second compaction"
+    );
+
+    // Step 4: once the conversation has grown by the wait, the summary is
+    // asked for again — the wait lifts with the growth.
+    let growth = SUMMARY_RETRY_GROWTH_TOKENS as usize + 512;
+    conversation.push(&Message::User("z".repeat(growth)));
+    let lifted = compactor
+        .estimate(&conversation)
+        .expect("the estimate is priced");
+    assert!(
+        lifted - estimate >= SUMMARY_RETRY_GROWTH_TOKENS,
+        "step 4 must grow by at least the wait (growth {}, wait {SUMMARY_RETRY_GROWTH_TOKENS})",
+        lifted - estimate
+    );
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 4, None)
+        .expect("the lifted wait runs the summary");
+    assert!(
+        summarizer.requests.len() > tried,
+        "the growth lifted the wait and the summary ran again: {} calls",
+        summarizer.requests.len()
     );
 }
 

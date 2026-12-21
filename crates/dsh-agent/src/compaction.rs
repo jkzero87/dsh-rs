@@ -85,6 +85,12 @@ const TAIL_RATIO: f64 = 0.17;
 pub const SUMMARY_MAX_TOKENS: u32 = 16_384;
 /// Summary attempts after the first (the preset's `compactionRetries`).
 pub const COMPACTION_RETRIES: u32 = 2;
+/// After a failed summary the loop does not ask for another right away: the
+/// conversation must grow by this many estimated tokens since the failure
+/// (the 2026-12-21 audit: three summaries in a row failed "the summary called
+/// a tool" because every step above the trigger retried immediately, spending
+/// 1.3–2.5 minutes each).
+pub const SUMMARY_RETRY_GROWTH_TOKENS: f64 = 8_192.0;
 /// Piece 9c — the character budgets of the deterministic tool-result prune
 /// (dsh's `compaction-tool-result-pruner` defaults): a tool result over
 /// [`PRUNE_THRESHOLD_CHARS`] characters loses its middle before a summary is
@@ -357,6 +363,12 @@ pub struct Compactor {
     /// any, runtime context, time line): never compacted.
     opening_messages: usize,
     basis: Option<Basis>,
+    /// The estimated tokens of the conversation when the last summary failed.
+    /// A later call above the trigger asks for a summary again only once the
+    /// conversation has grown by [`SUMMARY_RETRY_GROWTH_TOKENS`] since; until
+    /// then it logs the wait and continues. `None` when no summary has failed
+    /// (or the last one landed).
+    failure_mark: Option<f64>,
 }
 
 impl Compactor {
@@ -365,6 +377,7 @@ impl Compactor {
             compact_at,
             opening_messages,
             basis: None,
+            failure_mark: None,
         }
     }
 
@@ -435,8 +448,33 @@ impl Compactor {
                 return Ok(());
             }
         }
+        // The 2026-12-21 audit: after a failed summary the loop retried at
+        // every step above the trigger, spending minutes on summaries that
+        // kept failing. Wait for the conversation to grow before asking for
+        // another one, and say so when the wait holds a step.
+        if let Some(mark) = self.failure_mark
+            && estimate - mark < SUMMARY_RETRY_GROWTH_TOKENS
+        {
+            let grown = estimate - mark;
+            eprintln!(
+                "compaction: the last summary failed; not asking for another until the conversation grows by {:.0} more tokens (it grew {:.0} since the failure)",
+                SUMMARY_RETRY_GROWTH_TOKENS - grown,
+                grown
+            );
+            let after = self.estimate(conversation).unwrap_or(estimate);
+            if after > CONTEXT_WINDOW as f64 {
+                return Err(format!(
+                    "the next request is estimated at {:.0} tokens, above the context window of {CONTEXT_WINDOW}, and the summary is waiting for conversation growth",
+                    after
+                ));
+            }
+            // Requirement 6: continue without compacting; the next
+            // request fits the window even if not the trigger.
+            return Ok(());
+        }
         match self.compact(conversation, summarizer, log, turn, user_ledger) {
             CompactOutcome::Done => {
+                self.failure_mark = None;
                 let after = self.estimate(conversation).unwrap_or(estimate);
                 eprintln!(
                     "compaction: checkpoint spliced; estimate {:.0} -> {:.0} tokens",
@@ -457,6 +495,10 @@ impl Compactor {
                 }
             }
             CompactOutcome::Failed(rejection) => {
+                // The 2026-12-21 audit: mark the conversation's size at the
+                // failure so the next call above the trigger waits for growth
+                // before asking for another summary.
+                self.failure_mark = Some(estimate);
                 // Piece 9c: the summary failed. The plan already landed
                 // before the summary call, so the conversation is priced
                 // again as it stands and only then decided between
