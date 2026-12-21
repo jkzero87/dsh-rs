@@ -211,7 +211,29 @@ impl Driver {
     /// One chat request, start to finish, blocking: PROMPT -> reply -> PMATCH
     /// (with the recording's once-more rule) -> BGEN -> every engine line fed
     /// to ChatStream until BDONE -> BSTOP + PFREE. Returns the SSE body.
+    /// A thin wrapper over [`chat_stream`](Self::chat_stream) collecting the
+    /// pieces it was handed.
     pub fn chat(&mut self, request: &Value) -> io::Result<Vec<u8>> {
+        let mut out: Vec<u8> = Vec::new();
+        self.chat_stream(request, &mut |piece| {
+            out.extend_from_slice(piece);
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// The streaming chat: same protocol as [`chat`](Self::chat), but every
+    /// SSE piece is handed to `sink` as ChatStream produces it, instead of
+    /// being collected. `sink` returns true to keep going; when it returns
+    /// false (the client is gone) the driver closes the run itself: BSTOP,
+    /// drain the engine lines to the (cancelled) BDONE, PFREE, then return.
+    /// A BSTOP after a BDONE that already arrived is a no-op on the engine,
+    /// and the drain is skipped because that BDONE was already consumed.
+    pub fn chat_stream(
+        &mut self,
+        request: &Value,
+        sink: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> io::Result<()> {
         let model = request
             .get("model")
             .and_then(Value::as_str)
@@ -245,7 +267,6 @@ impl Driver {
         //    block. Diagnostics are filtered; the PROMPT reply already served
         //    its purpose, so it is not fed again.
         let mut stream = ChatStream::with_tokenizer(&self.inner.tok, request, ntok, model);
-        let mut out: Vec<u8> = Vec::new();
         let mut first_bt = false;
         loop {
             let line = self.read_protocol_line()?;
@@ -253,13 +274,34 @@ impl Driver {
             if let Ok(mut last) = self.inner.last_engine_line.lock() {
                 *last = Some(line.clone());
             }
-            out.extend_from_slice(&ev);
             if line.starts_with("BT ") && !first_bt {
                 first_bt = true;
                 let waiters = std::mem::take(&mut *self.inner.first_bt_waiters.lock().unwrap());
                 for tx in waiters {
                     let _ = tx.send(());
                 }
+            }
+            let is_bdone = line.starts_with("BDONE ");
+            if !ev.is_empty() && !sink(&ev) {
+                // The client is gone: close the run. BSTOP first (the engine
+                // answers a running generation with a cancelled BDONE), then
+                // drain to the BDONE — unless the line that killed the sink
+                // was the BDONE itself, which was already consumed.
+                self.write(b"BSTOP 0\n")?;
+                if !is_bdone {
+                    loop {
+                        let line = self.read_protocol_line()?;
+                        if let Ok(mut last) = self.inner.last_engine_line.lock() {
+                            *last = Some(line.clone());
+                        }
+                        if line.starts_with("BDONE ") {
+                            break;
+                        }
+                    }
+                }
+                self.write(format!("PFREE {handle}\n").as_bytes())?;
+                self.inner.chats_done.fetch_add(1, Ordering::SeqCst);
+                return Ok(());
             }
             if line.starts_with("BDONE ") {
                 break;
@@ -271,7 +313,7 @@ impl Driver {
         self.write(b"BSTOP 0\n")?;
         self.write(format!("PFREE {handle}\n").as_bytes())?;
         self.inner.chats_done.fetch_add(1, Ordering::SeqCst);
-        Ok(out)
+        Ok(())
     }
 
     /// Send BSTOP for the running slot: the engine closes the run with a

@@ -7,3 +7,9 @@ edition = "2021"
 engine-tokenizer = { path = "../engine-tokenizer" }
 engine-wire = { path = "../engine-wire" }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "sync", "time"] }
+hyper = { version = "1.13", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+
+[dev-dependencies]
+dsh-llm = { path = "../dsh-llm" }
