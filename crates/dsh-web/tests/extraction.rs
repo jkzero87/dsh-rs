@@ -297,3 +297,23 @@ fn utf16_primitives() {
 
     assert_eq!(js_trim(" \u{FEFF}hola\u{A0} "), "hola");
 }
+
+// ---------------------------------------------------------------------------
+// clean_blocks byte positions with letters that change length in lower case
+// ---------------------------------------------------------------------------
+
+/// İ (U+0130), ẞ (U+1E9E) and K (U+212A) all change byte length when lowered, so a
+/// lowercased copy of the page is longer or shorter than the original and byte positions from
+/// the copy must not be applied to the page.
+#[test]
+fn raw_text_after_length_changing_lowercase_letters() {
+    for letter in ['İ', 'ẞ', 'K'] {
+        for n in 1..=4 {
+            let html = format!("{letter}{}<script>SECRET-SCRIPT-{letter}</script><p>after ñ</p>", letter.to_string().repeat(n - 1));
+            let blocks = clean_blocks(&html);
+            let text = blocks.iter().map(|b| b.text.to_string()).collect::<Vec<_>>().join(" ");
+            assert!(text.contains("after ñ"), "letter {letter:?} n={n}: missing 'after ñ' in {text:?}");
+            assert!(!text.contains("SECRET-SCRIPT"), "letter {letter:?} n={n}: script text leaked in {text:?}");
+        }
+    }
+}

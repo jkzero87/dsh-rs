@@ -597,6 +597,24 @@ fn scan_tag(html: &str, i: usize) -> Option<TagMatch<'_>> {
     }
 }
 
+/// First index at or after `pos` where the page starts with `needle`, comparing ASCII
+/// case-insensitively. Tag names are ASCII, so byte positions in `html` stay valid.
+fn find_ci(html: &str, pos: usize, needle: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || pos + n.len() > bytes.len() {
+        return None;
+    }
+    let mut i = pos;
+    while i + n.len() <= bytes.len() {
+        if bytes[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// The block text of the pending segments: borrow from the page when the slice is clean
 /// (no entity, single-space runs), copy when the oracle's flush would have changed it.
 fn try_borrow<'a>(html: &'a str, start: usize, end: usize) -> Cow<'a, str> {
@@ -651,7 +669,6 @@ fn flush<'a>(
 /// styles, menus, header, footer and sidebars; keeps the largest main/article when it holds
 /// at least 30% of the page text.
 pub fn clean_blocks(html: &str) -> Vec<Block<'_>> {
-    let lower = html.to_lowercase();
     let len = html.len();
     let bytes = html.as_bytes();
     let mut stack: Vec<Frame> = vec![];
@@ -680,12 +697,12 @@ pub fn clean_blocks(html: &str) -> Vec<Block<'_>> {
             continue; // comment, doctype or CDATA
         };
         if !m.closing && contains_ci(&RAW_TEXT, name) {
-            // the oracle searches the closing tag in `lower` but the `>` in `html`; both
-            // indices are used as-is, faithfully (they can diverge after case-changing
-            // characters such as U+0130, which makes `lower` longer than `html`)
+            // The closing tag is searched in `html` with an ASCII-only case-insensitive
+            // comparison: tag names are ASCII, so the search never changes byte length
+            // and the positions stay valid even after letters such as U+0130 or U+212A.
             let lname = name.to_lowercase();
             let needle = format!("</{lname}");
-            let end = lower[pos..].find(needle.as_str()).map(|k| pos + k);
+            let end = find_ci(html, pos, &needle);
             pos = match end {
                 None => len,
                 Some(e) if e < len => match html[e..].find('>') {
