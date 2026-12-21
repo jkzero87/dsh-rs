@@ -11,9 +11,10 @@
 //! `scratch/e3/real.jsonl` holds {"ids", "tools", "thinking", "capped"} per reply and
 //! `scratch/e3/real_out.jsonl` holds what Basalt's Qwen4 reply parser emits for each
 //! (tools/reply_oracle.py). This test drives ReplyParser over the same ids and requires the
-//! merged reasoning, the merged content, and the ordered tool calls (name + arguments) to be
-//! exactly the oracle's. tool_start/tool_args are E3c's events and are ignored here. If a
-//! case fails, the cause is in the crate, never in the data.
+//! full ordered event list to be exactly the oracle's: only adjacent Reasoning with Reasoning
+//! and adjacent Text with Text are merged; tool_start and tool_args are compared one by one
+//! (same order, same strings, same count); ToolCall by name and arguments. If a case fails,
+//! the cause is in the crate, never in the data.
 
 use engine_reply::{Event, ReplyParser};
 use engine_tokenizer::Tokenizer;
@@ -32,44 +33,101 @@ fn read_jsonl(path: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
-/// Merge a reply's events the way the oracle's are merged: every Reasoning into one string,
-/// every Text into one string, and the tool calls (name + arguments) in arrival order.
-fn merge_events(events: Vec<Event>) -> (String, String, Vec<(String, Value)>) {
-    let mut reason = String::new();
-    let mut content = String::new();
-    let mut calls = Vec::new();
-    for ev in events {
-        match ev {
-            Event::Reasoning(s) => reason.push_str(&s),
-            Event::Text(s) => content.push_str(&s),
-            Event::ToolStart { .. } | Event::ToolArgs(_) => {} // E3c: compared in STEP 3b
-            Event::ToolCall { name, arguments } => calls.push((name, arguments)),
-        }
-    }
-    (reason, content, calls)
+/// One comparison item: the two ordered sides are reduced to these, and every item is
+/// compared one by one. Only adjacent Reasoning with Reasoning and adjacent Text with Text
+/// merge (into one string); tool_start, tool_args and ToolCall stay per-event. ToolStart
+/// keeps the name only: the parser mints the call id, the oracle does not carry one.
+#[derive(Debug)]
+enum Item {
+    Reasoning(String),
+    Text(String),
+    ToolStart(String),
+    ToolArgs(String),
+    ToolCall(String, Value),
 }
 
-/// The same merge over the oracle's per-token steps. Each step is a list of events
-/// [kind, ..]; reasoning/content neighbours are concatenated, tool_start/tool_args skipped.
-fn merge_oracle(steps: &Value) -> (String, String, Vec<(String, Value)>) {
-    let mut reason = String::new();
-    let mut content = String::new();
-    let mut calls = Vec::new();
+/// Append an item, merging it into the previous item when both are Reasoning or both are
+/// Text; everything else starts a new item.
+fn push_item(items: &mut Vec<Item>, item: Item) {
+    match (&item, items.last_mut()) {
+        (Item::Reasoning(s), Some(Item::Reasoning(prev))) => prev.push_str(s),
+        (Item::Text(s), Some(Item::Text(prev))) => prev.push_str(s),
+        _ => items.push(item),
+    }
+}
+
+/// The parser's events as comparison items, in arrival order.
+fn items_from_events(events: Vec<Event>) -> Vec<Item> {
+    let mut items = Vec::new();
+    for ev in events {
+        match ev {
+            Event::Reasoning(s) => push_item(&mut items, Item::Reasoning(s)),
+            Event::Text(s) => push_item(&mut items, Item::Text(s)),
+            Event::ToolStart { name, .. } => items.push(Item::ToolStart(name)),
+            Event::ToolArgs(s) => items.push(Item::ToolArgs(s)),
+            Event::ToolCall { name, arguments } => {
+                items.push(Item::ToolCall(name, arguments))
+            }
+        }
+    }
+    items
+}
+
+/// The oracle's per-token steps as comparison items, in arrival order. Each step is a list
+/// of events [kind, ..]; the same adjacency merge applies.
+fn items_from_oracle(steps: &Value) -> Vec<Item> {
+    let mut items = Vec::new();
     for st in steps.as_array().expect("steps is an array") {
         for ev in st.as_array().expect("a step is an array") {
             let kind = ev.get(0).and_then(Value::as_str).expect("event kind");
             match kind {
-                "reasoning" => reason.push_str(ev[1].as_str().expect("reasoning text")),
-                "content" => content.push_str(ev[1].as_str().expect("content text")),
-                "tool_call" => calls.push((
+                "reasoning" => push_item(
+                    &mut items,
+                    Item::Reasoning(ev[1].as_str().expect("reasoning text").to_string()),
+                ),
+                "content" => push_item(
+                    &mut items,
+                    Item::Text(ev[1].as_str().expect("content text").to_string()),
+                ),
+                "tool_start" => {
+                    items.push(Item::ToolStart(ev[1].as_str().expect("tool name").to_string()))
+                }
+                "tool_args" => items.push(Item::ToolArgs(
+                    ev[1].as_str().expect("tool args chunk").to_string(),
+                )),
+                "tool_call" => items.push(Item::ToolCall(
                     ev[1].as_str().expect("tool name").to_string(),
                     ev[2].clone(),
                 )),
-                _ => {} // tool_start / tool_args: E3c's events, ignored
+                other => panic!("unknown oracle event kind: {other}"),
             }
         }
     }
-    (reason, content, calls)
+    items
+}
+
+/// Two items are equal when they are the same kind, their strings are the same, and for a
+/// ToolCall the arguments compare by value (vals_eq below).
+fn item_eq(a: &Item, b: &Item) -> bool {
+    match (a, b) {
+        (Item::Reasoning(x), Item::Reasoning(y)) => x == y,
+        (Item::Text(x), Item::Text(y)) => x == y,
+        (Item::ToolStart(x), Item::ToolStart(y)) => x == y,
+        (Item::ToolArgs(x), Item::ToolArgs(y)) => x == y,
+        (Item::ToolCall(xn, xa), Item::ToolCall(yn, ya)) => xn == yn && vals_eq(xa, ya),
+        _ => false,
+    }
+}
+
+/// A short rendering of an item for the first-difference report.
+fn describe(item: &Item) -> String {
+    match item {
+        Item::Reasoning(s) => format!("Reasoning({s:.120})"),
+        Item::Text(s) => format!("Text({s:.120})"),
+        Item::ToolStart(name) => format!("ToolStart({name})"),
+        Item::ToolArgs(s) => format!("ToolArgs({s:.120})"),
+        Item::ToolCall(name, args) => format!("ToolCall({name}, {args:.120})"),
+    }
 }
 
 /// Arguments compare by value: numbers by value (see num_eq), objects key-wise in any
@@ -130,33 +188,78 @@ fn real_replies() {
         "real.jsonl and real_out.jsonl must have one line per reply"
     );
 
+    let mut tokens = 0usize;
+    let mut raw_events = 0usize;
+    let mut events_compared = 0usize;
+    let mut differing = 0usize;
+    let mut first_diff: Option<String> = None;
+
     for (i, (r, o)) in real.iter().zip(oracle.iter()).enumerate() {
         let ids = r["ids"].as_array().unwrap_or_else(|| panic!("reply {i}: ids"));
         let thinking = r["thinking"].as_bool().unwrap_or(true);
         let capped = r["capped"].as_bool().unwrap_or(false);
         let tools = r["tools"].as_array().unwrap_or_else(|| panic!("reply {i}: tools"));
+        tokens += ids.len();
 
         let mut parser = ReplyParser::new(&tok, thinking, tools)
             .unwrap_or_else(|e| panic!("reply {i}: ReplyParser::new: {e}"));
         let mut events = Vec::new();
         for id in ids {
-            events.extend(parser.push(id.as_u64().expect("id is a u64") as u32));
+            let pushed = parser.push(id.as_u64().expect("id is a u64") as u32);
+            raw_events += pushed.len();
+            events.extend(pushed);
         }
-        events.extend(parser.finish(capped));
-        let (reason, content, calls) = merge_events(events);
+        let finished = parser.finish(capped);
+        raw_events += finished.len();
+        events.extend(finished);
+        let items = items_from_events(events);
+        let expected = items_from_oracle(&o["steps"]);
+        events_compared += items.len().min(expected.len());
 
-        let (e_reason, e_content, e_calls) = merge_oracle(&o["steps"]);
-        assert_eq!(reason, e_reason, "reply {i}: merged reasoning");
-        assert_eq!(content, e_content, "reply {i}: merged content");
-        assert_eq!(calls.len(), e_calls.len(), "reply {i}: tool call count");
-        for (j, ((got_name, got_args), (exp_name, exp_args))) in
-            calls.iter().zip(e_calls.iter()).enumerate()
-        {
-            assert_eq!(got_name, exp_name, "reply {i}: tool call {j} name");
-            assert!(
-                vals_eq(got_args, exp_args),
-                "reply {i}: tool {exp_name} arguments: got {got_args}, expected {exp_args}"
-            );
+        // Compare item by item over the common prefix; a count mismatch is a difference too.
+        let common = items.len().min(expected.len());
+        let mut diff_at = None;
+        for j in 0..common {
+            if !item_eq(&items[j], &expected[j]) {
+                diff_at = Some(j);
+                break;
+            }
+        }
+        if items.len() != expected.len() || diff_at.is_some() {
+            differing += 1;
+            if first_diff.is_none() {
+                first_diff = Some(match diff_at {
+                    Some(j) => format!(
+                        "reply {i}, item {j}: got {}, expected {}",
+                        describe(&items[j]),
+                        describe(&expected[j])
+                    ),
+                    None => {
+                        let (more, fewer) = if items.len() > expected.len() {
+                            (items.get(expected.len()), "got extra")
+                        } else {
+                            (expected.get(items.len()), "expected extra")
+                        };
+                        format!(
+                            "reply {i}: item count: got {}, expected {}; {} item: {}",
+                            items.len(),
+                            expected.len(),
+                            fewer,
+                            more.map(describe).unwrap_or_default()
+                        )
+                    }
+                });
+            }
         }
     }
+
+    println!("replies: {}", real.len());
+    println!("tokens: {tokens}");
+    println!("events compared: {events_compared} (raw parser events: {raw_events})");
+    if differing > 0 {
+        println!("replies differing: {differing}");
+        println!("first difference: {}", first_diff.as_deref().unwrap_or("?"));
+        panic!("{differing} replies differ from the oracle");
+    }
 }
+

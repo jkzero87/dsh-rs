@@ -2787,3 +2787,27 @@ tool_start/tool_args events and Basalt's streaming parameter scan.
 Battery: `cargo test --release -p engine-reply`: 189 passed (probes), 2
 ignored — real_replies, speed_replies — each passing with its environment set
 (the commands are at the top of tests/real_replies.rs and tests/speed.rs).
+
+### E3c — streaming tool arguments (tool_start / tool_args)
+
+The streaming scan emits tool_start and tool_args while the tool call is
+written. Correctness: 189 probes pass, and the 223 real replies are identical
+to the oracle with the full ordered event list — adjacent Reasoning merged
+with Reasoning and adjacent Text with Text only, tool_start and tool_args
+compared one by one (same order, same strings, same count), ToolCall by name
+and arguments: 223 replies, 187,550 tokens, 31,997 events compared (175,877
+raw parser events).
+
+Speed on the same 223 replies, release build, 20 runs, median µs/token — now
+both sides do the same work (Rust streams tool_start/tool_args too):
+
+| | Rust (push + finish) | Python (the oracle: feed + finish) |
+| --- | --- | --- |
+| median | 1.381 µs/token | 3.008 µs/token |
+
+Root causes found: the call close is one control mark with no `>` (the
+appended `</tool_call>` must never lend its `>` to a name or parameter), the
+between state only matches at the start (a stray close or prose leaves the
+scan waiting, it never skips ahead), the quoted-open guard (a quoted
+`<function=NAME>` in the value makes a `</parameter>` candidate not the
+close).
