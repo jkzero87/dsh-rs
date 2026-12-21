@@ -2811,3 +2811,60 @@ between state only matches at the start (a stray close or prose leaves the
 scan waiting, it never skips ahead), the quoted-open guard (a quoted
 `<function=NAME>` in the value makes a `</parameter>` candidate not the
 close).
+
+## Piece W1 — dsh-web fetch: the same page text as web_fetch (2026-12-21)
+
+`crates/dsh-web` ports the text pipeline of the `web_fetch` focus plugin
+(~/local-llm-lab/plugins/dsh-preset-standard-light/lib/web-fetch-focus.mjs, read-only oracle):
+clean blocks in one pass over the HTML, sections, BM25 against the query, focus/skim/fallback/raw
+modes with the same budgets. The binary adds only the fetch the plugin delegates to the provider
+(ureq + rustls, gzip, WHATWG charset labels, 20 s total budget, ≤5 redirects, 10 MiB cap, http/https
+only). Designed for Rust, not translated line by line: text stays borrowed from the page (Cow) and
+is copied only when an entity or whitespace forces it; lengths and slices count UTF-16 units like
+JavaScript, because the budgets depend on it.
+
+### The oracle corpus (frozen; tools/web_oracle.mjs)
+
+40 URLs taken from real `web_fetch` calls in the dsh session logs (newest first, ≤3 per host,
+10 without query, none with credentials). Downloads: 40 pages saved (33 html / 7 text kinds; two
+GitHub 404s kept — classifiable content, status recorded), 2 failed and were replaced (man7.org:
+network "fetch failed"; deloitte.com: application/pdf unsupported). Each page then runs the real
+plugin `execute()` through `apply()` with a fake ctx, three times: its own query, no query, and a
+3-word query from its first heading. 120 cases frozen in scratch/web/oracle.jsonl (text, mode,
+omitted, total).
+
+`cargo test --release -p dsh-web --test oracle -- --ignored`: **compared=120 identical=120** (all
+four fields byte-equal). 17 unit tests cover entities, nested dropped tags, unclosed tags, list
+pages, junk sections, JSON and plain-text bodies, the focus mechanics and the UTF-16 primitives.
+
+### The one difference found, and two wrong tests of mine
+
+- 14 of the 120 cases first differed, all with one cause: the ported `DROP_HINTS` regex lacked the
+  JavaScript `/i` flag. Case-sensitively, `[^a-z0-9]` does not exclude upper case, so `sidebar`
+  matched inside `sidebarSection…` and a whole GitHub-style sidebar was dropped. With `(?i)` the
+  boundary excludes upper case as in JS; 120/120 identical after the fix.
+- Two of my STEP 3 unit tests expected the wrong thing; the oracle (run directly in node) won both
+  times and the tests were fixed, not the code: a skim page omits 0 sections (the BM25 pass adds
+  the title section back inside the leftover skim budget), and a budget cut that slices the first
+  section open never shows the gap marker (only "[... sección cortada por presupuesto]").
+
+### Speeds (extraction only, all 120 cases, median of 20 runs)
+
+| | Rust (release) | node running the oracle's functions |
+| --- | --- | --- |
+| median per 120-case pass | 332.2 ms | 445.7 ms |
+| min | 321.1 ms | 419.9 ms |
+
+Rust is 1.34x the node oracle on the same work; both benches verify every result against
+oracle.jsonl first (0 mismatches). One real fetch of
+https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html with query "when is a value dropped":
+0.34 s wall clock, 9648 KB peak RSS (/usr/bin/time -v); full output in scratch/web/real_fetch_out.txt
+(focus mode, 7 of 12 sections omitted).
+
+### Not done / documented deviations
+
+- No search subcommand (W2) and no connection to the agent (W3): the task scoped W1 to fetch.
+- Deviations documented in the lib docs, none reachable on the corpus: `utf16_slice` rounds a
+  boundary inside a surrogate pair down to the pair start (JS keeps a lone surrogate);
+  `serde_json` stands in for `JSON.parse` (rejects `1e999`, lone-surrogate escapes and very deep
+  nesting); BM25 uses `f64::ln` where JS uses `Math.log` (ULP-level, can only reorder ties).

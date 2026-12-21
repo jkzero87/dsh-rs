@@ -1,0 +1,21 @@
+[package]
+name = "dsh-web"
+version = "0.1.0"
+edition = "2024"
+description = "dsh-web fetch: the same page text as the web_fetch focus plugin (piece W1)"
+
+[lib]
+name = "dsh_web"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dsh-web"
+path = "src/main.rs"
+
+[dependencies]
+encoding_rs = "0.8"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
+unicode-normalization = "0.1"
+ureq = { version = "3", features = ["gzip"] }
+url = "2"
