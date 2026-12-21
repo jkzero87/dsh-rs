@@ -439,6 +439,7 @@ pub fn opening_conversation(
     cwd: &Path,
     task: &str,
     library: Option<&Path>,
+    todo: bool,
 ) -> Result<(Conversation, Vec<OpeningMessage>), String> {
     let context = runtime_context(cwd);
     let (year, month, day, hour, minute, second) = bogota_now_civil();
@@ -451,11 +452,14 @@ pub fn opening_conversation(
     // Piece B3: `library` is the library folder the binary resolved (never
     // `$HOME` read here): it only reaches the developer message of the
     // returned conversation, so `None` keeps the opening messages — and the
-    // requests built without it — byte-identical to today.
+    // requests built without it — byte-identical to today. `todo` is the task
+    // list flag the binary turned on: `false` keeps the tools array — and
+    // every request — byte-identical to today.
     let mut conversation = Conversation::new_with_exe(
         head,
         std::env::current_exe().ok().as_deref(),
         library,
+        todo,
     );
     conversation.push(&Message::User(task.to_string()));
     let mut opening = vec![OpeningMessage {

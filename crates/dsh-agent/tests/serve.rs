@@ -677,6 +677,9 @@ fn spawn_with_factory(
         // Piece B3: the library the test sets; `None` keeps the requests
         // byte-identical to before the piece.
         library,
+        // The task list stays off in these tests: the requests stay
+        // byte-identical to before the piece.
+        todo: false,
     };
 
     let serve_thread = thread::spawn(move || {

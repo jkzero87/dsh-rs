@@ -86,7 +86,7 @@ fn no_library_keeps_the_developer_message_unchanged() {
     );
 
     // The request carries it: byte-identical to today's.
-    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), None);
+    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), None, false);
     conversation.push(&Message::User("hello".to_string()));
     let body: Value = serde_json::from_str(conversation.request()).expect("request JSON");
     assert_eq!(
@@ -143,7 +143,7 @@ fn a_library_follows_developer_when_there_is_no_web_binary() {
     );
 
     // The request carries the same message.
-    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), Some(&library));
+    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), Some(&library), false);
     conversation.push(&Message::User("hello".to_string()));
     let body: Value = serde_json::from_str(conversation.request()).expect("request JSON");
     assert_eq!(
@@ -205,7 +205,7 @@ fn two_requests_of_one_session_share_the_same_prefix() {
     let exe = fake_exe(&dir);
     let library = fake_library("library-prefix-folder");
 
-    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), Some(&library));
+    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), Some(&library), false);
     conversation.push(&Message::User("first".to_string()));
     let cut = conversation.messages_end();
     let r1 = conversation.request().to_string();
@@ -244,14 +244,14 @@ fn resumed_session_gives_the_same_bytes() {
         },
     ];
 
-    let mut original = Conversation::new_with_exe(&head(), Some(&exe), Some(&library));
+    let mut original = Conversation::new_with_exe(&head(), Some(&exe), Some(&library), false);
     for message in &messages {
         original.push(message);
     }
     let r_original = original.request().to_string();
 
     // session/resume replays the logged messages into a fresh conversation.
-    let mut resumed = Conversation::new_with_exe(&head(), Some(&exe), Some(&library));
+    let mut resumed = Conversation::new_with_exe(&head(), Some(&exe), Some(&library), false);
     for message in &messages {
         resumed.push(message);
     }

@@ -21,6 +21,8 @@ pub mod read_output;
 pub mod serve;
 pub mod session_log;
 pub mod session_store;
+pub mod todo;
+pub mod todo_tools;
 
 /// The parts of a request head that stay fixed within a conversation.
 pub struct RequestHead {

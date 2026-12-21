@@ -183,7 +183,7 @@ fn no_instructions_file_leaves_the_request_as_without_the_feature() {
 
     let head = head();
     let (mut conversation, opening) =
-        live::opening_conversation(&head, &cwd, "the task", None).expect("opening");
+        live::opening_conversation(&head, &cwd, "the task", None, false).expect("opening");
     // Without any instructions file, dsh-rs opens with exactly the three
     // user messages it opened with before the feature: task, runtime
     // context, time line.

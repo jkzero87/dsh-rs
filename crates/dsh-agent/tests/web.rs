@@ -58,7 +58,7 @@ fn no_binary_keeps_the_request_byte_identical_to_today() {
         "the developer message must stay developer.txt exactly"
     );
 
-    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), None);
+    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), None, false);
     conversation.push(&Message::User("hello".to_string()));
     let request = conversation.into_request();
     let body: Value = serde_json::from_str(&request).expect("request JSON");
@@ -89,7 +89,7 @@ fn binary_beside_the_exe_adds_the_web_text() {
     );
 
     // The request carries the same message.
-    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), None);
+    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), None, false);
     conversation.push(&Message::User("hello".to_string()));
     let body: Value = serde_json::from_str(conversation.request()).expect("request JSON");
     assert_eq!(
@@ -126,7 +126,7 @@ fn two_requests_of_one_session_share_the_same_prefix() {
     let exe = fake_exe(&dir);
     write_binary(&dir);
 
-    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), None);
+    let mut conversation = Conversation::new_with_exe(&head(), Some(&exe), None, false);
     conversation.push(&Message::User("first".to_string()));
     let cut = conversation.messages_end();
     let r1 = conversation.request().to_string();
@@ -165,14 +165,14 @@ fn resumed_session_gives_the_same_bytes() {
         },
     ];
 
-    let mut original = Conversation::new_with_exe(&head(), Some(&exe), None);
+    let mut original = Conversation::new_with_exe(&head(), Some(&exe), None, false);
     for message in &messages {
         original.push(message);
     }
     let r_original = original.request().to_string();
 
     // session/resume replays the logged messages into a fresh conversation.
-    let mut resumed = Conversation::new_with_exe(&head(), Some(&exe), None);
+    let mut resumed = Conversation::new_with_exe(&head(), Some(&exe), None, false);
     for message in &messages {
         resumed.push(message);
     }

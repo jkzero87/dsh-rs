@@ -136,6 +136,8 @@ use crate::live::{self, LiveSummarizer, TimedTools};
 use crate::local_tools::LocalTools;
 use crate::session_log::{AttachOptions, SessionWriter, WriterOptions, resolve_root};
 use crate::session_store;
+use crate::todo::TodoState;
+use crate::todo_tools::TodoTools;
 use crate::{Message, RequestHead};
 use dsh_protocol::{EventData, Record, parse_line};
 
@@ -316,6 +318,12 @@ pub struct ServeConfig {
     /// developer message, and the folder's `src/refresh.py` is refreshed in
     /// the background at serve start and after each turn ends.
     pub library: Option<PathBuf>,
+    /// The task list (`todo_write`) flag: the binary turns it on for `serve`
+    /// and passes it down, the way it does for the library. When it is off,
+    /// the tool stays out of every request and the requests stay byte-identical
+    /// to today; when it is on, the tool joins the tools array and each session
+    /// keeps its own list.
+    pub todo: bool,
 }
 
 /// Runs the server until stdin closes: blocks until the reader and the
@@ -1558,6 +1566,9 @@ struct SessionRuntime {
     /// the session, not with the per-prompt compactor, so entries shadowed
     /// by earlier compactions and by earlier prompts are still there.
     user_ledger: UserLedger,
+    /// The session's task list (`todo_write`): lives with the session, shared
+    /// with the per-turn tools wrapper, rebuilt from the log on resume.
+    todo: Rc<RefCell<TodoState>>,
 }
 
 /// Bridges the boxed model the factory produces to the loop's `impl Model`
@@ -1963,9 +1974,10 @@ fn ensure_runtime<'a>(
             reasoning_effort: effort.clone(),
         };
         // Piece B3: the library the binary resolved reaches the developer
-        // message of every new session's conversation.
+        // message of every new session's conversation. The task list flag
+        // reaches the tools array the same way.
         let (conversation, opening) =
-            live::opening_conversation(&head, &session_cwd, first_text, config.library.as_deref())?;
+            live::opening_conversation(&head, &session_cwd, first_text, config.library.as_deref(), config.todo)?;
         // The session writer streams every event to the client: the line it
         // builds once is written to the log and sent as the session.event
         // notification, the same bytes both places. Piece 10 step 4b: when
@@ -2004,6 +2016,8 @@ fn ensure_runtime<'a>(
                 turn: 0,
                 opening,
                 user_ledger: UserLedger::new(),
+                // The session's task list: empty until the first `todo_write`.
+                todo: Rc::new(RefCell::new(TodoState::new())),
             },
         );
     }
@@ -2061,8 +2075,8 @@ fn turn_opening(
     // `None` for the library (piece B3): only the opening messages are used
     // here — the returned conversation is dropped — and the runtime's
     // conversation already carries the library from `ensure_runtime` or
-    // `resume_session`.
-    let (_, opening) = live::opening_conversation(&head, &cwd, text, None)?;
+    // `resume_session`. The task list flag is dropped with the conversation.
+    let (_, opening) = live::opening_conversation(&head, &cwd, text, None, false)?;
     for message in &opening {
         runtime
             .conversation
@@ -2181,6 +2195,7 @@ fn resume_session(
         &head,
         std::env::current_exe().ok().as_deref(),
         config.library.as_deref(),
+        config.todo,
     );
     for message in &replay.messages {
         conversation.push(message);
@@ -2230,6 +2245,12 @@ fn resume_session(
             turn: replay.last_turn,
             opening: Vec::new(),
             user_ledger: replay.user_ledger,
+            // The task list, rebuilt from the replayed log the way dsh's
+            // restore folds the last successful `todo/write`: the last valid
+            // `todo_write` call in the log wins.
+            todo: Rc::new(RefCell::new(TodoState::with_todos(
+                crate::todo::rebuild_from_messages(&replay.messages),
+            ))),
         },
     );
     {
@@ -2351,10 +2372,15 @@ fn run_turn(
         channel: Rc::clone(&channel),
         retry_delays: config.retry_delays.clone(),
     });
-    let mut tools = TimedTools::new(
-        LocalTools::with_approver(cwd, approver, true)
-            .with_interrupt_flag(Arc::clone(&session_flag)),
-        Arc::clone(interrupted),
+    // The tools: `todo_write` is owned by the session's task list, which the
+    // wrapper shares; every other call goes to the local tools as before.
+    let mut tools = TodoTools::new(
+        TimedTools::new(
+            LocalTools::with_approver(cwd, approver, true)
+                .with_interrupt_flag(Arc::clone(&session_flag)),
+            Arc::clone(interrupted),
+        ),
+        Rc::clone(&runtime.todo),
     );
     // Compaction (piece 9): one compactor per prompt, priced by the
     // conversation's opening messages; the summarizer goes through the same

@@ -60,13 +60,19 @@ pub struct Conversation {
     /// The tail's token cap, kept so [`Conversation::set_reasoning_effort`]
     /// (piece 10 step 6) can rebuild the tail without reparsing it.
     max_completion_tokens: u32,
+    /// The tools array the request carries, built once in
+    /// [`Conversation::new_with_exe`]: the `tools.json` asset, or with the
+    /// `todo_write` tool inserted when the binary turned the task list on.
+    /// [`Conversation::set_reasoning_effort`] rebuilds the tail with this same
+    /// string, so the tool list never changes mid-session.
+    tools_json: String,
 }
 
 impl Conversation {
     /// Opens a conversation with `head`: writes the text from "{" up to and
     /// including the developer message, and builds the tail once.
     pub fn new(head: &RequestHead) -> Self {
-        Self::new_with_exe(head, std::env::current_exe().ok().as_deref(), None)
+        Self::new_with_exe(head, std::env::current_exe().ok().as_deref(), None, false)
     }
 
     /// Opens the conversation with `exe` as the running executable: when a
@@ -78,9 +84,18 @@ impl Conversation {
     /// after `session/resume`. The binary decides where the library is;
     /// `Conversation::new` and the tests never look at `$HOME` themselves, so
     /// without a library passed in the requests stay byte-identical.
-    pub fn new_with_exe(head: &RequestHead, exe: Option<&Path>, library: Option<&Path>) -> Self {
+    pub fn new_with_exe(
+        head: &RequestHead,
+        exe: Option<&Path>,
+        library: Option<&Path>,
+        todo: bool,
+    ) -> Self {
         let developer = developer_message(exe, library);
-        let tools = include_str!("assets/tools.json");
+        // The tools array: the asset byte for byte, or with the `todo_write`
+        // tool inserted when the binary turned the task list on. Without the
+        // flag this is the exact string every request carried before, so the
+        // recorded fixtures stay byte-identical.
+        let tools = tools_json(todo);
 
         let mut text = String::with_capacity(32_000);
         text.push('{');
@@ -99,7 +114,7 @@ impl Conversation {
         tail_prefix.push_str(",\"store\":false");
         tail_prefix.push_str(",\"max_completion_tokens\":");
         let mut tail_suffix = String::new();
-        build_tail_suffix(&mut tail_suffix, tools, &head.reasoning_effort);
+        build_tail_suffix(&mut tail_suffix, &tools, &head.reasoning_effort);
         let tail = format!(
             "{tail_prefix}{}{tail_suffix}",
             head.max_completion_tokens
@@ -113,6 +128,7 @@ impl Conversation {
             tail_prefix,
             tail_suffix,
             max_completion_tokens: head.max_completion_tokens,
+            tools_json: tools,
         }
     }
 
@@ -122,9 +138,8 @@ impl Conversation {
     /// too, because it reuses `tail_suffix`. A running turn is untouched:
     /// the caller applies this when the worker claims the next prompt.
     pub fn set_reasoning_effort(&mut self, effort: &str) {
-        let tools = include_str!("assets/tools.json");
         let mut tail_suffix = String::new();
-        build_tail_suffix(&mut tail_suffix, tools, effort);
+        build_tail_suffix(&mut tail_suffix, &self.tools_json, effort);
         self.tail = format!(
             "{}{}{}",
             self.tail_prefix, self.max_completion_tokens, tail_suffix
@@ -168,6 +183,7 @@ impl Conversation {
             tail_prefix: _,
             tail_suffix: _,
             max_completion_tokens: _,
+            tools_json: _,
         } = self;
         text.truncate(messages_end);
         text.push_str(&tail);
@@ -290,6 +306,40 @@ fn build_tail_suffix(out: &mut String, tools: &str, effort: &str) {
     out.push_str(",\"reasoning_effort\":");
     out.push_str(&json_string(effort));
     out.push('}');
+}
+
+/// The tools array a request carries: the `tools.json` asset byte for byte
+/// when the task list is off, or with the `todo_write` tool inserted in its
+/// alphabetical slot (between `read_image` and `write`) when it is on. The
+/// asset is a compact one-line array; the insertion anchors on the `write`
+/// tool's start so the result stays compact and in order.
+fn tools_json(todo: bool) -> String {
+    let base = include_str!("assets/tools.json");
+    if !todo {
+        return base.to_string();
+    }
+    let anchor = ",{\"type\":\"function\",\"function\":{\"name\":\"write\"";
+    let todo = crate::todo::TODO_TOOL_JSON;
+    match base.find(anchor) {
+        Some(index) => {
+            let mut out = String::with_capacity(base.len() + todo.len() + 1);
+            out.push_str(&base[..index]);
+            out.push(',');
+            out.push_str(todo);
+            out.push_str(&base[index..]);
+            out
+        }
+        // The anchor is a build-time invariant of the asset; if it ever moves,
+        // append the tool before the closing bracket rather than drop it.
+        None => {
+            let mut out = String::with_capacity(base.len() + todo.len() + 2);
+            out.push_str(&base[..base.len() - 1]);
+            out.push(',');
+            out.push_str(todo);
+            out.push(']');
+            out
+        }
+    }
 }
 
 /// Writes one message after the developer one, in dsh's exact key order and

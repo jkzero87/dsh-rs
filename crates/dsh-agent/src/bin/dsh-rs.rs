@@ -35,6 +35,8 @@ use dsh_agent::live::{
 };
 use dsh_agent::serve::{self, OutWriter, ServeConfig};
 use dsh_agent::session_log::{self, SessionWriter};
+use dsh_agent::todo::TodoState;
+use dsh_agent::todo_tools::TodoTools;
 use dsh_agent::RequestHead;
 
 fn main() {
@@ -128,6 +130,8 @@ fn run_serve(args: &Args) -> Result<(), String> {
         // Piece B3: the binary decides where the library is and passes it
         // down; `serve` refreshes its index in the background when set.
         library: library_folder(),
+        // The task list: the binary turns it on for serve and passes it down.
+        todo: true,
     };
     // stdin behind a mutex: the reader thread owns it, and `Stdin` itself
     // is not `Send`.
@@ -171,7 +175,7 @@ fn run_exec(args: &Args) -> Result<(), String> {
         reasoning_effort: args.effort.clone(),
     };
     let (mut conversation, opening_user_messages) =
-        live::opening_conversation(&head, &cwd, &args.task, library.as_deref())?;
+        live::opening_conversation(&head, &cwd, &args.task, library.as_deref(), true)?;
 
     // The step state is shared by the model and the tools wrappers so the
     // stderr line of a step can carry both timings.
@@ -205,11 +209,17 @@ fn run_exec(args: &Args) -> Result<(), String> {
     // exec run keeps one entry — the task — which the block skips as the
     // protected first message, so no block ever appears.
     let mut user_ledger = UserLedger::new();
-    let mut tools = TimedTools::with_state(
-        LocalTools::new(cwd),
-        Rc::clone(&shared),
-        Rc::clone(&totals),
-        interrupted,
+    // The session's task list: the wrapper owns `todo_write`, the state is
+    // shared the way serve shares it per session.
+    let todo_state = Rc::new(RefCell::new(TodoState::new()));
+    let mut tools = TodoTools::new(
+        TimedTools::with_state(
+            LocalTools::new(cwd),
+            Rc::clone(&shared),
+            Rc::clone(&totals),
+            interrupted,
+        ),
+        Rc::clone(&todo_state),
     );
     let outcome = agent_loop::run_logged_compacting(
         &mut conversation,
