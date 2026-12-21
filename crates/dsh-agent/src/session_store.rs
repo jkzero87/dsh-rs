@@ -451,16 +451,18 @@ fn apply_checkpoint(
     Ok(())
 }
 
-/// Rebuilds one pruned tool result of a `compaction/prune` (piece 9c): the
-/// message at the `shadowedRange`'s single index is rewritten in place with
-/// [`crate::compaction::prune_text`] at the event's `headChars`/`tailChars`
-/// budgets — the same function the live prune used, so the resumed session's
-/// request is byte-identical to the live one. The log keeps the full
-/// original tool/result, so the message at that index is the one to rewrite;
-/// an index out of range, a range that is not one message, or a message that
-/// is not a tool result is an error naming what is missing, as
+/// Rebuilds one rewritten tool result of a `compaction/prune` (piece 9c):
+/// the message at the `shadowedRange`'s single index is rewritten in place —
+/// with [`crate::compaction::prune_text`] at the event's `headChars`/
+/// `tailChars` budgets when the event's `mode` is `"trim"`, with
+/// [`crate::compaction::mask_text`] at its `headChars` budget when the mode
+/// is `"mask"` — the same functions the live rewrite used, so the resumed
+/// session's request is byte-identical to the live one. An event without
+/// `mode` is a log written before masking existed: it rebuilds as a trim. An
+/// index out of range, a range that is not one message, or a message that is
+/// not a tool result is an error naming what is missing, as
 /// [`apply_checkpoint`] does. The `tool_call_id` stays as logged: the
-/// pruned message keeps the call id.
+/// rewritten message keeps the call id.
 fn apply_prune(
     messages: &mut [Message],
     data: &dsh_protocol::CompactionPruneData,
@@ -501,14 +503,29 @@ fn apply_prune(
     ) else {
         return Err(format!(
             "{}: compaction/prune at seq {seq} carries no headChars/tailChars — the log \
-             does not say how the pruned message was cut",
+             does not say how the rewritten message was cut",
             path.display()
         ));
     };
+    // The mode: "trim" prunes, "mask" masks. A log written before masking
+    // existed carries no mode and rebuilds as a trim.
+    let mode = data.extra.get("mode").and_then(Value::as_str).unwrap_or("trim");
     match &mut messages[start] {
-        Message::ToolResult { content, .. } => {
-            *content = crate::compaction::prune_text(content, head as usize, tail as usize);
-        }
+        Message::ToolResult { content, .. } => match mode {
+            "trim" => {
+                *content = crate::compaction::prune_text(content, head as usize, tail as usize);
+            }
+            "mask" => {
+                *content = crate::compaction::mask_text(content, head as usize);
+            }
+            other => {
+                return Err(format!(
+                    "{}: compaction/prune at seq {seq} carries unknown mode '{other}' — \
+                     the log does not say how the message was rewritten",
+                    path.display()
+                ));
+            }
+        },
         _ => {
             return Err(format!(
                 "{}: compaction/prune at seq {seq}: message {start} is not a tool result — \

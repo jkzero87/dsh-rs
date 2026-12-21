@@ -2988,3 +2988,76 @@ clippy is clean.
 - App: a task whose "Repo: <path>" names a folder outside the session folder blocks the first Send with one muted warning above the composer; a second Send with the same text sends it and editing the text clears the warning (main.rs).
 
 Checks: dsh-agent 149 passed / 0 failed; dsh-web 43 passed / 0 failed plus the ignored oracle test (120 cases) ok; app 72 passed / 0 failed; clippy clean in both workspaces except the three pre-existing lints noted above; `cargo build --release -p dsh-agent -p dsh-web` and the app release build succeed.
+
+## Compaction: mask old tool outputs before summarizing (2026-12-21)
+
+Research (JetBrains; NeurIPS 2025 DL4C; arXiv 2508.21433) finds that masking old tool outputs
+matches LLM summarization at about half the cost, so compaction now masks before it ever reaches
+for a model. Two changes in `crates/dsh-agent`:
+
+- **The summary keeps the session effort** (`compaction.rs`): `SUMMARY_EFFORT` is gone. Qwen4's
+  chat template puts "Reasoning effort is set to X." in the first system message
+  (`crates/engine-prompt/src/encoder.rs:63`), so a summary sent at a different effort shares no
+  prefix with the session and the provider must re-read the whole conversation. The summary now
+  reuses the session's effort, making it a genuine prefix of the last request, and
+  `SUMMARY_MAX_TOKENS` rises 8192 → 16384 so thinking cannot eat the whole budget. This undoes
+  the effort change from the "2026-12-21 audit: five fixes" section above.
+- **Masking before summarizing** (`compaction.rs`; order when above the trigger: prune → mask →
+  summary only if still needed): every tool result outside the opening messages and outside the
+  retained tail that is longer than 600 chars and not already pruned or masked is replaced in
+  place by its first 300 chars + a marker pointing back at the original. Assistant text,
+  reasoning, tool calls and user messages are never touched. The plan is priced with the same
+  tokens-per-byte ratio as the prune; if prune + masking alone bring the estimate to 90% of
+  `compact_at` or below, they are applied and no summary call is made. Logged with the existing
+  compaction/prune event plus `"mode": "mask"` (existing prunes get `"mode": "trim"`);
+  `session_store` rebuilds it, so a resumed session's next request is byte-identical.
+
+### STEP 3 — replay on the real session logs (no model)
+
+`scratch/compaction/replay.py` re-reads the real `~/.local/share/dsh-rs/sessions` logs that carry
+`compaction/start` events and, for each compaction point, prices today's prune and the new masking
+against the conversation as it stood just before the point. COMPACT_AT=107520, tail ratio 0.17, so
+the "≤90%" target is 96768 tokens. Snapshot of the live logs at 2026-12-21 ~17:51 (session 45d7ef29
+was still being written; counts may grow):
+
+| session | pt | time | estimate | prune freed | mask freed | ≤90% w/o summary | summary | failed |
+|---|---|---|---|---|---|---|---|---|
+| 0347b9ba | 1 | 16:25 | 107676 | 6003 (2) | 35073 (40) | yes | 40.5s | no |
+| 0347b9ba | 2 | 16:34 | 109725 | 0 (0) | 21075 (46) | yes | 33.3s | no |
+| 13f76250 | 1 | 15:04 | 109920 | 0 (0) | 26426 (35) | yes | 46.6s | no |
+| 13f76250 | 2 | 15:12 | 111077 | 0 (0) | 22758 (61) | yes | 40.8s | no |
+| 395e7a74 | 1 | 15:26 | 115130 | 1713 (1) | 29672 (35) | yes | 42.1s | no |
+| 395e7a74 | 2 | 15:32 | 121474 | 6951 (2) | 12757 (24) | no | 148.1s | YES — the summary hit the token limit |
+| 395e7a74 | 3 | 15:35 | 112344 | 0 (0) | 13143 (25) | no | 110.5s | no |
+| 45d7ef29 | 1 | 16:51 | 107987 | 2562 (2) | 24299 (28) | yes | 80.9s | YES — the summary called a tool |
+| 45d7ef29 | 2 | 16:53 | 111378 | 0 (0) | 25447 (31) | yes | 127.7s | YES — the summary called a tool |
+| 45d7ef29 | 3 | 16:55 | 110398 | 0 (0) | 25445 (31) | yes | 147.8s | YES — the summary called a tool |
+| 45d7ef29 | 4 | 16:58 | 109971 | 0 (0) | 25432 (31) | yes | 25.5s | no |
+| 45d7ef29 | 5 | 17:04 | 118272 | 5274 (4) | 16872 (28) | yes | 100.9s | no |
+| 45d7ef29 | 6 | 17:11 | 107910 | 7395 (5) | 18676 (17) | yes | 115.8s | YES — the summary hit the token limit |
+| 45d7ef29 | 7 | 17:15 | 110531 | 0 (0) | 20965 (19) | yes | 38.1s | no |
+| 45d7ef29 | 8 | 17:22 | 107680 | 4680 (4) | 17266 (25) | yes | 74.3s | no |
+| 45d7ef29 | 9 | 17:30 | 109071 | 0 (0) | 20533 (29) | yes | 52.6s | no |
+| 45d7ef29 | 10 | 17:36 | 113043 | 4034 (3) | 21591 (30) | yes | 47.0s | no |
+| 45d7ef29 | 11 | 17:43 | 110834 | 4792 (1) | 8183 (15) | no | 33.4s | no |
+| 45d7ef29 | 12 | 17:49 | 107674 | 978 (1) | 10447 (23) | yes | 52.3s | no |
+| b6e94490 | 1 | 16:02 | 116684 | 18133 (9) | 18742 (24) | yes | 101.6s | no |
+| b6e94490 | 2 | 16:11 | 108455 | 878 (1) | 26172 (38) | yes | 51.4s | no |
+| dd26637b | 1 | 15:50 | 114625 | 7522 (2) | 25613 (27) | yes | 36.3s | no |
+
+total compaction points: 22, reached ≤90% with prune+masking alone: 19, failed summaries: 5
+
+19 of 22 compaction points would have stayed at or below 90% of the window with prune + masking
+alone — no summary call at all. The three that would not: 395e7a74 #2 and #3, and 45d7ef29 #11.
+Of the five failed summaries, four are avoidable by masking (45d7ef29 #1, #2, #3 "the summary
+called a tool", and #6 "the summary hit the token limit"); one (395e7a74 #2 "the summary hit the
+token limit") is not.
+
+Sources: arXiv 2508.21433 (masking tool outputs ≈ LLM summarization at about half the cost);
+JetBrains; NeurIPS 2025 DL4C.
+
+Checks: `cargo test --release -p dsh-agent` every suite 0 failed (compaction 21 passed, replay_loop
+12, session_log 7, serve 50 passed / 2 ignored, plus the rest); app tests 72 passed / 0 failed;
+`cargo clippy --release --all-targets` exits 0 in both workspaces (the three pre-existing lints
+above are the only warnings, all in untouched test files); `cargo build --release -p dsh-agent`
+succeeds.

@@ -7,10 +7,14 @@
 //! `<root>/<projectKey(cwd)>/session-<uuid>/session.v4.jsonl`, directories
 //! 0700 and the file 0600.
 
-use dsh_agent::agent_loop::{Model, Stop, ToolOutcome, Tools, run_logged};
+use dsh_agent::agent_loop::{Model, SessionLog, Stop, ToolOutcome, Tools, TurnEnd, run_logged};
+use dsh_agent::compaction::{
+    MASK_HEAD_CHARS, PRUNE_HEAD_CHARS, PRUNE_TAIL_CHARS, mask_text, prune_text,
+};
 use dsh_agent::conversation::Conversation;
 use dsh_agent::live::OpeningMessage;
 use dsh_agent::session_log::{SessionWriter, WriterOptions};
+use dsh_agent::session_store::replay_log;
 use dsh_agent::{Message, RequestHead, ToolCall};
 use dsh_llm::{Block, Turn, parse_stream};
 use dsh_protocol::{EventData, Record, parse_line};
@@ -627,5 +631,256 @@ fn a_plain_client_session_id_gets_a_fresh_uuid_log_id() {
     }
     let unique: HashSet<&String> = ids.iter().collect();
     assert_eq!(unique.len(), 3, "the three fresh ids differ");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Piece 9c: the resume rebuild of a rewritten tool result. The log keeps the
+// full original tool/result and carries the rewrite as a `compaction/prune`
+// event with the mode and the character budgets, so a resumed session
+// rebuilds the rewritten message — and its next request, byte-identically.
+// ---------------------------------------------------------------------------
+
+/// Removes the `mode` key from every `compaction/prune` data object in one
+/// log line, and reports whether it removed one: the shape a log written
+/// before masking existed has.
+fn strip_mode_from_prune_events(value: &mut Value) -> bool {
+    let mut removed = false;
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("shadowedRange") && map.remove("mode").is_some() {
+                removed = true;
+            }
+            for inner in map.values_mut() {
+                if strip_mode_from_prune_events(inner) {
+                    removed = true;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for inner in items {
+                if strip_mode_from_prune_events(inner) {
+                    removed = true;
+                }
+            }
+       }
+        _ => {}
+    }
+    removed
+}
+
+/// Drives a real `SessionWriter` through one two-step turn whose first tool
+/// result the pre-call rewrite rewrote: the log keeps the original result
+/// and carries the rewrite as a `compaction/prune` event with `mode`,
+/// `headChars` and `tailChars`. Returns the log file and the original
+/// result's content.
+fn write_pruned_session_log(root: &Path, original: &str, second: &str, head: u64, tail: u64, mode: &str) -> PathBuf {
+    let opening = [
+        OpeningMessage { text: "the task".to_string(), kind: "user" },
+        OpeningMessage { text: "the context".to_string(), kind: "user" },
+        OpeningMessage { text: "the time".to_string(), kind: "user" },
+    ];
+    let mut writer = SessionWriter::open(writer_options(root));
+    let path = writer.path().expect("the log opened").to_path_buf();
+    writer.turn_start(1);
+    for message in &opening {
+        writer.user_message(1, &message.text, "user");
+    }
+    writer.request_header();
+    writer.step_start(1, 1);
+    writer.assistant_message(
+        1,
+        1,
+        &Turn {
+            content: vec![
+                Block::Text("working on 1".to_string()),
+                Block::ToolCall {
+                    id: "call-1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            ],
+            stop_reason: "toolUse".to_string(),
+            usage: Value::Null,
+        },
+    );
+    writer.tool_call(
+        1,
+        1,
+        &ToolCall { id: "call-1".to_string(), name: "bash".to_string(), arguments: "{}".to_string() },
+    );
+    writer.tool_result(1, 1, "call-1", original, false);
+    writer.step_end(1, 1);
+    writer.step_start(1, 2);
+    writer.assistant_message(
+        1,
+        2,
+        &Turn {
+            content: vec![
+                Block::Text("working on 2".to_string()),
+                Block::ToolCall {
+                    id: "call-2".to_string(),
+                    name: "bash".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            ],
+            stop_reason: "toolUse".to_string(),
+            usage: Value::Null,
+        },
+    );
+    writer.tool_call(
+        1,
+        2,
+        &ToolCall { id: "call-2".to_string(), name: "bash".to_string(), arguments: "{}".to_string() },
+    );
+    writer.tool_result(1, 2, "call-2", second, false);
+    writer.step_end(1, 2);
+    // The rewrite of the first result (message index 4: the three openings,
+    // the first assistant reply, then the result), then the next prompt.
+    writer.compaction_prune(4, 1234, head, tail, mode);
+    writer.user_message(1, "both read", "user");
+    writer.turn_end(1, TurnEnd::Completed);
+    drop(writer);
+    path
+}
+
+/// The live conversation the log above stands for: the same messages, with
+/// the first result already rewritten the way the pre-call pass rewrote it.
+fn live_pruned_conversation(original: &str, second: &str, rewrite: impl Fn(&str) -> String) -> Conversation {
+    let mut conversation = Conversation::new(&head());
+    for text in ["the task", "the context", "the time"] {
+        conversation.push(&Message::User(text.to_string()));
+    }
+    conversation.push(&Message::Assistant {
+        content: Some("working on 1".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call-1".to_string(),
+            name: "bash".to_string(),
+            arguments: "{}".to_string(),
+        }],
+    });
+    conversation.push(&Message::ToolResult {
+        content: rewrite(original),
+        tool_call_id: "call-1".to_string(),
+    });
+    conversation.push(&Message::Assistant {
+        content: Some("working on 2".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call-2".to_string(),
+            name: "bash".to_string(),
+            arguments: "{}".to_string(),
+        }],
+    });
+    conversation.push(&Message::ToolResult {
+        content: second.to_string(),
+        tool_call_id: "call-2".to_string(),
+    });
+    conversation.push(&Message::User("both read".to_string()));
+    conversation
+}
+
+#[test]
+fn a_resumed_session_rebuilds_a_masked_result_byte_identically() {
+    let root = temp_root("resume-mask");
+    let original = "x".repeat(2000);
+    let second = "y".repeat(200);
+    let file = write_pruned_session_log(
+        &root,
+        &original,
+        &second,
+        MASK_HEAD_CHARS as u64,
+        0,
+        "mask",
+    );
+
+    // The live side: the conversation with the masked result, as the loop
+    // left it. Its request is what the next call would have sent.
+    let mut live = live_pruned_conversation(&original, &second, |content| {
+        mask_text(content, MASK_HEAD_CHARS)
+    });
+    let live_request = live.request().to_string();
+
+    // The resumed side: the log replays, the prune event rebuilds the
+    // masked result from the mode and the head budget, and the next request
+    // comes out byte-identical.
+    let replay = replay_log(&file).expect("the log replays");
+    assert_eq!(replay.messages.len(), 8, "eight messages rebuilt");
+    let rebuilt = match &replay.messages[4] {
+        Message::ToolResult { content, tool_call_id } => {
+            assert_eq!(tool_call_id, "call-1");
+            content
+        }
+        other => panic!("message 4 is not a tool result: {:?}", std::mem::discriminant(other)),
+    };
+    assert_eq!(
+        rebuilt,
+        &mask_text(&original, MASK_HEAD_CHARS),
+        "the masked result is rebuilt from the mode and the head budget"
+    );
+    let mut resumed = Conversation::new(&head());
+    for message in &replay.messages {
+        resumed.push(message);
+    }
+    assert_eq!(
+        resumed.request(),
+        live_request,
+        "the resumed session's next request is byte-identical"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_old_prune_event_without_mode_still_rebuilds_as_a_trim() {
+    let root = temp_root("resume-old-prune");
+    let original = "x".repeat(5000);
+    let second = "y".repeat(200);
+    let file = write_pruned_session_log(
+        &root,
+        &original,
+        &second,
+        PRUNE_HEAD_CHARS as u64,
+        PRUNE_TAIL_CHARS as u64,
+        "trim",
+    );
+
+    // The log as it was written before masking existed: the same event
+    // without the mode key.
+    let text = fs::read_to_string(&file).unwrap();
+    let mut stripped = String::new();
+    let mut prunes = 0;
+    for line in text.lines() {
+        let mut value: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(_) => {
+                stripped.push_str(line);
+                stripped.push('\n');
+                continue;
+            }
+        };
+        if strip_mode_from_prune_events(&mut value) {
+            prunes += 1;
+            stripped.push_str(&serde_json::to_string(&value).expect("re-serialize"));
+        } else {
+            stripped.push_str(line);
+        }
+        stripped.push('\n');
+    }
+    assert_eq!(prunes, 1, "the log carried one prune event to strip");
+    fs::write(&file, stripped).unwrap();
+
+    // The replay reads the mode-less event as the trim it was: the app
+    // keeps reading old logs.
+    let replay = replay_log(&file).expect("the mode-less log replays");
+    let rebuilt = match &replay.messages[4] {
+        Message::ToolResult { content, .. } => content,
+        other => panic!("message 4 is not a tool result: {:?}", std::mem::discriminant(other)),
+    };
+    assert_eq!(
+        rebuilt,
+        &prune_text(&original, PRUNE_HEAD_CHARS, PRUNE_TAIL_CHARS),
+        "the mode-less event rebuilds as a trim"
+    );
     fs::remove_dir_all(&root).unwrap();
 }

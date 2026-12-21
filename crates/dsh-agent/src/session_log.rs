@@ -793,22 +793,25 @@ impl SessionLog for SessionWriter {
         shadowed_token_count: u64,
         head_chars: u64,
         tail_chars: u64,
+        mode: &str,
     ) {
-        // Piece 9c: dsh's shadow-price event for one pruned tool result
+        // Piece 9c: dsh's shadow-price event for one rewritten tool result
         // (compaction-tool-result-pruner's `compaction/prune`). dsh carries
         // session seqs; dsh-rs carries the conversation's message indices,
-        // as `compaction/summary` does. `headChars`/`tailChars` are
-        // dsh-rs-only fields dsh readers ignore, so a resumed session
-        // rebuilds the pruned message byte-identically. The log keeps the
-        // full original `tool/result` — dsh replaces the event, dsh-rs does
-        // not (a documented divergence).
+        // as `compaction/summary` does. `mode` ("trim" or "mask"),
+        // `headChars` and `tailChars` are dsh-rs-only fields dsh readers
+        // ignore, so a resumed session rebuilds the rewritten message
+        // byte-identically. The log keeps the full original `tool/result` —
+        // dsh replaces the event, dsh-rs does not (a documented divergence).
         let mut extra = Extra::new();
+        extra.insert("mode".to_string(), json!(mode));
         extra.insert("headChars".to_string(), json!(head_chars));
         extra.insert("tailChars".to_string(), json!(tail_chars));
         let keys: Vec<String> = vec![
             "shadowedRange".into(),
             "shadowedSeqs".into(),
             "shadowedTokenCount".into(),
+            "mode".into(),
             "headChars".into(),
             "tailChars".into(),
         ];

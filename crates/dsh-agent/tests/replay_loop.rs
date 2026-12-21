@@ -336,6 +336,7 @@ impl SessionLog for CapturingLog {
         _shadowed_token_count: u64,
         _head_chars: u64,
         _tail_chars: u64,
+        _mode: &str,
     ) {
     }
     fn llm_retry(&mut self, _turn: u64, _step: u64, _record: &RetryRecord) {}

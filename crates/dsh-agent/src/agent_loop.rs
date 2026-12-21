@@ -262,19 +262,22 @@ pub trait SessionLog {
     );
     fn compaction_end(&mut self, turn: u64, compaction_id: &str);
     fn compaction_end_error(&mut self, turn: u64, compaction_id: &str, error: &str);
-    /// Piece 9c: `compaction/prune` for one tool result the pre-call prune
-    /// rewrote — `message_index` in the `shadowedRange`/`shadowedSeqs`
+    /// Piece 9c: `compaction/prune` for one tool result the pre-call rewrite
+    /// changed — `message_index` in the `shadowedRange`/`shadowedSeqs`
     /// (message indices, as `compaction/summary` carries), its estimated
-    /// token price, and the character budgets the pruned content keeps. The
-    /// log keeps the full original tool/result: no replacement event is
+    /// token price, the character budgets the rewritten content keeps, and
+    /// the mode: `"trim"` for the prune, `"mask"` for observation masking.
+    /// The log keeps the full original tool/result: no replacement event is
     /// written (a documented divergence from dsh, which replaces the event),
-    /// so a resumed session rebuilds the pruned message from the budgets.
+    /// so a resumed session rebuilds the rewritten message from the mode and
+    /// the budgets.
     fn compaction_prune(
         &mut self,
         message_index: u64,
         shadowed_token_count: u64,
         head_chars: u64,
         tail_chars: u64,
+        mode: &str,
     );
     /// Piece 9d: `llm/retry` for one failed model attempt the live model
     /// retried — `record` carries the attempt number, the wait before the
@@ -1027,6 +1030,7 @@ impl SessionLog for SilentLog {
         _shadowed_token_count: u64,
         _head_chars: u64,
         _tail_chars: u64,
+        _mode: &str,
     ) {
     }
     fn llm_retry(&mut self, _turn: u64, _step: u64, _record: &RetryRecord) {}

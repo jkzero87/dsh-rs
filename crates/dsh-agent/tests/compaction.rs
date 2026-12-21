@@ -16,10 +16,10 @@ use dsh_agent::agent_loop::{
     run_logged_compacting,
 };
 use dsh_agent::compaction::{
-    CHECKPOINT_PREAMBLE, COMPACTION_RETRIES, Compactor, PRUNE_HEAD_CHARS, PRUNE_MARKER,
-    PRUNE_TAIL_CHARS, PRUNE_THRESHOLD_CHARS, Summarizer, SUMMARY_CLOSE_TAG, SUMMARY_MAX_TOKENS,
-    SUMMARY_OPEN_TAG, USER_MESSAGES_HEADING, USER_MESSAGES_LIMIT, UserEntry, UserLedger,
-    prune_text, user_messages_block,
+    CHECKPOINT_PREAMBLE, COMPACTION_RETRIES, Compactor, MASK_HEAD_CHARS, MASK_MARKER,
+    PRUNE_HEAD_CHARS, PRUNE_MARKER, PRUNE_TAIL_CHARS, PRUNE_THRESHOLD_CHARS, Summarizer,
+    SUMMARY_CLOSE_TAG, SUMMARY_MAX_TOKENS, SUMMARY_OPEN_TAG, USER_MESSAGES_HEADING,
+    USER_MESSAGES_LIMIT, UserEntry, UserLedger, mask_text, prune_text, user_messages_block,
 };
 use dsh_agent::conversation::Conversation;
 use dsh_agent::live::OpeningMessage;
@@ -257,8 +257,9 @@ impl SessionLog for CountingLog {
         _shadowed_token_count: u64,
         _head_chars: u64,
         _tail_chars: u64,
+        mode: &str,
     ) {
-        self.events.push(format!("compaction/prune {message_index}"));
+        self.events.push(format!("compaction/prune {message_index} {mode}"));
     }
     fn llm_retry(&mut self, _turn: u64, _step: u64, record: &RetryRecord) {
         self.events.push(format!("llm/retry {}", record.retry));
@@ -683,7 +684,13 @@ fn the_summary_request_is_the_previous_request_prefix_plus_the_instruction() {
         events: events.clone(),
         requests: Vec::new(),
     };
-    let mut tools = EchoTools { calls: Vec::new(), filler: VecDeque::new() };
+    // The results stay under the mask threshold (600 characters), so the
+    // pre-call plan is empty and the summary request keeps its cached
+    // prefix: the masking tests below carry the mask scenarios.
+    let mut tools = EchoTools {
+        calls: Vec::new(),
+        filler: VecDeque::from(vec![500; 8]),
+    };
     let mut log = CountingLog { events: Vec::new() };
     let mut compactor = Compactor::new(3, 12_000);
     let mut summarizer = ScriptSummarizer {
@@ -780,7 +787,13 @@ fn the_summary_request_keeps_the_session_effort_so_it_stays_a_prefix() {
         events: events.clone(),
         requests: Vec::new(),
     };
-    let mut tools = EchoTools { calls: Vec::new(), filler: VecDeque::new() };
+    // The results stay under the mask threshold (600 characters), so the
+    // pre-call plan is empty and the summary request stays a prefix of the
+    // session's last one: the masking tests below carry the mask scenarios.
+    let mut tools = EchoTools {
+        calls: Vec::new(),
+        filler: VecDeque::from(vec![500; 8]),
+    };
     let mut log = CountingLog { events: Vec::new() };
     let mut compactor = Compactor::new(3, 12_000);
     let mut summarizer = ScriptSummarizer {
@@ -984,8 +997,11 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
 
     // Phase B: the prompt is 80k and the groups are uneven, so the check
     // after the small group still fits the window (the loop continues
-    // without compacting) while the check after the big one does not. Every
-    // summary is empty: the loop retries, then stops with a clear error.
+    // without compacting) while the check after the big one does not. The
+    // small group's result sits under the mask threshold, so the model-free
+    // pass leaves it alone and the window path is the only one in play.
+    // Every summary is empty: the loop retries, then stops with a clear
+    // error.
     {
         let events = Events::new();
         let mut conversation = opened_conversation();
@@ -996,7 +1012,7 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
         };
         let mut tools = EchoTools {
             calls: Vec::new(),
-            filler: VecDeque::from([1500, 8000]),
+            filler: VecDeque::from([500, 8000]),
         };
         let mut log = CountingLog { events: Vec::new() };
         let mut compactor = Compactor::new(3, 12_000);
@@ -1657,14 +1673,17 @@ fn two_compactions_keep_every_user_message_exactly_once() {
 // Piece 9c: pruning long tool results before summarizing. The pre-call check
 // prices the model-free prune plan first: when the pruned conversation alone
 // lands at or below 90% of the trigger the plan lands and no summary is
-// asked for; when pruning alone is not enough the summary runs; when the
-// summary fails the plan lands after the failure and the run is re-estimated.
+// asked for; otherwise the plan lands anyway and the summary runs on what
+// remains.
 // ---------------------------------------------------------------------------
 
 /// The marker as it lands in a request: the conversation text is JSON and
 /// the marker's newlines are escaped there, so tests search the bracketed
 /// core.
 const PRUNE_MARK: &str = "[... tool result middle pruned ...]";
+/// The mask marker's bracketed core, as [`PRUNE_MARK`] is the prune's.
+const MASK_MARK: &str =
+    "[... output masked to save context; run the command again or read the file if you need it]";
 
 /// The piece 9c scenario: the opening, two tool-call/result groups with big
 /// results, and the user message closing the priced request; the basis
@@ -1725,6 +1744,91 @@ fn prune_scenario(
     let pruned_bytes = scratch.request().len() - before_pruned;
     let ratio = 3000.0 / bytes as f64;
     let savings = (r1_bytes - pruned_bytes) as f64 * ratio;
+
+    // The estimate of the next call, from a provisional compactor with the
+    // same basis, before the trigger is chosen.
+    let provisional = {
+        let mut c = Compactor::new(3, 1);
+        c.on_response(bytes, messages_end, &usage(3000, 5));
+        c
+    };
+    let estimate = provisional
+        .estimate(&conversation)
+        .expect("the basis prices the estimate");
+    let compact_at = pick(estimate, savings) as u64;
+    let mut compactor = Compactor::new(3, compact_at);
+    compactor.on_response(bytes, messages_end, &usage(3000, 5));
+    (conversation, compactor, estimate, savings)
+}
+
+// ---------------------------------------------------------------------------
+// The mask follow-up (arXiv 2508.21433 — observation masking matches LLM
+// summarization at about half the cost): the same pre-call pass also masks
+// the tool results between the opening and the tail that are over
+// MASK_THRESHOLD_CHARS characters but not over the prune threshold — the
+// first MASK_HEAD_CHARS of each, then MASK_MARKER. The plan is priced like
+// the prune's: when it alone lands the estimate at or below 90% of the
+// trigger no summary is asked for; otherwise it lands anyway and the summary
+// runs on what remains.
+// ---------------------------------------------------------------------------
+
+/// The mask scenario: the same shape as [`prune_scenario`], but the savings
+/// price the mask replacement ([`mask_text`] at [`MASK_HEAD_CHARS`]) instead
+/// of the prune's, and `big_chars` must sit between the two thresholds for
+/// the plan to mask rather than prune.
+fn mask_scenario(
+    pick: impl Fn(f64, f64) -> f64,
+    big_chars: usize,
+) -> (Conversation, Compactor, f64, f64) {
+    let mut conversation = opened_conversation();
+    conversation.push(&Message::Assistant {
+        content: Some("working on 1".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call-1".to_string(),
+            name: "read".to_string(),
+            arguments: "{}".to_string(),
+        }],
+    });
+    let before_r1 = conversation.request().len();
+    conversation.push(&Message::ToolResult {
+        content: "x".repeat(big_chars),
+        tool_call_id: "call-1".to_string(),
+    });
+    let r1_bytes = conversation.request().len() - before_r1;
+    conversation.push(&Message::Assistant {
+        content: Some("working on 2".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call-2".to_string(),
+            name: "read".to_string(),
+            arguments: "{}".to_string(),
+        }],
+    });
+    conversation.push(&Message::ToolResult {
+        content: "y".repeat(big_chars),
+        tool_call_id: "call-2".to_string(),
+    });
+    conversation.push(&Message::User("both read".to_string()));
+
+    // Price the request the way the loop does after the response.
+    let bytes = conversation.request().len();
+    let messages_end = conversation.messages_end();
+    conversation.push(&Message::User("next".to_string()));
+
+    // The savings the first big result alone would give under the mask: its
+    // message bytes minus the masked message's bytes, at the request's
+    // tokens-per-byte ratio — the same price `prune_savings` computes.
+    let masked = Message::ToolResult {
+        content: mask_text(&"x".repeat(big_chars), MASK_HEAD_CHARS),
+        tool_call_id: "call-1".to_string(),
+    };
+    let mut scratch = opened_conversation();
+    let before_masked = scratch.request().len();
+    scratch.push(&masked);
+    let masked_bytes = scratch.request().len() - before_masked;
+    let ratio = 3000.0 / bytes as f64;
+    let savings = (r1_bytes - masked_bytes) as f64 * ratio;
 
     // The estimate of the next call, from a provisional compactor with the
     // same basis, before the trigger is chosen.
@@ -1841,7 +1945,8 @@ fn prune_alone_lands_under_ninety_percent_without_a_summary() {
 }
 
 /// Pruning alone is not enough — the trigger stays above the pruned
-/// estimate, so the summary runs and the plan never lands.
+/// estimate — so the plan lands anyway and the summary runs on what remains:
+/// the summary request carries the pruned result, not the whole one.
 #[test]
 fn prune_not_enough_falls_through_to_the_summary() {
     let (mut conversation, mut compactor, estimate, savings) =
@@ -1864,8 +1969,13 @@ fn prune_not_enough_falls_through_to_the_summary() {
         .expect("the summary lands the trigger");
     assert_eq!(
         log.count("compaction/prune"),
-        0,
-        "the plan never landed: {:?}",
+        1,
+        "the plan landed before the summary: {:?}",
+        log.events
+    );
+    assert!(
+        log.events.iter().any(|e| e.ends_with(" trim")),
+        "the event says the mode is trim: {:?}",
         log.events
     );
     assert_eq!(summarizer.requests.len(), 1, "one summary call");
@@ -1880,19 +1990,16 @@ fn prune_not_enough_falls_through_to_the_summary() {
         !request.contains(PRUNE_MARK),
         "the range was replaced by the checkpoint, not pruned"
     );
-    // The summary request carries the conversation's exact bytes up to the
-    // end of the range: nothing was pruned or spliced before the summary, so
-    // the first result sits in it whole and the request keeps its cached
-    // prefix — the summary request is the previous request's bytes plus the
-    // instruction.
+    // The summary ran on what remains: the pruned result's head, marker and
+    // tail, not the whole 43,000 characters.
     let summary_request = &summarizer.requests[0];
     assert!(
-        summary_request.contains(&"x".repeat(43_000)),
-        "the summary saw the first result whole: nothing was pruned before it"
+        summary_request.contains(PRUNE_MARK),
+        "the summary saw the pruned result"
     );
     assert!(
-        !summary_request.contains(PRUNE_MARK),
-        "the summary request carries no prune marker"
+        !summary_request.contains(&"x".repeat(43_000)),
+        "the summary did not see the whole result"
     );
 }
 
@@ -1940,14 +2047,17 @@ fn a_failed_summary_lands_the_plan_after_the_failure() {
     );
 }
 
-/// The threshold is exclusive: 8192 characters stay whole — the plan skips
-/// the result and the summary runs — while 8193 characters prune alone.
+/// The thresholds separate the rewrites: a result over
+/// [`PRUNE_THRESHOLD_CHARS`] characters is pruned, one over
+/// [`MASK_THRESHOLD_CHARS`] is masked — 8192 characters (at the prune
+/// threshold, over the mask threshold) mask, while 8193 characters prune.
 #[test]
 fn the_prune_threshold_separates_8192_from_8193_characters() {
-    // At the threshold: the result stays whole, the plan is empty and the
-    // summary runs.
+    // At the threshold: under the prune threshold and over the mask
+    // threshold, so the result is masked — and the mask alone lands under
+    // 90% of the trigger, with no summary.
     let (mut conversation, mut compactor, _estimate, _savings) =
-        prune_scenario(|est, _sav| est - 100.0, PRUNE_THRESHOLD_CHARS);
+        mask_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, PRUNE_THRESHOLD_CHARS);
     let events = Events::new();
     let mut summarizer = ScriptSummarizer {
         script: VecDeque::from([summary_turn("the summary")]),
@@ -1959,17 +2069,34 @@ fn the_prune_threshold_separates_8192_from_8193_characters() {
     };
     compactor
         .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
-        .expect("the summary lands the trigger");
+        .expect("the mask lands under 90% of the trigger");
     assert_eq!(
         log.count("compaction/prune"),
-        0,
-        "8192 characters stay unpruned: {:?}",
+        1,
+        "8192 characters mask, they are not pruned: {:?}",
         log.events
     );
-    assert_eq!(summarizer.requests.len(), 1);
     assert!(
-        conversation.request().contains(CHECKPOINT_PREAMBLE),
-        "the checkpoint was spliced"
+        log.events.iter().any(|e| e.ends_with(" mask")),
+        "the event says the mode is mask: {:?}",
+        log.events
+    );
+    assert!(
+        summarizer.requests.is_empty(),
+        "the summary was not asked for"
+    );
+    let request = conversation.request();
+    assert!(
+        request.contains(MASK_MARK),
+        "the masked result carries the marker"
+    );
+    assert!(
+        !request.contains(PRUNE_MARKER),
+        "8192 characters were not pruned"
+    );
+    assert!(
+        !request.contains(CHECKPOINT_PREAMBLE),
+        "no checkpoint was spliced"
     );
 
     // One over: the plan prunes it alone.
@@ -2096,6 +2223,229 @@ fn a_pruned_result_is_never_pruned_again() {
     let request = conversation.request();
     assert_eq!(
         request.matches(PRUNE_MARK).count(),
+        1,
+        "the marker survived exactly once"
+    );
+    assert!(
+        !request.contains(CHECKPOINT_PREAMBLE),
+        "the failed summary spliced nothing"
+    );
+}
+
+/// The masked conversation alone lands under 90% of the trigger: the mask
+/// lands, no summary is asked for, and the tail's result survives whole. The
+/// opening and the tail are byte-identical; only the masked result's region
+/// differs.
+#[test]
+fn masking_alone_lands_under_ninety_percent_without_a_summary() {
+    let (mut conversation, mut compactor, estimate, savings) =
+        mask_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 8000);
+    assert!(
+        estimate > (estimate - savings) / 0.9,
+        "the mask window must be non-empty (estimate {estimate}, savings {savings})"
+    );
+    let events = Events::new();
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::new(),
+        events,
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog {
+        events: Vec::new(),
+    };
+    let before = conversation.request().to_string();
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
+        .expect("the masked conversation lands under 90% of the trigger");
+    assert_eq!(
+        log.count("compaction/prune"),
+        1,
+        "one result masked: {:?}",
+        log.events
+    );
+    assert!(
+        log.events.iter().any(|e| e.ends_with(" mask")),
+        "the event says the mode is mask: {:?}",
+        log.events
+    );
+    assert_eq!(
+        log.count("compaction/start"),
+        0,
+        "no compaction transaction ran: {:?}",
+        log.events
+    );
+    assert!(
+        summarizer.requests.is_empty(),
+        "the summary was not asked for"
+    );
+    let request = conversation.request();
+    assert!(
+        request.contains(MASK_MARK),
+        "the masked result carries the marker"
+    );
+    assert!(
+        request.contains(&"x".repeat(MASK_HEAD_CHARS)),
+        "the masked head survived"
+    );
+    assert!(
+        !request.contains(&"x".repeat(8000)),
+        "the masked tail is gone"
+    );
+    assert!(
+        request.contains(&"y".repeat(8000)),
+        "the tail's result survived whole"
+    );
+    assert!(
+        !request.contains(PRUNE_MARKER),
+        "under the prune threshold: nothing was pruned"
+    );
+    assert!(
+        !request.contains(CHECKPOINT_PREAMBLE),
+        "no checkpoint was spliced"
+    );
+    // The opening is byte-identical: the same head plus the three opening
+    // messages start every request, masked or not.
+    let opening = opening_prefix();
+    assert!(
+        request.starts_with(&opening),
+        "the opening survived byte-identical"
+    );
+    // The tail is byte-identical: from the second assistant message's text
+    // on, the request carries the same bytes as before the mask — only the
+    // masked result's region differs.
+    let a2 = before
+        .find("working on 2")
+        .expect("A2 in the request before the mask");
+    assert!(
+        request.ends_with(&before[a2..]),
+        "the tail survived byte-identical"
+    );
+    // The masked result keeps its tool_call_id: the request's JSON carries
+    // "call-1" on the message that holds the marker.
+    let value: Value = serde_json::from_str(request).expect("the request is valid JSON");
+    let messages = value["messages"]
+        .as_array()
+        .expect("the request carries a messages array");
+    let masked = messages
+        .iter()
+        .find(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains(MASK_MARKER))
+        })
+        .expect("the masked result is in the request");
+    assert_eq!(
+        masked["tool_call_id"],
+        json!("call-1"),
+        "the masked result kept its tool_call_id"
+    );
+}
+
+/// Masking alone is not enough — the trigger stays above the masked
+/// estimate — so the plan lands anyway and the summary runs on what remains:
+/// the summary request carries the masked result's head and marker, not the
+/// whole result.
+#[test]
+fn masking_not_enough_lands_the_plan_and_summarizes_what_remains() {
+    let (mut conversation, mut compactor, estimate, savings) =
+        mask_scenario(|est, sav| (est - sav) / 0.9 - 300.0, 8000);
+    assert!(
+        estimate - savings > 0.9 * ((estimate - savings) / 0.9 - 300.0),
+        "masking alone must not land the trigger (estimate {estimate}, savings {savings})"
+    );
+    let events = Events::new();
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::from([summary_turn("the summary")]),
+        events,
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog {
+        events: Vec::new(),
+    };
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
+        .expect("the summary lands the trigger");
+    assert_eq!(
+        log.count("compaction/prune"),
+        1,
+        "the mask landed before the summary: {:?}",
+        log.events
+    );
+    assert!(
+        log.events.iter().any(|e| e.ends_with(" mask")),
+        "the event says the mode is mask: {:?}",
+        log.events
+    );
+    assert_eq!(summarizer.requests.len(), 1, "one summary call");
+    assert_eq!(log.count("compaction/start"), 1);
+    assert_eq!(log.count("compaction/end"), 1);
+    // The summary ran on what remains: the masked result's head and marker,
+    // not the whole 8000 characters.
+    let summary_request = &summarizer.requests[0];
+    assert!(
+        summary_request.contains(MASK_MARK),
+        "the summary saw the masked result"
+    );
+    assert!(
+        !summary_request.contains(&"x".repeat(8000)),
+        "the summary did not see the whole result"
+    );
+    let request = conversation.request();
+    assert!(
+        request.contains(CHECKPOINT_PREAMBLE),
+        "the checkpoint was spliced"
+    );
+}
+
+/// A masked result is never masked again: its masked text carries the mask
+/// marker and stays under the threshold, so the next call's plan skips it —
+/// and when that call's summary fails, the (empty) plan lands nothing.
+#[test]
+fn a_masked_result_is_never_masked_again() {
+    let (mut conversation, mut compactor, _estimate, _savings) =
+        mask_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 8000);
+    // An empty script: if the second call's plan were not empty, the failed
+    // summary would land it and log a second mask.
+    let events = Events::new();
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::new(),
+        events,
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog {
+        events: Vec::new(),
+    };
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
+        .expect("the first call masks alone");
+    assert_eq!(log.count("compaction/prune"), 1);
+    assert!(
+        summarizer.requests.is_empty(),
+        "the first call asked for no summary"
+    );
+
+    // Price the masked conversation again and push the next message.
+    let bytes = conversation.request().len();
+    let messages_end = conversation.messages_end();
+    compactor.on_response(bytes, messages_end, &usage(3000, 5));
+    conversation.push(&Message::User("again".to_string()));
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 2, None)
+        .expect("the masked conversation fits the window");
+    assert_eq!(
+        log.count("compaction/prune"),
+        1,
+        "the masked result was not re-masked: {:?}",
+        log.events
+    );
+    assert_eq!(
+        summarizer.requests.len(),
+        1 + COMPACTION_RETRIES as usize,
+        "the second call ran the summary — the plan was empty"
+    );
+    let request = conversation.request();
+    assert_eq!(
+        request.matches(MASK_MARK).count(),
         1,
         "the marker survived exactly once"
     );

@@ -40,19 +40,24 @@
 //! `userMessagesBlock` field (absent when the block is empty) so a resumed
 //! session rebuilds its checkpoints byte-identically.
 //!
-//! Piece 9c — deterministic tool-result pruning: before a compaction is
+//! Piece 9c — deterministic tool-result rewriting: before a compaction is
 //! paid for with a summary call, the old tool results between the opening
-//! messages and the retained tail are pruned in place — the first
-//! [`PRUNE_HEAD_CHARS`] characters and the last [`PRUNE_TAIL_CHARS`] of every
-//! result over [`PRUNE_THRESHOLD_CHARS`] survive, with [`PRUNE_MARKER`]
-//! between (dsh's `compaction-tool-result-pruner` defaults). When the pruned
-//! conversation alone lands at or below 90% of the trigger, no summary is
-//! asked for; when the summary fails, the plan lands after the failure and
-//! the run is re-estimated before deciding. Each pruned message is logged as
-//! one `compaction/prune` event carrying its message index and the character
+//! messages and the retained tail are rewritten in place, cheapest first —
+//! every result over [`PRUNE_THRESHOLD_CHARS`] characters is pruned (the
+//! first [`PRUNE_HEAD_CHARS`] characters and the last [`PRUNE_TAIL_CHARS`]
+//! survive, with [`PRUNE_MARKER`] between; dsh's
+//! `compaction-tool-result-pruner` defaults), and every result over
+//! [`MASK_THRESHOLD_CHARS`] characters the prune leaves is masked (the first
+//! [`MASK_HEAD_CHARS`] characters survive, with [`MASK_MARKER`] between;
+//! observation masking, arXiv 2508.21433 — masking old tool outputs matches
+//! LLM summarization at about half the cost). When the rewrite alone lands
+//! the estimate at or below 90% of the trigger, no summary is asked for;
+//! otherwise the rewrite applies anyway and the summary runs on what
+//! remains. Each rewritten message is logged as one `compaction/prune` event
+//! carrying its message index, the mode (`trim` or `mask`) and the character
 //! budgets; the log keeps the full original tool/result (dsh replaces the
 //! event, dsh-rs does not — a fourth divergence, documented), so a resumed
-//! session rebuilds the pruned message byte-identically.
+//! session rebuilds the rewritten message byte-identically.
 
 use dsh_llm::{Block, Turn};
 use serde_json::Value;
@@ -91,6 +96,17 @@ pub const PRUNE_THRESHOLD_CHARS: usize = 8_192;
 pub const PRUNE_HEAD_CHARS: usize = 4_096;
 pub const PRUNE_TAIL_CHARS: usize = 1_024;
 pub const PRUNE_MARKER: &str = "\n\n[... tool result middle pruned ...]\n\n";
+/// Piece 9c — observation masking (arXiv 2508.21433: masking old tool
+/// outputs matches LLM summarization at about half the cost): a tool result
+/// over [`MASK_THRESHOLD_CHARS`] characters that the prune leaves under its
+/// threshold is masked before a summary is paid for — its first
+/// [`MASK_HEAD_CHARS`] characters survive, with [`MASK_MARKER`] between. The
+/// masked message stays under the threshold, so a masked result is never
+/// masked twice.
+pub const MASK_THRESHOLD_CHARS: usize = 600;
+pub const MASK_HEAD_CHARS: usize = 300;
+pub const MASK_MARKER: &str =
+    "\n[... output masked to save context; run the command again or read the file if you need it]";
 
 /// dsh's summarization directive, exactly as
 /// packages/compaction/compaction-basic/src/summarizer.ts builds it: the
@@ -238,6 +254,20 @@ pub fn prune_text(text: &str, head: usize, tail: usize) -> String {
     out
 }
 
+/// Masks one tool result's text (piece 9c, observation masking): the first
+/// `head` characters, then [`MASK_MARKER`]. The cut lands on Unicode
+/// character boundaries, never bytes, so multibyte text survives intact. The
+/// live mask and the resume rebuild call this one function, so a resumed
+/// session's request is byte-identical to the live one.
+pub fn mask_text(text: &str, head: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let head_end = head.min(chars.len());
+    let mut out = String::with_capacity(head_end + MASK_MARKER.len());
+    out.extend(chars[..head_end].iter());
+    out.push_str(MASK_MARKER);
+    out
+}
+
 /// The summarization side of the loop: one checkpoint call per request,
 /// through the same channel the main model calls use.
 pub trait Summarizer {
@@ -269,14 +299,35 @@ struct Range {
     tokens: u64,
 }
 
-/// One tool result the prune plan would rewrite (piece 9c): its message
+/// How the rewrite plan rewrites one tool result (piece 9c): the prune keeps
+/// the head and tail over the prune threshold, the mask keeps the head alone
+/// over the mask threshold. The mode rides the `compaction/prune` event so a
+/// resumed session rebuilds the message with the same function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PruneMode {
+    Trim,
+    Mask,
+}
+
+impl PruneMode {
+    /// The mode's name on the `compaction/prune` event.
+    fn as_str(self) -> &'static str {
+        match self {
+            PruneMode::Trim => "trim",
+            PruneMode::Mask => "mask",
+        }
+    }
+}
+
+/// One tool result the rewrite plan would rewrite (piece 9c): its message
 /// index (after the developer one, as `compaction/summary`'s range carries),
-/// its byte span in the conversation text, and the pruned replacement
-/// content with the call id it keeps.
+/// its byte span in the conversation text, the mode that rewrites it, and
+/// the replacement content with the call id it keeps.
 struct PruneItem {
     index: usize,
     start: usize,
     end: usize,
+    mode: PruneMode,
     new_content: String,
     tool_call_id: String,
 }
@@ -346,12 +397,12 @@ impl Compactor {
     }
 
     /// The pre-call check (requirement 5): compact when the estimate crosses
-    /// the trigger. Piece 9c: the model-free prune pass prices out first —
-    /// when the pruned conversation alone lands at or below 90% of the
-    /// trigger, no summary is asked for; when the summary fails, the plan
-    /// lands after the failure and the run is re-estimated before deciding.
-    /// Returns `Err` when the loop must stop — the next request cannot fit
-    /// the window and nothing could shrink it.
+    /// the trigger. Piece 9c: the model-free rewrite pass (trim, then mask)
+    /// prices out first — when it alone lands the estimate at or below 90%
+    /// of the trigger, the plan applies and no summary is asked for;
+    /// otherwise the plan applies anyway and the summary runs on what
+    /// remains. Returns `Err` when the loop must stop — the next request
+    /// cannot fit the window and nothing could shrink it.
     ///
     /// `user_ledger` is the session's ledger of user-typed messages
     /// (piece 9b): `Some` to write the checkpoint's verbatim block, `None`
@@ -371,14 +422,18 @@ impl Compactor {
         if estimate <= self.compact_at as f64 {
             return Ok(());
         }
-        // Piece 9c: the model-free pass prices out first. The plan lands
-        // nothing yet, so when pruning alone is not enough the summary
-        // request keeps its cached prefix.
-        let plan = self.prune_plan(conversation);
+        // Piece 9c: the model-free pass prices out first — trim the results
+        // over the prune threshold, mask the rest over the mask threshold.
+        // When the rewrite alone lands the estimate at or below 90% of the
+        // trigger, it applies and no summary is asked for; otherwise it
+        // applies anyway and the summary runs on what remains.
+        let plan = self.rewrite_plan(conversation);
         let savings = self.prune_savings(&plan);
-        if !plan.is_empty() && estimate - savings <= 0.9 * self.compact_at as f64 {
+        if !plan.is_empty() {
             self.apply_prune_plan(conversation, log, &plan, estimate);
-            return Ok(());
+            if estimate - savings <= 0.9 * self.compact_at as f64 {
+                return Ok(());
+            }
         }
         match self.compact(conversation, summarizer, log, turn, user_ledger) {
             CompactOutcome::Done => {
@@ -402,15 +457,11 @@ impl Compactor {
                 }
             }
             CompactOutcome::Failed(rejection) => {
-                // Piece 9c: the summary failed. The plan is still untouched:
-                // land it now, price the conversation again, and only then
-                // decide between continuing and the window error.
-                let after = if plan.is_empty() {
-                    estimate
-                } else {
-                    self.apply_prune_plan(conversation, log, &plan, estimate);
-                    self.estimate(conversation).unwrap_or(estimate)
-                };
+                // Piece 9c: the summary failed. The plan already landed
+                // before the summary call, so the conversation is priced
+                // again as it stands and only then decided between
+                // continuing and the window error.
+                let after = self.estimate(conversation).unwrap_or(estimate);
                 if after > CONTEXT_WINDOW as f64 {
                     Err(format!(
                         "the next request is estimated at {:.0} tokens, above the context window of {CONTEXT_WINDOW}, and compaction could not shrink it ({rejection})",
@@ -441,13 +492,19 @@ impl Compactor {
         )
     }
 
-    /// The prune plan (piece 9c): the tool results after the opening messages
-    /// and before the recent tail ([`Compactor::tail_start`] — the same 17%
-    /// of the trigger, tool pairs kept together) whose content is longer than
-    /// [`PRUNE_THRESHOLD_CHARS`] characters, each with its pruned
-    /// replacement. Nothing lands here: the plan prices out before the caller
-    /// decides between pruning and summarizing.
-    fn prune_plan(&self, conversation: &mut Conversation) -> Vec<PruneItem> {
+    /// The rewrite plan (piece 9c): the tool results after the opening
+    /// messages and before the recent tail ([`Compactor::tail_start`] — the
+    /// same 17% of the trigger, tool pairs kept together; the compaction
+    /// range shares that function, so a rewritten result never sits in the
+    /// retained tail) whose content is longer than [`MASK_THRESHOLD_CHARS`]
+    /// characters, each with its replacement: over
+    /// [`PRUNE_THRESHOLD_CHARS`] characters the result is trimmed
+    /// ([`PruneMode::Trim`]), the rest is masked
+    /// ([`PruneMode::Mask`], observation masking). A result that already
+    /// carries a prune or mask marker is never rewritten again. Nothing lands
+    /// here: the plan prices out before the caller decides between applying
+    /// it alone and summarizing what remains.
+    fn rewrite_plan(&self, conversation: &mut Conversation) -> Vec<PruneItem> {
         let Some(tail_start) = self.tail_start(conversation) else {
             return Vec::new();
         };
@@ -474,14 +531,25 @@ impl Compactor {
             ) else {
                 continue;
             };
-            if char_count(content) <= PRUNE_THRESHOLD_CHARS {
+            // A result that already carries a prune or mask marker was
+            // rewritten once; never rewrite it again.
+            if content.contains(PRUNE_MARKER) || content.contains(MASK_MARKER) {
                 continue;
             }
+            let chars = char_count(content);
+            let (mode, new_content) = if chars > PRUNE_THRESHOLD_CHARS {
+                (PruneMode::Trim, prune_text(content, PRUNE_HEAD_CHARS, PRUNE_TAIL_CHARS))
+            } else if chars > MASK_THRESHOLD_CHARS {
+                (PruneMode::Mask, mask_text(content, MASK_HEAD_CHARS))
+            } else {
+                continue;
+            };
             plan.push(PruneItem {
                 index,
                 start: span.start,
                 end: span.end,
-                new_content: prune_text(content, PRUNE_HEAD_CHARS, PRUNE_TAIL_CHARS),
+                mode,
+                new_content,
                 tool_call_id: tool_call_id.to_string(),
             });
         }
@@ -507,12 +575,14 @@ impl Compactor {
         (old_bytes as f64 - new_bytes as f64) * ratio
     }
 
-    /// Applies the plan (piece 9c): splices each pruned tool result in place
-    /// — from the last message to the first, so the earlier messages' offsets
-    /// stay valid — and logs one `compaction/prune` event per message. The
+    /// Applies the plan (piece 9c): splices each rewritten tool result in
+    /// place — from the last message to the first, so the earlier messages'
+    /// offsets stay valid — and logs one `compaction/prune` event per message
+    /// carrying the mode (`trim` or `mask`) and the character budgets. The
     /// log keeps the full original tool/result: dsh replaces the event,
     /// dsh-rs rewrites the message in place, and a resumed session rebuilds
-    /// the pruned content from the event's budgets (a documented divergence).
+    /// the rewritten content from the event's mode and budgets (a documented
+    /// divergence).
     fn apply_prune_plan(
         &self,
         conversation: &mut Conversation,
@@ -533,16 +603,21 @@ impl Compactor {
             };
             conversation.splice(item.start, item.end, &message);
             let tokens = ((item.end - item.start) as f64 * ratio).round().max(0.0) as u64;
+            let (head_chars, tail_chars) = match item.mode {
+                PruneMode::Trim => (PRUNE_HEAD_CHARS as u64, PRUNE_TAIL_CHARS as u64),
+                PruneMode::Mask => (MASK_HEAD_CHARS as u64, 0),
+            };
             log.compaction_prune(
                 item.index as u64,
                 tokens,
-                PRUNE_HEAD_CHARS as u64,
-                PRUNE_TAIL_CHARS as u64,
+                head_chars,
+                tail_chars,
+                item.mode.as_str(),
             );
         }
         let estimate_after = self.estimate(conversation).unwrap_or(estimate_before);
         eprintln!(
-            "compaction/prune: pruned {} tool result(s); estimate {:.0} -> {:.0} tokens",
+            "compaction/prune: rewrote {} tool result(s); estimate {:.0} -> {:.0} tokens",
             plan.len(),
             estimate_before,
             estimate_after
