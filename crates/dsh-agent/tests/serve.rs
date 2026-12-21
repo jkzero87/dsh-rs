@@ -186,6 +186,15 @@ fn text_turn(text: &str) -> Turn {
     }
 }
 
+/// A reply cut by the token limit: text only, `stop_reason` "length".
+fn cut_turn(text: &str) -> Turn {
+    Turn {
+        content: vec![Block::Text(text.to_string())],
+        stop_reason: "length".to_string(),
+        usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+    }
+}
+
 /// A turn that calls `write` with the escalation arguments: the judge
 /// defers the ask because the target is outside $HOME.
 fn write_escalation_turn(target: &Path, content: &str) -> Turn {
@@ -1100,12 +1109,15 @@ fn a_cut_reply_stays_in_the_conversation_like_dsh_does_it() {
     wait(&server, 5, "s1");
     collect_until_idle(&server, "s1");
 
-    // A reply cut by the token limit ends the turn without running its tool
-    // calls, but dsh appends it to the session before the max-tokens return
-    // (agent.ts): the next request carries its text like any reply.
+    // A reply cut by the token limit ends its step without running its tool
+    // calls, and the turn goes on by itself: the agent adds one automatic
+    // continue and the next scripted reply completes the turn. dsh appends
+    // the cut reply to the session before the max-tokens check (agent.ts),
+    // so the second prompt's request carries the cut reply, the automatic
+    // continue and the completed answer, in order.
     let requests = server.request_log();
-    assert_eq!(requests.len(), 2, "one request per prompt");
-    let body: Value = serde_json::from_str(&requests[1]).expect("the request JSON");
+    assert_eq!(requests.len(), 3, "two for the first prompt, one for the second");
+    let body: Value = serde_json::from_str(&requests[2]).expect("the request JSON");
     let messages = body["messages"].as_array().expect("the messages array");
     let roles: Vec<&str> = messages
         .iter()
@@ -1113,13 +1125,223 @@ fn a_cut_reply_stays_in_the_conversation_like_dsh_does_it() {
         .collect();
     assert_eq!(
         roles,
-        ["developer", "user", "user", "user", "assistant", "user"],
-        "the cut reply sits between the two prompts"
+        [
+            "developer",
+            "user",
+            "user",
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "user"
+        ],
+        "the cut reply, the automatic continue and the answer sit between the two prompts"
     );
     assert_eq!(messages[4]["content"], json!("cut here"));
+    assert_eq!(messages[5]["role"], json!("user"));
+    assert!(
+        messages[5]["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("take the next action now")),
+        "the automatic continue carries the cut's instruction"
+    );
+    assert_eq!(messages[6]["content"], json!("second answer"));
 
     server.close_stdin();
     server.join();
+}
+
+/// The model of the auto-continue interrupt test: the first call returns a
+/// cut reply; the second — the automatic continue's call — announces itself
+/// on the gate and holds until the test releases it, which it does only
+/// after `session/interrupt` has landed. The model holds the worker's stop
+/// flag so the test can prove the turn ends as interrupted even though the
+/// call it was waiting on completed.
+struct CutHoldModel {
+    calls: usize,
+    requests: Arc<Mutex<Vec<String>>>,
+    gate: Arc<Gate>,
+}
+
+impl Model for CutHoldModel {
+    fn turn(&mut self, request: &str) -> Result<Turn, String> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(request.to_string());
+        self.calls += 1;
+        if self.calls == 1 {
+            return Ok(Turn {
+                content: vec![Block::Text("cut here".to_string())],
+                stop_reason: "length".to_string(),
+                usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+            });
+        }
+        // The continued call: announce it, then hold. The bounded wait keeps
+        // a failed test from hanging the suite, like [`GatedScriptModel`].
+        let _ = self.gate.entry_tx.send(request.to_string());
+        let guard = self.gate.go_rx.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = guard.recv_timeout(Duration::from_secs(25));
+        Ok(text_turn("continued"))
+    }
+}
+
+/// (d) Stop during the continued request: the turn ends as interrupted and
+/// the loop goes on no further — no third request, no second continue.
+#[test]
+fn a_stop_during_the_continued_request_ends_the_turn_interrupted() {
+    let dir = workspace("serve-cut-interrupt");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let (gate, entry_rx, go_tx) = make_gate(&[]);
+    let factory_requests = Arc::clone(&requests);
+    let factory_gate = Arc::clone(&gate);
+    let mut server = spawn_with_factory(
+        "http://127.0.0.1:8094/v1".to_string(),
+        Arc::new(move || {
+            Box::new(CutHoldModel {
+                calls: 0,
+                requests: Arc::clone(&factory_requests),
+                gate: Arc::clone(&factory_gate),
+            }) as Box<dyn Model>
+        }),
+        Arc::clone(&requests),
+        Arc::clone(&interrupted),
+        dir.join("sessions"),
+        dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        dsh_agent::live::default_retry_delays(),
+    );
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 2, "s1", "one");
+    // The cut reply landed and the turn went on by itself: the continued
+    // call is in flight and holding.
+    let _entry = recv_entry(&entry_rx);
+
+    // Stop during the continued request; the answer goes out right away.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "session/interrupt",
+        "params": {"sessionId": "s1"},
+    }));
+    // Collect every frame up to the interrupt's answer: the events of the
+    // cut reply and the automatic continue it logged land here too.
+    let mut frames = Vec::new();
+    loop {
+        let frame = server.recv();
+        let answered = frame.get("id") == Some(&json!(3));
+        frames.push(frame);
+        if answered {
+            break;
+        }
+    }
+    let answer = frames.last().cloned().expect("the interrupt answer");
+    assert_eq!(answer["result"], json!({}), "the interrupt answers {{}}: {answer}");
+
+    // Release the held call: it completes, and the loop's stop check ends
+    // the turn as interrupted instead of going on.
+    go_tx.send(()).expect("the release");
+    frames.extend(collect_until_idle(&server, "s1"));
+
+    let turn_ends: Vec<Value> = frames
+        .iter()
+        .filter(|f| f["method"] == json!("session.event"))
+        .filter(|f| f["params"]["event"]["type"] == json!("turn/end"))
+        .map(|f| f["params"]["event"]["data"].clone())
+        .collect();
+    assert_eq!(turn_ends.len(), 1, "the turn ends exactly once: {turn_ends:?}");
+    assert_eq!(
+        turn_ends[0]["reason"]["kind"], json!("aborted"),
+        "the turn ends as interrupted"
+    );
+    // The one automatic continue of the cut reply was logged before the
+    // interrupt; no further continue follows the interrupted call.
+    let continues: Vec<Value> = frames
+        .iter()
+        .filter(|f| f["method"] == json!("session.event"))
+        .filter(|f| f["params"]["event"]["type"] == json!("user/message"))
+        .filter(|f| {
+            f["params"]["event"]["data"]["source"]["kind"] == json!("auto-continue")
+        })
+        .map(|f| f["params"]["event"]["data"].clone())
+        .collect();
+    assert_eq!(continues.len(), 1, "one automatic continue, none after the stop");
+    let req = server.request_log();
+    assert_eq!(req.len(), 2, "the cut reply and its continued call, no third: {req:#?}");
+
+    server.close_stdin();
+    server.join();
+}
+
+/// (e) A session with one automatic continue, resumed from its log: the
+/// next request is byte-identical to the live process's — the replay
+/// rebuilds the automatic continue like any user message.
+#[test]
+fn a_session_with_one_auto_continue_resumes_with_the_same_request_bytes() {
+    let dir = workspace("serve-resume-auto-continue");
+    let root_a = dir.join("sessions");
+    let root_c = dir.join("sessions-c");
+
+    // A: one prompt — the cut reply, the automatic continue, the answer —
+    // then the process ends.
+    let mut server_a =
+        spawn_server(vec![cut_turn("cut here"), text_turn("first answer")], root_a.clone());
+    initialize(&mut server_a, &dir, false);
+    prompt(&server_a, 2, "s1", "one");
+    wait(&server_a, 3, "s1");
+    collect_until_idle(&server_a, "s1");
+    let req_a = server_a.request_log();
+    assert_eq!(req_a.len(), 2, "the cut turn went on by itself: {req_a:#?}");
+    server_a.close_stdin();
+    server_a.join();
+    let id_a = only_session_id(&root_a);
+
+    // C: the reference — the same first prompt in one process, then the
+    // second prompt. Its second request is the bytes B must reproduce.
+    let mut script_c = vec![cut_turn("cut here"), text_turn("first answer")];
+    script_c.push(text_turn("second answer"));
+    let mut server_c = spawn_server(script_c, root_c.clone());
+    initialize(&mut server_c, &dir, false);
+    prompt(&server_c, 2, "s1", "one");
+    wait(&server_c, 3, "s1");
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 4, "s1", "two");
+    wait(&server_c, 5, "s1");
+    collect_until_idle(&server_c, "s1");
+    let req_c = server_c.request_log();
+    assert_eq!(req_c.len(), 3, "C sent three model requests: {req_c:#?}");
+    server_c.close_stdin();
+    server_c.join();
+
+    // B: resume A's log, then the second prompt.
+    let mut server_b = spawn_server(vec![text_turn("second answer-b")], root_a.clone());
+    initialize(&mut server_b, &dir, false);
+    let frame = resume(&server_b, 1, &id_a);
+    assert_eq!(frame["result"], json!({}), "the resume answers {{}}: {frame}");
+    prompt(&server_b, 2, &id_a, "two");
+    wait(&server_b, 3, &id_a);
+    drain_until_response(&server_b, 3);
+    let req_b = server_b.request_log();
+    assert_eq!(req_b.len(), 1, "B sent one model request: {req_b:#?}");
+    server_b.close_stdin();
+    server_b.join();
+
+    // The resumed request equals the reference's, apart from the wall clock
+    // of the opening's time-context line.
+    assert_eq!(
+        normalize_time_line(&req_b[0]),
+        normalize_time_line(&req_c[2]),
+        "the resumed request differs from the reference"
+    );
+    // The request carries the cut reply and the automatic continue the
+    // replay rebuilt from the log.
+    assert!(
+        req_b[0].contains("cut here"),
+        "the resumed request carries the cut reply"
+    );
+    assert!(
+        req_b[0].contains("take the next action now"),
+        "the resumed request carries the automatic continue"
+    );
 }
 
 // ---------------------------------------------------------------------------

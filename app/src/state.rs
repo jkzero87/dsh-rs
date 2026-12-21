@@ -195,6 +195,10 @@ pub struct ChatState {
     /// approval request id -> Approval item index, to answer a card.
     approvals: HashMap<i64, usize>,
     turn_active: bool,
+    /// Automatic continues of the current turn: replies cut by the token
+    /// limit that the agent went on from by itself. Each one shows a muted
+    /// line "(N of 2)"; a new turn restarts the count.
+    auto_continues: u32,
 
     /// Piece 10 step 7: the status bar's data. Filled in `apply_event` (and
     /// `apply_delta` for the tok/s mark), so a session opened from the
@@ -229,6 +233,7 @@ impl ChatState {
             tool_index: HashMap::new(),
             approvals: HashMap::new(),
             turn_active: false,
+            auto_continues: 0,
             context_tokens: None,
             cache_percent: None,
             step: 0,
@@ -416,6 +421,9 @@ impl ChatState {
                 // previous turn's failure flag.
                 self.step = 0;
                 self.last_turn_failed = false;
+                // A new turn restarts the count of automatic continues of
+                // cut replies.
+                self.auto_continues = 0;
             }
             "turn/end" => {
                 self.turn_active = false;
@@ -495,7 +503,25 @@ impl ChatState {
                     .and_then(|source| source.get("kind"))
                     .and_then(Value::as_str);
                 let text = join_content(data.get("content"));
-                if !text.is_empty() && kind == Some("user") {
+                if kind == Some("auto-continue") {
+                    // The agent went on by itself after a reply cut by the
+                    // token limit: one muted line with the turn's continue
+                    // count, never a user bubble.
+                    self.auto_continues += 1;
+                    self.push_item(
+                        Item {
+                            kind: ItemKind::Notice,
+                            text: format!(
+                                "Reply cut, going on by itself ({} of 2)",
+                                self.auto_continues
+                            ),
+                            tool: None,
+                            open: false,
+                            approval: None,
+                        },
+                        ch,
+                    );
+                } else if !text.is_empty() && kind == Some("user") {
                     self.push_item(
                         Item {
                             kind: ItemKind::User,
@@ -2207,5 +2233,71 @@ mod tests {
         // Below 1000 tokens the plain number, never "0K".
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1000), "1K");
+    }
+
+    /// A `user/message` of kind `auto-continue` — the agent going on by
+    /// itself after a reply cut by the token limit — shows as one muted
+    /// line per continue, numbered within the turn, never as a user bubble.
+    #[test]
+    fn an_auto_continue_shows_one_muted_line_per_cut() {
+        let mut st = ChatState::new("");
+        let cut_continue = |turn: u64| {
+            AppMsg::Event(env(
+                "user/message",
+                json!({ "turn": turn, "step": 1, "source": { "kind": "auto-continue" },
+                        "content": [ { "type": "text",
+                            "text": "Your last reply was cut by the token limit" } ] }),
+            ))
+        };
+        st.apply(AppMsg::Event(env(
+            "turn/start",
+            json!({ "turn": 1 }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "step/start",
+            json!({ "turn": 1, "step": 1 }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "user/message",
+            json!({ "turn": 1, "step": 1, "source": { "kind": "user" }, "content": [
+                { "type": "text", "text": "hi" }
+            ] }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "assistant/message",
+            json!({ "turn": 1, "step": 1, "message": { "role": "assistant", "content": [
+                { "type": "text", "text": "half a thought" }
+            ] } }),
+        )));
+        st.apply(cut_continue(1));
+        st.apply(cut_continue(1));
+        // The next turn starts a fresh count.
+        st.apply(AppMsg::Event(env(
+            "turn/start",
+            json!({ "turn": 2 }),
+        )));
+        st.apply(cut_continue(2));
+
+        let summary = summarize(&st.items);
+        assert_eq!(
+            summary,
+            vec![
+                (ItemKind::User, "hi".to_string()),
+                (ItemKind::AssistantText, "half a thought".to_string()),
+                (
+                    ItemKind::Notice,
+                    "Reply cut, going on by itself (1 of 2)".to_string()
+                ),
+                (
+                    ItemKind::Notice,
+                    "Reply cut, going on by itself (2 of 2)".to_string()
+                ),
+                (
+                    ItemKind::Notice,
+                    "Reply cut, going on by itself (1 of 2)".to_string()
+                ),
+            ],
+            "the continues show as muted lines, never as user bubbles"
+        );
     }
 }

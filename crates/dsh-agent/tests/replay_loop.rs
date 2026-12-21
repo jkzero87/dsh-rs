@@ -4,14 +4,18 @@
 
 use dsh_agent::agent_loop::{
     ApprovalRecord, Model, RetryRecord, SessionLog, Stop, ToolOutcome, Tools, TurnEnd, run,
-    run_logged,
+    run_logged, run_logged_from,
 };
 use dsh_agent::conversation::Conversation;
+use dsh_agent::session_log::{SessionWriter, WriterOptions};
+use dsh_agent::session_store::{list_sessions, replay_log};
 use dsh_agent::{Message, RequestHead, ToolCall};
 use dsh_llm::{Block, Turn, parse_stream};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -179,10 +183,17 @@ fn several_calls_in_one_turn_run_in_order() {
 
 #[test]
 fn a_reply_cut_by_the_token_limit_never_runs_its_tools() {
-    let mut model = ScriptedModel::new(vec![turn("length", vec![tool_call("cut")])]);
+    // The cut reply goes on by itself twice (two automatic continues), then
+    // the turn ends at the token limit; across all three cut replies no tool
+    // call ran.
+    let mut model = ScriptedModel::new(vec![
+        turn("length", vec![tool_call("cut")]),
+        turn("length", vec![]),
+        turn("length", vec![]),
+    ]);
     let mut tools = EchoTools::default();
     let outcome = run(&mut opened_conversation(), &mut model, &mut tools, 10).expect("loop runs");
-    assert_eq!((outcome.stop, outcome.steps), (Stop::TokenLimit, 1));
+    assert_eq!((outcome.stop, outcome.steps), (Stop::TokenLimit, 3));
     assert!(tools.0.is_empty());
 }
 
@@ -190,31 +201,37 @@ fn a_reply_cut_by_the_token_limit_never_runs_its_tools() {
 /// reasoning — in the session log and in the conversation — but never its
 /// tool calls. dsh's assembler drops tool calls that max-token truncation
 /// may have cut mid-JSON (packages/llm/llm/src/assembler.ts), so the next
-/// request never sees a call without a result.
+/// request never sees a call without a result. The cut reply goes on by
+/// itself twice (two empty cut replies end the turn at the limit), and the
+/// conversation carries the cut reply and both automatic-continue messages.
 #[test]
 fn a_cut_reply_keeps_its_text_and_drops_its_tool_calls() {
     let mut conversation = opened_conversation();
-    let mut model = ScriptedModel::new(vec![Ok(Turn {
-        content: vec![
-            Block::Reasoning("thinking about the cut".to_string()),
-            Block::Text("half a thought".to_string()),
-            tool_call("cut"),
-        ],
-        stop_reason: "length".to_string(),
-        usage: Value::Null,
-    })]);
+    let mut model = ScriptedModel::new(vec![
+        Ok(Turn {
+            content: vec![
+                Block::Reasoning("thinking about the cut".to_string()),
+                Block::Text("half a thought".to_string()),
+                tool_call("cut"),
+            ],
+            stop_reason: "length".to_string(),
+            usage: Value::Null,
+        }),
+        turn("length", vec![]),
+        turn("length", vec![]),
+    ]);
     let mut tools = EchoTools::default();
     let mut log = CapturingLog::default();
     let outcome =
         run_logged(&mut conversation, &mut model, &mut tools, 10, &[], &mut log)
             .expect("loop runs");
     assert_eq!(outcome.stop, Stop::TokenLimit);
-    assert_eq!(outcome.text, "half a thought");
+    assert_eq!(outcome.text, "", "the last cut reply carries no text");
     assert!(tools.0.is_empty(), "the cut tool call never ran");
 
-    // The logged assistant message carries the text and the reasoning, and
+    // The logged cut reply carries the text and the reasoning, and
     // no tool-call block.
-    let logged = log.replies.last().expect("one logged reply");
+    let logged = &log.replies[0];
     let texts: Vec<&str> = logged
         .content
         .iter()
@@ -241,32 +258,50 @@ fn a_cut_reply_keeps_its_text_and_drops_its_tool_calls() {
         .collect();
     assert_eq!(reasonings, ["thinking about the cut"], "the reasoning stays");
 
-    // The conversation's last message is the cut reply without its calls:
-    // the next request of the session would see text and empty tool_calls.
+    // The conversation carries the cut reply without its calls (the next
+    // request would see text and empty tool_calls) and the two automatic
+    // continues; the cut call id appears nowhere.
     let request: Value =
         serde_json::from_str(conversation.request()).expect("the request is valid JSON");
     let messages = request["messages"].as_array().expect("messages");
-    let last = messages.last().expect("a message");
-    assert_eq!(last["role"], "assistant");
-    assert_eq!(last["content"], "half a thought");
-    assert_eq!(last["reasoning_content"], "thinking about the cut");
-    assert_eq!(last["tool_calls"], serde_json::json!([]));
+    let cut = messages
+        .iter()
+        .find(|message| message["role"] == "assistant" && message["content"] == "half a thought")
+        .expect("the cut reply sits in the conversation");
+    assert_eq!(cut["reasoning_content"], "thinking about the cut");
+    assert_eq!(cut["tool_calls"], serde_json::json!([]));
+    let continues: Vec<&Value> = messages
+        .iter()
+        .filter(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("take the next action now"))
+        })
+        .collect();
+    assert_eq!(continues.len(), 2, "two automatic continues entered the conversation");
     assert!(
         !conversation.request().contains("\"cut\""),
         "the cut call id appears nowhere in the next request"
     );
 }
 
-/// Records every logged reply, so a test can check what the session log
-/// saw; every other event is ignored.
+/// Records every logged reply and user message, so a test can check what
+/// the session log saw; the other events are ignored.
 #[derive(Default)]
 struct CapturingLog {
     replies: Vec<Turn>,
+    /// Every `user/message` as `(kind, content)`, in order.
+    user_messages: Vec<(String, String)>,
+    /// Every `turn/end` as its wire kind, in order.
+    turn_ends: Vec<&'static str>,
 }
 
 impl SessionLog for CapturingLog {
     fn turn_start(&mut self, _turn: u64) {}
-    fn user_message(&mut self, _turn: u64, _content: &str, _kind: &str) {}
+    fn user_message(&mut self, _turn: u64, content: &str, kind: &str) {
+        self.user_messages.push((kind.to_string(), content.to_string()));
+    }
     fn request_header(&mut self) {}
     fn step_start(&mut self, _turn: u64, _step: u64) {}
     fn assistant_message(&mut self, _turn: u64, _step: u64, reply: &Turn) {
@@ -305,7 +340,16 @@ impl SessionLog for CapturingLog {
     }
     fn llm_retry(&mut self, _turn: u64, _step: u64, _record: &RetryRecord) {}
     fn step_end(&mut self, _turn: u64, _step: u64) {}
-    fn turn_end(&mut self, _turn: u64, _end: TurnEnd) {}
+    fn turn_end(&mut self, _turn: u64, end: TurnEnd) {
+        let kind = match end {
+            TurnEnd::Completed => "completed",
+            TurnEnd::MaxTokens => "max-tokens",
+            TurnEnd::StepLimit => "step-limit",
+            TurnEnd::Error(_) => "error",
+            TurnEnd::Aborted => "aborted",
+        };
+        self.turn_ends.push(kind);
+    }
 }
 
 #[test]
@@ -331,4 +375,257 @@ fn asking_twice_for_the_request_gives_the_same_bytes() {
     let first = conversation.request().to_string();
     assert_eq!(first, request_fixture(1));
     assert_eq!(conversation.request(), first);
+}
+
+// ---------------------------------------------------------------------------
+// The automatic continues of a reply cut by the token limit
+// ---------------------------------------------------------------------------
+
+/// The exact text of an automatic continue of a cut reply that had text.
+const CUT_BASE: &str = "Your last reply was cut by the token limit and nothing after it ran. \
+Do not plan again: take the next action now, in a small step.";
+
+fn cut_turn(text: &str) -> Result<Turn, String> {
+    turn("length", vec![Block::Text(text.to_string())])
+}
+
+fn continues_of(log: &CapturingLog) -> Vec<&str> {
+    log.user_messages
+        .iter()
+        .filter(|(kind, _)| kind == "auto-continue")
+        .map(|(_, content)| content.as_str())
+        .collect()
+}
+
+/// (a) One cut reply, then a normal one: the turn goes on by itself and
+/// ends "completed". A cut reply with no text and reasoning carries the end
+/// of its notes — the last 1500 characters, cut at a character boundary.
+#[test]
+fn one_cut_reply_then_a_normal_one_goes_on_by_itself_and_completes() {
+    // Part 1: a cut reply with text, then a normal reply.
+    let mut conversation = opened_conversation();
+    let mut model = ScriptedModel::new(vec![
+        cut_turn("half a thought"),
+        turn("stop", vec![Block::Text("done".to_string())]),
+    ]);
+    let mut tools = EchoTools::default();
+    let mut log = CapturingLog::default();
+    let outcome =
+        run_logged(&mut conversation, &mut model, &mut tools, 10, &[], &mut log).expect("loop runs");
+    assert_eq!(
+        (outcome.stop, outcome.steps, outcome.text.as_str()),
+        (Stop::Finished, 2, "done"),
+        "the turn went on by itself and completed"
+    );
+    assert_eq!(model.requests.len(), 2, "one request per step");
+    assert!(tools.0.is_empty());
+    // The automatic continue: logged with kind "auto-continue" and the exact
+    // text, and it sits in the conversation after the cut reply.
+    let continues = continues_of(&log);
+    assert_eq!(continues, [CUT_BASE], "one logged automatic continue");
+    let request: Value = serde_json::from_str(&model.requests[1]).expect("valid JSON");
+    let messages = request["messages"].as_array().expect("messages");
+    let last = messages.last().expect("a message");
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["content"], CUT_BASE);
+    let second_last = &messages[messages.len() - 2];
+    assert_eq!(second_last["role"], "assistant");
+    assert_eq!(second_last["content"], "half a thought");
+    assert_eq!(log.turn_ends, ["completed"]);
+
+    // Part 2: a cut reply with no text and reasoning carries the end of its
+    // notes. The reasoning is longer than 1500 characters and every
+    // character is two bytes: taking the last 1500 characters must not cut
+    // one in half.
+    let reasoning = "ñ".repeat(2000);
+    let tail: String = "ñ".repeat(1500);
+    let mut conversation = opened_conversation();
+    let mut model = ScriptedModel::new(vec![
+        Ok(Turn {
+            content: vec![Block::Reasoning(reasoning.clone())],
+            stop_reason: "length".to_string(),
+            usage: Value::Null,
+        }),
+        turn("stop", vec![Block::Text("done".to_string())]),
+    ]);
+    let mut log = CapturingLog::default();
+    let outcome = run_logged(&mut conversation, &mut model, &mut tools, 10, &[], &mut log)
+        .expect("loop runs");
+    assert_eq!(outcome.stop, Stop::Finished);
+    let continues = continues_of(&log);
+    assert_eq!(
+        continues,
+        [format!("{CUT_BASE}\n\nThe end of your notes was:\n{tail}").as_str()],
+        "the continue carries the end of the notes"
+    );
+    // No text: no assistant message was pushed, so the continue is the only
+    // message after the opening.
+    let request: Value = serde_json::from_str(&model.requests[1]).expect("valid JSON");
+    let messages = request["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 5, "opening (4) + the automatic continue");
+    assert_eq!(messages[4]["role"], "user");
+}
+
+/// (b) Three cut replies in a row: two automatic continues, then the turn
+/// ends as today with the token limit.
+#[test]
+fn three_cut_replies_give_two_continues_then_the_turn_ends_at_the_limit() {
+    let mut model = ScriptedModel::new(vec![
+        cut_turn("first cut"),
+        turn("length", vec![]),
+        cut_turn("last cut"),
+    ]);
+    let mut tools = EchoTools::default();
+    let mut log = CapturingLog::default();
+    let outcome =
+        run_logged(&mut opened_conversation(), &mut model, &mut tools, 10, &[], &mut log)
+            .expect("loop runs");
+    assert_eq!((outcome.stop, outcome.steps), (Stop::TokenLimit, 3));
+    assert_eq!(model.requests.len(), 3, "one request per cut reply");
+    let continues = continues_of(&log);
+    assert_eq!(
+        continues,
+        [CUT_BASE, CUT_BASE],
+        "exactly two automatic continues, both with the same text"
+    );
+    assert_eq!(log.turn_ends, ["max-tokens"], "the turn ends at the limit");
+    assert_eq!(outcome.text, "last cut", "the last cut reply's text");
+}
+
+/// (c) The count is per turn and goes back to 0 after a reply that is not
+/// cut: a tool reply inside a turn resets the run, and the next turn of the
+/// session starts a fresh run.
+#[test]
+fn the_continue_count_is_per_turn_and_resets_after_a_reply_that_is_not_cut() {
+    // Part 1: cut, tool reply, cut, stop — the tool reply resets the run, so
+    // both cuts continue and the turn completes.
+    let mut conversation = opened_conversation();
+    let mut model = ScriptedModel::new(vec![
+        cut_turn("cut one"),
+        turn("toolUse", vec![tool_call("t1")]),
+        cut_turn("cut two"),
+        turn("stop", vec![Block::Text("done".to_string())]),
+    ]);
+    let mut tools = EchoTools::default();
+    let mut log = CapturingLog::default();
+    let outcome =
+        run_logged(&mut conversation, &mut model, &mut tools, 10, &[], &mut log).expect("loop runs");
+    assert_eq!((outcome.stop, outcome.steps), (Stop::Finished, 4));
+    assert_eq!(tools.0, ["t1"], "the tool reply ran between the two cuts");
+    assert_eq!(
+        continues_of(&log).len(),
+        2,
+        "the reset let the second cut continue as well"
+    );
+    assert_eq!(log.turn_ends, ["completed"]);
+
+    // Part 2: the next turn of the same session starts at 0 — one cut and a
+    // normal reply complete, even though the previous turn spent its two.
+    let mut model = ScriptedModel::new(vec![
+        cut_turn("cut after"),
+        turn("stop", vec![Block::Text("next turn".to_string())]),
+    ]);
+    let mut tools = EchoTools::default();
+    let mut log = CapturingLog::default();
+    let outcome = run_logged_from(&mut conversation, &mut model, &mut tools, 10, 2, &[], &mut log)
+        .expect("loop runs");
+    assert_eq!((outcome.stop, outcome.steps), (Stop::Finished, 2));
+    assert_eq!(
+        continues_of(&log),
+        [CUT_BASE],
+        "the fresh turn continued its cut reply once"
+    );
+    assert_eq!(log.turn_ends, ["completed"]);
+}
+
+/// (f) A cut reply that had tool calls: none of them runs.
+#[test]
+fn a_cut_reply_that_had_tool_calls_runs_none_of_them() {
+    let mut model = ScriptedModel::new(vec![
+        turn(
+            "length",
+            vec![
+                Block::Text("half a thought".to_string()),
+                tool_call("cut1"),
+                tool_call("cut2"),
+            ],
+        ),
+        turn("stop", vec![Block::Text("done".to_string())]),
+    ]);
+    let mut tools = EchoTools::default();
+    let outcome = run(&mut opened_conversation(), &mut model, &mut tools, 10).expect("loop runs");
+    assert_eq!(
+        (outcome.stop, outcome.steps, outcome.text.as_str()),
+        (Stop::Finished, 2, "done")
+    );
+    assert!(tools.0.is_empty(), "none of the cut reply's calls ran");
+    assert!(
+        !model.requests[1].contains("cut1") && !model.requests[1].contains("cut2"),
+        "the cut call ids appear nowhere in the next request"
+    );
+}
+
+/// The three session_store rules for the loop's `auto-continue` message: a
+/// log with one automatic continue replays it into the conversation like
+/// the live one, never titles the session, and never keeps it in the ledger
+/// of user-typed messages.
+#[test]
+fn an_auto_continue_message_replays_without_titling_or_ledgering() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("dsh-rs-auto-continue-{nanos}"));
+    fs::create_dir_all(&root).unwrap();
+
+    let mut writer = SessionWriter::open(WriterOptions {
+        sessions_root: Some(&root),
+        cwd: Path::new("/home/jkzero/dsh-rs"),
+        model: "qwen4-35b-a3b-nvfp4",
+        reasoning_effort: "low",
+        max_completion_tokens: 16384,
+        session_id: None,
+    });
+    writer.turn_start(1);
+    writer.user_message(1, "the real question", "user");
+    writer.user_message(1, CUT_BASE, "auto-continue");
+    writer.turn_end(1, TurnEnd::Completed);
+    let path = writer.path().expect("the log was written").to_path_buf();
+    drop(writer);
+
+    // Replay: the automatic continue is in the conversation, right after the
+    // user message, like the live one; the ledger holds only what the user
+    // typed.
+    let replay = replay_log(&path).expect("the log replays");
+    let users: Vec<&str> = replay
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        users,
+        ["the real question", CUT_BASE],
+        "the automatic continue replays into the conversation like the live one"
+    );
+    let ledger: Vec<&str> = replay
+        .user_ledger
+        .entries()
+        .iter()
+        .map(|entry| entry.text.as_str())
+        .collect();
+    assert_eq!(
+        ledger, ["the real question"],
+        "the automatic continue is never kept as a message typed by the user"
+    );
+
+    // Title: the automatic continue never titles; the real question does.
+    let entries = list_sessions(&root, None);
+    assert_eq!(entries.len(), 1, "one session under the root");
+    assert_eq!(
+        entries[0].title, "the real question",
+        "the automatic continue never titles the session"
+    );
 }

@@ -15,9 +15,11 @@
 //!   anything else is skipped, never fatal. The title is the first line of
 //!   the first eligible user message, trimmed and cut at 80 characters.
 //!   Title rule for `source.kind`: `user/message` events with a `source.kind`
-//!   other than `"user"` (injected context) never title a session, as dsh
-//!   does; a message with no `source.kind` at all counts as user (dsh-rs
-//!   always writes a source, so this only matters for hand-built logs).
+//!   other than `"user"` (injected context, and the loop's own `auto-continue`
+//!   message that goes on after a reply cut by the token limit) never title a
+//!   session, as dsh does; a message with no `source.kind` at all counts as
+//!   user (dsh-rs always writes a source, so this only matters for hand-built
+//!   logs).
 //!   Entries sort by `updatedAt` (the log file's mtime) descending, ties by
 //!   session id ascending.
 //! - `read_events`: every event line of one session as parsed JSON, header
@@ -273,8 +275,9 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
                         // The ledger takes what the user typed — the same
                         // `source.kind` rule as the title above: `user` or
                         // missing counts, producer kinds (agent
-                        // instructions, runtime context, time line) do
-                        // not. The turn is the one the event belongs to.
+                        // instructions, runtime context, time line, and the
+                        // loop's `auto-continue` message) do not. The turn
+                        // is the one the event belongs to.
                         match data.source.get("kind").and_then(Value::as_str) {
                             Some("user") | None => user_ledger.push(last_turn, &text),
                             Some(_) => {}

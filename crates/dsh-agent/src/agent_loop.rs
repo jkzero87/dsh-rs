@@ -337,14 +337,18 @@ pub struct Outcome {
 /// the model ends the loop with that error. Every reply — final or cut —
 /// enters the conversation before the turn ends, as dsh appends the
 /// assistant/message event before its max-tokens and completed checks
-/// (agent.ts). A reply cut by the token limit stops with [`Stop::TokenLimit`]
-/// without running its tool calls; a cut reply enters the conversation with
-/// its text and reasoning only — dsh's assembler drops the tool calls of a
-/// max-tokens-truncated reply (assembler.ts), and so does this loop; a reply without tool calls stops with
-/// [`Stop::Finished`]; otherwise the calls are run in order and one tool
-/// result is pushed per call. A reply with neither text nor tool calls is
-/// not pushed: dsh's wire skips assistant messages with no content and no
-/// tool calls (pi-ai openai-completions.js). After `max_steps` steps:
+/// (agent.ts). A reply cut by the token limit goes on by itself while fewer
+/// than two continues happened in a row in this turn: the cut reply enters
+/// the conversation with its text and reasoning only, one user message —
+/// logged with kind `auto-continue` — tells the model to take the next
+/// action now, and the turn goes on with its next step. The third cut reply
+/// in a row stops with [`Stop::TokenLimit`]. dsh's assembler drops the tool
+/// calls of a max-tokens-truncated reply (assembler.ts), and so does this
+/// loop: a cut reply's tool calls never run. A reply without tool calls
+/// stops with [`Stop::Finished`]; otherwise the calls are run in order and
+/// one tool result is pushed per call. A reply with neither text nor tool
+/// calls is not pushed: dsh's wire skips assistant messages with no content
+/// and no tool calls (pi-ai openai-completions.js). After `max_steps` steps:
 /// [`Stop::StepLimit`].
 ///
 /// This is [`run_logged`] with a log that does nothing; see there for what
@@ -369,8 +373,11 @@ pub fn run(
 /// The log never changes the outcome: a model error ends the loop with the
 /// error after `step/end` and a `turn/end` whose reason carries it (dsh's
 /// step loop closes the step in its finally, then the turn ends with the
-/// error). A reply cut by the token limit ends the turn with `max-tokens`
-/// after `step/end`; a finished reply with `completed`; the step limit with
+/// error). A reply cut by the token limit goes on by itself while fewer
+/// than two continues happened in a row in this turn — each continue is one
+/// `user/message` logged with kind `auto-continue` after the step's
+/// `step/end` — and ends the turn with `max-tokens` after `step/end` on the
+/// third; a finished reply with `completed`; the step limit with
 /// `step-limit`.
 pub fn run_logged(
     conversation: &mut Conversation,
@@ -506,6 +513,40 @@ pub fn run_logged_interruptible(
     )
 }
 
+/// The limit of automatic continues per turn: while fewer than two replies
+/// cut by the token limit happened in a row in this turn, the turn goes on
+/// by itself once more; the third cut reply in a row ends the turn as
+/// today, with the token limit.
+const AUTO_CONTINUE_MAX: u32 = 2;
+
+/// One automatic continue: the user message added after a reply cut by the
+/// token limit. The cut reply may carry no text past its step, and the
+/// next step would start from nothing, so the message tells the model to
+/// take the next action now, in a small step. When the cut reply had no
+/// text but had reasoning, the tail of that reasoning follows — its last
+/// 1500 characters, cut at a character boundary — so the work up to the
+/// cut is not lost.
+fn auto_continue_notice(text: &str, reasoning: &str) -> String {
+    let mut notice = String::from(
+        "Your last reply was cut by the token limit and nothing after it ran. \
+Do not plan again: take the next action now, in a small step.",
+    );
+    if text.is_empty() && !reasoning.is_empty() {
+        const NOTES_MAX_CHARS: usize = 1500;
+        let tail: String = {
+            let chars: Vec<char> = reasoning.chars().collect();
+            if chars.len() > NOTES_MAX_CHARS {
+                chars[chars.len() - NOTES_MAX_CHARS..].iter().collect()
+            } else {
+                reasoning.to_string()
+            }
+        };
+        notice.push_str("\n\nThe end of your notes was:\n");
+        notice.push_str(&tail);
+    }
+    notice
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_logged_inner(
     conversation: &mut Conversation,
@@ -522,6 +563,10 @@ fn run_logged_inner(
     // The text of the last reply that carried tool calls, for a StepLimit
     // outcome; a reply that ends the loop returns its text directly.
     let mut last_text = String::new();
+    // The automatic continues of this turn: replies cut by the token limit
+    // go on by themselves up to two times in a row. A reply that is not cut
+    // resets the run, and every turn starts a fresh one.
+    let mut continues = 0u32;
     let turn = start_turn;
     log.turn_start(turn);
     for step in 1..=max_steps {
@@ -675,12 +720,34 @@ fn run_logged_inner(
             }
         }
         // A reply cut by the token limit may have cut tool-call arguments:
-        // stop without running them. dsh appends the reply to the session
-        // before the max-tokens check (agent.ts), so the cut reply enters
-        // the conversation like any reply — its text and its reasoning;
-        // its tool calls were dropped above, as dsh's assembler drops
-        // them, and the next request sees them no more.
+        // never run them. dsh appends the reply to the session before the
+        // max-tokens check (agent.ts), so the cut reply enters the
+        // conversation like any reply — its text and its reasoning; its tool
+        // calls were dropped above, as dsh's assembler drops them, and the
+        // next request sees them no more.
         if reply.stop_reason == "length" {
+            // The turn goes on by itself: while fewer than two continues
+            // happened in a row in this turn, the agent adds one user
+            // message — logged with kind "auto-continue" — and goes on with
+            // the next step of the same turn. The cut reply stays as today:
+            // its text if any, no tool calls.
+            if continues < AUTO_CONTINUE_MAX {
+                let notice = auto_continue_notice(&text, &reasoning);
+                if !text.is_empty() {
+                    conversation.push(&Message::Assistant {
+                        content: Some(text.clone()),
+                        reasoning_content: reasoning,
+                        tool_calls: Vec::new(),
+                    });
+                }
+                log.step_end(turn, step);
+                log.user_message(turn, &notice, "auto-continue");
+                conversation.push(&Message::User(notice));
+                continues += 1;
+                continue;
+            }
+            // Two continues in a row already happened: the turn ends as
+            // today, with the token limit.
             if !text.is_empty() {
                 conversation.push(&Message::Assistant {
                     content: Some(text.clone()),
@@ -696,6 +763,8 @@ fn run_logged_inner(
                 text,
             });
         }
+        // A reply that is not cut resets the run of cut replies in a row.
+        continues = 0;
         if calls.is_empty() {
             // dsh appends the assistant/message event before the completed
             // check (agent.ts), so the final answer enters the conversation
