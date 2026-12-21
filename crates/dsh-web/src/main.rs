@@ -25,6 +25,7 @@ use regex::Regex;
 use url::Url;
 
 use dsh_web::search::{cap_chars, merge_results, Engine, WebResult};
+use dsh_web::Mode;
 
 type Resp = ureq::http::Response<ureq::Body>;
 
@@ -87,12 +88,36 @@ fn fetch_cmd(url_arg: &str, query: Option<String>) -> Result<(), Fail> {
         )
     })?;
 
-    let focused = dsh_web::process_body(kind, &text, query.as_deref());
+    let mut focused = dsh_web::process_body(kind, &text, query.as_deref());
+    // The 2026-12-21 audit: a GitHub API fetch returned 99,560 characters,
+    // because raw JSON was only cut at the 800,000-character source cap.
+    // Raw mode is cut like a page: 10,500 characters at a character
+    // boundary, then the marker line.
+    if focused.mode == Mode::Raw {
+        focused.text = cut_raw_json(&focused.text);
+    }
     print!(
         "{}\n\n[web_fetch] {} — HTTP {} — secciones omitidas: {} de {}\n",
         focused.text, final_url, status, focused.omitted, focused.total
     );
     Ok(())
+}
+
+/// The raw JSON cap: 10,500 characters (the 2026-12-21 audit), then the
+/// marker line that tells the caller to ask for a narrower URL.
+const RAW_JSON_MAX_CHARS: usize = 10_500;
+const RAW_JSON_MARKER: &str = "[... JSON cut at 10500 characters; ask for a narrower URL]";
+
+/// Cuts raw JSON text to [`RAW_JSON_MAX_CHARS`] characters — at a character
+/// boundary, never inside a character — and appends [`RAW_JSON_MARKER`] as
+/// its own line. Text that fits passes through unchanged.
+fn cut_raw_json(text: &str) -> String {
+    let mut chars = text.chars();
+    let kept: String = (&mut chars).take(RAW_JSON_MAX_CHARS).collect();
+    if chars.next().is_none() {
+        return kept;
+    }
+    format!("{kept}\n{RAW_JSON_MARKER}")
 }
 
 // ---------------------------------------------------------------------------
