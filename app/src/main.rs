@@ -86,6 +86,55 @@ fn effort_label(effort: &str) -> String {
     }
 }
 
+/// The 2026-12-21 audit's expansion, as the file tools do it: a path that is
+/// exactly "~" or starts with "~/" means the home folder; "~user" and a "~"
+/// in the middle stay as they are.
+fn expand_home_tilde(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if path == "~" {
+        return home;
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return format!("{}/{rest}", home.trim_end_matches('/'));
+    }
+    path.to_string()
+}
+
+/// The 2026-12-21 audit: two tasks that said "Repo: ~/biblioteca" were sent
+/// from a session whose folder was ~/dsh-rs. When the text to send contains
+/// "Repo: <path>" and that path (with ~ expanded) is neither the session
+/// folder nor inside it, the first Send does not send: this returns the muted
+/// line shown above the composer. A second Send with the same text goes
+/// through (the caller compares with the line it stored), and editing the
+/// text clears it.
+fn repo_warning(text: &str, folder: &str) -> Option<String> {
+    const MARKER: &str = "Repo: ";
+    let start = text.find(MARKER)? + MARKER.len();
+    // The path is the rest of the line, trimmed.
+    let named = text[start..].lines().next().unwrap_or_default().trim();
+    if named.is_empty() {
+        return None;
+    }
+    let named = expand_home_tilde(named);
+    let folder = expand_home_tilde(folder);
+    let named_path = std::path::Path::new(&named);
+    let folder_path = std::path::Path::new(&folder);
+    // The session folder itself and anything inside it are the session's
+    // own ground; anything else is another repo.
+    if named_path == folder_path || named_path.starts_with(folder_path) {
+        return None;
+    }
+    Some(format!(
+        "This task names {} but this session's folder is {}. Press Send again to send it anyway.",
+        text[start..]
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim(),
+        folder
+    ))
+}
+
 /// How a session entered the view (piece 10 step 4b).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionKind {
@@ -137,6 +186,13 @@ struct SessionChat {
     /// A muted line above the input: the last resume's error, or a log that
     /// would not load. Cleared on the next successful message.
     notice: Option<String>,
+    /// The 2026-12-21 audit: the wrong-folder warning. Two tasks that said
+    /// "Repo: ~/biblioteca" were sent from a session whose folder was
+    /// ~/dsh-rs. When the text to send names another repo folder, the first
+    /// Send does not send: this holds the muted line shown above the
+    /// composer. A second Send with the same text goes through, and editing
+    /// the text clears it.
+    repo_warning: Option<String>,
     /// Piece 10 step 7: messages typed while the session runs wait here,
     /// in order, until an idle sends them one at a time. The queue lives in
     /// the window (a session's chat), never in the engine.
@@ -162,6 +218,7 @@ impl SessionChat {
             effort,
             prompted: false,
             notice: None,
+            repo_warning: None,
             queue: Vec::new(),
         }
     }
@@ -310,7 +367,14 @@ impl ChatView {
                     let text = textarea.read(cx).value().to_string();
                     this.send(&text, window, cx);
                 }
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    // The 2026-12-21 audit: editing the text clears the
+                    // wrong-folder warning.
+                    if let Some(chat) = this.active_chat_mut() {
+                        chat.repo_warning = None;
+                    }
+                    cx.notify()
+                }
                 // Piece 10 step 6b: the composer card's edge turns cyan
                 // while the textarea has focus, so a focus change repaints
                 // the view.
@@ -416,6 +480,27 @@ impl ChatView {
         let Some(session_id) = self.active.clone() else {
             return;
         };
+        // The 2026-12-21 audit: a task naming another repo folder is not
+        // sent by the first Send. The warning waits for the same text again;
+        // editing the text clears it (the textarea's Change listener).
+        if let Some(chat) = self.sessions.get_mut(&session_id) {
+            let warning = chat
+                .folder
+                .as_deref()
+                .and_then(|folder| repo_warning(&text, folder));
+            match warning {
+                Some(warning) if chat.repo_warning.as_deref() == Some(warning.as_str()) => {
+                    // The second Send with the same text: it goes through.
+                    chat.repo_warning = None;
+                }
+                Some(warning) => {
+                    chat.repo_warning = Some(warning);
+                    cx.notify();
+                    return;
+                }
+                None => chat.repo_warning = None,
+            }
+        }
         // Piece 10 step 7 rule 1: typing while the session runs queues the
         // text — it waits in the queue card until an idle sends it. The
         // exception: while a resume of this session is in flight the text is
@@ -1692,6 +1777,28 @@ impl Render for ChatView {
                     .text_color(tokens.colors.muted_foreground)
                     .child(notice.clone())
             });
+        // The 2026-12-21 audit: the wrong-folder warning is one muted line
+        // above the composer, in the notice's style. The text probe lets the
+        // layout test read it after a draw.
+        let repo_warning = self
+            .active_chat()
+            .and_then(|chat| chat.repo_warning.as_ref())
+            .map(|warning| {
+                let text_probe = self.text_probe.clone();
+                let probe_text = warning.clone();
+                div()
+                    .id("repo-warning")
+                    .px_4()
+                    .pt_1()
+                    .text_sm()
+                    .text_color(tokens.colors.muted_foreground)
+                    .on_prepaint(move |_, _, _| {
+                        text_probe
+                            .borrow_mut()
+                            .insert("repo-warning".into(), probe_text.clone());
+                    })
+                    .child(warning.clone())
+            });
         let error_banner = self.active_chat().and_then(|chat| {
             let err = chat.state.error.as_ref()?;
             let mut banner_bg = tokens.colors.destructive;
@@ -2504,6 +2611,11 @@ impl Render for ChatView {
         let mut chat_column = chat_column.child(conversation);
         if let Some(notice) = notice {
             chat_column = chat_column.child(notice);
+        }
+        // The 2026-12-21 audit: the wrong-folder warning sits above the
+        // composer, with the other muted lines.
+        if let Some(warning) = repo_warning {
+            chat_column = chat_column.child(warning);
         }
         if let Some(banner) = error_banner {
             chat_column = chat_column.child(banner);

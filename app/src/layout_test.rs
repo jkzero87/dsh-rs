@@ -2207,3 +2207,203 @@ async fn six_queued_messages_fit_in_a_600x400_window(cx: &mut TestAppContext) {
         "the queue card shows fewer than three rows: {queue:?} vs row {row0:?}"
     );
 }
+
+/// The 2026-12-21 audit: two tasks that said "Repo: ~/biblioteca" were sent
+/// from a session whose folder was ~/dsh-rs. When the text to send contains
+/// "Repo: <path>" and that path (with ~ expanded) is neither the session
+/// folder nor inside it, the first Send does not send: it shows one muted
+/// line above the composer. A second Send with the same text sends it;
+/// editing the text clears the warning.
+#[gpui_kit::test]
+async fn a_task_naming_another_repo_warns_before_it_sends(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        let v = cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()));
+        *s.borrow_mut() = Some(v.clone());
+        v
+    })
+    .await;
+
+    // The view is initialized and the session has its folder, so Send runs.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            v.initialized = true;
+            let id = v.active.clone().expect("the first session");
+            v.sessions.get_mut(&id).expect("the session").folder =
+                Some(CWD.into());
+        })
+    });
+
+    let task = "Do the work.\nRepo: /tmp/other-repo\n";
+    let warning = format!(
+        "This task names /tmp/other-repo but this session's folder is {CWD}. Press Send again to send it anyway."
+    );
+
+    // The first Send: blocked with the warning; nothing goes out.
+    send_in_window(cx, handle, &slot, task);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let (stored, running, draft, painted) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let chat = v.active_chat().expect("the session");
+            let draft = v.textarea.update(cx, |t, _| t.value().to_string());
+            (
+                chat.repo_warning.clone(),
+                chat.running,
+                draft,
+                v.text_probe.borrow().get("repo-warning").cloned(),
+            )
+        })
+    });
+    assert_eq!(
+        stored.as_deref(),
+        Some(warning.as_str()),
+        "the first Send did not warn"
+    );
+    assert!(!running, "the first Send went out");
+    assert_eq!(draft, task, "the blocked Send cleaned the textarea");
+    assert_eq!(
+        painted.as_deref(),
+        Some(warning.as_str()),
+        "the warning is not painted above the composer"
+    );
+
+    // Editing the text clears the warning: one typed character is an edit.
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot
+            .borrow()
+            .as_ref()
+            .expect("the view was never built")
+            .clone();
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.insert("!", window, cx));
+        });
+    })
+    .unwrap();
+    let stored = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active_chat()
+                .expect("the session")
+                .repo_warning
+                .clone()
+        })
+    });
+    assert_eq!(stored, None, "editing the text did not clear the warning");
+
+    // The same mismatching text again: the warning stands, still not sent.
+    send_in_window(cx, handle, &slot, task);
+    let (stored, running) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.active_chat().expect("the session");
+            (chat.repo_warning.clone(), chat.running)
+        })
+    });
+    assert_eq!(
+        stored.as_deref(),
+        Some(warning.as_str()),
+        "the re-typed mismatch did not warn again"
+    );
+    assert!(!running, "the re-typed mismatch went out");
+
+    // The second Send with the same text: it goes through.
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot
+            .borrow()
+            .as_ref()
+            .expect("the view was never built")
+            .clone();
+        view.update(cx, |v, cx| {
+            v.send(task, window, cx);
+        });
+    })
+    .unwrap();
+    let (stored, running, draft) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let chat = v.active_chat().expect("the session");
+            let draft = v.textarea.update(cx, |t, _| t.value().to_string());
+            (chat.repo_warning.clone(), chat.running, draft)
+        })
+    });
+    assert_eq!(stored, None, "the second Send warned again");
+    assert!(running, "the second Send did not send");
+    assert_eq!(draft, "", "the sent text stayed in the textarea");
+
+    // A task whose repo is inside the session folder sends without a word.
+    // Back to idle for one more Send.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v.active.clone().expect("the session");
+            v.sessions
+                .get_mut(&id)
+                .expect("the session")
+                .running = false;
+        })
+    });
+    let inside = "Do the work.\nRepo: /tmp/dsh-layout-test/sub\n";
+    send_in_window(cx, handle, &slot, inside);
+    let (stored, running) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.active_chat().expect("the session");
+            (chat.repo_warning.clone(), chat.running)
+        })
+    });
+    assert_eq!(stored, None, "the session's own folder warned");
+    assert!(running, "a task inside the session folder did not send");
+
+    // "~" means the home folder: "~/dsh-rs-2026-12-21-audit-nope" expands
+    // away from the session folder, and the warning names the raw path.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v.active.clone().expect("the session");
+            v.sessions
+                .get_mut(&id)
+                .expect("the session")
+                .running = false;
+        })
+    });
+    let tilde_task = "Repo: ~/dsh-rs-2026-12-21-audit-nope\n";
+    send_in_window(cx, handle, &slot, tilde_task);
+    let stored = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active_chat()
+                .expect("the session")
+                .repo_warning
+                .clone()
+        })
+    });
+    assert_eq!(
+        stored.as_deref(),
+        Some(
+            format!("This task names ~/dsh-rs-2026-12-21-audit-nope but this session's folder is {CWD}. Press Send again to send it anyway.")
+                .as_str()
+        ),
+        "the ~ path did not warn with its raw text"
+    );
+}
+
+/// Type `text` into the test window's textarea and send what Enter would
+/// send (the layout tests drive `send` directly, as the other tests do).
+fn send_in_window(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    slot: &Rc<RefCell<Option<Entity<ChatView>>>>,
+    text: &str,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot
+            .borrow()
+            .as_ref()
+            .expect("the view was never built")
+            .clone();
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value(text, window, cx));
+            v.send(text, window, cx);
+        });
+    })
+    .unwrap();
+}
