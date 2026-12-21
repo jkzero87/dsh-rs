@@ -2978,3 +2978,13 @@ in code committed before B3 — clippy 1.95.0's `to_string_in_format_args` twice
 `crates/dsh-web/tests/search_parser.rs` and `unnecessary_to_owned` once in `crates/dsh-agent/tests/web.rs`
 (the W3 line, untouched by B3). Without `--all-targets`, and in the app workspace with `--all-targets`,
 clippy is clean.
+
+## 2026-12-21 audit: five fixes
+
+- Compaction: the summary request always thinks with reasoning effort "low" (`SUMMARY_EFFORT`, conversation.rs/compaction.rs); the session's own effort never moves and resumed requests stay byte-identical.
+- dsh-web: raw JSON output is cut at 10,500 characters with "[... JSON cut at 10500 characters; ask for a narrower URL]" (src/main.rs); lib.rs untouched; the 120 oracle cases still pass.
+- File tools: read, write, edit, grep and glob expand a leading "~" or "~/" to $HOME before sandbox and approval see the path; "~user" and a "~" mid-path stay literal (local_tools.rs).
+- App: footer elapsed time reads "45s", "10m 01s" or "1h 05m" instead of raw seconds (`elapsed_text`, state.rs).
+- App: a task whose "Repo: <path>" names a folder outside the session folder blocks the first Send with one muted warning above the composer; a second Send with the same text sends it and editing the text clears the warning (main.rs).
+
+Checks: dsh-agent 149 passed / 0 failed; dsh-web 43 passed / 0 failed plus the ignored oracle test (120 cases) ok; app 72 passed / 0 failed; clippy clean in both workspaces except the three pre-existing lints noted above; `cargo build --release -p dsh-agent -p dsh-web` and the app release build succeed.
