@@ -748,6 +748,98 @@ fn the_summary_request_is_the_previous_request_prefix_plus_the_instruction() {
     serde_json::from_str::<Value>(&summary).expect("the summary request is valid JSON");
 }
 
+/// The 2026-12-21 audit: a summary request ran 2.5 minutes and hit
+/// `SUMMARY_MAX_TOKENS` because it thought with the session's effort ("high").
+/// The summary request always carries "low", whatever the session uses, and
+/// the session's own requests — before and after the compaction — keep the
+/// session's effort, byte-identically.
+#[test]
+fn the_summary_request_thinks_with_low_effort_while_the_session_keeps_its_own() {
+    let events = Events::new();
+    let high_head = RequestHead {
+        model: "test-model".to_string(),
+        max_completion_tokens: 16384,
+        reasoning_effort: "high".to_string(),
+    };
+    let mut conversation = Conversation::new(&high_head);
+    for text in OPENING {
+        conversation.push(&Message::User(text.to_string()));
+    }
+    let mut model = ScriptModel {
+        script: VecDeque::from([
+            tool_step(1),
+            tool_step(2),
+            tool_step(3),
+            finish_step("done"),
+        ]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let mut tools = EchoTools { calls: Vec::new(), filler: VecDeque::new() };
+    let mut log = CountingLog { events: Vec::new() };
+    let mut compactor = Compactor::new(3, 12_000);
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::from([
+            summary_turn("Read the files; two steps are done."),
+            summary_turn("Read the files; five steps are done."),
+        ]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let outcome = run_logged_compacting(
+        &mut conversation,
+        &mut model,
+        &mut tools,
+        10,
+        1,
+        &opening_messages(),
+        &mut log,
+        None,
+        &mut compactor,
+        &mut summarizer,
+    )
+    .expect("the loop runs");
+    assert_eq!(outcome.stop, Stop::Finished);
+    assert!(
+        log.count("compaction/start") >= 1,
+        "at least one compaction happened"
+    );
+
+    // Every summary request thinks with low effort...
+    assert!(!summarizer.requests.is_empty(), "the summarizer was asked");
+    for request in &summarizer.requests {
+        assert!(
+            request.contains("\"reasoning_effort\":\"low\""),
+            "the summary request carries low effort, whatever the session uses"
+        );
+    }
+    // ...while every request of the session keeps the session's effort.
+    for request in &model.requests {
+        assert!(
+            request.contains("\"reasoning_effort\":\"high\""),
+            "the session's own requests keep the session's effort"
+        );
+    }
+    // The conversation's tail never moved: the request built after the
+    // compaction still gives the session's effort, and a resumed session —
+    // a fresh conversation from the same head — gives the same tail bytes.
+    let after = conversation.request();
+    assert!(
+        after.contains("\"reasoning_effort\":\"high\""),
+        "the session's own requests keep the session's effort after the compaction"
+    );
+    let mut resumed = Conversation::new(&high_head);
+    let tail_marker = "],\"stream\":true";
+    let after_tail = &after[after.rfind(tail_marker).expect("the tail")..];
+    let resumed_request = resumed.request();
+    let resumed_tail =
+        &resumed_request[resumed_request.rfind(tail_marker).expect("the tail")..];
+    assert_eq!(
+        resumed_tail, after_tail,
+        "a resumed session's request tail is byte-identical to the session's own"
+    );
+}
+
 /// Case 4: a second compaction still leaves one checkpoint in the final
 /// request — the later checkpoints shadow the earlier ones.
 #[test]
