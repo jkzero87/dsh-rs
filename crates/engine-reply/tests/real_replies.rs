@@ -42,6 +42,7 @@ fn merge_events(events: Vec<Event>) -> (String, String, Vec<(String, Value)>) {
         match ev {
             Event::Reasoning(s) => reason.push_str(&s),
             Event::Text(s) => content.push_str(&s),
+            Event::ToolStart { .. } | Event::ToolArgs(_) => {} // E3c: compared in STEP 3b
             Event::ToolCall { name, arguments } => calls.push((name, arguments)),
         }
     }
