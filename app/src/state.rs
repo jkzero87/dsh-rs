@@ -1096,6 +1096,19 @@ pub fn thousands(n: u64) -> String {
     }
 }
 
+/// The 2026-12-21 audit: the footer showed "running (601s)" for a run of ten
+/// minutes. Elapsed time shows in minutes: under 60 s "45s", from 60 s
+/// "10m 01s", from 3600 s "1h 05m".
+fn elapsed_text(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60)
+    }
+}
+
 /// Step 7: the status bar footer's parts, in order, joined later with " · ".
 /// A part is left out when it has no value: the step shows only while the
 /// turn runs, and context, cache and tok/s need their usage sample. Pure so
@@ -1116,7 +1129,7 @@ pub fn footer_parts(
     let mut parts = Vec::new();
     let mut status_text = status.to_string();
     if let Some(seconds) = elapsed_s {
-        status_text.push_str(&format!(" ({seconds}s)"));
+        status_text.push_str(&format!(" ({})", elapsed_text(seconds)));
     }
     parts.push(FooterPart {
         text: status_text,
@@ -2242,6 +2255,26 @@ mod tests {
         // Below 1000 tokens the plain number, never "0K".
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1000), "1K");
+    }
+
+    /// The 2026-12-21 audit: the footer showed "running (601s)" for a run of
+    /// ten minutes. Elapsed time shows in minutes: under 60 s "45s", from
+    /// 60 s "10m 01s", from 3600 s "1h 05m".
+    #[test]
+    fn footer_elapsed_time_in_minutes() {
+        // The audit's 601 s run shows as minutes, not seconds.
+        assert_eq!(
+            footer_text("running", Some(601), true, 1, None, None, None, 131_072, "m"),
+            "running (10m 01s) · step 1 · m"
+        );
+        // The format function itself, at every edge.
+        assert_eq!(elapsed_text(0), "0s");
+        assert_eq!(elapsed_text(59), "59s");
+        assert_eq!(elapsed_text(60), "1m 00s");
+        assert_eq!(elapsed_text(601), "10m 01s");
+        assert_eq!(elapsed_text(3599), "59m 59s");
+        assert_eq!(elapsed_text(3600), "1h 00m");
+        assert_eq!(elapsed_text(3725), "1h 02m");
     }
 
     /// A `user/message` of kind `auto-continue` — the agent going on by
