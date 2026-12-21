@@ -641,6 +641,81 @@ fn write_creates_missing_parent_directories() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// The 2026-12-21 audit: the read tool got "~/biblioteca/src/library_server.py"
+/// and looked for "<cwd>/~/biblioteca/...". A path that is exactly "~" or
+/// starts with "~/" means the home folder: it expands to $HOME before
+/// anything else, for read, write, edit, grep and glob, so the sandbox and
+/// approval rules see the expanded path. "~user" and a "~" in the middle stay
+/// as they are. The fake home sits inside the workspace, so the containment
+/// rules still pass.
+#[test]
+fn tilde_paths_expand_to_home_for_every_file_tool() {
+    let dir = workspace("tilde-home");
+    let home = dir.join("home");
+    fs::create_dir_all(home.join("sub")).expect("home dirs");
+    fs::write(home.join("note.txt"), "home note\n").expect("note");
+    fs::write(home.join("sub").join("data.txt"), "alpha beta\n").expect("data");
+    let home_str = home.to_string_lossy().into_owned();
+    let note = home.join("note.txt").to_string_lossy().into_owned();
+    let mut tools = LocalTools::new(dir.clone()).with_home_dir(home_str.clone());
+
+    // read: "~/note.txt" is $HOME/note.txt, not <cwd>/~/note.txt.
+    let read = call(&mut tools, "read", json!({ "file_path": "~/note.txt" }));
+    assert!(
+        read.contains(&format!("<path>{note}</path>")),
+        "the read shows the expanded path: {read}"
+    );
+    assert!(read.contains("home note"), "{read}");
+
+    // The exact "~" expands too: reading it is a directory error that names $HOME.
+    let home_read = call(&mut tools, "read", json!({ "file_path": "~" }));
+    assert!(home_read.starts_with("Error: cannot read"), "{home_read}");
+    assert!(home_read.contains(&home_str), "the exact ~ names the home folder: {home_read}");
+
+    // read recorded the expanded real path: edit works on the same "~/..." path.
+    let edit = call(&mut tools, "edit", json!({
+        "file_path": "~/note.txt",
+        "old_string": "home",
+        "new_string": "House"
+    }));
+    assert_eq!(
+        edit,
+        format!("The file {note} has been updated successfully."),
+        "{edit}"
+    );
+    assert_eq!(fs::read_to_string(home.join("note.txt")).expect("read"), "House note\n");
+
+    // write: "~/written.txt" lands in $HOME.
+    let written = home.join("written.txt").to_string_lossy().into_owned();
+    let write = call(&mut tools, "write", json!({
+        "file_path": "~/written.txt",
+        "content": "made it\n"
+    }));
+    assert!(
+        write.contains(&format!("<path>{written}</path>")),
+        "the write shows the expanded path: {write}"
+    );
+    assert_eq!(fs::read_to_string(home.join("written.txt")).expect("read"), "made it\n");
+
+    // grep: "~/sub" is searched under $HOME; the match shows workdir-relative.
+    let g = grep(&mut tools, json!({ "pattern": "alpha", "path": "~/sub" }));
+    assert!(g.contains("home/sub/data.txt"), "grep searched the home folder: {g}");
+
+    // glob: the exact "~" lists $HOME itself.
+    let gl = glob(&mut tools, json!({ "pattern": "*.txt", "path": "~" }));
+    assert!(gl.contains("home/note.txt"), "glob listed the home folder: {gl}");
+
+    // "~user" and a "~" in the middle stay as they are: the error shows the
+    // literal path joined onto the working directory, never $HOME.
+    let user = call(&mut tools, "read", json!({ "file_path": "~jkzero" }));
+    assert!(user.starts_with("Error: cannot read"), "{user}");
+    assert!(user.contains("~jkzero"), "{user}");
+    assert!(!user.contains(&home_str), "~user must not expand: {user}");
+    let middle = call(&mut tools, "read", json!({ "file_path": "a/~/b" }));
+    assert!(middle.starts_with("Error: cannot read"), "{middle}");
+    assert!(middle.contains("a/~/b"), "{middle}");
+}
+
 #[test]
 #[ignore = "needs systemd-run and bwrap"]
 fn live_timeout_kills_the_command() {

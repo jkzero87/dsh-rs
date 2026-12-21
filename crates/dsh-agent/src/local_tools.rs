@@ -197,6 +197,29 @@ impl LocalTools {
         self
     }
 
+    /// With an injected `$HOME`, as the tilde tests do: a leading `~` in a
+    /// file tool path expands to it, and the guard judge's home rules are
+    /// judged against it.
+    pub fn with_home_dir(mut self, home: String) -> Self {
+        self.home_dir = home;
+        self
+    }
+
+    /// The 2026-12-21 audit: the read tool got "~/biblioteca/src/library_server.py"
+    /// and looked for "<cwd>/~/biblioteca/...". A path that is exactly "~" or
+    /// starts with "~/" means the home folder: it expands to [`Self::home_dir`]
+    /// before anything else, so the sandbox and approval rules see the
+    /// expanded path. "~user" and a "~" in the middle stay as they are.
+    fn expand_tilde(&self, path: &str) -> String {
+        if path == "~" {
+            return self.home_dir.clone();
+        }
+        if let Some(rest) = path.strip_prefix("~/") {
+            return format!("{}/{rest}", self.home_dir.trim_end_matches('/'));
+        }
+        path.to_string()
+    }
+
     fn read(&mut self, arguments: &str) -> (String, bool) {
         let args = match parse_object(arguments) {
             Ok(args) => args,
@@ -221,6 +244,9 @@ impl LocalTools {
                 }
             },
         };
+        // The 2026-12-21 audit: a leading "~" means the home folder, and it
+        // expands before anything else sees the path.
+        let file_path = self.expand_tilde(file_path);
         let mut offset = None;
         if let Some(value) = args.get("offset") {
             match value.as_u64().filter(|n| *n >= 1) {
@@ -468,6 +494,8 @@ impl LocalTools {
                 }
             },
         };
+        // The 2026-12-21 audit: a leading "~" means the home folder.
+        let path = path.map(|path| self.expand_tilde(path));
         let include = match args.get("include") {
             None | Some(Value::Null) => None,
             Some(value) => match value.as_str() {
@@ -605,7 +633,9 @@ impl LocalTools {
                 }
             },
         };
-        let argv = build_glob_command(pattern, path);
+        // The 2026-12-21 audit: a leading "~" means the home folder.
+        let path = path.map(|path| self.expand_tilde(path));
+        let argv = build_glob_command(pattern, path.as_deref());
         let run = match self.run_search("glob", &argv) {
             Ok(run) => run,
             Err(message) => return (format!("Error: {message}"), true),
@@ -666,6 +696,9 @@ impl LocalTools {
                 }
             },
         };
+        // The 2026-12-21 audit: a leading "~" means the home folder, and it
+        // expands before the sandbox and approval rules see the path.
+        let file_path = self.expand_tilde(file_path);
         let old_string = match args.get("old_string") {
             None => return Err(missing_property("old_string")),
             Some(value) => match value.as_str() {
@@ -705,7 +738,7 @@ impl LocalTools {
                 }
             },
         };
-        let display = self.display_path(file_path);
+        let display = self.display_path(&file_path);
         let shown = display.to_string_lossy().into_owned();
         let real = match self.resolve_target(&display) {
             Ok(real) => real,
@@ -852,6 +885,9 @@ impl LocalTools {
                 }
             },
         };
+        // The 2026-12-21 audit: a leading "~" means the home folder, and it
+        // expands before the sandbox and approval rules see the path.
+        let file_path = self.expand_tilde(file_path);
         let content = match args.get("content") {
             None => return Err(missing_property("content")),
             Some(value) => match value.as_str() {
@@ -863,7 +899,7 @@ impl LocalTools {
                 }
             },
         };
-        let display = self.display_path(file_path);
+        let display = self.display_path(&file_path);
         let shown = display.to_string_lossy().into_owned();
         let real = match self.resolve_target(&display) {
             Ok(real) => real,
@@ -1314,7 +1350,9 @@ impl LocalTools {
             .get("file_path")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        self.display_path(file_path)
+        // The 2026-12-21 audit: the prompt shows the expanded path, as the
+        // sandbox and approval rules see it.
+        self.display_path(&self.expand_tilde(file_path))
             .to_string_lossy()
             .into_owned()
     }
