@@ -3203,3 +3203,66 @@ a clear message when a run executes 0 tests. Live result:
 `cargo test --release --no-fail-fast -p dsh-exec -p dsh-agent --test background --test local_tools
 -- --ignored --test-threads=1`: 15 passed, 0 failed (6 background, 9 local_tools); the normal
 suites stay green (198 passed, 0 failed).
+
+## E4c-3 - the Rust server with the real engine (2026-12-21)
+
+`engine-server` in front of the real Basalt 0.9.0 engine, against Basalt's own Python server. Harness:
+`tools/e4c3.py`, run under `tools/gpu_check.sh` (stops production, always restores it). 20 recorded
+requests (167 to 94,835 prompt tokens, 4 without tools, 16 with), temperature 0, at most 256 output
+tokens, a fresh server for every pass. Raw data: `scratch/gpu/b3-*`, `scratch/gpu/b5-out`,
+`scratch/gpu/b5b7`, `scratch/e4/e4c3-*`.
+
+**B1 - flags.** Production's engine child: `basalt --serve --model ... --max-context 131072 --kv int8
+--drafter dflash2 --max-running 1 --vision --gpu 0 --grammar on`. All 14 fields of `ORACLE_SERVER`
+match production.
+
+**B3 - identity.** No byte-identity can be shown on live output: Basalt is not identical to itself.
+In production mode it chooses by measured time which experts run on the GPU and which on the CPU, and
+the two round differently (its docs, `--reproducible`), so greedy text changes from run to run.
+
+| pairs of passes | reply equal, mean of 20 | SSE body equal, mean of 20 |
+|---|---|---|
+| Basalt - Basalt (6 pairs) | 8.0 | 3.8 |
+| Rust - Rust (3 pairs) | 7.3 | 3.3 |
+| Rust - Basalt (12 pairs) | 7.7 | 3.3 |
+
+- B3 proper: Rust vs Basalt 3/20 SSE bodies identical, Basalt run 1 vs run 2 also 3/20. First
+  difference: request 0016, reasoning token " data" (Rust) against " library" (Basalt); Basalt's own
+  runs split on the same request a little later (" could" against " a").
+- Normalization: that of `recorded_sse_real.rs` plus the eight clock fields of `timings`.
+- Prompt tokens and cached tokens are equal for all 20 requests in all 7 passes.
+- What each server sends to the engine (both on a stub engine, no GPU: `tools/e4c3.py commands`): the
+  PROMPT and BGEN bytes are identical for 20/20. One harmless difference: with the stub, Basalt sends
+  no BSTOP after a run that ended by itself; ours always does.
+- Not tested: both sides with `--reproducible`, the one mode where equal text could be demanded.
+
+**B4 - speed.** 3 passes per side, 60 requests each (decode: replies of 32 tokens or more).
+
+| | first token, median / max | decode tok/s, median / max | total, median / max |
+|---|---|---|---|
+| Rust | 3.53 s / 16.18 s | 147.2 / 194.7 | 4.34 s / 18.06 s |
+| Basalt | 3.52 s / 17.82 s | 148.5 / 192.0 | 4.37 s / 19.57 s |
+
+No measurable difference.
+
+**B5 - cancel.**
+- (a) Closed after the first tokens: the engine ended the run 3 ms later; the next request was
+  answered correctly (equal to its reference).
+- (b) Closed 1.5 s into a 69,879-token prefill with nothing cached: BSTOP went out at once, but the
+  engine read the whole prompt and sent BDONE **13.3 s** after the close. The next request was correct,
+  but its first token took 16.0 s.
+- Cause: BSTOP only acts on a slot that is already decoding. Basalt's Python server sends `STOP`
+  during a prefill (serve/engine/process_batch.py:510), which sets the flag the read loop checks
+  (src/program/serve/protocol.cpp:442). The E4c-2b notes missed it. **Open:** send `STOP` while the
+  run is in prefill.
+
+**B6 - PMATCH.** The rule "ask once more when the answer is 0:0" is wrong, and harmless. Basalt asks
+again only when a slot changed since its last PMATCH (`epoch != slot_epoch`, process_batch.py:67). In
+the recording, handles 12 and 20 were asked while another request ran, and again after it ended: the
+second answers (0:172, 0:1260) differ only in what the slot holds. A server that runs one request at a
+time never needs it. On the real engine only the first request got 0:0, so the re-ask never fired.
+
+**B7 - end to end.** `dsh-rs exec --base-url http://127.0.0.1:8297/v1` answered in 9.6 s: 4 steps, 3
+tool calls, model 8.3 s (3287, 1225, 871 and 2924 ms), tools 1.3 s, 23,468 prompt and 726 output
+tokens. It named the 14 crates and described engine-server correctly, but not in 3 lines, and it
+corrected its own count (12, then 14) in the answer.
