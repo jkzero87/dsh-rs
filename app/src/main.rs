@@ -12,8 +12,10 @@ extern crate gpui_kit as gpui;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::mem::MaybeUninit;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::base::ElementExt as _;
@@ -43,7 +45,7 @@ mod layout_test;
 use client::{next_batch, Client, ClientOpts, ServerMsg};
 use notify::NotifyEvent;
 use state::{
-    defer_sentence, parse_turn_changes, todo_header, todo_header_not_updated, todo_shown_status,
+    defer_sentence, parse_turn_changes, todo_shown_status,
     AppMsg, ApprovalStatus, ChatState, Changes, DeltaEffect, Item, ItemKind, Status, TodoStatus,
 };
 
@@ -290,8 +292,10 @@ struct SessionChat {
     /// in order, until an idle sends them one at a time. The queue lives in
     /// the window (a session's chat), never in the engine.
     queue: Vec<String>,
-    /// The task-list card above the composer is folded to its header (Juan's
-    /// task list). Per session: folding one session does not fold another.
+    /// Design task step 5: the task list lives in the composer card's first
+    /// line — "TASK 2/4", its segment bar and the current task. The full list
+    /// is collapsed by default and expands on a click; the state is kept per
+    /// session, so folding one session does not fold another.
     todo_folded: bool,
 }
 
@@ -317,7 +321,9 @@ impl SessionChat {
             notice: None,
             repo_warning: None,
             queue: Vec::new(),
-            todo_folded: false,
+            // Design task step 5: the task list starts collapsed; a click in
+            // the composer card's first line expands it for this session.
+            todo_folded: true,
         }
     }
 }
@@ -419,9 +425,9 @@ impl ChatView {
             TextareaState::new(window, cx)
                 .placeholder("Ask something…  (Enter sends, Shift+Enter newline)")
                 .submit_on_enter(true)
-                // Piece 10 step 6b: the composer starts at 2 lines and
-                // grows with the text up to 8, then scrolls inside.
-                .auto_grow(2, 8)
+                // Design task step 5: the composer is one line high and grows
+                // with the text up to 8, then scrolls inside.
+                .auto_grow(1, 8)
         });
 
         // The first session: created here, empty, no resume (piece 10 step
@@ -2160,11 +2166,22 @@ impl Render for ChatView {
                         // Design task step 1: transcript rows carry a 1.4 line
                         // height (in rems, gpui's relative unit); the assistant
                         // prose overrides it to 1.55 on its own text view.
+                        // Design task step 3: the scroller stays full width so
+                        // its scrollbar lives at the window edge, while each
+                        // row's content sits in one centred column of at most
+                        // CONTENT_WIDTH (760 px) of text.
                         div()
                             .w_full()
+                            .flex()
+                            .justify_center()
                             .mt(gap)
                             .line_height(rems(1.4))
-                            .child(view.render_item(index, &weak, cx))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(theme::CONTENT_WIDTH)
+                                    .child(view.render_item(index, &weak, cx)),
+                            )
                             .into_any_element()
                     })
                 }
@@ -2352,6 +2369,7 @@ impl Render for ChatView {
                 .ghost()
                 .xsmall()
                 .dropdown_caret(true)
+                .min_w_0()
                 .on_prepaint({
                     let text_probe = text_probe.clone();
                     move |_, _, _| {
@@ -2369,6 +2387,9 @@ impl Render for ChatView {
         } else {
             div()
                 .id("folder-control")
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_sm()
                 .text_color(tokens.colors.muted_foreground)
                 .on_prepaint({
@@ -2388,6 +2409,7 @@ impl Render for ChatView {
             .ghost()
             .xsmall()
             .dropdown_caret(true)
+            .flex_shrink_0()
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;
                 for (label, value) in EFFORT_CHOICES {
@@ -2429,11 +2451,180 @@ impl Render for ChatView {
         } else {
             theme::nn_line()
         };
+        // Design task step 5: the task list is the composer card's first
+        // line. Collapsed by default it reads "TASK 2/4" + a segment bar +
+        // the current task; a click expands the full list. The fold state is
+        // kept per session. With no task list the line is absent and the
+        // textarea is the first child.
+        let task_section: Option<AnyElement> = self
+            .active_chat()
+            .map(|chat| {
+                (
+                    chat.state.todos.clone(),
+                    chat.todo_folded,
+                    chat.state.todos_stale,
+                )
+            })
+            .and_then(|(todos, folded, stale)| {
+                let todos = todos?;
+                if todos.is_empty() {
+                    return None;
+                }
+                let done = todos
+                    .iter()
+                    .filter(|t| t.status == TodoStatus::Completed)
+                    .count();
+                let total = todos.len();
+                let current = todos
+                    .iter()
+                    .find(|t| t.status == TodoStatus::InProgress)
+                    .or_else(|| todos.iter().find(|t| t.status == TodoStatus::Pending))
+                    .map(|t| t.content.clone());
+                let mut section = div()
+                    .id("todo-card")
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert("todo-card".into(), bounds);
+                        }
+                    });
+                // The first line: TASK n/m, the progress bar and the current
+                // task. A click folds or unfolds the full list; the chevron
+                // is a fixed-width MONO box (Dosis has no ▸/▾ glyphs).
+                let weak_fold = weak.clone();
+                let task_line = div()
+                    .id("todo-header")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::nn_row_hover()))
+                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        if let Some(view) = weak_fold.upgrade() {
+                            view.update(cx, |view, cx| {
+                                if let Some(chat) = view.active_chat_mut() {
+                                    chat.todo_folded = !chat.todo_folded;
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .child(theme::hud_label("TASK"))
+                    .child(
+                        div()
+                            .font_family(theme::MONO)
+                            .text_size(theme::TEXT_LABEL)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::nn_cyan())
+                            .child(format!("{done}/{total}")),
+                    )
+                    .child(theme::segment_bar(done, total))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(theme::TEXT_SMALL)
+                            .text_color(theme::nn_dim_ink())
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(current.unwrap_or_default()),
+                    )
+                    .child(marker_box(if folded { "▸" } else { "▾" }));
+                section = section.child(task_line);
+                if !folded {
+                    for entry in &todos {
+                        // The 2026-12-21 task: while the list is stale the
+                        // in-progress item takes the neutral pending mark —
+                        // a turn ended with the list unfinished, so nothing
+                        // may look like it is running.
+                        let shown = todo_shown_status(entry.status, stale);
+                        let (marker_color, text_color) = match shown {
+                            TodoStatus::Completed => (theme::nn_cyan(), theme::nn_dim_ink()),
+                            TodoStatus::InProgress => (theme::nn_amber(), theme::nn_ink()),
+                            TodoStatus::Pending => (theme::nn_dim_ink(), theme::nn_ink()),
+                        };
+                        section = section.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .px_3()
+                                .text_size(theme::TEXT_SMALL)
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .font_family(theme::MONO)
+                                        .text_color(marker_color)
+                                        .child(shown.marker()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_color(text_color)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(entry.content.clone()),
+                                ),
+                        );
+                    }
+                }
+                Some(section.into_any_element())
+            });
+
+        // Design task step 5: the context use lives on the composer's right
+        // side — "CTX 47%" with an eight-block bar, amber from 80 %. With no
+        // value the bar is empty and the number is a dash.
+        let ctx_tokens = self.active_chat().and_then(|chat| chat.state.context_tokens);
+        let ctx_percent = ctx_tokens.map(|t| {
+            ((t as f64) * 100.0 / (CONTEXT_WINDOW as f64))
+                .round()
+                .clamp(0.0, 100.0) as usize
+        });
+        let ctx_color = if ctx_percent.unwrap_or(0) >= 80 {
+            theme::nn_amber()
+        } else {
+            theme::nn_cyan()
+        };
+        let ctx_filled = ctx_percent.map(|p| (p * 8 + 50) / 100).unwrap_or(0);
+        let ctx_block: AnyElement = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_shrink_0()
+            .child(theme::hud_label("CTX"))
+            .child(
+                div()
+                    .font_family(theme::MONO)
+                    .text_size(theme::TEXT_LABEL)
+                    .text_color(ctx_color)
+                    .child(match ctx_percent {
+                        Some(p) => format!("{p}%"),
+                        None => "—".to_string(),
+                    }),
+            )
+            .child(theme::segment_bar_color(ctx_filled, 8, ctx_color))
+            .into_any_element();
+
         let composer_card = div()
             .flex()
             .flex_col()
             .w_full()
-            .rounded(px(10.))
+            .relative()
             .bg(theme::nn_card())
             .border_1()
             .border_color(composer_border)
@@ -2449,6 +2640,7 @@ impl Render for ChatView {
                     probe.borrow_mut().insert("composer".into(), bounds);
                 }
             })
+            .when_some(task_section, |this, section| this.child(section))
             .child(
                 Textarea::new(&self.textarea)
                     .appearance(false)
@@ -2463,12 +2655,15 @@ impl Render for ChatView {
                     .gap_2()
                     .px_3()
                     .pb_2()
+                    .flex_wrap()
                     .child(folder_control)
                     .child(effort_control)
                     .child(div().flex_1())
+                    .child(ctx_block)
                     .child(
                         send_button
                             .disabled(send_disabled)
+                            .flex_shrink_0()
                             .on_click({
                                 let weak = weak.clone();
                                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -2486,7 +2681,10 @@ impl Render for ChatView {
                                 }
                             }),
                     ),
-            );
+            )
+            // Design task step 5: square corners — the cyan HUD corners sit
+            // over the 1 px border instead of a rounded radius.
+            .child(theme::hud_corners());
 
         // Piece 10 step 7: the queue card sits above the composer. Messages
         // typed while the session runs wait here, in order. Every row is
@@ -2600,140 +2798,10 @@ impl Render for ChatView {
         // puts the same card at the bottom, full width with the current
         // side margins. The same TextareaState backs both placements, so
         // the draft, the focus and the cursor survive the move.
-        // Juan's task list (dsh's todo_write): a small card above the composer
-        // shows the session's list. One line per entry — ✓ done, ▶ in progress,
-        // ○ pending — with the done count in the header ("3 of 7"). It folds to
-        // its header, is hidden when the session has no list, and cuts long
-        // texts to one line. The list is cloned out of the state first so the
-        // click handler and the probes borrow only what they need.
-        let todo_card: Option<AnyElement> = self
-            .active_chat()
-            .map(|chat| {
-                (
-                    chat.state.todos.clone(),
-                    chat.todo_folded,
-                    chat.state.todos_stale,
-                )
-            })
-            .and_then(|(todos, folded, stale)| {
-                let todos = todos?;
-                // The 2026-12-21 task: a turn ended with the list still
-                // unfinished — the header says "not updated" and no item
-                // looks like it is running.
-                let header = if stale {
-                    todo_header_not_updated(&todos)
-                } else {
-                    todo_header(&todos)
-                };
-                let mut card = div()
-                    .id("todo-card")
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .rounded(px(10.))
-                    .bg(theme::nn_card())
-                    .border_1()
-                    .border_color(theme::nn_line())
-                    .px_3()
-                    .py_2()
-                    .overflow_hidden()
-                    .mb_1()
-                    .on_prepaint({
-                        let probe = probe.clone();
-                        move |bounds, _, _| {
-                            probe.borrow_mut().insert("todo-card".into(), bounds);
-                        }
-                    });
-                // The header folds the card to itself: "Task list", the done
-                // count, and a chevron that points down when open, right when
-                // folded.
-                let header_row = div()
-                    .id("todo-header")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .w_full()
-                    .cursor_pointer()
-                    .on_click({
-                        let weak = weak.clone();
-                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                            if let Some(view) = weak.upgrade() {
-                                view.update(cx, |view, cx| {
-                                    if let Some(chat) = view.active_chat_mut() {
-                                        chat.todo_folded = !chat.todo_folded;
-                                    }
-                                    cx.notify();
-                                });
-                            }
-                        }
-                    })
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme::nn_ink())
-                            .child("Task list"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme::nn_cyan())
-                            .child(header),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme::nn_dim_ink())
-                            .child(if folded { "▸" } else { "▾" }),
-                    );
-                card = card.child(header_row);
-                if !folded {
-                    for entry in &todos {
-                        // The 2026-12-21 task: while the card is stale the
-                        // in-progress item takes the neutral pending mark —
-                        // a turn ended with the list unfinished, so nothing
-                        // may look like it is running.
-                        let shown = todo_shown_status(entry.status, stale);
-                        let (marker_color, text_color) = match shown {
-                            TodoStatus::Completed => (theme::nn_cyan(), theme::nn_dim_ink()),
-                            TodoStatus::InProgress => (theme::nn_amber(), theme::nn_ink()),
-                            TodoStatus::Pending => (theme::nn_dim_ink(), theme::nn_ink()),
-                        };
-                        card = card.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .w_full()
-                                .text_sm()
-                                // The ✓/▶/○ marker is a fixed-width MONO box
-                                // (Dosis has no glyphs for them, ○ included).
-                                .child(
-                                    div()
-                                        .w(px(14.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .font_family(theme::MONO)
-                                        .text_color(marker_color)
-                                        .child(shown.marker()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_color(text_color)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(entry.content.clone()),
-                                ),
-                        );
-                    }
-                }
-                Some(card.into_any_element())
-            });
+        // Design task step 5: Juan's task list moved into the composer card —
+        // its first line is built above as `task_section` ("TASK n/m", the
+        // segment bar and the current task, collapsed by default). The
+        // standalone card that used to sit above the composer is gone.
 
         let empty_session = self.active_items().is_empty();
         let (conversation, composer_bottom): (AnyElement, Option<AnyElement>) = if empty_session {
@@ -2788,19 +2856,16 @@ impl Render for ChatView {
                     .child(conversation_scroller)
                     .into_any_element(),
                 Some({
-                    // The task-list card sits above the composer (and below the
-                    // transcript): first in the bottom stack, before the queue
-                    // and the composer card. Hidden when the session has no list.
-                    let mut bottom = div()
+                    // Design task step 5: the task list lives in the composer
+                    // card's first line, so the bottom stack is the queue and
+                    // the composer card only. The queue keeps working above the
+                    // composer, as do the warnings.
+                    div()
                         .flex_shrink_0()
                         .w_full()
                         .px_4()
                         .pt_1()
-                        .pb_2();
-                    if let Some(card) = todo_card {
-                        bottom = bottom.child(card);
-                    }
-                    bottom
+                        .pb_2()
                         .child(queue_slot)
                         .child(composer_card)
                         .into_any_element()
@@ -2952,45 +3017,52 @@ impl Render for ChatView {
             Some(footer)
         };
 
-        // The sidebar (piece 10 step 4b): a 240 px column with the new-session
-        // button and the session rows. The rows container scrolls on its own;
-        // the layout test guards it inside the window. Each row shows a status
-        // dot (waiting approval: destructive, running: accent, idle: none), a
-        // first-line title preview, and the folder · age line.
+        // The sidebar (design task step 4): a 240 px column with the
+        // new-session button and the session rows, grouped under hud labels by
+        // the local date of the last update. The rows container scrolls on its
+        // own; the layout test guards it inside the window. Each row shows one
+        // title line (cut with an ellipsis) over the folder · age line, where a
+        // running session says RUNNING (cyan) and one waiting for approval says
+        // WAITING (amber); the active row keeps its teal background and gains a
+        // 3 px cyan left bar.
         let sidebar = self.sidebar.then(|| {
-            let rows: Vec<_> = self
-                .rows
-                .iter()
-                .map(|row| {
-                    let active = self.active.as_deref() == Some(row.id.as_str());
-                    let title = first_line_preview(&row.title, 34);
-                    let sub = format!(
-                        "{} · {}",
-                        folder_name(&row.cwd),
-                        age_label(row.updated)
-                    );
-                    let dot_color = if row.waiting_approval {
-                        Some(tokens.colors.destructive)
-                    } else if row.running {
-                        Some(theme::nn_cyan())
-                    } else {
-                        None
-                    };
-                    let weak_row = weak.clone();
-                    let session_id = row.id.clone();
-                    // Piece 10 step 5: the skin's row states — active
-                    // `#22E4F224`, hover `#22E4F214` (skin.css).
-                    let row_bg = if active {
-                        theme::nn_row_active()
-                    } else {
-                        Hsla::transparent_black()
-                    };
+            // Design task step 4: group the rows by the local date of the
+            // last update. The server sends them newest-first, so a group's
+            // header is emitted the first time its group shows up.
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let tz_offset = local_utc_offset_secs();
+            let today = local_day_number(now_ms, tz_offset);
+            let mut rows: Vec<AnyElement> = Vec::new();
+            let mut last_group: Option<SidebarGroup> = None;
+            for row in self.rows.iter() {
+                let group = sidebar_group(local_day_number(row.updated, tz_offset), today);
+                if last_group != Some(group) {
+                    rows.push(group_header(group));
+                    last_group = Some(group);
+                }
+                let active = self.active.as_deref() == Some(row.id.as_str());
+                // Design task step 4: the title is a pure function over the
+                // first prompt; the row cuts it with an ellipsis.
+                let title = sidebar_title(&row.title, &row.title);
+                let folder = folder_name(&row.cwd);
+                let weak_row = weak.clone();
+                let session_id = row.id.clone();
+                // Piece 10 step 5: the skin's row states — active
+                // `#22E4F224`, hover `#22E4F214` (skin.css).
+                let row_bg = if active {
+                    theme::nn_row_active()
+                } else {
+                    Hsla::transparent_black()
+                };
+                rows.push(
                     div()
                         .id(format!("session-row-{}", row.id))
+                        .relative()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
+                        .flex_col()
                         .px_3()
                         .py_2()
                         .cursor_pointer()
@@ -3003,39 +3075,68 @@ impl Render for ChatView {
                                 view.update(cx, |v, cx| v.open_session(&session_id, cx));
                             }
                         })
+                        // Design task step 4: one title line, cut with an
+                        // ellipsis. The active session's title is 600.
                         .child(
                             div()
-                                .size(px(8.))
-                                .rounded_full()
-                                .bg(dot_color.unwrap_or(Hsla::transparent_black())),
+                                .text_sm()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .when(active, |this| {
+                                    this.font_weight(FontWeight::SEMIBOLD)
+                                })
+                                .child(title),
                         )
+                        // Design task step 4: folder and age; a running
+                        // session shows RUNNING (cyan) and one waiting for
+                        // approval shows WAITING (amber) in place of the age.
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .text_sm()
                                 .flex()
-                                .flex_col()
-                                // Design task step 1: the active session's
-                                // title is 600 (Dosis SemiBold); the rest of
-                                // the rows keep the 500 body weight.
+                                .flex_row()
+                                .items_center()
+                                .min_w_0()
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .when(active, |this| {
-                                            this.font_weight(FontWeight::SEMIBOLD)
-                                        })
-                                        .child(title),
+                                        .text_color(tokens.colors.muted_foreground)
+                                        .child(folder),
                                 )
                                 .child(
                                     div()
-                                        .text_sm()
                                         .text_color(tokens.colors.muted_foreground)
-                                        .child(sub),
-                                ),
+                                        .child(" · "),
+                                )
+                                .child(if row.waiting_approval {
+                                    div()
+                                        .text_color(theme::nn_amber())
+                                        .child("WAITING")
+                                } else if row.running {
+                                    div()
+                                        .text_color(theme::nn_cyan())
+                                        .child("RUNNING")
+                                } else {
+                                    div()
+                                        .text_color(tokens.colors.muted_foreground)
+                                        .child(age_label(row.updated))
+                                }),
                         )
-                        .into_any_element()
-                })
-                .collect();
+                        // Design task step 4: the active row gains a 3 px cyan
+                        // bar down its left edge.
+                        .when(active, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(3.))
+                                    .bg(theme::nn_cyan()),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
             // Piece 10 step 5: the frosted sidebar of skin.css — the
             // pre-blurred wallpaper under a `#040E14C7` wash, and the neon
             // edge where the skin draws a cyan→magenta border-image. The
@@ -3233,13 +3334,21 @@ impl Render for ChatView {
         // and footer included — above the wallpaper and the main veil.
         // Piece 10 step 6b: the layer draws in both states, so the photo
         // stays equally calm and does not jump at the first message.
+        // Design task step 3: in a reading session the panel below carries
+        // the darkness behind the text, so the wash outside it is lighter
+        // than today's; the empty session keeps today's wash untouched.
+        let wash = if empty_session {
+            theme::nn_chat_wash()
+        } else {
+            theme::nn_chat_wash().alpha(0.3)
+        };
         chat_column = chat_column.child(
             div()
                 .absolute()
                 .top_0()
                 .left_0()
                 .size_full()
-                .bg(theme::nn_chat_wash())
+                .bg(wash)
                 .on_prepaint({
                     let probe = probe.clone();
                     move |bounds, _, _| {
@@ -3247,6 +3356,30 @@ impl Render for ChatView {
                     }
                 }),
         );
+        // Design task step 3: the reading panel — full height, #050E14 at
+        // ~90%, READING_PANEL_WIDTH (the 760 px column plus a 24 px gutter
+        // each side), centred; it fills the chat area when the window is too
+        // narrow. The empty session keeps today's look, so it gets no panel.
+        if !empty_session {
+            chat_column = chat_column.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .mx_auto()
+                    .w_full()
+                    .max_w(theme::READING_PANEL_WIDTH)
+                    .bg(theme::nn_bg().alpha(0.9))
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert("chat-panel".into(), bounds);
+                        }
+                    }),
+            );
+        }
         let mut chat_column = chat_column.child(conversation);
         if let Some(notice) = notice {
             chat_column = chat_column.child(notice);
@@ -3260,7 +3393,21 @@ impl Render for ChatView {
             chat_column = chat_column.child(banner);
         }
         if let Some(bottom) = composer_bottom {
-            chat_column = chat_column.child(bottom);
+            // Design task step 3: the task list and the composer share the
+            // same centred reading column as the transcript, so the bottom
+            // stack sits in the same 760 px column (and the same panel).
+            chat_column = chat_column.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(theme::CONTENT_WIDTH)
+                            .child(bottom),
+                    ),
+            );
         }
         if let Some(footer) = footer {
             chat_column = chat_column.child(footer);
@@ -3357,8 +3504,11 @@ impl ChatView {
                     // left bar and the `-4px 0 14px #FF2E8822` glow. GPUI
                     // has no per-side border colour, so the bar is a child
                     // strip with the bubble's rounded left corners.
+                    // Design task step 3: the bubble keeps its card, magenta
+                    // bar and glow, but is capped at 85% of the reading column
+                    // (a fraction, so it scales when the window is narrow).
                     div()
-                        .max_w(px(620.))
+                        .max_w(relative(0.85))
                         .px_3()
                         .py_2()
                         .rounded(px(8.))
@@ -3411,7 +3561,9 @@ impl ChatView {
                     .w_full()
                     .px_4()
                     .text_sm()
-                    .text_color(tokens.colors.muted_foreground)
+                    // Design task step 3: reasoning rows are the most muted
+                    // tone in the transcript.
+                    .text_color(theme::nn_dim_ink().alpha(0.65))
                     .cursor_pointer()
                     .on_click({
                         let weak = weak.clone();
@@ -3423,14 +3575,26 @@ impl ChatView {
                             }
                         }
                     })
-                    // The ▸/▾ marker is a fixed-width MONO box (Dosis lacks
-                    // it); the preview text follows.
+                    // Design task step 3: the ▸/▾ marker is a fixed-width
+                    // MONO box (Dosis lacks it); the preview is one line, cut
+                    // with an ellipsis.
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .child(marker_box(marker))
-                            .child(format!("reasoning · {preview}")),
+                            .child(
+                                div()
+                                    .mr(theme::SP_XS)
+                                    .child(marker_box(marker)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(format!("reasoning · {preview}")),
+                            ),
                     );
                 if item.open {
                     div()
@@ -3440,7 +3604,7 @@ impl ChatView {
                                 .px_6()
                                 .pb_2()
                                 .text_sm()
-                                .text_color(tokens.colors.muted_foreground)
+                                .text_color(theme::nn_dim_ink().alpha(0.65))
                                 .child(item.text.clone()),
                         )
                 } else {
@@ -3462,6 +3626,14 @@ impl ChatView {
                                 .selectable(true)
                                 .stream_fade(true)
                                 .style(text_view_style())
+                                // Design task step 3: bullet/number markers get
+                                // the dim ink through the kit's list_style (a
+                                // kit refinement, not a patch), so lists read
+                                // as one calm surface.
+                                .list_style(
+                                    StyleRefinement::default()
+                                        .text_color(theme::nn_dim_ink()),
+                                )
                                 .line_height(rems(1.55))
                                 .into_any_element()
                         })
@@ -3471,17 +3643,15 @@ impl ChatView {
                 let Some(tool) = &item.tool else {
                     return div();
                 };
-                let (mut marker, mut color) = match tool.status {
-                    state::ToolStatus::Running => ("⋯", tokens.colors.muted_foreground),
+                let (mut marker, mut failed) = match tool.status {
+                    state::ToolStatus::Running => ("⋯", false),
                     // A ran bash call is never an error in dsh, but a
                     // non-zero exit or a killed command still reads as a
                     // failure: the trailing marker in the result text (the
                     // `result_note`) turns the tick into a cross.
-                    state::ToolStatus::Ok if tool.result_note.is_some() => {
-                        ("✗", tokens.colors.destructive_foreground)
-                    }
-                    state::ToolStatus::Ok => ("✓", tokens.colors.muted_foreground),
-                    state::ToolStatus::Error => ("✗", tokens.colors.destructive_foreground),
+                    state::ToolStatus::Ok if tool.result_note.is_some() => ("✗", true),
+                    state::ToolStatus::Ok => ("✓", false),
+                    state::ToolStatus::Error => ("✗", true),
                 };
                 let mut note = tool.result_note.clone();
                 // Piece: background commands — a background job row with a job
@@ -3492,23 +3662,28 @@ impl ChatView {
                 if tool.background {
                     if let Some(job) = &tool.job {
                         marker = job.marker();
-                        color = if job.running || job.ok {
-                            tokens.colors.muted_foreground
-                        } else {
-                            tokens.colors.destructive_foreground
-                        };
+                        failed = !(job.running || job.ok);
                         note = Some(job.text());
                     }
                 }
-                // The marker is drawn separately in a fixed-width MONO box
-                // (Dosis has no ✓/✗/⋯ glyphs); the name, args and note follow.
-                let mut line = tool.name.clone();
+                // Design task step 3: the tick is cyan while the call is ok or
+                // running and stays red when it failed (red = failed). The
+                // tool name reads in the dim ink and its argument in a more
+                // muted tone; the row is one line, cut with an ellipsis.
+                let tick_color = if failed {
+                    tokens.colors.destructive_foreground
+                } else {
+                    theme::nn_cyan()
+                };
+                let mut argument = String::new();
                 if !tool.args.is_empty() {
-                    line.push(' ');
-                    line.push_str(&tool.args);
+                    argument.push_str(&tool.args);
                 }
                 if let Some(note) = &note {
-                    line.push_str(&format!(" — {note}"));
+                    if !argument.is_empty() {
+                        argument.push(' ');
+                    }
+                    argument.push_str(&format!("— {note}"));
                 }
                 div()
                     .w_full()
@@ -3527,9 +3702,27 @@ impl ChatView {
                         div()
                             .flex()
                             .items_center()
-                            .text_color(color)
-                            .child(marker_box(marker))
-                            .child(line),
+                            .child(
+                                div()
+                                    .text_color(tick_color)
+                                    .mr(theme::SP_XS)
+                                    .child(marker_box(marker)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme::nn_dim_ink())
+                                    .flex_shrink_0()
+                                    .child(format!("{} ", tool.name)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(theme::nn_dim_ink().alpha(0.8))
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(argument),
+                            ),
                     )
             }
             ItemKind::Notice => div()
@@ -3603,8 +3796,10 @@ impl ChatView {
                             // surface, so the card takes the theme's
                             // language — opaque `#0A1C24` (the translucent
                             // card would need a live blur), the amber neon
-                            // as its edge and a soft amber glow.
-                            .rounded(px(8.))
+                            // as its edge and a soft amber glow. Design task
+                            // step 5: square corners with amber HUD corners
+                            // over the 1 px border.
+                            .relative()
                             .border_1()
                             .border_color(theme::nn_amber())
                             .bg(theme::nn_card_solid())
@@ -3705,8 +3900,11 @@ impl ChatView {
                                     .gap_2()
                                     .pt_1()
                                     .child(deny_button)
-                                    .child(allow_button),
-                            ),
+                                    .child(allow_button)
+                            )
+                            // Design task step 5: amber HUD corners in the
+                            // top-left and bottom-right of the approval card.
+                            .child(theme::hud_corners_color(theme::nn_amber())),
                     )
             }
             // Piece 11: the end-of-turn file-changes card. Folded by default
@@ -3779,6 +3977,13 @@ impl ChatView {
                 let open_file = chat.open_diff_file.get(&index).copied();
                 let mut card = div()
                     .w_full()
+                    // Design task step 5: the unfolded file-changes card is a
+                    // HUD card — square corners, 1 px line border, the card
+                    // surface, and cyan corners (added as its last child).
+                    .relative()
+                    .border_1()
+                    .border_color(theme::nn_line())
+                    .bg(theme::nn_card())
                     .px_4()
                     .pb_1()
                     .child(header)
@@ -3882,6 +4087,8 @@ impl ChatView {
                             .child(format!("… {note}")),
                     );
                 }
+                // Design task step 5: the cyan HUD corners close the card.
+                card = card.child(theme::hud_corners());
                 div().child(card)
             }
         }
@@ -3893,15 +4100,20 @@ impl ChatView {
 /// user messages. Returns the top margin for the item at `index`; the first
 /// row sits flush against the top of the scroller.
 fn row_gap(items: &[Item], index: usize) -> Pixels {
-    let is_block = |kind: ItemKind| matches!(kind, ItemKind::AssistantText | ItemKind::User);
     if index == 0 || index >= items.len() {
         return px(0.);
     }
-    if is_block(items[index - 1].kind) || is_block(items[index].kind) {
-        theme::SP_MD
-    } else {
-        theme::SP_XS
+    let prev = items[index - 1].kind;
+    let cur = items[index].kind;
+    // Design task step 3: 24 px before a user message, 16 px around
+    // assistant text, 4 px between tool and reasoning rows.
+    if matches!(cur, ItemKind::User) {
+        return theme::SP_XL;
     }
+    if matches!(cur, ItemKind::AssistantText) || matches!(prev, ItemKind::AssistantText) {
+        return theme::SP_LG;
+    }
+    theme::SP_XS
 }
 
 /// The session folder's basename, used as the window title and the title-bar
@@ -3943,11 +4155,16 @@ fn marker_box(marker: &'static str) -> impl IntoElement {
 /// field keeps its themed value. STEP 3 extends this with the paragraph gap
 /// and the list markers.
 fn text_view_style() -> TextViewStyle {
-    TextViewStyle::default().code_block(
-        StyleRefinement::default()
-            .font_family(theme::MONO)
-            .text_size(px(13.)),
-    )
+    TextViewStyle::default()
+        // Design task step 3: the paragraph gap is set through the kit's
+        // TextViewStyle (never by patching the kit), a touch tighter than the
+        // 0.75 rem default for a cleaner reading column.
+        .paragraph_gap(rems(0.5))
+        .code_block(
+            StyleRefinement::default()
+                .font_family(theme::MONO)
+                .text_size(px(13.)),
+        )
 }
 
 /// Piece 11: one file's diff as coloured monospace lines. A line starting
@@ -4014,6 +4231,218 @@ fn age_label(updated_ms: u64) -> String {
     } else {
         format!("{}d", age_s / 86_400)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Design task step 4: the grouped sidebar. Titles come from a pure function
+// over the first prompt; rows are bucketed by the local date of the last
+// update. The app has no date crate, so the local UTC offset is read once
+// from libc's `localtime_r` (no new crate: an `extern "C"` declaration only).
+// ---------------------------------------------------------------------------
+
+/// Leading lines or sentences that are task boilerplate, not a session title
+/// (design task step 4). A sentence that starts with one of these is skipped
+/// when looking for the first remaining sentence.
+const TITLE_SKIP_PREFIXES: [&str; 6] = [
+    "Repo:",
+    "Today is",
+    "Start with",
+    "First save",
+    "Print",
+    "Modify only",
+];
+
+/// The maximum length of a sidebar title (design task step 4).
+const SIDEBAR_TITLE_MAX: usize = 48;
+
+/// The four sidebar groups (design task step 4), in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarGroup {
+    Today,
+    Yesterday,
+    Last7Days,
+    Older,
+}
+
+impl SidebarGroup {
+    /// The hud label that heads the group (design task step 4).
+    fn label(self) -> &'static str {
+        match self {
+            SidebarGroup::Today => "TODAY //",
+            SidebarGroup::Yesterday => "YESTERDAY //",
+            SidebarGroup::Last7Days => "LAST 7 DAYS //",
+            SidebarGroup::Older => "OLDER //",
+        }
+    }
+}
+
+/// Which group a session falls into for a given local day (design task step
+/// 4). `today` is today's local day number; days at or after it are Today, the
+/// day before is Yesterday, the rest within seven days are Last7Days, and
+/// anything older is Older.
+fn sidebar_group(row_day: i64, today: i64) -> SidebarGroup {
+    if row_day >= today {
+        SidebarGroup::Today
+    } else if row_day == today - 1 {
+        SidebarGroup::Yesterday
+    } else if row_day >= today - 7 {
+        SidebarGroup::Last7Days
+    } else {
+        SidebarGroup::Older
+    }
+}
+
+/// The hud label that heads a sidebar group (design task step 4).
+fn group_header(group: SidebarGroup) -> AnyElement {
+    div()
+        .px_3()
+        .pt_3()
+        .pb_1()
+        .child(theme::hud_label(group.label()))
+        .into_any_element()
+}
+
+/// The local UTC offset in seconds, read once from `localtime_r` (design task
+/// step 4). A failed call falls back to 0 (UTC), which only shifts the group
+/// boundaries by a few hours.
+fn local_utc_offset_secs() -> i64 {
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(read_utc_offset_secs)
+}
+
+/// glibc's `struct tm` as laid out on x86_64 (design task step 4). Only
+/// `tm_gmtoff` is read; the earlier fields keep their order so the offset
+/// lands at the right place (after `tm_isdst`, 8-byte aligned).
+#[repr(C)]
+struct Tm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+    tm_gmtoff: i64,
+    tm_zone: *const i8,
+}
+
+extern "C" {
+    fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+}
+
+/// Read the local UTC offset from `localtime_r` (design task step 4). Returns
+/// 0 if the call fails or yields an implausible offset.
+fn read_utc_offset_secs() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut tm = MaybeUninit::<Tm>::uninit();
+    // Safety: `localtime_r` writes through `result` and returns it; the
+    // pointer is valid for the call and `tm` outlives it. `secs` is a valid
+    // `time_t` (i64 on x86_64 Linux).
+    let ptr = unsafe { localtime_r(&secs, tm.as_mut_ptr()) };
+    if ptr.is_null() {
+        return 0;
+    }
+    // Safety: `ptr` is non-null and points to the initialised `tm`.
+    let offset = unsafe { (*ptr).tm_gmtoff };
+    // A real zone offset is within ±14 h; anything else means the struct did
+    // not line up, so fall back to UTC.
+    if offset.abs() <= 14 * 3600 {
+        offset
+    } else {
+        0
+    }
+}
+
+/// The local day number for an instant (design task step 4): whole days since
+/// the epoch at the given UTC offset. Used to bucket sessions into groups.
+fn local_day_number(epoch_ms: u64, offset_secs: i64) -> i64 {
+    ((epoch_ms as i64) / 1000 + offset_secs).div_euclid(86_400)
+}
+
+/// The sidebar title for a session (design task step 4). `first_prompt` is
+/// the session's first user message; `current_title` is the fallback. A
+/// `GOAL:` line wins; else the first sentence that is not boilerplate; else
+/// the current title. The result is at most 48 characters, cut at a word.
+fn sidebar_title(first_prompt: &str, current_title: &str) -> String {
+    if let Some(idx) = first_prompt.find("GOAL:") {
+        let rest = &first_prompt[idx + "GOAL:".len()..];
+        let goal = rest.lines().next().unwrap_or("").trim();
+        if !goal.is_empty() {
+            return truncate_words(goal, SIDEBAR_TITLE_MAX);
+        }
+    }
+    for sentence in split_sentences(first_prompt) {
+        let s = sentence.trim();
+        if s.is_empty() || TITLE_SKIP_PREFIXES.iter().any(|p| s.starts_with(p)) {
+            continue;
+        }
+        return truncate_words(s, SIDEBAR_TITLE_MAX);
+    }
+    truncate_words(current_title.trim(), SIDEBAR_TITLE_MAX)
+}
+
+/// Split `text` into sentences (design task step 4). A sentence ends at a
+/// newline or at `.`, `!` or `?` followed by a boundary (end, space, newline
+/// or tab), so tokens like `dsh-rs` or `1.5` stay whole.
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        current.push(c);
+        let ends = c == '\n' || matches!(c, '.' | '!' | '?');
+        if !ends {
+            continue;
+        }
+        if matches!(c, '.' | '!' | '?')
+            && !matches!(chars.peek(), None | Some(' ') | Some('\n') | Some('\t'))
+        {
+            continue;
+        }
+        let trimmed = current.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+        current.clear();
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+/// Cut `s` to at most `max` characters on a word boundary (design task step
+/// 4). If the first word alone is longer than `max`, it is hard-cut. No
+/// ellipsis is added; the row clips with CSS.
+fn truncate_words(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for word in s.split_whitespace() {
+        let needed = if out.is_empty() {
+            word.chars().count()
+        } else {
+            out.chars().count() + 1 + word.chars().count()
+        };
+        if needed > max {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.is_empty() {
+        return s.chars().take(max).collect();
+    }
+    out
 }
 
 struct Args {
@@ -4229,7 +4658,7 @@ fn main() {
             // Design task step 1: register the embedded Dosis / JetBrains
             // Mono faces before the first window opens. On failure, log one
             // line and keep today's fonts — the window must still open.
-            let fonts_registered = match theme::register_embedded_fonts(&cx.text_system()) {
+            let fonts_registered = match theme::register_embedded_fonts(cx.text_system()) {
                 Ok(()) => true,
                 Err(e) => {
                     eprintln!(
@@ -4296,9 +4725,102 @@ mod tests {
     // recursion limit while expanding `#[test]` (the bin target is fine);
     // explicit imports keep the test target building.
     use super::{
-        classify_send, find_server_above, format_count, is_unknown_command, named_repo_path,
-        repo_warning, SendKind,
+        classify_send, find_server_above, format_count, is_unknown_command, local_day_number,
+        local_utc_offset_secs, named_repo_path, repo_warning, sidebar_group, sidebar_title,
+        truncate_words, SendKind, SidebarGroup,
     };
+
+    // ------------------------------------------------------------------
+    // Design task step 4: the sidebar title is a pure function over the
+    // first prompt, and rows are bucketed by local date. Prompts below are
+    // real ones from ~/.local/share/dsh-rs/sessions (read only) plus short
+    // ones Juan typed.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn sidebar_title_uses_the_goal_when_present() {
+        let prompt =
+            "Today is 2026-12-22. Repo: ~/dsh-rs.\nGOAL: fix the compaction summary bug\n";
+        assert_eq!(
+            sidebar_title(prompt, "Today is 2026-12-22."),
+            "fix the compaction summary bug"
+        );
+    }
+
+    #[test]
+    fn sidebar_title_skips_leading_boilerplate() {
+        let prompt = "Today is 2026-12-22. Repo: ~/dsh-rs, branch main.\nStart with git status -sb.\nFix the ellipsis in the sidebar rows.\n";
+        assert_eq!(
+            sidebar_title(prompt, "Today is 2026-12-22."),
+            "Fix the ellipsis in the sidebar rows."
+        );
+    }
+
+    #[test]
+    fn sidebar_title_keeps_a_short_prompt_as_is() {
+        assert_eq!(
+            sidebar_title(
+                "quien es el presidente de colombia",
+                "quien es el presidente de colombia"
+            ),
+            "quien es el presidente de colombia"
+        );
+    }
+
+    #[test]
+    fn sidebar_title_falls_back_to_the_current_title() {
+        let prompt = "Today is 2026-12-22. Repo: ~/dsh-rs, branch main, HEAD f73f13f.";
+        assert_eq!(
+            sidebar_title(prompt, "Audit real dsh-rs sessions"),
+            "Audit real dsh-rs sessions"
+        );
+    }
+
+    #[test]
+    fn sidebar_title_cuts_at_a_word_within_48() {
+        let long = "keep the retro cyberpunk look and make it cleaner and more polished and easier to read today";
+        let title = sidebar_title(&format!("GOAL: {long}"), "x");
+        assert!(title.chars().count() <= 48, "{title}");
+        assert!(!title.ends_with(' '), "{title}");
+        // The cut lands on a word boundary, not mid-word.
+        assert_eq!(title, "keep the retro cyberpunk look and make it");
+    }
+
+    #[test]
+    fn truncate_words_hard_cuts_one_oversized_word() {
+        assert_eq!(truncate_words("supercalifragilistic", 10), "supercalif");
+        assert_eq!(truncate_words("ab cd", 10), "ab cd");
+    }
+
+    #[test]
+    fn sidebar_group_buckets_by_local_day() {
+        let today = 1000;
+        assert_eq!(sidebar_group(1000, today), SidebarGroup::Today);
+        assert_eq!(sidebar_group(1200, today), SidebarGroup::Today);
+        assert_eq!(sidebar_group(999, today), SidebarGroup::Yesterday);
+        assert_eq!(sidebar_group(998, today), SidebarGroup::Last7Days);
+        assert_eq!(sidebar_group(993, today), SidebarGroup::Last7Days);
+        assert_eq!(sidebar_group(992, today), SidebarGroup::Older);
+    }
+
+    #[test]
+    fn local_day_number_uses_the_offset() {
+        assert_eq!(local_day_number(0, 0), 0);
+        assert_eq!(local_day_number(86_400_000, 0), 1);
+        // 23:59:59 UTC is already the next local day one hour east of UTC.
+        assert_eq!(local_day_number(86_399_999, 3_600), 1);
+        // 00:00:01 UTC is still the previous local day one hour west of UTC.
+        assert_eq!(local_day_number(1, -3_600), -1);
+    }
+
+    #[test]
+    fn local_utc_offset_is_plausible() {
+        let offset = local_utc_offset_secs();
+        assert!(
+            offset.abs() <= 14 * 3600,
+            "implausible tz offset: {offset}"
+        );
+    }
 
     /// The 2026-12-22 audit, real case 1: "Repo: ~/dsh-rs, branch main,
     /// HEAD x" names ~/dsh-rs — the path ends at the first comma. From a

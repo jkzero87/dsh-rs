@@ -295,6 +295,204 @@ async fn chat_wash_covers_the_column_in_both_states(cx: &mut TestAppContext) {
     );
 }
 
+/// Design task step 3: the reading panel behind the transcript is capped at
+/// READING_PANEL_WIDTH and centred in the chat column; when the column is
+/// narrower than the panel it fills the column instead. Checked at a wide
+/// window — at 960 px the column is only ~720 px, so the panel fills it and
+/// centring cannot be observed.
+#[gpui_kit::test]
+async fn reading_panel_is_centred_and_capped(cx: &mut TestAppContext) {
+    const WIDE: f32 = 1700.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDE, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    // One item => a reading session => the panel draws.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+            });
+            v.scroller.update(cx, |s, cx| s.append(1, cx));
+        });
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let bounds = capture.borrow();
+    let panel = bounds
+        .get("chat-panel")
+        .cloned()
+        .expect("no chat-panel bounds in a reading session");
+    let column = bounds
+        .get("chat-column")
+        .cloned()
+        .expect("no chat-column bounds");
+
+    // The column at 1700 px is ~1460 px wide, so the panel must be capped at
+    // READING_PANEL_WIDTH, not stretched to the column.
+    assert!(
+        panel.size.width <= super::theme::READING_PANEL_WIDTH + px(1.),
+        "the reading panel is wider than READING_PANEL_WIDTH: {panel:?}"
+    );
+    // And it must sit centred inside the chat column.
+    let column_centre = column.origin.x + column.size.width / 2.;
+    let panel_centre = panel.origin.x + panel.size.width / 2.;
+    assert!(
+        (column_centre - panel_centre).abs() < px(2.),
+        "the reading panel is not centred in the column: column {column:?}, \
+         panel {panel:?}"
+    );
+}
+
+/// Design task step 6: a width sweep. At 600, 1000 and 1700 px the reading
+/// column stays centred in the chat column (filling it when the window is too
+/// narrow), nothing overlaps, and the composer stays visible at the bottom
+/// with 200 transcript rows.
+async fn reading_layout_holds_at_width(cx: &mut TestAppContext, width: f32) {
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, width, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // 200 transcript rows: a long reading column that must scroll
+            // while the composer and footer stay visible.
+            for i in 0..200 {
+                view.active_state_mut().unwrap().items.push(Item {
+                    kind: if i % 2 == 0 {
+                        ItemKind::AssistantText
+                    } else {
+                        ItemKind::User
+                    },
+                    text: format!("message {i} with a row of text"),
+                    tool: None,
+                    open: false,
+                    approval: None,
+                    changes: None,
+                });
+            }
+            view.scroller.update(cx, |s, cx| s.append(200, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+
+    // Every measured region lies fully inside the window and has a size.
+    for name in ["composer", "send", "conversation", "chat-column", "chat-panel"] {
+        let b = get(name);
+        assert!(
+            b.size.width > px(0.) && b.size.height > px(0.),
+            "`{name}` collapsed to zero size at {width}px: {b:?}"
+        );
+        assert!(
+            b.origin.x >= px(0.)
+                && b.origin.y >= px(0.)
+                && b.origin.x + b.size.width <= px(width)
+                && b.origin.y + b.size.height <= px(H),
+            "`{name}` is outside the {width}px window: {b:?}"
+        );
+    }
+    if let Some(b) = bounds.get("footer") {
+        assert!(
+            b.origin.x >= px(0.)
+                && b.origin.y >= px(0.)
+                && b.origin.x + b.size.width <= px(width)
+                && b.origin.y + b.size.height <= px(H),
+            "the footer is outside the {width}px window: {b:?}"
+        );
+    }
+
+    // Nothing overlaps vertically: the transcript sits above the composer.
+    let conversation = get("conversation");
+    let composer = get("composer");
+    assert!(
+        composer.origin.y
+            >= conversation.origin.y + conversation.size.height - px(2.),
+        "the composer overlaps the transcript at {width}px: \
+         conversation {conversation:?}, composer {composer:?}"
+    );
+
+    // The reading column is centred in the chat column at every width; when
+    // the window is too narrow the panel fills the column instead of being
+    // stretched past it.
+    let column = get("chat-column");
+    let panel = get("chat-panel");
+    let column_centre = column.origin.x + column.size.width / 2.;
+    let panel_centre = panel.origin.x + panel.size.width / 2.;
+    assert!(
+        (column_centre - panel_centre).abs() <= px(2.),
+        "the reading column is not centred at {width}px: \
+         column {column:?}, panel {panel:?}"
+    );
+    if width >= 1700. {
+        assert!(
+            panel.size.width <= super::theme::READING_PANEL_WIDTH + px(1.),
+            "the panel is wider than READING_PANEL_WIDTH at {width}px: {panel:?}"
+        );
+    }
+
+    // The sidebar, when shown, stays inside the window and clear of the chat
+    // column.
+    if let Some(sidebar) = bounds.get("sidebar") {
+        assert!(
+            sidebar.origin.x >= px(0.)
+                && sidebar.origin.y >= px(0.)
+                && sidebar.origin.x + sidebar.size.width <= px(width)
+                && sidebar.origin.y + sidebar.size.height <= px(H),
+            "the sidebar is outside the {width}px window: {sidebar:?}"
+        );
+        assert!(
+            sidebar.origin.x + sidebar.size.width <= column.origin.x + px(2.),
+            "the sidebar overlaps the chat column at {width}px: \
+             sidebar {sidebar:?}, column {column:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+async fn layout_at_600px_centres_the_column_and_keeps_the_composer_visible(
+    cx: &mut TestAppContext,
+) {
+    reading_layout_holds_at_width(cx, 600.).await;
+}
+
+#[gpui_kit::test]
+async fn layout_at_1000px_centres_the_column_and_keeps_the_composer_visible(
+    cx: &mut TestAppContext,
+) {
+    reading_layout_holds_at_width(cx, 1000.).await;
+}
+
+#[gpui_kit::test]
+async fn layout_at_1700px_centres_the_column_and_keeps_the_composer_visible(
+    cx: &mut TestAppContext,
+) {
+    reading_layout_holds_at_width(cx, 1700.).await;
+}
+
 #[gpui_kit::test]
 async fn fifty_items_keep_controls_inside_the_window(cx: &mut TestAppContext) {
     let capture = probe();
@@ -2472,12 +2670,13 @@ fn send_in_window(
     .unwrap();
 }
 
-/// Juan's task list: the card sits above the composer and below the
-/// transcript. A session with a `todo_write` list — and one row so it is not
-/// empty, because the card lives in the with-messages layout — draws the card
-/// between the transcript and the composer.
+/// Design task step 5: the task list folded into the composer card — the
+/// "TASK n/m" line is the first row inside the composer card, and the card
+/// still sits below the transcript. A session with a `todo_write` list — and
+/// one row so it is not empty, because the line lives in the with-messages
+/// layout — draws the line at the top of the composer card.
 #[gpui_kit::test]
-async fn task_list_card_sits_above_the_composer_below_the_transcript(
+async fn task_line_is_the_first_row_of_the_composer_card_below_the_transcript(
     cx: &mut TestAppContext,
 ) {
     let capture = probe();
@@ -2529,17 +2728,29 @@ async fn task_list_card_sits_above_the_composer_below_the_transcript(
         todo.size.width > px(0.) && todo.size.height > px(0.),
         "the task-list card collapsed to zero size: {todo:?}"
     );
-    // Above the composer: the card's bottom edge is at or above the composer's
-    // top edge.
+    // Inside the composer card: the task line's edges are within the card's —
+    // step 5 folded the task list into the composer, so the line is the card's
+    // first row, not a separate card above it.
     assert!(
-        todo.origin.y + todo.size.height <= composer.origin.y,
-        "the card is not above the composer: card {todo:?}, composer {composer:?}"
+        todo.origin.y >= composer.origin.y
+            && todo.origin.y + todo.size.height
+                <= composer.origin.y + composer.size.height
+            && todo.origin.x >= composer.origin.x
+            && todo.origin.x + todo.size.width
+                <= composer.origin.x + composer.size.width,
+        "the task line is not inside the composer card: line {todo:?}, composer {composer:?}"
     );
-    // Below the transcript: the card's top edge is at or below the
+    // First row: the line's top edge sits at the top of the composer card
+    // (within its 1 px border), ahead of the textarea and the bottom row.
+    assert!(
+        todo.origin.y <= composer.origin.y + px(4.),
+        "the task line is not the first row of the composer card: line {todo:?}, composer {composer:?}"
+    );
+    // Below the transcript: the composer card's top edge is at or below the
     // transcript's bottom edge.
     assert!(
-        todo.origin.y >= conversation.origin.y + conversation.size.height,
-        "the card is not below the transcript: card {todo:?}, transcript {conversation:?}"
+        composer.origin.y >= conversation.origin.y + conversation.size.height,
+        "the composer card is not below the transcript: composer {composer:?}, transcript {conversation:?}"
     );
 }
 

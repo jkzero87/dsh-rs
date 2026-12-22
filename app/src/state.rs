@@ -1544,7 +1544,9 @@ fn parse_todo_entries(args: &Value) -> Option<Vec<TodoEntry>> {
 
 /// The task-list card's header count: how many entries are done of how many
 /// there are, "3 of 7" (Juan's task list). Pure so the card and its tests
-/// read the same number.
+/// read the same number. The composer's task line now reads "TASK n/m"
+/// instead, so this is kept and unit-tested but no longer drawn.
+#[allow(dead_code)]
 pub fn todo_header(todos: &[TodoEntry]) -> String {
     let done = todos
         .iter()
@@ -1577,7 +1579,8 @@ pub fn todo_shown_status(status: TodoStatus, stale: bool) -> TodoStatus {
 /// The task-list card's header when the turn ended with the list still
 /// unfinished (the 2026-12-21 task): the count plus "not updated", e.g.
 /// "1 of 4 - not updated". Pure so the card and its tests read the same
-/// text.
+/// text. Superseded by the "TASK n/m" task line; kept and unit-tested.
+#[allow(dead_code)]
 pub fn todo_header_not_updated(todos: &[TodoEntry]) -> String {
     format!("{} - not updated", todo_header(todos))
 }

@@ -16,10 +16,6 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use gpui::*;
-// The HUD parts below build plain divs, so the fluent-builder and element
-// traits must be in scope here too (the same ones the window uses).
-use gpui::base::ElementExt as _;
-use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::Theme;
 
 /// Hex + alpha helper: `nn_hex(0xFF2E88, 0x33)` is `#FF2E8833`.
@@ -357,8 +353,13 @@ pub fn apply_neon_nocturno(cx: &mut App, fonts_registered: bool) {
 // (TEXT_BODY / TEXT_SMALL / TEXT_LABEL) live with the fonts above.
 
 /// Spacing scale: the gaps, paddings and margins of the HUD, named once.
+/// SP_SM and SP_MD complete the 4/8/12/16/24 scale; the window's 8 px and
+/// 12 px spacing is set through the kit's gap and padding helpers, so these
+/// two have no loose `px()` call to replace and stay unused here on purpose.
 pub const SP_XS: Pixels = px(4.);
+#[allow(dead_code)]
 pub const SP_SM: Pixels = px(8.);
+#[allow(dead_code)]
 pub const SP_MD: Pixels = px(12.);
 pub const SP_LG: Pixels = px(16.);
 pub const SP_XL: Pixels = px(24.);
@@ -366,6 +367,12 @@ pub const SP_XL: Pixels = px(24.);
 /// The reading column (design task step 3): messages, rows, cards, the task
 /// list and the composer share one centred column at most this wide.
 pub const CONTENT_WIDTH: Pixels = px(760.);
+
+/// The reading panel behind the transcript column (design task step 3): a
+/// full-height wash 24 px wider than the column on each side, i.e.
+/// `CONTENT_WIDTH + 2 * SP_XL` = 808 px. `Pixels` has no `Add`, so the sum is
+/// written out; keep it in sync with `CONTENT_WIDTH` and `SP_XL`.
+pub const READING_PANEL_WIDTH: Pixels = px(808.);
 
 /// The session sidebar's width.
 pub const SIDEBAR_WIDTH: Pixels = px(240.);
@@ -397,22 +404,28 @@ pub fn hud_label(text: impl Into<SharedString>) -> impl IntoElement {
 /// card must be `relative`, have square corners and a 1 px [`nn_line`]
 /// border, and the corners sit over that border.
 pub fn hud_corners() -> impl IntoElement {
+    hud_corners_color(nn_cyan())
+}
+
+/// [`hud_corners`] in another neon. The approval card draws its corners in
+/// amber (design task step 5); the rest of the HUD keeps cyan.
+pub fn hud_corners_color(color: Hsla) -> impl IntoElement {
     let top_left = div()
         .absolute()
         .top_0()
         .left_0()
         .w(px(10.))
         .h(px(10.))
-        .child(div().absolute().top_0().left_0().w(px(10.)).h(px(2.)).bg(nn_cyan()))
-        .child(div().absolute().top_0().left_0().w(px(2.)).h(px(10.)).bg(nn_cyan()));
+        .child(div().absolute().top_0().left_0().w(px(10.)).h(px(2.)).bg(color))
+        .child(div().absolute().top_0().left_0().w(px(2.)).h(px(10.)).bg(color));
     let bottom_right = div()
         .absolute()
         .bottom_0()
         .right_0()
         .w(px(10.))
         .h(px(10.))
-        .child(div().absolute().bottom_0().right_0().w(px(10.)).h(px(2.)).bg(nn_cyan()))
-        .child(div().absolute().bottom_0().right_0().w(px(2.)).h(px(10.)).bg(nn_cyan()));
+        .child(div().absolute().bottom_0().right_0().w(px(10.)).h(px(2.)).bg(color))
+        .child(div().absolute().bottom_0().right_0().w(px(2.)).h(px(10.)).bg(color));
     div()
         .absolute()
         .top_0()
@@ -426,16 +439,22 @@ pub fn hud_corners() -> impl IntoElement {
 /// `filled` are cyan (the running/active neon), the rest the dark teal "off"
 /// fill. Used by the task line and the context figure (design task step 5).
 pub fn segment_bar(filled: usize, total: usize) -> impl IntoElement {
+    segment_bar_color(filled, total, nn_cyan())
+}
+
+/// [`segment_bar`] with another neon for the filled blocks: the context
+/// figure fills in amber from 80 % (design task step 5).
+pub fn segment_bar_color(filled: usize, total: usize, on: Hsla) -> impl IntoElement {
     let filled = filled.min(total);
     div()
         .flex()
         .flex_row()
         .children((0..total).map(|i| {
-            let on = i < filled;
+            let lit = i < filled;
             let mut block = div()
                 .w(px(7.))
                 .h(px(9.))
-                .bg(if on { nn_cyan() } else { nn_segment_empty() });
+                .bg(if lit { on } else { nn_segment_empty() });
             if i > 0 {
                 block = block.ml(px(2.));
             }

@@ -3558,3 +3558,28 @@ compact tests in tests/serve.rs; compact_now and the summary guard in
 tests/compaction.rs); app `cargo test` 153 passed / 0 failed; `cargo clippy
 --all-targets` exits 0 in both workspaces with no new warnings; both release
 builds succeed.
+
+## Window redesign — cyberpunk HUD, reading column, grouped sidebar (2026-12-22)
+
+Visual-only pass over the dsh-app window: look changes, no behaviour or engine
+changes. Kept the theme.rs palette, the JKZERO logo and size, the cyan-violet-
+magenta line, the magenta New session button and glow, the cyan sidebar edge and
+the sharp wallpaper; no animations, live blur or scanlines, so idle CPU is
+unchanged. Dosis (500/600/700) and JetBrains Mono are embedded and registered,
+with one MONO constant, the weight/line-height/code-size rules and the ✓ ✗ ▸ ▾ ▶ ⋯
+markers drawn in mono boxes. Tokens (spacing 4/8/12/16/24, text 17/15/12, content
+760, sidebar 240) and the hud_label / hud_corners / segment_bar parts are named in
+theme.rs. The transcript reads in one centred 760 px column on a #050E14 panel with
+a lighter wash, 4/16/24 row gaps and a ≤85% user card with its magenta bar. The
+sidebar groups rows TODAY // YESTERDAY // LAST 7 DAYS // OLDER // with a pure
+48-char title function and RUNNING / WAITING status. The task list and composer
+share one hud_corners card with a collapsed "TASK n/m" line + segment_bar, a
+growing input, a CTX% segment_bar and Send/Stop; footer figures and /compact are
+kept.
+
+Checks: app `cargo test` 172 passed / 0 failed; `cargo clippy --all-targets` exits
+0 with no warnings; release build succeeds; binary 47555888 → 48076976 bytes
+(+521088, mostly the embedded fonts). Layout tests: the task-list-card test was
+renamed task_line_is_the_first_row_of_the_composer_card_below_the_transcript
+(step 5 moved the list into the composer card); added layout_at_600px / _1000px /
+_1700px tests (centred column, composer visible with 200 rows, no overlap).
