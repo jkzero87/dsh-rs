@@ -125,13 +125,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::agent_loop::{
-    DeltaAttachment, DeltaChannel, Model, RetryRecord, SessionLog, StopState, TurnEnd,
+    DeltaAttachment, DeltaChannel, Model, RetryRecord, SessionLog, StopState, Tools, TurnEnd,
     run_logged_interruptible,
 };
 use crate::approval::{Approver, DenyAllApprover, EscalationAsk};
 use crate::compaction::{Compactor, UserLedger};
 use crate::conversation::Conversation;
 use crate::escalation::escalation_reason;
+use crate::jobs::JobRegistry;
 use crate::live::{self, LiveSummarizer, TimedTools};
 use crate::local_tools::LocalTools;
 use crate::session_log::{AttachOptions, SessionWriter, WriterOptions, resolve_root};
@@ -324,6 +325,12 @@ pub struct ServeConfig {
     /// to today; when it is on, the tool joins the tools array and each session
     /// keeps its own list.
     pub todo: bool,
+    /// The background commands flag (piece: background commands): the binary
+    /// turns it on for `serve` and `exec`. When it is off, the three job tools
+    /// stay out of every request and the requests stay byte-identical to
+    /// today; when it is on, the tools join the tools array and each session
+    /// keeps its own job registry.
+    pub background_jobs: bool,
 }
 
 /// Runs the server until stdin closes: blocks until the reader and the
@@ -1569,6 +1576,10 @@ struct SessionRuntime {
     /// The session's task list (`todo_write`): lives with the session, shared
     /// with the per-turn tools wrapper, rebuilt from the log on resume.
     todo: Rc<RefCell<TodoState>>,
+    /// The session's background job registry (piece: background commands):
+    /// lives with the session, shared with every turn's tools wrapper; the
+    /// job list belongs to the session, never to a turn.
+    jobs: Rc<RefCell<JobRegistry>>,
 }
 
 /// Bridges the boxed model the factory produces to the loop's `impl Model`
@@ -1599,6 +1610,11 @@ impl Model for BoxedModel {
 /// Piece 10 step 1: the coalescing window. A kind of piece produces at most
 /// one `session.delta` per this; a burst is merged into one notification.
 const DELTA_COALESCE: Duration = Duration::from_millis(30);
+
+/// Piece: background commands: the idle poll of a session's job registry
+/// while a job still runs — dsh's registry pump is 150ms, and the worker
+/// matches it so settlements reach the client at dsh's pace.
+const IDLE_JOB_POLL: Duration = Duration::from_millis(150);
 
 /// Piece 10 step 1: the live-text channel of one turn. The model feeds it the
 /// parser's pieces during a call ([`DeltaChannel::piece`]); it coalesces them
@@ -1760,6 +1776,10 @@ fn worker_loop(
             break;
         }
         let session_id = next.session_id().to_string();
+        // Piece: background commands: the runtime the prompt's turn used, so
+        // the `follow_up` after the match can poll the session's job registry
+        // while the session idles. `None` for a resume and a skipped turn.
+        let mut runtime_ref: Option<&mut SessionRuntime> = None;
 
         match next {
             // Piece 10 step 4a: the worker half of `session/resume`. The
@@ -1829,6 +1849,7 @@ fn worker_loop(
                             &shared,
                             &output,
                             &interrupted,
+                            None,
                         ) {
                             Some(item) => {
                                 next = item;
@@ -1858,6 +1879,7 @@ fn worker_loop(
                             &shared,
                             &output,
                             &interrupted,
+                            Some(runtime),
                         ) {
                             Some(item) => {
                                 next = item;
@@ -1880,6 +1902,11 @@ fn worker_loop(
                     &interrupted,
                 );
 
+                // Piece: background commands: the runtime the turn used, kept
+                // so `follow_up` can poll the session's job registry while
+                // the session idles.
+                runtime_ref = Some(runtime);
+
                 // Piece B3: the turn ended — ask for one background refresh
                 // of the library index. It never waits and never touches the
                 // session; a failure is one line on stderr. The skipped-turn
@@ -1891,9 +1918,28 @@ fn worker_loop(
         }
 
         // After the turn: the queue decides what happens next.
-        match follow_up(&prompt_rx, &session_id, &shared, &output, &interrupted) {
+        match follow_up(
+            &prompt_rx,
+            &session_id,
+            &shared,
+            &output,
+            &interrupted,
+            runtime_ref.as_deref_mut(),
+        ) {
             Some(item) => next = item,
             None => break,
+        }
+    }
+
+    // Piece: background commands: the worker ends only on stdin close or a
+    // dropped queue — dsh disposes the session's owner then: every running
+    // job is killed, settled with `owner disposed`, and the settlement is
+    // logged before the process goes, so no job outlives the session.
+    for runtime in sessions.values_mut() {
+        runtime.jobs.borrow_mut().teardown();
+        let events = runtime.jobs.borrow_mut().take_events();
+        for event in events {
+            runtime.writer.job_event(&event.ty, &event.data);
         }
     }
 
@@ -1910,12 +1956,19 @@ fn worker_loop(
 /// server lives until stdin closes, so `session/wait` gets its idle and
 /// the answer, and a later prompt still starts a new turn of the same
 /// session.
+///
+/// Piece: background commands: when the session's registry still holds a
+/// live job, the worker does not park on the next prompt alone: it polls the
+/// registry every [`IDLE_JOB_POLL`] so settlements reach the client (dsh's
+/// pump), the job list stays current, and the idle answer does not land
+/// while a job still runs. A queued prompt ends the polling at once.
 fn follow_up(
     prompt_rx: &Receiver<WorkItem>,
     session_id: &str,
     shared: &Arc<Shared>,
     output: &Arc<OutWriter>,
     interrupted: &AtomicBool,
+    runtime: Option<&mut SessionRuntime>,
 ) -> Option<WorkItem> {
     // Piece 8c: the queue carries this worker's session alone — every item
     // is the session's, in arrival order, so the "another session's prompt"
@@ -1932,6 +1985,26 @@ fn follow_up(
     mark_idle(session_id, shared, output);
     if interrupted.load(Ordering::SeqCst) {
         return None;
+    }
+    if let Some(runtime) = runtime {
+        let jobs = &runtime.jobs;
+        loop {
+            if !jobs.borrow().has_active() {
+                break;
+            }
+            if let Ok(item) = prompt_rx.try_recv() {
+                return Some(item);
+            }
+            if interrupted.load(Ordering::SeqCst) {
+                return None;
+            }
+            jobs.borrow_mut().sweep();
+            let events = jobs.borrow_mut().take_events();
+            for event in events {
+                runtime.writer.job_event(&event.ty, &event.data);
+            }
+            thread::sleep(IDLE_JOB_POLL);
+        }
     }
     prompt_rx.recv().ok()
 }
@@ -1975,9 +2048,16 @@ fn ensure_runtime<'a>(
         };
         // Piece B3: the library the binary resolved reaches the developer
         // message of every new session's conversation. The task list flag
-        // reaches the tools array the same way.
-        let (conversation, opening) =
-            live::opening_conversation(&head, &session_cwd, first_text, config.library.as_deref(), config.todo)?;
+        // and the background commands flag reach the tools array the same
+        // way.
+        let (conversation, opening) = live::opening_conversation(
+            &head,
+            &session_cwd,
+            first_text,
+            config.library.as_deref(),
+            config.todo,
+            config.background_jobs,
+        )?;
         // The session writer streams every event to the client: the line it
         // builds once is written to the log and sent as the session.event
         // notification, the same bytes both places. Piece 10 step 4b: when
@@ -2018,6 +2098,10 @@ fn ensure_runtime<'a>(
                 user_ledger: UserLedger::new(),
                 // The session's task list: empty until the first `todo_write`.
                 todo: Rc::new(RefCell::new(TodoState::new())),
+                // The session's job registry: empty until the first
+                // background job. The owner is the session id, the way dsh's
+                // registry keys a session's jobs.
+                jobs: Rc::new(RefCell::new(JobRegistry::new(session_id.to_string()))),
             },
         );
     }
@@ -2075,8 +2159,9 @@ fn turn_opening(
     // `None` for the library (piece B3): only the opening messages are used
     // here — the returned conversation is dropped — and the runtime's
     // conversation already carries the library from `ensure_runtime` or
-    // `resume_session`. The task list flag is dropped with the conversation.
-    let (_, opening) = live::opening_conversation(&head, &cwd, text, None, false)?;
+    // `resume_session`. The task list flag and the background commands flag
+    // are dropped with the conversation.
+    let (_, opening) = live::opening_conversation(&head, &cwd, text, None, false, false)?;
     for message in &opening {
         runtime
             .conversation
@@ -2196,6 +2281,7 @@ fn resume_session(
         std::env::current_exe().ok().as_deref(),
         config.library.as_deref(),
         config.todo,
+        config.background_jobs,
     );
     for message in &replay.messages {
         conversation.push(message);
@@ -2251,6 +2337,9 @@ fn resume_session(
             todo: Rc::new(RefCell::new(TodoState::with_todos(
                 crate::todo::rebuild_from_messages(&replay.messages),
             ))),
+            // The job registry: a resumed session starts with an empty list —
+            // dsh's jobs never survive a restart, so nothing replays here.
+            jobs: Rc::new(RefCell::new(JobRegistry::new(session_id.to_string()))),
         },
     );
     {
@@ -2374,12 +2463,16 @@ fn run_turn(
     });
     // The tools: `todo_write` is owned by the session's task list, which the
     // wrapper shares; every other call goes to the local tools as before.
+    // Piece: background commands: with the flag on, the session's job
+    // registry rides the tools, so every turn starts, reads, and stops the
+    // session's jobs.
+    let mut local = LocalTools::with_approver(cwd, approver, true)
+        .with_interrupt_flag(Arc::clone(&session_flag));
+    if config.background_jobs {
+        local = local.with_jobs(Rc::clone(&runtime.jobs));
+    }
     let mut tools = TodoTools::new(
-        TimedTools::new(
-            LocalTools::with_approver(cwd, approver, true)
-                .with_interrupt_flag(Arc::clone(&session_flag)),
-            Arc::clone(interrupted),
-        ),
+        TimedTools::new(local, Arc::clone(interrupted)),
         Rc::clone(&runtime.todo),
     );
     // Compaction (piece 9): one compactor per prompt, priced by the
@@ -2412,6 +2505,13 @@ fn run_turn(
         // The loop logged the step end and the turn end around it; the
         // stderr line keeps the client's side debuggable.
         eprintln!("dsh-rs serve: turn {turn} of {session_id} ended with an error: {error}");
+    }
+    // Piece: background commands: the loop drained the job events at every
+    // tool-call boundary; whatever the turn left behind (a settlement that
+    // landed between the last call and the turn's end) drains here, before
+    // the worker idles or parks on the next prompt.
+    for (ty, data) in tools.drain_job_events() {
+        runtime.writer.job_event(&ty, &data);
     }
 }
 

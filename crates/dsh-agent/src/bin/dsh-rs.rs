@@ -26,8 +26,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
-use dsh_agent::agent_loop::{self, Stop};
+use dsh_agent::agent_loop::{self, SessionLog, Stop, Tools};
 use dsh_agent::compaction::{Compactor, DEFAULT_COMPACT_AT, UserLedger};
+use dsh_agent::jobs::JobRegistry;
 use dsh_agent::local_tools::LocalTools;
 use dsh_agent::live::{
     self, LiveModel, LiveSummarizer, TimedTools, DEFAULT_BASE_URL, DEFAULT_MAX_STEPS,
@@ -132,6 +133,9 @@ fn run_serve(args: &Args) -> Result<(), String> {
         library: library_folder(),
         // The task list: the binary turns it on for serve and passes it down.
         todo: true,
+        // Background commands: the binary turns them on for serve and passes
+        // them down, the way it does for the task list.
+        background_jobs: true,
     };
     // stdin behind a mutex: the reader thread owns it, and `Stdin` itself
     // is not `Send`.
@@ -175,7 +179,7 @@ fn run_exec(args: &Args) -> Result<(), String> {
         reasoning_effort: args.effort.clone(),
     };
     let (mut conversation, opening_user_messages) =
-        live::opening_conversation(&head, &cwd, &args.task, library.as_deref(), true)?;
+        live::opening_conversation(&head, &cwd, &args.task, library.as_deref(), true, true)?;
 
     // The step state is shared by the model and the tools wrappers so the
     // stderr line of a step can carry both timings.
@@ -212,9 +216,12 @@ fn run_exec(args: &Args) -> Result<(), String> {
     // The session's task list: the wrapper owns `todo_write`, the state is
     // shared the way serve shares it per session.
     let todo_state = Rc::new(RefCell::new(TodoState::new()));
+    // Piece: background commands: the run's job registry — the job list
+    // belongs to the run, like the task list belongs to the session.
+    let jobs = Rc::new(RefCell::new(JobRegistry::new("exec".to_string())));
     let mut tools = TodoTools::new(
         TimedTools::with_state(
-            LocalTools::new(cwd),
+            LocalTools::new(cwd).with_jobs(Rc::clone(&jobs)),
             Rc::clone(&shared),
             Rc::clone(&totals),
             interrupted,
@@ -237,6 +244,16 @@ fn run_exec(args: &Args) -> Result<(), String> {
         &mut compactor,
         &mut summarizer,
     );
+    // Piece: background commands: drain the job events the turn left, then
+    // tear the registry down — the run ends, so every job of the run ends
+    // with it (dsh disposes the owner), and the settlements are logged.
+    for (ty, data) in tools.drain_job_events() {
+        log.job_event(&ty, &data);
+    }
+    jobs.borrow_mut().teardown();
+    for event in jobs.borrow_mut().take_events() {
+        log.job_event(&event.ty, &event.data);
+    }
     // The log path goes to stderr at the end, also when the run failed.
     if let Some(path) = log.path() {
         eprintln!("session log: {}", path.display());

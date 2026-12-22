@@ -32,6 +32,7 @@
 //!   the system temp directory and reports the path, as dsh's spill does;
 //!   when that save fails the result keeps the could-not-be-saved footer.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -39,6 +40,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -51,6 +53,7 @@ use crate::agent_loop::{
 use crate::approval::Approver;
 use crate::bash_output::{BashResult, Exit, Stream, render_bash};
 use crate::escalation;
+use crate::jobs::{JobExit, JobRegistry};
 use crate::read_output::render_read;
 use crate::ToolCall;
 
@@ -113,6 +116,11 @@ pub struct LocalTools {
     /// the scope is killed when it is set. `None` for the exec runs and the
     /// tests, which never interrupt.
     interrupted: Option<Arc<AtomicBool>>,
+    /// The session's job registry (piece: background commands), when the
+    /// composition has one: `run_in_background` starts the command there and
+    /// the job tools read it. `None` for the tool sets that compose without
+    /// a session — the rejection text stays dsh-rs's own.
+    jobs: Option<Rc<RefCell<JobRegistry>>>,
 }
 
 /// A validated `bash` call: everything the run needs after validation,
@@ -121,6 +129,9 @@ struct BashPlan {
     command: String,
     cwd: PathBuf,
     timeout_ms: u64,
+    /// `run_in_background: true` (piece: background commands): the command
+    /// starts as a job without the call waiting on it.
+    background: bool,
 }
 
 /// A validated `edit` call: the file and replacement arguments, with
@@ -185,6 +196,7 @@ impl LocalTools {
             approver_reaches_user: reaches_user,
             home_dir: std::env::var("HOME").unwrap_or_default(),
             interrupted: None,
+            jobs: None,
         }
     }
 
@@ -202,6 +214,16 @@ impl LocalTools {
     /// judged against it.
     pub fn with_home_dir(mut self, home: String) -> Self {
         self.home_dir = home;
+        self
+    }
+
+    /// With the session's job registry (piece: background commands): every
+    /// `bash` call registers its process there, `run_in_background` starts
+    /// the command without waiting, and the three job tools read the session's
+    /// jobs. The registry is shared the way the interrupt flag is: this
+    /// clones the `Rc` the session holds.
+    pub fn with_jobs(mut self, jobs: Rc<RefCell<JobRegistry>>) -> Self {
+        self.jobs = Some(jobs);
         self
     }
 
@@ -345,10 +367,13 @@ impl LocalTools {
                 }
             }
         };
+        // `run_in_background` (piece: background commands): dsh checks the
+        // flag strictly (`=== true`); a composition without a job registry
+        // keeps dsh-rs's own rejection, with one the call starts a job.
         let background = args
             .get("run_in_background")
-            .is_some_and(|value| value != &Value::Bool(false));
-        if background {
+            .is_some_and(|value| value == &Value::Bool(true));
+        if background && self.jobs.is_none() {
             return Err(
                 "Error: invalid arguments: run_in_background is not available in dsh-rs yet"
                     .to_string(),
@@ -377,6 +402,7 @@ impl LocalTools {
             command,
             cwd,
             timeout_ms,
+            background,
         })
     }
 
@@ -385,15 +411,44 @@ impl LocalTools {
     /// the systemd scope, the timeout and the output capture stay, the bwrap
     /// profile is lifted. A confined run the sandbox denies renders dsh's
     /// denial marker and the escalation hint.
-    fn bash_apply(&self, plan: &BashPlan, confined: bool) -> (String, bool) {
-        let spec = dsh_exec::ExecSpec {
+    ///
+    /// With a job registry (piece: background commands) every call is a job
+    /// (dsh's `waitOnJob`): `run_in_background` starts it without waiting, a
+    /// foreground call that outlives its timeout is promoted, and one that
+    /// settles inside the timeout leaves the registry silently.
+    fn bash_apply(
+        &self,
+        plan: &BashPlan,
+        confined: bool,
+        call_id: &str,
+    ) -> (String, bool) {
+        if let Some(jobs) = &self.jobs {
+            if plan.background {
+                return self.bash_background(plan, confined, call_id, jobs);
+            }
+            return self.bash_job_wait(plan, confined, call_id, jobs);
+        }
+        self.bash_foreground(plan, confined)
+    }
+
+    /// The exec spec a `bash` call runs under: the same sandbox, environment
+    /// and working directory for the foreground, background and promoted
+    /// paths.
+    fn exec_spec(&self, plan: &BashPlan, confined: bool) -> dsh_exec::ExecSpec {
+        dsh_exec::ExecSpec {
             command: plan.command.clone(),
             cwd: plan.cwd.clone(),
             writable_roots: vec![self.cwd.clone()],
             env: self.env.clone(),
             timeout: Duration::from_millis(plan.timeout_ms),
             confined,
-        };
+        }
+    }
+
+    /// The foreground run without a registry: the executor's own deadline
+    /// kills the command, exactly as before the jobs piece.
+    fn bash_foreground(&self, plan: &BashPlan, confined: bool) -> (String, bool) {
+        let spec = self.exec_spec(plan, confined);
         let result = match self.interrupted.as_ref() {
             // Piece 10 step 1: with the session's interrupt flag, a running
             // command polls it and its scope is killed when it is raised.
@@ -461,6 +516,170 @@ impl LocalTools {
         // A ran call is never an error, whatever it printed: non-zero exits
         // and sandbox denials are reported, not errored (dsh's rule).
         (text, false)
+    }
+
+    /// `run_in_background` (piece: background commands): the same sandbox as
+    /// a foreground call, started without waiting; the call answers dsh's
+    /// started text with the job id (tool-bash `index.ts`). The flag check is
+    /// dsh's pre-start abort check.
+    fn bash_background(
+        &self,
+        plan: &BashPlan,
+        confined: bool,
+        call_id: &str,
+        jobs: &Rc<RefCell<JobRegistry>>,
+    ) -> (String, bool) {
+        if let Some(flag) = &self.interrupted {
+            if flag.load(Ordering::SeqCst) {
+                return (INTERRUPTED_STARTED.to_string(), true);
+            }
+        }
+        let spec = self.exec_spec(plan, confined);
+        let process = match dsh_exec::spawn_background(&spec) {
+            Ok(process) => process,
+            Err(message) => return (format!("Error: {message}"), true),
+        };
+        let mut jobs = jobs.borrow_mut();
+        jobs.sweep();
+        match jobs.start(
+            Box::new(process),
+            plan.command.clone(),
+            Some((call_id.to_string(), call_id.to_string())),
+            confined,
+        ) {
+            Ok(id) => (format!("started background job {id}"), false),
+            // The cap refusal is the call's error text, as in dsh.
+            Err(message) => (format!("Error: {message}"), true),
+        }
+    }
+
+    /// A foreground call with a registry (piece: background commands): dsh
+    /// registers the call's process as a job and waits on it (tool-bash
+    /// `waitOnJob`). Settled inside the timeout: the record leaves silently
+    /// and the result renders from the process. Timed out: the job keeps
+    /// running and the call answers the promoted text. Interrupted: the job
+    /// is killed on the call's account (`tool call aborted`) and the call
+    /// answers dsh's started-interrupted text.
+    fn bash_job_wait(
+        &self,
+        plan: &BashPlan,
+        confined: bool,
+        call_id: &str,
+        jobs: &Rc<RefCell<JobRegistry>>,
+    ) -> (String, bool) {
+        let spec = self.exec_spec(plan, confined);
+        let process = match dsh_exec::spawn_background(&spec) {
+            Ok(process) => process,
+            Err(message) => return (format!("Error: {message}"), true),
+        };
+        let mut jobs = jobs.borrow_mut();
+        jobs.sweep();
+        let id = match jobs.start(
+            Box::new(process),
+            plan.command.clone(),
+            Some((call_id.to_string(), call_id.to_string())),
+            confined,
+        ) {
+            Ok(id) => id,
+            // Admission refused at the start (the cap): dsh runs the command
+            // under the deadline kill instead; the composition's warn is the
+            // logger's, which dsh-rs does not carry at this level.
+            Err(_refused) => return self.bash_foreground(plan, confined),
+        };
+        let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
+        loop {
+            jobs.sweep();
+            if let Some(exit) = jobs.peek_exit(&id) {
+                // Settled inside the call's timeout: the model never saw the
+                // id, so the record leaves with this result.
+                let (out, err) = jobs.capture_pair(&id);
+                jobs.remove(&id);
+                let text = self.render_job_result(plan, confined, &out, &err, &exit);
+                return (text, false);
+            }
+            if let Some(flag) = &self.interrupted {
+                if flag.load(Ordering::SeqCst) {
+                    // dsh's stop('tool call aborted'): kill, wait for the
+                    // settlement, then the record leaves.
+                    let _ = jobs.kill(&id, Some("tool call aborted".to_string()));
+                    let kill_deadline = Instant::now() + Duration::from_secs(8);
+                    loop {
+                        jobs.sweep();
+                        if jobs.peek_exit(&id).is_some() || Instant::now() >= kill_deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    jobs.remove(&id);
+                    return (INTERRUPTED_STARTED.to_string(), true);
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The wait timed out: the job keeps running. One consuming read seeds
+        // the result with the output so far, so `job_output` continues exactly
+        // where this result stops (dsh's promote).
+        let output = crate::jobs::promoted_output(&mut jobs, &id);
+        let text = crate::jobs::render_promoted(&output, plan.timeout_ms, &id);
+        (text, false)
+    }
+
+    /// Render a foreground job's settled result: the kept tails of the
+    /// streams, the exit classification and the sandbox denial notes, the
+    /// same shape [`Self::bash_foreground`] renders from the executor's
+    /// result. A job that settled inside the call's timeout never timed out.
+    fn render_job_result(
+        &self,
+        _plan: &BashPlan,
+        confined: bool,
+        out: &crate::jobs::JobCapture,
+        err: &crate::jobs::JobCapture,
+        exit: &JobExit,
+    ) -> String {
+        let out_spill = out
+            .spill_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        let err_spill = err
+            .spill_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        let signal = exit.signal.map(signal_name);
+        let denied_mode = if confined
+            && exit.code.is_some_and(|code| code != 0)
+            && err.text.to_lowercase().contains("read-only file system")
+        {
+            Some(escalation::EFFECTIVE_MODE)
+        } else {
+            None
+        };
+        let exit = if let Some(name) = &signal {
+            Exit::Signal(name)
+        } else {
+            match exit.code {
+                Some(code) => Exit::Code(code),
+                None => Exit::Code(0),
+            }
+        };
+        render_bash(&BashResult {
+            stdout: Stream {
+                text: &out.text,
+                truncated: out.truncated,
+                spill_path: out_spill.as_deref(),
+            },
+            stderr: Stream {
+                text: &err.text,
+                truncated: err.truncated,
+                spill_path: err_spill.as_deref(),
+            },
+            exit,
+            timed_out_ms: None,
+            stopped: None,
+            denied_mode,
+        })
     }
 
     /// `grep`: one ripgrep content search, rendered like dsh's grep tool.
@@ -1160,6 +1379,18 @@ impl Tools for LocalTools {
             approvals,
         }
     }
+
+    fn drain_job_events(&mut self) -> Vec<(String, Value)> {
+        match &self.jobs {
+            Some(jobs) => jobs
+                .borrow_mut()
+                .take_events()
+                .into_iter()
+                .map(|event| (event.ty, event.data))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
 }
 
 /// A validated bash/edit/write call, ready to run confined or escalated.
@@ -1191,6 +1422,21 @@ impl LocalTools {
             "bash" | "edit" | "write" => match parse_object(&call.arguments) {
                 Ok(args) => self.escalated_tool(call, &args),
                 Err(message) => (format!("Error: {message}"), true, Vec::new()),
+            },
+            // The job tools (piece: background commands): they read the
+            // session's registry; without one the model is not offered them
+            // and a stray call answers like every unknown tool.
+            "job_output" | "job_list" | "job_kill" => match &self.jobs {
+                Some(jobs) => {
+                    let (content, is_error) =
+                        crate::jobs::job_tool(&call.name, &call.arguments, &mut jobs.borrow_mut());
+                    (content, is_error, Vec::new())
+                }
+                None => (
+                    format!("Error: tool \"{}\" is not available in dsh-rs yet", call.name),
+                    true,
+                    Vec::new(),
+                ),
             },
             other => (
                 format!("Error: tool \"{other}\" is not available in dsh-rs yet"),
@@ -1232,7 +1478,7 @@ impl LocalTools {
             Err(text) => return (format!("Error: {text}"), true, Vec::new()),
         };
         let Some((mode, justification)) = widened else {
-            let (content, is_error) = self.run_validated(&plan, false);
+            let (content, is_error) = self.run_validated(&plan, false, &call.id);
             return (content, is_error, Vec::new());
         };
         // A widened request: the guard judge decides first. The reason is
@@ -1254,7 +1500,7 @@ impl LocalTools {
                 let approvals = vec![approval_record(
                     &id, call, &reason, ApprovalOutcome::AllowedOnce, DecidedBy::Judge(rule),
                 )];
-                let (content, is_error) = self.run_validated(&plan, true);
+                let (content, is_error) = self.run_validated(&plan, true, &call.id);
                 (content, is_error, approvals)
             }
             // The judge defers: the approver answers.
@@ -1278,7 +1524,7 @@ impl LocalTools {
                             ApprovalOutcome::AllowedOnce,
                             DecidedBy::User,
                         )];
-                    let (content, is_error) = self.run_validated(&plan, true);
+                    let (content, is_error) = self.run_validated(&plan, true, &call.id);
                     (content, is_error, approvals)
                 } else if self.approver_reaches_user {
                     // dsh's rejection text (escalation.ts): the call stays
@@ -1328,9 +1574,16 @@ impl LocalTools {
     /// Run a validated call: `escalated` is true only for a granted
     /// danger-full-access ask. Bash drops the bwrap profile; edit/write
     /// lift the working-directory containment check. Read-before-edit stays.
-    fn run_validated(&mut self, plan: &ValidatedCall, escalated: bool) -> (String, bool) {
+    /// `call_id` rides the job events of a `bash` call (piece: background
+    /// commands).
+    fn run_validated(
+        &mut self,
+        plan: &ValidatedCall,
+        escalated: bool,
+        call_id: &str,
+    ) -> (String, bool) {
         match plan {
-            ValidatedCall::Bash(plan) => self.bash_apply(plan, !escalated),
+            ValidatedCall::Bash(plan) => self.bash_apply(plan, !escalated, call_id),
             ValidatedCall::Edit(plan) => self.edit_apply(plan, escalated),
             ValidatedCall::Write(plan) => self.write_apply(plan, escalated),
         }
@@ -1431,8 +1684,9 @@ fn io_why(error: &std::io::Error) -> String {
 }
 
 /// The name of a terminating signal for the "[killed by signal: ...]"
-/// marker; unknown numbers fall back to "signal {n}".
-fn signal_name(signal: i32) -> String {
+/// marker; unknown numbers fall back to "signal {n}". The job registry
+/// renders killed jobs with it too (dsh's `processOutcome`).
+pub(crate) fn signal_name(signal: i32) -> String {
     let name = match signal {
         1 => "SIGHUP",
         2 => "SIGINT",

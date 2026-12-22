@@ -17,11 +17,12 @@
 //! Linux only: the scope, `bwrap` and the user manager are Linux facilities.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::{Command, ExitStatus, Stdio};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -199,12 +200,12 @@ fn kill_scope(unit: &str, signal: &str) {
 
 /// The in-memory cap for one output stream: the last KEEP bytes are kept,
 /// and a stream longer than that is truncated.
-const KEEP: usize = 64_000;
+pub const KEEP: usize = 64_000;
 /// How much the reader reads at a time.
 const CHUNK: usize = 64 * 1024;
 /// Beyond this total, the spill file is deleted and the stream stays
 /// truncated with no spill path.
-const SPILL_MAX: u64 = 64 * 1024 * 1024;
+pub const SPILL_MAX: u64 = 64 * 1024 * 1024;
 
 /// One captured output stream: `text` holds the kept bytes (the last KEEP
 /// bytes of the stream), `truncated` says the stream was longer than KEEP,
@@ -512,4 +513,293 @@ fn signal_of(status: &ExitStatus) -> Option<i32> {
 #[cfg(not(unix))]
 fn signal_of(_status: &ExitStatus) -> Option<i32> {
     None
+}
+
+/// The `(code, signal)` pair of a settled process, as the job registry
+/// records it: the exit code, or `None` beside the terminating signal.
+pub fn exit_pair(status: &ExitStatus) -> (Option<i32>, Option<i32>) {
+    (status.code(), signal_of(status))
+}
+
+// ---------------------------------------------------------------------------
+// Background commands (piece: background commands)
+// ---------------------------------------------------------------------------
+
+/// One stream of a background command: a reader thread drains the pipe into
+/// the file at `path` (created lazily on the first byte, mode 0600, capped
+/// at SPILL_MAX like the foreground spill — bytes past the cap are dropped
+/// and the stream keeps draining). `written` counts the bytes that reached
+/// the file, so a reader can take the delta `[cursor, written)`.
+struct StreamLog {
+    path: PathBuf,
+    written: Arc<AtomicU64>,
+    done: Arc<AtomicBool>,
+}
+
+/// A background command started inside the sandbox with the same argv,
+/// environment and profile as [`run`], returned immediately. The caller owns
+/// the deadline (dsh: a background job carries none); output is read from the
+/// stream files while the command runs, and [`BackgroundCommand::kill`] stops
+/// it with dsh's scope kill.
+pub struct BackgroundCommand {
+    unit: String,
+    child: Child,
+    stdout: StreamLog,
+    stderr: StreamLog,
+}
+
+/// Start `spec` as a background command: the scope is spawned and returned
+/// without waiting. `spec.timeout` is not used — the caller enforces its own
+/// deadline with [`BackgroundCommand::wait_timeout`]. A spawn failure is the
+/// same error [`run`] reports.
+pub fn spawn_background(spec: &ExecSpec) -> Result<BackgroundCommand, String> {
+    let unit = unit_name()?;
+    let argv = build_argv(spec, &unit);
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env_clear()
+        .envs(spec.env.iter().map(|(name, value)| (name, value)))
+        .current_dir(&spec.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("spawn {}: {error}", argv[0]))?;
+    let stdout = spawn_stream_reader(
+        child
+            .stdout
+            .take()
+            .ok_or_else(|| "missing stdout pipe".to_string())?,
+        "out",
+    );
+    let stderr = spawn_stream_reader(
+        child
+            .stderr
+            .take()
+            .ok_or_else(|| "missing stderr pipe".to_string())?,
+        "err",
+    );
+    Ok(BackgroundCommand {
+        unit,
+        child,
+        stdout,
+        stderr,
+    })
+}
+
+/// The sequence for background stream files, separate from the foreground
+/// spill sequence so the two name spaces never collide.
+static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Drain one pipe into its own file: the file is created on the first byte
+/// (mode 0600), every byte is written while the total is within SPILL_MAX,
+/// and past the cap the stream keeps draining with the bytes dropped — the
+/// same cap and drop rule as [`spawn_reader`]'s spill.
+fn spawn_stream_reader<T>(mut stream: T, tag: &str) -> StreamLog
+where
+    T: Read + Send + 'static,
+{
+    let path = spill_dir().join(format!(
+        "spill-{}-{}-{}.log",
+        std::process::id(),
+        JOB_SEQ.fetch_add(1, Ordering::Relaxed),
+        tag
+    ));
+    let written = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let counter = Arc::clone(&written);
+    let finished = Arc::clone(&done);
+    let thread_path = path.clone();
+    std::thread::spawn(move || {
+        let mut file: Option<fs::File> = None;
+        let mut total: u64 = 0;
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let data = &buf[..n];
+                    total += n as u64;
+                    if total > SPILL_MAX {
+                        // The cap passed: drop the rest, keep draining.
+                        continue;
+                    }
+                    if file.is_none() {
+                        match fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(&thread_path)
+                        {
+                            Ok(opened) => file = Some(opened),
+                            // The file never opens: this stream stays empty.
+                            Err(_) => continue,
+                        }
+                    }
+                    let failed = file
+                        .as_mut()
+                        .expect("opened above")
+                        .write_all(data)
+                        .is_err();
+                    if failed {
+                        break;
+                    }
+                    counter.store(total, Ordering::Relaxed);
+                }
+                Err(_) => break,
+            }
+        }
+        finished.store(true, Ordering::Relaxed);
+    });
+    StreamLog {
+        path,
+        written,
+        done,
+    }
+}
+
+impl BackgroundCommand {
+    /// The file one stream is drained into (it may not exist yet: a stream
+    /// that never wrote anything never opens its file).
+    pub fn stdout_path(&self) -> &Path {
+        &self.stdout.path
+    }
+
+    /// The file stderr is drained into.
+    pub fn stderr_path(&self) -> &Path {
+        &self.stderr.path
+    }
+
+    /// Bytes written to each stream file so far: `(stdout, stderr)`.
+    pub fn totals(&self) -> (u64, u64) {
+        (
+            self.stdout.written.load(Ordering::Relaxed),
+            self.stderr.written.load(Ordering::Relaxed),
+        )
+    }
+
+    /// True when a stream's reader reached the end of its pipe.
+    pub fn streams_done(&self) -> (bool, bool) {
+        (
+            self.stdout.done.load(Ordering::Relaxed),
+            self.stderr.done.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The bytes `[from, to)` of one stream (clamped to what the file holds;
+    /// an empty range or a stream that never opened its file reads as empty).
+    pub fn read_stream(&self, stderr: bool, from: u64, to: u64) -> std::io::Result<Vec<u8>> {
+        let log = if stderr { &self.stderr } else { &self.stdout };
+        let end = to.min(log.written.load(Ordering::Relaxed));
+        if from >= end {
+            return Ok(Vec::new());
+        }
+        let mut file = match fs::File::open(&log.path) {
+            Ok(file) => file,
+            Err(_) => return Ok(Vec::new()),
+        };
+        file.seek(SeekFrom::Start(from))?;
+        let mut buf = vec![0u8; (end - from) as usize];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        buf.truncate(filled);
+        Ok(buf)
+    }
+
+    /// One stream as the foreground capture sees it: the last KEEP bytes,
+    /// `truncated` when the stream passed KEEP, and the stream file as the
+    /// spill path when it was truncated.
+    pub fn captured(&self, stderr: bool) -> Captured {
+        let log = if stderr { &self.stderr } else { &self.stdout };
+        let total = log.written.load(Ordering::Relaxed);
+        let bytes = self
+            .read_stream(stderr, 0, total)
+            .unwrap_or_default();
+        let keep_from = bytes.len().saturating_sub(KEEP);
+        Captured {
+            text: String::from_utf8_lossy(&bytes[keep_from..]).into_owned(),
+            truncated: total > KEEP as u64,
+            spill_path: if total > KEEP as u64 && log.path.exists() {
+                Some(log.path.clone())
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Non-blocking check: `Some(status)` once the command exited.
+    pub fn poll(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Wait up to `dur` for the command: `Some(status)` when it exited inside
+    /// the budget, `None` while it still runs. The readers keep draining in
+    /// the background either way.
+    pub fn wait_timeout(&mut self, dur: Duration) -> Option<ExitStatus> {
+        let start = Instant::now();
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            if start.elapsed() >= dur {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Block until the command exits and collect its status.
+    pub fn finish(&mut self) -> std::io::Result<ExitStatus> {
+        self.child.wait()
+    }
+
+    /// dsh's job kill: the scope kill with SIGTERM (`kill_scope`), no wait —
+    /// the settlement lands when the process is observed to have died.
+    pub fn kill(&self) {
+        kill_scope(&self.unit, "SIGTERM");
+    }
+
+    /// The teardown kill: SIGTERM, up to 3 s, then SIGKILL and up to 5 s,
+    /// then the `systemd-run` process directly — the same escalation
+    /// [`kill_and_collect`] uses for a foreground timeout.
+    pub fn kill_escalated(&mut self) -> Option<ExitStatus> {
+        kill_scope(&self.unit, "SIGTERM");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        kill_scope(&self.unit, "SIGKILL");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = self.child.id().to_string();
+        let _ = Command::new("kill")
+            .args(["-KILL", pid.as_str()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        self.child.wait().ok()
+    }
 }

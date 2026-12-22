@@ -10,6 +10,18 @@
 
 use std::fmt::Write;
 
+/// dsh's `sandboxDenialMarker(mode)` (dsh-sandbox): the marker a confined
+/// run the sandbox denied carries.
+pub fn sandbox_denial_marker(mode: &str) -> String {
+    format!("[sandbox: file access denied under {mode} mode]")
+}
+
+/// dsh's `escalationHintMarker('command')`: the hint that follows the denial
+/// marker when escalation targets are advertised.
+pub fn escalation_hint_marker() -> String {
+    "[sandbox: escalation available — retry this exact command once with sandbox_permissions (the narrowest wider mode that suffices) + justification; the approval prompt asks the user]".to_string()
+}
+
 /// One captured output stream: its text plus how it was cut off.
 #[derive(Debug)]
 pub struct Stream<'a> {
@@ -107,10 +119,8 @@ pub fn render_bash(r: &BashResult) -> String {
     // Sandbox denial (piece 8 step 12): dsh's renderResult puts the denial
     // marker and the escalation hint first, the exit marker stays last.
     if let Some(mode) = r.denied_mode {
-        marker!("[sandbox: file access denied under {mode} mode]");
-        marker!(
-            "[sandbox: escalation available — retry this exact command once with sandbox_permissions (the narrowest wider mode that suffices) + justification; the approval prompt asks the user]"
-        );
+        marker!("{}", sandbox_denial_marker(mode));
+        marker!("{}", escalation_hint_marker());
     }
     if let Some(ms) = r.timed_out_ms {
         marker!("[timed out after {ms}ms]");

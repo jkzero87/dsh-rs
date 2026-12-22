@@ -164,7 +164,7 @@ fn a_resumed_session_rebuilds_the_list_from_its_log() {
 
 #[test]
 fn the_request_with_the_tool_carries_it_byte_for_byte() {
-    let mut conversation = Conversation::new_with_exe(&head(), None, None, true);
+    let mut conversation = Conversation::new_with_exe(&head(), None, None, true, false);
     conversation.push(&Message::User("hello".into()));
     let request = conversation.request().to_string();
     // The tool definition rides in the request verbatim: it is inserted as
@@ -193,7 +193,7 @@ fn the_request_with_the_tool_carries_it_byte_for_byte() {
 
 #[test]
 fn without_the_tool_the_request_is_byte_identical() {
-    let mut conversation = Conversation::new_with_exe(&head(), None, None, false);
+    let mut conversation = Conversation::new_with_exe(&head(), None, None, false, false);
     conversation.push(&Message::User("hello".into()));
     let request = conversation.request().to_string();
     // The tool is not there.

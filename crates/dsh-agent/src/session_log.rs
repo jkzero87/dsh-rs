@@ -679,6 +679,18 @@ impl SessionLog for SessionWriter {
         self.event("approval/decided", EventData::ApprovalDecided(data), keys);
     }
 
+    fn job_event(&mut self, ty: &str, data: &Value) {
+        // Job lifecycle events (piece: background commands), dsh's
+        // `job/registered` and `job/settled` shapes: the data rides raw, and
+        // the data keys ride the event in the order the registry built them
+        // (serde_json keeps insertion order here).
+        let keys: Vec<String> = data
+            .as_object()
+            .map(|object| object.keys().cloned().collect())
+            .unwrap_or_default();
+        self.event(ty, EventData::Unknown(data.clone()), keys);
+    }
+
     fn compaction_start(&mut self, turn: u64, compaction_id: &str) {
         // dsh's shape: { compactionId, turn } (region.ts's transaction start;
         // no sourceCommandId — dsh-rs has no source command).

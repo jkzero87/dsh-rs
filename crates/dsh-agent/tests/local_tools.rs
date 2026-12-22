@@ -726,3 +726,196 @@ fn live_timeout_kills_the_command() {
     assert!(result.starts_with("start\n[timed out after 500ms]"), "{result}");
     assert!(start.elapsed().as_secs() < 10);
 }
+
+// ---------------------------------------------------------------------------
+// Background commands (piece: background commands): with a job registry every
+// `bash` call is a job (dsh's `waitOnJob`), the three job tools answer like
+// dsh, and the session's end kills what is still running. These need the real
+// executor: systemd user manager and bwrap.
+// ---------------------------------------------------------------------------
+
+fn job_tools(dir: PathBuf) -> (LocalTools, std::rc::Rc<std::cell::RefCell<dsh_agent::jobs::JobRegistry>>) {
+    let registry = std::rc::Rc::new(std::cell::RefCell::new(
+        dsh_agent::jobs::JobRegistry::new("test-session".to_string()),
+    ));
+    let tools = LocalTools::new(dir).with_jobs(std::rc::Rc::clone(&registry));
+    (tools, registry)
+}
+
+fn job_call(tools: &mut LocalTools, name: &str, arguments: Value) -> String {
+    call(tools, name, arguments)
+}
+
+#[test]
+#[ignore = "needs systemd-run and bwrap"]
+fn live_background_job_starts_and_waits_for_its_output() {
+    let dir = workspace("live-bg-start");
+    let (mut tools, registry) = job_tools(dir.clone());
+    let started = call(
+        &mut tools,
+        "bash",
+        json!({ "description": "x", "command": "echo hello; exit 0", "run_in_background": true }),
+    );
+    assert!(started.starts_with("started background job bash-"), "{started}");
+    let id = started.trim_start_matches("started background job ");
+    // The job is on the session's list while it runs or until it is read.
+    let list = job_call(&mut tools, "job_list", json!({}));
+    assert!(list.contains(id), "the job is listed: {list}");
+    // A wait read answers the output and the settlement.
+    let read = job_call(
+        &mut tools,
+        "job_output",
+        json!({ "job_id": id, "wait": true, "timeout_ms": 10_000 }),
+    );
+    assert_eq!(read, "hello\n[status: completed, exit code: 0]", "{read}");
+    // The registry is empty again once the job settled and was read.
+    let registry = registry.borrow();
+    assert!(registry.list().is_empty(), "the settled job left the registry");
+}
+
+#[test]
+#[ignore = "needs systemd-run and bwrap"]
+fn live_background_job_reads_its_output_while_running() {
+    let dir = workspace("live-bg-running");
+    let (mut tools, registry) = job_tools(dir.clone());
+    let started = call(
+        &mut tools,
+        "bash",
+        json!({ "description": "x", "command": "echo part; sleep 30", "run_in_background": true }),
+    );
+    let id = started.trim_start_matches("started background job ");
+    // The command prints before it sleeps: the read shows the delta and the
+    // live status, then nothing new.
+    let first = job_call(&mut tools, "job_output", json!({ "job_id": id }));
+    assert!(first == "part\n[status: running]" || first == "(no new output)\n[status: running]", "{first}");
+    let _ = job_call(&mut tools, "job_kill", json!({ "job_id": id }));
+    // Wait for the settlement so the session ends clean.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        {
+            let mut registry = registry.borrow_mut();
+            registry.sweep();
+            if registry.list().is_empty() {
+                break;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("the killed job never settled");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[ignore = "needs systemd-run and bwrap"]
+fn live_background_job_that_fails_reports_its_exit_code() {
+    let dir = workspace("live-bg-fail");
+    let (mut tools, _registry) = job_tools(dir.clone());
+    let started = call(
+        &mut tools,
+        "bash",
+        json!({ "description": "x", "command": "echo boom; exit 3", "run_in_background": true }),
+    );
+    let id = started.trim_start_matches("started background job ");
+    let read = job_call(
+        &mut tools,
+        "job_output",
+        json!({ "job_id": id, "wait": true, "timeout_ms": 10_000 }),
+    );
+    // dsh: a nonzero exit is `completed`, never `failed`.
+    assert_eq!(read, "boom\n[status: completed, exit code: 3]", "{read}");
+}
+
+#[test]
+#[ignore = "needs systemd-run and bwrap"]
+fn live_background_job_can_be_stopped() {
+    let dir = workspace("live-bg-stop");
+    let (mut tools, registry) = job_tools(dir.clone());
+    let started = call(
+        &mut tools,
+        "bash",
+        json!({ "description": "x", "command": "sleep 30", "run_in_background": true }),
+    );
+    let id = started.trim_start_matches("started background job ");
+    let killed = job_call(
+        &mut tools,
+        "job_kill",
+        json!({ "job_id": id, "reason": "test stop" }),
+    );
+    assert_eq!(killed, format!("requested cancellation of job {id}"), "{killed}");
+    // The kill settles the job: the next read shows the killed status with
+    // the reason dsh's settlement detail carries.
+    let read = job_call(
+        &mut tools,
+        "job_output",
+        json!({ "job_id": id, "wait": true, "timeout_ms": 10_000 }),
+    );
+    assert!(
+        read.ends_with("[status: killed, signal: SIGTERM; test stop]"),
+        "{read}"
+    );
+    // And a second kill answers dsh's already-finished text.
+    let again = job_call(&mut tools, "job_kill", json!({ "job_id": id }));
+    assert!(again.starts_with(&format!("job {id} had already finished ")), "{again}");
+    let _ = registry;
+}
+
+#[test]
+#[ignore = "needs systemd-run and bwrap"]
+fn live_session_end_kills_the_running_jobs() {
+    let dir = workspace("live-bg-session-end");
+    let (mut tools, registry) = job_tools(dir.clone());
+    let started = call(
+        &mut tools,
+        "bash",
+        json!({ "description": "x", "command": "sleep 300", "run_in_background": true }),
+    );
+    let id = started.trim_start_matches("started background job ");
+    // The session ends: every job of the session is killed and settled.
+    registry.borrow_mut().teardown();
+    let read = job_call(&mut tools, "job_output", json!({ "job_id": id }));
+    assert_eq!(read, format!("Error: unknown job {id}"), "{read}");
+    let list = job_call(&mut tools, "job_list", json!({}));
+    assert_eq!(list, "(no background jobs)", "{list}");
+}
+
+#[test]
+#[ignore = "needs systemd-run and bwrap"]
+fn live_timed_out_foreground_command_is_promoted_to_a_background_job() {
+    let dir = workspace("live-bg-promote");
+    let (mut tools, registry) = job_tools(dir.clone());
+    let arguments = json!({ "description": "x", "command": "echo start; sleep 30", "timeoutMs": 500 });
+    let result = call(&mut tools, "bash", arguments);
+    // dsh's promoted text: the output so far, then the still-running marker.
+    assert!(
+        result.starts_with("start\n[still running after 500ms; moved to background job bash-"),
+        "{result}"
+    );
+    let id = result
+        .split_once("moved to background job ")
+        .expect("promotion marker")
+        .1;
+    // The promoted job is readable like any other: its output continues
+    // exactly where the promoted result stopped.
+    let read = job_call(
+        &mut tools,
+        "job_output",
+        json!({ "job_id": id, "timeout_ms": 1_000 }),
+    );
+    assert_eq!(read, "(no new output)\n[status: running]", "{read}");
+    let _ = job_call(&mut tools, "job_kill", json!({ "job_id": id }));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        {
+            let mut registry = registry.borrow_mut();
+            registry.sweep();
+            if registry.list().is_empty() {
+                break;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("the killed job never settled");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}

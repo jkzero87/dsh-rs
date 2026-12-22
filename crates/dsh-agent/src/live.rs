@@ -394,6 +394,10 @@ impl Tools for TimedTools {
         }
         result
     }
+
+    fn drain_job_events(&mut self) -> Vec<(String, serde_json::Value)> {
+        self.inner.drain_job_events()
+    }
 }
 
 /// One line per step: step number, the step's first tool call with the first
@@ -440,6 +444,7 @@ pub fn opening_conversation(
     task: &str,
     library: Option<&Path>,
     todo: bool,
+    background_jobs: bool,
 ) -> Result<(Conversation, Vec<OpeningMessage>), String> {
     let context = runtime_context(cwd);
     let (year, month, day, hour, minute, second) = bogota_now_civil();
@@ -453,13 +458,15 @@ pub fn opening_conversation(
     // `$HOME` read here): it only reaches the developer message of the
     // returned conversation, so `None` keeps the opening messages — and the
     // requests built without it — byte-identical to today. `todo` is the task
-    // list flag the binary turned on: `false` keeps the tools array — and
-    // every request — byte-identical to today.
+    // list flag the binary turned on and `background_jobs` the background
+    // commands flag: `false` keeps the tools array — and every request —
+    // byte-identical to today.
     let mut conversation = Conversation::new_with_exe(
         head,
         std::env::current_exe().ok().as_deref(),
         library,
         todo,
+        background_jobs,
     );
     conversation.push(&Message::User(task.to_string()));
     let mut opening = vec![OpeningMessage {

@@ -68,6 +68,10 @@ impl<T: Tools> Tools for TodoTools<T> {
         }
         self.inner.call(call)
     }
+
+    fn drain_job_events(&mut self) -> Vec<(String, Value)> {
+        self.inner.drain_job_events()
+    }
 }
 
 #[cfg(test)]

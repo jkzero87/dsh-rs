@@ -15,6 +15,7 @@ pub mod compaction;
 pub mod conversation;
 pub mod escalation;
 pub mod instructions;
+pub mod jobs;
 pub mod live;
 pub mod local_tools;
 pub mod read_output;

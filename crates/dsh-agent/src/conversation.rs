@@ -62,9 +62,10 @@ pub struct Conversation {
     max_completion_tokens: u32,
     /// The tools array the request carries, built once in
     /// [`Conversation::new_with_exe`]: the `tools.json` asset, or with the
-    /// `todo_write` tool inserted when the binary turned the task list on.
-    /// [`Conversation::set_reasoning_effort`] rebuilds the tail with this same
-    /// string, so the tool list never changes mid-session.
+    /// `todo_write` tool inserted when the binary turned the task list on,
+    /// and with the three job tools inserted when it turned background
+    /// commands on. [`Conversation::set_reasoning_effort`] rebuilds the tail
+    /// with this same string, so the tool list never changes mid-session.
     tools_json: String,
 }
 
@@ -72,7 +73,7 @@ impl Conversation {
     /// Opens a conversation with `head`: writes the text from "{" up to and
     /// including the developer message, and builds the tail once.
     pub fn new(head: &RequestHead) -> Self {
-        Self::new_with_exe(head, std::env::current_exe().ok().as_deref(), None, false)
+        Self::new_with_exe(head, std::env::current_exe().ok().as_deref(), None, false, false)
     }
 
     /// Opens the conversation with `exe` as the running executable: when a
@@ -89,13 +90,15 @@ impl Conversation {
         exe: Option<&Path>,
         library: Option<&Path>,
         todo: bool,
+        background_jobs: bool,
     ) -> Self {
         let developer = developer_message(exe, library);
         // The tools array: the asset byte for byte, or with the `todo_write`
-        // tool inserted when the binary turned the task list on. Without the
-        // flag this is the exact string every request carried before, so the
-        // recorded fixtures stay byte-identical.
-        let tools = tools_json(todo);
+        // tool inserted when the binary turned the task list on, and with the
+        // three job tools inserted when it turned background commands on.
+        // Without the flags this is the exact string every request carried
+        // before, so the recorded fixtures stay byte-identical.
+        let tools = tools_json(todo, background_jobs);
 
         let mut text = String::with_capacity(32_000);
         text.push('{');
@@ -309,35 +312,65 @@ fn build_tail_suffix(out: &mut String, tools: &str, effort: &str) {
 }
 
 /// The tools array a request carries: the `tools.json` asset byte for byte
-/// when the task list is off, or with the `todo_write` tool inserted in its
-/// alphabetical slot (between `read_image` and `write`) when it is on. The
-/// asset is a compact one-line array; the insertion anchors on the `write`
-/// tool's start so the result stays compact and in order.
-fn tools_json(todo: bool) -> String {
+/// when the task list and background commands are off, or with the
+/// `todo_write` tool inserted in its alphabetical slot (between `read_image`
+/// and `write`) and the three job tools in theirs (between `grep` and
+/// `read`) when the binary turned them on. The asset is a compact one-line
+/// array; the insertions anchor on the following tool's start so the result
+/// stays compact and in order.
+fn tools_json(todo: bool, background_jobs: bool) -> String {
     let base = include_str!("assets/tools.json");
+    let mut out = base.to_string();
+    if background_jobs {
+        // dsh's order: job_kill, job_list and job_output ride between
+        // `grep` and `read`, compact, as one insertion.
+        let anchor = ",{\"type\":\"function\",\"function\":{\"name\":\"read\"";
+        let jobs = crate::jobs::JOB_TOOLS_JSON;
+        match out.find(anchor) {
+            Some(index) => {
+                let mut inserted = String::with_capacity(out.len() + jobs.len() + 1);
+                inserted.push_str(&out[..index]);
+                inserted.push(',');
+                inserted.push_str(jobs);
+                inserted.push_str(&out[index..]);
+                out = inserted;
+            }
+            // The anchor is a build-time invariant of the asset; if it ever
+            // moves, append the tools before the closing bracket rather than
+            // drop them.
+            None => {
+                let mut inserted = String::with_capacity(out.len() + jobs.len() + 2);
+                inserted.push_str(&out[..out.len() - 1]);
+                inserted.push(',');
+                inserted.push_str(jobs);
+                inserted.push(']');
+                out = inserted;
+            }
+        }
+    }
     if !todo {
-        return base.to_string();
+        return out;
     }
     let anchor = ",{\"type\":\"function\",\"function\":{\"name\":\"write\"";
     let todo = crate::todo::TODO_TOOL_JSON;
-    match base.find(anchor) {
+    match out.find(anchor) {
         Some(index) => {
-            let mut out = String::with_capacity(base.len() + todo.len() + 1);
-            out.push_str(&base[..index]);
-            out.push(',');
-            out.push_str(todo);
-            out.push_str(&base[index..]);
-            out
+            let mut inserted = String::with_capacity(out.len() + todo.len() + 1);
+            inserted.push_str(&out[..index]);
+            inserted.push(',');
+            inserted.push_str(todo);
+            inserted.push_str(&out[index..]);
+            inserted
         }
         // The anchor is a build-time invariant of the asset; if it ever moves,
         // append the tool before the closing bracket rather than drop it.
         None => {
-            let mut out = String::with_capacity(base.len() + todo.len() + 2);
-            out.push_str(&base[..base.len() - 1]);
-            out.push(',');
-            out.push_str(todo);
-            out.push(']');
-            out
+            let mut inserted = String::with_capacity(out.len() + todo.len() + 2);
+            inserted.push_str(&out[..out.len() - 1]);
+            inserted.push(',');
+            inserted.push_str(todo);
+            inserted.push(']');
+            inserted
         }
     }
 }

@@ -131,6 +131,15 @@ pub const INTERRUPTED_NOT_STARTED: &str = "The tool call was interrupted before 
 /// judge and possibly the user before it runs, and every ask is logged.
 pub trait Tools {
     fn call(&mut self, call: &ToolCall) -> ToolOutcome;
+
+    /// The job lifecycle events the last call queued (piece: background
+    /// commands): dsh logs `job/registered` at the start of a job and
+    /// `job/settled` at its settlement; an implementation with a job registry
+    /// hands them over so the loop can log them between the call and its
+    /// result. The default is empty.
+    fn drain_job_events(&mut self) -> Vec<(String, Value)> {
+        Vec::new()
+    }
 }
 
 /// What one tool call produced.
@@ -294,6 +303,10 @@ pub trait SessionLog {
     /// true`, partial blocks, no tool calls). Called only when at least one
     /// of the two is non-empty. Default: records nothing.
     fn assistant_interrupted(&mut self, _turn: u64, _step: u64, _reasoning: &str, _text: &str) {}
+    /// The job lifecycle events (piece: background commands), dsh's
+    /// `job/registered` and `job/settled`, logged as session events between
+    /// the call and its result. Default: records nothing.
+    fn job_event(&mut self, _ty: &str, _data: &Value) {}
 }
 
 /// Why a turn ended, as dsh records it on turn/end. dsh's kinds are
@@ -839,6 +852,14 @@ fn run_logged_inner(
                     for approval in &outcome.approvals {
                         log.approval_asked(approval);
                         log.approval_decided(approval);
+                    }
+                    // Job lifecycle events (piece: background commands): dsh
+                    // logs job/registered at the start of a job and
+                    // job/settled at its settlement, between the call and
+                    // its result; the tool's registry queues them and they
+                    // drain here.
+                    for (ty, data) in tools.drain_job_events() {
+                        log.job_event(&ty, &data);
                     }
                     // Piece 10 step 1: the stop check after the call: the
                     // tool was killed by the interrupt (its outcome is

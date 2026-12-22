@@ -680,6 +680,9 @@ fn spawn_with_factory(
         // The task list stays off in these tests: the requests stay
         // byte-identical to before the piece.
         todo: false,
+        // Background commands stay off in these tests: the requests stay
+        // byte-identical to before the piece.
+        background_jobs: false,
     };
 
     let serve_thread = thread::spawn(move || {
