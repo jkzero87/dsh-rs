@@ -305,22 +305,59 @@ pub struct LiveSummarizer {
     base_url: String,
     /// Set when the client's stdin closed: the next call never starts.
     interrupted: Arc<AtomicBool>,
+    /// `None` for the automatic path: the call is the plain [`call`], which
+    /// cannot be cut mid-call, so an interrupt only stops a call that has not
+    /// started. The on-demand `/compact` sets it to the session's interrupt
+    /// flag, and then the call goes through [`call_live`], which drops the
+    /// socket when the flag is set mid-call — so `session/interrupt` cancels
+    /// a compact that is already summarizing.
+    live: Option<Arc<AtomicBool>>,
 }
 
 impl LiveSummarizer {
     pub fn new(base_url: String, interrupted: Arc<AtomicBool>) -> Self {
-        LiveSummarizer { base_url, interrupted }
+        LiveSummarizer { base_url, interrupted, live: None }
+    }
+
+    /// The on-demand summarizer: every call (and the pre-call check) watches
+    /// `interrupted`, so an interrupt cancels the summary mid-flight.
+    pub fn on_demand(base_url: String, interrupted: Arc<AtomicBool>) -> Self {
+        LiveSummarizer {
+            base_url,
+            interrupted: Arc::clone(&interrupted),
+            live: Some(interrupted),
+        }
+    }
+}
+
+impl LiveSummarizer {
+    /// The pre-call interrupt reason: the automatic path stops because stdin
+    /// closed; the on-demand path stops because the session was interrupted.
+    fn interrupted_message(&self) -> String {
+        if self.live.is_some() {
+            "interrupted: stopped before the summarization call".to_string()
+        } else {
+            "stdin closed: stopped before the summarization call".to_string()
+        }
     }
 }
 
 impl Summarizer for LiveSummarizer {
     fn summarize(&mut self, request: &str) -> Result<Turn, String> {
         if self.interrupted.load(Ordering::SeqCst) {
-            return Err("stdin closed: stopped before the summarization call".to_string());
+            return Err(self.interrupted_message());
         }
         let started = Instant::now();
-        let (turn, _stats) =
-            dsh_llm::client::call(request.as_bytes(), &self.base_url).map_err(client_error)?;
+        let result = match &self.live {
+            // The on-demand path: the session's flag cuts the call mid-flight.
+            Some(flag) => {
+                let hook: dsh_llm::DeltaHook = Box::new(|_, _| {});
+                dsh_llm::client::call_live(request.as_bytes(), &self.base_url, flag, hook)
+            }
+            // The automatic path: unchanged, the plain non-interruptible call.
+            None => dsh_llm::client::call(request.as_bytes(), &self.base_url),
+        };
+        let (turn, _stats) = result.map_err(client_error)?;
         let elapsed = started.elapsed().as_secs_f64();
         let prompt = usage_field(&turn.usage, "inputTokens")
             + usage_field(&turn.usage, "cacheReadTokens");

@@ -526,6 +526,39 @@ impl ChatState {
         self.cwd = cwd.into();
     }
 
+    /// True when the transcript holds any conversation — a user message, an
+    /// assistant text, reasoning or a tool call. A session with none has
+    /// nothing to compact, so `/compact` answers without a round trip.
+    pub fn has_messages(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(
+                item.kind,
+                ItemKind::User
+                    | ItemKind::AssistantText
+                    | ItemKind::Reasoning
+                    | ItemKind::ToolCall
+            )
+        })
+    }
+
+    /// Append one muted notice line to the transcript — the `/compact`
+    /// outcome, an unknown-command warning. Returns the changes to sync.
+    pub fn push_notice(&mut self, text: String) -> Changes {
+        let mut ch = Changes::default();
+        self.push_item(
+            Item {
+                kind: ItemKind::Notice,
+                text,
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+            },
+            &mut ch,
+        );
+        ch
+    }
+
     /// Apply one non-delta message. Deltas go through [`apply_delta`].
     pub fn apply(&mut self, msg: AppMsg) -> Changes {
         let mut ch = Changes::default();
@@ -1800,6 +1833,37 @@ mod tests {
             .iter()
             .map(|i| (i.kind, i.text.clone()))
             .collect()
+    }
+
+    /// A session with no conversation has nothing to compact; a user
+    /// message, an assistant text, reasoning or a tool call makes it have
+    /// messages. A notice alone is not a conversation.
+    #[test]
+    fn has_messages_tracks_the_conversation() {
+        let mut st = ChatState::new("");
+        assert!(!st.has_messages(), "a fresh state has no messages");
+        // A notice alone is not a conversation.
+        st.push_notice("Nothing to compact yet".to_string());
+        assert!(!st.has_messages(), "a notice is not a message");
+        // A user message is.
+        st.apply(AppMsg::Event(env(
+            "user/message",
+            json!({ "turn": 1, "step": 1, "source": { "kind": "user" }, "content": [
+                { "type": "text", "text": "hi" }
+            ] }),
+        )));
+        assert!(st.has_messages(), "a user message is a message");
+    }
+
+    /// push_notice appends one muted line and reports the appended change.
+    #[test]
+    fn push_notice_appends_one_muted_line() {
+        let mut st = ChatState::new("");
+        let ch = st.push_notice("Compacted: 92,300 → 21,400 tokens".to_string());
+        assert_eq!(ch.appended, 1, "push_notice appends one item");
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items[0].kind, ItemKind::Notice);
+        assert_eq!(st.items[0].text, "Compacted: 92,300 → 21,400 tokens");
     }
 
     /// The same turn as the wire would send it, with and without deltas.

@@ -2645,3 +2645,412 @@ async fn an_unfolded_file_changes_card_with_a_long_diff_keeps_the_layout(
     .await;
     assert_regions_inside_window(&capture);
 }
+
+/// The last muted Notice in a transcript, if any.
+fn last_notice_of(items: &[Item]) -> Option<String> {
+    items
+        .iter()
+        .rev()
+        .find(|i| i.kind == ItemKind::Notice)
+        .map(|i| i.text.clone())
+}
+
+/// The `/compact` command and the unknown-command guard, seen through the
+/// window. A one-word `/…` that is not a known command is not sent: one muted
+/// line appears and the text stays in the composer.
+#[gpui_kit::test]
+async fn an_unknown_command_shows_one_muted_line_and_keeps_the_text(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("/xyz", window, cx));
+            v.send("/xyz", window, cx);
+        });
+    })
+    .unwrap();
+
+    let (notice, draft, running, queued) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let chat = v.active_chat().expect("the session");
+            let draft = v.textarea.update(cx, |t, _| t.value().to_string());
+            (
+                last_notice_of(&chat.state.items),
+                draft,
+                chat.running,
+                !chat.queue.is_empty(),
+            )
+        })
+    });
+    assert_eq!(notice.as_deref(), Some("Unknown command: /xyz"));
+    assert_eq!(
+        draft, "/xyz",
+        "the unknown command was cleared from the composer"
+    );
+    assert!(!running, "the unknown command was sent");
+    assert!(!queued, "the unknown command was queued");
+}
+
+/// `/compact` in a session with no messages answers "Nothing to compact yet"
+/// without a round trip to the engine: the session never goes running and no
+/// request is in flight.
+#[gpui_kit::test]
+async fn a_compact_in_a_session_with_no_messages_says_there_is_nothing_to_compact(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("/compact", window, cx));
+            v.send("/compact", window, cx);
+        });
+    })
+    .unwrap();
+
+    let (notice, running, pending) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.active_chat().expect("the session");
+            (
+                last_notice_of(&chat.state.items),
+                chat.running,
+                !v.pending_requests.is_empty(),
+            )
+        })
+    });
+    assert_eq!(notice.as_deref(), Some("Nothing to compact yet"));
+    assert!(
+        !running,
+        "an empty session went to the engine to compact"
+    );
+    assert!(
+        !pending,
+        "an empty session made a request to compact"
+    );
+}
+
+/// The engine's "done" answer shows one muted line with the token counts and
+/// moves the context figure to the compacted size.
+#[gpui_kit::test]
+async fn a_compact_that_succeeds_reports_the_tokens_and_updates_the_context_figure(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    let active =
+        cx.update(|app| view.update(app, |v, _| v.active.clone().expect("a session")));
+
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_compact_response(
+                &active,
+                Some(serde_json::json!({
+                    "outcome": "done",
+                    "tokensBefore": 92300,
+                    "tokensAfter": 21400,
+                })),
+                None,
+                cx,
+            );
+        })
+    });
+
+    let (notice, context, running) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.sessions.get(&active).expect("the session");
+            (
+                last_notice_of(&chat.state.items),
+                chat.state.context_tokens,
+                chat.running,
+            )
+        })
+    });
+    assert_eq!(
+        notice.as_deref(),
+        Some("Compacted: 92,300 → 21,400 tokens")
+    );
+    assert_eq!(
+        context,
+        Some(21400),
+        "the context figure did not follow the compaction"
+    );
+    assert!(!running, "the session is still marked running after the compact");
+}
+
+/// The engine's "nothing" answer shows "Nothing to compact yet" and leaves the
+/// context figure alone.
+#[gpui_kit::test]
+async fn a_compact_with_nothing_to_compact_says_so(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    let active =
+        cx.update(|app| view.update(app, |v, _| v.active.clone().expect("a session")));
+
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_compact_response(
+                &active,
+                Some(serde_json::json!({ "outcome": "nothing" })),
+                None,
+                cx,
+            );
+        })
+    });
+
+    let (notice, context) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.sessions.get(&active).expect("the session");
+            (
+                last_notice_of(&chat.state.items),
+                chat.state.context_tokens,
+            )
+        })
+    });
+    assert_eq!(notice.as_deref(), Some("Nothing to compact yet"));
+    assert_eq!(
+        context, None,
+        "the context figure moved on a no-op compact"
+    );
+}
+
+/// A failed compact shows the reason, both for an outcome the engine marked
+/// failed and for a transport error.
+#[gpui_kit::test]
+async fn a_compact_that_fails_shows_the_reason(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    let active =
+        cx.update(|app| view.update(app, |v, _| v.active.clone().expect("a session")));
+
+    // The engine answered, but the compact failed.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_compact_response(
+                &active,
+                Some(serde_json::json!({
+                    "outcome": "failed",
+                    "reason": "the model refused",
+                })),
+                None,
+                cx,
+            );
+        })
+    });
+    let notice = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active_chat()
+                .and_then(|chat| last_notice_of(&chat.state.items))
+        })
+    });
+    assert_eq!(
+        notice.as_deref(),
+        Some("Compact failed: the model refused")
+    );
+
+    // The transport failed: no result at all.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_compact_response(&active, None, Some("the server went away".into()), cx);
+        })
+    });
+    let notice = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active_chat()
+                .and_then(|chat| last_notice_of(&chat.state.items))
+        })
+    });
+    assert_eq!(
+        notice.as_deref(),
+        Some("Compact failed: the server went away")
+    );
+}
+
+/// While a turn runs, `/compact` waits in the window's queue like a message;
+/// when the turn ends (idle) it is recognised and dispatched as a compaction,
+/// not as a prompt. A prompt clears the session's muted notice; a compaction
+/// does not, which tells the two dispatches apart.
+#[gpui_kit::test]
+async fn a_compact_typed_while_a_turn_runs_waits_and_is_dispatched_on_idle(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    let active =
+        cx.update(|app| view.update(app, |v, _| v.active.clone().expect("a session")));
+
+    // The session has a conversation and a turn in flight.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            if let Some(state) = v.active_state_mut() {
+                state.items.push(Item {
+                    kind: ItemKind::User,
+                    text: "earlier work".into(),
+                    tool: None,
+                    open: false,
+                    approval: None,
+                    changes: None,
+                });
+            }
+            if let Some(chat) = v.active_chat_mut() {
+                chat.running = true;
+                chat.started = Some(Instant::now());
+                chat.notice = Some("marker".into());
+            }
+        })
+    });
+
+    // `/compact` while running waits in the queue.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("/compact", window, cx));
+            v.send("/compact", window, cx);
+        });
+    })
+    .unwrap();
+
+    let queue = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active_chat().expect("the chat").queue.clone()
+        })
+    });
+    assert_eq!(
+        queue,
+        vec!["/compact".to_string()],
+        "/compact did not wait in the queue"
+    );
+
+    // The turn ends: the queue's head goes out.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(status_notification(&active, "idle"), cx);
+        })
+    });
+
+    let (queue, running, notice) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.active_chat().expect("the chat");
+            (chat.queue.clone(), chat.running, chat.notice.clone())
+        })
+    });
+    assert!(
+        queue.is_empty(),
+        "the compact did not leave the queue on idle: {queue:?}"
+    );
+    assert!(running, "the compact did not go out on idle");
+    assert_eq!(
+        notice.as_deref(),
+        Some("marker"),
+        "the queued /compact was dispatched as a prompt, not a compaction"
+    );
+}
+
+/// `/compact` is a command, not a task: it skips the wrong-folder warning a
+/// normal message would meet. The text below names another repo, which a
+/// prompt would be blocked on; as a `/compact` it goes straight to the
+/// compaction.
+#[gpui_kit::test]
+async fn the_compact_command_skips_the_repo_warning(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    // The session has a folder, so a task naming another repo would warn.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v.active.clone().expect("a session");
+            v.sessions.get_mut(&id).expect("the session").folder = Some(CWD.into());
+        })
+    });
+
+    let text = "/compact Repo: /tmp/other-repo";
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value(text, window, cx));
+            v.send(text, window, cx);
+        });
+    })
+    .unwrap();
+
+    let (warning, notice, queued) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.active_chat().expect("the session");
+            (
+                chat.repo_warning.clone(),
+                last_notice_of(&chat.state.items),
+                !chat.queue.is_empty(),
+            )
+        })
+    });
+    assert_eq!(
+        warning, None,
+        "/compact met the wrong-folder warning instead of compacting"
+    );
+    assert!(
+        !queued,
+        "/compact was held back instead of compacting"
+    );
+    assert_eq!(notice.as_deref(), Some("Nothing to compact yet"));
+}

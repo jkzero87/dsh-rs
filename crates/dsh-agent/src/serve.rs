@@ -130,7 +130,7 @@ use crate::agent_loop::{
     run_logged_interruptible,
 };
 use crate::approval::{Approver, DenyAllApprover, EscalationAsk};
-use crate::compaction::{Compactor, UserLedger};
+use crate::compaction::{CompactNow, Compactor, UserLedger};
 use crate::conversation::Conversation;
 use crate::escalation::escalation_reason;
 use crate::jobs::JobRegistry;
@@ -259,11 +259,12 @@ struct PendingCalls {
     waiters: Mutex<HashMap<Value, Waiter>>,
 }
 
-/// What the reader admits for the worker: a prompt to run as a turn, or a
-/// resume to rebuild (piece 10 step 4a). Both name a session, and the
-/// session's worker claims them in arrival order, so a resume queued before
-/// a prompt of the same session runs first. The dispatcher routes every
-/// item to the queue of the session it names (piece 8c).
+/// What the reader admits for the worker: a prompt to run as a turn, a
+/// resume to rebuild (piece 10 step 4a), or a compact to apply on demand. All
+/// name a session, and the session's worker claims them in arrival order, so
+/// a resume or a compact queued before a prompt of the same session runs
+/// first, and a prompt queued after a compact waits for it. The dispatcher
+/// routes every item to the queue of the session it names (piece 8c).
 enum WorkItem {
     /// `effort` (piece 10 step 6) is the prompt's `reasoningEffort` when it
     /// carried one: the worker applies it at claim time, so a running turn
@@ -274,14 +275,24 @@ enum WorkItem {
         effort: Option<String>,
     },
     Resume { session_id: String, request_id: Value },
+    /// `session/compact`: the worker applies [`Compactor::compact_now`] to the
+    /// session's conversation. It is not a user turn — nothing joins the
+    /// conversation or the user ledger, and the turn number does not advance.
+    /// `instructions` is the optional "preserve in particular" text the user
+    /// typed after `/compact`.
+    Compact {
+        session_id: String,
+        request_id: Value,
+        instructions: Option<String>,
+    },
 }
 
 impl WorkItem {
     fn session_id(&self) -> &str {
         match self {
-            WorkItem::Prompt { session_id, .. } | WorkItem::Resume { session_id, .. } => {
-                session_id
-            }
+            WorkItem::Prompt { session_id, .. }
+            | WorkItem::Resume { session_id, .. }
+            | WorkItem::Compact { session_id, .. } => session_id,
         }
     }
 }
@@ -692,6 +703,10 @@ fn handle_request(
         // the session and answers the request); list and events read the
         // session root and are answered by the reader directly.
         "session/resume" => handle_resume(id, params, output, shared, prompt_tx),
+        // `session/compact`: the on-demand `/compact`. The reader enqueues it
+        // for the worker (it applies the compaction and answers the request);
+        // the request is answered once, when the compact finishes.
+        "session/compact" => handle_compact(id, params, output, shared, prompt_tx),
         "session/list" => handle_list(id, params, output, sessions_root),
         "session/events" => handle_events(id, params, output, sessions_root),
         // Everything else: dsh's unsupported-method code, never a silent
@@ -1285,6 +1300,103 @@ fn handle_resume(
     }
 }
 
+/// `session/compact`: the on-demand `/compact`. The reader validates the
+/// params, marks the session busy (so `session/wait` waits for it and the
+/// status order matches a prompt's), and enqueues the frame for the worker.
+/// The worker applies [`Compactor::compact_now`] and answers the request once
+/// with the outcome; the reader sends no receipt. Like a prompt, the item goes
+/// through the session's work queue, so a compact queued behind a running turn
+/// waits for that turn and a prompt queued after it waits for the compact.
+fn handle_compact(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    shared: &Arc<Shared>,
+    prompt_tx: &Sender<WorkItem>,
+) {
+    let Some(params) = params.and_then(|p| p.as_object().cloned()) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/compact: params are required".to_string(),
+        ));
+        return;
+    };
+    let session_id = match params.get("sessionId").and_then(Value::as_str) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/compact: sessionId is required".to_string(),
+            ));
+            return;
+        }
+    };
+    // The optional "preserve in particular" text. A non-string is an error;
+    // an empty or whitespace-only string is passed through and `compact_now`
+    // treats it as no text.
+    let instructions = match params.get("instructions") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_str() {
+            Some(text) => Some(text.to_string()),
+            None => {
+                output.send(&error_frame(
+                    id,
+                    INTERNAL_ERROR,
+                    "session/compact: instructions must be a string".to_string(),
+                ));
+                return;
+            }
+        },
+    };
+    {
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.initialized {
+            drop(state);
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "SDK server is not initialized".to_string(),
+            ));
+            return;
+        }
+        // Mark the session busy before the worker is woken: the compact is
+        // queued work, so `session/wait` waits for it and the running status
+        // goes out before the worker can claim it. A compact during a running
+        // turn only queues (the worker claims queued work itself), so no
+        // second status.
+        let pending = state.pending.entry(session_id.clone()).or_insert(0);
+        *pending += 1;
+        let was_idle = !state.running.contains(&session_id);
+        if was_idle {
+            state.running.insert(session_id.clone());
+            drop(state);
+            output.send(&notification(
+                "session.status",
+                json!({"sessionId": session_id.as_str(), "status": "running"}),
+            ));
+        } else {
+            drop(state);
+        }
+    }
+    if prompt_tx
+        .send(WorkItem::Compact {
+            session_id: session_id.clone(),
+            request_id: id.clone(),
+            instructions,
+        })
+        .is_err()
+    {
+        // The dispatcher is gone (stdin closed): nothing can run this compact.
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/compact: the server is shutting down".to_string(),
+        ));
+    }
+}
+
 /// Piece 10 step 4a: `session/list`, a dsh-rs extension dsh does not have.
 /// Params: none, or an object with an optional `cwd` (an exact directory
 /// match); unknown keys are rejected. No `initialize` needed: it only reads
@@ -1848,6 +1960,50 @@ fn worker_loop(
                     &output,
                     &config,
                 );
+            }
+            // `session/compact`: the worker half. It claims the compact like a
+            // prompt — so a compact queued behind a running turn waits for that
+            // turn, and prompts queued after it wait for the compact — applies
+            // the compaction to the session's conversation, and answers the
+            // request once with the outcome. It is not a user turn: the turn
+            // number does not advance and nothing joins the conversation or
+            // the user ledger.
+            WorkItem::Compact {
+                session_id,
+                request_id,
+                instructions,
+            } => {
+                // The compact left the queue: it is claimed now. A stale
+                // interrupt is cleared here, as a turn's start clears it, so an
+                // interrupt meant for the turn before does not cancel this one.
+                let session_flag = {
+                    let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(pending) = state.pending.get_mut(&session_id) {
+                        *pending = pending.saturating_sub(1);
+                    }
+                    let flag = state
+                        .interrupts
+                        .entry(session_id.clone())
+                        .or_default()
+                        .clone();
+                    flag.store(false, Ordering::SeqCst);
+                    flag
+                };
+                shared.cv.notify_all();
+                // A compact needs the session's open runtime; a session never
+                // prompted has nothing to compact.
+                match sessions.get_mut(&session_id) {
+                    None => output.send(&response_frame(
+                        request_id,
+                        json!({"outcome": "nothing"}),
+                    )),
+                    Some(runtime) => {
+                        let reply =
+                            apply_compact(runtime, session_flag, &config, instructions);
+                        output.send(&response_frame(request_id, reply));
+                        runtime_ref = Some(runtime);
+                    }
+                }
             }
             WorkItem::Prompt {
                 session_id,
@@ -2544,6 +2700,48 @@ fn resume_session(
     }
     shared.cv.notify_all();
     output.send(&response_frame(request_id.clone(), json!({})));
+}
+
+/// The worker half of `session/compact`: apply [`Compactor::compact_now`] to
+/// the session's conversation and turn the outcome into the reply's value.
+///
+/// The summary runs on the session's own model and effort — the conversation's
+/// head carries them into the summary request, exactly as the automatic
+/// summary does — and the session's interrupt flag cuts it, so
+/// `session/interrupt` cancels a compact that is already summarizing. The
+/// compactor prices the conversation at the fallback ratio when no response
+/// has been priced yet, so a session just reopened still compacts.
+fn apply_compact(
+    runtime: &mut SessionRuntime,
+    session_flag: Arc<AtomicBool>,
+    config: &ServeConfig,
+    instructions: Option<String>,
+) -> Value {
+    // The opening messages define the tail start; a resumed session's opening
+    // is empty until its next turn, so the floor keeps the range valid.
+    let opening_len = runtime.opening.len().max(1);
+    let turn = runtime.turn;
+    let mut compactor = Compactor::new(opening_len, config.compact_at);
+    // The on-demand summarizer: every call watches the session's flag.
+    let mut summarizer =
+        LiveSummarizer::on_demand(config.base_url.clone(), Arc::clone(&session_flag));
+    let result = compactor.compact_now(
+        &mut runtime.conversation,
+        &mut summarizer,
+        &mut runtime.writer,
+        turn,
+        Some(&mut runtime.user_ledger),
+        instructions.as_deref(),
+    );
+    match result {
+        CompactNow::Done { before, after } => json!({
+            "outcome": "done",
+            "tokensBefore": before.max(0.0).round() as u64,
+            "tokensAfter": after.max(0.0).round() as u64,
+        }),
+        CompactNow::NothingToCompact => json!({"outcome": "nothing"}),
+        CompactNow::Failed(reason) => json!({"outcome": "failed", "reason": reason}),
+    }
 }
 
 /// Piece 10 step 6: the effort the last `request/header` of a log recorded

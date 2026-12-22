@@ -159,6 +159,70 @@ fn named_repo_path(rest: &str) -> Option<&str> {
     }
 }
 
+/// What a Send resolves to: an on-demand compaction, an unknown slash
+/// command (rejected with a muted line, the text kept), or an ordinary
+/// message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SendKind {
+    /// An ordinary message.
+    Message,
+    /// `/compact`, optionally with the text to preserve.
+    Compact(Option<String>),
+    /// A one-word `/…` that is not a known command and not a path.
+    UnknownCommand,
+}
+
+/// Classify a trimmed Send. `/compact` and `/compact <text>` (also across a
+/// line break) compact on demand; a single word starting with `/` that is
+/// neither a known command nor a path is an unknown command; everything else
+/// is a message. `/compactar` and a `/compact` inside a sentence stay
+/// ordinary messages.
+fn classify_send(text: &str) -> SendKind {
+    if text == "/compact" {
+        return SendKind::Compact(None);
+    }
+    if let Some(rest) = text.strip_prefix("/compact ") {
+        return SendKind::Compact(Some(rest.trim().to_string()));
+    }
+    if let Some(rest) = text.strip_prefix("/compact\n") {
+        return SendKind::Compact(Some(rest.trim().to_string()));
+    }
+    if is_unknown_command(text) {
+        return SendKind::UnknownCommand;
+    }
+    SendKind::Message
+}
+
+/// True for a single word that starts with `/`, is not a known command (it
+/// does not begin with `/compact`) and is not a path (no `/` after the first
+/// character, as in `/home/x`).
+fn is_unknown_command(text: &str) -> bool {
+    if !text.starts_with('/') || text.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if text.starts_with("/compact") {
+        return false;
+    }
+    !text[1..].contains('/')
+}
+
+/// Format a token count with thousands separators ("92,300").
+fn format_count(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    // A separator goes in front of every group of three digits counted from
+    // the right, so the first (left-most) group is `len % 3` digits wide.
+    let first = bytes.len() % 3;
+    let mut out = String::with_capacity(bytes.len() + bytes.len() / 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && i % 3 == first {
+            out.push(',');
+        }
+        out.push(*b as char);
+    }
+    out
+}
+
 /// How a session entered the view (piece 10 step 4b).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionKind {
@@ -283,6 +347,9 @@ enum PendingRequest {
     /// `idle` status like any other end (piece 10 step 3).
     Interrupt,
     List,
+    /// A `session/compact` (the `/compact` command): the response is one
+    /// muted line in the transcript and updates the context figure.
+    Compact { session: String },
 }
 
 struct ChatView {
@@ -514,6 +581,20 @@ impl ChatView {
         let Some(session_id) = self.active.clone() else {
             return;
         };
+        // The `/compact` command and the unknown-command guard run before the
+        // repo warning: a compaction is not a task, and an unknown command is
+        // never sent.
+        match classify_send(&text) {
+            SendKind::UnknownCommand => {
+                self.reject_unknown_command(&session_id, &text, cx);
+                return;
+            }
+            SendKind::Compact(instructions) => {
+                self.send_compact(&session_id, instructions, window, cx);
+                return;
+            }
+            SendKind::Message => {}
+        }
         // The 2026-12-21 audit: a task naming another repo folder is not
         // sent by the first Send. The warning waits for the same text again;
         // editing the text clears it (the textarea's Change listener).
@@ -658,6 +739,172 @@ impl ChatView {
         }
         self.ensure_tick(cx);
         cx.notify();
+    }
+
+    /// The `/compact` command. It cleans the textarea like a prompt, answers
+    /// a session with no messages without a round trip, waits in the queue
+    /// while a turn runs, and otherwise dispatches `session/compact`.
+    fn send_compact(
+        &mut self,
+        session_id: &str,
+        instructions: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The command is sent like a prompt: the textarea cleans with it.
+        self.textarea.update(cx, |s, cx| {
+            s.clean(window, cx);
+            s.focus(window, cx);
+        });
+        if let Some(chat) = self.sessions.get_mut(session_id) {
+            chat.draft = String::new();
+            chat.repo_warning = None;
+        }
+        // A session with no messages has nothing to compact: the muted line
+        // appears without a round trip to the engine.
+        let has_messages = self
+            .sessions
+            .get(session_id)
+            .is_some_and(|chat| chat.state.has_messages());
+        if !has_messages {
+            if let Some(chat) = self.sessions.get_mut(session_id) {
+                let ch = chat.state.push_notice("Nothing to compact yet".to_string());
+                self.sync(session_id, ch, cx);
+            }
+            return;
+        }
+        // While a turn runs, the compact waits in the queue like a message and
+        // is recognised when its turn comes.
+        if self
+            .sessions
+            .get(session_id)
+            .is_some_and(|chat| chat.running)
+        {
+            let command = match &instructions {
+                Some(text) => format!("/compact {text}"),
+                None => "/compact".to_string(),
+            };
+            if let Some(chat) = self.sessions.get_mut(session_id) {
+                chat.queue.push(command);
+            }
+            cx.notify();
+            return;
+        }
+        self.dispatch_compact(session_id, instructions, cx);
+    }
+
+    /// Send `session/compact` for `session_id`, marking it running so the
+    /// footer shows the elapsed time and the button reads Stop; the engine's
+    /// own status notifications confirm and end it.
+    fn dispatch_compact(
+        &mut self,
+        session_id: &str,
+        instructions: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = self.sessions.get_mut(session_id) {
+            chat.running = true;
+            if chat.started.is_none() {
+                chat.started = Some(Instant::now());
+            }
+            chat.prompt_id = None;
+        }
+        if let Some(client) = &self.client {
+            let params = match &instructions {
+                Some(text) => json!({ "sessionId": session_id, "instructions": text }),
+                None => json!({ "sessionId": session_id }),
+            };
+            let id = client.request("session/compact", params);
+            self.pending_requests.insert(
+                id,
+                PendingRequest::Compact {
+                    session: session_id.to_string(),
+                },
+            );
+        }
+        self.ensure_tick(cx);
+        cx.notify();
+    }
+
+    /// A queued line that turns out to be `/compact` dispatches the compact;
+    /// anything else is a prompt. (Unknown commands are rejected at Send and
+    /// never queued, so they fall through to a prompt defensively.)
+    fn dispatch_queued(&mut self, session_id: &str, text: &str, cx: &mut Context<Self>) {
+        match classify_send(text) {
+            SendKind::Compact(instructions) => self.dispatch_compact(session_id, instructions, cx),
+            _ => self.dispatch_prompt(session_id, text, cx),
+        }
+    }
+
+    /// The answer to `session/compact`: one muted line in the transcript and
+    /// the context figure follows the compacted size.
+    fn on_compact_response(
+        &mut self,
+        session: &str,
+        result: Option<Value>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.sessions.get_mut(session) else {
+            return;
+        };
+        chat.running = false;
+        chat.started = None;
+        let (notice, after) = match (result, error) {
+            (Some(result), None) => {
+                let outcome = result.get("outcome").and_then(Value::as_str).unwrap_or("");
+                let after = if outcome == "done" {
+                    result.get("tokensAfter").and_then(Value::as_u64)
+                } else {
+                    None
+                };
+                let notice = match outcome {
+                    "done" => {
+                        let before = result
+                            .get("tokensBefore")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        format!(
+                            "Compacted: {} → {} tokens",
+                            format_count(before),
+                            format_count(after.unwrap_or(0))
+                        )
+                    }
+                    "nothing" => "Nothing to compact yet".to_string(),
+                    "failed" => {
+                        let reason = result
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        format!("Compact failed: {reason}")
+                    }
+                    _ => "Compact failed: the engine returned no outcome".to_string(),
+                };
+                (notice, after)
+            }
+            (None, Some(error)) => (format!("Compact failed: {error}"), None),
+            _ => ("Compact failed: no answer from the engine".to_string(), None),
+        };
+        if let Some(after) = after {
+            chat.state.context_tokens = Some(after);
+        }
+        let ch = chat.state.push_notice(notice);
+        self.sync(session, ch, cx);
+    }
+
+    /// A one-word `/…` that is not a known command: one muted line, and the
+    /// text stays in the textarea (nothing is sent, nothing is cleared).
+    fn reject_unknown_command(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.sessions.get_mut(session_id) else {
+            return;
+        };
+        let ch = chat.state.push_notice(format!("Unknown command: {text}"));
+        self.sync(session_id, ch, cx);
     }
 
     /// Piece 10 step 7: return a session's queue to the composer — the
@@ -1075,6 +1322,9 @@ impl ChatView {
                         }
                         PendingRequest::List => self.on_list_response(result, cx),
                         PendingRequest::Interrupt => {}
+                        PendingRequest::Compact { session } => {
+                            self.on_compact_response(&session, result, error, cx)
+                        }
                     }
                 }
                 // Interrupt acks need no handling: the server ends the turn
@@ -1145,7 +1395,7 @@ impl ChatView {
                                     }
                                 })
                             {
-                                self.dispatch_prompt(&session_id, &text, cx);
+                                self.dispatch_queued(&session_id, &text, cx);
                             }
                             // Turn end (piece 10 step 4b): the sidebar list
                             // refreshes, no polling.
@@ -3944,7 +4194,10 @@ mod tests {
     // No `use super::*`: globbing the crate root trips a rustc 1.100.0
     // recursion limit while expanding `#[test]` (the bin target is fine);
     // explicit imports keep the test target building.
-    use super::{find_server_above, named_repo_path, repo_warning};
+    use super::{
+        classify_send, find_server_above, format_count, is_unknown_command, named_repo_path,
+        repo_warning, SendKind,
+    };
 
     /// The 2026-12-22 audit, real case 1: "Repo: ~/dsh-rs, branch main,
     /// HEAD x" names ~/dsh-rs — the path ends at the first comma. From a
@@ -4075,5 +4328,63 @@ mod tests {
         std::fs::create_dir_all(root.join("app/target/release")).unwrap();
         assert_eq!(find_server_above(&root.join("app/target/release")), None);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `/compact` on its own, after a space, or across a line break compacts
+    /// on demand; the rest of the text is the instructions to preserve.
+    /// `/compactar` and a `/compact` inside a sentence stay ordinary
+    /// messages.
+    #[test]
+    fn the_compact_command_is_recognised_only_as_the_whole_or_first_word() {
+        assert_eq!(classify_send("/compact"), SendKind::Compact(None));
+        assert_eq!(
+            classify_send("/compact keep the API details"),
+            SendKind::Compact(Some("keep the API details".to_string()))
+        );
+        assert_eq!(
+            classify_send("/compact\nkeep the API"),
+            SendKind::Compact(Some("keep the API".to_string()))
+        );
+        // (send() trims the text before classifying, so the input here is
+        // already trimmed.)
+        // "/compactar" begins with a known command: an ordinary message.
+        assert_eq!(classify_send("/compactar"), SendKind::Message);
+        // A "/compact" in the middle of a text is an ordinary message.
+        assert_eq!(classify_send("run /compact now"), SendKind::Message);
+        assert_eq!(classify_send("see /compact for details"), SendKind::Message);
+        // A path is an ordinary message.
+        assert_eq!(classify_send("/home/x"), SendKind::Message);
+        // A plain message.
+        assert_eq!(classify_send("hello"), SendKind::Message);
+        // A one-word unknown slash command.
+        assert_eq!(classify_send("/xyz"), SendKind::UnknownCommand);
+    }
+
+    /// The unknown-command guard: a single word starting with `/` that is
+    /// neither a known command nor a path. A path (`/home/x`), a known
+    /// command (`/compact`, `/compactar`), a plain word and any multi-word
+    /// text are not unknown commands.
+    #[test]
+    fn the_unknown_command_guard() {
+        assert!(is_unknown_command("/xyz"));
+        assert!(is_unknown_command("/"));
+        assert!(!is_unknown_command("/home/x"));
+        assert!(!is_unknown_command("/compact"));
+        assert!(!is_unknown_command("/compactar"));
+        assert!(!is_unknown_command("hello"));
+        assert!(!is_unknown_command("hello world"));
+        assert!(!is_unknown_command("/compact keep this"));
+        assert!(!is_unknown_command("a /xyz"));
+    }
+
+    /// The token counts in the compact line carry thousands separators.
+    #[test]
+    fn token_counts_get_thousands_separators() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1000), "1,000");
+        assert_eq!(format_count(92300), "92,300");
+        assert_eq!(format_count(21400), "21,400");
+        assert_eq!(format_count(1234567), "1,234,567");
     }
 }

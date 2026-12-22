@@ -814,6 +814,44 @@ fn wait(server: &Server, id: i64, session: &str) {
     }));
 }
 
+/// `session/compact` with no instructions: compact the session on demand.
+fn compact(server: &Server, id: i64, session: &str) {
+    server.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "session/compact",
+        "params": {"sessionId": session},
+    }));
+}
+
+/// `session/compact` carrying the "preserve in particular" text.
+fn compact_with(server: &Server, id: i64, session: &str, instructions: &str) {
+    server.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "session/compact",
+        "params": {"sessionId": session, "instructions": instructions},
+    }));
+}
+
+/// Waits for the `session/compact` answer and returns its `result` object.
+/// The compact answers once, when it finishes — never a receipt.
+fn compact_reply(server: &Server, id: i64) -> Value {
+    let frame = drain_until_response(server, id);
+    frame["result"].clone()
+}
+
+/// Collects frames until the session emits the named event type, so a test
+/// can act at a precise point of a compaction — here, right after the
+/// `compaction/start` event, before the summary's socket is cut.
+fn wait_for_event(server: &Server, session: &str, event_type: &str) {
+    loop {
+        let frame = server.recv();
+        if frame["method"] == json!("session.event")
+            && frame["params"]["sessionId"] == json!(session)
+            && frame["params"]["event"]["type"] == json!(event_type)
+        {
+            return;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. The prompt run: status, receipt, events, idle, wait answer
 // ---------------------------------------------------------------------------
@@ -5682,4 +5720,539 @@ fn session_events_returns_the_saved_changes_for_reopened_sessions() {
 
     // A session with no reports gives an empty list, never an error.
     assert!(dsh_agent::session_store::read_turn_changes(&root, "no-such-session").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// On-demand compaction: the session/compact engine method
+// ---------------------------------------------------------------------------
+
+fn big_files(dir: &Path) {
+    fs::write(
+        dir.join("big1.txt"),
+        "lorem ipsum dolor sit amet ".repeat(1200),
+    )
+    .expect("big1.txt");
+    fs::write(
+        dir.join("big2.txt"),
+        "consectetur adipiscing elit sed do ".repeat(1200),
+    )
+    .expect("big2.txt");
+}
+
+/// The idle-session case: a session that is not running a turn accepts
+/// `session/compact`, the summary runs on the range before the tail, and the
+/// reply carries the tokens before and after. The session stays usable.
+#[test]
+fn compact_on_an_idle_session_reports_the_tokens() {
+    pin_empty_instructions_home();
+    let dir = workspace("serve-compact-idle");
+    big_files(&dir);
+    fs::write(dir.join("note.txt"), "keep this\n").expect("note.txt");
+
+    // The summary model: one good summary, no retries.
+    let summary = ModelServer::spawn(vec![SseScript {
+        chunks: vec![
+            text_chunk("The user asked to read the files."),
+            final_chunk("stop"),
+        ],
+        hold: false,
+    }]);
+
+    let base_url = summary.base_url.clone();
+    let script = VecDeque::from(vec![
+        read_big_turn("big1.txt", "call-read-1", text_turn("x").usage),
+        read_big_turn("big2.txt", "call-read-2", text_turn("x").usage),
+        text_turn("both read"),
+        text_turn("after the compact"),
+    ]);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let script = Arc::new(Mutex::new(script));
+    let factory_script = Arc::clone(&script);
+    let factory_requests = Arc::clone(&requests);
+    let mut server = spawn_with_factory(
+        base_url,
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&factory_script),
+                requests: Arc::clone(&factory_requests),
+            }) as Box<dyn Model>
+        }),
+        requests,
+        interrupted,
+        dir.join("sessions"),
+        2000,
+        dsh_agent::live::default_retry_delays(),
+        None,
+    );
+
+    initialize(&mut server, &dir, false);
+    let session = "session-compact-idle";
+    prompt(&server, 1, session, "read the files");
+    let frames = collect_until_idle(&server, session);
+    assert!(
+        !frames.iter().any(|f| f["params"]["method"] == json!("compaction/start")),
+        "the prompt must not trigger the automatic compaction"
+    );
+
+    compact_with(&server, 10, session, "the exact file sizes");
+    let reply = compact_reply(&server, 10);
+    assert_eq!(reply["outcome"], json!("done"), "reply: {}", reply);
+    let before = reply["tokensBefore"].as_u64().expect("tokensBefore");
+    let after = reply["tokensAfter"].as_u64().expect("tokensAfter");
+    assert!(before > 0, "tokens before: {}", before);
+    assert!(after < before, "tokens after {} < before {}", after, before);
+    assert_eq!(
+        summary.connection_count(),
+        1,
+        "the on-demand compact is the one summary call"
+    );
+    // The user's preserve-text rides along in the summary request only.
+    let summary_requests = summary.request_log();
+    assert!(
+        summary_requests[0].contains("the exact file sizes"),
+        "the summary request carries the instructions: {}",
+        summary_requests[0]
+    );
+
+    // The session stays usable: another turn runs on the compacted state.
+    prompt(&server, 11, session, "continue");
+    collect_until_idle(&server, session);
+
+    server.close_stdin();
+    server.join();
+    drop(summary);
+}
+
+/// The interrupt case: a `session/interrupt` that lands while the summary is
+/// in flight cancels the compact. The reply says failed, and the conversation
+/// stays valid — the next turn still runs.
+#[test]
+fn an_interrupt_during_the_summary_cancels_the_compact() {
+    pin_empty_instructions_home();
+    let dir = workspace("serve-compact-interrupt");
+    big_files(&dir);
+    fs::write(dir.join("note.txt"), "keep this\n").expect("note.txt");
+
+    // The summary model holds the call open: no finish reason, so the summary
+    // waits until the interrupt lands.
+    let summary = ModelServer::spawn(vec![SseScript {
+        chunks: vec![text_chunk("partial summary")],
+        hold: true,
+    }]);
+
+    let base_url = summary.base_url.clone();
+    let script = VecDeque::from(vec![
+        read_big_turn("big1.txt", "call-read-1", text_turn("x").usage),
+        read_big_turn("big2.txt", "call-read-2", text_turn("x").usage),
+        text_turn("both read"),
+        text_turn("after the interrupt"),
+    ]);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let script = Arc::new(Mutex::new(script));
+    let factory_script = Arc::clone(&script);
+    let factory_requests = Arc::clone(&requests);
+    let mut server = spawn_with_factory(
+        base_url,
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&factory_script),
+                requests: Arc::clone(&factory_requests),
+            }) as Box<dyn Model>
+        }),
+        requests,
+        interrupted,
+        dir.join("sessions"),
+        2000,
+        vec![Duration::from_millis(5); 5],
+        None,
+    );
+
+    initialize(&mut server, &dir, false);
+    let session = "session-compact-interrupt";
+    prompt(&server, 1, session, "read the files");
+    collect_until_idle(&server, session);
+
+    compact(&server, 10, session);
+    // The compact reaches the summary: wait for its start event, then cut it.
+    wait_for_event(&server, session, "compaction/start");
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 11, "method": "session/interrupt",
+        "params": {"sessionId": session},
+    }));
+
+    let reply = compact_reply(&server, 10);
+    assert_eq!(reply["outcome"], json!("failed"), "reply: {}", reply);
+    assert!(
+        reply["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        "the failure carries a reason: {}",
+        reply
+    );
+
+    // The conversation stays valid: the next turn runs to completion.
+    prompt(&server, 12, session, "continue");
+    collect_until_idle(&server, session);
+
+    server.close_stdin();
+    server.join();
+    drop(summary);
+}
+
+/// Two sessions on one server: each `/compact` runs on its own conversation,
+/// neither touches the other's log, and both answer with their own outcome.
+#[test]
+fn two_sessions_compact_independently() {
+    pin_empty_instructions_home();
+    let dir = workspace("serve-compact-two");
+    big_files(&dir);
+    fs::write(dir.join("note.txt"), "keep this\n").expect("note.txt");
+
+    let summary = ModelServer::spawn(vec![
+        SseScript {
+            chunks: vec![text_chunk("Summary of A."), final_chunk("stop")],
+            hold: false,
+        },
+        SseScript {
+            chunks: vec![text_chunk("Summary of B."), final_chunk("stop")],
+            hold: false,
+        },
+    ]);
+
+    let base_url = summary.base_url.clone();
+    let usage = text_turn("x").usage;
+    let script = VecDeque::from(vec![
+        // Session A's turn.
+        read_big_turn("big1.txt", "a-read-1", usage.clone()),
+        read_big_turn("big2.txt", "a-read-2", usage.clone()),
+        text_turn("A done"),
+        // Session B's turn.
+        read_big_turn("big1.txt", "b-read-1", usage.clone()),
+        read_big_turn("big2.txt", "b-read-2", usage.clone()),
+        text_turn("B done"),
+    ]);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let script = Arc::new(Mutex::new(script));
+    let factory_script = Arc::clone(&script);
+    let factory_requests = Arc::clone(&requests);
+    let mut server = spawn_with_factory(
+        base_url,
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&factory_script),
+                requests: Arc::clone(&factory_requests),
+            }) as Box<dyn Model>
+        }),
+        requests,
+        interrupted,
+        dir.join("sessions"),
+        2000,
+        dsh_agent::live::default_retry_delays(),
+        None,
+    );
+
+    initialize(&mut server, &dir, false);
+    let a = "session-compact-a";
+    let b = "session-compact-b";
+    prompt(&server, 1, a, "A read the files");
+    collect_until_idle(&server, a);
+    prompt(&server, 2, b, "B read the files");
+    collect_until_idle(&server, b);
+
+    compact(&server, 10, a);
+    let reply_a = compact_reply(&server, 10);
+    assert_eq!(reply_a["outcome"], json!("done"), "A reply: {}", reply_a);
+
+    compact(&server, 11, b);
+    let reply_b = compact_reply(&server, 11);
+    assert_eq!(reply_b["outcome"], json!("done"), "B reply: {}", reply_b);
+
+    assert_eq!(
+        summary.connection_count(),
+        2,
+        "one summary per session compact"
+    );
+    // Each session answered its own tokens; neither borrowed the other's.
+    assert!(reply_a["tokensBefore"].as_u64().unwrap_or(0) > 0);
+    assert!(reply_b["tokensBefore"].as_u64().unwrap_or(0) > 0);
+
+    server.close_stdin();
+    server.join();
+    drop(summary);
+}
+
+/// After an on-demand `/compact`, a resumed session's next request is
+/// byte-identical to the live session's: the replay splices the same
+/// checkpoint the in-process `compact_now` built. One workspace, three
+/// servers — A compacts and dies, C is the live reference, B resumes A.
+#[test]
+fn a_resumed_session_after_an_on_demand_compact_sends_the_same_request() {
+    let dir = workspace("serve-resume-on-demand-compact");
+    // Big enough that the tail keeps only the last tool pair, so the
+    // checkpoint's range is real and the block carries the user messages.
+    let big = format!("{}{}\n", "x".repeat(20_000), "tail");
+    fs::write(dir.join("big1.txt"), &big).expect("big1.txt");
+    fs::write(dir.join("big2.txt"), &big).expect("big2.txt");
+    let root_a = dir.join("sessions");
+    let root_c = dir.join("sessions-c");
+    let compact_at = 2000u64;
+
+    let small = json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15});
+    // Turn one reads two big files and answers; turn two is a cheap reply.
+    let turn_one = || vec![
+        read_big_turn("big1.txt", "call-read-1", small.clone()),
+        read_big_turn("big2.txt", "call-read-2", small.clone()),
+        usage_turn(vec![Block::Text("both read".to_string())], small.clone(), "stop"),
+    ];
+    let summary_script = || vec![SseScript {
+        chunks: vec![
+            text_chunk("Progress: two big files were read in turn one."),
+            final_chunk("stop"),
+            SSE_DONE.to_string(),
+        ],
+        hold: false,
+    }];
+
+    // A: one prompt, then an on-demand compact, then the process ends.
+    let model_a = ModelServer::spawn(summary_script());
+    let requests_a = Arc::new(Mutex::new(Vec::new()));
+    let interrupted_a = Arc::new(AtomicBool::new(false));
+    let factory_a = {
+        let script = Arc::new(Mutex::new(VecDeque::from(turn_one())));
+        let requests = Arc::clone(&requests_a);
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&script),
+                requests: Arc::clone(&requests),
+            }) as Box<dyn Model>
+        }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
+    };
+    let mut server_a = spawn_with_factory(
+        model_a.base_url.clone(),
+        factory_a,
+        Arc::clone(&requests_a),
+        Arc::clone(&interrupted_a),
+        root_a.clone(),
+        compact_at,
+        vec![Duration::from_millis(5); 5],
+        None,
+    );
+    initialize(&mut server_a, &dir, false);
+    prompt(&server_a, 1, "s1", "first");
+    collect_until_idle(&server_a, "s1");
+    compact(&server_a, 2, "s1");
+    let reply_a = compact_reply(&server_a, 2);
+    assert_eq!(reply_a["outcome"], json!("done"), "A compact reply: {}", reply_a);
+    server_a.close_stdin();
+    server_a.join();
+    drop(model_a);
+    let id_a = only_session_id(&root_a);
+
+    // C: the same prompt, the same compact, then the next prompt — the
+    // reference for the next request.
+    let model_c = ModelServer::spawn(summary_script());
+    let mut script_c = turn_one();
+    script_c.push(usage_turn(
+        vec![Block::Text("second".to_string())],
+        small.clone(),
+        "stop",
+    ));
+    let requests_c = Arc::new(Mutex::new(Vec::new()));
+    let interrupted_c = Arc::new(AtomicBool::new(false));
+    let factory_c = {
+        let script = Arc::new(Mutex::new(VecDeque::from(script_c)));
+        let requests = Arc::clone(&requests_c);
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&script),
+                requests: Arc::clone(&requests),
+            }) as Box<dyn Model>
+        }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
+    };
+    let mut server_c = spawn_with_factory(
+        model_c.base_url.clone(),
+        factory_c,
+        Arc::clone(&requests_c),
+        Arc::clone(&interrupted_c),
+        root_c.clone(),
+        compact_at,
+        vec![Duration::from_millis(5); 5],
+        None,
+    );
+    initialize(&mut server_c, &dir, false);
+    prompt(&server_c, 1, "s1", "first");
+    collect_until_idle(&server_c, "s1");
+    compact(&server_c, 2, "s1");
+    let reply_c = compact_reply(&server_c, 2);
+    assert_eq!(reply_c["outcome"], json!("done"), "C compact reply: {}", reply_c);
+    // The compact's trailing idle is drained before the next prompt, so the
+    // next `collect_until_idle` waits for that prompt, not the compact's.
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 3, "s1", "second");
+    collect_until_idle(&server_c, "s1");
+    let req_c = server_c.request_log();
+    // Three turn-one requests plus the next-prompt request.
+    assert_eq!(req_c.len(), 4, "C sent four model requests: {req_c:#?}");
+    server_c.close_stdin();
+    server_c.join();
+    drop(model_c);
+
+    // B: resume A's compacted log, then the next prompt. The summarizer URL
+    // points at an SSE server with no scripts: any summary call would fail,
+    // so B's run proves the replay needed no compaction.
+    let model_b = ModelServer::spawn(vec![]);
+    let requests_b = Arc::new(Mutex::new(Vec::new()));
+    let interrupted_b = Arc::new(AtomicBool::new(false));
+    let factory_b = {
+        let script = Arc::new(Mutex::new(VecDeque::from(vec![text_turn(
+            "second-b",
+        )])));
+        let requests = Arc::clone(&requests_b);
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&script),
+                requests: Arc::clone(&requests),
+            }) as Box<dyn Model>
+        }) as Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>
+    };
+    let mut server_b = spawn_with_factory(
+        model_b.base_url.clone(),
+        factory_b,
+        Arc::clone(&requests_b),
+        Arc::clone(&interrupted_b),
+        root_a.clone(),
+        compact_at,
+        vec![Duration::from_millis(5); 5],
+        None,
+    );
+    initialize(&mut server_b, &dir, false);
+    let frame = resume(&server_b, 1, &id_a);
+    assert_eq!(frame["result"], json!({}), "the resume answers {{}}: {frame}");
+    // The resume's trailing idle is drained before the next prompt, so the
+    // next `collect_until_idle` waits for that prompt, not the resume's.
+    collect_until_idle(&server_b, &id_a);
+    prompt(&server_b, 2, &id_a, "second");
+    collect_until_idle(&server_b, &id_a);
+    assert_eq!(
+        model_b.connection_count(),
+        0,
+        "the resumed run needed no summary call"
+    );
+    server_b.close_stdin();
+    server_b.join();
+    drop(model_b);
+
+    // B's next request equals C's: the replayed conversation — checkpoint
+    // included — produced the same bytes.
+    let req_b = server_b.request_log();
+    assert_eq!(req_b.len(), 1, "B sent one model request: {req_b:#?}");
+    assert!(
+        req_b[0].contains(dsh_agent::compaction::CHECKPOINT_PREAMBLE),
+        "B's request carries the replayed checkpoint"
+    );
+    assert_eq!(
+        normalize_time_line(&req_b[0]),
+        normalize_time_line(&req_c[3]),
+        "the resumed next request differs from the live reference"
+    );
+}
+
+/// The queued-behind-a-turn case: with a turn running, `session/compact`
+/// waits for that turn in the work queue, and a prompt sent after the
+/// compact waits for the compact. The compact's summary runs only once the
+/// stuck turn is released — never while the turn holds the worker.
+#[test]
+fn a_compact_queued_behind_a_running_turn_waits_for_that_turn() {
+    pin_empty_instructions_home();
+    let dir = workspace("serve-compact-queued");
+    big_files(&dir);
+    fs::write(dir.join("note.txt"), "keep this\n").expect("note.txt");
+
+    // The summary model: one good summary, no retries.
+    let summary = ModelServer::spawn(vec![SseScript {
+        chunks: vec![
+            text_chunk("The user asked to read the files."),
+            final_chunk("stop"),
+        ],
+        hold: false,
+    }]);
+
+    // The turn model routes through a gate. Prompt one reads the two big
+    // files (three model calls), then prompt two's first model call (call 4)
+    // is held, so its turn runs but stays stuck while the compact queues.
+    let (gate, entry_rx, go_tx) = make_gate(&[4]);
+    let script = VecDeque::from(vec![
+        read_big_turn("big1.txt", "call-read-1", text_turn("x").usage),
+        read_big_turn("big2.txt", "call-read-2", text_turn("x").usage),
+        text_turn("both read"),
+        text_turn("second response"),
+        text_turn("third response"),
+    ]);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let script = Arc::new(Mutex::new(script));
+    let factory_script = Arc::clone(&script);
+    let factory_requests = Arc::clone(&requests);
+    let factory_gate = Arc::clone(&gate);
+    let mut server = spawn_with_factory(
+        summary.base_url.clone(),
+        Arc::new(move || {
+            Box::new(GatedScriptModel {
+                turns: Arc::clone(&factory_script),
+                requests: Arc::clone(&factory_requests),
+                gate: Arc::clone(&factory_gate),
+            }) as Box<dyn Model>
+        }),
+        requests,
+        interrupted,
+        dir.join("sessions"),
+        2000,
+        dsh_agent::live::default_retry_delays(),
+        None,
+    );
+
+    initialize(&mut server, &dir, false);
+    let session = "session-compact-queued";
+
+    // Prompt one reads the files and finishes: three model calls, three gate
+    // entries. The session goes idle.
+    prompt(&server, 1, session, "read the files");
+    collect_until_idle(&server, session);
+
+    // Prompt two's first model call is the gated one: its turn is running
+    // but stuck at the gate. Drain the four entries so the test is positioned
+    // exactly at the stuck turn.
+    prompt(&server, 2, session, "second");
+    for _ in 0..4 {
+        let _entry = recv_entry(&entry_rx);
+    }
+
+    // The compact and a later prompt queue behind the stuck turn.
+    compact(&server, 10, session);
+    prompt(&server, 11, session, "third");
+
+    // While the turn is stuck the compact has not run: no summary call yet.
+    assert_eq!(
+        summary.connection_count(),
+        0,
+        "the compact waits for the running turn"
+    );
+
+    // Release the turn: it finishes, then the compact runs, then the prompt.
+    go_tx.send(()).expect("release the gate");
+    let reply = compact_reply(&server, 10);
+    assert_eq!(reply["outcome"], json!("done"), "reply: {}", reply);
+    assert_eq!(
+        summary.connection_count(),
+        1,
+        "the compact ran after the turn, as the one summary call"
+    );
+
+    // The prompt after the compact ran too: the session goes idle again.
+    collect_until_idle(&server, session);
+
+    server.close_stdin();
+    server.join();
+    drop(summary);
 }

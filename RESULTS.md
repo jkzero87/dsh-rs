@@ -3522,3 +3522,39 @@ cps≥27, a margin of 0.33 chars/sentence over the highest produced loop (26.67)
 the short-sentence spec. No reasoning-tail feature separates recovered from
 non-recovered loops, because recovery is not visible in the tail. The detector was
 therefore not wired.
+
+## 2026-12-22 /compact — compact a session on demand
+
+"/compact" in the window compacts the current session on demand;
+"/compact <text>" also tells the summary what to preserve. Automatic compaction
+is unchanged: same requests, triggers and events, byte-identical.
+
+- `compaction.rs`: `compact_now` applies the prune/mask plan whatever the
+  estimate, then summarises what remains with the same tail, user ledger and
+  events. It ignores a failure mark, yet a failure still sets it and a success
+  clears it; works with no estimate yet (a reopened session); returns
+  Done(tokens before/after), NothingToCompact or Failed(reason). User text goes
+  at the end of COMPACTION_INSTRUCTION as "The user asked to preserve in
+  particular: <text>"; without it the instruction is byte-identical. Nothing
+  before the tail — or a range holding only an earlier checkpoint — returns
+  NothingToCompact without a model call unless the user gave text.
+- `serve.rs`: a "session/compact" method (sessionId + optional instructions)
+  runs through the same work queue as prompts, so it waits for a running turn
+  and later prompts wait for it; it is not a user turn, and session/interrupt
+  cancels it leaving the conversation valid. The reply carries the outcome and
+  tokens before/after, using the session's own model and effort.
+- `app/src`: a send that is exactly "/compact" or starts with "/compact " (or a
+  line break) calls session/compact; "/compactar" and a mid-text "/compact" are
+  normal messages. The footer shows the compacting state with elapsed time and
+  Stop works; on completion one muted line reports "Compacted: X → Y tokens",
+  "Nothing to compact yet" or "Compact failed: <reason>", and the context figure
+  updates. A session with no messages reports "Nothing to compact yet" without
+  calling the engine, and /compact skips the repo warning. A one-word text that
+  starts with "/" and is not a known command or a path is not sent: one muted
+  "Unknown command: <text>" line, and the text is kept.
+
+Checks: `cargo test --release -p dsh-agent` every suite 0 failed (new session/
+compact tests in tests/serve.rs; compact_now and the summary guard in
+tests/compaction.rs); app `cargo test` 153 passed / 0 failed; `cargo clippy
+--all-targets` exits 0 in both workspaces with no new warnings; both release
+builds succeed.
