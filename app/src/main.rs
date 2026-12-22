@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 mod client;
 mod last_folder;
+mod layout;
 mod notify;
 mod state;
 mod theme;
@@ -328,18 +329,136 @@ impl SessionChat {
     }
 }
 
+/// Which width a drag is moving (sidebar task step 3). The reading column is
+/// centred, so its two handles move the width twice the pointer travel; the
+/// sidebar's right-edge handle moves it one to one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WidthHandle {
+    ReadingLeft,
+    ReadingRight,
+    Sidebar,
+}
+
+impl WidthHandle {
+    /// The smallest width this handle may reach, in px.
+    fn min_width(self) -> f32 {
+        match self {
+            WidthHandle::Sidebar => theme::SIDEBAR_WIDTH_MIN,
+            WidthHandle::ReadingLeft | WidthHandle::ReadingRight => theme::READING_WIDTH_MIN,
+        }
+    }
+
+    /// The default width a double click restores, in px.
+    fn default_width(self) -> f32 {
+        match self {
+            WidthHandle::Sidebar => theme::SIDEBAR_WIDTH_DEFAULT,
+            WidthHandle::ReadingLeft | WidthHandle::ReadingRight => {
+                theme::READING_WIDTH_DEFAULT
+            }
+        }
+    }
+
+    /// Whether this handle moves the width by twice the pointer travel: the
+    /// reading column is centred, so both edges move outward together.
+    fn doubled_travel(self) -> bool {
+        !matches!(self, WidthHandle::Sidebar)
+    }
+}
+
+/// The state of an in-flight width drag (sidebar task step 3). The limits are
+/// computed when the drag starts, so a window resize mid-drag cannot break
+/// the clamp; the saved preference is written when the drag ends.
+#[derive(Debug, Clone, Copy)]
+struct WidthDrag {
+    handle: WidthHandle,
+    /// The width the drag started from, in px (already clamped for display).
+    start_width: f32,
+    /// The pointer x of the press that started the drag.
+    origin_x: f32,
+    /// The pointer x the width was last advanced to.
+    applied_x: f32,
+    /// The largest width the drag may reach, in px.
+    max_width: f32,
+    /// True once the pointer moved; a press without movement saves nothing.
+    moved: bool,
+}
+
+/// The reading column's text width to draw (sidebar task step 3): the saved
+/// preference clamped between the 640 px floor and `chat_width - 176` — dsh's
+/// `resolveContentWidth`. Without a preference the default 760 shows. A chat
+/// area too narrow for the floor shows the floor: the saved preference is
+/// never overwritten by the clamp, only by a drag.
+fn resolve_reading_width(chat_width: f32, preference: Option<f32>) -> f32 {
+    let preference = preference.unwrap_or(theme::READING_WIDTH_DEFAULT);
+    let max = theme::READING_WIDTH_MIN.max(chat_width - theme::READING_EDGE_BUDGET);
+    preference.clamp(theme::READING_WIDTH_MIN, max)
+}
+
+/// The sidebar width to draw (sidebar task step 3): the saved preference
+/// clamped to 240..=480 and to what the window allows — the chat area keeps
+/// at least [`theme::CHAT_MIN_WIDTH`] (640 px of text plus the 48 px panel
+/// gutter) when the window can afford it. A window too narrow for the
+/// sidebar floor at any width shows the floor.
+fn resolve_sidebar_width(window_width: f32, preference: Option<f32>) -> f32 {
+    let preference = preference
+        .unwrap_or(theme::SIDEBAR_WIDTH_DEFAULT)
+        .clamp(theme::SIDEBAR_WIDTH_MIN, theme::SIDEBAR_WIDTH_MAX);
+    let room = window_width - theme::CHAT_MIN_WIDTH;
+    if room < theme::SIDEBAR_WIDTH_MIN {
+        theme::SIDEBAR_WIDTH_MIN
+    } else {
+        preference.min(room).max(theme::SIDEBAR_WIDTH_MIN)
+    }
+}
+
+/// Advance a width drag to pointer x `x` (sidebar task step 3): the pure
+/// heart of the drag. Returns the new width and the pointer x the width was
+/// advanced to. The centred reading column changes by twice the pointer
+/// travel from the press, the sidebar one to one; the result stays inside
+/// `[min_width, drag.max_width]`.
+fn apply_width_drag(drag: &WidthDrag, x: f32, min_width: f32) -> (f32, f32) {
+    let outward = match drag.handle {
+        // The left handle grows the centred column by moving left.
+        WidthHandle::ReadingLeft => drag.origin_x - x,
+        WidthHandle::ReadingRight | WidthHandle::Sidebar => x - drag.origin_x,
+    };
+    let factor = if drag.handle.doubled_travel() {
+        2.0
+    } else {
+        1.0
+    };
+    let width = (drag.start_width + factor * outward).clamp(min_width, drag.max_width);
+    (width, x)
+}
+
 /// One row of the sidebar: a `session/list` entry plus the live dots
-/// (piece 10 step 4b).
+/// (piece 10 step 4b). The sidebar task (step 2) reads the engine's summary
+/// fields — `label`, `lastEnd`, `workedMs`, `turns` and the change reports —
+/// so a row can say what the session did, not just where it ran.
 struct SessionRow {
     id: String,
-    title: String,
+    /// The one-line label from the engine: what the session did.
+    label: String,
     cwd: String,
-    /// `updatedAt` in epoch milliseconds, for the age line.
+    /// `updatedAt` in epoch milliseconds, for the clock time.
     updated: u64,
     /// Live: the session's last known status.
     running: bool,
     /// Live: the session has a pending approval card.
     waiting_approval: bool,
+    /// The reason kind of the last turn/end (`completed`, `aborted`,
+    /// `error`, `max-tokens`, ...), or `"open"` when the last turn has no
+    /// end.
+    last_end: String,
+    /// Sum of the turn durations, in milliseconds.
+    worked_ms: u64,
+    /// Number of turns in the log.
+    turns: u64,
+    /// Change reports beside the log: distinct files changed, and the lines
+    /// added and removed. `None` when the session has no reports.
+    files_changed: Option<u64>,
+    added: Option<u64>,
+    removed: Option<u64>,
 }
 
 /// What a pending request id is waiting for, so responses and errors route
@@ -408,6 +527,26 @@ struct ChatView {
     /// from the lab theme into `~/.local/share/dsh-rs/theme` (RESULTS.md);
     /// a missing file falls back to the theme colours, never to a blank.
     theme_dir: PathBuf,
+    /// The reading column's text width preference, in px (sidebar task step
+    /// 3); `None` means the default 760. Loaded from layout.json at startup
+    /// and saved when a drag ends. A small window clamps the width for
+    /// display without ever touching this preference.
+    reading_width_pref: Option<f32>,
+    /// The sidebar width preference, in px (sidebar task step 3); `None`
+    /// means the default 300. Saved with the reading preference on release.
+    sidebar_width_pref: Option<f32>,
+    /// The width drag in flight, if any (sidebar task step 3). While it is
+    /// set, the root's mouse listeners advance the width and the mouse up
+    /// saves it.
+    width_drag: Option<WidthDrag>,
+    /// The handle the pointer hovers, if any (sidebar task step 3): its thin
+    /// cyan line shows while hovered or dragged.
+    width_hover: Option<WidthHandle>,
+    /// The reading width the last frame drew, in px. The transcript list is
+    /// full width, so GPUI does not invalidate measured row heights when the
+    /// column changes; a difference here means `render` asks the scroller to
+    /// remeasure every row.
+    rendered_reading_width: f32,
 }
 
 impl ChatView {
@@ -419,6 +558,9 @@ impl ChatView {
         bounds_probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     ) -> Self {
         let init_id = client.as_ref().map_or(0, Client::init_id);
+        // Sidebar task step 3: the saved layout (reading column and sidebar
+        // widths) loads here; a missing or corrupt file leaves the defaults.
+        let layout = layout::load();
         let scroller =
             cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
         let textarea = cx.new(|cx| {
@@ -462,6 +604,15 @@ impl ChatView {
             bounds_probe,
             text_probe: Rc::new(RefCell::new(HashMap::new())),
             theme_dir: theme::default_theme_dir(),
+            // Sidebar task step 3: the draggable widths come from the saved
+            // layout; a missing or corrupt file leaves the defaults.
+            reading_width_pref: layout.reading_width,
+            sidebar_width_pref: layout.sidebar_width,
+            width_drag: None,
+            width_hover: None,
+            // Sentinel: the first frame always "changes" the width so the
+            // transcript remeasures once after the first items load.
+            rendered_reading_width: -1.,
         };
 
         // Input events: Enter sends (submit_on_enter means a plain Enter
@@ -1588,14 +1739,14 @@ impl ChatView {
     }
 
     /// The title a notification carries for a session: its sidebar row's
-    /// title once the list knows it, else the session folder's basename (a
-    /// brand-new session's row arrives only after its first idle), else
-    /// the plain word.
+    /// label once the list knows it (sidebar task step 2 — what the session
+    /// did), else the session folder's basename (a brand-new session's row
+    /// arrives only after its first idle), else the plain word.
     fn session_title(&self, session: &str) -> String {
         self.rows
             .iter()
             .find(|row| row.id == session)
-            .map(|row| row.title.clone())
+            .map(|row| row.label.clone())
             .or_else(|| {
                 self.sessions
                     .get(session)
@@ -2036,9 +2187,13 @@ impl ChatView {
             let Some(id) = item.get("sessionId").and_then(Value::as_str) else {
                 continue;
             };
-            let title = item
-                .get("title")
+            // Sidebar task step 2: the row's text is the engine's `label`
+            // (what the session did). The `title` stays on the wire as a
+            // fallback for an older server that does not send `label`.
+            let label = item
+                .get("label")
                 .and_then(Value::as_str)
+                .or_else(|| item.get("title").and_then(Value::as_str))
                 .unwrap_or("untitled");
             let cwd = item.get("cwd").and_then(Value::as_str).unwrap_or("");
             let updated = item
@@ -2046,13 +2201,29 @@ impl ChatView {
                 .and_then(Value::as_u64)
                 .or_else(|| item.get("createdAt").and_then(Value::as_u64))
                 .unwrap_or(0);
+            let last_end = item
+                .get("lastEnd")
+                .and_then(Value::as_str)
+                .unwrap_or("open")
+                .to_string();
+            let worked_ms = item.get("workedMs").and_then(Value::as_u64).unwrap_or(0);
+            let turns = item.get("turns").and_then(Value::as_u64).unwrap_or(0);
+            let files_changed = item.get("filesChanged").and_then(Value::as_u64);
+            let added = item.get("added").and_then(Value::as_u64);
+            let removed = item.get("removed").and_then(Value::as_u64);
             rows.push(SessionRow {
                 id: id.to_string(),
-                title: title.to_string(),
+                label: label.to_string(),
                 cwd: cwd.to_string(),
                 updated,
                 running: false,
                 waiting_approval: false,
+                last_end,
+                worked_ms,
+                turns,
+                files_changed,
+                added,
+                removed,
             });
         }
         // Live dots: the sessions this view already knows (piece 10 step
@@ -2121,6 +2292,267 @@ impl ChatView {
         }
         cx.notify();
     }
+
+    // ── Draggable widths (sidebar task step 3) ───────────────────────────
+    //
+    // The reading column and the sidebar each carry one width the user drags
+    // with a handle. The widths are pure numbers resolved from the saved
+    // preference and the window size (`resolve_reading_width`,
+    // `resolve_sidebar_width`); a drag advances the preference through
+    // `apply_width_drag`. Nothing here stores a half-drawn layout: the view
+    // holds the preference, the render resolves it, and a release writes it
+    // to layout.json.
+
+    /// The reading column's text width to draw now (sidebar task step 3):
+    /// the preference resolved against the chat area width from the last
+    /// frame's probe. Rows, the panel, the task line and the composer all
+    /// read this one value. A missing probe (the first frame) means "roomy",
+    /// so the preference or the default shows unclamped.
+    fn current_reading_width(&self) -> f32 {
+        let chat_width = self
+            .bounds_probe
+            .borrow()
+            .get("chat-column")
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or(f32::MAX);
+        resolve_reading_width(chat_width, self.reading_width_pref)
+    }
+
+    /// The reading panel width to draw: the text width plus the 48 px gutter
+    /// (sidebar task step 3).
+    fn current_reading_panel_width(&self) -> f32 {
+        self.current_reading_width() + theme::READING_PANEL_GUTTER
+    }
+
+    /// The sidebar width to draw now (sidebar task step 3): the preference
+    /// resolved against the window width, so the chat area keeps its floor
+    /// when the window allows it.
+    fn current_sidebar_width(&self, window: &Window) -> f32 {
+        resolve_sidebar_width(f32::from(window.bounds().size.width), self.sidebar_width_pref)
+    }
+
+    /// Begin a width drag on `handle` at pointer x `origin_x` (sidebar task
+    /// step 3). The limits are computed here, from the widths drawn now, so
+    /// a window resize mid-drag cannot break the clamp; `moved` stays false
+    /// until the pointer actually travels, so a plain click saves nothing.
+    fn begin_width_drag(
+        &mut self,
+        handle: WidthHandle,
+        origin_x: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (start_width, max_width) = match handle {
+            WidthHandle::ReadingLeft | WidthHandle::ReadingRight => {
+                let chat_width = self
+                    .bounds_probe
+                    .borrow()
+                    .get("chat-column")
+                    .map(|b| f32::from(b.size.width))
+                    .unwrap_or(f32::MAX);
+                let max = theme::READING_WIDTH_MIN.max(chat_width - theme::READING_EDGE_BUDGET);
+                (self.current_reading_width(), max)
+            }
+            WidthHandle::Sidebar => {
+                let window_width = f32::from(window.bounds().size.width);
+                let room = window_width - theme::CHAT_MIN_WIDTH;
+                // The chat floor wins over the sidebar ceiling only when the
+                // window cannot afford either; then the sidebar keeps its
+                // minimum and the chat takes the rest.
+                let max = if room < theme::SIDEBAR_WIDTH_MIN {
+                    theme::SIDEBAR_WIDTH_MIN
+                } else {
+                    theme::SIDEBAR_WIDTH_MAX.min(room)
+                };
+                (self.current_sidebar_width(window), max)
+            }
+        };
+        self.width_drag = Some(WidthDrag {
+            handle,
+            start_width,
+            origin_x,
+            applied_x: origin_x,
+            max_width: max_width.max(handle.min_width()),
+            moved: false,
+        });
+        cx.notify();
+    }
+
+    /// Advance the drag in flight to pointer x `x` (sidebar task step 3).
+    /// Called from the root's mouse move listener while the left button is
+    /// pressed. The width the drag reaches becomes the preference right
+    /// away — the render follows it every frame — and `moved` latches so the
+    /// release knows whether to save.
+    fn move_width_drag(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.width_drag else {
+            return;
+        };
+        let (width, applied_x) = apply_width_drag(&drag, x, drag.handle.min_width());
+        let mut drag = drag;
+        drag.applied_x = applied_x;
+        drag.moved = true;
+        self.width_drag = Some(drag);
+        match drag.handle {
+            WidthHandle::ReadingLeft | WidthHandle::ReadingRight => {
+                self.reading_width_pref = Some(width)
+            }
+            WidthHandle::Sidebar => self.sidebar_width_pref = Some(width),
+        }
+        cx.notify();
+    }
+
+    /// End the drag in flight (sidebar task step 3): when the pointer moved,
+    /// the width it reached is saved to layout.json. A press without
+    /// movement — a plain click on a handle — saves nothing, as in dsh.
+    fn end_width_drag(&mut self, cx: &mut Context<Self>) {
+        let moved = self.width_drag.as_ref().is_some_and(|d| d.moved);
+        self.width_drag = None;
+        if moved {
+            layout::save(&layout::Layout {
+                reading_width: self.reading_width_pref,
+                sidebar_width: self.sidebar_width_pref,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Double click on a handle (sidebar task step 3): restore that width's
+    /// default and save it, ending any drag in flight without saving it.
+    fn restore_width_default(&mut self, handle: WidthHandle, cx: &mut Context<Self>) {
+        self.width_drag = None;
+        let width = handle.default_width();
+        match handle {
+            WidthHandle::ReadingLeft | WidthHandle::ReadingRight => {
+                self.reading_width_pref = Some(width)
+            }
+            WidthHandle::Sidebar => self.sidebar_width_pref = Some(width),
+        }
+        layout::save(&layout::Layout {
+            reading_width: self.reading_width_pref,
+            sidebar_width: self.sidebar_width_pref,
+        });
+        cx.notify();
+    }
+
+    /// The root's mouse move listener (sidebar task step 3): while a width
+    /// drag is in flight and the left button is pressed, advance it to the
+    /// pointer. The root is full window, so this sees the move wherever the
+    /// pointer is — the drag does not depend on staying over the handle.
+    fn on_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.width_drag.is_some() && event.pressed_button == Some(MouseButton::Left) {
+            self.move_width_drag(f32::from(event.position.x), cx);
+        }
+    }
+
+    /// The root's mouse up listener (sidebar task step 3): the drag ends
+    /// here — the width it reached is saved when the pointer moved.
+    fn on_root_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.width_drag.is_some() {
+            self.end_width_drag(cx);
+        }
+    }
+
+    /// The root's mouse down listener (sidebar task step 3): a press
+    /// anywhere ends a drag left in flight — released outside the window,
+    /// say — saving it when the pointer moved. The handles stop propagation
+    /// on their own presses, so this never ends the drag a handle just
+    /// started.
+    fn on_root_mouse_down(
+        &mut self,
+        _event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.width_drag.is_some() {
+            self.end_width_drag(cx);
+        }
+    }
+
+    /// The drag handle element (sidebar task step 3): a ~10 px strip with
+    /// the column-resize cursor on the edge it resizes, showing a thin cyan
+    /// line on that edge while hovered or dragged. The reading column's left
+    /// handle sits on the left and lights its right side; the right handle
+    /// and the sidebar's sit on the right and light their left side. A
+    /// press starts the drag, a double click restores the default; the
+    /// press stops propagation so the root's own mouse down listener does
+    /// not end the drag it just started.
+    fn width_handle(&self, handle: WidthHandle, weak: &WeakEntity<ChatView>) -> Div {
+        let active = self.width_drag.is_some_and(|d| d.handle == handle)
+            || self.width_hover == Some(handle);
+        let strip_weak = weak.clone();
+        let hover_weak = weak.clone();
+        let line_on_right = handle == WidthHandle::ReadingLeft;
+        let line: AnyElement = if active {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(2.))
+                .bg(theme::nn_cyan())
+                .when(line_on_right, |d| d.right_0())
+                .when(!line_on_right, |d| d.left_0())
+                .into_any_element()
+        } else {
+            // Inactive: an empty element, so the strip stays invisible
+            // until the pointer hovers it or a drag lights it.
+            div().into_any_element()
+        };
+        // The strip: a positioned, cursor-styled div. The hover listener is
+        // the imperative one (plain Div has no fluent on_hover — only
+        // Stateful wrappers do), the press listener the fluent one.
+        let mut strip = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(10.))
+            .when(line_on_right, |d| d.left_0())
+            .when(!line_on_right, |d| d.right_0())
+            .cursor(CursorStyle::ResizeLeftRight);
+        strip.interactivity().on_hover(move |hovered, _window, cx| {
+            if let Some(view) = hover_weak.upgrade() {
+                view.update(cx, |view, cx| {
+                    view.width_hover = if *hovered {
+                        Some(handle)
+                    } else if view.width_hover == Some(handle) {
+                        None
+                    } else {
+                        view.width_hover
+                    };
+                    cx.notify();
+                });
+            }
+        });
+        strip = strip.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            if let Some(view) = strip_weak.upgrade() {
+                view.update(cx, |view, cx| {
+                    if event.click_count >= 2 {
+                        view.restore_width_default(handle, cx);
+                    } else {
+                        view.begin_width_drag(
+                            handle,
+                            f32::from(event.position.x),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            }
+            // The root's own mouse down listener ends a drag in flight;
+            // it must not end the one this press just started.
+            cx.stop_propagation();
+        });
+        strip.child(line)
+    }
 }
 
 impl Render for ChatView {
@@ -2128,6 +2560,23 @@ impl Render for ChatView {
         let tokens = cx.theme().semantic_tokens();
         let weak = cx.entity().downgrade();
         let probe = self.bounds_probe.clone();
+
+        // Sidebar task step 3: the two draggable widths, resolved every
+        // frame from the saved preferences — the reading column against the
+        // chat area width of the last frame (a missing probe means "roomy",
+        // so the first frame shows the preference unclamped), the sidebar
+        // against the window bounds. The transcript list is full width, so
+        // GPUI does not invalidate measured row heights when the column
+        // changes (it only watches the list's own width): when the drawn
+        // width moved — a drag, a window resize — ask the scroller to
+        // remeasure every row, keeping the scroll anchor proportional.
+        let reading_width = self.current_reading_width();
+        let reading_panel_width = self.current_reading_panel_width();
+        let sidebar_width = self.current_sidebar_width(window);
+        if (reading_width - self.rendered_reading_width).abs() > 0.5 {
+            self.rendered_reading_width = reading_width;
+            self.scroller.update(cx, |s, cx| s.remeasure(cx));
+        }
 
         // The title bar and the footer follow the session on screen: the
         // session's own folder (piece 10 step 6 — picked, inherited, or
@@ -2152,6 +2601,9 @@ impl Render for ChatView {
             self.scroller.clone(),
             {
                 let weak = weak.clone();
+                // The move closure below takes its own copy of the probe;
+                // the outer `probe` stays usable for the layers below.
+                let row_probe = probe.clone();
                 move |index: usize, _window: &mut Window, cx: &mut App| {
                     // read_with ends the entity borrow before the element
                     // tree escapes; rows clone what they need (Item, the
@@ -2169,7 +2621,8 @@ impl Render for ChatView {
                         // Design task step 3: the scroller stays full width so
                         // its scrollbar lives at the window edge, while each
                         // row's content sits in one centred column of at most
-                        // CONTENT_WIDTH (760 px) of text.
+                        // the reading width (sidebar task step 3 — the width
+                        // Juan drags, not a constant).
                         div()
                             .w_full()
                             .flex()
@@ -2179,7 +2632,18 @@ impl Render for ChatView {
                             .child(
                                 div()
                                     .w_full()
-                                    .max_w(theme::CONTENT_WIDTH)
+                                    .max_w(px(view.current_reading_width()))
+                                    // Sidebar task step 3: the layout test
+                                    // reads this probe to check the rows
+                                    // follow the dragged width.
+                                    .on_prepaint({
+                                        let probe = row_probe.clone();
+                                        move |bounds, _, _| {
+                                            probe
+                                                .borrow_mut()
+                                                .insert("row-column".into(), bounds);
+                                        }
+                                    })
                                     .child(view.render_item(index, &weak, cx)),
                             )
                             .into_any_element()
@@ -3017,14 +3481,19 @@ impl Render for ChatView {
             Some(footer)
         };
 
-        // The sidebar (design task step 4): a 240 px column with the
-        // new-session button and the session rows, grouped under hud labels by
-        // the local date of the last update. The rows container scrolls on its
-        // own; the layout test guards it inside the window. Each row shows one
-        // title line (cut with an ellipsis) over the folder · age line, where a
-        // running session says RUNNING (cyan) and one waiting for approval says
-        // WAITING (amber); the active row keeps its teal background and gains a
-        // 3 px cyan left bar.
+        // The sidebar (design task step 4, sidebar task step 2): a column
+        // with the new-session button and the session rows, grouped under hud
+        // labels by the local date of the last update. The rows container
+        // scrolls on its own; the layout test guards it inside the window.
+        // Three row kinds (sidebar task step 2): a task row (change reports,
+        // 2 minutes or more of worked time, running or waiting) shows the
+        // engine's label under a status mark, over a muted folder · worked ·
+        // ±lines line with the clock time at the right edge; a running row
+        // adds "RUNNING n/m · elapsed" and the current task item; everything
+        // else is a quick chat — one muted line with the label and the clock
+        // time. Hovering any row shows a tooltip with the full label, path,
+        // turns and files changed; the active row keeps its teal background
+        // and gains a 3 px cyan left bar.
         let sidebar = self.sidebar.then(|| {
             // Design task step 4: group the rows by the local date of the
             // last update. The server sends them newest-first, so a group's
@@ -3044,10 +3513,40 @@ impl Render for ChatView {
                     last_group = Some(group);
                 }
                 let active = self.active.as_deref() == Some(row.id.as_str());
-                // Design task step 4: the title is a pure function over the
-                // first prompt; the row cuts it with an ellipsis.
-                let title = sidebar_title(&row.title, &row.title);
-                let folder = folder_name(&row.cwd);
+                // Sidebar task step 2: the row's clock time, folder and kind.
+                let clock = clock_label(row.updated, tz_offset, today);
+                let folder = folder_display(&row.cwd);
+                let is_task = row.files_changed.is_some()
+                    || row.worked_ms >= TASK_ROW_MIN_WORKED_MS
+                    || row.running
+                    || row.waiting_approval;
+                // Sidebar task step 2: the live data a running row reads —
+                // the task list (done/total and the current item) and the
+                // turn's elapsed time — from the session this view knows.
+                let live = if row.running {
+                    self.sessions.get(&row.id).map(|chat| {
+                        let todos = chat.state.todos.clone().unwrap_or_default();
+                        let done = todos
+                            .iter()
+                            .filter(|t| t.status == TodoStatus::Completed)
+                            .count();
+                        let current = todos
+                            .iter()
+                            .find(|t| t.status == TodoStatus::InProgress)
+                            .or_else(|| todos.iter().find(|t| t.status == TodoStatus::Pending))
+                            .map(|t| t.content.clone());
+                        let elapsed = elapsed_label(chat.started);
+                        RunningLive {
+                            has_todos: !todos.is_empty(),
+                            done,
+                            total: todos.len(),
+                            current,
+                            elapsed,
+                        }
+                    })
+                } else {
+                    None
+                };
                 let weak_row = weak.clone();
                 let session_id = row.id.clone();
                 // Piece 10 step 5: the skin's row states — active
@@ -3057,85 +3556,66 @@ impl Render for ChatView {
                 } else {
                     Hsla::transparent_black()
                 };
-                rows.push(
-                    div()
-                        .id(format!("session-row-{}", row.id))
-                        .relative()
-                        .flex()
-                        .flex_col()
-                        .px_3()
-                        .py_2()
-                        .cursor_pointer()
-                        .bg(row_bg)
-                        .when(!active, |this| {
-                            this.hover(|style| style.bg(theme::nn_row_hover()))
-                        })
-                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                            if let Some(view) = weak_row.upgrade() {
-                                view.update(cx, |v, cx| v.open_session(&session_id, cx));
-                            }
-                        })
-                        // Design task step 4: one title line, cut with an
-                        // ellipsis. The active session's title is 600.
-                        .child(
-                            div()
-                                .text_sm()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .when(active, |this| {
-                                    this.font_weight(FontWeight::SEMIBOLD)
-                                })
-                                .child(title),
-                        )
-                        // Design task step 4: folder and age; a running
-                        // session shows RUNNING (cyan) and one waiting for
-                        // approval shows WAITING (amber) in place of the age.
-                        .child(
-                            div()
-                                .text_sm()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_color(tokens.colors.muted_foreground)
-                                        .child(folder),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(tokens.colors.muted_foreground)
-                                        .child(" · "),
-                                )
-                                .child(if row.waiting_approval {
-                                    div()
-                                        .text_color(theme::nn_amber())
-                                        .child("WAITING")
-                                } else if row.running {
-                                    div()
-                                        .text_color(theme::nn_cyan())
-                                        .child("RUNNING")
-                                } else {
-                                    div()
-                                        .text_color(tokens.colors.muted_foreground)
-                                        .child(age_label(row.updated))
-                                }),
-                        )
-                        // Design task step 4: the active row gains a 3 px cyan
-                        // bar down its left edge.
-                        .when(active, |this| {
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .bottom_0()
-                                    .w(px(3.))
-                                    .bg(theme::nn_cyan()),
-                            )
-                        })
-                        .into_any_element(),
-                );
+                // Sidebar task step 2: the hover tooltip — full label, full
+                // path, turn count and change reports.
+                let tooltip_data = RowTooltip {
+                    label: row.label.clone(),
+                    path: row.cwd.clone(),
+                    turns: row.turns,
+                    files_changed: row.files_changed,
+                    added: row.added,
+                    removed: row.removed,
+                };
+                let mut row_el = div()
+                    .id(format!("session-row-{}", row.id))
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .px_3()
+                    .cursor_pointer()
+                    .bg(row_bg)
+                    .tooltip(move |_: &mut Window, cx: &mut App| {
+                        let data = tooltip_data.clone();
+                        cx.new(|_| data).into()
+                    });
+                if row.running || is_task {
+                    row_el = row_el.py_2();
+                } else {
+                    // Sidebar task step 2: quick chats get less vertical
+                    // padding than task and running rows.
+                    row_el = row_el.py_1();
+                }
+                row_el = row_el
+                    .when(!active, |this| {
+                        this.hover(|style| style.bg(theme::nn_row_hover()))
+                    })
+                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        if let Some(view) = weak_row.upgrade() {
+                            view.update(cx, |v, cx| v.open_session(&session_id, cx));
+                        }
+                    });
+                // Sidebar task step 2: the row's content by kind.
+                if row.running {
+                    row_el = row_el.children(running_row_children(row, live.as_ref(), &clock, active));
+                } else if is_task {
+                    row_el = row_el.children(task_row_children(row, &clock, &folder, active));
+                } else {
+                    row_el = row_el.children(quick_row_children(row, &clock));
+                }
+                // Design task step 4: the active row gains a 3 px cyan
+                // bar down its left edge.
+                row_el = row_el.when(active, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(3.))
+                            .bg(theme::nn_cyan()),
+                    )
+                });
+                rows.push(row_el.into_any_element());
             }
             // Piece 10 step 5: the frosted sidebar of skin.css — the
             // pre-blurred wallpaper under a `#040E14C7` wash, and the neon
@@ -3144,7 +3624,9 @@ impl Render for ChatView {
             // to the wash alone (the layout test covers that).
             let sidebar_photo = self.theme_dir.join("wallpaper-blur.jpg");
             div()
-                .w(theme::SIDEBAR_WIDTH)
+                // Sidebar task step 3: the width Juan drags (240..=480,
+                // default 300), resolved from the saved preference.
+                .w(px(sidebar_width))
                 .flex()
                 .flex_col()
                 .min_h_0()
@@ -3306,6 +3788,10 @@ impl Render for ChatView {
                                 .children(rows),
                         ),
                 )
+                // Sidebar task step 3: the drag handle on the right edge,
+                // above everything (last child, so topmost): 240..=480 px,
+                // double click restores the default 300.
+                .child(self.width_handle(WidthHandle::Sidebar, &weak))
                 .into_any_element()
         });
 
@@ -3357,9 +3843,10 @@ impl Render for ChatView {
                 }),
         );
         // Design task step 3: the reading panel — full height, #050E14 at
-        // ~90%, READING_PANEL_WIDTH (the 760 px column plus a 24 px gutter
-        // each side), centred; it fills the chat area when the window is too
-        // narrow. The empty session keeps today's look, so it gets no panel.
+        // ~90%, the dragged text width plus a 24 px gutter each side
+        // (sidebar task step 3), centred; it fills the chat area when the
+        // window is too narrow. The empty session keeps today's look, so it
+        // gets no panel.
         if !empty_session {
             chat_column = chat_column.child(
                 div()
@@ -3370,7 +3857,7 @@ impl Render for ChatView {
                     .right_0()
                     .mx_auto()
                     .w_full()
-                    .max_w(theme::READING_PANEL_WIDTH)
+                    .max_w(px(reading_panel_width))
                     .bg(theme::nn_bg().alpha(0.9))
                     .on_prepaint({
                         let probe = probe.clone();
@@ -3394,8 +3881,9 @@ impl Render for ChatView {
         }
         if let Some(bottom) = composer_bottom {
             // Design task step 3: the task list and the composer share the
-            // same centred reading column as the transcript, so the bottom
-            // stack sits in the same 760 px column (and the same panel).
+            // same centred reading column as the transcript — the dragged
+            // width (sidebar task step 3), not a constant — so the bottom
+            // stack sits in the same column (and the same panel).
             chat_column = chat_column.child(
                 div()
                     .w_full()
@@ -3404,13 +3892,52 @@ impl Render for ChatView {
                     .child(
                         div()
                             .w_full()
-                            .max_w(theme::CONTENT_WIDTH)
+                            .max_w(px(reading_width))
                             .child(bottom),
                     ),
             );
         }
         if let Some(footer) = footer {
-            chat_column = chat_column.child(footer);
+            // Sidebar task step 4: the footer line joins the reading column —
+            // the same centred max-width column as the transcript rows and the
+            // composer — so its text starts at the column's left edge (the
+            // rows' and the composer's px_4 inset) instead of the chat area's
+            // left edge. Juan 2026-12-22: the footer drifted left of the
+            // reading column once the column became draggable.
+            chat_column = chat_column.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(reading_width))
+                            .child(footer),
+                    ),
+            );
+        }
+        // Sidebar task step 3: the reading column's two drag handles, on a
+        // layer added last, so topmost: a plain wrapper the same width as
+        // the panel (text width plus the 48 px gutter) with the two ~10 px
+        // strips on its edges. The wrapper itself carries no listeners, so
+        // it has no hitbox and mouse events pass through it to the
+        // transcript; only the strips claim the pointer. Double click on a
+        // strip restores the default 760.
+        if !empty_session {
+            chat_column = chat_column.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .mx_auto()
+                    .w_full()
+                    .max_w(px(reading_panel_width))
+                    .child(self.width_handle(WidthHandle::ReadingLeft, &weak))
+                    .child(self.width_handle(WidthHandle::ReadingRight, &weak)),
+            );
         }
 
         let mut body = div().flex().flex_row().flex_1().min_h_0();
@@ -3429,6 +3956,16 @@ impl Render for ChatView {
             .key_context(CHAT_CONTEXT)
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::on_input_escape))
+            // Sidebar task step 3: the width drags live here. The root is
+            // full window, so its listeners see every mouse move and up no
+            // matter what sits under the pointer — a drag does not depend
+            // on staying over the handle. The handles stop propagation on
+            // their own presses, so the root's mouse down never ends the
+            // drag a handle just started; it ends a drag left in flight
+            // (released outside the window, say).
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_root_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .size_full()
             .bg(tokens.colors.background)
             .text_color(tokens.colors.foreground)
@@ -4165,6 +4702,15 @@ fn text_view_style() -> TextViewStyle {
                 .font_family(theme::MONO)
                 .text_size(px(13.)),
         )
+        // Juan 2026-12-22: markdown tables rendered on the near-black theme
+        // surface. The table frame sits on the card colour and the header row
+        // is one step lighter, both through the kit's TextViewStyle refinements
+        // (never by patching the kit). The container background is painted from
+        // `table_background().unwrap_or(surface)` then refined by `style.table()`,
+        // so the refinement's background wins; the header row takes
+        // `style.table_head()`'s background over the themed one.
+        .table(StyleRefinement::default().bg(theme::nn_card_solid()))
+        .table_head(StyleRefinement::default().bg(theme::nn_table_head()))
 }
 
 /// Piece 11: one file's diff as coloured monospace lines. A line starting
@@ -4214,46 +4760,392 @@ fn new_session_id() -> String {
     format!("session-{}", Uuid::new_v4())
 }
 
-/// Age of a session's last activity for the row's second line: now / 5m /
-/// 3h / 2d (piece 10 step 4b).
-fn age_label(updated_ms: u64) -> String {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let age_s = now_ms.saturating_sub(updated_ms) / 1000;
-    if age_s < 60 {
-        "now".to_string()
-    } else if age_s < 3_600 {
-        format!("{}m", age_s / 60)
-    } else if age_s < 172_800 {
-        format!("{}h", age_s / 3_600)
-    } else {
-        format!("{}d", age_s / 86_400)
+// ---------------------------------------------------------------------------
+// Sidebar task step 2: the row helpers. A row says what the session did —
+// the engine's `label` under a status mark, the folder, the worked time and
+// the change reports on a muted line, and the clock time at the right edge.
+// ---------------------------------------------------------------------------
+
+/// A row is a task row when it has change reports, this much worked time (2
+/// minutes), or is running or waiting (sidebar task step 2).
+const TASK_ROW_MIN_WORKED_MS: u64 = 120_000;
+
+/// The short month names for the row's clock label (sidebar task step 2).
+const MONTHS_ABBR: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// The live data a running sidebar row reads (sidebar task step 2): the task
+/// list's progress and current item, and the turn's elapsed time.
+struct RunningLive {
+    has_todos: bool,
+    done: usize,
+    total: usize,
+    current: Option<String>,
+    elapsed: Option<String>,
+}
+
+/// The hover tooltip of a sidebar row (sidebar task step 2): the full label,
+/// the full path, the turn count and the change reports.
+#[derive(Clone)]
+struct RowTooltip {
+    label: String,
+    path: String,
+    turns: u64,
+    files_changed: Option<u64>,
+    added: Option<u64>,
+    removed: Option<u64>,
+}
+
+impl Render for RowTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mut col = div()
+            .max_w(px(420.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .bg(theme::nn_card_solid())
+            .border_1()
+            .border_color(theme::nn_line())
+            .rounded(px(6.))
+            .text_sm()
+            .child(self.label.clone())
+            .child(
+                div()
+                    .text_color(theme::nn_dim_ink())
+                    .child(self.path.clone()),
+            )
+            .child(
+                div()
+                    .text_color(theme::nn_dim_ink())
+                    .child(if self.turns == 1 {
+                        "1 turn".to_string()
+                    } else {
+                        format!("{} turns", self.turns)
+                    }),
+            );
+        if let Some(files) = self.files_changed {
+            let mut line = format!("{files} files changed");
+            if let Some(added) = self.added {
+                line.push_str(&format!("  +{added}"));
+            }
+            if let Some(removed) = self.removed {
+                line.push_str(&format!("  −{removed}"));
+            }
+            col = col.child(div().text_color(theme::nn_dim_ink()).child(line));
+        }
+        col
     }
 }
 
+/// A muted span for the row's info line (sidebar task step 2).
+fn row_muted(text: impl IntoElement) -> AnyElement {
+    div()
+        .text_color(theme::nn_dim_ink())
+        .child(text)
+        .into_any_element()
+}
+
+/// The status mark of a finished session (sidebar task step 2): the glyph,
+/// its colour, and the word that replaces the worked time. `completed` keeps
+/// the worked time, so its word is `None`. The glyphs come from the same set
+/// as the transcript markers (✓ ✗ ▶ ⋯ ○) plus the amber square.
+fn end_mark(last_end: &str) -> (&'static str, Hsla, Option<&'static str>) {
+    match last_end {
+        "completed" => ("✓", theme::nn_cyan().alpha(0.7), None),
+        "aborted" => ("■", theme::nn_amber(), Some("stopped")),
+        "error" => ("✗", theme::nn_diff_del_fg(), Some("failed")),
+        "max-tokens" | "step-limit" => ("⋯", theme::nn_amber(), Some("cut")),
+        "open" => ("○", theme::nn_amber(), Some("interrupted")),
+        _ => ("○", theme::nn_dim_ink(), None),
+    }
+}
+
+/// The folder label for a sidebar row (sidebar task step 2): the cwd's last
+/// path component, or "home" when the cwd is the user's home directory.
+fn folder_display(cwd: &str) -> String {
+    if !cwd.is_empty() {
+        if let Ok(home) = std::env::var("HOME") {
+            if std::path::Path::new(cwd)
+                == std::path::Path::new(home.trim_end_matches('/'))
+            {
+                return "home".to_string();
+            }
+        }
+    }
+    folder_name(cwd)
+}
+
+/// Format a worked duration for the row's info line (sidebar task step 2):
+/// "45m" under an hour, "1h 25m" above, "2h" when exact. `None` under a
+/// minute — the row leaves the part out.
+fn worked_label(ms: u64) -> Option<String> {
+    let total_min = ms / 60_000;
+    if total_min == 0 {
+        return None;
+    }
+    let h = total_min / 60;
+    let m = total_min % 60;
+    Some(match (h, m) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    })
+}
+
+/// The elapsed time of a running turn (sidebar task step 2): whole minutes
+/// since the turn started, "0m" at the first second. `None` when no start is
+/// known.
+fn elapsed_label(started: Option<Instant>) -> Option<String> {
+    let started = started?;
+    let secs = started.elapsed().as_secs();
+    worked_label(secs.saturating_mul(1_000)).or_else(|| Some("0m".to_string()))
+}
+
+/// Days since the Unix epoch to a civil date (Howard Hinnant's
+/// `civil_from_days`), for the row's "18 Dec" clock label. Returns
+/// (year, month 1..=12, day 1..=31). The app has no date crate (design task
+/// step 4), so the conversion is done here.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    // The era starts in March, so January and February belong to the next
+    // calendar year.
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+/// The clock time at a row's right edge (sidebar task step 2): `HH:MM` for
+/// today and yesterday, `18 Dec` for older days. `today` is today's local
+/// day number and `tz_offset` the local UTC offset in seconds, both as in
+/// [`local_day_number`].
+fn clock_label(updated_ms: u64, tz_offset: i64, today: i64) -> String {
+    let local_secs = (updated_ms as i64) / 1000 + tz_offset;
+    let day = local_secs.div_euclid(86_400);
+    if day < today - 1 {
+        let (_year, month, mday) = civil_from_days(day);
+        format!("{mday} {}", MONTHS_ABBR[(month - 1) as usize])
+    } else {
+        let hour = local_secs.div_euclid(3_600).rem_euclid(24);
+        let minute = local_secs.div_euclid(60).rem_euclid(60);
+        format!("{hour:02}:{minute:02}")
+    }
+}
+
+/// The task row's children (sidebar task step 2): the status mark and the
+/// label (up to two lines, then an ellipsis), then the muted
+/// folder · worked · ±lines line with the clock time at the right edge. A
+/// waiting session says "WAITING FOR YOU" in amber in place of the worked
+/// time; any status but `completed` writes its word ("stopped", "failed",
+/// "cut", "interrupted") in place of the worked time. Parts with no value
+/// are left out.
+fn task_row_children(row: &SessionRow, clock: &str, folder: &str, active: bool) -> Vec<AnyElement> {
+    let (mark, mark_color, end_word) = if row.waiting_approval {
+        ("○", theme::nn_amber(), Some("WAITING FOR YOU"))
+    } else {
+        end_mark(&row.last_end)
+    };
+    let label_line = div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .child(div().text_color(mark_color).child(marker_box(mark)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .line_clamp(2)
+                .when(active, |this| this.font_weight(FontWeight::SEMIBOLD))
+                .child(row.label.clone()),
+        );
+    // The info line: folder · worked (or the status word) · ±lines, then the
+    // clock time at the right edge. Added lines in green, removed in red, as
+    // in the changes card.
+    let mut parts: Vec<AnyElement> = vec![row_muted(folder.to_string())];
+    if let Some(word) = end_word {
+        parts.push(row_muted(" · "));
+        parts.push(
+            div()
+                .text_color(mark_color)
+                .child(word)
+                .into_any_element(),
+        );
+    } else if let Some(worked) = worked_label(row.worked_ms) {
+        parts.push(row_muted(" · "));
+        parts.push(row_muted(worked));
+    }
+    let has_add = row.added.is_some_and(|a| a > 0);
+    let has_del = row.removed.is_some_and(|r| r > 0);
+    if has_add || has_del {
+        parts.push(row_muted(" · "));
+        let mut diff = div().flex().flex_row().gap_1().text_sm();
+        if has_add {
+            diff = diff.child(
+                div()
+                    .text_color(theme::nn_diff_add_fg())
+                    .child(format!("+{}", row.added.unwrap_or(0))),
+            );
+        }
+        if has_del {
+            diff = diff.child(
+                div()
+                    .text_color(theme::nn_diff_del_fg())
+                    .child(format!("−{}", row.removed.unwrap_or(0))),
+            );
+        }
+        parts.push(diff.into_any_element());
+    }
+    let info_line = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .children(parts),
+        )
+        .child(
+            div()
+                .text_color(theme::nn_dim_ink())
+                .text_sm()
+                .whitespace_nowrap()
+                .child(clock.to_string()),
+        );
+    vec![label_line.into_any_element(), info_line.into_any_element()]
+}
+
+/// The running row's children (sidebar task step 2): the cyan mark and the
+/// label, the "RUNNING n/m · elapsed" line from the live task list (or
+/// "WAITING FOR YOU" in amber) with the clock time at the right edge, and
+/// the current task item under it on one muted line. Both update live: the
+/// footer tick re-renders every second while a turn runs.
+fn running_row_children(
+    row: &SessionRow,
+    live: Option<&RunningLive>,
+    clock: &str,
+    active: bool,
+) -> Vec<AnyElement> {
+    let label_line = div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .child(div().text_color(theme::nn_cyan()).child(marker_box("▶")))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .line_clamp(2)
+                .when(active, |this| this.font_weight(FontWeight::SEMIBOLD))
+                .child(row.label.clone()),
+        );
+    let status = if row.waiting_approval {
+        div()
+            .text_color(theme::nn_amber())
+            .child("WAITING FOR YOU")
+    } else {
+        let mut text = String::from("RUNNING");
+        if let Some(live) = live {
+            if live.has_todos {
+                text.push_str(&format!(" {}/{}", live.done, live.total));
+            }
+            if let Some(elapsed) = &live.elapsed {
+                text.push_str(&format!(" · {elapsed}"));
+            }
+        }
+        div().text_color(theme::nn_cyan()).child(text)
+    };
+    let status_line = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .min_w_0()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(status),
+        )
+        .child(
+            div()
+                .text_color(theme::nn_dim_ink())
+                .text_sm()
+                .whitespace_nowrap()
+                .child(clock.to_string()),
+        );
+    let mut children = vec![label_line.into_any_element(), status_line.into_any_element()];
+    if let Some(current) = live.and_then(|live| live.current.clone()) {
+        children.push(
+            div()
+                .text_sm()
+                .text_color(theme::nn_dim_ink())
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(current)
+                .into_any_element(),
+        );
+    }
+    children
+}
+
+/// The quick chat row's children (sidebar task step 2): one muted line, the
+/// label with an ellipsis, and the clock time at the right edge. No folder,
+/// no mark.
+fn quick_row_children(row: &SessionRow, clock: &str) -> Vec<AnyElement> {
+    let line = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .text_color(theme::nn_dim_ink())
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(row.label.clone()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme::nn_dim_ink())
+                .whitespace_nowrap()
+                .child(clock.to_string()),
+        );
+    vec![line.into_any_element()]
+}
+
 // ---------------------------------------------------------------------------
-// Design task step 4: the grouped sidebar. Titles come from a pure function
-// over the first prompt; rows are bucketed by the local date of the last
-// update. The app has no date crate, so the local UTC offset is read once
+// Design task step 4: the grouped sidebar. Rows are bucketed by the local
+// date of the last update (the row text is the engine's `label`, sidebar task
+// step 2). The app has no date crate, so the local UTC offset is read once
 // from libc's `localtime_r` (no new crate: an `extern "C"` declaration only).
 // ---------------------------------------------------------------------------
-
-/// Leading lines or sentences that are task boilerplate, not a session title
-/// (design task step 4). A sentence that starts with one of these is skipped
-/// when looking for the first remaining sentence.
-const TITLE_SKIP_PREFIXES: [&str; 6] = [
-    "Repo:",
-    "Today is",
-    "Start with",
-    "First save",
-    "Print",
-    "Modify only",
-];
-
-/// The maximum length of a sidebar title (design task step 4).
-const SIDEBAR_TITLE_MAX: usize = 48;
 
 /// The four sidebar groups (design task step 4), in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4362,87 +5254,6 @@ fn read_utc_offset_secs() -> i64 {
 /// the epoch at the given UTC offset. Used to bucket sessions into groups.
 fn local_day_number(epoch_ms: u64, offset_secs: i64) -> i64 {
     ((epoch_ms as i64) / 1000 + offset_secs).div_euclid(86_400)
-}
-
-/// The sidebar title for a session (design task step 4). `first_prompt` is
-/// the session's first user message; `current_title` is the fallback. A
-/// `GOAL:` line wins; else the first sentence that is not boilerplate; else
-/// the current title. The result is at most 48 characters, cut at a word.
-fn sidebar_title(first_prompt: &str, current_title: &str) -> String {
-    if let Some(idx) = first_prompt.find("GOAL:") {
-        let rest = &first_prompt[idx + "GOAL:".len()..];
-        let goal = rest.lines().next().unwrap_or("").trim();
-        if !goal.is_empty() {
-            return truncate_words(goal, SIDEBAR_TITLE_MAX);
-        }
-    }
-    for sentence in split_sentences(first_prompt) {
-        let s = sentence.trim();
-        if s.is_empty() || TITLE_SKIP_PREFIXES.iter().any(|p| s.starts_with(p)) {
-            continue;
-        }
-        return truncate_words(s, SIDEBAR_TITLE_MAX);
-    }
-    truncate_words(current_title.trim(), SIDEBAR_TITLE_MAX)
-}
-
-/// Split `text` into sentences (design task step 4). A sentence ends at a
-/// newline or at `.`, `!` or `?` followed by a boundary (end, space, newline
-/// or tab), so tokens like `dsh-rs` or `1.5` stay whole.
-fn split_sentences(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        current.push(c);
-        let ends = c == '\n' || matches!(c, '.' | '!' | '?');
-        if !ends {
-            continue;
-        }
-        if matches!(c, '.' | '!' | '?')
-            && !matches!(chars.peek(), None | Some(' ') | Some('\n') | Some('\t'))
-        {
-            continue;
-        }
-        let trimmed = current.trim();
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_string());
-        }
-        current.clear();
-    }
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        out.push(trimmed.to_string());
-    }
-    out
-}
-
-/// Cut `s` to at most `max` characters on a word boundary (design task step
-/// 4). If the first word alone is longer than `max`, it is hard-cut. No
-/// ellipsis is added; the row clips with CSS.
-fn truncate_words(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    for word in s.split_whitespace() {
-        let needed = if out.is_empty() {
-            word.chars().count()
-        } else {
-            out.chars().count() + 1 + word.chars().count()
-        };
-        if needed > max {
-            break;
-        }
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-    }
-    if out.is_empty() {
-        return s.chars().take(max).collect();
-    }
-    out
 }
 
 struct Args {
@@ -4724,72 +5535,91 @@ mod tests {
     // No `use super::*`: globbing the crate root trips a rustc 1.100.0
     // recursion limit while expanding `#[test]` (the bin target is fine);
     // explicit imports keep the test target building.
+    use std::time::Instant;
+
     use super::{
-        classify_send, find_server_above, format_count, is_unknown_command, local_day_number,
-        local_utc_offset_secs, named_repo_path, repo_warning, sidebar_group, sidebar_title,
-        truncate_words, SendKind, SidebarGroup,
+        apply_width_drag, classify_send, civil_from_days, clock_label, end_mark, elapsed_label,
+        find_server_above, folder_display, format_count, is_unknown_command, local_day_number,
+        local_utc_offset_secs, named_repo_path, repo_warning, resolve_reading_width,
+        resolve_sidebar_width, sidebar_group, worked_label, SendKind, SidebarGroup, WidthDrag,
+        WidthHandle,
     };
 
     // ------------------------------------------------------------------
-    // Design task step 4: the sidebar title is a pure function over the
-    // first prompt, and rows are bucketed by local date. Prompts below are
-    // real ones from ~/.local/share/dsh-rs/sessions (read only) plus short
-    // ones Juan typed.
+    // Sidebar task step 2: the row helpers. The clock time, the worked
+    // label, the folder display and the status marks are pure functions;
+    // the civil date conversion is checked against known dates.
     // ------------------------------------------------------------------
 
     #[test]
-    fn sidebar_title_uses_the_goal_when_present() {
-        let prompt =
-            "Today is 2026-12-22. Repo: ~/dsh-rs.\nGOAL: fix the compaction summary bug\n";
+    fn clock_label_shows_hh_mm_for_today_and_yesterday() {
+        // 2026-12-22 is local day 20809 at offset 0.
+        let today = 20_809;
+        // 2026-12-22 18:24 UTC — today.
+        assert_eq!(clock_label(1_797_963_840_000, 0, today), "18:24");
+        // 2026-12-21 09:05 UTC — yesterday.
+        assert_eq!(clock_label(1_797_843_900_000, 0, today), "09:05");
+        // The same instant, five hours west (Bogota): 13:24 local.
+        assert_eq!(clock_label(1_797_963_840_000, -18_000, today), "13:24");
+    }
+
+    #[test]
+    fn clock_label_shows_day_and_month_for_older() {
+        // 2026-12-18 10:00 UTC is four days before 2026-12-22.
+        assert_eq!(clock_label(1_797_588_000_000, 0, 20_809), "18 Dec");
+    }
+
+    #[test]
+    fn civil_from_days_matches_known_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(59), (1970, 3, 1));
+        // A leap day: 2024-02-29 is day 19782.
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        // Today in this audit: 2026-12-22 is day 20809.
+        assert_eq!(civil_from_days(20_809), (2026, 12, 22));
+    }
+
+    #[test]
+    fn worked_label_formats_minutes_and_hours() {
+        assert_eq!(worked_label(30_000), None);
+        assert_eq!(worked_label(60_000).as_deref(), Some("1m"));
+        assert_eq!(worked_label(45 * 60_000).as_deref(), Some("45m"));
+        assert_eq!(worked_label(5_100_000).as_deref(), Some("1h 25m"));
+        assert_eq!(worked_label(7_200_000).as_deref(), Some("2h"));
+    }
+
+    #[test]
+    fn elapsed_label_needs_a_start() {
+        assert_eq!(elapsed_label(None), None);
+        let started = Instant::now();
+        assert_eq!(elapsed_label(Some(started)).as_deref(), Some("0m"));
+    }
+
+    #[test]
+    fn folder_display_shows_home_for_the_home_directory() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let home = home.trim_end_matches('/').to_string();
+        assert_eq!(folder_display(&home), "home");
         assert_eq!(
-            sidebar_title(prompt, "Today is 2026-12-22."),
-            "fix the compaction summary bug"
+            folder_display(&format!("{home}/dsh-rs")),
+            "dsh-rs",
+            "a subfolder keeps its basename"
         );
     }
 
     #[test]
-    fn sidebar_title_skips_leading_boilerplate() {
-        let prompt = "Today is 2026-12-22. Repo: ~/dsh-rs, branch main.\nStart with git status -sb.\nFix the ellipsis in the sidebar rows.\n";
-        assert_eq!(
-            sidebar_title(prompt, "Today is 2026-12-22."),
-            "Fix the ellipsis in the sidebar rows."
-        );
-    }
-
-    #[test]
-    fn sidebar_title_keeps_a_short_prompt_as_is() {
-        assert_eq!(
-            sidebar_title(
-                "quien es el presidente de colombia",
-                "quien es el presidente de colombia"
-            ),
-            "quien es el presidente de colombia"
-        );
-    }
-
-    #[test]
-    fn sidebar_title_falls_back_to_the_current_title() {
-        let prompt = "Today is 2026-12-22. Repo: ~/dsh-rs, branch main, HEAD f73f13f.";
-        assert_eq!(
-            sidebar_title(prompt, "Audit real dsh-rs sessions"),
-            "Audit real dsh-rs sessions"
-        );
-    }
-
-    #[test]
-    fn sidebar_title_cuts_at_a_word_within_48() {
-        let long = "keep the retro cyberpunk look and make it cleaner and more polished and easier to read today";
-        let title = sidebar_title(&format!("GOAL: {long}"), "x");
-        assert!(title.chars().count() <= 48, "{title}");
-        assert!(!title.ends_with(' '), "{title}");
-        // The cut lands on a word boundary, not mid-word.
-        assert_eq!(title, "keep the retro cyberpunk look and make it");
-    }
-
-    #[test]
-    fn truncate_words_hard_cuts_one_oversized_word() {
-        assert_eq!(truncate_words("supercalifragilistic", 10), "supercalif");
-        assert_eq!(truncate_words("ab cd", 10), "ab cd");
+    fn end_mark_maps_each_reason_to_a_glyph_and_word() {
+        let (glyph, _color, word) = end_mark("completed");
+        assert_eq!(glyph, "✓");
+        assert_eq!(word, None, "completed keeps the worked time");
+        assert_eq!(end_mark("aborted").2, Some("stopped"));
+        assert_eq!(end_mark("error").2, Some("failed"));
+        assert_eq!(end_mark("max-tokens").2, Some("cut"));
+        assert_eq!(end_mark("step-limit").2, Some("cut"));
+        assert_eq!(end_mark("open").2, Some("interrupted"));
+        assert_eq!(end_mark("something-new").2, None);
     }
 
     #[test]
@@ -5009,5 +5839,133 @@ mod tests {
         assert_eq!(format_count(92300), "92,300");
         assert_eq!(format_count(21400), "21,400");
         assert_eq!(format_count(1234567), "1,234,567");
+    }
+
+    // ------------------------------------------------------------------
+    // Sidebar task step 3: the pure width functions. The reading column
+    // resolves against the chat area, the sidebar against the window, and
+    // a drag advances the width by the pointer travel (twice it, for the
+    // centred reading column).
+    // ------------------------------------------------------------------
+
+    /// The reading width: the default 760, the preference when the chat area
+    /// affords it, `chat_width - 176` as the ceiling, the 640 floor even in
+    /// a chat area too narrow for it.
+    #[test]
+    fn reading_width_limits() {
+        use super::theme;
+        // A roomy chat area shows the default.
+        assert_eq!(resolve_reading_width(2000., None), 760.);
+        // A preference shows when the chat area affords it.
+        assert_eq!(resolve_reading_width(2000., Some(900.)), 900.);
+        // The ceiling: chat_width - 176 caps the preference.
+        assert_eq!(resolve_reading_width(1000., Some(900.)), 824.);
+        // The default fits under that ceiling unchanged.
+        assert_eq!(resolve_reading_width(1000., None), 760.);
+        // A chat area below 640 + 176 shows the floor, not less.
+        assert_eq!(resolve_reading_width(700., None), 640.);
+        assert_eq!(resolve_reading_width(700., Some(900.)), 640.);
+        assert_eq!(resolve_reading_width(300., Some(900.)), 640.);
+        // The exact ceiling edge.
+        assert_eq!(
+            resolve_reading_width(theme::READING_WIDTH_MIN + theme::READING_EDGE_BUDGET, None),
+            theme::READING_WIDTH_MIN
+        );
+    }
+
+    /// The sidebar width: 240..=480, limited by the window so the chat area
+    /// keeps its 688 px floor when the window affords it; a window too
+    /// narrow for the floor at any width shows the floor.
+    #[test]
+    fn sidebar_width_limits() {
+        // A wide window shows the default 300.
+        assert_eq!(resolve_sidebar_width(1700., None), 300.);
+        // The saved preference, clamped to 240..=480.
+        assert_eq!(resolve_sidebar_width(1700., Some(500.)), 480.);
+        assert_eq!(resolve_sidebar_width(1700., Some(100.)), 240.);
+        // Room-limited: 1000 px leaves 312 px of room, so 480 shrinks to 312.
+        assert_eq!(resolve_sidebar_width(1000., Some(480.)), 312.);
+        // 1400 px affords the full ceiling.
+        assert_eq!(resolve_sidebar_width(1400., Some(480.)), 480.);
+        // A small window: the chat floor wins, the sidebar keeps its floor.
+        assert_eq!(resolve_sidebar_width(900., Some(480.)), 240.);
+        assert_eq!(resolve_sidebar_width(600., None), 240.);
+        // The exact edge: 688 + 240 = 928 affords the sidebar floor.
+        assert_eq!(resolve_sidebar_width(928., Some(480.)), 240.);
+        assert_eq!(resolve_sidebar_width(929., Some(480.)), 241.);
+    }
+
+    /// The reading drag: the centred column changes by twice the pointer
+    /// travel from the press — the left handle grows moving left, the right
+    /// handle grows moving right — clamped to the limits.
+    #[test]
+    fn reading_drag_doubles_the_travel() {
+        let left = WidthDrag {
+            handle: WidthHandle::ReadingLeft,
+            start_width: 760.,
+            origin_x: 500.,
+            applied_x: 500.,
+            max_width: 1284.,
+            moved: false,
+        };
+        // 100 px left grows the column by 200.
+        let (width, applied_x) = apply_width_drag(&left, 400., 640.);
+        assert_eq!(width, 960.);
+        assert_eq!(applied_x, 400.);
+        // 100 px right shrinks by 200, floored at the minimum.
+        let (width, _) = apply_width_drag(&left, 600., 640.);
+        assert_eq!(width, 640.); // 760 - 200 = 560, clamped up to 640.
+        // Far enough left caps at the maximum.
+        let (width, _) = apply_width_drag(&left, 0., 640.);
+        assert_eq!(width, 1284.); // 760 + 1000 = 1760, clamped down.
+
+        let right = WidthDrag {
+            handle: WidthHandle::ReadingRight,
+            start_width: 760.,
+            origin_x: 900.,
+            applied_x: 900.,
+            max_width: 1284.,
+            moved: false,
+        };
+        // 50 px right grows by 100.
+        let (width, _) = apply_width_drag(&right, 950., 640.);
+        assert_eq!(width, 860.);
+        // 50 px left shrinks by 100.
+        let (width, _) = apply_width_drag(&right, 850., 640.);
+        assert_eq!(width, 660.);
+    }
+
+    /// The sidebar drag: one to one with the pointer travel, clamped to
+    /// 240..=the ceiling the window allows.
+    #[test]
+    fn sidebar_drag_is_one_to_one() {
+        let drag = WidthDrag {
+            handle: WidthHandle::Sidebar,
+            start_width: 300.,
+            origin_x: 300.,
+            applied_x: 300.,
+            max_width: 480.,
+            moved: false,
+        };
+        let (width, _) = apply_width_drag(&drag, 350., 240.);
+        assert_eq!(width, 350.);
+        let (width, _) = apply_width_drag(&drag, 1000., 240.);
+        assert_eq!(width, 480.);
+        let (width, _) = apply_width_drag(&drag, 0., 240.);
+        assert_eq!(width, 240.);
+    }
+
+    /// The handle limits and defaults.
+    #[test]
+    fn width_handle_limits_and_defaults() {
+        assert_eq!(WidthHandle::ReadingLeft.min_width(), 640.);
+        assert_eq!(WidthHandle::ReadingRight.min_width(), 640.);
+        assert_eq!(WidthHandle::Sidebar.min_width(), 240.);
+        assert_eq!(WidthHandle::ReadingLeft.default_width(), 760.);
+        assert_eq!(WidthHandle::ReadingRight.default_width(), 760.);
+        assert_eq!(WidthHandle::Sidebar.default_width(), 300.);
+        assert!(WidthHandle::ReadingLeft.doubled_travel());
+        assert!(WidthHandle::ReadingRight.doubled_travel());
+        assert!(!WidthHandle::Sidebar.doubled_travel());
     }
 }

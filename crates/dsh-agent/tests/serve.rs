@@ -3486,6 +3486,102 @@ fn session_list_orders_titles_filters_and_skips() {
 }
 
 #[test]
+fn session_list_carries_the_sidebar_fields() {
+    // The sidebar rows task: every item carries what the session did —
+    // label, lastEnd, workedMs, turns — plus the change figures when the
+    // session directory has saved reports.
+    let dir = workspace("serve-list-sidebar-fields");
+    let root = dir.join("sessions");
+    let log = write_log(
+        &root,
+        "proj-key",
+        "s-fields",
+        &[
+            header_line("s-fields", 1_600_000_000_000, &dir),
+            json!({
+                "type": "user/message", "seq": 1, "time": 1000,
+                "data": {
+                    "content": [{"type": "text",
+                        "text": "GOAL: a useful thing\nCommit as \"Named commit\" and push."}],
+                    "role": "user", "id": "m1", "source": {"kind": "user"},
+                },
+            }),
+            json!({"type": "turn/start", "seq": 2, "time": 2000, "data": {"turn": 1}}),
+            json!({"type": "turn/end", "seq": 3, "time": 5000,
+                "data": {"turn": 1, "reason": {"kind": "completed"}}}),
+        ],
+        None,
+    );
+    // A change report beside the log.
+    let changes = log.parent().expect("the session dir").join("changes");
+    fs::create_dir_all(&changes).expect("the changes dir");
+    fs::write(
+        changes.join("turn-1.json"),
+        serde_json::to_vec(&json!({
+            "files": [{"path": "a.rs", "added": 4, "removed": 1}],
+            "added": 4, "removed": 1,
+        }))
+        .expect("the report serializes"),
+    )
+    .expect("the report writes");
+    // A second session without reports: the three fields stay out.
+    write_log(
+        &root,
+        "proj-key",
+        "s-plain",
+        &[
+            header_line("s-plain", 1_600_000_000_000, &dir),
+            json!({
+                "type": "user/message", "seq": 1, "time": 1000,
+                "data": {
+                    "content": [{"type": "text", "text": "GOAL: plain goal"}],
+                    "role": "user", "id": "m1", "source": {"kind": "user"},
+                },
+            }),
+        ],
+        None,
+    );
+
+    let mut server = spawn_server(vec![], root.clone());
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "session/list",
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(1), "the list answer: {frame}");
+    let items = frame["result"]["items"].as_array().expect("the items");
+    assert_eq!(items.len(), 2, "both sessions list");
+    let fields = |id: &str| {
+        items
+            .iter()
+            .find(|item| item["sessionId"] == json!(id))
+            .cloned()
+            .expect("the session")
+    };
+    let rich = fields("s-fields");
+    assert_eq!(rich["title"], json!("GOAL: a useful thing"));
+    assert_eq!(rich["label"], json!("Named commit"));
+    assert_eq!(rich["lastEnd"], json!("completed"));
+    assert_eq!(rich["workedMs"], json!(3000));
+    assert_eq!(rich["turns"], json!(1));
+    assert_eq!(rich["filesChanged"], json!(1));
+    assert_eq!(rich["added"], json!(4));
+    assert_eq!(rich["removed"], json!(1));
+    let plain = fields("s-plain");
+    assert_eq!(plain["label"], json!("plain goal"));
+    assert_eq!(plain["lastEnd"], json!("open"));
+    assert_eq!(plain["workedMs"], json!(0));
+    assert_eq!(plain["turns"], json!(0));
+    assert!(
+        plain.get("filesChanged").is_none(),
+        "no reports: filesChanged stays out: {plain}"
+    );
+    assert!(plain.get("added").is_none(), "no reports: added stays out");
+    assert!(plain.get("removed").is_none(), "no reports: removed stays out");
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
 fn session_events_returns_the_log_without_the_header() {
     // `session/events` is dsh-rs's own extension too: the session's log
     // events as parsed JSON, the header excluded, unparseable lines skipped

@@ -1456,13 +1456,26 @@ fn handle_list(
     let items: Vec<Value> = session_store::list_sessions(&root, cwd_filter.as_deref())
         .into_iter()
         .map(|entry| {
-            json!({
+            let mut item = json!({
                 "sessionId": entry.session_id,
                 "title": entry.title,
                 "cwd": entry.cwd,
                 "createdAt": entry.created_at,
                 "updatedAt": entry.updated_at,
-            })
+                "label": entry.label,
+                "lastEnd": entry.last_end,
+                "workedMs": entry.worked_ms,
+                "turns": entry.turns,
+            });
+            // The change figures only when the session has saved reports.
+            if let (Some(files_changed), Some(added), Some(removed)) =
+                (entry.files_changed, entry.added, entry.removed)
+            {
+                item["filesChanged"] = json!(files_changed);
+                item["added"] = json!(added);
+                item["removed"] = json!(removed);
+            }
+            item
         })
         .collect();
     output.send(&response_frame(id, json!({"items": items})));

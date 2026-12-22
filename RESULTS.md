@@ -3583,3 +3583,37 @@ Checks: app `cargo test` 172 passed / 0 failed; `cargo clippy --all-targets` exi
 renamed task_line_is_the_first_row_of_the_composer_card_below_the_transcript
 (step 5 moved the list into the composer card); added layout_at_600px / _1000px /
 _1700px tests (centred column, composer visible with 200 rows, no overlap).
+## Useful sidebar rows + draggable widths (2026-12-22)
+
+Replaces the first-line-cut-at-80 title with a real summary of what each session
+did, and makes the reading column and the sidebar width draggable, as in dsh.
+Engine (crates/dsh-agent/src/session_store.rs): every session/list item now
+carries label, lastEnd, workedMs, turns and filesChanged/added/removed. The
+label reads the newest user-typed prompt first and takes the last quoted name
+after "commit" (ignoring "STEP …"), else the text after "GOAL:", else the first
+sentence of the first non-boilerplate prompt, else the old title — one line, cut
+at a word, ≤120 chars. scan_log makes one prefiltered pass and keeps an
+in-memory cache per log keyed by path+mtime+size, so an unchanged session is not
+re-read; on the real ~/.local/share/dsh-rs/sessions (60 logs, ~44 MB) the first
+list call took 26.75 ms and the second 1.23 ms. Window (app/src/main.rs): the
+sidebar draws task rows (status mark + label, folder · worked time · +added
+−removed, clock at the right edge), running rows (live "RUNNING n/m · elapsed" +
+current task) and quick-chat rows; hover shows a tooltip with the full label,
+path, turns and files. The reading column and the sidebar are drag-resized with
+handles on their edges (double click restores the default), the transcript,
+panel, task line and composer share one width, and both widths persist to
+~/.local/state/dsh-app/layout.json (atomic write, corrupt file falls back to
+defaults). Two faults from the screenshot fixed: a finished session opened from
+the sidebar showed "running" in the footer (app/src/state.rs: turn/end now
+resets the status, so a folded log with a closed turn is idle), and markdown
+tables rendered on the near-black surface (the table now sits on the card colour
+with a slightly lighter header row, through TextViewStyle — the kit is untouched).
+The footer line now joins the centred reading column instead of the chat-area
+edge.
+
+Checks: `cargo test --release -p dsh-agent` 248 passed / 0 failed; app
+`cargo test --release` 189 passed / 0 failed; `cargo clippy --all-targets` exits
+0 in both workspaces (only pre-existing warnings in untouched files); both
+release builds succeed. New tests: session_list label/lastEnd/workedMs/cache
+rules, the folded-log idle tests, width resolve/drag/persist/layout tests, the
+footer-alignment layout test and the table-colour guards.

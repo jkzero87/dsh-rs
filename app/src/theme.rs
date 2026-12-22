@@ -58,6 +58,17 @@ pub fn nn_card_solid() -> Hsla {
     Hsla::from(rgb(0x0A1C24))
 }
 
+/// Markdown table header row: [`nn_card_solid`] one step lighter toward
+/// [`nn_line`], so the header reads as a raised band over the table body.
+/// Juan 2026-12-22: tables rendered on the near-black theme surface; the body
+/// now sits on the card colour and the header is slightly lighter. The lift is
+/// guarded by `table_head_reads_as_one_step_above_the_body` at the bottom.
+pub fn nn_table_head() -> Hsla {
+    // #0F2B32: nn_card_solid #0A1C24 with each channel lifted ~35% of the way
+    // to nn_line #17474D (10,28,36 -> 15,43,50).
+    Hsla::from(rgb(0x0F2B32))
+}
+
 /// `--nn-line` `#17474D`: hairlines — borders, the scrollbar thumb, the
 /// composer edge.
 pub fn nn_line() -> Hsla {
@@ -364,18 +375,31 @@ pub const SP_MD: Pixels = px(12.);
 pub const SP_LG: Pixels = px(16.);
 pub const SP_XL: Pixels = px(24.);
 
-/// The reading column (design task step 3): messages, rows, cards, the task
-/// list and the composer share one centred column at most this wide.
-pub const CONTENT_WIDTH: Pixels = px(760.);
+/// The reading column (sidebar task step 3): messages, rows, cards, the task
+/// list and the composer share one centred column whose text width Juan
+/// drags with a handle on each panel edge. The limits and the default, in
+/// px; `resolve_reading_width` in main.rs turns them and the saved
+/// preference into the width to draw.
+pub const READING_WIDTH_MIN: f32 = 640.;
+pub const READING_WIDTH_DEFAULT: f32 = 760.;
+/// The room the reading column keeps for its two drag handles and the safe
+/// edge: the text width never exceeds `chat width - READING_EDGE_BUDGET`
+/// (dsh's `CONTENT_EDGE_BUDGET`).
+pub const READING_EDGE_BUDGET: f32 = 176.;
+/// The reading panel behind the transcript is the text width plus this
+/// gutter (24 px each side, [`SP_XL`]).
+pub const READING_PANEL_GUTTER: f32 = 48.;
 
-/// The reading panel behind the transcript column (design task step 3): a
-/// full-height wash 24 px wider than the column on each side, i.e.
-/// `CONTENT_WIDTH + 2 * SP_XL` = 808 px. `Pixels` has no `Add`, so the sum is
-/// written out; keep it in sync with `CONTENT_WIDTH` and `SP_XL`.
-pub const READING_PANEL_WIDTH: Pixels = px(808.);
-
-/// The session sidebar's width.
-pub const SIDEBAR_WIDTH: Pixels = px(240.);
+/// The session sidebar's width limits and default, in px (sidebar task step
+/// 3): Juan drags its right edge; `resolve_sidebar_width` in main.rs clamps
+/// the saved preference so the chat area keeps at least [`CHAT_MIN_WIDTH`]
+/// when the window allows it.
+pub const SIDEBAR_WIDTH_MIN: f32 = 240.;
+pub const SIDEBAR_WIDTH_DEFAULT: f32 = 300.;
+pub const SIDEBAR_WIDTH_MAX: f32 = 480.;
+/// The chat area never goes below 640 px of text plus the 48 px panel
+/// gutter — the least a reading column may keep.
+pub const CHAT_MIN_WIDTH: f32 = 688.;
 
 /// The HUD label colour: a muted cyan that reads as a system label rather
 /// than body text. The contrast test below holds it to the 4.5:1 floor.
@@ -473,8 +497,8 @@ mod tests {
     // inside its own expansion (see the note at the top of layout_test.rs).
     use super::{
         nn_accent, nn_accent_foreground, nn_bg, nn_card_solid, nn_diff_add_bg, nn_diff_add_fg,
-        nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink, nn_hud_label, register_embedded_fonts,
-        DOSSIS_FAMILY, MONO,
+        nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink, nn_hud_label, nn_ink, nn_table_head,
+        register_embedded_fonts, DOSSIS_FAMILY, MONO,
     };
     use gpui::{font, px, FontWeight, Hsla, TextSystem};
     use std::sync::OnceLock;
@@ -549,7 +573,9 @@ mod tests {
     fn jetbrains_mono_covers_every_marker() {
         let ts = fonts();
         let id = ts.resolve_font(&font(MONO));
-        for ch in ['✓', '✗', '▸', '▾', '▶', '⋯', '○'] {
+        // The sidebar rows (sidebar task step 2) mark an aborted session
+        // with the square, so it joins the covered set.
+        for ch in ['✓', '✗', '▸', '▾', '▶', '⋯', '○', '■'] {
             assert!(
                 ts.advance(id, px(13.), ch).is_ok(),
                 "JetBrains Mono is missing {ch:?}"
@@ -670,5 +696,32 @@ mod tests {
         // Tool/reasoning rows draw their name in the dim ink over the panel.
         let ratio = contrast(nn_dim_ink(), nn_bg());
         assert!(ratio >= 4.5, "dim ink on bg is {:.2}:1", ratio);
+    }
+
+    // Juan 2026-12-22: markdown tables. The body sits on the card colour and
+    // the header is one step lighter. The head must really read as above the
+    // body, and the table text must read on both surfaces.
+    #[test]
+    fn table_head_reads_as_one_step_above_the_body() {
+        let body = luminance(nn_card_solid());
+        let head = luminance(nn_table_head());
+        assert!(
+            head > body,
+            "table head luminance {:.4} must exceed body {:.4}",
+            head,
+            body
+        );
+    }
+
+    #[test]
+    fn table_text_reads_on_both_table_surfaces() {
+        let on_body = contrast(nn_ink(), nn_card_solid());
+        let on_head = contrast(nn_ink(), nn_table_head());
+        assert!(
+            on_body >= 4.5,
+            "table text on body is {:.2}:1",
+            on_body
+        );
+        assert!(on_head >= 4.5, "table text on head is {:.2}:1", on_head);
     }
 }

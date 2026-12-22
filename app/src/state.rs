@@ -755,6 +755,17 @@ impl ChatState {
             }
             "turn/end" => {
                 self.turn_active = false;
+                // Sidebar task step 4 (Juan's screenshot): a closed turn
+                // leaves the session idle. Live, the wire's `status: idle`
+                // message confirms it a moment later; a session opened
+                // from the sidebar folds its log — events only — so without
+                // this a compaction inside the turn (compaction/end sets
+                // Running while the turn is active) would leave the footer
+                // saying "running" for a finished session.
+                if self.status != Status::Idle {
+                    self.status = Status::Idle;
+                    ch.status_changed = true;
+                }
                 // The 2026-12-21 task: a turn that ends with the list still
                 // unfinished leaves the card stale — no item may look like
                 // it is running until the next `todo_write` or a new turn.
@@ -2401,6 +2412,99 @@ mod tests {
         assert_eq!(st.status, Status::Running);
         st.apply(AppMsg::Status("idle".into()));
         assert_eq!(st.status, Status::Idle);
+    }
+
+    /// Sidebar task step 4 (Juan's screenshot): a session opened from the
+    /// sidebar folds its log — events only, no wire `status` messages — and
+    /// a finished session showed "running" in the footer. The cause: a
+    /// compaction inside the turn sets Running at `compaction/end` (the
+    /// turn is active), and `turn/end` closed the turn but never closed the
+    /// status. A log with a compaction and a completed turn must leave the
+    /// session idle.
+    #[test]
+    fn a_folded_log_with_compaction_and_a_closed_turn_is_idle() {
+        let mut st = ChatState::new("");
+        feed(
+            &mut st,
+            vec![
+                Feed::Msg(AppMsg::Event(env(
+                    "turn/start",
+                    json!({ "turn": 1 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "user/message",
+                    json!({ "turn": 1, "step": 1, "source": { "kind": "user" },
+                        "content": [ { "type": "text", "text": "hi" } ] }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "compaction/start",
+                    json!({ "turn": 1 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "compaction/end",
+                    json!({ "turn": 1 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "turn/end",
+                    json!({ "turn": 1, "reason": { "kind": "completed" } }),
+                ))),
+            ],
+        );
+        assert_eq!(
+            st.status,
+            Status::Idle,
+            "a loaded session with a closed turn is idle, not running"
+        );
+        assert!(!st.turn_active);
+    }
+
+    /// The same log without the compaction: a completed turn was already
+    /// idle (nothing set Running), and stays idle — the fix changes no
+    /// other outcome.
+    #[test]
+    fn a_folded_completed_turn_without_compaction_is_idle() {
+        let mut st = ChatState::new("");
+        feed(
+            &mut st,
+            vec![
+                Feed::Msg(AppMsg::Event(env(
+                    "turn/start",
+                    json!({ "turn": 1 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "turn/end",
+                    json!({ "turn": 1, "reason": { "kind": "completed" } }),
+                ))),
+            ],
+        );
+        assert_eq!(st.status, Status::Idle);
+    }
+
+    /// A turn left open in a folded log stays running: the session really
+    /// is mid-turn (the window was closed on it), so the footer says
+    /// "running" until a `turn/end` arrives.
+    #[test]
+    fn a_folded_log_with_an_open_turn_is_running() {
+        let mut st = ChatState::new("");
+        feed(
+            &mut st,
+            vec![
+                Feed::Msg(AppMsg::Event(env(
+                    "turn/start",
+                    json!({ "turn": 1 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "compaction/start",
+                    json!({ "turn": 1 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "compaction/end",
+                    json!({ "turn": 1 }),
+                ))),
+            ],
+        );
+        assert_eq!(st.status, Status::Running);
+        assert!(st.turn_active);
     }
 
     #[test]

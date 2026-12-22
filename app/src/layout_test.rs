@@ -296,17 +296,24 @@ async fn chat_wash_covers_the_column_in_both_states(cx: &mut TestAppContext) {
 }
 
 /// Design task step 3: the reading panel behind the transcript is capped at
-/// READING_PANEL_WIDTH and centred in the chat column; when the column is
-/// narrower than the panel it fills the column instead. Checked at a wide
-/// window — at 960 px the column is only ~720 px, so the panel fills it and
-/// centring cannot be observed.
+/// the default text width plus the gutter and centred in the chat column;
+/// when the column is narrower than the panel it fills the column instead.
+/// Checked at a wide window — at 960 px the column is only ~720 px, so the
+/// panel fills it and centring cannot be observed.
 #[gpui_kit::test]
 async fn reading_panel_is_centred_and_capped(cx: &mut TestAppContext) {
     const WIDE: f32 = 1700.;
     let capture = probe();
     let cap = capture.clone();
     let (view, handle) = open_bare_view(cx, WIDE, HEIGHT, move |window, cx| {
-        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // Sidebar task step 3: the test must not depend on the saved
+            // layout.json — the defaults show.
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view
+        })
     })
     .await;
 
@@ -340,10 +347,12 @@ async fn reading_panel_is_centred_and_capped(cx: &mut TestAppContext) {
         .expect("no chat-column bounds");
 
     // The column at 1700 px is ~1460 px wide, so the panel must be capped at
-    // READING_PANEL_WIDTH, not stretched to the column.
+    // the default text width plus the gutter (sidebar task step 3), not
+    // stretched to the column.
+    let cap_width = super::theme::READING_WIDTH_DEFAULT + super::theme::READING_PANEL_GUTTER;
     assert!(
-        panel.size.width <= super::theme::READING_PANEL_WIDTH + px(1.),
-        "the reading panel is wider than READING_PANEL_WIDTH: {panel:?}"
+        panel.size.width <= px(cap_width + 1.),
+        "the reading panel is wider than the default + gutter ({cap_width}): {panel:?}"
     );
     // And it must sit centred inside the chat column.
     let column_centre = column.origin.x + column.size.width / 2.;
@@ -366,6 +375,10 @@ async fn reading_layout_holds_at_width(cx: &mut TestAppContext, width: f32) {
     let (_view, handle) = open_bare_view(cx, width, H, move |window, cx| {
         cx.new(|cx| {
             let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // Sidebar task step 3: the test must not depend on the saved
+            // layout.json — the defaults show.
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
             // 200 transcript rows: a long reading column that must scroll
             // while the composer and footer stay visible.
             for i in 0..200 {
@@ -448,9 +461,12 @@ async fn reading_layout_holds_at_width(cx: &mut TestAppContext, width: f32) {
          column {column:?}, panel {panel:?}"
     );
     if width >= 1700. {
+        // Sidebar task step 3: capped at the default text width plus the
+        // gutter, the dragged width's ceiling when no preference is saved.
+        let cap_width = super::theme::READING_WIDTH_DEFAULT + super::theme::READING_PANEL_GUTTER;
         assert!(
-            panel.size.width <= super::theme::READING_PANEL_WIDTH + px(1.),
-            "the panel is wider than READING_PANEL_WIDTH at {width}px: {panel:?}"
+            panel.size.width <= px(cap_width + 1.),
+            "the panel is wider than the default + gutter at {width}px: {panel:?}"
         );
     }
 
@@ -491,6 +507,183 @@ async fn layout_at_1700px_centres_the_column_and_keeps_the_composer_visible(
     cx: &mut TestAppContext,
 ) {
     reading_layout_holds_at_width(cx, 1700.).await;
+}
+
+/// Sidebar task step 3: at three saved reading widths — a narrow drag
+/// result, a wide preference and the default — the panel, the transcript
+/// rows and the composer all share the one width: the panel is the text
+/// width plus the 48 px gutter and stays centred, the rows and the composer
+/// never exceed the text width, the sidebar keeps its default, and nothing
+/// leaves the window.
+#[gpui_kit::test]
+async fn widths_from_preferences_line_up_panel_rows_and_composer(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    for (pref, expect_text) in [
+        (Some(700.), 700.),
+        (Some(900.), 900.),
+        (None, super::theme::READING_WIDTH_DEFAULT),
+    ] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                // The saved preference the test checks; the sidebar keeps
+                // its default so the saved layout.json cannot leak in.
+                view.reading_width_pref = pref;
+                view.sidebar_width_pref = None;
+                for i in 0..4 {
+                    view.active_state_mut().unwrap().items.push(Item {
+                        kind: ItemKind::AssistantText,
+                        text: format!("row {i} with a line of text"),
+                        tool: None,
+                        open: false,
+                        approval: None,
+                        changes: None,
+                    });
+                }
+                view.scroller.update(cx, |s, cx| s.append(4, cx));
+                view
+            })
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let bounds = capture.borrow();
+        let get = |name: &str| -> Bounds<Pixels> {
+            bounds
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no bounds captured for `{name}` at {pref:?}"))
+        };
+
+        // Every region lies fully inside the window.
+        for name in [
+            "composer",
+            "conversation",
+            "chat-column",
+            "chat-panel",
+            "row-column",
+            "sidebar",
+        ] {
+            let b = get(name);
+            assert!(
+                b.origin.x >= px(0.)
+                    && b.origin.y >= px(0.)
+                    && b.origin.x + b.size.width <= px(W)
+                    && b.origin.y + b.size.height <= px(H),
+                "`{name}` is outside the {W}px window at {pref:?}: {b:?}"
+            );
+        }
+
+        // The panel is the text width plus the gutter, centred in the
+        // chat column: at 1700 px the column is ~1400 px, roomy for every
+        // preference checked, so the panel draws at its full width.
+        let column = get("chat-column");
+        let panel = get("chat-panel");
+        let want_panel = expect_text + super::theme::READING_PANEL_GUTTER;
+        assert!(
+            (f32::from(panel.size.width) - want_panel).abs() <= 1.,
+            "the panel is {panel:?}, expected ~{want_panel}px at {pref:?}"
+        );
+        let column_centre = column.origin.x + column.size.width / 2.;
+        let panel_centre = panel.origin.x + panel.size.width / 2.;
+        assert!(
+            (column_centre - panel_centre).abs() <= px(2.),
+            "the panel is not centred at {pref:?}: column {column:?}, panel {panel:?}"
+        );
+
+        // The transcript rows and the composer share the text width: never
+        // wider than it, and the rows fill it.
+        let rows = get("row-column");
+        assert!(
+            f32::from(rows.size.width) <= expect_text + f32::from(px(1.)),
+            "the transcript rows are wider than {expect_text}px at {pref:?}: {rows:?}"
+        );
+        assert!(
+            (f32::from(rows.size.width) - expect_text).abs() <= 1.,
+            "the transcript rows do not fill the {expect_text}px column at {pref:?}: {rows:?}"
+        );
+        let composer = get("composer");
+        assert!(
+            f32::from(composer.size.width) <= expect_text + f32::from(px(2.)),
+            "the composer is wider than the {expect_text}px column at {pref:?}: {composer:?}"
+        );
+
+        // The sidebar keeps its default at this window size.
+        let sidebar = get("sidebar");
+        assert!(
+            (f32::from(sidebar.size.width) - super::theme::SIDEBAR_WIDTH_DEFAULT).abs() <= 1.,
+            "the sidebar is {sidebar:?}, expected the default at {pref:?}"
+        );
+    }
+}
+
+/// Sidebar task step 4: the footer line joins the reading column. Its left
+/// edge lines up with the transcript rows' centred column (the same column the
+/// composer sits in) instead of hanging off the chat area's left edge. The
+/// slack absorbs a scrollbar/rounding difference between the scroller and the
+/// footer; the fault it guards is ~300 px at this width, far outside it.
+#[gpui_kit::test]
+async fn footer_joins_the_reading_column(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // Defaults, so the saved layout.json cannot leak in.
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+    let footer = get("footer");
+    let rows = get("row-column");
+    // The footer's left edge is the reading column's left edge: the same
+    // centred column the transcript rows live in.
+    assert!(
+        (f32::from(footer.origin.x) - f32::from(rows.origin.x)).abs() <= 20.,
+        "the footer is not on the reading column's left edge: {footer:?} vs rows {rows:?}"
+    );
+    // It stays inside the window and below the composer card.
+    assert!(
+        footer.origin.x >= px(0.)
+            && footer.origin.x + footer.size.width <= px(W)
+            && footer.origin.y + footer.size.height <= px(H),
+        "the footer is outside the {W}px window: {footer:?}"
+    );
+    let composer = get("composer");
+    assert!(
+        footer.origin.y >= composer.origin.y + composer.size.height,
+        "the footer is not below the composer card: {footer:?} vs {composer:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -1362,11 +1555,17 @@ async fn two_hundred_rows_scroll_the_sidebar_in_a_900x600_window(cx: &mut TestAp
             view.rows = (0..200)
                 .map(|i| SessionRow {
                     id: format!("session-{i}"),
-                    title: format!("Session {i}"),
+                    label: format!("Session {i}"),
                     cwd: CWD.into(),
                     updated: i as u64,
                     running: false,
                     waiting_approval: false,
+                    last_end: "completed".into(),
+                    worked_ms: 0,
+                    turns: 1,
+                    files_changed: None,
+                    added: None,
+                    removed: None,
                 })
                 .collect();
             view
@@ -1692,11 +1891,17 @@ async fn the_folder_comes_from_the_row_and_locks_with_the_first_message(
         view.update(app, |v, cx| {
             v.rows.push(SessionRow {
                 id: "sess-loaded".into(),
-                title: "Session".into(),
+                label: "Session".into(),
                 cwd: "/tmp/from-row".into(),
                 updated: 0,
                 running: false,
                 waiting_approval: false,
+                last_end: "completed".into(),
+                worked_ms: 0,
+                turns: 1,
+                files_changed: None,
+                added: None,
+                removed: None,
             });
             v.open_session("sess-loaded", cx);
         });

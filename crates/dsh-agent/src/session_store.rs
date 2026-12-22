@@ -22,6 +22,20 @@
 //!   logs).
 //!   Entries sort by `updatedAt` (the log file's mtime) descending, ties by
 //!   session id ascending.
+//! - The list carries what each session did besides its title (the sidebar
+//!   rows task): `label` (see `session_label` below), `lastEnd` (the reason kind
+//!   of the last `turn/end`, or `"open"` when the log's last turn never
+//!   closed), `workedMs` (the sum of `turn/end` time minus `turn/start` time
+//!   over all turns) and `turns` (the `turn/start` count). When the session
+//!   directory carries saved change reports (`changes/turn-N.json`), the
+//!   entry also carries `filesChanged` (distinct paths over all reports),
+//!   `added` and `removed` (the line sums); a session without reports leaves
+//!   the three out.
+//! - The list is requested at every turn end, and the logs add up to tens of
+//!   megabytes, so one pass over a log collects everything the entry needs —
+//!   only the `user/message`, `turn/start` and `turn/end` lines are parsed —
+//!   and each log's result is cached in memory keyed by path, mtime and size:
+//!   an unchanged session is not read again.
 //! - `read_events`: every event line of one session as parsed JSON, header
 //!   excluded. Unparseable lines are skipped: a killed writer can leave the
 //!   last line half-written, and this endpoint is informational and never
@@ -40,11 +54,13 @@
 //!   messages) is an error naming what is missing; the last line of a killed
 //!   writer may be incomplete and is ignored.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dsh_protocol::{EventData, Record, parse_line};
 use serde_json::Value;
@@ -58,6 +74,23 @@ use crate::{Message, ToolCall};
 /// cut here (characters, not bytes).
 const TITLE_MAX_CHARS: usize = 80;
 
+/// The label length cap: one line, at most this many characters, cut at a
+/// word (the sidebar rows task).
+const LABEL_MAX_CHARS: usize = 120;
+
+/// Leading lines or sentences that are task boilerplate, not a session label
+/// (moved here from the window with the sidebar rows task). A sentence that
+/// starts with one of these is skipped when looking for the first remaining
+/// sentence.
+const TITLE_SKIP_PREFIXES: [&str; 6] = [
+    "Repo:",
+    "Today is",
+    "Start with",
+    "First save",
+    "Print",
+    "Modify only",
+];
+
 /// One entry of `session/list`.
 pub struct SessionEntry {
     pub session_id: String,
@@ -67,40 +100,127 @@ pub struct SessionEntry {
     pub created_at: u64,
     /// The log file's mtime, milliseconds since the epoch.
     pub updated_at: u64,
+    /// What the session did, in one line of at most 120 characters: the last
+    /// quoted name after the word "commit" of the newest prompt that carries
+    /// one, else the text after "GOAL:", else the first sentence of the first
+    /// non-boilerplate prompt, else the title (see `session_label`).
+    pub label: String,
+    /// The reason kind of the last `turn/end` (`completed`, `aborted`,
+    /// `error`, `max-tokens`, ...) or `"open"` when the log's last turn never
+    /// closed (and when it has no turns at all).
+    pub last_end: String,
+    /// The sum of `turn/end` time minus `turn/start` time over all turns,
+    /// milliseconds.
+    pub worked_ms: u64,
+    /// The `turn/start` count.
+    pub turns: u64,
+    /// Distinct file paths over the saved change reports; `None` when the
+    /// session has no reports.
+    pub files_changed: Option<u64>,
+    /// Added lines summed over the reports; `None` when there are none.
+    pub added: Option<u64>,
+    /// Removed lines summed over the reports; `None` when there are none.
+    pub removed: Option<u64>,
 }
+
+/// Everything `session/list` needs from one log, the unit the cache stores.
+#[derive(Clone)]
+struct SessionSummary {
+    session_id: String,
+    created_at: u64,
+    cwd: String,
+    title: String,
+    label: String,
+    last_end: String,
+    worked_ms: u64,
+    turns: u64,
+    changes: Option<ChangeStats>,
+}
+
+/// The change figures of one session, from the `changes/turn-N.json` reports
+/// beside the log.
+#[derive(Clone)]
+struct ChangeStats {
+    files_changed: u64,
+    added: u64,
+    removed: u64,
+}
+
+/// One log's cached summary, keyed in [`SUMMARY_CACHE`] by its path and
+/// validated by its mtime and size: an unchanged log is not read again.
+struct CachedSummary {
+    mtime: SystemTime,
+    size: u64,
+    /// `None` for a log that does not list (no header, no eligible prompt).
+    summary: Option<SessionSummary>,
+}
+
+/// The in-memory cache of the last list of each log (the sidebar rows task).
+/// The key is the log's path; the entry carries the mtime and size the
+/// summary was read at, so a log that grew, shrank or was rewritten past its
+/// mtime is read again. One process holds the whole store, and the list is
+/// requested at every turn end, so the cache outlives single calls.
+static SUMMARY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSummary>>> = OnceLock::new();
 
 /// Every readable session under `root`, sorted by `updatedAt` descending
 /// (ties: session id ascending). `cwd_filter`, when given, keeps only the
 /// sessions whose header `cwd` equals it exactly. Unreadable logs, logs
 /// without a header, and logs without a title-eligible user message are
-/// skipped, never fatal.
+/// skipped, never fatal. Unchanged logs come from the in-memory cache.
 pub fn list_sessions(root: &Path, cwd_filter: Option<&str>) -> Vec<SessionEntry> {
     let mut logs = Vec::new();
     collect_logs(root, &mut logs);
     logs.sort();
+    let cache = SUMMARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    // A poisoned lock only means another thread panicked mid-read; the cache
+    // is a speed aid, so the stale entries are taken as they are.
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     let mut entries = Vec::new();
     for path in logs {
-        let Some((session_id, created_at, cwd)) = read_header(&path) else {
+        let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
-        if let Some(filter) = cwd_filter && cwd != filter {
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let size = meta.len();
+        let summary = match cache.get(&path) {
+            Some(cached) if cached.mtime == mtime && cached.size == size => cached.summary.clone(),
+            _ => {
+                let fresh = build_summary(&path);
+                cache.insert(
+                    path.clone(),
+                    CachedSummary {
+                        mtime,
+                        size,
+                        summary: fresh.clone(),
+                    },
+                );
+                fresh
+            }
+        };
+        let Some(summary) = summary else {
+            continue;
+        };
+        if let Some(filter) = cwd_filter && summary.cwd != filter {
             continue;
         }
-        let Some(title) = read_title(&path) else {
-            continue;
-        };
-        let updated_at = std::fs::metadata(&path)
+        let updated_at = mtime
+            .duration_since(UNIX_EPOCH)
             .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|age| age.as_millis() as u64)
             .unwrap_or(0);
         entries.push(SessionEntry {
-            session_id,
-            title,
-            cwd,
-            created_at,
+            session_id: summary.session_id,
+            title: summary.title,
+            cwd: summary.cwd,
+            created_at: summary.created_at,
             updated_at,
+            label: summary.label,
+            last_end: summary.last_end,
+            worked_ms: summary.worked_ms,
+            turns: summary.turns,
+            files_changed: summary.changes.as_ref().map(|c| c.files_changed),
+            added: summary.changes.as_ref().map(|c| c.added),
+            removed: summary.changes.as_ref().map(|c| c.removed),
         });
     }
     entries.sort_by(|a, b| {
@@ -109,6 +229,371 @@ pub fn list_sessions(root: &Path, cwd_filter: Option<&str>) -> Vec<SessionEntry>
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
     entries
+}
+
+/// One pass over one log for the list: the header, the title-eligible prompts
+/// in log order, the turn figures and the change reports. `None` when the log
+/// does not list (no header, or no title-eligible user message).
+fn build_summary(path: &Path) -> Option<SessionSummary> {
+    let (session_id, created_at, cwd) = read_header(path)?;
+    let scan = scan_log(path)?;
+    let title = title_from_text(&scan.prompts[0])?;
+    let label = session_label(&scan.prompts, &title);
+    Some(SessionSummary {
+        session_id,
+        created_at,
+        cwd,
+        title,
+        label,
+        last_end: scan.last_end,
+        worked_ms: scan.worked_ms,
+        turns: scan.turns,
+        changes: change_stats(path),
+    })
+}
+
+/// What one pass over a log's event lines collects: the title-eligible
+/// prompts in log order, the turn figures and the last end's kind.
+struct LogScan {
+    prompts: Vec<String>,
+    turns: u64,
+    worked_ms: u64,
+    last_end: String,
+}
+
+/// The event lines the list needs, as the compact `"type":"..."` the writer's
+/// `to_line` produces. A line without one of them is skipped unparsed: the
+/// store adds up to tens of megabytes and the list is requested at every turn
+/// end. A false positive (a text block carrying the substring) only costs one
+/// parse; the parsed type decides.
+fn scan_log(path: &Path) -> Option<LogScan> {
+    let file = File::open(path).ok()?;
+    let mut prompts = Vec::new();
+    // The open turn's start time, by turn number, for `workedMs`.
+    let mut starts: HashMap<u64, u64> = HashMap::new();
+    let mut turns = 0u64;
+    let mut worked_ms = 0u64;
+    let mut open = false;
+    let mut last_end: Option<String> = None;
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { break };
+        if !line.contains("\"type\":\"user/message\"")
+            && !line.contains("\"type\":\"turn/start\"")
+            && !line.contains("\"type\":\"turn/end\"")
+        {
+            continue;
+        }
+        let Ok(Record::Event(event)) = parse_line(&line) else {
+            continue;
+        };
+        match &event.data {
+            EventData::UserMessage(data) => {
+                // The title rule for `source.kind` (the module docs): `user`
+                // or missing counts, producer kinds do not.
+                match data.source.get("kind").and_then(Value::as_str) {
+                    Some("user") | None => {}
+                    Some(_) => continue,
+                }
+                let text = block_text(&data.content);
+                if !text.trim().is_empty() {
+                    prompts.push(text);
+                }
+            }
+            EventData::TurnStart(data) => {
+                turns += 1;
+                starts.insert(data.turn, event.time);
+                open = true;
+            }
+            EventData::TurnEnd(data) => {
+                open = false;
+                last_end = Some(data.reason.kind.clone());
+                if let Some(start) = starts.get(&data.turn) {
+                    worked_ms = worked_ms.saturating_add(event.time.saturating_sub(*start));
+                }
+            }
+            _ => {}
+        }
+    }
+    if prompts.is_empty() {
+        return None;
+    }
+    let last_end = if open {
+        "open".to_string()
+    } else {
+        last_end.unwrap_or_else(|| "open".to_string())
+    };
+    Some(LogScan {
+        prompts,
+        turns,
+        worked_ms,
+        last_end,
+    })
+}
+
+/// The change figures of one log's session directory: `changes/turn-N.json`
+/// beside the log (the same reports `read_turn_changes` serves). `added` and
+/// `removed` are the line sums over the turns — the payload's top-level
+/// totals when they are there, the file sums otherwise — and `files_changed`
+/// counts the distinct paths over all reports. `None` when the session has no
+/// readable reports: the entry leaves the three fields out.
+fn change_stats(log_path: &Path) -> Option<ChangeStats> {
+    let session_dir = log_path.parent()?;
+    let entries = std::fs::read_dir(session_dir.join("changes")).ok()?;
+    let mut paths: HashSet<String> = HashSet::new();
+    let mut added = 0u64;
+    let mut removed = 0u64;
+    let mut saw_report = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Only `turn-N.json` files; anything else in the directory is left
+        // alone, as in `read_turn_changes`.
+        let is_report = name
+            .strip_prefix("turn-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .is_some();
+        if !is_report {
+            continue;
+        }
+        let Ok(data) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&data) else {
+            continue;
+        };
+        saw_report = true;
+        let mut report_added = 0u64;
+        let mut report_removed = 0u64;
+        if let Some(Value::Array(files)) = value.get("files") {
+            for file in files {
+                report_added = report_added.saturating_add(
+                    file.get("added").and_then(Value::as_u64).unwrap_or(0),
+                );
+                report_removed = report_removed.saturating_add(
+                    file.get("removed").and_then(Value::as_u64).unwrap_or(0),
+                );
+                if let Some(path) = file.get("path").and_then(Value::as_str) {
+                    paths.insert(path.to_string());
+                }
+            }
+        }
+        added = added.saturating_add(
+            value
+                .get("added")
+                .and_then(Value::as_u64)
+                .unwrap_or(report_added),
+        );
+        removed = removed.saturating_add(
+            value
+                .get("removed")
+                .and_then(Value::as_u64)
+                .unwrap_or(report_removed),
+        );
+    }
+    if !saw_report {
+        return None;
+    }
+    Some(ChangeStats {
+        files_changed: paths.len() as u64,
+        added,
+        removed,
+    })
+}
+
+/// The session label (the sidebar rows task): from the full text of the
+/// user-typed prompts, newest first, then older; each prompt is tried against
+/// the two rules in order and the first match wins —
+///
+/// 1. the last quoted name after the word "commit" (`Commit as "X"`,
+///    conventionally the task's last line), ignoring names that start with
+///    "STEP"; of a prompt's lines, the last valid name wins;
+/// 2. the text after "GOAL:" up to the end of its line.
+///
+/// When no prompt carries either, the first sentence of the FIRST
+/// non-boilerplate prompt (oldest first, [`TITLE_SKIP_PREFIXES`] skipped).
+/// The last fallback is the session's title. The result is one line of at
+/// most [`LABEL_MAX_CHARS`] characters, cut at a word.
+fn session_label(prompts: &[String], title: &str) -> String {
+    for prompt in prompts.iter().rev() {
+        // Rule 1: a commit name — the last valid one in the prompt.
+        if let Some(name) = commit_name(prompt) {
+            return truncate_words(&name, LABEL_MAX_CHARS);
+        }
+        // Rule 2: the GOAL line.
+        if let Some(goal) = goal_text(prompt) {
+            return truncate_words(&goal, LABEL_MAX_CHARS);
+        }
+    }
+    // The boilerplate fallback: the first sentence of the first prompt that
+    // has one, oldest first.
+    if let Some(prompt) = prompts.iter().find_map(|prompt| first_useful_sentence(prompt)) {
+        return truncate_words(&prompt, LABEL_MAX_CHARS);
+    }
+    title.to_string()
+}
+
+/// The last quoted name after the word "commit" in one prompt, across all
+/// its lines: the commit instruction is the task's last line, so of the
+/// names the prompt carries, the last valid one wins.
+fn commit_name(prompt: &str) -> Option<String> {
+    let mut best: Option<String> = None;
+    for line in prompt.lines() {
+        if let Some(name) = commit_name_on_line(line) {
+            best = Some(name);
+        }
+    }
+    best
+}
+
+/// The last quoted name after the word "commit" on one line, or `None`. The
+/// word matches case-insensitively at a word boundary ("Commit as", "commit
+/// as", never "committed" nor a quoted mention like `"commit"`); the name is
+/// the text between a pair of `"` or `'` quotes that follows it. Names that
+/// start with "STEP" (a task's step line, not a commit) are ignored; of the
+/// names the line carries, the last wins.
+fn commit_name_on_line(line: &str) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let word = ['c', 'o', 'm', 'm', 'i', 't'];
+    let mut best: Option<String> = None;
+    let mut index = 0;
+    while index + word.len() <= chars.len() {
+        let start = index;
+        let matches = chars[start..start + word.len()]
+            .iter()
+            .zip(word.iter())
+            .all(|(got, want)| got.to_ascii_lowercase() == *want);
+        index += 1;
+        if !matches {
+            continue;
+        }
+        // Word boundaries on both sides: a hyphen or a start of line counts.
+        let before_ok = start == 0 || !is_word_char(chars[start - 1]);
+        let after = start + word.len();
+        let after_ok = after == chars.len() || !is_word_char(chars[after]);
+        if !before_ok || !after_ok {
+            continue;
+        }
+        // A quoted mention ("commit") is the word being discussed, not an
+        // instruction: it never carries a name.
+        if start > 0 && (chars[start - 1] == '"' || chars[start - 1] == '\'') {
+            continue;
+        }
+        // The first quote after the word, then its closing pair.
+        let mut cursor = after;
+        while cursor < chars.len() && chars[cursor] != '"' && chars[cursor] != '\'' {
+            cursor += 1;
+        }
+        if cursor == chars.len() {
+            continue;
+        }
+        let quote = chars[cursor];
+        let name_start = cursor + 1;
+        let Some(close) = chars[name_start..].iter().position(|c| *c == quote) else {
+            continue;
+        };
+        let name: String = chars[name_start..name_start + close].iter().collect();
+        let name = name.trim();
+        if name.is_empty() || name.starts_with("STEP") {
+            continue;
+        }
+        best = Some(name.to_string());
+    }
+    best
+}
+
+/// True for the characters a word is made of (for the "commit" boundary).
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The text after the first "GOAL:" up to the end of its line, trimmed, or
+/// `None` when there is no GOAL or its line is blank.
+fn goal_text(text: &str) -> Option<String> {
+    let index = text.find("GOAL:")?;
+    let rest = &text[index + "GOAL:".len()..];
+    let line = rest.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.to_string())
+    }
+}
+
+/// The first sentence of `text` that is not boilerplate, or `None`. A
+/// sentence that opens with "GOAL:" is skipped too: the GOAL rule already
+/// served (or passed on) it, so only an empty GOAL line reaches here, and
+/// the bare marker is no label.
+fn first_useful_sentence(text: &str) -> Option<String> {
+    for sentence in split_sentences(text) {
+        let trimmed = sentence.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("GOAL:")
+            || TITLE_SKIP_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+        {
+            continue;
+        }
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+/// Split `text` into sentences. A sentence ends at a newline or at `.`, `!`
+/// or `?` followed by a boundary (end, space, newline or tab), so tokens like
+/// `dsh-rs` or `1.5` stay whole.
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        current.push(c);
+        let ends = c == '\n' || matches!(c, '.' | '!' | '?');
+        if !ends {
+            continue;
+        }
+        if matches!(c, '.' | '!' | '?')
+            && !matches!(chars.peek(), None | Some(' ') | Some('\n') | Some('\t'))
+        {
+            continue;
+        }
+        let trimmed = current.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+        current.clear();
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+/// Cut `s` to at most `max` characters on a word boundary. If the first word
+/// alone is longer than `max`, it is hard-cut. No ellipsis is added; the row
+/// clips with CSS.
+fn truncate_words(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for word in s.split_whitespace() {
+        let needed = if out.is_empty() {
+            word.chars().count()
+        } else {
+            out.chars().count() + 1 + word.chars().count()
+        };
+        if needed > max {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.is_empty() {
+        return s.chars().take(max).collect();
+    }
+    out
 }
 
 /// The log of one session id, or an error naming the id and the root. The
@@ -651,42 +1136,14 @@ fn block_text(content: &Value) -> String {
     }
 }
 
-/// The first non-blank line of a title-eligible user message, trimmed and
-/// cut at [`TITLE_MAX_CHARS`]. `None` when the message is blank.
-fn title_of(content: &Value) -> Option<String> {
-    let text = block_text(content);
+/// The title of one prompt's full text: the first non-blank line, trimmed
+/// and cut at [`TITLE_MAX_CHARS`]. `None` when the text has no line.
+fn title_from_text(text: &str) -> Option<String> {
     let first_line = text
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())?;
     Some(first_line.chars().take(TITLE_MAX_CHARS).collect())
-}
-
-/// The title of one log: the first `user/message` whose `source.kind` is
-/// `"user"` or missing (the module docs state the rule), blank messages
-/// skipped. `None` when the log has none: the session does not list.
-fn read_title(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { return None };
-        let Ok(Record::Event(event)) = parse_line(&line) else {
-            continue;
-        };
-        if event.ty != "user/message" {
-            continue;
-        }
-        let EventData::UserMessage(data) = &event.data else {
-            continue;
-        };
-        match data.source.get("kind").and_then(Value::as_str) {
-            Some("user") | None => {}
-            Some(_) => continue,
-        }
-        if let Some(title) = title_of(&data.content) {
-            return Some(title);
-        }
-    }
-    None
 }
 
 /// The session header of one log: id, `createdAt` and `cwd`. `None` when
