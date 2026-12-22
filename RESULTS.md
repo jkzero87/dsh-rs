@@ -3164,3 +3164,27 @@ divergence: in 395e7a74 the real summaries failed (the simulation assumes they s
 **Tool location.** replay.py and the snapshot live under scratch/compaction/ (gitignored, not
 committed). Reproduce with: `python3 scratch/compaction/replay.py --sim
 scratch/compaction/logs-snapshot`.
+
+## Background commands: run_in_background and job_output (2026-12-21)
+
+**What.** The bash tool description offers `run_in_background` and the job tools, but the engine
+answered `run_in_background is not available in dsh-rs yet` and there was no `job_output`: the
+model was offered a tool that fails. dsh's background commands are now in, like for like. `bash`
+with `run_in_background` starts the command as a session job and answers dsh's `started background
+job <id>`; `job_output`, `job_kill` and `job_list` (tool-jobs) read, stop and list the session's
+jobs, byte for byte. A foreground `bash` past its timeout is promoted to a job with dsh's
+`[still running after <ms>ms; moved to background job <id>]`. Jobs belong to the session and are
+killed when the session's owner goes (`signal: SIGTERM; owner disposed`); output is capped as in
+dsh (64 KB kept in memory, spill to files). The window shows a background job's row with its exit
+code when it ends, and a `N jobs running` footer line while any job runs.
+
+**Gate.** The job tools join `tools.json` only with `background_jobs` on (the `web.txt` pattern),
+so the recorded asset stays byte-identical when it is off.
+
+**Checks.** `cargo test --release -p dsh-agent -p dsh-exec`: 198 passed, 0 failed, 16 ignored (the
+live background tests need systemd-run and bwrap, unavailable this session). App tests: 88 passed.
+Clippy exits 0 in both workspaces (app clean; the main workspace keeps a few style warnings). Both
+release builds done. The live end-to-end check could not run in this session: the session's bash
+backend still answers `run_in_background is not available in dsh-rs yet` (it predates this change)
+and the exec sandbox is down (bwrap has no user namespaces; systemd-run times out). Juan has to
+check the window.

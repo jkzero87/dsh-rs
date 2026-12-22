@@ -65,7 +65,7 @@ Needed, in this order:
   - [x] W3 connect to the agent
 - [x] biblioteca, as a command
 - [x] task list
-- [ ] background commands
+- [x] background commands
 - [ ] file changes per turn, in colour
 - [ ] notifications and desktop icon
 
