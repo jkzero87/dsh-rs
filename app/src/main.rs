@@ -1264,21 +1264,22 @@ impl ChatView {
         }
     }
 
-    /// The decision and the send (the "notifications and desktop icon"
-    /// task): [`notify::decide`] is the pure part — event + window active
-    /// -> notification or none; this supplies the window's active state
-    /// and logs a failed spawn (one line), so the window never blocks.
+    /// The decision, the send and the log (the "notifications GNOME
+    /// keeps" task): [`notify::notify_event`] is the whole path — event +
+    /// window active -> notification, send, and one line per event in
+    /// serve.log (time, event kind, window active, sent or not,
+    /// notify-send's exit code and stderr). An active state that cannot
+    /// be read is `Unknown`: the window is treated as not active and the
+    /// log says "unknown".
     fn notify(&mut self, event: NotifyEvent, cx: &mut Context<Self>) {
-        let window_active = cx
-            .update_window(self.window_handle, |_, window, _| {
-                window.is_window_active()
-            })
-            .unwrap_or(false);
-        if let Some(notification) = notify::decide(&event, window_active) {
-            if let Err(e) = notify::send(&notification) {
-                notify::log_send_failure(&notification.summary, &e);
-            }
-        }
+        let active = match cx.update_window(self.window_handle, |_, window, _| {
+            window.is_window_active()
+        }) {
+            Ok(true) => notify::ActiveState::Active,
+            Ok(false) => notify::ActiveState::Inactive,
+            Err(_) => notify::ActiveState::Unknown,
+        };
+        notify::notify_event(&event, active);
     }
 
     /// The title a notification carries for a session: its sidebar row's
@@ -3351,6 +3352,10 @@ struct Args {
     /// True when `--effort` was given: the new-session effort then is the
     /// flag's value, else [`DEFAULT_NEW_SESSION_EFFORT`] (piece 10 step 6).
     effort_explicit: bool,
+    /// True for `--test-notification`: send one notification through the
+    /// app's send path, print notify-send's exit code and stderr, and
+    /// exit without opening a window.
+    test_notification: bool,
 }
 
 fn parse_args() -> Args {
@@ -3360,6 +3365,7 @@ fn parse_args() -> Args {
     let mut server = None;
     let mut effort = "low".to_string();
     let mut effort_explicit = false;
+    let mut test_notification = false;
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
         match arg.as_str() {
@@ -3379,6 +3385,7 @@ fn parse_args() -> Args {
                     effort_explicit = true;
                 }
             }
+            "--test-notification" => test_notification = true,
             other => eprintln!("dsh-app: ignoring unknown argument {other}"),
         }
     }
@@ -3387,6 +3394,41 @@ fn parse_args() -> Args {
         server,
         effort,
         effort_explicit,
+        test_notification,
+    }
+}
+
+/// `--test-notification`: send one notification through the same send
+/// path the app uses ([`notify::send_blocking`] builds the same command
+/// [`notify::notify_event`] builds) and exit without opening a window:
+/// print notify-send's exit code and stderr. The process exit code is
+/// notify-send's, or 1 when it could not be sent.
+fn send_test_notification() -> i32 {
+    let notification = notify::Notification {
+        summary: "Done".to_string(),
+        body: Some("dsh-app test notification".to_string()),
+        done: true,
+    };
+    match notify::send_blocking(&notification) {
+        Ok(report) => {
+            println!(
+                "notify-send exit: {}",
+                report
+                    .exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            );
+            let stderr = report.stderr.trim();
+            println!(
+                "stderr: {}",
+                if stderr.is_empty() { "-" } else { stderr }
+            );
+            report.exit_code.unwrap_or(1)
+        }
+        Err(e) => {
+            eprintln!("dsh-app: cannot send: {e}");
+            1
+        }
     }
 }
 
@@ -3465,6 +3507,11 @@ impl AssetSource for AppAssets {
 
 fn main() {
     let args = parse_args();
+    // --test-notification: one notification through the app's send path,
+    // its exit code and stderr printed, no window (the GNOME diagnosis).
+    if args.test_notification {
+        std::process::exit(send_test_notification());
+    }
     let server_path = resolve_server(args.server);
     let opts = ClientOpts {
         cwd: args.cwd.clone(),

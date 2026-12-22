@@ -4,10 +4,20 @@
 //! The decision is pure: [`decide`] takes what happened and whether the
 //! window was active, and returns the notification to send or `None`. The
 //! call sites (main.rs) only supply the event and the window's active
-//! state. Sending never blocks the window: [`send`] spawns `notify-send`
-//! directly — no shell — and never waits on it; a missing binary or a
-//! failed spawn is one line in the app's log ([`log_send_failure`]) and
-//! the run goes on.
+//! state. [`notify_event`] is the whole path: decide, send or skip, and
+//! one line per event in `~/.local/state/dsh-app/serve.log` — time, event
+//! kind, window active yes/no/unknown, sent or not, and notify-send's
+//! exit code and stderr (never titles, commands or text). Sending never
+//! blocks the window: the command is spawned — no shell — and only a side
+//! thread waits on it; a missing binary or a failed spawn is one log line
+//! and the run goes on.
+//!
+//! The GNOME fact behind the app name (tested on this GNOME 50 desktop
+//! with four notifications): every one linked to the installed app — app
+//! name `dsh-rs` or the `desktop-entry=dsh-rs` hint — does not stay in
+//! the notification list; the one with app name `RS window` and no hint
+//! does. Hence [`APP_NAME`] and the never-send-a-hint rule in
+//! [`build_command`].
 //!
 //! Text rule: a notification carries only the session title, the elapsed
 //! time, the cause kind and the approved command — never reasoning, never
@@ -20,8 +30,13 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-/// The app name notifications carry (`notify-send --app-name`).
-pub const APP_NAME: &str = "dsh-rs";
+/// The app name notifications carry (`notify-send --app-name`), and why it
+/// is not `dsh-rs`: tested on this GNOME 50 desktop with four
+/// notifications, every one linked to the installed app — app name
+/// `dsh-rs` or the `desktop-entry=dsh-rs` hint — does not stay in the
+/// notification list, while the one named `RS window` with no hint does.
+/// So the app never sends a desktop-entry hint either ([`build_command`]).
+pub const APP_NAME: &str = "RS window";
 
 /// The command cap of an approval notification, in characters (the task).
 pub const MAX_COMMAND_CHARS: usize = 100;
@@ -52,11 +67,56 @@ pub enum NotifyEvent {
     ApprovalNeeded { command: String },
 }
 
-/// One notification to send: a summary and an optional body.
+/// One notification to send: a summary, an optional body, and whether it
+/// joins the "Done" replace chain (see [`replace_id_for`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
     pub summary: String,
     pub body: Option<String>,
+    /// True for the "Done" notifications: a new "Done" replaces the
+    /// previous one instead of stacking (`--replace-id`). Every other
+    /// notification keeps its own id and is never replaced by a "Done".
+    pub done: bool,
+}
+
+/// Whether the window was active when the event arrived. An unreadable
+/// state (the window handle gone) is [`ActiveState::Unknown`]: the window
+/// is then treated as NOT active — the user may not be looking — while
+/// the log line says "unknown".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveState {
+    Active,
+    Inactive,
+    Unknown,
+}
+
+impl ActiveState {
+    /// The state `decide` goes by: unknown counts as not active.
+    pub fn is_active(self) -> bool {
+        self == ActiveState::Active
+    }
+
+    /// The word the log line carries.
+    pub fn label(self) -> &'static str {
+        match self {
+            ActiveState::Active => "yes",
+            ActiveState::Inactive => "no",
+            ActiveState::Unknown => "unknown",
+        }
+    }
+}
+
+/// The event kind the log line names — the same words [`decide`] knows.
+pub fn event_kind(event: &NotifyEvent) -> &'static str {
+    match event {
+        NotifyEvent::TurnFinished { .. } => "done",
+        NotifyEvent::TurnEndedByLimit => "limit",
+        NotifyEvent::TurnEndedByError => "error",
+        NotifyEvent::TurnStopped => "stopped",
+        NotifyEvent::AutoContinue => "auto-continue",
+        NotifyEvent::EngineDied => "engine-died",
+        NotifyEvent::ApprovalNeeded { .. } => "approval",
+    }
 }
 
 /// The decision (pure): event + window active -> notification or none.
@@ -80,19 +140,23 @@ pub fn decide(event: &NotifyEvent, window_active: bool) -> Option<Notification> 
             Some(Notification {
                 summary: "Done".to_string(),
                 body: Some(body),
+                done: true,
             })
         }
         NotifyEvent::TurnEndedByLimit => Some(Notification {
             summary: "dsh-rs: turn ended at the limit".to_string(),
             body: None,
+            done: false,
         }),
         NotifyEvent::TurnEndedByError => Some(Notification {
             summary: "dsh-rs: turn ended with an error".to_string(),
             body: None,
+            done: false,
         }),
         NotifyEvent::EngineDied => Some(Notification {
             summary: "dsh-rs: the engine died".to_string(),
             body: None,
+            done: false,
         }),
         NotifyEvent::ApprovalNeeded { command } => {
             let command = clamp_chars(command, MAX_COMMAND_CHARS);
@@ -103,6 +167,7 @@ pub fn decide(event: &NotifyEvent, window_active: bool) -> Option<Notification> 
                 } else {
                     Some(command)
                 },
+                done: false,
             })
         }
         // A user stop and an automatic continue are never notified.
@@ -212,30 +277,247 @@ pub fn format_elapsed(elapsed: Duration) -> String {
     }
 }
 
-/// Send one notification without a shell and without blocking: `notify-send`
-/// is spawned and its exit is never waited on. `Err` when the binary is
-/// missing or the spawn fails; the caller logs one line and goes on.
-pub fn send(notification: &Notification) -> Result<(), String> {
+/// The notify-send command for one notification — exact arguments, no
+/// shell: `--app-name` [`APP_NAME`], `--icon` only when the installed icon
+/// file exists, `--print-id` always (every send carries its own id),
+/// `--replace-id` only when a previous "Done" is to be replaced, then the
+/// summary and the body. Never a `--hint`: the desktop-entry hint is what
+/// links a notification to the installed app, and GNOME 50 does not keep
+/// those in the notification list (see [`APP_NAME`]).
+pub fn build_command(
+    notification: &Notification,
+    icon: Option<&std::path::Path>,
+    replace_id: Option<u32>,
+) -> Command {
     let mut cmd = Command::new("notify-send");
     cmd.arg("--app-name").arg(APP_NAME);
+    if let Some(icon) = icon {
+        cmd.arg("--icon").arg(icon);
+    }
+    cmd.arg("--print-id");
+    if let Some(id) = replace_id {
+        cmd.arg("--replace-id").arg(id.to_string());
+    }
     cmd.arg(&notification.summary);
     if let Some(body) = &notification.body {
         cmd.arg(body);
     }
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    // Reap on a side thread: the window never waits on the daemon, and the
-    // child is still waited on, so no zombie lingers in the process table.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    cmd
+}
+
+/// The replace-id for one send: only a "Done" replaces — the previous
+/// "Done" — so a permission request keeps its own id (from `--print-id`)
+/// and no "Done" ever replaces it. None until the first "Done" has an id.
+pub fn replace_id_for(notification: &Notification, last_done: Option<u32>) -> Option<u32> {
+    if notification.done {
+        last_done
+    } else {
+        None
+    }
+}
+
+/// The absolute path of the installed desktop icon —
+/// `~/.local/share/icons/hicolor/scalable/apps/dsh-rs.svg`, written by
+/// tools/install_desktop.sh — when the file exists; None otherwise, and
+/// then the notification carries no icon.
+pub fn installed_icon(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path = home.join(".local/share/icons/hicolor/scalable/apps/dsh-rs.svg");
+    path.is_file().then_some(path)
+}
+
+fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// The id of the last "Done" notification sent, so the next "Done"
+/// replaces it instead of stacking. Only "Done" notifications join the
+/// chain; a side thread sets it after the send, so a second "Done" that
+/// races the first one's reply simply has no id to replace yet.
+static LAST_DONE_ID: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+fn last_done_id() -> Option<u32> {
+    *LAST_DONE_ID
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn set_last_done_id(id: u32) {
+    *LAST_DONE_ID.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id);
+}
+
+/// What one notify-send run reported: the exit code (None when the child
+/// could not be waited on), its stderr, and the notification id
+/// `--print-id` gave (None when there was none to read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendReport {
+    pub exit_code: Option<i32>,
+    pub stderr: String,
+    pub id: Option<u32>,
+}
+
+/// The id `--print-id` wrote to stdout: the first token, a u32. None when
+/// there is nothing to read (notify-send failed before posting anything).
+pub fn parse_print_id(stdout: &[u8]) -> Option<u32> {
+    std::str::from_utf8(stdout)
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn wait_report(child: std::process::Child) -> SendReport {
+    match child.wait_with_output() {
+        Ok(out) => SendReport {
+            exit_code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            id: parse_print_id(&out.stdout),
+        },
+        Err(_) => SendReport {
+            exit_code: None,
+            stderr: String::new(),
+            id: None,
+        },
+    }
+}
+
+/// One notification event end to end: decide, send or skip, and one log
+/// line in serve.log. The window thread builds the command and spawns it;
+/// the wait, the id capture and the log line of a spawned send happen on
+/// the side thread, so the window never blocks on the daemon. An event
+/// that decides to nothing (window active, or silent by design) is logged
+/// and stops here.
+pub fn notify_event(event: &NotifyEvent, active: ActiveState) {
+    let kind = event_kind(event);
+    let Some(notification) = decide(event, active.is_active()) else {
+        append_log(&format_log_line(now_secs(), kind, active, false, None, None));
+        return;
+    };
+    let done = notification.done;
+    let icon = home_dir().and_then(|home| installed_icon(&home));
+    let replace_id = replace_id_for(&notification, last_done_id());
+    match build_command(&notification, icon.as_deref(), replace_id).spawn() {
+        Ok(child) => {
+            std::thread::spawn(move || {
+                let report = wait_report(child);
+                if done {
+                    if let Some(id) = report.id {
+                        set_last_done_id(id);
+                    }
+                }
+                append_log(&format_log_line(
+                    now_secs(),
+                    kind,
+                    active,
+                    true,
+                    report.exit_code,
+                    Some(&report.stderr),
+                ));
+            });
+        }
+        Err(e) => {
+            append_log(&format_log_line(
+                now_secs(),
+                kind,
+                active,
+                false,
+                None,
+                Some(&e.to_string()),
+            ));
+        }
+    }
+}
+
+/// Send one notification and wait for notify-send, returning its report —
+/// the `--test-notification` path: the same command [`notify_event`]
+/// builds, waited on here instead of on a side thread. The "Done" chain is
+/// updated as in the app, so the test notification replaces the previous
+/// "Done" like any other.
+pub fn send_blocking(notification: &Notification) -> Result<SendReport, String> {
+    let icon = home_dir().and_then(|home| installed_icon(&home));
+    let replace_id = replace_id_for(notification, last_done_id());
+    let child = build_command(notification, icon.as_deref(), replace_id)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let report = wait_report(child);
+    if notification.done {
+        if let Some(id) = report.id {
+            set_last_done_id(id);
+        }
+    }
+    Ok(report)
+}
+
+/// The UTC time as `YYYY-MM-DDTHH:MM:SSZ` from seconds since the epoch
+/// (no calendar crate: the days-since-epoch arithmetic is Hinnant's).
+pub fn format_utc(unix_secs: u64) -> String {
+    let secs = unix_secs as i64;
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (y + i64::from(m <= 2), m, d)
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// One log line per notification event: time, event kind, window active
+/// yes/no/unknown, sent or not, notify-send's exit code and stderr —
+/// never titles, commands or notification text. `exit` and `stderr` are
+/// None when notify-send never ran; a failed spawn puts its error in
+/// `stderr`.
+pub fn format_log_line(
+    unix_secs: u64,
+    kind: &str,
+    active: ActiveState,
+    sent: bool,
+    exit: Option<i32>,
+    stderr: Option<&str>,
+) -> String {
+    let exit = exit
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let stderr = match stderr.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => "-".to_string(),
+    };
+    format!(
+        "{} notify event={kind} window_active={} sent={} exit={exit} stderr={stderr}",
+        format_utc(unix_secs),
+        active.label(),
+        if sent { "yes" } else { "no" },
+    )
 }
 
 /// One line to the app's log — the same file the server's stderr rides,
-/// `~/.local/state/dsh-app/serve.log` (client.rs `open_log`): what failed
-/// to send, then the run goes on. A log that cannot be opened is skipped:
-/// a missing notification daemon must never stall the window.
-pub fn log_send_failure(summary: &str, error: &str) {
+/// `~/.local/state/dsh-app/serve.log` (client.rs `open_log`). A log that
+/// cannot be opened is skipped: a missing notification daemon must never
+/// stall the window.
+fn append_log(line: &str) {
     let Some(home) = std::env::var_os("HOME") else {
         return;
     };
@@ -251,7 +533,7 @@ pub fn log_send_failure(summary: &str, error: &str) {
         return;
     };
     use std::io::Write;
-    let _ = writeln!(file, "notify-send failed for {summary:?}: {error}");
+    let _ = writeln!(file, "{line}");
 }
 #[cfg(test)]
 mod tests {
@@ -287,7 +569,8 @@ mod tests {
     }
 
     /// The same events with the window NOT active: the four real events
-    /// notify, with their texts; the two silent ones stay silent.
+    /// notify, with their texts; the two silent ones stay silent. Only the
+    /// "Done" joins the replace chain.
     #[test]
     fn window_inactive_notifies_the_real_events() {
         assert_eq!(
@@ -295,6 +578,7 @@ mod tests {
             Some(Notification {
                 summary: "Done".to_string(),
                 body: Some("fix the parser · 1m 15s".to_string()),
+                done: true,
             })
         );
         assert_eq!(
@@ -302,6 +586,7 @@ mod tests {
             Some(Notification {
                 summary: "dsh-rs: turn ended at the limit".to_string(),
                 body: None,
+                done: false,
             })
         );
         assert_eq!(
@@ -309,6 +594,7 @@ mod tests {
             Some(Notification {
                 summary: "dsh-rs: turn ended with an error".to_string(),
                 body: None,
+                done: false,
             })
         );
         assert_eq!(
@@ -316,6 +602,7 @@ mod tests {
             Some(Notification {
                 summary: "dsh-rs: the engine died".to_string(),
                 body: None,
+                done: false,
             })
         );
         assert_eq!(
@@ -328,6 +615,7 @@ mod tests {
             Some(Notification {
                 summary: "Needs your permission".to_string(),
                 body: Some("cargo test".to_string()),
+                done: false,
             })
         );
     }
@@ -352,6 +640,7 @@ mod tests {
             Some(Notification {
                 summary: "Done".to_string(),
                 body: Some("dsh-rs".to_string()),
+                done: true,
             })
         );
     }
@@ -368,6 +657,7 @@ mod tests {
             Some(Notification {
                 summary: "Needs your permission".to_string(),
                 body: None,
+                done: false,
             })
         );
     }
@@ -450,5 +740,192 @@ mod tests {
         assert_eq!(format_elapsed(Duration::from_secs(45)), "45s");
         assert_eq!(format_elapsed(Duration::from_secs(75)), "1m 15s");
         assert_eq!(format_elapsed(Duration::from_secs(3661)), "1h 01m");
+    }
+
+    /// The app name is the one GNOME 50 keeps: not the installed app's
+    /// name (tested with four notifications — every one linked to
+    /// `dsh-rs.desktop`, by app name or by hint, vanishes from the list).
+    #[test]
+    fn app_name_is_the_gnome_kept_one() {
+        assert_eq!(APP_NAME, "RS window");
+    }
+
+    /// The exact arguments: app name first, the icon only when one is
+    /// given, `--print-id` always, `--replace-id` only when given, then
+    /// summary and body — and never a hint of any kind, least of all the
+    /// desktop-entry hint that links a notification to the installed app.
+    #[test]
+    fn command_carries_the_exact_arguments() {
+        let icon = std::path::Path::new(
+            "/home/x/.local/share/icons/hicolor/scalable/apps/dsh-rs.svg",
+        );
+        let done = Notification {
+            summary: "Done".to_string(),
+            body: Some("t · 1s".to_string()),
+            done: true,
+        };
+        let args: Vec<String> = build_command(&done, Some(icon), Some(42))
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--app-name",
+                "RS window",
+                "--icon",
+                "/home/x/.local/share/icons/hicolor/scalable/apps/dsh-rs.svg",
+                "--print-id",
+                "--replace-id",
+                "42",
+                "Done",
+                "t · 1s",
+            ]
+        );
+
+        // No icon, no replace-id, no body: the permission request — its
+        // own id, never replaced by a "Done".
+        let approval = Notification {
+            summary: "Needs your permission".to_string(),
+            body: None,
+            done: false,
+        };
+        let args: Vec<String> = build_command(&approval, None, None)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["--app-name", "RS window", "--print-id", "Needs your permission"]
+        );
+        assert!(
+            args.iter().all(|a| !a.contains("hint") && !a.contains("desktop")),
+            "no desktop-entry hint, ever"
+        );
+    }
+
+    /// Only a "Done" replaces: the permission request keeps its own id and
+    /// no "Done" ever replaces it; the first "Done" has nothing to replace.
+    #[test]
+    fn only_done_replaces_a_previous_done() {
+        let done = Notification {
+            summary: "Done".to_string(),
+            body: None,
+            done: true,
+        };
+        let approval = Notification {
+            summary: "Needs your permission".to_string(),
+            body: None,
+            done: false,
+        };
+        assert_eq!(replace_id_for(&done, Some(7)), Some(7));
+        assert_eq!(replace_id_for(&done, None), None);
+        assert_eq!(replace_id_for(&approval, Some(7)), None);
+    }
+
+    /// The active state: unknown counts as NOT active (the user may not
+    /// be looking) and the log line says "unknown".
+    #[test]
+    fn unknown_active_is_treated_as_not_active() {
+        assert!(ActiveState::Active.is_active());
+        assert!(!ActiveState::Inactive.is_active());
+        assert!(!ActiveState::Unknown.is_active());
+        assert_eq!(ActiveState::Active.label(), "yes");
+        assert_eq!(ActiveState::Inactive.label(), "no");
+        assert_eq!(ActiveState::Unknown.label(), "unknown");
+    }
+
+    /// Every event names itself in the log line.
+    #[test]
+    fn events_name_themselves_in_the_log() {
+        assert_eq!(event_kind(&finished()), "done");
+        assert_eq!(event_kind(&NotifyEvent::TurnEndedByLimit), "limit");
+        assert_eq!(event_kind(&NotifyEvent::TurnEndedByError), "error");
+        assert_eq!(event_kind(&NotifyEvent::TurnStopped), "stopped");
+        assert_eq!(event_kind(&NotifyEvent::AutoContinue), "auto-continue");
+        assert_eq!(event_kind(&NotifyEvent::EngineDied), "engine-died");
+        assert_eq!(
+            event_kind(&NotifyEvent::ApprovalNeeded {
+                command: String::new()
+            }),
+            "approval"
+        );
+    }
+
+    /// The log line: time, event kind, window active, sent or not, exit
+    /// code and stderr — never titles or notification text. An empty
+    /// stderr reads as `-`, and one that never ran has no exit code.
+    #[test]
+    fn log_line_records_every_decision() {
+        assert_eq!(
+            format_log_line(0, "done", ActiveState::Inactive, true, Some(0), Some("")),
+            "1970-01-01T00:00:00Z notify event=done window_active=no sent=yes exit=0 stderr=-"
+        );
+        assert_eq!(
+            format_log_line(0, "approval", ActiveState::Active, false, None, None),
+            "1970-01-01T00:00:00Z notify event=approval window_active=yes sent=no exit=- stderr=-"
+        );
+        assert_eq!(
+            format_log_line(
+                0,
+                "error",
+                ActiveState::Unknown,
+                false,
+                None,
+                Some("spawn failed: No such file or directory")
+            ),
+            "1970-01-01T00:00:00Z notify event=error window_active=unknown sent=no exit=- stderr=spawn failed: No such file or directory"
+        );
+        assert_eq!(
+            format_log_line(
+                0,
+                "done",
+                ActiveState::Inactive,
+                true,
+                Some(1),
+                Some("notification not supported\n")
+            ),
+            "1970-01-01T00:00:00Z notify event=done window_active=no sent=yes exit=1 stderr=notification not supported"
+        );
+    }
+
+    /// The UTC time reads as ISO 8601, checked against the epoch, the
+    /// day's end, and two known year boundaries (2024 is a leap year).
+    #[test]
+    fn utc_time_reads_as_iso() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc(86_399), "1970-01-01T23:59:59Z");
+        assert_eq!(format_utc(90_061), "1970-01-02T01:01:01Z");
+        assert_eq!(format_utc(1_709_164_800), "2024-02-29T00:00:00Z");
+        assert_eq!(format_utc(1_767_225_600), "2026-01-01T00:00:00Z");
+    }
+
+    /// The icon: the installed file's absolute path when it exists, else
+    /// nothing — then the notification carries no icon.
+    #[test]
+    fn icon_only_when_the_installed_file_exists() {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "dsh-notify-icon-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        assert_eq!(installed_icon(&dir), None);
+        let icon = dir.join(".local/share/icons/hicolor/scalable/apps/dsh-rs.svg");
+        std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        std::fs::write(&icon, b"<svg/>").unwrap();
+        assert_eq!(installed_icon(&dir), Some(icon.clone()));
+        assert!(icon.ends_with("dsh-rs.svg"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The id `--print-id` wrote: the first token of stdout, a u32;
+    /// nothing to read when notify-send failed before posting anything.
+    #[test]
+    fn print_id_is_the_first_token() {
+        assert_eq!(parse_print_id(b"1234\n"), Some(1234));
+        assert_eq!(parse_print_id(b"  7 \n"), Some(7));
+        assert_eq!(parse_print_id(b""), None);
+        assert_eq!(parse_print_id(b"not a number"), None);
     }
 }

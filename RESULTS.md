@@ -3369,10 +3369,29 @@ the resolved path for edit/write — clamped to 100 characters and one line. The
 user's stop and the automatic continues never notify; at most one notification
 per event (one `turn/end` per turn, one new approval card, one death). A
 notification carries no reasoning and no file contents: the approval text is
-the target, never the call's arguments. `notify-send` is spawned without a
-shell and never waited on; a missing binary or a failed spawn is one line in
-the app's log and the run goes on. Only live events notify — opening a session
-from the sidebar folds its log silently.
+the target, never the call's arguments.
+
+**What GNOME 50 keeps** (tested on this desktop, 2026-12-21, four
+notifications): every notification linked to the installed app — app name
+`dsh-rs` or the `desktop-entry=dsh-rs` hint — does not stay in the
+notification list; the one with app name `RS window` and no hint does. So the
+app sends `--app-name "RS window"` and never a desktop-entry hint, and
+`--icon` with the installed icon's absolute path
+(`~/.local/share/icons/hicolor/scalable/apps/dsh-rs.svg`) only when that file
+exists. Every send carries `--print-id`, and a "Done" carries `--replace-id`
+with the previous "Done"'s id, so a new "Done" replaces the previous one
+instead of stacking; a permission request keeps its own id and is never
+replaced by a "Done". `notify-send` is spawned without a shell and only a side
+thread waits on it, so the window never blocks; a missing binary or a failed
+spawn is one log line and the run goes on. Only live events notify — opening a
+session from the sidebar folds its log silently.
+
+**One log line per notification event** in `~/.local/state/dsh-app/serve.log`:
+time, event kind, window active yes/no/unknown, sent or not, and notify-send's
+exit code and stderr — never titles, commands or notification text. An active
+state that cannot be read is treated as not active and logged "unknown".
+`dsh-app --test-notification` sends one "Done" through the same send path,
+prints notify-send's exit code and stderr, and exits without opening a window.
 
 **Desktop icon.** `app/assets/dsh-rs.svg` is an original terminal-prompt icon
 (the app's cyan `#22E4F2` and pink `#FF2E88` on the base `#050E14`; no brand
@@ -3391,8 +3410,8 @@ now a pure function (`find_server_above`) with three unit tests. Verified on the
 real binary: `env -i` (no PATH, no DISPLAY) started the app and it spawned
 `/home/jkzero/dsh-rs/target/release/dsh-rs serve`.
 
-Checks: app tests 107 passed / 0 failed (`cargo test --release`, 13 new: 10
-decision/text-limit tests in notify.rs, 3 engine-lookup tests); `cargo clippy
---all-targets` in app exits 0 with no warnings; both release builds succeed
-(`app: cargo build --release`, root: `cargo build --release -p dsh-agent`);
-`desktop-file-validate` passes on the installed desktop file.
+Checks: app tests 116 passed / 0 failed (`cargo test --release`, 9 new this
+round in notify.rs: exact arguments and no desktop-entry hint, the replace-id
+chain, active / not-active / unknown, event kinds, the log line, the UTC time,
+the icon, the print-id); `cargo clippy --all-targets` in app exits 0 with no
+warnings; the app's release build succeeds (`app: cargo build --release`).
