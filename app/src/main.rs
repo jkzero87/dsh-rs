@@ -33,6 +33,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 mod client;
+mod last_folder;
 mod notify;
 mod state;
 mod theme;
@@ -102,39 +103,60 @@ fn expand_home_tilde(path: &str) -> String {
     path.to_string()
 }
 
-/// The 2026-12-21 audit: two tasks that said "Repo: ~/biblioteca" were sent
-/// from a session whose folder was ~/dsh-rs. When the text to send contains
-/// "Repo: <path>" and that path (with ~ expanded) is neither the session
-/// folder nor inside it, the first Send does not send: this returns the muted
-/// line shown above the composer. A second Send with the same text goes
-/// through (the caller compares with the line it stored), and editing the
-/// text clears it.
+/// The 2026-12-21 audit, fixed in the 2026-12-22 audit: when the text to
+/// send contains "Repo: <path>", the path ends at the first comma,
+/// whitespace or line end — a path in quotes or backticks may hold spaces
+/// and ends at its closing character — and a trailing period is not part of
+/// it. When that path (with ~ expanded) is neither the session folder nor
+/// contains it, the first Send does not send: this returns the muted line
+/// shown above the composer, which names only the two paths. A second Send
+/// with the same text goes through (the caller compares with the line it
+/// stored), and editing the text clears it.
 fn repo_warning(text: &str, folder: &str) -> Option<String> {
     const MARKER: &str = "Repo: ";
     let start = text.find(MARKER)? + MARKER.len();
-    // The path is the rest of the line, trimmed.
-    let named = text[start..].lines().next().unwrap_or_default().trim();
+    let named = named_repo_path(&text[start..])?;
     if named.is_empty() {
         return None;
     }
-    let named = expand_home_tilde(named);
+    let expanded = expand_home_tilde(named);
     let folder = expand_home_tilde(folder);
-    let named_path = std::path::Path::new(&named);
+    let named_path = std::path::Path::new(&expanded);
     let folder_path = std::path::Path::new(&folder);
-    // The session folder itself and anything inside it are the session's
-    // own ground; anything else is another repo.
-    if named_path == folder_path || named_path.starts_with(folder_path) {
+    // Silent only when the session folder is the named folder or inside it:
+    // a session in $HOME naming ~/dsh-rs is a warning, not the session's own
+    // ground (the 2026-12-22 audit — the old check also went silent when the
+    // named folder was inside the session folder).
+    if named_path == folder_path || folder_path.starts_with(named_path) {
         return None;
     }
     Some(format!(
-        "This task names {} but this session's folder is {}. Press Send again to send it anyway.",
-        text[start..]
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim(),
-        folder
+        "This task names {named} but this session's folder is {folder}. Press Send again to send it anyway."
     ))
+}
+
+/// The repo path that follows the "Repo: " marker. It ends at the first
+/// comma, whitespace or line end; a path opened with a quote or backtick
+/// (`"`, `'`, `` ` ``) may hold spaces and ends at its matching closing
+/// character. An unquoted path drops a trailing period — the end of a
+/// sentence, not part of the path. `None` means nothing usable follows the
+/// marker (an unclosed quote names no path).
+fn named_repo_path(rest: &str) -> Option<&str> {
+    let rest = rest.trim_start();
+    match rest.chars().next() {
+        Some(q @ ('"' | '\'' | '`')) => {
+            // The path runs to the next occurrence of the same quote.
+            let after = &rest[1..];
+            let end = after.find(q)?;
+            Some(&rest[1..1 + end])
+        }
+        _ => {
+            let end = rest
+                .find(|c: char| c == ',' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            Some(rest[..end].trim_end_matches('.'))
+        }
+    }
 }
 
 /// How a session entered the view (piece 10 step 4b).
@@ -714,6 +736,11 @@ impl ChatView {
             .and_then(|id| self.sessions.get(id))
             .map(|chat| (chat.folder.clone(), chat.effort.clone()))
             .unwrap_or((None, self.default_effort.clone()));
+        // The 2026-12-22 audit: a new session that inherits a folder uses
+        // it, so it becomes the last folder used.
+        if let Some(folder) = folder.as_deref() {
+            last_folder::remember(folder);
+        }
         let chat = SessionChat::new(
             ChatState::new(self.cwd.clone()),
             SessionKind::Created,
@@ -758,7 +785,10 @@ impl ChatView {
                 if let Some(chat) = view.sessions.get_mut(&session_id) {
                     if chat.state.items.is_empty() {
                         chat.folder = Some(folder.clone());
-                        chat.state.set_cwd(folder);
+                        chat.state.set_cwd(folder.clone());
+                        // The 2026-12-22 audit: the folder a new session
+                        // uses is remembered for the next start.
+                        last_folder::remember(&folder);
                     }
                 }
                 cx.notify();
@@ -3649,6 +3679,9 @@ fn age_label(updated_ms: u64) -> String {
 
 struct Args {
     cwd: String,
+    /// True when `--cwd` was given: an explicit folder wins over the last
+    /// folder used in a new session (the 2026-12-22 audit).
+    cwd_explicit: bool,
     server: Option<String>,
     effort: String,
     /// True when `--effort` was given: the new-session effort then is the
@@ -3664,6 +3697,7 @@ fn parse_args() -> Args {
     let mut cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".into());
+    let mut cwd_explicit = false;
     let mut server = None;
     let mut effort = "low".to_string();
     let mut effort_explicit = false;
@@ -3674,6 +3708,7 @@ fn parse_args() -> Args {
             "--cwd" => {
                 if let Some(v) = argv.next() {
                     cwd = resolve_cwd(&v);
+                    cwd_explicit = true;
                 }
             }
             "--server" => {
@@ -3693,6 +3728,7 @@ fn parse_args() -> Args {
     }
     Args {
         cwd,
+        cwd_explicit,
         server,
         effort,
         effort_explicit,
@@ -3814,9 +3850,24 @@ fn main() {
     if args.test_notification {
         std::process::exit(send_test_notification());
     }
+    // The 2026-12-22 audit: started from the desktop icon the app opens in
+    // $HOME, because its working directory is $HOME. Without an explicit
+    // --cwd, a start in $HOME or / takes the last folder used in a new
+    // session when it still exists, else $HOME; a start in another folder
+    // (a terminal) wins, as it always did, and is remembered for the next
+    // start.
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cwd = if args.cwd_explicit {
+        args.cwd.clone()
+    } else {
+        last_folder::startup_folder(&args.cwd, &home)
+    };
+    if !last_folder::is_default_start(&cwd, &home) {
+        last_folder::remember(&cwd);
+    }
     let server_path = resolve_server(args.server);
     let opts = ClientOpts {
-        cwd: args.cwd.clone(),
+        cwd: cwd.clone(),
         provider: PROVIDER.to_string(),
         model: MODEL.to_string(),
         reasoning_effort: args.effort.clone(),
@@ -3830,7 +3881,7 @@ fn main() {
         }
     };
 
-    let folder = folder_name(&args.cwd);
+    let folder = folder_name(&cwd);
     gpui_kit::application()
         .with_assets(AppAssets)
         .run(move |cx| {
@@ -3866,7 +3917,7 @@ fn main() {
                             window,
                             cx,
                             Some(client),
-                            args.cwd.clone(),
+                            cwd.clone(),
                             Rc::new(RefCell::new(HashMap::new())),
                         );
                         // Piece 10 step 6: `--effort` sets the new-session
@@ -3893,7 +3944,92 @@ mod tests {
     // No `use super::*`: globbing the crate root trips a rustc 1.100.0
     // recursion limit while expanding `#[test]` (the bin target is fine);
     // explicit imports keep the test target building.
-    use super::find_server_above;
+    use super::{find_server_above, named_repo_path, repo_warning};
+
+    /// The 2026-12-22 audit, real case 1: "Repo: ~/dsh-rs, branch main,
+    /// HEAD x" names ~/dsh-rs — the path ends at the first comma. From a
+    /// session in ~/dsh-rs the task names its own folder: no warning. (The
+    /// old code took the whole rest of the line as the path and warned.)
+    #[test]
+    fn the_repo_path_ends_at_the_first_comma() {
+        assert_eq!(
+            repo_warning("Repo: ~/dsh-rs, branch main, HEAD bd69c3c", "~/dsh-rs"),
+            None,
+            "the right folder warned because the path ran to the line end"
+        );
+        // The same text from another folder still warns, naming only the
+        // parsed path — not the branch and HEAD suffix.
+        let warning = repo_warning(
+            "Repo: ~/dsh-rs, branch main, HEAD bd69c3c",
+            "/tmp/other-repo",
+        )
+        .expect("another folder must warn");
+        assert!(
+            warning.contains("~/dsh-rs"),
+            "the warning does not name the repo: {warning}"
+        );
+        assert!(
+            !warning.contains("branch"),
+            "the warning is not short: {warning}"
+        );
+    }
+
+    /// The 2026-12-22 audit, real case 2: a session in $HOME naming a repo
+    /// inside $HOME. The session folder is a parent of the named folder,
+    /// which is not the session's own ground: it warns. (The old check went
+    /// silent because the named path started with the session folder.)
+    #[test]
+    fn a_session_in_home_naming_a_sub_folder_repo_warns() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let warning = repo_warning("Repo: ~/dsh-rs, branch main, HEAD bd69c3c", &home)
+            .expect("a session in $HOME naming ~/dsh-rs must warn");
+        assert!(warning.contains("~/dsh-rs"), "{warning}");
+        assert!(warning.contains(home.as_str()), "{warning}");
+    }
+
+    /// The path stops at the first comma, whitespace or line end; a trailing
+    /// period is the sentence's, not the path's; quotes and backticks may
+    /// hold spaces.
+    #[test]
+    fn the_named_path_stops_at_comma_whitespace_period_and_quote() {
+        assert_eq!(named_repo_path("~/dsh-rs, branch main"), Some("~/dsh-rs"));
+        assert_eq!(named_repo_path("/tmp/repo (do work)"), Some("/tmp/repo"));
+        assert_eq!(named_repo_path("/tmp/repo\nmore"), Some("/tmp/repo"));
+        assert_eq!(
+            named_repo_path("~/dsh-rs. Do the work."),
+            Some("~/dsh-rs")
+        );
+        assert_eq!(
+            named_repo_path("\"/home/jk/my repo\", branch main"),
+            Some("/home/jk/my repo")
+        );
+        assert_eq!(
+            named_repo_path("`/home/jk/my repo`"),
+            Some("/home/jk/my repo")
+        );
+        assert_eq!(named_repo_path(" , rest"), Some(""));
+    }
+
+    /// Silence only when the session folder is the named folder or inside
+    /// it: a repo inside the session folder, and any unrelated folder, warn.
+    #[test]
+    fn silence_only_when_the_folder_is_the_named_folder_or_inside_it() {
+        // The named folder IS the session folder: silent.
+        assert_eq!(
+            repo_warning("Repo: /tmp/dsh-layout-test", "/tmp/dsh-layout-test"),
+            None
+        );
+        // The session folder is inside the named folder: silent.
+        assert_eq!(repo_warning("Repo: /tmp", "/tmp/dsh-layout-test"), None);
+        // The named folder is inside the session folder: warns.
+        assert!(repo_warning(
+            "Repo: /tmp/dsh-layout-test/sub",
+            "/tmp/dsh-layout-test"
+        )
+        .is_some());
+        // Unrelated folders: warn.
+        assert!(repo_warning("Repo: /tmp/other", "/tmp/dsh-layout-test").is_some());
+    }
 
     /// A synthetic tree: the repo root's `target/release/dsh-rs` exists,
     /// the app's own `target` carries none. Walking up from the app's

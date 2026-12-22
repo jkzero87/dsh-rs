@@ -3473,3 +3473,52 @@ tests/snapshot.rs; 2 new serve tests for the notification and the reopen path;
 parsing/state tests, four diff-colour contrast tests, two layout tests);
 `cargo clippy --all-targets` exits 0 in both workspaces with no new warnings;
 both release builds succeed.
+
+## 2026-12-22 audit — folder warning, last folder, reasoning loops
+
+Three fixes. The first two are in the app; the third was calibrated on real data
+and, per the task's escape clause, not wired.
+
+**Folder warning** (`app/src/main.rs`). The "Repo: <path>" warning now ends the
+path at the first comma, whitespace or line end — a path in quotes or backticks may
+hold spaces and ends at its closing character — and drops a trailing period. It used
+to take the whole rest of the line, so "Repo: ~/dsh-rs, branch main, HEAD x" warned
+in the right folder. The silence rule is flipped: silent only when the session folder
+is the named folder or is inside it (before, a session in $HOME passed whenever the
+named folder was a sub-folder of it). The message names only the two paths.
+
+**Last folder** (`app/src/last_folder.rs`). Started from the desktop icon the app
+opened in $HOME, because its working directory is $HOME. The last folder used in a
+new session is now remembered in `~/.local/state/dsh-app/last-folder` (atomic
+tmp+rename) and used as the default when the app starts with no explicit folder and
+its working directory is $HOME or /. A terminal start in another folder wins, as
+before; a remembered folder that no longer exists falls back to $HOME.
+
+**Reasoning loops — measured, not wired** (`crates/dsh-agent` unchanged). Replayed
+the reasoning of every assistant message under `~/.local/share/dsh-rs/sessions`
+(read only): 536 messages of at least 4000 chars, the tail of 4000 chars checked
+every 500 from char 4000 (9013 check positions); 530 went on to produce a tool call
+or an answer and 7 were cut at 16384 tokens (2 are both). Known loops: 45d7ef29
+step 372 (59903 chars) and 33b4ec04 step 549 (53021 chars).
+
+| predicate | catches 372 | catches 549 | produced steps stopped |
+|---|---|---|---|
+| spec-faithful: distinct≤0.10 ∧ mx≥30 ∧ short≥0.90 | — | char 20000 | 0 |
+| loose: short≥0.85 ∧ distinct≤0.40 ∧ n≥20 | char 33000 | char 16500 | 38 |
+| two-branch: dense ∨ (loose ∧ cps≥27) | char 31500 | char 20000 | 0 — margin 0.33 |
+
+An exhaustive sweep of 36864 single conjunctions over 8 tail features found none
+that catches both loops while stopping no produced step. The two loops are different
+phenomena. 549 is the "same few short sentences" the task describes (distinct
+0.06–0.10, one sentence 57–63 times, mean 2.1–2.3 words) and a spec-faithful
+predicate catches it with 0 false stops. 372 is a diverse medium-sentence loop
+(distinct 0.40–0.44, max repeat 11–12, mean 4.2–4.3 words) that is not "mostly the
+same few short sentences". Catching 372 needs either a loose predicate that also
+stops 38 produced steps — 33 of them recovered loops in session e7f4c1ca whose tails
+carry stronger loop signatures than either known loop (max repeat up to 71) yet went
+on to produce tool calls — or a two-branch detector whose loose branch needs
+cps≥27, a margin of 0.33 chars/sentence over the highest produced loop (26.67) while
+372's own cps dips to 26.5 in the firing region: overfit to the corpus and against
+the short-sentence spec. No reasoning-tail feature separates recovered from
+non-recovered loops, because recovery is not visible in the tail. The detector was
+therefore not wired.

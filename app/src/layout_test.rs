@@ -2342,8 +2342,9 @@ async fn a_task_naming_another_repo_warns_before_it_sends(cx: &mut TestAppContex
     assert!(running, "the second Send did not send");
     assert_eq!(draft, "", "the sent text stayed in the textarea");
 
-    // A task whose repo is inside the session folder sends without a word.
-    // Back to idle for one more Send.
+    // The 2026-12-22 audit: a repo INSIDE the session folder is another
+    // folder — the session folder is not inside it — so the warning stands.
+    // (The old code stayed silent here.) Back to idle for one more Send.
     cx.update(|app| {
         view.update(app, |v, _| {
             let id = v.active.clone().expect("the session");
@@ -2361,8 +2362,62 @@ async fn a_task_naming_another_repo_warns_before_it_sends(cx: &mut TestAppContex
             (chat.repo_warning.clone(), chat.running)
         })
     });
-    assert_eq!(stored, None, "the session's own folder warned");
-    assert!(running, "a task inside the session folder did not send");
+    assert_eq!(
+        stored.as_deref(),
+        Some(
+            format!(
+                "This task names /tmp/dsh-layout-test/sub but this session's folder is {CWD}. Press Send again to send it anyway."
+            )
+            .as_str()
+        ),
+        "a repo inside the session folder did not warn"
+    );
+    assert!(!running, "a task inside the session folder went out");
+
+    // The session folder inside the named folder stays silent and sends.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v.active.clone().expect("the session");
+            v.sessions
+                .get_mut(&id)
+                .expect("the session")
+                .running = false;
+        })
+    });
+    let parent = "Do the work.\nRepo: /tmp\n";
+    send_in_window(cx, handle, &slot, parent);
+    let (stored, running) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.active_chat().expect("the session");
+            (chat.repo_warning.clone(), chat.running)
+        })
+    });
+    assert_eq!(stored, None, "the session's own parent folder warned");
+    assert!(running, "a task in the session folder's parent did not send");
+
+    // Real case 1 of the 2026-12-22 audit: the path ends at the first
+    // comma, so "Repo: <folder>, branch main, HEAD x" from a session in
+    // <folder> names its own folder and sends without a word.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v.active.clone().expect("the session");
+            v.sessions
+                .get_mut(&id)
+                .expect("the session")
+                .running = false;
+        })
+    });
+    let own_comma =
+        format!("Do the work.\nRepo: {CWD}, branch main, HEAD bd69c3c\n");
+    send_in_window(cx, handle, &slot, &own_comma);
+    let (stored, running) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.active_chat().expect("the session");
+            (chat.repo_warning.clone(), chat.running)
+        })
+    });
+    assert_eq!(stored, None, "the comma-suffixed own folder warned");
+    assert!(running, "the comma-suffixed own folder did not send");
 
     // "~" means the home folder: "~/dsh-rs-2026-12-21-audit-nope" expands
     // away from the session folder, and the warning names the raw path.
