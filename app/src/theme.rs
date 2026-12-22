@@ -159,6 +159,38 @@ pub fn nn_selection() -> Hsla {
     nn_hex(0xFF2E88, 0x66)
 }
 
+// ---------------------------------------------------------------------------
+// Piece 11: the file-changes card's diff colours
+// ---------------------------------------------------------------------------
+//
+// The skin has no diff palette, so the card brings its own: added lines in a
+// green, removed lines in a red, each on a dark tint of its own hue so the
+// two read apart at a glance. Every text colour is measured against the
+// surface it sits on by the contrast tests at the bottom of this file (WCAG
+// 2.1, the 4.5:1 floor the accent foreground already guards).
+
+/// Added-line text: `#7EE787`, a soft neon green. Reads on the added tint
+/// and on the card (the tests guard both).
+pub fn nn_diff_add_fg() -> Hsla {
+    Hsla::from(rgb(0x7EE787))
+}
+
+/// The tint behind an added line: `#0D2818`, the green at a depth that keeps
+/// the card's neon look and leaves the text far above the contrast floor.
+pub fn nn_diff_add_bg() -> Hsla {
+    Hsla::from(rgb(0x0D2818))
+}
+
+/// Removed-line text: `#FF7B72`, a soft neon red.
+pub fn nn_diff_del_fg() -> Hsla {
+    Hsla::from(rgb(0xFF7B72))
+}
+
+/// The tint behind a removed line: `#2E1518`, the red darkened to a surface.
+pub fn nn_diff_del_bg() -> Hsla {
+    Hsla::from(rgb(0x2E1518))
+}
+
 /// Primary buttons (Send, Allow once): the skin's magenta tube, darkened
 /// for rest and lit for hover. skin.css styles the lab's own send button;
 /// these two hexes are the app's equivalent pair.
@@ -256,7 +288,10 @@ mod tests {
     // Explicit imports, no glob: `use super::*;` would pull theme.rs's
     // `use gpui::*;`, whose `test` macro shadows the built-in `#[test]`
     // inside its own expansion (see the note at the top of layout_test.rs).
-    use super::{nn_accent, nn_accent_foreground, nn_bg};
+    use super::{
+        nn_accent, nn_accent_foreground, nn_bg, nn_card_solid, nn_diff_add_bg, nn_diff_add_fg,
+        nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink,
+    };
     use gpui::Hsla;
 
     /// HSL to sRGB channels in 0..=1, the input of the WCAG luminance.
@@ -315,5 +350,38 @@ mod tests {
             "accent_foreground contrast is {:.2}:1",
             ratio
         );
+    }
+
+    // Piece 11: the file-changes card's diff colours. Each text colour must
+    // read on the surface it sits on — its own tint and, for the counts in
+    // the folded header, the base background. The 4.5:1 floor is the same one
+    // the accent foreground guards.
+
+    #[test]
+    fn diff_added_text_reads_on_its_tint() {
+        let ratio = contrast(nn_diff_add_fg(), nn_diff_add_bg());
+        assert!(ratio >= 4.5, "added text on tint is {:.2}:1", ratio);
+    }
+
+    #[test]
+    fn diff_removed_text_reads_on_its_tint() {
+        let ratio = contrast(nn_diff_del_fg(), nn_diff_del_bg());
+        assert!(ratio >= 4.5, "removed text on tint is {:.2}:1", ratio);
+    }
+
+    #[test]
+    fn diff_counts_read_over_nn_bg() {
+        // The folded header shows "+A" and "-R" over the window background.
+        let add = contrast(nn_diff_add_fg(), nn_bg());
+        let del = contrast(nn_diff_del_fg(), nn_bg());
+        assert!(add >= 4.5, "added count over bg is {:.2}:1", add);
+        assert!(del >= 4.5, "removed count over bg is {:.2}:1", del);
+    }
+
+    #[test]
+    fn diff_context_reads_on_the_card() {
+        // Context lines sit on the solid card fill, uncoloured.
+        let ratio = contrast(nn_dim_ink(), nn_card_solid());
+        assert!(ratio >= 4.5, "context text on card is {:.2}:1", ratio);
     }
 }

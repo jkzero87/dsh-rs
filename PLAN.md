@@ -66,7 +66,7 @@ Needed, in this order:
 - [x] biblioteca, as a command
 - [x] task list
 - [x] background commands
-- [ ] file changes per turn, in colour
+- [x] file changes per turn, in colour (piece 11: a private git snapshot per turn, a `session.changes` report, and a folded card in the window with the per-file diffs in green/red)
 - [x] notifications and desktop icon (notify-send when the window is away; `tools/install_desktop.sh` writes the desktop entry and icon)
 
 Useful, after those: questions with options; root terminal; images and attachments; progress and time left; repeated-call reminder; @ files and / commands; search, rename, archive and export sessions; model and permission choice; verified sources; go back to an earlier message.

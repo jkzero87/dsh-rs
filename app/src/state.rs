@@ -24,6 +24,9 @@ pub enum ItemKind {
     /// An approval card: the server asked the user about an escalated call
     /// (piece 10 step 3). The row lives in `Item::approval`.
     Approval,
+    /// Piece 11: the end-of-turn file-changes card — which files the turn
+    /// changed, with their diffs. The row lives in `Item::changes`.
+    FileChanges,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -204,15 +207,143 @@ pub struct ToolDetail {
     pub text: String,
 }
 
+/// Piece 11: what happened to one file during a turn. The status is the
+/// wire string (`added`, `modified`, `deleted`, `renamed`); an unknown
+/// status parses as [`FileChangeStatus::Modified`], the safe middle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileChangeStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+impl FileChangeStatus {
+    /// The card's one-letter marker: A, M, D, R.
+    pub fn marker(self) -> &'static str {
+        match self {
+            FileChangeStatus::Added => "A",
+            FileChangeStatus::Modified => "M",
+            FileChangeStatus::Deleted => "D",
+            FileChangeStatus::Renamed => "R",
+        }
+    }
+
+    /// Parse a wire status string; unknown strings are not a status.
+    pub fn parse(s: &str) -> Option<FileChangeStatus> {
+        match s {
+            "added" => Some(FileChangeStatus::Added),
+            "modified" => Some(FileChangeStatus::Modified),
+            "deleted" => Some(FileChangeStatus::Deleted),
+            "renamed" => Some(FileChangeStatus::Renamed),
+            _ => None,
+        }
+    }
+}
+
+/// Piece 11: one file's change inside a turn, as the `session.changes`
+/// notification carries it. `diff` is the unified diff, empty when the
+/// server cut it for size (`diff_cut` then marks the cut).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    /// The old path of a rename; `None` everywhere else.
+    pub old_path: Option<String>,
+    pub status: FileChangeStatus,
+    pub added: u64,
+    pub removed: u64,
+    pub binary: bool,
+    pub diff: String,
+    pub diff_cut: bool,
+}
+
+/// Piece 11: one turn's file changes. Parsed from the `session.changes`
+/// notification params (live) or from the saved `changes/turn-N.json`
+/// reports (a session reopened from the sidebar). `files_cut` means the
+/// server dropped files over its 200-file cap; `total_cut` means the 300 KB
+/// cap dropped diffs (and possibly files) — both show as a cut mark.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnChanges {
+    /// The turn the changes belong to (1-based, like the log's turns).
+    pub turn: u64,
+    pub files: Vec<FileChange>,
+    /// Total added lines across every file (the server's sums, not the
+    /// card's: the card never recomputes them).
+    pub added: u64,
+    pub removed: u64,
+    pub files_cut: bool,
+    pub total_cut: bool,
+}
+
+/// Parse one `session.changes` notification (or a saved report): the params
+/// carry `sessionId`, `turn`, `files`, `added`, `removed`, `filesCut`,
+/// `totalCut`. `None` when the params are malformed or carry no files — a
+/// card with nothing in it is never shown.
+pub fn parse_turn_changes(params: &Value) -> Option<TurnChanges> {
+    let files = params.get("files").and_then(Value::as_array)?;
+    let mut parsed = Vec::with_capacity(files.len());
+    for file in files {
+        let path = file.get("path").and_then(Value::as_str)?;
+        let status = file
+            .get("status")
+            .and_then(Value::as_str)
+            .and_then(FileChangeStatus::parse)
+            .unwrap_or(FileChangeStatus::Modified);
+        let old_path = file
+            .get("oldPath")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        parsed.push(FileChange {
+            path: path.to_string(),
+            old_path,
+            status,
+            added: file.get("added").and_then(Value::as_u64).unwrap_or(0),
+            removed: file.get("removed").and_then(Value::as_u64).unwrap_or(0),
+            binary: file.get("binary").and_then(Value::as_bool).unwrap_or(false),
+            diff: file
+                .get("diff")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            diff_cut: file
+                .get("diffCut")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    if parsed.is_empty() {
+        return None;
+    }
+    Some(TurnChanges {
+        turn: params.get("turn").and_then(Value::as_u64).unwrap_or(0),
+        files: parsed,
+        added: params.get("added").and_then(Value::as_u64).unwrap_or(0),
+        removed: params.get("removed").and_then(Value::as_u64).unwrap_or(0),
+        files_cut: params
+            .get("filesCut")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        total_cut: params
+            .get("totalCut")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Item {
     pub kind: ItemKind,
     pub text: String,
     pub tool: Option<ToolInfo>,
-    /// Reasoning rows start collapsed; the UI flips this on click.
+    /// Reasoning rows start collapsed; the UI flips this on click. The
+    /// file-changes card starts collapsed too and flips the same way.
     pub open: bool,
     /// Set on [`ItemKind::Approval`] rows; `None` everywhere else.
     pub approval: Option<ApprovalInfo>,
+    /// Set on [`ItemKind::FileChanges`] rows (piece 11); `None` everywhere
+    /// else. The card renders the list and the diffs from it.
+    pub changes: Option<TurnChanges>,
 }
 
 /// What [`ChatState::apply`] / [`ChatState::apply_delta`] changed, so the UI
@@ -232,6 +363,9 @@ pub struct Changes {
     /// A new pending approval card was appended (the UI follows the end of
     /// the list and asks the window's attention).
     pub approval_shown: bool,
+    /// A file-changes card was appended (piece 11): the turn ended with file
+    /// changes, so the UI follows the end of the list to show the card.
+    pub changes_shown: bool,
     /// Rows whose approval status changed (a pending card was cancelled).
     pub approvals_changed: Vec<usize>,
     pub status_changed: bool,
@@ -276,6 +410,10 @@ pub enum AppMsg {
     /// the card's fields; the answer goes back under `id`
     /// (piece 10 step 3).
     ApprovalRequest { id: i64, params: Value },
+    /// `session.changes` notification (piece 11): the params carry the
+    /// turn's file changes. Appends the end-of-turn card; a notification
+    /// that parses to nothing shows no card.
+    SessionChanges(Value),
     /// Server process died (stdout EOF): show the error, never close silently.
     Died { reason: String },
 }
@@ -408,6 +546,7 @@ impl ChatState {
             AppMsg::Status(s) => self.set_wire_status(&s, &mut ch),
             AppMsg::Event(env) => self.apply_event(&env, &mut ch),
             AppMsg::ApprovalRequest { id, params } => self.apply_approval_request(id, &params, &mut ch),
+            AppMsg::SessionChanges(params) => self.apply_session_changes(&params, &mut ch),
             AppMsg::Died { reason } => {
                 self.error = Some(reason);
                 self.status = Status::Idle;
@@ -478,6 +617,7 @@ impl ChatState {
                             tool: None,
                             open: false,
                             approval: None,
+                            changes: None,
                         });
                         ch.appended += 1;
                         self.partial_text = Some(idx);
@@ -505,6 +645,7 @@ impl ChatState {
                             tool: None,
                             open: false,
                             approval: None,
+                            changes: None,
                         });
                         ch.appended += 1;
                         self.partial_reasoning = Some(idx);
@@ -526,6 +667,16 @@ impl ChatState {
     pub fn toggle_reasoning(&mut self, index: usize) {
         if let Some(item) = self.items.get_mut(index) {
             if item.kind == ItemKind::Reasoning {
+                item.open = !item.open;
+            }
+        }
+    }
+
+    /// Piece 11: fold or unfold a file-changes card. The card starts folded;
+    /// unfolding shows the per-file rows.
+    pub fn toggle_changes_card(&mut self, index: usize) {
+        if let Some(item) = self.items.get_mut(index) {
+            if item.kind == ItemKind::FileChanges {
                 item.open = !item.open;
             }
         }
@@ -621,6 +772,7 @@ impl ChatState {
                             tool: None,
                             open: false,
                             approval: None,
+                            changes: None,
                         },
                         ch,
                     );
@@ -666,6 +818,7 @@ impl ChatState {
                             tool: None,
                             open: false,
                             approval: None,
+                            changes: None,
                         },
                         ch,
                     );
@@ -677,6 +830,7 @@ impl ChatState {
                             tool: None,
                             open: false,
                             approval: None,
+                            changes: None,
                         },
                         ch,
                     );
@@ -745,6 +899,7 @@ impl ChatState {
                     }),
                     open: false,
                     approval: None,
+                    changes: None,
                 });
                 if !call_id.is_empty() {
                     self.tool_index.insert(call_id, idx);
@@ -981,6 +1136,7 @@ impl ChatState {
                                 tool: None,
                                 open: false,
                                 approval: None,
+                                changes: None,
                             },
                             ch,
                         );
@@ -998,6 +1154,7 @@ impl ChatState {
                                 tool: None,
                                 open: false,
                                 approval: None,
+                                changes: None,
                             },
                             ch,
                         );
@@ -1055,10 +1212,32 @@ impl ChatState {
                 folder,
                 status: ApprovalStatus::Pending,
             }),
+            changes: None,
         });
         self.approvals.insert(id, idx);
         ch.appended += 1;
         ch.approval_shown = true;
+    }
+
+    /// Piece 11: apply one `session.changes` notification. The card is
+    /// appended at the end of the transcript — where the turn just ended.
+    /// A notification that parses to no files shows no card and changes
+    /// nothing (the server only sends non-empty reports, but a saved report
+    /// or a hand-crafted frame must not create an empty card).
+    fn apply_session_changes(&mut self, params: &Value, ch: &mut Changes) {
+        let Some(changes) = parse_turn_changes(params) else {
+            return;
+        };
+        self.items.push(Item {
+            kind: ItemKind::FileChanges,
+            text: String::new(),
+            tool: None,
+            open: false,
+            approval: None,
+            changes: Some(changes),
+        });
+        ch.appended += 1;
+        ch.changes_shown = true;
     }
 
     /// Answer a pending approval card. Returns false when the card was not
@@ -3470,5 +3649,171 @@ mod tests {
         assert!(st.todos_stale, "a dead server ends the turn like turn/end");
         let list = st.todos.as_ref().expect("the list stays");
         assert_eq!(todo_shown_status(list[0].status, true), TodoStatus::Pending);
+    }
+
+    // -------------------------------------------------------------------------
+    // Piece 11: the file-changes card — parsing and state
+    // -------------------------------------------------------------------------
+
+    /// A `session.changes` payload in the exact shape serve.rs sends: a mix
+    /// of the four statuses, a rename with its old path, and the totals.
+    fn changes_payload() -> Value {
+        json!({
+            "sessionId": "session-12345678-1234-4123-8123-123456789abc",
+            "turn": 3,
+            "files": [
+                { "path": "src/a.rs", "oldPath": null, "status": "modified",
+                  "added": 5, "removed": 2, "binary": false,
+                  "diff": "@@ -1 +1 @@\n-old\n+new\n ctx\n", "diffCut": false },
+                { "path": "src/new.rs", "oldPath": null, "status": "added",
+                  "added": 10, "removed": 0, "binary": false,
+                  "diff": "@@ -0 +1 @@\n+brand\n", "diffCut": false },
+                { "path": "src/gone.rs", "oldPath": null, "status": "deleted",
+                  "added": 0, "removed": 7, "binary": false,
+                  "diff": "@@ -1 +0 @@\n-gone\n", "diffCut": false },
+                { "path": "src/b.rs", "oldPath": "src/old_b.rs", "status": "renamed",
+                  "added": 1, "removed": 1, "binary": false,
+                  "diff": "@@ -1 +1 @@\n-x\n+y\n", "diffCut": false },
+            ],
+            "added": 16,
+            "removed": 10,
+            "filesCut": false,
+            "totalCut": false,
+        })
+    }
+
+    #[test]
+    fn parse_reads_a_full_report() {
+        let tc = parse_turn_changes(&changes_payload()).expect("a full report parses");
+        assert_eq!(tc.turn, 3);
+        assert_eq!(tc.added, 16);
+        assert_eq!(tc.removed, 10);
+        assert!(!tc.files_cut && !tc.total_cut);
+        assert_eq!(tc.files.len(), 4);
+
+        let a = &tc.files[0];
+        assert_eq!(a.path, "src/a.rs");
+        assert_eq!(a.status, FileChangeStatus::Modified);
+        assert_eq!(a.added, 5);
+        assert_eq!(a.removed, 2);
+        assert!(!a.binary);
+        assert_eq!(a.diff, "@@ -1 +1 @@\n-old\n+new\n ctx\n");
+        assert!(!a.diff_cut);
+        assert_eq!(a.old_path, None);
+
+        assert_eq!(tc.files[1].status, FileChangeStatus::Added);
+        assert_eq!(tc.files[2].status, FileChangeStatus::Deleted);
+
+        let ren = &tc.files[3];
+        assert_eq!(ren.status, FileChangeStatus::Renamed);
+        assert_eq!(ren.old_path.as_deref(), Some("src/old_b.rs"));
+    }
+
+    #[test]
+    fn parse_rejects_reports_with_no_files() {
+        // No `files` key at all.
+        assert!(parse_turn_changes(&json!({ "turn": 1 })).is_none());
+        // An empty list: a card with nothing in it is never shown.
+        assert!(parse_turn_changes(&json!({ "turn": 1, "files": [] })).is_none());
+        // A file with no path cannot be named: the whole report is malformed.
+        assert!(
+            parse_turn_changes(&json!({ "turn": 1, "files": [ { "status": "added" } ] }))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_tolerates_missing_and_unknown_fields() {
+        // A file with an unknown status reads as modified (the safe middle);
+        // missing counts read as zero; a missing diff reads as empty.
+        let params = json!({
+            "turn": 1,
+            "files": [ { "path": "x.rs", "status": "teleported" } ],
+        });
+        let tc = parse_turn_changes(&params).expect("a minimal file parses");
+        assert_eq!(tc.files[0].status, FileChangeStatus::Modified);
+        assert_eq!(tc.files[0].added, 0);
+        assert_eq!(tc.files[0].removed, 0);
+        assert_eq!(tc.files[0].diff, "");
+        assert!(!tc.files[0].diff_cut);
+        assert_eq!(tc.turn, 1);
+        assert_eq!(tc.added, 0);
+    }
+
+    #[test]
+    fn status_marker_and_wire_string_round_trip() {
+        for (status, wire, marker) in [
+            (FileChangeStatus::Added, "added", "A"),
+            (FileChangeStatus::Modified, "modified", "M"),
+            (FileChangeStatus::Deleted, "deleted", "D"),
+            (FileChangeStatus::Renamed, "renamed", "R"),
+        ] {
+            assert_eq!(status.marker(), marker);
+            // The wire string the server sends parses back to the status.
+            assert_eq!(FileChangeStatus::parse(wire), Some(status));
+        }
+        assert_eq!(FileChangeStatus::parse("teleported"), None);
+    }
+
+    #[test]
+    fn apply_appends_a_card_for_a_notification() {
+        let mut st = ChatState::new("");
+        let before = st.items.len();
+        let ch = st.apply(AppMsg::SessionChanges(changes_payload()));
+        assert_eq!(ch.appended, 1);
+        assert_eq!(st.items.len(), before + 1);
+        let item = st.items.last().expect("the card is appended");
+        assert_eq!(item.kind, ItemKind::FileChanges);
+        assert!(!item.open, "the card starts folded");
+        let tc = item.changes.as_ref().expect("the card carries the changes");
+        assert_eq!(tc.turn, 3);
+        assert_eq!(tc.files.len(), 4);
+    }
+
+    #[test]
+    fn apply_shows_no_card_for_an_empty_notification() {
+        let mut st = ChatState::new("");
+        let before = st.items.len();
+        let ch = st.apply(AppMsg::SessionChanges(json!({ "turn": 1, "files": [] })));
+        assert_eq!(ch.appended, 0);
+        assert_eq!(st.items.len(), before, "no card, no row");
+    }
+
+    #[test]
+    fn toggle_changes_card_folds_and_unfolds() {
+        let mut st = ChatState::new("");
+        st.apply(AppMsg::SessionChanges(changes_payload()));
+        let idx = st.items.len() - 1;
+        assert!(!st.items[idx].open);
+        st.toggle_changes_card(idx);
+        assert!(st.items[idx].open, "a click unfolds the card");
+        st.toggle_changes_card(idx);
+        assert!(!st.items[idx].open, "a second click folds it again");
+        // The toggle only touches file-changes rows: a user-message row
+        // (a different kind) ignores it.
+        let before = st.items.len();
+        st.apply(AppMsg::Event(env("user/message", json!({
+            "turn": 1, "step": 1, "source": { "kind": "user" },
+            "content": [ { "type": "text", "text": "hi" } ]
+        }))));
+        assert_eq!(st.items.len(), before + 1, "the event adds a row");
+        let other = st.items.len() - 1;
+        assert_eq!(st.items[other].kind, ItemKind::User);
+        st.toggle_changes_card(other);
+        assert!(!st.items[other].open, "a non-card row ignores the toggle");
+    }
+
+    #[test]
+    fn a_saved_report_parses_like_a_live_notification() {
+        // The report saved beside the log is the same payload the server
+        // sends; reopening a session parses it through the same function.
+        let saved = changes_payload();
+        let live = parse_turn_changes(&saved).expect("the saved report parses");
+        let mut st = ChatState::new("");
+        st.apply(AppMsg::SessionChanges(saved));
+        assert_eq!(
+            st.items.last().and_then(|i| i.changes.as_ref()),
+            Some(&live)
+        );
     }
 }

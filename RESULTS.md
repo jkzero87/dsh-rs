@@ -3415,3 +3415,61 @@ round in notify.rs: exact arguments and no desktop-entry hint, the replace-id
 chain, active / not-active / unknown, event kinds, the log line, the UTC time,
 the icon, the print-id); `cargo clippy --all-targets` in app exits 0 with no
 warnings; the app's release build succeeds (`app: cargo build --release`).
+
+## Piece 11 — file changes per turn, in colour (2026-12-22)
+
+After each turn the window shows which files changed and the added and removed
+lines, in colour, including changes made by bash commands.
+
+**Snapshots** (`crates/dsh-agent/src/snapshot.rs`). Each turn takes two snapshots
+of the session folder with the `git` program driven against a *private* git dir
+(`~/.local/share/dsh-rs/snapshots/<fnv1a64 of the folder path>`, mode 0700,
+reused between turns): `git add -A` then `git write-tree`. The env is
+`GIT_DIR`/`GIT_WORK_TREE`/`GIT_CONFIG_GLOBAL=/dev/null`/`GIT_CONFIG_NOSYSTEM=1`
+and the flags `core.fsmonitor=false`, `core.hooksPath=/dev/null`, so the
+project's own `.git` is never read for config nor written (a test checks it is
+byte-identical before and after). `add -A` respects the project's `.gitignore`.
+A snapshot has a 2 s deadline; on timeout, error, or when the folder is `$HOME`
+or `/` there are no changes for that turn — one log line, never a failed turn —
+and a killed git leaves no stale `index.lock`. The diff is `git diff` between
+the two trees, capped at 200 files, 400 diff lines per file and 300 KB total,
+with a clear cut mark.
+
+**Serve** (`crates/dsh-agent/src/serve.rs`). The start snapshot is taken before
+the first tool runs and without delaying the first model call; the end snapshot
+runs after the turn, including when it is stopped or fails. The two trees are
+diffed and sent as a `session.changes` notification (turn, files with status,
+added, removed, and the unified diff). Nothing is added to the session log's
+event types and nothing reaches the model — its requests stay byte-identical.
+Each report is also saved beside the session log (`changes/turn-N.json`, mode
+0600) so an old session shows its cards again; `session/events` returns them.
+
+**Window** (`app/src/`). A folded card at the end of the turn reads "N files
+changed  +A -R"; unfolding shows one row per file with its status and counts,
+and clicking a file shows its diff — green for added, red for removed, neutral
+for context, monospace, in the theme's diff palette (`theme.rs` guards every
+text colour at ≥ 4.5:1 contrast). No card when nothing changed, and only the one
+open file's diff is rendered, so a large diff does not slow scrolling. Reopening
+an old session folds its saved reports back into the transcript.
+
+**Measured in this repo** (throwaway example, deleted after; 234 tracked files,
+~5 MB working tree, `target/` and `scratch/` gitignored):
+
+| snapshot | time |
+| --- | --- |
+| first (cold — creates the git dir) | 123 ms |
+| later (warm, unchanged tree) | 21 ms |
+| end snapshot after a file changed | 21 ms |
+| diff of the turn | 32 ms |
+
+Disk used by this repo's snapshots: 2.6 MB
+(`~/.local/share/dsh-rs/snapshots/d7fd2d2f8fc59a2d`). The start snapshot's
+123 ms cold / 21 ms warm is the whole cost added before the first model call.
+
+Checks: `cargo test --release -p dsh-agent` 216 passed / 0 failed (13 new in
+tests/snapshot.rs; 2 new serve tests for the notification and the reopen path;
+11 ignored are the pre-existing live tests that need systemd-run/bwrap);
+`cargo test --release` in app 130 passed / 0 failed (14 new: eight
+parsing/state tests, four diff-colour contrast tests, two layout tests);
+`cargo clippy --all-targets` exits 0 in both workspaces with no new warnings;
+both release builds succeed.

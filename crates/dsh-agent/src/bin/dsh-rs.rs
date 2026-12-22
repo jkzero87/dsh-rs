@@ -136,6 +136,9 @@ fn run_serve(args: &Args) -> Result<(), String> {
         // Background commands: the binary turns them on for serve and passes
         // them down, the way it does for the task list.
         background_jobs: true,
+        // Piece 11: the default snapshot root under the home; the binary
+        // does not override it.
+        snapshot_root: None,
     };
     // stdin behind a mutex: the reader thread owns it, and `Stdin` itself
     // is not `Send`.

@@ -32,7 +32,10 @@ use gpui_kit::{
 };
 
 use super::client::{Client, ClientOpts, ServerMsg};
-use super::state::{Item, ItemKind, TodoEntry, TodoStatus, ToolInfo, ToolStatus};
+use super::state::{
+    FileChange, FileChangeStatus, Item, ItemKind, TodoEntry, TodoStatus, ToolInfo, ToolStatus,
+    TurnChanges,
+};
 use super::{ChatView, SessionRow};
 
 const CWD: &str = "/tmp/dsh-layout-test";
@@ -266,6 +269,7 @@ async fn chat_wash_covers_the_column_in_both_states(cx: &mut TestAppContext) {
                 tool: None,
                 open: false,
                 approval: None,
+                changes: None,
             });
             v.scroller.update(cx, |s, cx| s.append(1, cx));
         });
@@ -312,6 +316,7 @@ async fn fifty_items_keep_controls_inside_the_window(cx: &mut TestAppContext) {
                     tool: None,
                     open: false,
                     approval: None,
+                    changes: None,
                 });
             }
             view.scroller.update(cx, |s, cx| s.append(50, cx));
@@ -551,6 +556,7 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
                     },
                     open: false,
                     approval: None,
+                    changes: None,
                 });
             }
             view.scroller.update(cx, |s, cx| s.append(6, cx));
@@ -1297,6 +1303,7 @@ async fn one_item_puts_the_composer_at_the_bottom(cx: &mut TestAppContext) {
                 tool: None,
                 open: false,
                 approval: None,
+                changes: None,
             });
             view.scroller.update(cx, |s, cx| s.append(1, cx));
             view
@@ -2431,6 +2438,7 @@ async fn task_list_card_sits_above_the_composer_below_the_transcript(
                         tool: None,
                         open: false,
                         approval: None,
+                        changes: None,
                     });
                     chat.state.todos = Some(vec![
                         TodoEntry {
@@ -2478,4 +2486,107 @@ async fn task_list_card_sits_above_the_composer_below_the_transcript(
         todo.origin.y >= conversation.origin.y + conversation.size.height,
         "the card is not below the transcript: card {todo:?}, transcript {conversation:?}"
     );
+}
+
+/// Piece 11: a file-changes card with a few files and diffs. The card must
+/// keep the window layout intact folded (one header row) and unfolded (the
+/// file rows plus one open file's diff).
+fn changes_card_files() -> TurnChanges {
+    let mut diff = String::new();
+    for i in 0..60 {
+        diff.push_str(&format!("@@ -{i} +{i} @@\n ctx {i}\n+added {i}\n-removed {i}\n"));
+    }
+    TurnChanges {
+        turn: 1,
+        files: vec![
+            FileChange {
+                path: "src/lib.rs".into(),
+                old_path: None,
+                status: FileChangeStatus::Modified,
+                added: 60,
+                removed: 60,
+                binary: false,
+                diff: diff.clone(),
+                diff_cut: false,
+            },
+            FileChange {
+                path: "src/new.rs".into(),
+                old_path: None,
+                status: FileChangeStatus::Added,
+                added: 3,
+                removed: 0,
+                binary: false,
+                diff: "@@ -0 +1 @@\n+one\n+tWO\n+three\n".into(),
+                diff_cut: false,
+            },
+            FileChange {
+                path: "src/gone.rs".into(),
+                old_path: None,
+                status: FileChangeStatus::Deleted,
+                added: 0,
+                removed: 9,
+                binary: false,
+                diff: "@@ -1 +0 @@\n-gone\n".into(),
+                diff_cut: false,
+            },
+        ],
+        added: 63,
+        removed: 69,
+        files_cut: false,
+        total_cut: false,
+    }
+}
+
+#[gpui_kit::test]
+async fn a_folded_file_changes_card_keeps_the_layout(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::FileChanges,
+                text: String::new(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: Some(changes_card_files()),
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    // Folded, the card is one header row: the window layout must not move.
+    assert_regions_inside_window(&capture);
+}
+
+#[gpui_kit::test]
+async fn an_unfolded_file_changes_card_with_a_long_diff_keeps_the_layout(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            let state = view.active_state_mut().unwrap();
+            state.items.push(Item {
+                kind: ItemKind::FileChanges,
+                text: String::new(),
+                tool: None,
+                open: true,
+                approval: None,
+                changes: Some(changes_card_files()),
+            });
+            // Unfold the first file's diff: the long one.
+            if let Some(chat) = view.active_chat_mut() {
+                chat.open_diff_file.insert(0, 0);
+            }
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    assert_regions_inside_window(&capture);
 }

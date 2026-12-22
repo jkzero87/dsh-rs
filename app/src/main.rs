@@ -42,9 +42,8 @@ mod layout_test;
 use client::{next_batch, Client, ClientOpts, ServerMsg};
 use notify::NotifyEvent;
 use state::{
-    defer_sentence, todo_header, todo_header_not_updated, todo_shown_status, AppMsg,
-    ApprovalStatus, ChatState, Changes, DeltaEffect, Item,
-    ItemKind, Status, TodoStatus,
+    defer_sentence, parse_turn_changes, todo_header, todo_header_not_updated, todo_shown_status,
+    AppMsg, ApprovalStatus, ChatState, Changes, DeltaEffect, Item, ItemKind, Status, TodoStatus,
 };
 
 actions!(chat, [Stop]);
@@ -172,6 +171,11 @@ struct SessionChat {
     /// "Allow once" button ignores clicks within 500 ms of this: a click
     /// landing right as the card appears is a misclick (piece 10 step 3).
     approval_shown_at: HashMap<usize, Instant>,
+    /// Piece 11: which file's diff is unfolded inside a file-changes card,
+    /// keyed by the card's item index. A card shows at most one file's diff
+    /// at a time (clicking another file switches; clicking the open one
+    /// closes it). Items are append-only, so indices stay stable.
+    open_diff_file: HashMap<usize, usize>,
     /// `Loaded` sessions only: the resume went out and answered OK, so
     /// further prompts go straight out (piece 10 step 4b).
     resumed: bool,
@@ -219,6 +223,7 @@ impl SessionChat {
             prompt_id: None,
             text_states: HashMap::new(),
             approval_shown_at: HashMap::new(),
+            open_diff_file: HashMap::new(),
             resumed: false,
             folder,
             effort,
@@ -1138,6 +1143,20 @@ impl ChatView {
                         self.note_live_event(&session_id, env, started, cx);
                     }
                 }
+                // Piece 11: the turn's file changes. The notification carries
+                // the session id and the change report; it lands at the end of
+                // that session's transcript, where the turn just ended.
+                "session.changes" => {
+                    let Some(raw) = params.get("sessionId").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let session_id = raw.to_string();
+                    let ch = {
+                        let chat = self.ensure_session(&session_id);
+                        chat.state.apply(AppMsg::SessionChanges(params.clone()))
+                    };
+                    self.sync(&session_id, ch, cx);
+                }
                 "session.delta" => {
                     let Some(raw) = params.get("sessionId").and_then(Value::as_str) else {
                         return false;
@@ -1413,6 +1432,12 @@ impl ChatView {
             // the user had scrolled up to read older messages.
             self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         }
+        // Piece 11: a file-changes card landed at the end of the turn;
+        // follow the end so the card is on screen. No attention request:
+        // the card needs no answer.
+        if is_active && ch.changes_shown {
+            self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        }
         // tools_changed / status / error: the notify below redraws them.
         self.refresh_row(session);
         cx.notify();
@@ -1630,14 +1655,59 @@ impl ChatView {
                         logged_effort = Some(effort.to_string());
                     }
                 }
-                if let Some(effort) = logged_effort {
-                    chat.effort = effort;
-                }
-                for env in events {
-                    chat.state.apply(AppMsg::Event(env));
-                }
-            }
-        }
+                 if let Some(effort) = logged_effort {
+                     chat.effort = effort;
+                 }
+                 // Piece 11: fold the log, marking where each turn ended so
+                 // the saved change reports can be interleaved after the turn
+                 // they belong to.
+                 let mut turn_ends: Vec<(u64, usize)> = Vec::new();
+                 for env in &events {
+                     chat.state.apply(AppMsg::Event(env.clone()));
+                     if env.get("type").and_then(Value::as_str) == Some("turn/end") {
+                         if let Some(turn) = env
+                             .get("data")
+                             .and_then(|data| data.get("turn"))
+                             .and_then(Value::as_u64)
+                         {
+                             turn_ends.push((turn, chat.state.items.len()));
+                         }
+                     }
+                 }
+                 // Piece 11: the saved reports beside the log. Each lands at
+                 // the end of its turn; a report whose turn never closed (a
+                 // turn the log has no `turn/end` for) goes to the end of the
+                 // transcript. A report that parses to no files shows nothing.
+                 let reports: Vec<Value> = result
+                     .as_ref()
+                     .and_then(|r| r.get("changes"))
+                     .and_then(Value::as_array)
+                     .cloned()
+                     .unwrap_or_default();
+                 for report in reports {
+                     let Some(changes) = parse_turn_changes(&report) else {
+                         continue;
+                     };
+                     let idx = turn_ends
+                         .iter()
+                         .rev()
+                         .find(|(turn, _)| *turn == changes.turn)
+                         .map(|(_, idx)| *idx)
+                         .unwrap_or(chat.state.items.len());
+                     chat.state.items.insert(
+                         idx,
+                         Item {
+                             kind: ItemKind::FileChanges,
+                             text: String::new(),
+                             tool: None,
+                             open: false,
+                             approval: None,
+                             changes: Some(changes),
+                         },
+                     );
+                 }
+             }
+         }
         // The transcript's markdown states and approval guards follow the
         // folded items.
         let count = chat.state.items.len();
@@ -1738,6 +1808,30 @@ impl ChatView {
     fn toggle_reasoning(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(chat) = self.active_chat_mut() {
             chat.state.toggle_reasoning(index);
+        }
+        cx.notify();
+    }
+
+    /// Piece 11: fold or unfold the file-changes card at `index`.
+    fn toggle_changes_card(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            chat.state.toggle_changes_card(index);
+        }
+        cx.notify();
+    }
+
+    /// Piece 11: unfold one file's diff inside the card at `item_index`.
+    /// Clicking the file whose diff is already open closes it; clicking a
+    /// different file switches to it. A card shows one diff at a time, so
+    /// scrolling a large diff stays cheap.
+    fn toggle_diff_file(&mut self, item_index: usize, file_index: usize, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            let open = chat.open_diff_file.entry(item_index).or_insert(file_index);
+            if *open == file_index {
+                chat.open_diff_file.remove(&item_index);
+            } else {
+                *open = file_index;
+            }
         }
         cx.notify();
     }
@@ -3281,6 +3375,173 @@ impl ChatView {
                             ),
                     )
             }
+            // Piece 11: the end-of-turn file-changes card. Folded by default
+            // to one header line — "N files changed  +A -R" — that unfolds on
+            // click to a row per file; clicking a file unfolds its diff, one
+            // file at a time, so a large diff never slows the scroll. Added
+            // lines are green, removed red, context neutral, all monospace,
+            // in the theme's diff palette (theme.rs guards the contrast).
+            ItemKind::FileChanges => {
+                let Some(changes) = item.changes.clone() else {
+                    return div();
+                };
+                let n = changes.files.len();
+                let marker = if item.open { "▾" } else { "▸" };
+                // The header: marker + count, then the coloured totals.
+                let header = div()
+                    .id(format!("changes-{index}"))
+                    // Layout probe (layout_test): the row's painted bounds.
+                    .on_prepaint({
+                        let probe = self.bounds_probe.clone();
+                        move |bounds, _, _| {
+                            probe
+                                .borrow_mut()
+                                .insert(format!("row-{index}"), bounds);
+                        }
+                    })
+                    .w_full()
+                    .px_4()
+                    .py_1()
+                    .text_sm()
+                    .text_color(tokens.colors.muted_foreground)
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |v, cx| {
+                                    v.toggle_changes_card(index, cx);
+                                });
+                            }
+                        }
+                    })
+                    .child(format!("{marker} {n} files changed"))
+                    .child(
+                        div()
+                            .text_color(theme::nn_diff_add_fg())
+                            .child(format!("+{}", changes.added)),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme::nn_diff_del_fg())
+                            .child(format!("-{}", changes.removed)),
+                    );
+                if !item.open {
+                    return div().child(header);
+                }
+                // Unfolded: the file rows, then the one open file's diff.
+                let open_file = chat.open_diff_file.get(&index).copied();
+                let mut card = div()
+                    .w_full()
+                    .px_4()
+                    .pb_1()
+                    .child(header)
+                    .child(
+                        div()
+                            .px_6()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(changes.files.iter().enumerate().map(|(file_index, file)| {
+                                let status_color = match file.status {
+                                    state::FileChangeStatus::Added => theme::nn_diff_add_fg(),
+                                    state::FileChangeStatus::Deleted => theme::nn_diff_del_fg(),
+                                    state::FileChangeStatus::Modified => theme::nn_amber(),
+                                    state::FileChangeStatus::Renamed => theme::nn_cyan(),
+                                };
+                                let path = match &file.old_path {
+                                    Some(old) if old != &file.path => {
+                                        format!("{old} → {}", file.path)
+                                    }
+                                    _ => file.path.clone(),
+                                };
+                                let row = div()
+                                    .id(format!("changes-file-{index}-{file_index}"))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .on_click({
+                                        let weak = weak.clone();
+                                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                            if let Some(view) = weak.upgrade() {
+                                                view.update(cx, |v, cx| {
+                                                    v.toggle_diff_file(index, file_index, cx);
+                                                });
+                                            }
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .text_color(status_color)
+                                            .child(file.status.marker().to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_color(theme::nn_ink())
+                                            .child(path),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_color(theme::nn_diff_add_fg())
+                                                    .child(format!("+{}", file.added)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme::nn_diff_del_fg())
+                                                    .child(format!("-{}", file.removed)),
+                                            ),
+                                    );
+                                // The open file's diff sits under its row.
+                                if open_file == Some(file_index) {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(row)
+                                        .child(diff_block(file))
+                                        .into_any_element()
+                                } else {
+                                    row.into_any_element()
+                                }
+                            })),
+                    );
+                // The cut marks: the server caps the file list and the total
+                // size; say so plainly when a cap bit.
+                if changes.files_cut || changes.total_cut {
+                    let mut note = String::new();
+                    if changes.files_cut {
+                        note.push_str("the file list is cut — showing the first ");
+                        note.push_str(&n.to_string());
+                    }
+                    if changes.total_cut {
+                        if !note.is_empty() {
+                            note.push_str("; ");
+                        }
+                        note.push_str("some diffs are cut for size");
+                    }
+                    card = card.child(
+                        div()
+                            .px_6()
+                            .pt_1()
+                            .text_sm()
+                            .text_color(tokens.colors.muted_foreground)
+                            .child(format!("… {note}")),
+                    );
+                }
+                div().child(card)
+            }
         }
     }
 }
@@ -3318,6 +3579,47 @@ fn first_line_preview(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// Piece 11: one file's diff as coloured monospace lines. A line starting
+/// `+` is added (green on its tint), `-` removed (red on its tint), anything
+/// else — context, hunk headers, file headers — neutral. A binary file has no
+/// diff to show. The server caps each diff at 400 lines, so the block is
+/// bounded and only the one open file's diff is ever rendered.
+fn diff_block(file: &state::FileChange) -> impl IntoElement {
+    if file.binary {
+        return div()
+            .px_2()
+            .text_sm()
+            .text_color(theme::nn_dim_ink())
+            .child("(binary file — no diff)");
+    }
+    if file.diff.trim().is_empty() {
+        return div();
+    }
+    div()
+        .px_2()
+        .py_1()
+        .font_family("monospace")
+        .text_sm()
+        .flex()
+        .flex_col()
+        .children(file.diff.lines().map(|line| {
+            let (fg, bg) = if line.starts_with('+') {
+                (theme::nn_diff_add_fg(), theme::nn_diff_add_bg())
+            } else if line.starts_with('-') {
+                (theme::nn_diff_del_fg(), theme::nn_diff_del_bg())
+            } else {
+                (theme::nn_dim_ink(), theme::nn_card_solid())
+            };
+            div()
+                .w_full()
+                .px_2()
+                .text_color(fg)
+                .bg(bg)
+                .child(line.to_string())
+                .into_any_element()
+        }))
 }
 
 /// A session id in the UUID form the server adopts as the log id

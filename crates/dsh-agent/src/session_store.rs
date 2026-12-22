@@ -155,6 +155,46 @@ pub fn read_events(root: &Path, session_id: &str) -> Result<Vec<Value>, String> 
     Ok(events)
 }
 
+/// Piece 11: the saved per-turn change reports of one session, in turn
+/// order. Each report is the `session.changes` payload the server saved
+/// beside the session log (`changes/turn-N.json`), so a client that
+/// reopens an old session shows its cards again. A session with no reports
+/// (or a directory that cannot be read) gives an empty list: the endpoint
+/// never fails on one.
+pub fn read_turn_changes(root: &Path, session_id: &str) -> Vec<Value> {
+    let Ok(log) = find_session_log(root, session_id) else {
+        return Vec::new();
+    };
+    let Some(session_dir) = log.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(session_dir.join("changes")) else {
+        return Vec::new();
+    };
+    let mut reports: Vec<(u64, Value)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Only `turn-N.json` files; anything else in the directory is left
+        // alone, as a hand-edited directory should be.
+        let Some(turn) = name
+            .strip_prefix("turn-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .and_then(|digits| digits.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Ok(data) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&data) else {
+            continue;
+        };
+        reports.push((turn, value));
+    }
+    reports.sort_by_key(|(turn, _)| *turn);
+    reports.into_iter().map(|(_, value)| value).collect()
+}
+
 /// A dangling tool call of a killed log: the call, whether a `tool/call`
 /// recorded it as started, and the turn and step the assistant message
 /// registered it in (dsh's closers carry those, not the open tail's).

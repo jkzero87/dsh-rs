@@ -218,6 +218,12 @@ fn workspace(name: &str) -> PathBuf {
     // this repo's AGENTS.md (and any home above it) never enters the test
     // sessions and changes their event sequences.
     fs::create_dir_all(dir.join(".git")).expect("the test .git");
+    // Piece 11: the per-turn file-change snapshots run `git add -A` over
+    // the workspace, and the test session roots live inside it. Real
+    // deployments keep the sessions outside the project; the test workspace
+    // says so through its .gitignore — the same mechanism the snapshot
+    // respects in production.
+    fs::write(dir.join(".gitignore"), "sessions/\nsessions-c/\n").expect("the test .gitignore");
     dir.canonicalize().expect("real path")
 }
 
@@ -683,6 +689,12 @@ fn spawn_with_factory(
         // Background commands stay off in these tests: the requests stay
         // byte-identical to before the piece.
         background_jobs: false,
+        // Piece 11: the per-turn file-change snapshots land under the
+        // target tmpdir, never the real home. Git dirs are hashed per
+        // session folder, so the parallel tests never share one.
+        snapshot_root: Some(
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("snapshots-serve"),
+        ),
     };
 
     let serve_thread = thread::spawn(move || {
@@ -5502,4 +5514,172 @@ fn the_refresher_never_runs_two_at_once() {
         ["RUN", "RUN"],
         "the running refresh and the one queued behind it, never two at once: {lines:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Piece 11: the per-turn file-change reports on the wire
+// ---------------------------------------------------------------------------
+
+/// A turn whose model writes one new file, then finishes: the shape every
+/// change-report test scripts.
+fn write_new_file_turns(file: &str, content: &str) -> Vec<Turn> {
+    vec![
+        Turn {
+            content: vec![Block::ToolCall {
+                id: "call-write-note".to_string(),
+                name: "write".to_string(),
+                arguments: json!({"file_path": file, "content": content}).to_string(),
+            }],
+            stop_reason: "toolUse".to_string(),
+            usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+        },
+        text_turn("done"),
+    ]
+}
+
+/// Finds the one `session.changes` notification of a frame batch, or None.
+fn changes_notification(frames: &[Value]) -> Option<&Value> {
+    frames.iter().find(|frame| {
+        frame.get("method").and_then(Value::as_str) == Some("session.changes")
+    })
+}
+
+/// The saved report of one turn under the sessions root, found by walking:
+/// the project-key directory layer between the root and the session dir is
+/// not known ahead of time (the same walk the store does).
+fn find_saved_change(dir: &Path, turn: u64) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                stack.push(path);
+            } else if name == format!("turn-{turn}.json") && path.parent().map(|p| p.ends_with("changes")).unwrap_or(false) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn session_changes_reports_files_changed_by_the_turn() {
+    let dir = workspace("serve-changes-report");
+    fs::write(dir.join("seed.txt"), "seed\n").expect("seed");
+    // The sessions root sits outside the snapshot folder, as in production
+    // (`~/.local/share/dsh-rs/sessions`): a log growing inside the folder
+    // would itself look like a change to the next turn.
+    let sessions_root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("serve-changes-sessions");
+    let _ = fs::remove_dir_all(&sessions_root);
+    fs::create_dir_all(&sessions_root).expect("sessions root");
+
+    // The session id in the v4 form the client uses, so the log keeps it.
+    let session = "session-12345678-1234-4123-8123-123456789abc";
+    assert!(dsh_agent::session_log::is_session_v4_id(session));
+
+    // Turn 1 writes a new file; turn 2 changes nothing.
+    let mut script = write_new_file_turns("noted.txt", "noted\n");
+    script.push(text_turn("nothing to do"));
+    let mut server = spawn_server(script, sessions_root.clone());
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 2, session, "write the note");
+    let frames = collect_until_idle(&server, session);
+
+    // The notification: session, turn, and the file with its status.
+    let notification = changes_notification(&frames)
+        .expect("a session.changes notification after the turn");
+    let params = &notification["params"];
+    assert_eq!(params["sessionId"], json!(session));
+    assert_eq!(params["turn"], json!(1));
+    let files = params["files"].as_array().expect("files array");
+    let noted = files
+        .iter()
+        .find(|f| f["path"] == json!("noted.txt"))
+        .expect("the written file in the report");
+    assert_eq!(noted["status"], json!("added"));
+    assert_eq!(noted["added"], json!(1));
+    assert!(
+        noted["diff"].as_str().is_some_and(|d| d.contains("+noted")),
+        "the unified diff travels with the report: {}",
+        noted["diff"]
+    );
+
+    // The saved report beside the session log: same payload, mode 0600.
+    let saved = find_saved_change(&sessions_root, 1)
+        .expect("the saved turn-1 report under the sessions root");
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(&saved).expect("metadata").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "the saved report must be 0600");
+    let saved_value: Value =
+        serde_json::from_str(&fs::read_to_string(&saved).expect("read the report"))
+            .expect("the report is JSON");
+    assert_eq!(saved_value["sessionId"], json!(session));
+    assert_eq!(saved_value["turn"], json!(1));
+    assert_eq!(saved_value["files"][0]["path"], json!("noted.txt"));
+
+    // The second turn changes nothing: no second notification, and only
+    // one saved report.
+    prompt(&server, 3, session, "do nothing");
+    let frames2 = collect_until_idle(&server, session);
+    assert!(
+        changes_notification(&frames2).is_none(),
+        "a turn without file changes sends no session.changes: {frames2:#?}"
+    );
+    assert!(
+        find_saved_change(&sessions_root, 2).is_none(),
+        "a turn without file changes saves no report"
+    );
+    assert!(find_saved_change(&sessions_root, 1).is_some());
+
+    // The session log carries no new event type: every line is still a
+    // known record (the wire notification is not a log event).
+    let events = dsh_agent::session_store::read_events(&sessions_root, session)
+        .expect("the session log reads");
+    assert!(
+        !events.iter().any(|e| e.get("type").and_then(Value::as_str) == Some("session.changes")),
+        "no new event type in the session log"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn session_events_returns_the_saved_changes_for_reopened_sessions() {
+    let dir = workspace("serve-changes-replay");
+    fs::write(dir.join("seed.txt"), "seed\n").expect("seed");
+
+    let script = write_new_file_turns("noted.txt", "noted\n");
+    let mut server = spawn_server(script, dir.join("sessions"));
+    initialize(&mut server, &dir, false);
+    let session = "session-12345678-1234-4123-8123-123456789abc";
+    prompt(&server, 2, session, "write the note");
+    let _frames = collect_until_idle(&server, session);
+    server.close_stdin();
+    server.join();
+
+    // A fresh server reads the old session's log: the events response
+    // carries the saved change reports, so the window shows the cards.
+    let root = dir.join("sessions");
+    let changes = dsh_agent::session_store::read_turn_changes(&root, session);
+    assert_eq!(changes.len(), 1, "one saved report for the turn");
+    assert_eq!(changes[0]["turn"], json!(1));
+    assert!(
+        changes[0]["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .any(|f| f["path"] == json!("noted.txt")),
+        "the written file is in the saved report: {}",
+        changes[0]["files"]
+    );
+
+    // A session with no reports gives an empty list, never an error.
+    assert!(dsh_agent::session_store::read_turn_changes(&root, "no-such-session").is_empty());
 }

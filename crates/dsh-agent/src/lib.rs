@@ -22,6 +22,7 @@ pub mod read_output;
 pub mod serve;
 pub mod session_log;
 pub mod session_store;
+pub mod snapshot;
 pub mod todo;
 pub mod todo_tools;
 

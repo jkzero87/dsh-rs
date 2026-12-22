@@ -112,6 +112,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -137,6 +138,7 @@ use crate::live::{self, LiveSummarizer, TimedTools};
 use crate::local_tools::LocalTools;
 use crate::session_log::{AttachOptions, SessionWriter, WriterOptions, resolve_root};
 use crate::session_store;
+use crate::snapshot::{Snapshotter, SNAPSHOT_TIMEOUT};
 use crate::todo::{deployed_reminder_config, TodoState};
 use crate::todo_tools::TodoTools;
 use crate::{Message, RequestHead};
@@ -331,6 +333,12 @@ pub struct ServeConfig {
     /// today; when it is on, the tools join the tools array and each session
     /// keeps its own job registry.
     pub background_jobs: bool,
+    /// Piece 11: the root of the per-turn file-change snapshots. `None`
+    /// selects [`crate::snapshot::DEFAULT_SNAPSHOT_ROOT`] under the home;
+    /// the tests point it at a temporary folder so a test run never writes
+    /// into the real home. A root that cannot be built disables the reports
+    /// (one line on stderr); the turns themselves never fail for it.
+    pub snapshot_root: Option<PathBuf>,
 }
 
 /// Runs the server until stdin closes: blocks until the reader and the
@@ -356,6 +364,10 @@ pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeC
         }
         None => None,
     };
+    // Piece 11: the per-turn file-change snapshots. One snapshotter for the
+    // whole server: every session's worker snapshots its own folder against
+    // it, and the private git dirs never touch the projects' own `.git`.
+    let snapshots = build_snapshotter(&config);
     let (prompt_tx, prompt_rx) = mpsc::channel::<WorkItem>();
 
     let reader_out = Arc::clone(&output);
@@ -385,6 +397,7 @@ pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeC
     let dispatcher_shared = Arc::clone(&shared);
     let dispatcher_pending = Arc::clone(&pending_calls);
     let dispatcher_config = Arc::clone(&config);
+    let dispatcher_snapshots = snapshots.clone();
     let dispatcher = thread::spawn(move || {
         dispatcher_loop(
             prompt_rx,
@@ -393,6 +406,7 @@ pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeC
             dispatcher_pending,
             dispatcher_config,
             refresher,
+            dispatcher_snapshots,
         )
     });
 
@@ -401,6 +415,27 @@ pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeC
     // the process dies with the panic.
     let _ = dispatcher.join();
     let _ = reader.join();
+}
+
+/// Piece 11: the server's file-change snapshotter. The configured root when
+/// the config carries one (the tests do, so they never write into the real
+/// home), the default under the home otherwise. `None` when neither can be
+/// built: turns then simply carry no file-change reports, and the one line
+/// below is the whole trace.
+fn build_snapshotter(config: &ServeConfig) -> Option<Arc<Snapshotter>> {
+    match &config.snapshot_root {
+        Some(root) => Some(Arc::new(Snapshotter::new(
+            root.clone(),
+            SNAPSHOT_TIMEOUT,
+        ))),
+        None => match Snapshotter::from_home(SNAPSHOT_TIMEOUT) {
+            Ok(snapshotter) => Some(Arc::new(snapshotter)),
+            Err(e) => {
+                eprintln!("dsh-rs serve: file-change snapshots disabled: {e}");
+                None
+            }
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1370,7 +1405,17 @@ fn handle_events(
         }
     };
     match session_store::read_events(&root, &session_id) {
-        Ok(events) => output.send(&response_frame(id, json!({"events": events}))),
+        Ok(events) => {
+            // Piece 11: the saved per-turn change reports, so reopening an
+            // old session shows its cards again. An unreadable or missing
+            // report directory is simply no cards — the endpoint never fails
+            // on one.
+            let changes = session_store::read_turn_changes(&root, &session_id);
+            output.send(&response_frame(
+                id,
+                json!({"events": events, "changes": changes}),
+            ))
+        }
         Err(e) => output.send(&error_frame(
             id,
             INTERNAL_ERROR,
@@ -1509,6 +1554,7 @@ fn dispatcher_loop(
     pending_calls: Arc<PendingCalls>,
     config: Arc<ServeConfig>,
     refresher: Option<Arc<LibraryRefresher>>,
+    snapshots: Option<Arc<Snapshotter>>,
 ) {
     // Session id -> the session's worker queue.
     let mut senders: HashMap<String, Sender<WorkItem>> = HashMap::new();
@@ -1526,6 +1572,9 @@ fn dispatcher_loop(
                 // Piece B3: every worker of the server asks through the one
                 // refresher, so two sessions never refresh at once.
                 let worker_refresher = refresher.clone();
+                // Piece 11: every worker snapshots its own session's folder
+                // through the one snapshotter.
+                let worker_snapshots = snapshots.clone();
                 let handle = thread::spawn(move || {
                     worker_loop(
                         rx,
@@ -1534,6 +1583,7 @@ fn dispatcher_loop(
                         worker_pending,
                         worker_config,
                         worker_refresher,
+                        worker_snapshots,
                     )
                 });
                 workers.push(handle);
@@ -1756,6 +1806,7 @@ fn worker_loop(
     pending_calls: Arc<PendingCalls>,
     config: Arc<ServeConfig>,
     refresher: Option<Arc<LibraryRefresher>>,
+    snapshots: Option<Arc<Snapshotter>>,
 ) {
     // One session per worker: the map holds at most one runtime.
     let mut sessions: HashMap<String, SessionRuntime> = HashMap::new();
@@ -1890,6 +1941,15 @@ fn worker_loop(
                     }
                 };
 
+                // Piece 11: the turn's file-change snapshots. The start tree
+                // is taken here — before the first model call, so before the
+                // first tool runs — and the end tree right after the turn,
+                // also when the turn is stopped or fails. A failure of either
+                // snapshot is one line on stderr and the turn simply carries
+                // no report: a turn never fails for it.
+                let turn_folder = session_folder(&shared, &session_id);
+                let start_tree = take_turn_snapshot(snapshots.as_deref(), turn_folder.as_deref(), "start");
+
                 run_turn(
                     runtime,
                     &session_id,
@@ -1901,6 +1961,32 @@ fn worker_loop(
                     &pending_calls,
                     &interrupted,
                 );
+
+                // Without a start tree there is nothing to diff, and the
+                // start's failure line already told the story: no end
+                // snapshot, no second line.
+                let end_tree = if start_tree.is_some() {
+                    take_turn_snapshot(snapshots.as_deref(), turn_folder.as_deref(), "end")
+                } else {
+                    None
+                };
+                if let (Some(snapshotter), Some(folder), Some(start), Some(end)) = (
+                    snapshots.as_deref(),
+                    turn_folder.as_deref(),
+                    start_tree.as_deref(),
+                    end_tree.as_deref(),
+                ) {
+                    report_turn_changes(
+                        snapshotter,
+                        folder,
+                        start,
+                        end,
+                        &session_id,
+                        turn,
+                        runtime,
+                        &output,
+                    );
+                }
 
                 // Piece: background commands: the runtime the turn used, kept
                 // so `follow_up` can poll the session's job registry while
@@ -1946,6 +2032,113 @@ fn worker_loop(
     // The worker ends only on stdin close or a dropped queue: the running
     // turn already stopped at its next boundary. The dispatcher shuts the
     // state down once, after joining every worker.
+}
+
+/// Piece 11: the folder a session's tools run in — the cwd its route
+/// recorded, or the route's own cwd when the session is not in the state
+/// yet (the same lookup [`run_turn`] makes). `None` when neither exists:
+/// the turn carries no reports.
+fn session_folder(shared: &Arc<Shared>, session_id: &str) -> Option<PathBuf> {
+    let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+    match state.sessions.get(session_id) {
+        Some(cwd) => Some(cwd.clone()),
+        None => state.route.as_ref().map(|route| route.cwd.clone()),
+    }
+}
+
+/// Piece 11: one snapshot of the session's folder — the turn's `start` or
+/// `end` tree. `None` on any failure (timeout, git error, a folder that is
+/// `$HOME` or `/`), after one line on stderr: the turn goes on without a
+/// report, and never fails for it.
+fn take_turn_snapshot(
+    snapshotter: Option<&Snapshotter>,
+    folder: Option<&Path>,
+    which: &str,
+) -> Option<String> {
+    let (snapshotter, folder) = (snapshotter?, folder?);
+    match snapshotter.snapshot(folder) {
+        Ok(snapshot) => Some(snapshot.tree),
+        Err(e) => {
+            eprintln!("dsh-rs serve: {which} snapshot failed: {e}");
+            None
+        }
+    }
+}
+
+/// Piece 11: diff the turn's two trees and, when files changed, publish the
+/// report: a `session.changes` notification on the wire, and the same
+/// payload saved beside the session log (`changes/turn-N.json`, mode 0600)
+/// so an old session shows its cards again. Nothing of this reaches the
+/// model — the conversation is untouched, and the requests stay byte for
+/// byte what they were before the piece.
+#[allow(clippy::too_many_arguments)]
+fn report_turn_changes(
+    snapshotter: &Snapshotter,
+    folder: &Path,
+    start: &str,
+    end: &str,
+    session_id: &str,
+    turn: u64,
+    runtime: &SessionRuntime,
+    output: &Arc<OutWriter>,
+) {
+    let changes = match snapshotter.diff(folder, start, end) {
+        Ok(changes) => changes,
+        Err(e) => {
+            eprintln!("dsh-rs serve: turn change diff failed: {e}");
+            return;
+        }
+    };
+    if changes.is_empty() {
+        return;
+    }
+    let mut payload = changes.payload();
+    payload["sessionId"] = json!(session_id);
+    payload["turn"] = json!(turn);
+    // Save beside the session log first: a client that closes before the
+    // notification lands still finds the report when it reopens the session.
+    if let Some(log) = runtime.writer.path() {
+        save_turn_changes(log, turn, &payload);
+    }
+    output.send(&notification("session.changes", payload));
+}
+
+/// Piece 11: the saved report beside the session log: `<session dir>/
+/// changes/turn-N.json`, the directory 0700 and the file 0600 like the log
+/// itself. A failure is one line on stderr; the notification still goes out.
+fn save_turn_changes(log_path: &Path, turn: u64, payload: &Value) {
+    let Some(session_dir) = log_path.parent() else {
+        return;
+    };
+    let changes_dir = session_dir.join("changes");
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    builder.mode(0o700);
+    if let Err(e) = builder.create(&changes_dir) {
+        eprintln!("dsh-rs serve: changes dir failed: {e}");
+        return;
+    }
+    let file = changes_dir.join(format!("turn-{turn}.json"));
+    let data = match serde_json::to_vec(payload) {
+        Ok(data) => data,
+        Err(e) => {
+            eprintln!("dsh-rs serve: changes payload failed: {e}");
+            return;
+        }
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    options.create(true);
+    options.truncate(true);
+    options.mode(0o600);
+    match options.open(&file) {
+        Ok(mut file) => {
+            if let Err(e) = file.write_all(&data) {
+                eprintln!("dsh-rs serve: changes write failed: {e}");
+            }
+        }
+        Err(e) => eprintln!("dsh-rs serve: changes file failed: {e}"),
+    }
 }
 
 /// What the session's worker does after a turn (or a skipped one): the
