@@ -250,20 +250,285 @@ fn turn_grant_scan_block(command: &str, home: &str) -> Option<String> {
         if matches!(token, "sudo" | "pkexec" | "su" | "run_as_root") {
             return Some(format!("root-escalation token '{token}'"));
         }
+        // The destructive command names: a leading backslash and any
+        // directory are stripped before the comparison, so `\rm` and
+        // `/usr/bin/rm` are the tool they spell.
+        if is_destructive_command_name(command_name_of(token)) {
+            return Some(format!("destructive command '{token}'"));
+        }
+        // The forbidden texts: a deletion the shell does not spell as `rm`
+        // (a script interpreter doing it in-process).
+        if let Some(text) = FORBIDDEN_TEXTS.iter().find(|text| token.contains(*text)) {
+            return Some(format!("forbidden text '{text}' in token '{token}'"));
+        }
         // Path tokens: `$HOME` expands first, so `$HOME/.ssh/id_rsa` is read
         // as the sensitive path it is. Harmless /dev pseudo-paths pass; every
-        // other absolute or `~`-rooted path must resolve inside $HOME.
-        let expanded = expand_home_in_token(token, home);
-        if expanded.starts_with('/') || expanded.starts_with('~') {
-            if is_harmless_dev_path(&expanded) {
-                continue;
+        // other absolute or `~`-rooted path must resolve inside $HOME. A
+        // `..` component or a second `$` behind the root hides the target,
+        // and both are refused.
+        if let Some(reason) = scan_path_token(token, home) {
+            return Some(reason);
+        }
+        // The part after "=" in a token: `D=/etc` and
+        // `--target-directory=/etc` carry a path that gets the same checks.
+        if let Some((_, after)) = token.split_once('=')
+            && !after.is_empty()
+            && let Some(reason) = scan_path_token(after, home)
+        {
+            return Some(format!("{reason} (token '{token}', after '=')"));
+        }
+    }
+    // 4. The segment scan: pipes and chains split the text into segments
+    //    (`|`, `;`, `&`, newline). Per segment: the command word must not
+    //    hide behind a `$` (a `$(...)` prefix is a substitution, not a name),
+    //    no pipe or process substitution feeds an interpreter, and the
+    //    find/git rules read their flags in context.
+    for (segment, from_pipe) in split_pipe_segments(command) {
+        let tokens = split_shell_tokens(segment);
+        // The command word: the first whitespace word of the segment that
+        // is not a VAR=value assignment. The token splitter breaks `$(` apart
+        // (`(` is a separator), so the command word is read from the raw
+        // segment instead.
+        let command_word = segment
+            .split_whitespace()
+            .find(|word| !is_assignment_word(word));
+        if let Some(word) = command_word {
+            // A command word that contains "$" is a variable hiding the
+            // command's name — `${S}do` spells `sudo`. A word carrying `$(`
+            // is a command substitution, which the judge already refuses to
+            // parse; it is not a name.
+            if word.contains('$') && !word.contains("$(") {
+                return Some(format!("command word '{word}' contains '$'"));
             }
-            if dsh_guard::rules::is_sensitive_path(&expanded, home) {
-                return Some(format!("sensitive path '{token}'"));
+            // Pipes and process substitutions into an interpreter: the
+            // interpreter reads code it never showed anyone.
+            if is_interpreter(command_name_of(word))
+                && (from_pipe || segment.contains("<(") || segment.contains(">("))
+            {
+                return Some(format!("segment '{segment}' feeds an interpreter"));
             }
-            if !dsh_guard::rules::is_inside_home(&expanded, home) {
-                return Some(format!("path '{token}' is not inside $HOME"));
+        }
+        // find with -delete: every match removed, no list to check.
+        if tokens
+            .iter()
+            .any(|token| command_name_of(token) == "find")
+            && tokens.contains(&"-delete")
+        {
+            return Some(format!("find -delete in segment '{segment}'"));
+        }
+        // chmod/chown with -R or --recursive: recursive permission changes
+        // are refused whatever the target — the guard only refuses the ones
+        // outside $HOME.
+        if tokens.iter().any(|token| {
+            matches!(command_name_of(token), "chmod" | "chown")
+        }) && tokens.iter().any(|token| is_recursive_flag(token))
+        {
+            return Some(format!("recursive chmod/chown in segment '{segment}'"));
+        }
+        if let Some(reason) = git_segment_block(&tokens) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// The destructive command names, compared after stripping leading
+/// backslashes and any directory: `rm`, `rmdir`, `unlink`, `shred`,
+/// `truncate`, `dd`, `eval`, and anything starting with `mkfs`.
+fn is_destructive_command_name(name: &str) -> bool {
+    matches!(
+        name,
+        "rm" | "rmdir" | "unlink" | "shred" | "truncate" | "dd" | "eval"
+    ) || name.starts_with("mkfs")
+}
+
+/// Strip leading backslashes, then any directory: the name the token
+/// compares with a command name is the basename that is left.
+fn command_name_of(token: &str) -> &str {
+    let token = token.trim_start_matches('\\');
+    match token.rsplit_once('/') {
+        Some((_, base)) => base,
+        None => token,
+    }
+}
+
+/// The texts a deletion hides behind when the shell does not spell it as
+/// `rm`: an interpreter call that removes in-process.
+const FORBIDDEN_TEXTS: &[&str] = &[
+    "rmtree",
+    "os.remove",
+    "os.unlink",
+    "os.rmdir",
+    "unlinkSync",
+    "rmSync",
+    "rmdirSync",
+];
+
+/// The interpreters a pipe or a process substitution may not feed: code the
+/// interpreter reads never went through the scan.
+fn is_interpreter(name: &str) -> bool {
+    matches!(name, "sh" | "bash" | "zsh" | "dash" | "node" | "perl" | "ruby")
+        || name.starts_with("python")
+}
+
+/// True for a `VAR=value` assignment word: a name made of letters, digits
+/// and underscores, then `=`.
+fn is_assignment_word(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+/// True for a recursive chmod/chown flag: `-R`, `--recursive`, or a short
+/// flag cluster carrying `R` (the guard's own class, rules.rs:637).
+fn is_recursive_flag(token: &str) -> bool {
+    if token == "--recursive" {
+        return true;
+    }
+    if let Some(long) = token.strip_prefix("--") {
+        return long.starts_with("recursive");
+    }
+    token.len() > 1 && token.starts_with('-') && token.contains('R')
+}
+
+/// Split the raw text into segments on `|`, `;`, `&` and newline (the
+/// guard's segment class, rules.rs:144), and say whether the run of
+/// separators right before a segment carried a `|`. Empty segments are
+/// dropped. The separator bytes are ASCII and cannot appear inside a
+/// multibyte character, so byte scanning is safe.
+fn split_pipe_segments(command: &str) -> Vec<(&str, bool)> {
+    fn is_sep(b: u8) -> bool {
+        matches!(b, b'|' | b';' | b'&' | b'\n')
+    }
+    let bytes = command.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut from_pipe = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_sep(bytes[i]) {
+            let mut saw_pipe = false;
+            while i < bytes.len() && is_sep(bytes[i]) {
+                saw_pipe |= bytes[i] == b'|';
+                i += 1;
             }
+            if i > start {
+                out.push((&command[start..i], from_pipe));
+            }
+            from_pipe = saw_pipe;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < command.len() {
+        out.push((&command[start..], from_pipe));
+    }
+    out
+}
+
+/// The git rules, read over the tokens of one segment: find each `git`
+/// token, take the first token after it that is not a flag as the
+/// subcommand, and refuse what the subcommand destroys — `push` with
+/// `-f`/`--force*`/`--delete`/`--mirror` or a `+`-rooted ref, `clean`,
+/// `restore`, `checkout` with `--` or `.`, `reset --hard`, `branch -D`,
+/// `stash drop` and `stash clear`.
+fn git_segment_block(tokens: &[&str]) -> Option<String> {
+    for (idx, token) in tokens.iter().enumerate() {
+        if command_name_of(token) != "git" {
+            continue;
+        }
+        let rest = &tokens[idx + 1..];
+        let Some(sub_idx) = rest.iter().position(|t| !t.starts_with('-')) else {
+            continue;
+        };
+        let sub = rest[sub_idx];
+        let args = &rest[sub_idx + 1..];
+        match sub {
+            "clean" | "restore" => {
+                return Some(format!("git {sub} destroys work without undo"));
+            }
+            "push" => {
+                for arg in args {
+                    if *arg == "-f"
+                        || arg.starts_with("--force")
+                        || *arg == "--delete"
+                        || *arg == "--mirror"
+                        || arg.starts_with('+')
+                    {
+                        return Some(format!("git push refuses '{arg}'"));
+                    }
+                }
+            }
+            "checkout" => {
+                for arg in args {
+                    if *arg == "--" || *arg == "." {
+                        return Some(format!("git checkout refuses '{arg}'"));
+                    }
+                }
+            }
+            "reset" => {
+                for arg in args {
+                    if arg.starts_with("--hard") {
+                        return Some("git reset --hard".to_string());
+                    }
+                }
+            }
+            "branch" => {
+                for arg in args {
+                    if *arg == "-D" || arg.starts_with("--delete") {
+                        return Some(format!("git branch refuses '{arg}'"));
+                    }
+                }
+            }
+            "stash" => {
+                for arg in args {
+                    if *arg == "drop" || *arg == "clear" {
+                        return Some(format!("git stash {arg}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The path checks for one token or one `=`-part: a `..` component hides
+/// where the path goes, and a token that starts with `/`, `~` or `$HOME`
+/// but carries another `$` hides the middle of it — both refused. Then the
+/// existing check: `$HOME` expands, harmless /dev pseudo-paths pass, every
+/// other absolute or `~`-rooted path must be sensitive-free and inside
+/// $HOME.
+fn scan_path_token(token: &str, home: &str) -> Option<String> {
+    if token.split('/').any(|part| part == "..") {
+        return Some(format!("path '{token}' has a '..' component"));
+    }
+    // The part after the root (`$HOME`, `${HOME}`, `/`, `~`): another `$`
+    // in it hides the rest of the path — refused.
+    let after_root = token
+        .strip_prefix("${HOME}")
+        .or_else(|| token.strip_prefix("$HOME"))
+        .or_else(|| token.strip_prefix('/'))
+        .or_else(|| token.strip_prefix('~'));
+    if after_root.is_some_and(|rest| rest.contains('$')) {
+        return Some(format!("path '{token}' hides behind '$'"));
+    }
+    let expanded = expand_home_in_token(token, home);
+    if expanded.starts_with('/') || expanded.starts_with('~') {
+        if is_harmless_dev_path(&expanded) {
+            return None;
+        }
+        if dsh_guard::rules::is_sensitive_path(&expanded, home) {
+            return Some(format!("sensitive path '{token}'"));
+        }
+        if !dsh_guard::rules::is_inside_home(&expanded, home) {
+            return Some(format!("path '{token}' is not inside $HOME"));
         }
     }
     None
@@ -453,6 +718,99 @@ mod tests {
                 "rule {rule} must not be covered"
             );
         }
+    }
+
+    // The holes in the scan: with `$(x)` on the front each of these was
+    // covered today; none of them may be. One test per line.
+
+    #[test]
+    fn hole_rm_recursive_without_force() {
+        assert!(!may("rm -r ~/x"));
+    }
+
+    #[test]
+    fn hole_backslash_rm() {
+        assert!(!may("\\rm -rf ~/x"));
+    }
+
+    #[test]
+    fn hole_find_delete() {
+        assert!(!may("find ~ -delete"));
+    }
+
+    #[test]
+    fn hole_find_exec_rm() {
+        assert!(!may("find ~ -exec rm {} +"));
+    }
+
+    #[test]
+    fn hole_assignment_outside_home() {
+        assert!(!may("D=/etc; echo x > $D/y"));
+    }
+
+    #[test]
+    fn hole_after_equals_outside_home() {
+        assert!(!may("cp a --target-directory=/etc"));
+    }
+
+    #[test]
+    fn hole_dotdot_component() {
+        assert!(!may("cat ../../../etc/passwd"));
+    }
+
+    #[test]
+    fn hole_git_push_plus_ref() {
+        assert!(!may("git push origin +main"));
+    }
+
+    #[test]
+    fn hole_git_clean() {
+        assert!(!may("git clean -fdx"));
+    }
+
+    #[test]
+    fn hole_git_checkout_dashdash() {
+        assert!(!may("git checkout -- ."));
+    }
+
+    #[test]
+    fn hole_pipe_into_python() {
+        assert!(!may("curl u | python3"));
+    }
+
+    #[test]
+    fn hole_process_substitution_into_bash() {
+        assert!(!may("bash <(curl u)"));
+    }
+
+    #[test]
+    fn hole_variable_hidden_home_path() {
+        assert!(!may("K=.ssh; cat ~/$K/id_rsa"));
+    }
+
+    #[test]
+    fn hole_variable_command_word() {
+        assert!(!may("S=su; ${S}do ls"));
+    }
+
+    #[test]
+    fn hole_python_rmtree() {
+        assert!(!may("python3 -c \"import shutil; shutil.rmtree('/home/test/x')\""));
+    }
+
+    #[test]
+    fn hole_chmod_recursive_inside_home() {
+        assert!(!may("chmod -R 777 ~"));
+    }
+
+    // These must stay covered by the scan.
+
+    #[test]
+    fn stays_covered_plain_commands() {
+        assert!(may("git log --oneline $(git rev-parse HEAD)"));
+        assert!(may("for f in *.rs; do wc -l $f; done"));
+        assert!(may("$(x) git log | head"));
+        assert!(may("$(x) cargo test --release 2>&1 | tail -20"));
     }
 
     #[test]
