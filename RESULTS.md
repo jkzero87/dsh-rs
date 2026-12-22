@@ -3095,3 +3095,72 @@ restore-on-resume path is wired and tested.
 Checks: `cargo test --release -p dsh-agent` 173 passed / 0 failed; app tests 79 passed / 0
 failed; `cargo clippy --all-targets` exits 0 in both workspaces (the three pre-existing lints
 are the only warnings); `cargo build --release -p dsh-agent` and the app release build succeed.
+
+## Compaction: policy B simulation (2026-12-21)
+
+**Question.** Masking rewrites old tool results and breaks the model server's prompt cache
+from the first masked message on: the next request re-reads everything after it (real session
+e7f4c1ca…: after the masks at 18:20 and 18:28 the next requests had 61459 and 63070 new
+tokens and took 12.6 s and 21.3 s). Masking only down to 90% of compact_at makes it happen
+again within minutes (5 compaction points between 18:20 and 18:31). Policy B was proposed:
+when above the trigger, mask every eligible result except the newest 8 tool results (ignore
+the 17% tail for masking only), aiming at 70% of compact_at; summary only if still above 90%.
+
+**Rule, fixed before measuring.** Keep B only if it re-reads fewer total tokens AND makes no
+more summary calls than A, over all logs.
+
+**Method.** `scratch/compaction/replay.py --sim` replays every real session log and simulates
+both policies over the whole session. Logs: a frozen snapshot of ~/.local/share/dsh-rs/sessions
+(scratch/compaction/logs-snapshot/, 35 logs — the live log of the running session grows between
+runs); 8 logs carry compaction events. Both policies get the same fake checkpoint (10.4 KB, the
+median of 25 real checkpoints). Cache model: any rewrite of the conversation invalidates the
+cache past the fixed 2585-token prefix, so the re-read after an event is the conversation size
+after it; the task's literal model (re-read past the first masked message) is printed beside it
+and gives the same decision. A = today: above the trigger, mask outside the retained tail until
+at or under 90% of compact_at, summary if still above. B = as proposed above. B2 = the literal
+reading of "newest 8 tool results": protect exactly the newest 8 result messages (older results
+of the same assistant get masked too); the summary stops at their assistant boundary so no pair
+is orphaned.
+
+| session | A events | A re-read | A summaries | B events | B re-read | B summaries | B2 events | B2 re-read | B2 summaries | B under 0.7 | B2 under 0.7 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0347b9ba | 2 | 154306 | 0 | 2 | 152233 | 0 | 2 | 152233 | 0 | 1/2 | 0/2 |
+| 13f76250 | 3 | 171358 | 1 | 3 | 174804 | 1 | 3 | 174804 | 1 | 1/3 | 0/3 |
+| 395e7a74 | 7 | 422620 | 6 | 7 | 505712 | 5 | 7 | 502448 | 6 | 1/7 | 0/7 |
+| 45d7ef29 | 9 | 573462 | 4 | 13 | 739551 | 7 | 13 | 739551 | 7 | 1/13 | 0/13 |
+| 5415559c | 3 | 116686 | 2 | 3 | 187103 | 1 | 3 | 187103 | 1 | 0/3 | 0/3 |
+| b6e94490 | 2 | 156295 | 0 | 2 | 152338 | 0 | 2 | 152252 | 0 | 1/2 | 0/2 |
+| dd26637b | 1 | 68401 | 0 | 1 | 70160 | 0 | 1 | 70160 | 0 | 0/1 | 0/1 |
+| e7f4c1ca | 10 | 493891 | 5 | 10 | 508989 | 5 | 10 | 508888 | 5 | 1/10 | 0/10 |
+| TOTAL | 37 | 2157020 | 18 | 41 | 2490891 | 19 | 41 | 2487439 | 20 | 6/41 | 0/41 |
+
+task's literal model (re-read past the first masked message): A 1116745, B 1406093, B2 1366878
+
+RULE: keep B only if it re-reads fewer total tokens AND makes no more summary calls than A.
+  B : re-read 2490891 < A 2157020: NO; summaries 19 <= A 18: NO
+  B2: re-read 2487439 < A 2157020: NO; summaries 20 <= A 18: NO
+DECISION: KEEP A (no variant of B satisfies the rule)
+
+**Decision: KEEP A.** B fails the rule on both counts: it re-reads 2490891 tokens against A's
+2157020 (+15.5%) and makes 19 summary calls against 18. B2 fails too (2487439; 20 summaries).
+The task's literal re-read model gives the same verdict (A 1116745 vs B 1406093). No code
+change in crates/dsh-agent/src/compaction.rs.
+
+Why B loses: (1) the newest 8 tool results often span more than the 17% tail (~18.3K tokens),
+so B protects more than today's tail, masks less, and re-triggers sooner — in 45d7ef29 it made
+13 masking events against A's 9. (2) After a summary the conversation can hold fewer than 8
+tool results in total, so B masks nothing and summarizes again straight away (45d7ef29: three
+consecutive summaries at 16:53, 16:55, 16:58; one pass had 0 maskable items). (3) The 70% aim
+is rarely reachable: only 6 of B's 41 masking passes landed at or under the target — the 8
+protected results alone often exceed 70% of compact_at.
+
+**Fidelity.** Simulated policy A against the real log e7f4c1ca: all 10 events at the right
+times (18:20…18:57), right kinds (mask, mask, summary, mask, summary, mask, summary, mask,
+summary, summary), right item counts, and predicted re-reads within ±10% of the real requests'
+inputTokens (62175 vs 61459; 76794 vs 73410; 23810 vs 23051; 67963 vs 63070; 24063 vs 26153;
+80691 vs 76920; 23606 vs 23985; 81926 vs 78613; 28307 vs 31403; 24555 vs 23585). One known
+divergence: in 395e7a74 the real summaries failed (the simulation assumes they succeed).
+
+**Tool location.** replay.py and the snapshot live under scratch/compaction/ (gitignored, not
+committed). Reproduce with: `python3 scratch/compaction/replay.py --sim
+scratch/compaction/logs-snapshot`.
