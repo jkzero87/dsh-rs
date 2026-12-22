@@ -27,7 +27,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, TitleBar, TITLE_BAR_HEIGHT};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -2157,9 +2157,13 @@ impl Render for ChatView {
                         // One place for row spacing: the wrapper carries the
                         // top margin so render_item stays about content.
                         let gap = row_gap(view.active_items(), index);
+                        // Design task step 1: transcript rows carry a 1.4 line
+                        // height (in rems, gpui's relative unit); the assistant
+                        // prose overrides it to 1.55 on its own text view.
                         div()
                             .w_full()
                             .mt(gap)
+                            .line_height(rems(1.4))
                             .child(view.render_item(index, &weak, cx))
                             .into_any_element()
                     })
@@ -2704,8 +2708,15 @@ impl Render for ChatView {
                                 .gap_2()
                                 .w_full()
                                 .text_sm()
+                                // The ✓/▶/○ marker is a fixed-width MONO box
+                                // (Dosis has no glyphs for them, ○ included).
                                 .child(
                                     div()
+                                        .w(px(14.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .font_family(theme::MONO)
                                         .text_color(marker_color)
                                         .child(shown.marker()),
                                 )
@@ -2715,6 +2726,7 @@ impl Render for ChatView {
                                         .whitespace_nowrap()
                                         .overflow_hidden()
                                         .text_color(text_color)
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .child(entry.content.clone()),
                                 ),
                         );
@@ -3003,7 +3015,17 @@ impl Render for ChatView {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .child(div().text_sm().child(title))
+                                // Design task step 1: the active session's
+                                // title is 600 (Dosis SemiBold); the rest of
+                                // the rows keep the 500 body weight.
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .when(active, |this| {
+                                            this.font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .child(title),
+                                )
                                 .child(
                                     div()
                                         .text_sm()
@@ -3021,7 +3043,7 @@ impl Render for ChatView {
             // to the wash alone (the layout test covers that).
             let sidebar_photo = self.theme_dir.join("wallpaper-blur.jpg");
             div()
-                .w(px(240.))
+                .w(theme::SIDEBAR_WIDTH)
                 .flex()
                 .flex_col()
                 .min_h_0()
@@ -3125,8 +3147,12 @@ impl Render for ChatView {
                 // the fill and only the edge goes full magenta (the skin
                 // keeps the fill there too).
                 .child(
+                    // Design task step 1: the New session button's label is
+                    // 700 (Dosis Bold). The kit Button sets no font_weight of
+                    // its own, so the label inherits it from this wrapper.
                     div()
                         .p_2()
+                        .font_weight(FontWeight::BOLD)
                         .child(
                             Button::new("new-session")
                                 .label("New session")
@@ -3259,6 +3285,10 @@ impl Render for ChatView {
             .size_full()
             .bg(tokens.colors.background)
             .text_color(tokens.colors.foreground)
+            // Design task step 1: the default body weight is 500 (Dosis
+            // Medium). Plain divs inherit family, size and this weight from
+            // the root; only 500/600/700 are embedded, never 400.
+            .font_weight(FontWeight::MEDIUM)
             .flex()
             .flex_col()
             .child(
@@ -3393,7 +3423,15 @@ impl ChatView {
                             }
                         }
                     })
-                    .child(format!("{marker} reasoning · {preview}"));
+                    // The ▸/▾ marker is a fixed-width MONO box (Dosis lacks
+                    // it); the preview text follows.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(marker_box(marker))
+                            .child(format!("reasoning · {preview}")),
+                    );
                 if item.open {
                     div()
                         .child(row)
@@ -3415,7 +3453,18 @@ impl ChatView {
                 .child(
                     chat.text_states
                         .get(&index)
-                        .map(|ts| TextView::new(ts).selectable(true).stream_fade(true).into_any_element())
+                        // Design task step 1: the MONO/13 px code style and a
+                        // 1.55 line height for the assistant prose. gpui's
+                        // line height is a rem/px length, not a pure font
+                        // multiplier, so 1.55 is expressed in rems.
+                        .map(|ts| {
+                            TextView::new(ts)
+                                .selectable(true)
+                                .stream_fade(true)
+                                .style(text_view_style())
+                                .line_height(rems(1.55))
+                                .into_any_element()
+                        })
                         .unwrap_or_else(|| div().into_any_element()),
                 ),
             ItemKind::ToolCall => {
@@ -3451,7 +3500,9 @@ impl ChatView {
                         note = Some(job.text());
                     }
                 }
-                let mut line = format!("{marker} {}", tool.name);
+                // The marker is drawn separately in a fixed-width MONO box
+                // (Dosis has no ✓/✗/⋯ glyphs); the name, args and note follow.
+                let mut line = tool.name.clone();
                 if !tool.args.is_empty() {
                     line.push(' ');
                     line.push_str(&tool.args);
@@ -3474,7 +3525,10 @@ impl ChatView {
                     })
                     .child(
                         div()
+                            .flex()
+                            .items_center()
                             .text_color(color)
+                            .child(marker_box(marker))
                             .child(line),
                     )
             }
@@ -3589,7 +3643,7 @@ impl ChatView {
                                     .child(
                                         div()
                                             .max_h(px(240.))
-                                            .font_family("monospace")
+                                            .font_family(theme::MONO)
                                             .text_sm()
                                             .overflow_y_scrollbar()
                                             .child(info.target.clone()),
@@ -3613,7 +3667,7 @@ impl ChatView {
                                     )
                                     .child(
                                         div()
-                                            .font_family("monospace")
+                                            .font_family(theme::MONO)
                                             .text_sm()
                                             .child(detail.text.clone()),
                                     )
@@ -3699,7 +3753,15 @@ impl ChatView {
                             }
                         }
                     })
-                    .child(format!("{marker} {n} files changed"))
+                    // The ▸/▾ marker is a fixed-width MONO box (Dosis lacks
+                    // it), grouped tight against the count.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(marker_box(marker))
+                            .child(format!("{n} files changed")),
+                    )
                     .child(
                         div()
                             .text_color(theme::nn_diff_add_fg())
@@ -3764,7 +3826,7 @@ impl ChatView {
                                     )
                                     .child(
                                         div()
-                                            .font_family("monospace")
+                                            .font_family(theme::MONO)
                                             .text_color(theme::nn_ink())
                                             .child(path),
                                     )
@@ -3836,9 +3898,9 @@ fn row_gap(items: &[Item], index: usize) -> Pixels {
         return px(0.);
     }
     if is_block(items[index - 1].kind) || is_block(items[index].kind) {
-        px(12.)
+        theme::SP_MD
     } else {
-        px(4.)
+        theme::SP_XS
     }
 }
 
@@ -3861,6 +3923,33 @@ fn first_line_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// A status marker (✓ ✗ ▸ ▾ ▶ ⋯ ○) in JetBrains Mono inside a fixed-width
+/// box. Dosis has no glyphs for these, so they must come from MONO; the fixed
+/// box keeps the transcript rows aligned (design task step 1). The colour is
+/// inherited, so callers set `text_color` on a parent.
+fn marker_box(marker: &'static str) -> impl IntoElement {
+    div()
+        .w(px(14.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(theme::MONO)
+        .child(marker)
+}
+
+/// The assistant text view's style (design task step 1): fenced code renders
+/// in JetBrains Mono at 13 px. Every other `TextViewStyle` field is left at
+/// its default — the kit folds them onto the active theme, so an untouched
+/// field keeps its themed value. STEP 3 extends this with the paragraph gap
+/// and the list markers.
+fn text_view_style() -> TextViewStyle {
+    TextViewStyle::default().code_block(
+        StyleRefinement::default()
+            .font_family(theme::MONO)
+            .text_size(px(13.)),
+    )
+}
+
 /// Piece 11: one file's diff as coloured monospace lines. A line starting
 /// `+` is added (green on its tint), `-` removed (red on its tint), anything
 /// else — context, hunk headers, file headers — neutral. A binary file has no
@@ -3880,7 +3969,7 @@ fn diff_block(file: &state::FileChange) -> impl IntoElement {
     div()
         .px_2()
         .py_1()
-        .font_family("monospace")
+        .font_family(theme::MONO)
         .text_sm()
         .flex()
         .flex_col()
@@ -4137,9 +4226,21 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            // Design task step 1: register the embedded Dosis / JetBrains
+            // Mono faces before the first window opens. On failure, log one
+            // line and keep today's fonts — the window must still open.
+            let fonts_registered = match theme::register_embedded_fonts(&cx.text_system()) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!(
+                        "dsh-app: embedded fonts failed to register, keeping system fonts: {e}"
+                    );
+                    false
+                }
+            };
             // Piece 10 step 5: the Neon Nocturno palette over the kit's
             // dark theme (tokens, buttons, scrollbars, title bar).
-            theme::apply_neon_nocturno(cx);
+            theme::apply_neon_nocturno(cx, fonts_registered);
             cx.bind_keys([KeyBinding::new("escape", Stop, Some(CHAT_CONTEXT))]);
             // The kit TitleBar draws min/max/close itself; client-side
             // decorations are what make those controls appear on Linux

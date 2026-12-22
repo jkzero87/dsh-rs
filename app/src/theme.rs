@@ -12,9 +12,14 @@
 //! in a comment at the use site (see also the piece 10 step 5 entry in
 //! RESULTS.md).
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use gpui::*;
+// The HUD parts below build plain divs, so the fluent-builder and element
+// traits must be in scope here too (the same ones the window uses).
+use gpui::base::ElementExt as _;
+use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::Theme;
 
 /// Hex + alpha helper: `nn_hex(0xFF2E88, 0x33)` is `#FF2E8833`.
@@ -213,6 +218,56 @@ pub fn nn_button_secondary_hover() -> Hsla {
     nn_hex(0x22E4F2, 0x33)
 }
 
+// ---------------------------------------------------------------------------
+// Fonts (design task step 1)
+// ---------------------------------------------------------------------------
+
+/// The body/prose family. The three weights (500/600/700) are distinct faces
+/// of this one family, so `font_family` + `font_weight` pick the face. Only
+/// 500/600/700 are embedded — never request 400.
+pub const DOSSIS_FAMILY: &str = "Dosis";
+
+/// The monospace family: code, diffs and every status marker (✓ ✗ ▸ ▾ ▶ ⋯ ○),
+/// which Dosis has no glyphs for. One constant replaces every
+/// `font_family("monospace")` in the window.
+pub const MONO: &str = "JetBrains Mono";
+
+// Text sizes (design task step 2), named in one place. `TEXT_BODY` is the
+// body size and the theme's rem base; `TEXT_SMALL` is secondary text;
+// `TEXT_LABEL` is the 12 px HUD label (see [`hud_label`]).
+pub const TEXT_BODY: Pixels = px(17.);
+pub const TEXT_SMALL: Pixels = px(15.);
+pub const TEXT_LABEL: Pixels = px(12.);
+
+/// Body text size, the rem base (design task step 1).
+pub const BODY_FONT_SIZE: Pixels = TEXT_BODY;
+
+// The embedded static faces. Dosis ships upstream as a variable font; these
+// are its wght=500/600/700 instances (fonttools varLib.instancer, see
+// RESULTS.md). JetBrains Mono Regular is the only weight embedded. The TTFs
+// and their OFL licences live in `app/assets/fonts`.
+static DOSIS_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Dosis-Medium.ttf");
+static DOSIS_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Dosis-SemiBold.ttf");
+static DOSIS_BOLD: &[u8] = include_bytes!("../assets/fonts/Dosis-Bold.ttf");
+static JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+
+/// The embedded font files as byte blobs, in registration order.
+pub fn embedded_fonts() -> Vec<Cow<'static, [u8]>> {
+    vec![
+        Cow::Borrowed(DOSIS_MEDIUM),
+        Cow::Borrowed(DOSIS_SEMIBOLD),
+        Cow::Borrowed(DOSIS_BOLD),
+        Cow::Borrowed(JETBRAINS_MONO_REGULAR),
+    ]
+}
+
+/// Register the embedded fonts with the text system. Returns `Err` with the
+/// backend's reason when the faces cannot be loaded; the caller then keeps
+/// today's fonts (design task step 1: the window must still open).
+pub fn register_embedded_fonts(text_system: &TextSystem) -> Result<()> {
+    text_system.add_fonts(embedded_fonts())
+}
+
 /// Where the wallpapers live: `$HOME/.local/share/dsh-rs/theme`. The app
 /// copies the lab theme's `wallpaper.jpg` and `wallpaper-blur.jpg` there
 /// (see RESULTS.md); the layout tests point `theme_dir` somewhere empty to
@@ -227,7 +282,12 @@ pub fn default_theme_dir() -> PathBuf {
 /// startup, after `Theme::change(ThemeMode::Dark, ...)`. The kit projects
 /// these colours onto the scrollbar theme on every theme update, so the
 /// scrollbar tokens below reach the real scrollbars through `sync_base`.
-pub fn apply_neon_nocturno(cx: &mut App) {
+///
+/// `fonts_registered` is whether [`register_embedded_fonts`] succeeded. When
+/// it did, the theme switches to the embedded Dosis / JetBrains Mono faces
+/// (design task step 1); when it did not, today's fonts stay and the window
+/// still opens.
+pub fn apply_neon_nocturno(cx: &mut App, fonts_registered: bool) {
     Theme::update(cx, |theme| {
         // Surfaces.
         theme.colors.background = nn_bg();
@@ -276,7 +336,111 @@ pub fn apply_neon_nocturno(cx: &mut App) {
         theme.colors.scrollbar_thumb_hover = nn_cyan();
         // Controls round to the skin's 8 px.
         theme.radius = px(8.);
+        // Fonts (design task step 1): the embedded Dosis body at 17 px and
+        // JetBrains Mono for code and markers. Only when the faces actually
+        // registered — otherwise today's fonts stay (the window still opens).
+        if fonts_registered {
+            theme.font_family = DOSSIS_FAMILY.into();
+            theme.font_size = BODY_FONT_SIZE;
+            theme.mono_font_family = MONO.into();
+            theme.mono_font_size = px(13.);
+        }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Design tokens and HUD parts (design task step 2)
+// ---------------------------------------------------------------------------
+//
+// The spacing and width tokens the window agrees on, plus three small
+// reusable HUD pieces drawn with plain divs. The text-size tokens
+// (TEXT_BODY / TEXT_SMALL / TEXT_LABEL) live with the fonts above.
+
+/// Spacing scale: the gaps, paddings and margins of the HUD, named once.
+pub const SP_XS: Pixels = px(4.);
+pub const SP_SM: Pixels = px(8.);
+pub const SP_MD: Pixels = px(12.);
+pub const SP_LG: Pixels = px(16.);
+pub const SP_XL: Pixels = px(24.);
+
+/// The reading column (design task step 3): messages, rows, cards, the task
+/// list and the composer share one centred column at most this wide.
+pub const CONTENT_WIDTH: Pixels = px(760.);
+
+/// The session sidebar's width.
+pub const SIDEBAR_WIDTH: Pixels = px(240.);
+
+/// The HUD label colour: a muted cyan that reads as a system label rather
+/// than body text. The contrast test below holds it to the 4.5:1 floor.
+pub fn nn_hud_label() -> Hsla {
+    Hsla::from(rgb(0x6FB9C2))
+}
+
+/// The "off" fill of a [`segment_bar`]: a dark teal block.
+pub fn nn_segment_empty() -> Hsla {
+    Hsla::from(rgb(0x12343B))
+}
+
+/// A fixed HUD label: monospace, 12 px, the muted HUD cyan. For fixed labels
+/// only — the ones written in upper case like "TODAY //" or "CTX" — never for
+/// file or folder names, which are content, not labels.
+pub fn hud_label(text: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .font_family(MONO)
+        .text_size(TEXT_LABEL)
+        .text_color(nn_hud_label())
+        .child(text.into())
+}
+
+/// Two cyan L-shaped HUD corners — 10 px arms, 2 px thick — for the
+/// top-left and bottom-right of a card. Add as the card's last child; the
+/// card must be `relative`, have square corners and a 1 px [`nn_line`]
+/// border, and the corners sit over that border.
+pub fn hud_corners() -> impl IntoElement {
+    let top_left = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(px(10.))
+        .h(px(10.))
+        .child(div().absolute().top_0().left_0().w(px(10.)).h(px(2.)).bg(nn_cyan()))
+        .child(div().absolute().top_0().left_0().w(px(2.)).h(px(10.)).bg(nn_cyan()));
+    let bottom_right = div()
+        .absolute()
+        .bottom_0()
+        .right_0()
+        .w(px(10.))
+        .h(px(10.))
+        .child(div().absolute().bottom_0().right_0().w(px(10.)).h(px(2.)).bg(nn_cyan()))
+        .child(div().absolute().bottom_0().right_0().w(px(2.)).h(px(10.)).bg(nn_cyan()));
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(top_left)
+        .child(bottom_right)
+}
+
+/// A progress bar of `total` blocks, 7x9 px each and 2 px apart: the first
+/// `filled` are cyan (the running/active neon), the rest the dark teal "off"
+/// fill. Used by the task line and the context figure (design task step 5).
+pub fn segment_bar(filled: usize, total: usize) -> impl IntoElement {
+    let filled = filled.min(total);
+    div()
+        .flex()
+        .flex_row()
+        .children((0..total).map(|i| {
+            let on = i < filled;
+            let mut block = div()
+                .w(px(7.))
+                .h(px(9.))
+                .bg(if on { nn_cyan() } else { nn_segment_empty() });
+            if i > 0 {
+                block = block.ml(px(2.));
+            }
+            block
+        }))
 }
 
 // ---------------------------------------------------------------------------
@@ -290,9 +454,89 @@ mod tests {
     // inside its own expansion (see the note at the top of layout_test.rs).
     use super::{
         nn_accent, nn_accent_foreground, nn_bg, nn_card_solid, nn_diff_add_bg, nn_diff_add_fg,
-        nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink,
+        nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink, nn_hud_label, register_embedded_fonts,
+        DOSSIS_FAMILY, MONO,
     };
-    use gpui::Hsla;
+    use gpui::{font, px, FontWeight, Hsla, TextSystem};
+    use std::sync::OnceLock;
+
+    // Design task step 1: the embedded fonts. These need a real text system —
+    // the noop one cannot shape text — so each test uses the platform's
+    // headless text system, the same CosmicTextSystem the window gets (the
+    // kit enables x11). Built once per process and shared.
+    fn fonts() -> &'static TextSystem {
+        static TS: OnceLock<TextSystem> = OnceLock::new();
+        TS.get_or_init(|| {
+            let ts = TextSystem::new(gpui_kit::platform::current_platform(true).text_system());
+            register_embedded_fonts(&ts).expect("the embedded fonts must register");
+            ts
+        })
+    }
+
+    #[test]
+    fn embedded_families_resolve_after_registration() {
+        let ts = fonts();
+        let dosis = ts
+            .get_font_for_id(ts.resolve_font(&font(DOSSIS_FAMILY)))
+            .map(|f| f.family.to_string());
+        let mono = ts
+            .get_font_for_id(ts.resolve_font(&font(MONO)))
+            .map(|f| f.family.to_string());
+        assert_eq!(dosis.as_deref(), Some(DOSSIS_FAMILY));
+        assert_eq!(mono.as_deref(), Some(MONO));
+    }
+
+    #[test]
+    fn dosis_weights_are_three_distinct_faces() {
+        let ts = fonts();
+        let at = |w| {
+            let mut f = font(DOSSIS_FAMILY);
+            f.weight = w;
+            ts.resolve_font(&f)
+        };
+        let (medium, semibold, bold) = (
+            at(FontWeight::MEDIUM),
+            at(FontWeight::SEMIBOLD),
+            at(FontWeight::BOLD),
+        );
+        // Three distinct font ids are three distinct faces: the instancer's
+        // 500/600/700 instances, each picked by weight. (Weight 400 is not
+        // embedded and snaps to the 500 face, so it is not tested here; and
+        // `get_font_for_id` cannot confirm the weight because a 400 request
+        // shares the 500 face's id and the cache returns an arbitrary key.)
+        assert_ne!(medium, semibold, "Dosis 500 and 600 must be different faces");
+        assert_ne!(semibold, bold, "Dosis 600 and 700 must be different faces");
+        assert_ne!(medium, bold, "Dosis 500 and 700 must be different faces");
+        // Each weight still resolves inside the Dosis family.
+        for id in [medium, semibold, bold] {
+            let f = ts.get_font_for_id(id).expect("resolved face");
+            assert_eq!(f.family.to_string(), DOSSIS_FAMILY);
+        }
+    }
+
+    #[test]
+    fn dosis_covers_latin_extended_and_arrow() {
+        let ts = fonts();
+        let id = ts.resolve_font(&font(DOSSIS_FAMILY));
+        for ch in ['á', 'é', 'í', 'ó', 'ú', 'ñ', '¿', '¡', '·', '→'] {
+            assert!(
+                ts.advance(id, px(17.), ch).is_ok(),
+                "Dosis is missing {ch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jetbrains_mono_covers_every_marker() {
+        let ts = fonts();
+        let id = ts.resolve_font(&font(MONO));
+        for ch in ['✓', '✗', '▸', '▾', '▶', '⋯', '○'] {
+            assert!(
+                ts.advance(id, px(13.), ch).is_ok(),
+                "JetBrains Mono is missing {ch:?}"
+            );
+        }
+    }
 
     /// HSL to sRGB channels in 0..=1, the input of the WCAG luminance.
     fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
@@ -383,5 +627,29 @@ mod tests {
         // Context lines sit on the solid card fill, uncoloured.
         let ratio = contrast(nn_dim_ink(), nn_card_solid());
         assert!(ratio >= 4.5, "context text on card is {:.2}:1", ratio);
+    }
+
+    // Design task step 2: the HUD label colour and the dim ink the muted
+    // rows use must read on the dark surfaces they sit on, at the 4.5:1
+    // floor. The HUD label goes on the window background and the solid card;
+    // the dim ink on the background (the reading panel is the same near-black
+    // as nn_bg, design task step 3).
+    #[test]
+    fn hud_label_reads_on_the_surfaces_it_uses() {
+        let on_bg = contrast(nn_hud_label(), nn_bg());
+        let on_card = contrast(nn_hud_label(), nn_card_solid());
+        assert!(on_bg >= 4.5, "hud label on bg is {:.2}:1", on_bg);
+        assert!(
+            on_card >= 4.5,
+            "hud label on card is {:.2}:1",
+            on_card
+        );
+    }
+
+    #[test]
+    fn dim_ink_reads_on_the_background() {
+        // Tool/reasoning rows draw their name in the dim ink over the panel.
+        let ratio = contrast(nn_dim_ink(), nn_bg());
+        assert!(ratio >= 4.5, "dim ink on bg is {:.2}:1", ratio);
     }
 }
