@@ -79,6 +79,12 @@ pub const DEFAULT_COMPACT_AT: u64 =
     CONTEXT_WINDOW - OUTPUT_RESERVE_TOKENS - SAFETY_MARGIN_TOKENS;
 /// The retained recent tail is this fraction of the trigger.
 const TAIL_RATIO: f64 = 0.17;
+/// The fallback tokens-per-byte ratio when no response has been priced yet
+/// (a session just reopened, whose basis is empty): one token per four
+/// bytes, the usual English estimate. Only [`Compactor::compact_now`] uses
+/// it — the automatic path never prices by it, its trigger waits for the
+/// first response.
+const FALLBACK_RATIO: f64 = 0.25;
 /// The summary request's `max_completion_tokens`: 16K, so the summary's
 /// thinking cannot eat the whole budget (the 2026-12-21 audit: a summary
 /// that ran 2.5 minutes spent the old 8K cap on reasoning).
@@ -290,6 +296,20 @@ enum CompactOutcome {
     Failed(String),
 }
 
+/// What [`Compactor::compact_now`] — the on-demand compaction the window's
+/// `/compact` asks for — ended as.
+#[derive(Debug)]
+pub enum CompactNow {
+    /// The checkpoint landed (or the plan alone rewrote the conversation and
+    /// a summary spliced the checkpoint): the estimated tokens of the next
+    /// request before and after.
+    Done { before: f64, after: f64 },
+    /// Nothing sat before the tail to summarize: no model call was made.
+    NothingToCompact,
+    /// Every summary attempt was rejected; the reason is the last one.
+    Failed(String),
+}
+
 /// The byte range of one compaction: whole messages `[first, last]`
 /// (indices into the conversation's messages, after the developer one),
 /// priced by the estimate.
@@ -423,6 +443,106 @@ impl Compactor {
                 + basis.completion_tokens as f64
                 + pushed as f64 * ratio,
         )
+    }
+
+    /// The tokens-per-byte ratio to price by: the last request's own ratio
+    /// when the basis is usable, [`FALLBACK_RATIO`] when no response has
+    /// been priced yet. The automatic path only ever prices with a usable
+    /// basis (its trigger waits for the first response), so this returns
+    /// the same value it computed inline; only [`Compactor::compact_now`]
+    /// sees the fallback, on a session whose basis is still empty.
+    fn ratio(&self) -> f64 {
+        match self.basis.as_ref() {
+            Some(basis) if basis.request_bytes > 0 && basis.prompt_tokens > 0 => {
+                basis.prompt_tokens as f64 / basis.request_bytes as f64
+            }
+            _ => FALLBACK_RATIO,
+        }
+    }
+
+    /// The on-demand compaction (the window's `/compact`): whatever the
+    /// estimate, the rewrite plan applies and the summary runs on what
+    /// remains, with the same tail, user ledger and events as the automatic
+    /// path. Differences from [`Compactor::before_call`]:
+    ///
+    /// - it ignores the failure mark — the user asked for it — but a failure
+    ///   still sets it and a success clears it, so the automatic path's
+    ///   growth wait sees the same marks;
+    /// - it works when no estimate exists yet (a session just reopened,
+    ///   whose basis is empty), pricing the conversation at
+    ///   [`FALLBACK_RATIO`] tokens per byte;
+    /// - `instructions` reaches the summary request alone: the text the
+    ///   user asked to preserve in particular goes at the end of
+    ///   [`COMPACTION_INSTRUCTION`]. Without text the instruction is
+    ///   byte-identical to the automatic path's.
+    ///
+    /// When nothing sits before the tail to summarize, it returns
+    /// [`CompactNow::NothingToCompact`] without calling the model.
+    pub fn compact_now(
+        &mut self,
+        conversation: &mut Conversation,
+        summarizer: &mut dyn Summarizer,
+        log: &mut impl SessionLog,
+        turn: u64,
+        user_ledger: Option<&mut UserLedger>,
+        instructions: Option<&str>,
+    ) -> CompactNow {
+        // Per call: the flag reflects this call (the loop reads
+        // [`Compactor::conversation_changed`] after it).
+        self.changed = false;
+        // The size before: the priced estimate once a response has been
+        // priced, the byte fallback when none has (a reopened session).
+        let before = self
+            .estimate(conversation)
+            .unwrap_or_else(|| conversation.messages_end() as f64 * FALLBACK_RATIO);
+        // The rewrite plan, priced by the same tail the automatic path uses:
+        // whatever the estimate, the plan applies and the summary runs on
+        // what remains.
+        let ratio = self.ratio();
+        let tail_start = self.tail_start_at(conversation, ratio);
+        if let Some(tail_start) = tail_start {
+            let plan = self.rewrite_plan_at(conversation, tail_start);
+            if !plan.is_empty() {
+                self.apply_prune_plan(conversation, log, &plan, before);
+                self.changed = true;
+            }
+        }
+        // Nothing before the tail to summarize: no model call, no events.
+        let Some(range) = tail_start.and_then(|tail_start| self.range_at(conversation, tail_start, ratio))
+        else {
+            return CompactNow::NothingToCompact;
+        };
+        match self.compact_range(
+            conversation,
+            summarizer,
+            log,
+            turn,
+            user_ledger,
+            &range,
+            instructions,
+            true,
+        ) {
+            CompactOutcome::Done => {
+                // A success clears the failure mark, as the automatic path's
+                // does.
+                self.failure_mark = None;
+                let after = self
+                    .estimate(conversation)
+                    .unwrap_or_else(|| conversation.messages_end() as f64 * FALLBACK_RATIO);
+                eprintln!(
+                    "compaction (on demand): checkpoint spliced; estimate {:.0} -> {:.0} tokens",
+                    before, after
+                );
+                CompactNow::Done { before, after }
+            }
+            CompactOutcome::EmptyRange => CompactNow::NothingToCompact,
+            CompactOutcome::Failed(rejection) => {
+                // A failure still sets the mark, as the automatic path's
+                // does — the user asked for this one, not for a retry.
+                self.failure_mark = Some(before);
+                CompactNow::Failed(rejection)
+            }
+        }
     }
 
     /// The pre-call check (requirement 5): compact when the estimate crosses
@@ -573,6 +693,13 @@ impl Compactor {
         let Some(tail_start) = self.tail_start(conversation) else {
             return Vec::new();
         };
+        self.rewrite_plan_at(conversation, tail_start)
+    }
+
+    /// The plan against a known tail: [`Compactor::rewrite_plan`] computes the
+    /// tail with the basis's own ratio, [`Compactor::compact_now`] with the
+    /// tail it already walked. The plan itself is the same function.
+    fn rewrite_plan_at(&self, conversation: &mut Conversation, tail_start: usize) -> Vec<PruneItem> {
         let spans = conversation.message_spans().to_vec();
         let opening = self.opening_messages.min(spans.len());
         if opening >= tail_start {
@@ -655,12 +782,7 @@ impl Compactor {
         plan: &[PruneItem],
         estimate_before: f64,
     ) {
-        let ratio = match self.basis.as_ref() {
-            Some(basis) if basis.request_bytes > 0 && basis.prompt_tokens > 0 => {
-                basis.prompt_tokens as f64 / basis.request_bytes as f64
-            }
-            _ => 0.0,
-        };
+        let ratio = self.ratio();
         for item in plan.iter().rev() {
             let message = Message::ToolResult {
                 content: item.new_content.clone(),
@@ -699,22 +821,53 @@ impl Compactor {
         summarizer: &mut dyn Summarizer,
         log: &mut impl SessionLog,
         turn: u64,
-        mut user_ledger: Option<&mut UserLedger>,
+        user_ledger: Option<&mut UserLedger>,
     ) -> CompactOutcome {
         let Some(range) = self.select_range(conversation) else {
             return CompactOutcome::EmptyRange;
         };
+        self.compact_range(conversation, summarizer, log, turn, user_ledger, &range, None, false)
+    }
+
+    /// One compaction transaction on a known range: log `compaction/start`,
+    /// ask for the summary (up to `1 + COMPACTION_RETRIES` attempts, each
+    /// checked), splice the checkpoint in place, and log `compaction/summary`
+    /// + `compaction/end` — or close with the failure. The automatic path
+    /// ([`Compactor::compact`]) reaches it with dsh's instruction alone;
+    /// [`Compactor::compact_now`] reaches it with the text the user asked to
+    /// preserve in particular appended to the instruction.
+    #[allow(clippy::too_many_arguments)]
+    fn compact_range(
+        &mut self,
+        conversation: &mut Conversation,
+        summarizer: &mut dyn Summarizer,
+        log: &mut impl SessionLog,
+        turn: u64,
+        mut user_ledger: Option<&mut UserLedger>,
+        range: &Range,
+        instruction: Option<&str>,
+        on_demand: bool,
+    ) -> CompactOutcome {
         let Some(compaction_id) = uuid_v4() else {
             return CompactOutcome::Failed("no uuid for the compaction id".to_string());
         };
         log.compaction_start(turn, &compaction_id);
-        eprintln!(
-            "compaction: estimate above {trigger}, shadowing messages {first}..={last} ({tokens} est tokens)",
-            trigger = self.compact_at,
-            first = range.first,
-            last = range.last,
-            tokens = range.tokens,
-        );
+        if on_demand {
+            eprintln!(
+                "compaction (on demand): shadowing messages {first}..={last} ({tokens} est tokens)",
+                first = range.first,
+                last = range.last,
+                tokens = range.tokens,
+            );
+        } else {
+            eprintln!(
+                "compaction: estimate above {trigger}, shadowing messages {first}..={last} ({tokens} est tokens)",
+                trigger = self.compact_at,
+                first = range.first,
+                last = range.last,
+                tokens = range.tokens,
+            );
+        }
 
         // The verbatim block (piece 9b): every ledger entry before the
         // replaced range's end except the first message — the protected
@@ -751,12 +904,25 @@ impl Compactor {
         };
 
         // The summary request: the conversation's exact bytes up to the end
-        // of the range, dsh's instruction as the final user message, and the
-        // same tail with the summary's token cap.
+        // of the range, the instruction as the final user message, and the
+        // same tail with the summary's token cap. The instruction is dsh's,
+        // byte-identical when the user gave no text; with text, the text the
+        // user asked to preserve in particular goes at the end of it — the
+        // constant ends with a line break, so the text starts on its own.
+        let owned_instruction;
+        let instruction_text = match instruction.map(str::trim) {
+            Some(text) if !text.is_empty() => {
+                owned_instruction = format!(
+                    "{COMPACTION_INSTRUCTION}The user asked to preserve in particular: {text}"
+                );
+                &owned_instruction
+            }
+            _ => COMPACTION_INSTRUCTION,
+        };
         let request = conversation.summary_request(
             range.end_offset,
             SUMMARY_MAX_TOKENS,
-            COMPACTION_INSTRUCTION,
+            instruction_text,
         );
 
         let mut rejection = String::new();
@@ -853,6 +1019,15 @@ impl Compactor {
             return None;
         }
         let ratio = basis.prompt_tokens as f64 / basis.request_bytes as f64;
+        self.tail_start_at(conversation, ratio)
+    }
+
+    /// The tail walk, priced by any ratio: [`Compactor::tail_start`] calls it
+    /// with the basis's own ratio (the automatic path),
+    /// [`Compactor::compact_now`] with [`Compactor::ratio`] — possibly the
+    /// fallback ratio of a session whose basis is still empty. The rest of
+    /// the walk is the same function for both.
+    fn tail_start_at(&self, conversation: &Conversation, ratio: f64) -> Option<usize> {
         let spans = conversation.message_spans();
         let opening = self.opening_messages.min(spans.len());
         // Walk back from the last message until the accumulated estimate
@@ -890,6 +1065,13 @@ impl Compactor {
         let tail_start = self.tail_start(conversation)?;
         let basis = self.basis.as_ref()?;
         let ratio = basis.prompt_tokens as f64 / basis.request_bytes as f64;
+        self.range_at(conversation, tail_start, ratio)
+    }
+
+    /// The range between the opening and `tail_start`, priced by any ratio:
+    /// [`Compactor::select_range`] calls it with the basis's own ratio,
+    /// [`Compactor::compact_now`] with [`Compactor::ratio`].
+    fn range_at(&self, conversation: &Conversation, tail_start: usize, ratio: f64) -> Option<Range> {
         let spans = conversation.message_spans();
         let first = self.opening_messages.min(spans.len());
         let last = tail_start - 1;

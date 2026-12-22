@@ -16,11 +16,11 @@ use dsh_agent::agent_loop::{
     run_logged_compacting,
 };
 use dsh_agent::compaction::{
-    CHECKPOINT_PREAMBLE, COMPACTION_RETRIES, Compactor, MASK_HEAD_CHARS, MASK_MARKER,
-    PRUNE_HEAD_CHARS, PRUNE_MARKER, PRUNE_TAIL_CHARS, PRUNE_THRESHOLD_CHARS, Summarizer,
-    SUMMARY_CLOSE_TAG, SUMMARY_MAX_TOKENS, SUMMARY_OPEN_TAG, SUMMARY_RETRY_GROWTH_TOKENS,
-    USER_MESSAGES_HEADING, USER_MESSAGES_LIMIT, UserEntry, UserLedger, mask_text, prune_text,
-    user_messages_block,
+    CHECKPOINT_PREAMBLE, COMPACTION_RETRIES, Compactor, CompactNow,
+    MASK_HEAD_CHARS, MASK_MARKER, PRUNE_HEAD_CHARS, PRUNE_MARKER, PRUNE_TAIL_CHARS,
+    PRUNE_THRESHOLD_CHARS, Summarizer, SUMMARY_CLOSE_TAG, SUMMARY_MAX_TOKENS, SUMMARY_OPEN_TAG,
+    SUMMARY_RETRY_GROWTH_TOKENS, USER_MESSAGES_HEADING, USER_MESSAGES_LIMIT, UserEntry, UserLedger,
+    mask_text, prune_text, user_messages_block,
 };
 use dsh_agent::conversation::Conversation;
 use dsh_agent::live::OpeningMessage;
@@ -2591,4 +2591,442 @@ fn a_masked_result_is_never_masked_again() {
         !request.contains(CHECKPOINT_PREAMBLE),
         "the failed summary spliced nothing"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The on-demand compaction (the window's `/compact`): compact_now applies
+// the plan and runs the summary whatever the estimate — below the trigger,
+// with no estimate at all — and returns Done with the tokens before and
+// after, NothingToCompact without a model call, or Failed with the reason.
+// ---------------------------------------------------------------------------
+
+/// The opening plus `groups` tool groups: each group is one assistant message
+/// with a `read` call and a [`RESULT_FILLER`]-character result, over the mask
+/// threshold and under the prune threshold, so the plan masks them.
+fn groups_conversation(groups: usize) -> Conversation {
+    let mut conversation = opened_conversation();
+    for step in 1..=groups {
+        conversation.push(&Message::Assistant {
+            content: Some(format!("working on step {step}")),
+            reasoning_content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: format!("call-{step}"),
+                name: "read".to_string(),
+                arguments: "{}".to_string(),
+            }],
+        });
+        conversation.push(&Message::ToolResult {
+            content: format!("RESULT-call-{step}-{}", "x".repeat(RESULT_FILLER)),
+            tool_call_id: format!("call-{step}"),
+        });
+    }
+    conversation
+}
+
+/// Prices the conversation the way the loop prices it after a response.
+fn price(compactor: &mut Compactor, conversation: &mut Conversation, prompt_tokens: i64) {
+    let bytes = conversation.request().len();
+    let messages_end = conversation.messages_end();
+    compactor.on_response(bytes, messages_end, &usage(prompt_tokens, 0));
+}
+
+/// Below the trigger the on-demand compaction still runs: the plan applies,
+/// the summary splices the checkpoint, and the estimate drops.
+#[test]
+fn compact_now_compacts_below_the_trigger() {
+    let events = Events::new();
+    let mut conversation = groups_conversation(6);
+    // The trigger sits above the estimate: the automatic path would never
+    // compact here, the on-demand one does.
+    let mut compactor = Compactor::new(3, 40_000);
+    price(&mut compactor, &mut conversation, 30_000);
+    let estimate = compactor
+        .estimate(&conversation)
+        .expect("the basis prices the estimate");
+    assert!(
+        estimate < 40_000.0,
+        "the test needs the estimate below the trigger: {estimate}"
+    );
+    let mut summarizer = summarizer_with_checkpoints();
+    summarizer.events = events.clone();
+    let mut log = CountingLog { events: Vec::new() };
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        1,
+        None,
+        None,
+    );
+    match outcome {
+        CompactNow::Done { before, after } => {
+            assert!(
+                (before - estimate).abs() < 1.0,
+                "before is the estimate at the call: {before} vs {estimate}"
+            );
+            assert!(
+                after < before - 1000.0,
+                "the estimate dropped: {before} -> {after}"
+            );
+        }
+        other => panic!("the on-demand compaction compacted below the trigger: {other:?}"),
+    }
+    assert_eq!(
+        summarizer.requests.len(),
+        1,
+        "the summary ran exactly once on what remained"
+    );
+    assert_eq!(log.count("compaction/start"), 1);
+    assert_eq!(log.count("compaction/summary"), 1);
+    assert_eq!(log.count("compaction/end"), 1);
+    assert!(
+        log.count("compaction/prune") >= 1,
+        "the rewrite plan applied before the summary"
+    );
+    assert!(
+        compactor.conversation_changed(),
+        "the conversation changed"
+    );
+    let request = conversation.request();
+    assert!(request.contains(CHECKPOINT_PREAMBLE), "the checkpoint landed");
+    assert!(request.contains("checkpoint 0"), "the summary text landed");
+    assert!(request.contains("TASK-1"), "the opening is untouched");
+    assert!(
+        request.contains("RESULT-call-6-"),
+        "the retained tail kept the last group's result"
+    );
+    assert!(
+        !request.contains("RESULT-call-1-"),
+        "the compacted range's result is gone"
+    );
+    tool_results_keep_their_calls(&request);
+}
+
+/// With nothing before the tail to summarize — a bare opening, or an opening
+/// whose whole body fits the tail — the on-demand compaction makes no model
+/// call and logs no event, with or without a basis.
+#[test]
+fn compact_now_with_nothing_to_compact_makes_no_model_call() {
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::new(),
+        events: Events::new(),
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog { events: Vec::new() };
+
+    // (a) The bare opening, no basis at all — a session just reopened.
+    let mut conversation = opened_conversation();
+    let mut compactor = Compactor::new(3, 12_000);
+    assert!(
+        compactor.estimate(&conversation).is_none(),
+        "the reopened session has no estimate yet"
+    );
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        1,
+        None,
+        None,
+    );
+    assert!(
+        matches!(outcome, CompactNow::NothingToCompact),
+        "the bare opening has nothing to compact: {outcome:?}"
+    );
+    assert!(summarizer.requests.is_empty(), "no model call");
+    assert_eq!(log.count("compaction/start"), 0, "no events at all");
+    assert_eq!(log.count("compaction/prune"), 0);
+
+    // (b) The opening plus one small group that fits the tail, still no
+    // basis: the fallback ratio prices the tail, everything fits it.
+    let mut conversation = opened_conversation();
+    conversation.push(&Message::Assistant {
+        content: Some("working".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call-1".to_string(),
+            name: "read".to_string(),
+            arguments: "{}".to_string(),
+        }],
+    });
+    conversation.push(&Message::ToolResult {
+        content: "ok".to_string(),
+        tool_call_id: "call-1".to_string(),
+    });
+    let mut compactor = Compactor::new(3, 12_000);
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        1,
+        None,
+        None,
+    );
+    assert!(
+        matches!(outcome, CompactNow::NothingToCompact),
+        "the small group fits the tail: {outcome:?}"
+    );
+    assert!(summarizer.requests.is_empty(), "no model call");
+    assert_eq!(log.count("compaction/start"), 0, "no events at all");
+    let request = conversation.request();
+    assert!(request.contains("ok"), "the conversation is untouched");
+}
+
+/// A failed on-demand compaction leaves the conversation usable: the plan
+/// already landed, the tool results keep their calls, and the failure mark
+/// it sets holds the automatic path's growth wait until a success clears it.
+#[test]
+fn compact_now_failure_leaves_the_conversation_usable() {
+    let mut conversation = groups_conversation(6);
+    // A small trigger: the estimate stays above it before and after the
+    // failure, so the mark — not the trigger — decides what the automatic
+    // path does next.
+    let mut compactor = Compactor::new(3, 5_000);
+    price(&mut compactor, &mut conversation, 30_000);
+    let mut log = CountingLog { events: Vec::new() };
+
+    // (1) The summary fails: every attempt answers with an empty turn.
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::new(),
+        events: Events::new(),
+        requests: Vec::new(),
+    };
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        1,
+        None,
+        None,
+    );
+    match outcome {
+        CompactNow::Failed(reason) => assert!(
+            reason.contains("no text summary content"),
+            "the reason is the last rejection: {reason}"
+        ),
+        other => panic!("the empty summaries must fail: {other:?}"),
+    }
+    assert_eq!(
+        summarizer.requests.len(),
+        1 + COMPACTION_RETRIES as usize,
+        "every attempt was made"
+    );
+    assert_eq!(log.count("compaction/start"), 1);
+    assert_eq!(log.count("compaction/end-error"), 1);
+    assert_eq!(log.count("compaction/summary"), 0);
+    // The conversation is usable: valid JSON, every tool result keeps its
+    // call, the opening and the tail intact, the plan already landed.
+    let request = conversation.request();
+    tool_results_keep_their_calls(&request);
+    assert!(request.contains("TASK-1"), "the opening is untouched");
+    assert!(request.contains("RESULT-call-6-"), "the tail is intact");
+    assert!(
+        log.count("compaction/prune") >= 1,
+        "the plan landed before the summary failed"
+    );
+    let prune_after_failure = log.count("compaction/prune");
+
+    // (2) The failure set the mark: the automatic path above the trigger
+    // waits for growth instead of asking for another summary.
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 2, None)
+        .expect("the conversation fits the window");
+    assert_eq!(
+        summarizer.requests.len(),
+        1 + COMPACTION_RETRIES as usize,
+        "the growth wait held: no new summary was asked for"
+    );
+    assert_eq!(log.count("compaction/start"), 1, "no second compaction");
+    assert_eq!(
+        log.count("compaction/prune"),
+        prune_after_failure,
+        "the marked results were not rewritten again"
+    );
+
+    // (3) A success clears the mark: the next on-demand compaction lands.
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::from([summary_turn("Read the files; five steps are done.")]),
+        events: Events::new(),
+        requests: Vec::new(),
+    };
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        2,
+        None,
+        None,
+    );
+    assert!(
+        matches!(outcome, CompactNow::Done { .. }),
+        "the second on-demand compaction landed: {outcome:?}"
+    );
+    assert_eq!(summarizer.requests.len(), 1);
+    assert_eq!(log.count("compaction/summary"), 1);
+
+    // (4) The mark is gone: above the trigger again, the automatic path
+    // asks for a summary instead of waiting. A big user message and one
+    // group give the range substance.
+    conversation.push(&Message::User("z".repeat(6_000)));
+    conversation.push(&Message::Assistant {
+        content: Some("working on step 7".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: "call-7".to_string(),
+            name: "read".to_string(),
+            arguments: "{}".to_string(),
+        }],
+    });
+    conversation.push(&Message::ToolResult {
+        content: format!("RESULT-call-7-{}", "x".repeat(RESULT_FILLER)),
+        tool_call_id: "call-7".to_string(),
+    });
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::from([summary_turn("Step seven is done.")]),
+        events: Events::new(),
+        requests: Vec::new(),
+    };
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 3, None)
+        .expect("the compaction lands");
+    assert_eq!(
+        summarizer.requests.len(),
+        1,
+        "the cleared mark let the automatic path compact"
+    );
+    assert_eq!(log.count("compaction/summary"), 2, "two summaries landed");
+}
+
+/// The text the user asked to preserve in particular reaches the summary
+/// request alone: the conversation's own requests never carry it, and
+/// without text the instruction is byte-identical to the automatic path's.
+#[test]
+fn compact_now_text_reaches_only_the_summary_request() {
+    let text = "the migration order and the ZEBRA-DETAIL decisions";
+
+    // (a) With text: the summary request carries it at the end of dsh's
+    // instruction, the conversation does not.
+    let mut conversation = groups_conversation(6);
+    let mut compactor = Compactor::new(3, 40_000);
+    price(&mut compactor, &mut conversation, 30_000);
+    let mut summarizer = summarizer_with_checkpoints();
+    summarizer.events = Events::new();
+    let mut log = CountingLog { events: Vec::new() };
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        1,
+        None,
+        Some(text),
+    );
+    assert!(
+        matches!(outcome, CompactNow::Done { .. }),
+        "the compaction landed: {outcome:?}"
+    );
+    assert_eq!(summarizer.requests.len(), 1);
+    let summary_request = &summarizer.requests[0];
+    assert!(
+        summary_request.contains("You are performing a CONTEXT CHECKPOINT COMPACTION"),
+        "the summary request carries dsh's instruction"
+    );
+    assert!(
+        summary_request.contains(&format!(
+            "The user asked to preserve in particular: {text}"
+        )),
+        "the text sits at the end of the instruction"
+    );
+    let request = conversation.request();
+    assert!(
+        !request.contains("The user asked to preserve in particular"),
+        "the conversation never carries the ask"
+    );
+    assert!(!request.contains(text), "the conversation never carries the text");
+
+    // (b) Without text: the instruction is byte-identical — no ask line.
+    let mut conversation = groups_conversation(6);
+    let mut compactor = Compactor::new(3, 40_000);
+    price(&mut compactor, &mut conversation, 30_000);
+    let mut summarizer = summarizer_with_checkpoints();
+    summarizer.events = Events::new();
+    let mut log = CountingLog { events: Vec::new() };
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        1,
+        None,
+        None,
+    );
+    assert!(matches!(outcome, CompactNow::Done { .. }));
+    let summary_request = &summarizer.requests[0];
+    assert!(
+        summary_request.contains("You are performing a CONTEXT CHECKPOINT COMPACTION"),
+        "the summary request carries dsh's instruction"
+    );
+    assert!(
+        !summary_request.contains("The user asked to preserve in particular"),
+        "without text the instruction is byte-identical"
+    );
+
+    // (c) Blank text counts as no text.
+    let mut conversation = groups_conversation(6);
+    let mut compactor = Compactor::new(3, 40_000);
+    price(&mut compactor, &mut conversation, 30_000);
+    let mut summarizer = summarizer_with_checkpoints();
+    summarizer.events = Events::new();
+    let mut log = CountingLog { events: Vec::new() };
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        1,
+        None,
+        Some("   \n  "),
+    );
+    assert!(matches!(outcome, CompactNow::Done { .. }));
+    assert!(
+        !summarizer.requests[0].contains("The user asked to preserve in particular"),
+        "blank text adds nothing to the instruction"
+    );
+}
+
+/// A session just reopened has no estimate yet: the on-demand compaction
+/// prices the conversation at the fallback ratio and compacts it anyway.
+#[test]
+fn compact_now_works_without_an_estimate() {
+    let mut conversation = groups_conversation(8);
+    let mut compactor = Compactor::new(3, 12_000);
+    assert!(
+        compactor.estimate(&conversation).is_none(),
+        "the reopened session has no basis yet"
+    );
+    let mut summarizer = summarizer_with_checkpoints();
+    summarizer.events = Events::new();
+    let mut log = CountingLog { events: Vec::new() };
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        1,
+        None,
+        None,
+    );
+    match outcome {
+        CompactNow::Done { before, after } => {
+            let expected = conversation.messages_end() as f64;
+            assert!(
+                before > 0.0 && after < before,
+                "the fallback estimate dropped: {before} -> {after} (end {expected})"
+            );
+        }
+        other => panic!("the reopened session compacted: {other:?}"),
+    }
+    assert_eq!(summarizer.requests.len(), 1, "the summary ran once");
+    assert_eq!(log.count("compaction/start"), 1);
+    assert_eq!(log.count("compaction/end"), 1);
+    let request = conversation.request();
+    assert!(request.contains(CHECKPOINT_PREAMBLE), "the checkpoint landed");
+    assert!(request.contains("TASK-1"), "the opening is untouched");
+    tool_results_keep_their_calls(&request);
 }
