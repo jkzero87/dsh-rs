@@ -18,7 +18,7 @@ Common to all recordings:
 - `events.jsonl`: one JSON object per line, written by an instrumented copy of Basalt (`scratch/e5/basalt-src`).
   `t`, `t0`, `t1` are milliseconds of one monotonic clock; the first line (`ev: start`) pairs it with Unix time.
 - `requests.json`: per request the token ids of the reply, times, draft and expert counts, VRAM, and the engine's own
-  `last line for it.
+  last line for it (`BDONE`, or `BADM 0 0` if it was stopped in its prefill).
 - `stdin.bin`, `stdout.bin`: every byte to and from the engine. `io.tsv` has one row per piece: Unix time, direction
   (`I` to the engine, `O` from it, `E` its log), byte offset, byte length.
 - **Production mode is not repeatable**: experts are split between GPU and CPU by measured time, so a greedy reply can
@@ -91,3 +91,34 @@ The same run as C4: the `ev: window` lines of `scratch/e5/c4/events.jsonl`, one 
 Used by: E5f. The agent can check on the CPU: its lookup proposals against `proposed` where `src` is `lookup` (the text
 so far is the prompt's `ids` plus the `out` lists); its accept rule on every step; its window-size policy from `chance`
 and `accepted`. Still needs one `gpu_check.sh` run: the drafter network's own proposals and the speed gained.
+
+## C3: KV memory (E5d)
+
+Production mode, one engine load, six requests in this order. `scratch/e5/c3/timeline.jsonl` is the file to read: the
+memory events, the engine's protocol lines and its log lines on one clock (`unix`, seconds).
+
+| Request | What it is | Tokens reused | First token |
+|---|---|---|---|
+| `k30_a` | system + one 32.7K user message | 0 | 7.77 s |
+| `k30_next` | `k30_a`, its answer and a new user turn | 32,745, still in VRAM | 0.13 s |
+| `k30_b` | same first 32.7K tokens, but the user message ends differently | **0** | 5.48 s |
+| `k30_next2` | another next turn after `k30_a` | 32,745, back from RAM | 0.51 s |
+| `k30_sys` | `k30_a` with the first system message changed | 0 | 5.49 s |
+| `p100k` | an unrelated 100K prompt | 0 | 18.40 s |
+
+- **Reuse works only from a checkpoint.** The model has recurrent state besides the KV cache, so Basalt can continue only
+  where it saved that state: the end of the user turn, 5 tokens before the end of the prompt. `k30_b` shares almost all
+  its tokens with `k30_a` and still reuses none.
+- `{"unix":...,"what":"kv_grow","t0":...,"t1":...,"cells":[4096,32972],"kv_bytes":[a,b],"expert_slots":[6928,6736],"evicted_experts":[192 numbers],"vram_used":...}`.
+  One cell is one token position. An evicted expert is `layer * 256 + expert`. `kv_release` is the same with fewer cells.
+- KV and the expert cache share one VRAM budget. A grow takes the cache's last slots; the total stays at about
+  15,192 MiB. After a release the slots come back later: no event marks it, but the next event's first
+  `expert_slots` value shows it (6709, then 6735).
+- `PMATCH <handle> <match>:<held>[:turn]`: the tokens the idle slot could give, and the tokens it holds. It covers the slot
+  only: before `k30_next2` it says 0, although the conversation is in RAM.
+- `CONV parked=1 ... evictions=N`: conversations kept in RAM and dropped so far. Log lines give the size of each copy to
+  RAM (499 to 563 MiB) and its time.
+
+Used by: E5d. The agent can check on the CPU: replay the requests and grows through its own allocator, and compare cells,
+slots taken, experts evicted, and which requests reuse what. Still needs one `gpu_check.sh` run: real map, unmap and copy
+times, and that VRAM never runs out.
