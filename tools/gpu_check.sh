@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# gpu_check.sh: run one command on the GPU while production (Qwen4 on Basalt, :8094) is stopped,
+# then ALWAYS bring production back.
+#
+#   tools/gpu_check.sh [--max-minutes N] NAME -- COMMAND...
+#   tools/gpu_check.sh --restore          # only make sure production is up (no command)
+#   tools/gpu_check.sh --status           # is a run active? is production up?
+#
+# Steps: take the lock (refuse if another run is active) -> ~/bin/chao -> wait until the GPU is
+# free -> run COMMAND in its own session -> restore production (~/bin/manifiestate_qwen4) and wait
+# until :8094 answers /v1/models.
+#
+# Results in scratch/gpu/NAME/ (an older NAME/ is renamed NAME.<stamp>/):
+#   stdout, stderr      the command's output
+#   exit_code           the command's exit code; 124 = timeout, 130 = Ctrl+C, 129 = terminal closed
+#                       (SIGHUP), 143 = SIGTERM
+#   duration_s          the command's wall time
+#   gpu_check.log       what this script did, with timestamps
+#   meta.json           all of the above plus the command line and the restore outcome
+# The command gets GPU_CHECK_DIR (the absolute results dir) in its environment.
+#
+# Restore runs on normal exit, on failure, on Ctrl+C, on timeout (default 30 minutes), on SIGTERM
+# and on SIGHUP (terminal closed). Signals that arrive during the restore are ignored, so the
+# restore always finishes. If this script is SIGKILLed, a detached guardian process (it holds the
+# lock too) notices and restores production.
+# Exit code: the command's (or 124/129/130/143); 90 = production could not be restored;
+# 91 = refused (another run active, bad usage); 92 = GPU never became free.
+set -u
+trap ':' PIPE           # a handler, not ignore: children must not inherit an ignored SIGPIPE
+
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+GPU_ROOT=$REPO/scratch/gpu
+LOCK=$GPU_ROOT/.lock
+KEYFILE=${GPU_CHECK_KEYFILE:-/home/jkzero/.config/llama/api_key}
+CHAO=${GPU_CHECK_STOP:-/home/jkzero/bin/chao}
+START=${GPU_CHECK_START:-/home/jkzero/bin/manifiestate_qwen4}
+PORT=8094
+mkdir -p "$GPU_ROOT"
+
+LOGF=/dev/null
+now() { date '+%Y-%m-%d %H:%M:%S'; }
+# say: to the terminal (if it is still there) and to the run log
+say() { local m; m="[gpu_check $(now)] $*"; echo "$m" >>"$LOGF" 2>/dev/null; echo "$m" >&2 2>/dev/null || true; }
+
+# The key goes to curl through a header file on stdin, never on argv or stdout.
+prod_up() {
+  printf 'Authorization: Bearer %s\n' "$(head -1 "$KEYFILE")" |
+    curl -sf -m 5 -H @- "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1
+}
+port_pid() { ss -Htlnp "sport = :$1" | grep -oP 'pid=\K[0-9]+' | head -1; }
+vram_used() { nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1; }
+gpu_pids() { nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' '; }
+
+# restore: production up, or 1. Starts manifiestate_qwen4 detached, waits for its "Qwen4 ready"
+# line (or /v1/models), then kills only the starter's `tail -f` (the server itself is setsid+nohup).
+restore() {
+  if prod_up; then say "production already up"; return 0; fi
+  local try out pid sid i
+  for try in 1 2; do
+    out=$GPU_ROOT/.restore-$(date +%Y%m%d_%H%M%S).log
+    if [[ -n $(port_pid $PORT) ]]; then
+      say "restore: :$PORT listens but /v1/models does not answer; running chao first"
+      "$CHAO" >>"$out" 2>&1 9>&-
+    fi
+    say "restore try $try: starting production ($START, log $out)"
+    # setsid may fork, so the new session writes its own id (its leader's pid) to a file
+    rm -f "$out.sid"
+    setsid -w bash -c 'echo $$ >"$0"; exec nohup "$1"' "$out.sid" "$START" >"$out" 2>&1 </dev/null 9>&- &
+    pid=$!
+    for ((i = 0; i < 50; i++)); do [[ -s $out.sid ]] && break; sleep 0.1; done
+    sid=$(cat "$out.sid" 2>/dev/null)
+    for ((i = 0; i < 660; i++)); do
+      grep -q '^Qwen4 ready on' "$out" 2>/dev/null && break
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 1
+    done
+    # the starter now only runs `tail -f`; end it (its whole session, the server is in another one)
+    [[ -n $sid ]] && kill -- -"$sid" 2>/dev/null
+    rm -f "$out.sid"
+    for ((i = 0; i < 30; i++)); do prod_up && break; sleep 1; done
+    if prod_up; then
+      say "production up: $(grep -m1 '^Qwen4 ready on' "$out")"
+      return 0
+    fi
+    say "restore try $try failed; last lines of $out:"
+    tail -5 "$out" | while IFS= read -r l; do say "  $l"; done
+    "$CHAO" >>"$out" 2>&1 9>&-
+  done
+  return 1
+}
+
+kill_cmd() {
+  [[ -n $CMD_PID ]] || return 0
+  local i
+  kill -0 -- -"$CMD_PID" 2>/dev/null || return 0
+  kill -TERM -- -"$CMD_PID" 2>/dev/null
+  for ((i = 0; i < 15; i++)); do kill -0 -- -"$CMD_PID" 2>/dev/null || break; sleep 1; done
+  if kill -0 -- -"$CMD_PID" 2>/dev/null; then
+    say "command group $CMD_PID still alive after 15 s: SIGKILL"
+    kill -KILL -- -"$CMD_PID" 2>/dev/null
+    sleep 1
+  fi
+}
+
+# Anything the command left on the GPU (a process that escaped its group) must go before the
+# production start, which needs the VRAM. Only our own processes are touched.
+clear_gpu() {
+  local p i left
+  for ((i = 0; i < 20; i++)); do
+    left=""
+    for p in $(gpu_pids); do
+      [[ $(stat -c %U /proc/"$p" 2>/dev/null) == "$USER" ]] && left+="$p "
+    done
+    [[ -z $left ]] && return 0
+    if (( i == 0 )); then say "leftover GPU processes: $left; SIGTERM"; kill $left 2>/dev/null
+    elif (( i == 10 )); then say "leftover GPU processes: $left; SIGKILL"; kill -9 $left 2>/dev/null; fi
+    sleep 1
+  done
+  say "GPU still used by: $(gpu_pids | tr '\n' ' ')"
+}
+
+usage() { sed -n '2,10p' "$0" >&2; exit 91; }
+
+# ---- --restore / --status / --guardian -----------------------------------------------------------
+case ${1:-} in
+  --status)
+    if flock -n "$LOCK" true 2>/dev/null; then echo "no run active"; else echo "a run is active ($(cat "$GPU_ROOT/.active" 2>/dev/null))"; fi
+    if prod_up; then echo "production up"; else echo "production DOWN"; fi
+    exit 0 ;;
+  --restore)
+    exec 9>>"$LOCK"
+    if ! flock -n 9; then echo "gpu_check: a run is active ($(cat "$GPU_ROOT/.active" 2>/dev/null)); it restores production itself" >&2; exit 91; fi
+    trap 'say "signal ignored during restore"' INT TERM HUP
+    restore; exit $(( $? ? 90 : 0 )) ;;
+  --guardian)
+    # internal: started detached with the lock fd 9 inherited. Waits for the run's pid to end; if
+    # production is not up then (the run was SIGKILLed), restores it. Killed by the run on a
+    # normal end.
+    trap 'say "guardian: signal ignored"' INT HUP
+    watched=$2; LOGF=$3
+    while kill -0 "$watched" 2>/dev/null; do sleep 1 9>&-; done
+    say "guardian: run $watched ended without its own restore; restoring"
+    CMD_PID=$(cat "$4" 2>/dev/null)
+    kill_cmd; rm -f "$4"; clear_gpu
+    restore; rc=$?
+    rm -f "$GPU_ROOT/.active"
+    exit $rc ;;
+esac
+
+# ---- arguments -------------------------------------------------------------------------------------
+MAXMIN=30
+if [[ ${1:-} == --max-minutes ]]; then
+  [[ ${2:-} =~ ^[0-9]+([.][0-9]+)?$ ]] || usage
+  MAXMIN=$2; shift 2
+fi
+NAME=${1:-}
+[[ $NAME =~ ^[A-Za-z0-9._-]+$ && ${2:-} == -- && $# -ge 3 ]] || usage
+shift 2
+MAXSEC=$(awk -v m="$MAXMIN" 'BEGIN { s = int(m * 60 + 0.5); print (s < 1 ? 1 : s) }')
+
+# ---- lock: one run at a time ------------------------------------------------------------------------
+exec 9>>"$LOCK"
+if ! flock -n 9; then
+  echo "gpu_check: another run is active ($(cat "$GPU_ROOT/.active" 2>/dev/null)); refusing to start" >&2
+  exit 91
+fi
+echo "$NAME pid $$ since $(now)" >"$GPU_ROOT/.active"
+
+OUT=$GPU_ROOT/$NAME
+[[ -e $OUT ]] && mv "$OUT" "$OUT.$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$OUT"
+LOGF=$OUT/gpu_check.log
+say "run $NAME: max ${MAXSEC}s: $*"
+
+# guardian: restores production if this script dies without doing it (SIGKILL). It inherits fd 9,
+# so the lock stays held until it is done.
+# setsid -f: it is reparented away from this script, so killing this script's whole process tree
+# (as a closing terminal app or an agent harness does) does not reach it.
+setsid -f bash -c 'echo $$ >"$0"; exec nohup "$1" --guardian "$2" "$3" "$4"' \
+  "$OUT/.gsid" "$REPO/tools/gpu_check.sh" $$ "$LOGF" "$OUT/.sid" </dev/null >/dev/null 2>&1
+for ((i = 0; i < 50; i++)); do [[ -s $OUT/.gsid ]] && break; sleep 0.1; done
+GUARD=$(cat "$OUT/.gsid" 2>/dev/null)
+rm -f "$OUT/.gsid"
+
+CMD_PID=""
+CMD_RC=""
+REASON=""
+T0=""
+DUR=""
+RESTORED=no
+FINISHED=0
+
+json_str() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
+
+finish() {
+  (( FINISHED )) && return
+  FINISHED=1
+  # the restore must finish whatever arrives now. A handler, not `trap ''`: an ignored signal
+  # would be inherited by the production server started below.
+  trap 'say "signal ignored during cleanup/restore"' INT TERM HUP
+  kill_cmd
+  if [[ -n $T0 && -z $DUR ]]; then DUR=$(awk -v a="$T0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }'); fi
+  [[ -n $CMD_RC ]] && echo "$CMD_RC" >"$OUT/exit_code"
+  [[ -n $DUR ]] && echo "$DUR" >"$OUT/duration_s"
+  say "command ended: exit_code=${CMD_RC:-none} reason=${REASON:-} duration=${DUR:-}s"
+  clear_gpu
+  if restore; then RESTORED=yes; else RESTORED=no; say "PRODUCTION NOT RESTORED"; fi
+  [[ -n $GUARD ]] && kill "$GUARD" 2>/dev/null
+  {
+    printf '{"name": %s, "command": %s, "max_seconds": %s, ' "$(json_str "$NAME")" "$(json_str "$*")" "$MAXSEC"
+    printf '"exit_code": %s, "reason": %s, "duration_s": %s, "production_restored": %s}\n' \
+      "${CMD_RC:-null}" "$(json_str "${REASON:-}")" "${DUR:-null}" "$([[ $RESTORED == yes ]] && echo true || echo false)"
+  } >"$OUT/meta.json"
+  rm -f "$GPU_ROOT/.active" "$OUT/.sid"
+}
+CMDLINE="$*"
+on_signal() { REASON=$1; CMD_RC=$2; say "got $1"; finish "$CMDLINE"; exit "$CMD_RC"; }
+trap 'on_signal SIGINT 130' INT
+trap 'on_signal SIGTERM 143' TERM
+trap 'on_signal SIGHUP 129' HUP
+trap 'finish "$CMDLINE"' EXIT
+
+# ---- stop production, wait for the GPU -------------------------------------------------------------
+say "stopping production"
+"$CHAO" >>"$LOGF" 2>&1 9>&-
+for ((i = 0; i < 240; i++)); do
+  used=$(vram_used)
+  (( used < 500 )) && [[ -z $(gpu_pids) ]] && break
+  sleep 1
+done
+if (( used >= 500 )) || [[ -n $(gpu_pids) ]]; then
+  say "GPU not free after 240 s (${used} MiB used); not running the command"
+  REASON="gpu busy"; finish "$CMDLINE"; exit 92
+fi
+say "GPU free (${used} MiB used)"
+
+# ---- run the command in its own session, with the time limit ----------------------------------------
+T0=$(date +%s.%N)
+# setsid -w: $! stays alive until the command ends and gives its exit code; the command's own
+# session (the group to kill) is the pid it writes to .sid (setsid may fork).
+GPU_CHECK_DIR=$OUT setsid -w bash -c 'echo $$ >"$0"; exec "$@"' "$OUT/.sid" "$@" \
+  >"$OUT/stdout" 2>"$OUT/stderr" </dev/null 9>&- &
+WAIT_PID=$!
+for ((i = 0; i < 50; i++)); do [[ -s $OUT/.sid ]] && break; sleep 0.1; done
+CMD_PID=$(cat "$OUT/.sid" 2>/dev/null)      # the file stays for the guardian until finish
+deadline=$(( $(date +%s) + MAXSEC ))
+while kill -0 "$WAIT_PID" 2>/dev/null; do
+  if (( $(date +%s) >= deadline )); then
+    REASON="timeout after ${MAXSEC}s"; CMD_RC=124
+    say "$REASON"
+    break
+  fi
+  sleep 0.5 & wait $!          # `wait` so a signal is handled at once
+done
+if [[ -z $CMD_RC ]]; then
+  wait "$WAIT_PID"; CMD_RC=$?
+  REASON="exited"
+  DUR=$(awk -v a="$T0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
+fi
+finish "$CMDLINE"
+trap - EXIT
+[[ $RESTORED == yes ]] || exit 90
+exit "$CMD_RC"
