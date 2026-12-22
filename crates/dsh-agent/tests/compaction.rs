@@ -2635,7 +2635,7 @@ fn price(compactor: &mut Compactor, conversation: &mut Conversation, prompt_toke
 #[test]
 fn compact_now_compacts_below_the_trigger() {
     let events = Events::new();
-    let mut conversation = groups_conversation(6);
+    let mut conversation = groups_conversation(8);
     // The trigger sits above the estimate: the automatic path would never
     // compact here, the on-demand one does.
     let mut compactor = Compactor::new(3, 40_000);
@@ -2659,7 +2659,7 @@ fn compact_now_compacts_below_the_trigger() {
         None,
     );
     match outcome {
-        CompactNow::Done { before, after } => {
+        CompactNow::Done { before, after, estimated } => {
             assert!(
                 (before - estimate).abs() < 1.0,
                 "before is the estimate at the call: {before} vs {estimate}"
@@ -2667,6 +2667,10 @@ fn compact_now_compacts_below_the_trigger() {
             assert!(
                 after < before - 1000.0,
                 "the estimate dropped: {before} -> {after}"
+            );
+            assert!(
+                !estimated,
+                "a valid basis priced the figures: {before} -> {after}"
             );
         }
         other => panic!("the on-demand compaction compacted below the trigger: {other:?}"),
@@ -2906,7 +2910,7 @@ fn compact_now_text_reaches_only_the_summary_request() {
 
     // (a) With text: the summary request carries it at the end of dsh's
     // instruction, the conversation does not.
-    let mut conversation = groups_conversation(6);
+    let mut conversation = groups_conversation(8);
     let mut compactor = Compactor::new(3, 40_000);
     price(&mut compactor, &mut conversation, 30_000);
     let mut summarizer = summarizer_with_checkpoints();
@@ -2944,7 +2948,7 @@ fn compact_now_text_reaches_only_the_summary_request() {
     assert!(!request.contains(text), "the conversation never carries the text");
 
     // (b) Without text: the instruction is byte-identical — no ask line.
-    let mut conversation = groups_conversation(6);
+    let mut conversation = groups_conversation(8);
     let mut compactor = Compactor::new(3, 40_000);
     price(&mut compactor, &mut conversation, 30_000);
     let mut summarizer = summarizer_with_checkpoints();
@@ -2970,7 +2974,7 @@ fn compact_now_text_reaches_only_the_summary_request() {
     );
 
     // (c) Blank text counts as no text.
-    let mut conversation = groups_conversation(6);
+    let mut conversation = groups_conversation(8);
     let mut compactor = Compactor::new(3, 40_000);
     price(&mut compactor, &mut conversation, 30_000);
     let mut summarizer = summarizer_with_checkpoints();
@@ -3013,11 +3017,15 @@ fn compact_now_works_without_an_estimate() {
         None,
     );
     match outcome {
-        CompactNow::Done { before, after } => {
+        CompactNow::Done { before, after, estimated } => {
             let expected = conversation.messages_end() as f64;
             assert!(
                 before > 0.0 && after < before,
                 "the fallback estimate dropped: {before} -> {after} (end {expected})"
+            );
+            assert!(
+                estimated,
+                "no basis: the figures are the fallback and say so: {before} -> {after}"
             );
         }
         other => panic!("the reopened session compacted: {other:?}"),

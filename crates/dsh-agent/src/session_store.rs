@@ -695,6 +695,12 @@ pub struct Replay {
     /// The conversation after the developer message, in log order, with
     /// compaction splices applied and the dangling calls still open.
     pub messages: Vec<Message>,
+    /// The source kind of every message, in the same order as `messages`: a
+    /// `user/message` event carries its `source.kind` (`user` when the field
+    /// is missing, the ledger's title rule), every other message an empty
+    /// string, and a compaction checkpoint splices in as `"checkpoint"`.
+    /// [`opening_count`] walks it to count a session's opening messages.
+    pub kinds: Vec<String>,
     /// The closers the open tail needs (dsh's `openTurnClosers`): one per
     /// dangling call in registration order, empty when the log's tail turn
     /// closed.
@@ -727,6 +733,9 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
     }
 
     let mut messages: Vec<Message> = Vec::new();
+    // Parallel to `messages`: the source kind of every message, so a resume
+    // can count the opening messages the log really carries.
+    let mut kinds: Vec<String> = Vec::new();
     // Dangling tool calls, in registration order (dsh's ToolCallRecovery):
     // an assistant tool-call block registers a call with its turn and step;
     // a tool/call marks it started; a tool/result of the same turn and step
@@ -797,6 +806,13 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
                     EventData::UserMessage(data) => {
                         let text = block_text(&data.content);
                         messages.push(Message::User(text.clone()));
+                        // The kind rides parallel to the message: `user` or
+                        // missing counts as `user` (the ledger's title rule);
+                        // the producer kinds stay as logged, so the opening
+                        // count can tell them apart from later messages.
+                        let kind =
+                            data.source.get("kind").and_then(Value::as_str).unwrap_or("user");
+                        kinds.push(kind.to_string());
                         // The ledger takes what the user typed — the same
                         // `source.kind` rule as the title above: `user` or
                         // missing counts, producer kinds (agent
@@ -829,13 +845,21 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
                         // send. A message with neither is skipped, as dsh's
                         // wire skips empty assistant messages
                         // (pi-ai openai-completions.js), matching the loop,
-                        // which does not push them either.
-                        if content.is_some() || !tool_calls.is_empty() {
+                        // which does not push them either. An interrupted
+                        // reply is the exception: `end_interrupted` pushes
+                        // the partial as it accumulated it — a reasoning-only
+                        // partial included — so the replay rebuilds every
+                        // interrupted message, or a resumed session of an
+                        // interrupted turn would lose the message and shift
+                        // every later index.
+                        let interrupted = data.interrupted == Some(true);
+                        if interrupted || content.is_some() || !tool_calls.is_empty() {
                             messages.push(Message::Assistant {
                                 content,
                                 reasoning_content,
                                 tool_calls,
                             });
+                            kinds.push(String::new());
                         }
                     }
                     EventData::ToolCall(data) => {
@@ -862,6 +886,7 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
                             content,
                             tool_call_id: tool_call_id.clone(),
                         });
+                        kinds.push(String::new());
                         // dsh closes a call only on a result of the same
                         // turn and step; a mismatched result leaves it open.
                         pending.retain(|(id, turn, step, _)| {
@@ -869,7 +894,14 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
                         });
                     }
                     EventData::CompactionSummary(data) => {
-                        apply_checkpoint(&mut messages, &mut user_ledger, data, event.seq, path)?;
+                        apply_checkpoint(
+                            &mut messages,
+                            &mut kinds,
+                            &mut user_ledger,
+                            data,
+                            event.seq,
+                            path,
+                        )?;
                     }
                     EventData::CompactionPrune(data) => {
                         apply_prune(&mut messages, data, event.seq, path)?;
@@ -900,6 +932,7 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
 
     Ok(Replay {
         messages,
+        kinds,
         closers,
         open_turn,
         open_step,
@@ -909,6 +942,26 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
     })
 }
 
+/// The kinds a session's opening messages carry, in the order
+/// [`crate::live::opening_conversation`] writes them: the user's first prompt,
+/// then the producer messages that open a session — the workspace
+/// instructions, the runtime context, the time line.
+const OPENING_KINDS: [&str; 4] =
+    ["user", "agent-instructions", "runtime-context", "time-context"];
+
+/// The number of opening messages at the head of a replayed conversation:
+/// the leading run of opening kinds, stopping at the first message that is
+/// not one — a checkpoint, an assistant reply, or any later message. A log
+/// that already lost its opening counts what is really there: a checkpoint
+/// and the messages after it are never opening messages, and the lost
+/// messages are never re-inserted.
+pub fn opening_count(kinds: &[String]) -> usize {
+    kinds
+        .iter()
+        .take_while(|kind| OPENING_KINDS.contains(&kind.as_str()))
+        .count()
+}
+
 /// Splices one `compaction/summary` into the replayed conversation: the
 /// `shadowedRange` (dsh-rs message indices) is replaced in place by dsh-rs's
 /// checkpoint message, byte-for-byte what the in-process compactor builds.
@@ -916,6 +969,7 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
 /// messages seen so far) is an error naming what is missing.
 fn apply_checkpoint(
     messages: &mut Vec<Message>,
+    kinds: &mut Vec<String>,
     user_ledger: &mut UserLedger,
     data: &dsh_protocol::CompactionSummaryData,
     seq: u64,
@@ -969,6 +1023,10 @@ fn apply_checkpoint(
     let checkpoint = Message::User(checkpoint_text);
     messages.drain(start..=end);
     messages.insert(start, checkpoint);
+    // The kinds follow the messages: the checkpoint is not an opening
+    // message, whatever it replaced.
+    kinds.drain(start..=end);
+    kinds.insert(start, "checkpoint".to_string());
     // The ledger remembers where the checkpoint landed: a later compaction
     // of the resumed session must not count it as a user-typed message in
     // its tail.

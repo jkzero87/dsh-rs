@@ -884,3 +884,43 @@ fn an_old_prune_event_without_mode_still_rebuilds_as_a_trim() {
     );
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn an_interrupted_reasoning_reply_rebuilds_on_resume() {
+    let root = temp_root("interrupted-rebuild");
+    let mut writer = SessionWriter::open(writer_options(&root));
+    let path = writer.path().expect("the log opened").to_path_buf();
+    writer.turn_start(1);
+    writer.user_message(1, "the task", "user");
+    writer.request_header();
+    writer.step_start(1, 1);
+    // The interrupted turn: the model streamed reasoning, the user stopped
+    // it before any text. The loop pushed the partial reply into the
+    // conversation (end_interrupted) and logged it with interrupted: true.
+    writer.assistant_interrupted(1, 1, "thinking hard", "");
+    writer.step_end(1, 1);
+    writer.turn_end(1, TurnEnd::Aborted);
+    drop(writer);
+
+    let replay = replay_log(&path).expect("the log replays");
+    assert_eq!(
+        replay.messages.len(),
+        2,
+        "the interrupted reply is a conversation message, like the loop's push"
+    );
+    match &replay.messages[1] {
+        Message::Assistant {
+            content,
+            reasoning_content,
+            tool_calls,
+        } => {
+            assert_eq!(*content, None, "no text: the partial carried reasoning alone");
+            assert_eq!(reasoning_content, "thinking hard");
+            assert!(tool_calls.is_empty(), "an interrupted partial carries no calls");
+        }
+        other => panic!(
+            "message 1 is not an assistant message: {:?}",
+            std::mem::discriminant(other)
+        ),
+    }
+}

@@ -900,7 +900,11 @@ impl ChatView {
 
     /// The `/compact` command. It cleans the textarea like a prompt, answers
     /// a session with no messages without a round trip, waits in the queue
-    /// while a turn runs, and otherwise dispatches `session/compact`.
+    /// while a turn runs, and otherwise dispatches `session/compact`. A
+    /// loaded session that has not resumed yet resumes first — the compact
+    /// rides the resume like a prompt (piece 10 step 4b): the engine does
+    /// not have the session open, and a compact that beats the resume would
+    /// answer the not-open error.
     fn send_compact(
         &mut self,
         session_id: &str,
@@ -908,6 +912,53 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let command = match &instructions {
+            Some(text) => format!("/compact {text}"),
+            None => "/compact".to_string(),
+        };
+        // The reopened-session case (Juan's): the window restarted, the
+        // session was opened from the sidebar and carries no prompt yet.
+        // The compact goes through the same path as a prompt: `session/resume`
+        // first, and the resume's OK branch dispatches the carried command
+        // (a failed resume keeps the text and shows its error, as a prompt's
+        // does). A session that runs already waits in the queue below, like
+        // a message.
+        let needs_resume = self
+            .sessions
+            .get(session_id)
+            .is_some_and(|chat| {
+                chat.kind == SessionKind::Loaded && !chat.resumed && !chat.running
+            });
+        if needs_resume {
+            if let Some(chat) = self.sessions.get_mut(session_id) {
+                chat.draft = command.clone();
+                chat.running = true;
+                if chat.started.is_none() {
+                    chat.started = Some(Instant::now());
+                }
+                chat.notice = None;
+            }
+            if let Some(client) = &self.client {
+                let request_id =
+                    client.request("session/resume", json!({ "sessionId": session_id }));
+                self.pending_requests.insert(
+                    request_id,
+                    PendingRequest::Resume {
+                        session: session_id.to_string(),
+                        text: command,
+                    },
+                );
+            } else {
+                // No wire (layout tests): nothing can resume; leave the
+                // session idle so Send stays usable.
+                if let Some(chat) = self.sessions.get_mut(session_id) {
+                    chat.running = false;
+                }
+            }
+            self.ensure_tick(cx);
+            cx.notify();
+            return;
+        }
         // The command is sent like a prompt: the textarea cleans with it.
         self.textarea.update(cx, |s, cx| {
             s.clean(window, cx);
@@ -937,10 +988,6 @@ impl ChatView {
             .get(session_id)
             .is_some_and(|chat| chat.running)
         {
-            let command = match &instructions {
-                Some(text) => format!("/compact {text}"),
-                None => "/compact".to_string(),
-            };
             if let Some(chat) = self.sessions.get_mut(session_id) {
                 chat.queue.push(command);
             }
@@ -1021,8 +1068,15 @@ impl ChatView {
                             .get("tokensBefore")
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
+                        // STEP 3: figures without a priced basis are the byte
+                        // fallback's estimate — the notice says "about".
+                        let about = if result.get("estimated") == Some(&json!(true)) {
+                            "about "
+                        } else {
+                            ""
+                        };
                         format!(
-                            "Compacted: {} → {} tokens",
+                            "Compacted: {about}{} → {} tokens",
                             format_count(before),
                             format_count(after.unwrap_or(0))
                         )
@@ -1998,9 +2052,10 @@ impl ChatView {
     }
 
     /// The resume of a `Loaded` session answered (piece 10 step 4b). On OK
-    /// the carried prompt goes out now and the textarea cleans with it; on
-    /// error the turn never starts: the draft stays exactly as typed and a
-    /// muted line explains why.
+    /// the carried text goes out now — a prompt, or a `/compact` command (the
+    /// reopened-session compact) — and the textarea cleans with it; on error
+    /// the turn never starts: the draft stays exactly as typed and a muted
+    /// line explains why.
     fn on_resume_response(
         &mut self,
         session: &str,
@@ -2025,11 +2080,13 @@ impl ChatView {
             if let Some(chat) = self.sessions.get_mut(session) {
                 chat.draft = String::new();
             }
-            // Piece 10 step 7: the carried prompt goes out through the
-            // shared dispatch. A loaded session never carries a folder (it
-            // runs where its log says), and the prompt carries the session's
-            // effort (piece 10 step 6).
-            self.dispatch_prompt(session, &text, cx);
+            // Piece 10 step 7: the carried text goes out through the shared
+            // dispatch. A loaded session never carries a folder (it runs
+            // where its log says), and the prompt carries the session's
+            // effort (piece 10 step 6). The dispatch recognises a carried
+            // `/compact` (the reopened-session compact, STEP 1) and sends it
+            // as a compaction, not as a prompt.
+            self.dispatch_queued(session, &text, cx);
             self.refresh_row(session);
             return;
         };

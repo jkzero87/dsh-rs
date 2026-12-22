@@ -3617,3 +3617,60 @@ Checks: `cargo test --release -p dsh-agent` 248 passed / 0 failed; app
 release builds succeed. New tests: session_list label/lastEnd/workedMs/cache
 rules, the folded-log idle tests, width resolve/drag/persist/layout tests, the
 footer-alignment layout test and the table-colour guards.
+
+## Compaction: reopened sessions, protected opening, real figures (2026-12-22)
+
+Three causes, one per fault Juan saw.
+
+1. /compact in a reopened session said "Nothing to compact yet". The window sent
+   session/resume only with the first prompt (app/src/main.rs send), and
+   /compact skipped that, so the engine never had the session open and the
+   WorkItem::Compact arm answered "nothing" for a session missing from its map.
+   Fix in the window: a loaded session that is not resumed yet sends /compact
+   through the same path as a prompt — session/resume first, then the compact
+   when the resume answers (PendingRequest::Resume carries the text, routed with
+   dispatch_queued); a failed resume shows its error and keeps the text. Fix in
+   the engine (crates/dsh-agent/src/serve.rs): session/compact for a session
+   that is not open answers the error "session/compact: the session is not
+   open", never "nothing".
+
+2. Compaction summarized away the session's opening. run_turn built
+   Compactor::new(opening.len(), ...) from THIS turn's messages, so from turn 2
+   on it was 1 (turn_opening) and the workspace instructions from AGENTS.md were
+   shadowed; apply_compact had the same fault for a resumed session (empty
+   runtime.opening, fallback 1). Fix: SessionRuntime keeps opening_count — a new
+   session's turn-1 opening length; a resumed session counts the turn-1 opening
+   kinds on the rebuilt conversation (user, agent-instructions, runtime-context,
+   time-context, stopping at a checkpoint; session_store::opening_count), and a
+   log that already lost them counts what is really there — nothing is
+   re-inserted. Counted on the two real sessions (read-only): 45d7ef29 = 1,
+   91c01b41 = 1 — both logs' last compaction started at 1 and swallowed the
+   opening; both resume without error. Extra fix found by a failing test: log
+   replay skipped interrupted reasoning-only assistant messages the live
+   conversation kept (end_interrupted), shifting indices and failing the resume
+   with "message N is not a tool result"; replay now keeps them too.
+
+3. /compact figures were always the byte fallback. apply_compact built a new
+   Compactor with no priced response, so estimate() was None and
+   FALLBACK_RATIO priced everything. Fix: SessionRuntime keeps the last priced
+   basis (prompt tokens, request bytes, messages end) when a turn ends, and
+   apply_compact gives it to compact_now — which prices the reply's figures with
+   it (the automatic trigger keeps pricing its own responses; the tail's
+   structure keeps the fallback density, so a scripted or degenerate basis
+   cannot stretch the tail over the conversation). With no valid basis (a
+   resumed session, or no priced response) the fallback prices the figures and
+   the reply carries "estimated": true; the window then writes "Compacted: about
+   92,300 → 21,400 tokens".
+
+Tests updated, not just added: tests/compaction.rs compact_now_compacts_below_the_trigger
+and compact_now_text_reaches_only_the_summary_request used 6-group fixtures sized
+to the basis ratio the old code priced the tail with; under the new scope those
+conversations sit entirely inside the fallback tail and answered "nothing", so
+the fixtures grew to 8 groups (the size the already-passing
+compact_now_works_without_an_estimate uses). The two CompactNow::Done match
+sites now destructure and check the estimated flag.
+
+Checks: `cargo test --release -p dsh-agent` 257 passed / 0 failed / 12 ignored
+(20 targets); app `cargo test --release -p dsh-app` 192 passed / 0 failed;
+`cargo clippy --all-targets` exits 0 in both workspaces (the remaining warnings
+are pre-existing and sit outside the diff); both release builds succeed.

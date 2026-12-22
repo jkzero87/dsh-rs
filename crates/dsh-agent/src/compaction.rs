@@ -302,8 +302,14 @@ enum CompactOutcome {
 pub enum CompactNow {
     /// The checkpoint landed (or the plan alone rewrote the conversation and
     /// a summary spliced the checkpoint): the estimated tokens of the next
-    /// request before and after.
-    Done { before: f64, after: f64 },
+    /// request before and after, and whether no valid basis priced them (the
+    /// byte fallback did — a resumed session, or a compaction after the last
+    /// response): the window then renders the figures as "about X → Y".
+    Done {
+        before: f64,
+        after: f64,
+        estimated: bool,
+    },
     /// Nothing sat before the tail to summarize: no model call was made.
     NothingToCompact,
     /// Every summary attempt was rejected; the reason is the last one.
@@ -360,15 +366,16 @@ struct PruneItem {
 
 /// The estimate basis: the last response's usage and the request it
 /// answered. `None` until the first response.
-struct Basis {
+#[derive(Clone, Copy)]
+pub struct Basis {
     /// The full request's byte length, tail included.
-    request_bytes: usize,
+    pub request_bytes: usize,
     /// Where the messages ended when that request went out.
-    messages_end: usize,
+    pub messages_end: usize,
     /// `inputTokens` + `cacheReadTokens` of that response.
-    prompt_tokens: i64,
+    pub prompt_tokens: i64,
     /// `outputTokens` of that response.
-    completion_tokens: i64,
+    pub completion_tokens: i64,
 }
 
 /// The compaction state of one loop: the trigger, the protected opening
@@ -427,6 +434,22 @@ impl Compactor {
             prompt_tokens: usage_field(usage, "inputTokens") + usage_field(usage, "cacheReadTokens"),
             completion_tokens: usage_field(usage, "outputTokens"),
         });
+    }
+
+    /// The basis the last priced response left, or `None` when no response
+    /// was priced: `serve` keeps it in the session when the turn ends, and
+    /// gives it to a later on-demand compaction, so the reply's figures
+    /// follow real responses instead of the byte fallback.
+    pub fn last_basis(&self) -> Option<Basis> {
+        self.basis
+    }
+
+    /// Prices this compactor with a basis the session kept from an earlier
+    /// turn. Only [`Compactor::compact_now`] ever sees one: the automatic
+    /// trigger prices its own responses and stays as it is.
+    pub fn with_basis(mut self, basis: Basis) -> Self {
+        self.basis = Some(basis);
+        self
     }
 
     /// The estimated tokens of the next request, or `None` before the first
@@ -494,15 +517,23 @@ impl Compactor {
         // [`Compactor::conversation_changed`] after it).
         self.changed = false;
         // The size before: the priced estimate once a response has been
-        // priced, the byte fallback when none has (a reopened session).
-        let before = self
-            .estimate(conversation)
-            .unwrap_or_else(|| conversation.messages_end() as f64 * FALLBACK_RATIO);
+        // priced, the byte fallback when none has (a reopened session). The
+        // flag says which of the two priced the figures: only the fallback
+        // leaves the reply marked "estimated".
+        let (before, estimated) = match self.estimate(conversation) {
+            Some(value) => (value, false),
+            None => (conversation.messages_end() as f64 * FALLBACK_RATIO, true),
+        };
         // The rewrite plan, priced by the same tail the automatic path uses:
         // whatever the estimate, the plan applies and the summary runs on
-        // what remains.
+        // what remains. The tail's structure keeps the fallback density: the
+        // tail decides how much recent context stays out of the summary, and
+        // a scripted or degenerate basis must not stretch the tail over the
+        // whole conversation and turn every compact into "nothing". The
+        // figures — the estimate above, the range's token counts below —
+        // price by the basis's measured ratio when one exists.
+        let tail_start = self.tail_start_at(conversation, FALLBACK_RATIO);
         let ratio = self.ratio();
-        let tail_start = self.tail_start_at(conversation, ratio);
         if let Some(tail_start) = tail_start {
             let plan = self.rewrite_plan_at(conversation, tail_start);
             if !plan.is_empty() {
@@ -546,7 +577,11 @@ impl Compactor {
                     "compaction (on demand): checkpoint spliced; estimate {:.0} -> {:.0} tokens",
                     before, after
                 );
-                CompactNow::Done { before, after }
+                CompactNow::Done {
+                    before,
+                    after,
+                    estimated,
+                }
             }
             CompactOutcome::EmptyRange => CompactNow::NothingToCompact,
             CompactOutcome::Failed(rejection) => {

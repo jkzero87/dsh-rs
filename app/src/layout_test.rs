@@ -986,8 +986,9 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
 /// Fake server for the sidebar wire tests (piece 10 step 4b): it records
 /// every frame it reads into `record`, answers `initialize`, `session/list`
 /// (the session ids seen in the recorded frames plus `sess-loaded`),
-/// `session/events`, `session/resume` and `session/prompt`, and after every
-/// prompt sends a `session.status` idle notification for that session — the
+/// `session/events`, `session/resume`, `session/compact` (a "done" outcome
+/// with token figures) and `session/prompt`, and after every prompt or
+/// compact sends a `session.status` idle notification for that session — the
 /// turn end that refreshes the sidebar list. With `resume_error`,
 /// `session/resume` answers with that error instead of OK.
 fn spawn_fake_sidebar_server(record: &str, resume_error: Option<&str>) -> Client {
@@ -1023,6 +1024,11 @@ while read -r line; do
       ;;
     *session/resume*)
       __RESUME__
+      ;;
+    *session/compact*)
+      resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"outcome\":\"done\",\"tokensBefore\":92300,\"tokensAfter\":21400}}"; printf '%s\n' "$resp"
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      resp="{\"jsonrpc\":\"2.0\",\"method\":\"session.status\",\"params\":{\"sessionId\":\"$sid\",\"status\":\"idle\"}}"; printf '%s\n' "$resp"
       ;;
     *session/prompt*)
       resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"; printf '%s\n' "$resp"
@@ -3222,6 +3228,56 @@ async fn a_compact_that_succeeds_reports_the_tokens_and_updates_the_context_figu
     assert!(!running, "the session is still marked running after the compact");
 }
 
+/// STEP 3: an engine answer flagged `"estimated": true` — a session without a
+/// priced basis, whose figures come from the byte fallback — prefixes the
+/// counts with "about": the figures are an estimate, not a measurement. The
+/// plain "Compacted: X → Y tokens" form is the unflagged answer above.
+#[gpui_kit::test]
+async fn an_estimated_compact_says_about_the_tokens(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    let active =
+        cx.update(|app| view.update(app, |v, _| v.active.clone().expect("a session")));
+
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_compact_response(
+                &active,
+                Some(serde_json::json!({
+                    "outcome": "done",
+                    "tokensBefore": 92300,
+                    "tokensAfter": 21400,
+                    "estimated": true,
+                })),
+                None,
+                cx,
+            );
+        })
+    });
+
+    let notice = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.sessions.get(&active).expect("the session");
+            last_notice_of(&chat.state.items)
+        })
+    });
+    assert_eq!(
+        notice.as_deref(),
+        Some("Compacted: about 92,300 → 21,400 tokens")
+    );
+}
+
 /// The engine's "nothing" answer shows "Nothing to compact yet" and leaves the
 /// context figure alone.
 #[gpui_kit::test]
@@ -3469,4 +3525,334 @@ async fn the_compact_command_skips_the_repo_warning(cx: &mut TestAppContext) {
         "/compact was held back instead of compacting"
     );
     assert_eq!(notice.as_deref(), Some("Nothing to compact yet"));
+}
+
+/// STEP 1, window half — Juan's case: the window restarted, an old session
+/// was reopened from the sidebar, `/compact` typed. The loaded session is
+/// not resumed yet, so the compact goes through the same path as a prompt:
+/// `session/resume` first, the compact when the resume answers OK. A prompt
+/// typed right after waits its turn — it does not overtake the compact — and
+/// goes out after it, with no second resume.
+#[gpui_kit::test]
+async fn a_compact_in_a_loaded_session_resumes_first_then_compacts(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    // The fake server answers from its own thread; see open_bare_view.
+    cx.executor().allow_parking();
+    let rec = std::env::temp_dir().join(format!(
+        "dsh-rs-sidebar-{}-compact-resume.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&rec);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None);
+
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let capture = probe();
+    let cap = capture.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(WIDTH), px(HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        ChatView::new(window, cx, Some(client), CWD.into(), cap.clone())
+                    });
+                    *s.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    let view = slot.borrow().as_ref().expect("the view was never built").clone();
+
+    // The startup list brings the row for sess-loaded.
+    pump_view_until(cx, &view, "the startup session/list answer", |v| {
+        v.rows.iter().any(|r| r.id == "sess-loaded")
+    });
+
+    // Click the row: the log loads, the session is Loaded but not resumed.
+    cx.update(|app| {
+        view.update(app, |v, cx| v.open_session("sess-loaded", cx));
+    });
+    pump_view_until(cx, &view, "the session/events answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.loaded)
+    });
+
+    // The compact goes out like a prompt: the resume carries the command.
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("/compact keep the tests", window, cx));
+            v.send("/compact keep the tests", window, cx);
+        });
+    })
+    .unwrap();
+
+    // While the resume is in flight the command stays in the composer, like
+    // a prompt's draft (a failed resume keeps it exactly as typed). No answer
+    // is pumped yet, so the state below is the resume-in-flight one.
+    let (draft, running) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            let c = v.sessions.get("sess-loaded").expect("sess-loaded");
+            (text, c.running)
+        })
+    });
+    assert_eq!(
+        draft, "/compact keep the tests",
+        "the command did not stay in the composer while the resume ran"
+    );
+    assert!(running, "the compact did not hold the session running");
+
+    // The prompt typed right after waits its turn: the resume is in flight,
+    // so Enter does nothing and the text is not queued. Still no pump.
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("hola", window, cx));
+            v.send("hola", window, cx);
+        });
+    })
+    .unwrap();
+    let (waiting_text, queued) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            let c = v.sessions.get("sess-loaded").expect("sess-loaded");
+            (text, !c.queue.is_empty())
+        })
+    });
+    assert_eq!(
+        waiting_text, "hola",
+        "the waiting prompt did not stay in the composer"
+    );
+    assert!(
+        !queued,
+        "the waiting prompt queued instead of waiting on the resume"
+    );
+
+    // The resume answers OK: the carried command dispatches as a compact,
+    // and the compact's answer ends the run.
+    pump_view_until(cx, &view, "the resume answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.resumed)
+    });
+    pump_view_until(cx, &view, "the compact answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| !c.running)
+    });
+
+    let frames = std::fs::read_to_string(&rec).expect("the record file");
+    let pos = |m: &str| {
+        frames
+            .find(m)
+            .unwrap_or_else(|| panic!("no {m} frame reached the server"))
+    };
+    let (events, resume, compact) =
+        (pos("session/events"), pos("session/resume"), pos("session/compact"));
+    assert!(
+        events < resume && resume < compact,
+        "the compact did not wait for the resume: events={events} resume={resume} compact={compact}"
+    );
+    assert_eq!(
+        frames.matches("session/resume").count(),
+        1,
+        "the session resumed more than once"
+    );
+    assert_eq!(
+        frames.matches("session/compact").count(),
+        1,
+        "the compact went out more than once"
+    );
+    assert!(
+        !frames.contains("session/prompt"),
+        "the waiting prompt went out before its turn: {frames}"
+    );
+    let compact_line = frames
+        .lines()
+        .find(|l| l.contains("session/compact"))
+        .expect("the compact frame");
+    assert!(
+        compact_line.contains("keep the tests"),
+        "the compact did not carry the instructions: {compact_line}"
+    );
+    let notice = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.sessions
+                .get("sess-loaded")
+                .and_then(|c| last_notice_of(&c.state.items))
+        })
+    });
+    assert_eq!(
+        notice.as_deref(),
+        Some("Compacted: 92,300 → 21,400 tokens"),
+        "the compact's answer did not reach the transcript"
+    );
+
+    // The prompt that waited: the session is resumed now, so it goes out
+    // after the compact — and no second resume happens.
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            v.send("hola", window, cx);
+        });
+    })
+    .unwrap();
+    pump_view_until(cx, &view, "the prompt answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.resumed && !c.running)
+    });
+
+    let frames = std::fs::read_to_string(&rec).expect("the record file");
+    let pos = |m: &str| {
+        frames
+            .find(m)
+            .unwrap_or_else(|| panic!("no {m} frame reached the server"))
+    };
+    let (resume, compact, prompt) = (
+        pos("session/resume"),
+        pos("session/compact"),
+        pos("session/prompt"),
+    );
+    assert!(
+        compact < prompt,
+        "the prompt overtook the compact: compact={compact} prompt={prompt}"
+    );
+    assert!(
+        resume < compact,
+        "the resume did not lead the compact: resume={resume} compact={compact}"
+    );
+    assert_eq!(
+        frames.matches("session/prompt").count(),
+        1,
+        "the prompt went out twice: {frames}"
+    );
+    assert_eq!(
+        frames.matches("session/resume").count(),
+        1,
+        "the session resumed twice: {frames}"
+    );
+
+    leak_client(cx, &view);
+}
+
+/// The same path without preserve text: `/compact` alone in a loaded session
+/// still resumes first, and the compact frame carries no instructions.
+#[gpui_kit::test]
+async fn a_bare_compact_in_a_loaded_session_resumes_first(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    // The fake server answers from its own thread; see open_bare_view.
+    cx.executor().allow_parking();
+    let rec = std::env::temp_dir().join(format!(
+        "dsh-rs-sidebar-{}-compact-bare.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&rec);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None);
+
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let capture = probe();
+    let cap = capture.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(WIDTH), px(HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        ChatView::new(window, cx, Some(client), CWD.into(), cap.clone())
+                    });
+                    *s.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    let view = slot.borrow().as_ref().expect("the view was never built").clone();
+
+    pump_view_until(cx, &view, "the startup session/list answer", |v| {
+        v.rows.iter().any(|r| r.id == "sess-loaded")
+    });
+    cx.update(|app| {
+        view.update(app, |v, cx| v.open_session("sess-loaded", cx));
+    });
+    pump_view_until(cx, &view, "the session/events answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.loaded)
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("/compact", window, cx));
+            v.send("/compact", window, cx);
+        });
+    })
+    .unwrap();
+
+    pump_view_until(cx, &view, "the resume answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.resumed)
+    });
+    pump_view_until(cx, &view, "the compact answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| !c.running)
+    });
+
+    let frames = std::fs::read_to_string(&rec).expect("the record file");
+    let pos = |m: &str| {
+        frames
+            .find(m)
+            .unwrap_or_else(|| panic!("no {m} frame reached the server"))
+    };
+    let (resume, compact) = (pos("session/resume"), pos("session/compact"));
+    assert!(
+        resume < compact,
+        "the compact did not wait for the resume: resume={resume} compact={compact}"
+    );
+    assert_eq!(
+        frames.matches("session/resume").count(),
+        1,
+        "the session resumed more than once"
+    );
+    assert_eq!(
+        frames.matches("session/compact").count(),
+        1,
+        "the compact went out more than once"
+    );
+    let compact_line = frames
+        .lines()
+        .find(|l| l.contains("session/compact"))
+        .expect("the compact frame");
+    assert!(
+        !compact_line.contains("instructions"),
+        "the bare compact carried instructions: {compact_line}"
+    );
+
+    leak_client(cx, &view);
 }

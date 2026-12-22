@@ -130,7 +130,7 @@ use crate::agent_loop::{
     run_logged_interruptible,
 };
 use crate::approval::{Approver, DenyAllApprover, EscalationAsk};
-use crate::compaction::{CompactNow, Compactor, UserLedger};
+use crate::compaction::{Basis, CompactNow, Compactor, UserLedger};
 use crate::conversation::Conversation;
 use crate::escalation::escalation_reason;
 use crate::jobs::JobRegistry;
@@ -1744,6 +1744,11 @@ struct SessionRuntime {
     writer: SessionWriter,
     turn: u64,
     opening: Vec<live::OpeningMessage>,
+    /// The number of opening messages at the head of the conversation: a new
+    /// session's turn-1 opening length, or — for a resumed session — the
+    /// opening messages the replayed log really carries. Compaction never
+    /// summarizes the messages before this index.
+    opening_count: usize,
     /// The session's ledger of user-typed messages (piece 9b): lives with
     /// the session, not with the per-prompt compactor, so entries shadowed
     /// by earlier compactions and by earlier prompts are still there.
@@ -1755,6 +1760,11 @@ struct SessionRuntime {
     /// lives with the session, shared with every turn's tools wrapper; the
     /// job list belongs to the session, never to a turn.
     jobs: Rc<RefCell<JobRegistry>>,
+    /// The estimate basis of the session's last turn (STEP 3): the last
+    /// priced response's usage and the request offset it answered. A later
+    /// `/compact` prices its figures with it; `None` when no response has
+    /// been priced — a resumed session, or a turn that ended without one.
+    last_basis: Option<Basis>,
 }
 
 /// Bridges the boxed model the factory produces to the loop's `impl Model`
@@ -2003,12 +2013,17 @@ fn worker_loop(
                     flag
                 };
                 shared.cv.notify_all();
-                // A compact needs the session's open runtime; a session never
-                // prompted has nothing to compact.
+                // A compact needs the session's open runtime. A session the
+                // server does not have open answers an error — never
+                // "nothing": a "nothing" reply reads as success and hides
+                // that the session was never opened (a window that just
+                // restarted compacts a reopened session only after its
+                // resume; a compact that beats the resume must say so).
                 match sessions.get_mut(&session_id) {
-                    None => output.send(&response_frame(
+                    None => output.send(&error_frame(
                         request_id,
-                        json!({"outcome": "nothing"}),
+                        INTERNAL_ERROR,
+                        "session/compact: the session is not open".to_string(),
                     )),
                     Some(runtime) => {
                         let reply =
@@ -2456,6 +2471,7 @@ fn ensure_runtime<'a>(
                 conversation,
                 writer,
                 turn: 0,
+                opening_count: opening.len(),
                 opening,
                 user_ledger: UserLedger::new(),
                 // The session's task list: empty until the first `todo_write`.
@@ -2464,6 +2480,9 @@ fn ensure_runtime<'a>(
                 // background job. The owner is the session id, the way dsh's
                 // registry keys a session's jobs.
                 jobs: Rc::new(RefCell::new(JobRegistry::new(session_id.to_string()))),
+                // STEP 3: a session starts without a priced basis; its first
+                // turn's last priced response fills it in.
+                last_basis: None,
             },
         );
     }
@@ -2530,6 +2549,9 @@ fn turn_opening(
             .push(&Message::User(message.text.clone()));
     }
     runtime.opening = opening.clone();
+    // A log that never opened a turn takes its fresh opening now: the
+    // opening count follows it, like a new session's.
+    runtime.opening_count = opening.len();
     Ok(opening)
 }
 
@@ -2692,6 +2714,10 @@ fn resume_session(
             writer,
             turn: replay.last_turn,
             opening: Vec::new(),
+            // The opening count comes from the log's source kinds: the
+            // leading run of opening kinds on the rebuilt conversation. A
+            // log that already lost its opening counts what is really there.
+            opening_count: session_store::opening_count(&replay.kinds),
             user_ledger: replay.user_ledger,
             // The task list, rebuilt from the replayed log the way dsh's
             // restore folds the last successful `todo/write`: the last valid
@@ -2702,6 +2728,9 @@ fn resume_session(
             // The job registry: a resumed session starts with an empty list —
             // dsh's jobs never survive a restart, so nothing replays here.
             jobs: Rc::new(RefCell::new(JobRegistry::new(session_id.to_string()))),
+            // STEP 3: a session starts without a priced basis; its first
+            // turn's last priced response fills it in.
+            last_basis: None,
         },
     );
     {
@@ -2730,11 +2759,21 @@ fn apply_compact(
     config: &ServeConfig,
     instructions: Option<String>,
 ) -> Value {
-    // The opening messages define the tail start; a resumed session's opening
-    // is empty until its next turn, so the floor keeps the range valid.
-    let opening_len = runtime.opening.len().max(1);
+    // The opening messages define the tail start: the session's opening
+    // count — the length of a new session's turn-1 opening, or the opening
+    // the replayed log really carries. A log that already lost its opening
+    // counts what is really there; a checkpoint or a later message is never
+    // protected, and nothing lost is re-inserted.
+    let opening_len = runtime.opening_count;
     let turn = runtime.turn;
     let mut compactor = Compactor::new(opening_len, config.compact_at);
+    // STEP 3: the basis the session's last turn left, when it left one —
+    // the on-demand figures then follow the last priced response instead of
+    // the byte fallback. Only compact_now ever sees it: the automatic
+    // trigger prices its own responses and stays as it is.
+    if let Some(basis) = runtime.last_basis {
+        compactor = compactor.with_basis(basis);
+    }
     // The on-demand summarizer: every call watches the session's flag.
     let mut summarizer =
         LiveSummarizer::on_demand(config.base_url.clone(), Arc::clone(&session_flag));
@@ -2747,11 +2786,24 @@ fn apply_compact(
         instructions.as_deref(),
     );
     match result {
-        CompactNow::Done { before, after } => json!({
-            "outcome": "done",
-            "tokensBefore": before.max(0.0).round() as u64,
-            "tokensAfter": after.max(0.0).round() as u64,
-        }),
+        CompactNow::Done {
+            before,
+            after,
+            estimated,
+        } => {
+            let mut reply = json!({
+                "outcome": "done",
+                "tokensBefore": before.max(0.0).round() as u64,
+                "tokensAfter": after.max(0.0).round() as u64,
+            });
+            if estimated {
+                // No valid basis priced the figures (a resumed session, or a
+                // compaction the last response never priced): the window
+                // renders them as "Compacted: about X → Y tokens".
+                reply["estimated"] = json!(true);
+            }
+            reply
+        }
         CompactNow::NothingToCompact => json!({"outcome": "nothing"}),
         CompactNow::Failed(reason) => json!({"outcome": "failed", "reason": reason}),
     }
@@ -2884,8 +2936,10 @@ fn run_turn(
     );
     // Compaction (piece 9): one compactor per prompt, priced by the
     // conversation's opening messages; the summarizer goes through the same
-    // endpoint as the model.
-    let mut compactor = Compactor::new(opening.len(), config.compact_at);
+    // endpoint as the model. The opening count is the session's — the length
+    // of its turn-1 opening, or the opening the resumed log carries — not
+    // the one message a later turn adds.
+    let mut compactor = Compactor::new(runtime.opening_count, config.compact_at);
     let mut summarizer = LiveSummarizer::new(config.base_url.clone(), Arc::clone(interrupted));
     let mut stop = StopState {
         interrupted: Arc::clone(&session_flag),
@@ -2920,6 +2974,11 @@ fn run_turn(
     for (ty, data) in tools.drain_job_events() {
         runtime.writer.job_event(&ty, &data);
     }
+    // STEP 3: the session keeps the turn's last priced basis, so a later
+    // /compact figures its reply from the responses that really ran. A turn
+    // that priced no response leaves the session without one: the on-demand
+    // compact then prices by the byte fallback and flags the figures.
+    runtime.last_basis = compactor.last_basis();
 }
 
 /// The session's turn ended: idle when nothing is queued for it. A session
