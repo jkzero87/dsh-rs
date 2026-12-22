@@ -1,0 +1,440 @@
+// No `use super::*`: globbing the crate root trips a rustc 1.100.0
+// recursion limit while expanding `#[test]` (the bin target is fine);
+// explicit imports keep the test target building.
+use std::time::Instant;
+
+use super::{format_count, WidthDrag, WidthHandle};
+use crate::cli::find_server_above;
+use crate::clock::{
+    civil_from_days, clock_label, elapsed_label, local_day_number,
+    local_utc_offset_secs, worked_label,
+};
+use crate::commands::{classify_send, is_unknown_command,
+                      named_repo_path, repo_warning, SendKind};
+use crate::sidebar::{end_mark, folder_display, sidebar_group, SidebarGroup};
+use crate::widths::{apply_width_drag, resolve_reading_width,
+                    resolve_sidebar_width};
+
+// ------------------------------------------------------------------
+// Sidebar task step 2: the row helpers. The clock time, the worked
+// label, the folder display and the status marks are pure functions;
+// the civil date conversion is checked against known dates.
+// ------------------------------------------------------------------
+
+#[test]
+fn clock_label_shows_hh_mm_for_today_and_yesterday() {
+    // 2026-12-22 is local day 20809 at offset 0.
+    let today = 20_809;
+    // 2026-12-22 18:24 UTC — today.
+    assert_eq!(clock_label(1_797_963_840_000, 0, today), "18:24");
+    // 2026-12-21 09:05 UTC — yesterday.
+    assert_eq!(clock_label(1_797_843_900_000, 0, today), "09:05");
+    // The same instant, five hours west (Bogota): 13:24 local.
+    assert_eq!(clock_label(1_797_963_840_000, -18_000, today), "13:24");
+}
+
+#[test]
+fn clock_label_shows_day_and_month_for_older() {
+    // 2026-12-18 10:00 UTC is four days before 2026-12-22.
+    assert_eq!(clock_label(1_797_588_000_000, 0, 20_809), "18 Dec");
+}
+
+#[test]
+fn civil_from_days_matches_known_dates() {
+    assert_eq!(civil_from_days(0), (1970, 1, 1));
+    assert_eq!(civil_from_days(59), (1970, 3, 1));
+    // A leap day: 2024-02-29 is day 19782.
+    assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+    // Today in this audit: 2026-12-22 is day 20809.
+    assert_eq!(civil_from_days(20_809), (2026, 12, 22));
+}
+
+#[test]
+fn worked_label_formats_minutes_and_hours() {
+    assert_eq!(worked_label(30_000), None);
+    assert_eq!(worked_label(60_000).as_deref(), Some("1m"));
+    assert_eq!(worked_label(45 * 60_000).as_deref(), Some("45m"));
+    assert_eq!(worked_label(5_100_000).as_deref(), Some("1h 25m"));
+    assert_eq!(worked_label(7_200_000).as_deref(), Some("2h"));
+}
+
+#[test]
+fn elapsed_label_needs_a_start() {
+    assert_eq!(elapsed_label(None), None);
+    let started = Instant::now();
+    assert_eq!(elapsed_label(Some(started)).as_deref(), Some("0m"));
+}
+
+#[test]
+fn folder_display_shows_home_for_the_home_directory() {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let home = home.trim_end_matches('/').to_string();
+    assert_eq!(folder_display(&home), "home");
+    assert_eq!(
+        folder_display(&format!("{home}/dsh-rs")),
+        "dsh-rs",
+        "a subfolder keeps its basename"
+    );
+}
+
+#[test]
+fn end_mark_maps_each_reason_to_a_glyph_and_word() {
+    let (glyph, _color, word) = end_mark("completed");
+    assert_eq!(glyph, "✓");
+    assert_eq!(word, None, "completed keeps the worked time");
+    assert_eq!(end_mark("aborted").2, Some("stopped"));
+    assert_eq!(end_mark("error").2, Some("failed"));
+    assert_eq!(end_mark("max-tokens").2, Some("cut"));
+    assert_eq!(end_mark("step-limit").2, Some("cut"));
+    assert_eq!(end_mark("open").2, Some("interrupted"));
+    assert_eq!(end_mark("something-new").2, None);
+}
+
+#[test]
+fn sidebar_group_buckets_by_local_day() {
+    let today = 1000;
+    assert_eq!(sidebar_group(1000, today), SidebarGroup::Today);
+    assert_eq!(sidebar_group(1200, today), SidebarGroup::Today);
+    assert_eq!(sidebar_group(999, today), SidebarGroup::Yesterday);
+    assert_eq!(sidebar_group(998, today), SidebarGroup::Last7Days);
+    assert_eq!(sidebar_group(993, today), SidebarGroup::Last7Days);
+    assert_eq!(sidebar_group(992, today), SidebarGroup::Older);
+}
+
+#[test]
+fn local_day_number_uses_the_offset() {
+    assert_eq!(local_day_number(0, 0), 0);
+    assert_eq!(local_day_number(86_400_000, 0), 1);
+    // 23:59:59 UTC is already the next local day one hour east of UTC.
+    assert_eq!(local_day_number(86_399_999, 3_600), 1);
+    // 00:00:01 UTC is still the previous local day one hour west of UTC.
+    assert_eq!(local_day_number(1, -3_600), -1);
+}
+
+#[test]
+fn local_utc_offset_is_plausible() {
+    let offset = local_utc_offset_secs();
+    assert!(
+        offset.abs() <= 14 * 3600,
+        "implausible tz offset: {offset}"
+    );
+}
+
+/// The 2026-12-22 audit, real case 1: "Repo: ~/dsh-rs, branch main,
+/// HEAD x" names ~/dsh-rs — the path ends at the first comma. From a
+/// session in ~/dsh-rs the task names its own folder: no warning. (The
+/// old code took the whole rest of the line as the path and warned.)
+#[test]
+fn the_repo_path_ends_at_the_first_comma() {
+    assert_eq!(
+        repo_warning("Repo: ~/dsh-rs, branch main, HEAD bd69c3c", "~/dsh-rs"),
+        None,
+        "the right folder warned because the path ran to the line end"
+    );
+    // The same text from another folder still warns, naming only the
+    // parsed path — not the branch and HEAD suffix.
+    let warning = repo_warning(
+        "Repo: ~/dsh-rs, branch main, HEAD bd69c3c",
+        "/tmp/other-repo",
+    )
+    .expect("another folder must warn");
+    assert!(
+        warning.contains("~/dsh-rs"),
+        "the warning does not name the repo: {warning}"
+    );
+    assert!(
+        !warning.contains("branch"),
+        "the warning is not short: {warning}"
+    );
+}
+
+/// The 2026-12-22 audit, real case 2: a session in $HOME naming a repo
+/// inside $HOME. The session folder is a parent of the named folder,
+/// which is not the session's own ground: it warns. (The old check went
+/// silent because the named path started with the session folder.)
+#[test]
+fn a_session_in_home_naming_a_sub_folder_repo_warns() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let warning = repo_warning("Repo: ~/dsh-rs, branch main, HEAD bd69c3c", &home)
+        .expect("a session in $HOME naming ~/dsh-rs must warn");
+    assert!(warning.contains("~/dsh-rs"), "{warning}");
+    assert!(warning.contains(home.as_str()), "{warning}");
+}
+
+/// The path stops at the first comma, whitespace or line end; a trailing
+/// period is the sentence's, not the path's; quotes and backticks may
+/// hold spaces.
+#[test]
+fn the_named_path_stops_at_comma_whitespace_period_and_quote() {
+    assert_eq!(named_repo_path("~/dsh-rs, branch main"), Some("~/dsh-rs"));
+    assert_eq!(named_repo_path("/tmp/repo (do work)"), Some("/tmp/repo"));
+    assert_eq!(named_repo_path("/tmp/repo\nmore"), Some("/tmp/repo"));
+    assert_eq!(
+        named_repo_path("~/dsh-rs. Do the work."),
+        Some("~/dsh-rs")
+    );
+    assert_eq!(
+        named_repo_path("\"/home/jk/my repo\", branch main"),
+        Some("/home/jk/my repo")
+    );
+    assert_eq!(
+        named_repo_path("`/home/jk/my repo`"),
+        Some("/home/jk/my repo")
+    );
+    assert_eq!(named_repo_path(" , rest"), Some(""));
+}
+
+/// Silence only when the session folder is the named folder or inside
+/// it: a repo inside the session folder, and any unrelated folder, warn.
+#[test]
+fn silence_only_when_the_folder_is_the_named_folder_or_inside_it() {
+    // The named folder IS the session folder: silent.
+    assert_eq!(
+        repo_warning("Repo: /tmp/dsh-layout-test", "/tmp/dsh-layout-test"),
+        None
+    );
+    // The session folder is inside the named folder: silent.
+    assert_eq!(repo_warning("Repo: /tmp", "/tmp/dsh-layout-test"), None);
+    // The named folder is inside the session folder: warns.
+    assert!(repo_warning(
+        "Repo: /tmp/dsh-layout-test/sub",
+        "/tmp/dsh-layout-test"
+    )
+    .is_some());
+    // Unrelated folders: warn.
+    assert!(repo_warning("Repo: /tmp/other", "/tmp/dsh-layout-test").is_some());
+}
+
+/// A synthetic tree: the repo root's `target/release/dsh-rs` exists,
+/// the app's own `target` carries none. Walking up from the app's
+/// directory finds the engine — that is how the menu launch, which has
+/// no terminal PATH, finds it (the "desktop icon" task).
+#[test]
+fn server_found_by_walking_up_from_the_app_directory() {
+    let root = std::env::temp_dir().join(format!(
+        "dsh-app-resolve-{}-found",
+        std::process::id()
+    ));
+    let bin = root.join("target/release/dsh-rs");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, b"").unwrap();
+    let start = root.join("app/target/release");
+    assert_eq!(find_server_above(&start), Some(bin));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The debug build is found too: a tree with only the debug binary
+/// resolves to it.
+#[test]
+fn debug_build_is_found_too() {
+    let root = std::env::temp_dir().join(format!(
+        "dsh-app-resolve-{}-debug",
+        std::process::id()
+    ));
+    let bin = root.join("target/debug/dsh-rs");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, b"").unwrap();
+    assert_eq!(find_server_above(&root), Some(bin));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// No binary anywhere in the tree: the walk returns None, and the
+/// caller falls back to the bare name on PATH.
+#[test]
+fn no_server_in_the_tree_is_none() {
+    let root = std::env::temp_dir().join(format!(
+        "dsh-app-resolve-{}-none",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(root.join("app/target/release")).unwrap();
+    assert_eq!(find_server_above(&root.join("app/target/release")), None);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `/compact` on its own, after a space, or across a line break compacts
+/// on demand; the rest of the text is the instructions to preserve.
+/// `/compactar` and a `/compact` inside a sentence stay ordinary
+/// messages.
+#[test]
+fn the_compact_command_is_recognised_only_as_the_whole_or_first_word() {
+    assert_eq!(classify_send("/compact"), SendKind::Compact(None));
+    assert_eq!(
+        classify_send("/compact keep the API details"),
+        SendKind::Compact(Some("keep the API details".to_string()))
+    );
+    assert_eq!(
+        classify_send("/compact\nkeep the API"),
+        SendKind::Compact(Some("keep the API".to_string()))
+    );
+    // (send() trims the text before classifying, so the input here is
+    // already trimmed.)
+    // "/compactar" begins with a known command: an ordinary message.
+    assert_eq!(classify_send("/compactar"), SendKind::Message);
+    // A "/compact" in the middle of a text is an ordinary message.
+    assert_eq!(classify_send("run /compact now"), SendKind::Message);
+    assert_eq!(classify_send("see /compact for details"), SendKind::Message);
+    // A path is an ordinary message.
+    assert_eq!(classify_send("/home/x"), SendKind::Message);
+    // A plain message.
+    assert_eq!(classify_send("hello"), SendKind::Message);
+    // A one-word unknown slash command.
+    assert_eq!(classify_send("/xyz"), SendKind::UnknownCommand);
+}
+
+/// The unknown-command guard: a single word starting with `/` that is
+/// neither a known command nor a path. A path (`/home/x`), a known
+/// command (`/compact`, `/compactar`), a plain word and any multi-word
+/// text are not unknown commands.
+#[test]
+fn the_unknown_command_guard() {
+    assert!(is_unknown_command("/xyz"));
+    assert!(is_unknown_command("/"));
+    assert!(!is_unknown_command("/home/x"));
+    assert!(!is_unknown_command("/compact"));
+    assert!(!is_unknown_command("/compactar"));
+    assert!(!is_unknown_command("hello"));
+    assert!(!is_unknown_command("hello world"));
+    assert!(!is_unknown_command("/compact keep this"));
+    assert!(!is_unknown_command("a /xyz"));
+}
+
+/// The token counts in the compact line carry thousands separators.
+#[test]
+fn token_counts_get_thousands_separators() {
+    assert_eq!(format_count(0), "0");
+    assert_eq!(format_count(999), "999");
+    assert_eq!(format_count(1000), "1,000");
+    assert_eq!(format_count(92300), "92,300");
+    assert_eq!(format_count(21400), "21,400");
+    assert_eq!(format_count(1234567), "1,234,567");
+}
+
+// ------------------------------------------------------------------
+// Sidebar task step 3: the pure width functions. The reading column
+// resolves against the chat area, the sidebar against the window, and
+// a drag advances the width by the pointer travel (twice it, for the
+// centred reading column).
+// ------------------------------------------------------------------
+
+/// The reading width: the default 760, the preference when the chat area
+/// affords it, `chat_width - 176` as the ceiling, the 640 floor even in
+/// a chat area too narrow for it.
+#[test]
+fn reading_width_limits() {
+    use super::theme;
+    // A roomy chat area shows the default.
+    assert_eq!(resolve_reading_width(2000., None), 760.);
+    // A preference shows when the chat area affords it.
+    assert_eq!(resolve_reading_width(2000., Some(900.)), 900.);
+    // The ceiling: chat_width - 176 caps the preference.
+    assert_eq!(resolve_reading_width(1000., Some(900.)), 824.);
+    // The default fits under that ceiling unchanged.
+    assert_eq!(resolve_reading_width(1000., None), 760.);
+    // A chat area below 640 + 176 shows the floor, not less.
+    assert_eq!(resolve_reading_width(700., None), 640.);
+    assert_eq!(resolve_reading_width(700., Some(900.)), 640.);
+    assert_eq!(resolve_reading_width(300., Some(900.)), 640.);
+    // The exact ceiling edge.
+    assert_eq!(
+        resolve_reading_width(theme::READING_WIDTH_MIN + theme::READING_EDGE_BUDGET, None),
+        theme::READING_WIDTH_MIN
+    );
+}
+
+/// The sidebar width: 240..=480, limited by the window so the chat area
+/// keeps its 688 px floor when the window affords it; a window too
+/// narrow for the floor at any width shows the floor.
+#[test]
+fn sidebar_width_limits() {
+    // A wide window shows the default 300.
+    assert_eq!(resolve_sidebar_width(1700., None), 300.);
+    // The saved preference, clamped to 240..=480.
+    assert_eq!(resolve_sidebar_width(1700., Some(500.)), 480.);
+    assert_eq!(resolve_sidebar_width(1700., Some(100.)), 240.);
+    // Room-limited: 1000 px leaves 312 px of room, so 480 shrinks to 312.
+    assert_eq!(resolve_sidebar_width(1000., Some(480.)), 312.);
+    // 1400 px affords the full ceiling.
+    assert_eq!(resolve_sidebar_width(1400., Some(480.)), 480.);
+    // A small window: the chat floor wins, the sidebar keeps its floor.
+    assert_eq!(resolve_sidebar_width(900., Some(480.)), 240.);
+    assert_eq!(resolve_sidebar_width(600., None), 240.);
+    // The exact edge: 688 + 240 = 928 affords the sidebar floor.
+    assert_eq!(resolve_sidebar_width(928., Some(480.)), 240.);
+    assert_eq!(resolve_sidebar_width(929., Some(480.)), 241.);
+}
+
+/// The reading drag: the centred column changes by twice the pointer
+/// travel from the press — the left handle grows moving left, the right
+/// handle grows moving right — clamped to the limits.
+#[test]
+fn reading_drag_doubles_the_travel() {
+    let left = WidthDrag {
+        handle: WidthHandle::ReadingLeft,
+        start_width: 760.,
+        origin_x: 500.,
+        applied_x: 500.,
+        max_width: 1284.,
+        moved: false,
+    };
+    // 100 px left grows the column by 200.
+    let (width, applied_x) = apply_width_drag(&left, 400., 640.);
+    assert_eq!(width, 960.);
+    assert_eq!(applied_x, 400.);
+    // 100 px right shrinks by 200, floored at the minimum.
+    let (width, _) = apply_width_drag(&left, 600., 640.);
+    assert_eq!(width, 640.); // 760 - 200 = 560, clamped up to 640.
+    // Far enough left caps at the maximum.
+    let (width, _) = apply_width_drag(&left, 0., 640.);
+    assert_eq!(width, 1284.); // 760 + 1000 = 1760, clamped down.
+
+    let right = WidthDrag {
+        handle: WidthHandle::ReadingRight,
+        start_width: 760.,
+        origin_x: 900.,
+        applied_x: 900.,
+        max_width: 1284.,
+        moved: false,
+    };
+    // 50 px right grows by 100.
+    let (width, _) = apply_width_drag(&right, 950., 640.);
+    assert_eq!(width, 860.);
+    // 50 px left shrinks by 100.
+    let (width, _) = apply_width_drag(&right, 850., 640.);
+    assert_eq!(width, 660.);
+}
+
+/// The sidebar drag: one to one with the pointer travel, clamped to
+/// 240..=the ceiling the window allows.
+#[test]
+fn sidebar_drag_is_one_to_one() {
+    let drag = WidthDrag {
+        handle: WidthHandle::Sidebar,
+        start_width: 300.,
+        origin_x: 300.,
+        applied_x: 300.,
+        max_width: 480.,
+        moved: false,
+    };
+    let (width, _) = apply_width_drag(&drag, 350., 240.);
+    assert_eq!(width, 350.);
+    let (width, _) = apply_width_drag(&drag, 1000., 240.);
+    assert_eq!(width, 480.);
+    let (width, _) = apply_width_drag(&drag, 0., 240.);
+    assert_eq!(width, 240.);
+}
+
+/// The handle limits and defaults.
+#[test]
+fn width_handle_limits_and_defaults() {
+    assert_eq!(WidthHandle::ReadingLeft.min_width(), 640.);
+    assert_eq!(WidthHandle::ReadingRight.min_width(), 640.);
+    assert_eq!(WidthHandle::Sidebar.min_width(), 240.);
+    assert_eq!(WidthHandle::ReadingLeft.default_width(), 760.);
+    assert_eq!(WidthHandle::ReadingRight.default_width(), 760.);
+    assert_eq!(WidthHandle::Sidebar.default_width(), 300.);
+    assert!(WidthHandle::ReadingLeft.doubled_travel());
+    assert!(WidthHandle::ReadingRight.doubled_travel());
+    assert!(!WidthHandle::Sidebar.doubled_travel());
+}

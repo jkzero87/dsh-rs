@@ -3674,3 +3674,42 @@ Checks: `cargo test --release -p dsh-agent` 257 passed / 0 failed / 12 ignored
 (20 targets); app `cargo test --release -p dsh-app` 192 passed / 0 failed;
 `cargo clippy --all-targets` exits 0 in both workspaces (the remaining warnings
 are pre-existing and sit outside the diff); both release builds succeed.
+
+## Window: split main.rs into modules (2026-12-22)
+
+app/src/main.rs (6,028 lines) split into modules by scratch/split_main.py — a
+move, not a rewrite: no behaviour or look change, no renames, no changed
+comments or logic. ChatView, SessionChat, SessionRow, their enums and
+ChatView::new stay in main.rs. render() keeps the title bar, the notices, the
+empty session, the reading panel, the wallpaper and the final assembly; the
+sidebar, composer and footer parts moved into helper methods that return the
+same elements — child order, element ids and probe names unchanged.
+
+| file | lines |
+|---|---|
+| main.rs | 1,523 (was 6,028) |
+| cli.rs | 146 |
+| clock.rs | 132 |
+| commands.rs | 116 |
+| main_test.rs | 440 |
+| widths.rs | 368 |
+| sending.rs | 530 |
+| server_events.rs | 785 |
+| transcript.rs | 756 |
+| composer.rs | 497 |
+| footer.rs | 159 |
+| sidebar.rs | 680 |
+
+Nothing lost (scratch/check_split.py): every non-blank line of the old
+main.rs, trimmed, appears the same number of times in main.rs plus the 11
+module files. 92 lines changed count and 142 lines exist only in the new
+files; all are imports, visibility (pub(crate)), function signatures,
+parameters, calls, or the structure that comes with them (impl ChatView
+wrappers, method return lines, mod declarations, the main_test import
+split). No content line was lost; full list in scratch/step4_equivalence.txt.
+
+Tests: 192 passed / 0 failed before and after; the sorted list of test names
+and results is identical to the STEP 1 baseline (diff empty). cargo
+clippy --all-targets in app/ exits 0 with no warnings; the app release build
+succeeds. Sizes: main.rs 1,523 < 1,800; largest new file 785
+(server_events.rs) < 1,200.

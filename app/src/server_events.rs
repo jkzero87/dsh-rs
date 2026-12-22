@@ -1,0 +1,785 @@
+use super::*;
+
+impl ChatView {
+
+    /// The answer to `session/compact`: one muted line in the transcript and
+    /// the context figure follows the compacted size.
+    pub(crate) fn on_compact_response(
+        &mut self,
+        session: &str,
+        result: Option<Value>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.sessions.get_mut(session) else {
+            return;
+        };
+        chat.running = false;
+        chat.started = None;
+        let (notice, after) = match (result, error) {
+            (Some(result), None) => {
+                let outcome = result.get("outcome").and_then(Value::as_str).unwrap_or("");
+                let after = if outcome == "done" {
+                    result.get("tokensAfter").and_then(Value::as_u64)
+                } else {
+                    None
+                };
+                let notice = match outcome {
+                    "done" => {
+                        let before = result
+                            .get("tokensBefore")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        // STEP 3: figures without a priced basis are the byte
+                        // fallback's estimate — the notice says "about".
+                        let about = if result.get("estimated") == Some(&json!(true)) {
+                            "about "
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "Compacted: {about}{} → {} tokens",
+                            format_count(before),
+                            format_count(after.unwrap_or(0))
+                        )
+                    }
+                    "nothing" => "Nothing to compact yet".to_string(),
+                    "failed" => {
+                        let reason = result
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        format!("Compact failed: {reason}")
+                    }
+                    _ => "Compact failed: the engine returned no outcome".to_string(),
+                };
+                (notice, after)
+            }
+            (None, Some(error)) => (format!("Compact failed: {error}"), None),
+            _ => ("Compact failed: no answer from the engine".to_string(), None),
+        };
+        if let Some(after) = after {
+            chat.state.context_tokens = Some(after);
+        }
+        let ch = chat.state.push_notice(notice);
+        self.sync(session, ch, cx);
+    }
+
+    /// Fold one server message into the state. Returns whether a new
+    /// pending approval card appeared, so the pump can raise the window's
+    /// attention hint for it.
+    pub(crate) fn on_server_msg(&mut self, msg: ServerMsg, cx: &mut Context<Self>) -> bool {
+        match msg {
+            ServerMsg::Response { id, result, error } => {
+                if id == self.init_id {
+                    self.initialized = error.is_none();
+                    if let Some(active) = self.active.clone() {
+                        let ch = {
+                            let chat = self.ensure_session(&active);
+                            match error {
+                                Some(e) => chat.state.apply(AppMsg::Init(Err(e))),
+                                None => {
+                                    chat.state.apply(AppMsg::Init(Ok(result.unwrap_or_default())))
+                                }
+                            }
+                        };
+                        self.sync(&active, ch, cx);
+                    }
+                } else if let Some(pending) = self.pending_requests.remove(&id) {
+                    match pending {
+                        PendingRequest::Prompt { session } => {
+                            self.on_prompt_response(&session, result, error, cx)
+                        }
+                        PendingRequest::Resume { session, text } => {
+                            self.on_resume_response(&session, text, error, cx)
+                        }
+                        PendingRequest::Events { session } => {
+                            self.on_events_response(&session, result, error, cx)
+                        }
+                        PendingRequest::List => self.on_list_response(result, cx),
+                        PendingRequest::Interrupt => {}
+                        PendingRequest::Compact { session } => {
+                            self.on_compact_response(&session, result, error, cx)
+                        }
+                    }
+                }
+                // Interrupt acks need no handling: the server ends the turn
+                // with an `idle` status like any other end.
+                false
+            }
+            ServerMsg::Notification { method, params } => {
+                match method.as_str() {
+                "session.status" => {
+                    // Every notification carries the session it belongs to
+                    // (piece 10 step 4b); without an id there is nothing to
+                    // route.
+                    let Some(raw) = params.get("sessionId").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let session_id = raw.to_string();
+                    let status = params
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let ch = {
+                        let chat = self.ensure_session(&session_id);
+                        match status.as_str() {
+                            "running" => {
+                                chat.running = true;
+                                if chat.started.is_none() {
+                                    chat.started = Some(Instant::now());
+                                }
+                            }
+                            "idle" => {
+                                chat.running = false;
+                                chat.started = None;
+                            }
+                            _ => {}
+                        }
+                        chat.state.apply(AppMsg::Status(status.clone()))
+                    };
+                    match status.as_str() {
+                        "running" => self.ensure_tick(cx),
+                        "idle" => {
+                            if !self.active_running() {
+                                self.stop_tick();
+                            }
+                            // Piece 10 step 7, rules 2 and 3: the queue lives
+                            // in the window, not the engine. A failed turn
+                            // returns the queue to the composer instead of
+                            // dispatching; otherwise one queued message goes
+                            // out per idle, in order, also for a session that
+                            // is not on screen. A `prompt_id` still set means
+                            // this idle is older than the prompt just sent
+                            // (the server sends one after a resume), so
+                            // nothing dispatches.
+                            let failed = self
+                                .sessions
+                                .get(&session_id)
+                                .is_some_and(|chat| chat.state.last_turn_failed);
+                            if failed {
+                                self.return_queue_to_draft(&session_id, None, cx);
+                            } else if let Some(text) = self
+                                .sessions
+                                .get_mut(&session_id)
+                                .and_then(|chat| {
+                                    if !chat.queue.is_empty() && chat.prompt_id.is_none() {
+                                        Some(chat.queue.remove(0))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            {
+                                self.dispatch_queued(&session_id, &text, cx);
+                            }
+                            // Turn end (piece 10 step 4b): the sidebar list
+                            // refreshes, no polling.
+                            self.request_list();
+                        }
+                        _ => {}
+                    }
+                    self.sync(&session_id, ch, cx);
+                }
+                "session.event" => {
+                    if let Some(env) = params.get("event") {
+                        let Some(raw) = params.get("sessionId").and_then(Value::as_str) else {
+                            return false;
+                        };
+                        let session_id = raw.to_string();
+                        let (ch, started) = {
+                            let chat = self.ensure_session(&session_id);
+                            let ch = chat.state.apply(AppMsg::Event(env.clone()));
+                            // The turn's start mark, read before the idle
+                            // status clears it: `turn/end` precedes the idle
+                            // on the wire (serve.rs `mark_idle`).
+                            (ch, chat.started)
+                        };
+                        self.sync(&session_id, ch, cx);
+                        self.note_live_event(&session_id, env, started, cx);
+                    }
+                }
+                // Piece 11: the turn's file changes. The notification carries
+                // the session id and the change report; it lands at the end of
+                // that session's transcript, where the turn just ended.
+                "session.changes" => {
+                    let Some(raw) = params.get("sessionId").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let session_id = raw.to_string();
+                    let ch = {
+                        let chat = self.ensure_session(&session_id);
+                        chat.state.apply(AppMsg::SessionChanges(params.clone()))
+                    };
+                    self.sync(&session_id, ch, cx);
+                }
+                "session.delta" => {
+                    let Some(raw) = params.get("sessionId").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let session_id = raw.to_string();
+                    let step = params.get("step").and_then(Value::as_u64).unwrap_or(0);
+                    let kind = params
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let text = params
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let (ch, effect) = {
+                        let chat = self.ensure_session(&session_id);
+                        chat.state.apply_delta(step, &kind, &text)
+                    };
+                    self.sync_delta(&session_id, ch, effect, cx);
+                }
+                _ => {}
+                }
+                false
+            }
+            ServerMsg::Request { id, method, params } => {
+                // The one server-initiated request of this step: an
+                // approval. The card lands at the end of that session's
+                // transcript, where the tool call it guards is about to
+                // appear; the answer goes back on the same id (piece 10
+                // step 3). Session routing (piece 10 step 4b): a card that
+                // lands in a session that is not on screen sets that row's
+                // dot instead of scrolling the visible transcript.
+                if method == "approval/request" {
+                    let Some(raw) = params.get("sessionId").and_then(Value::as_str) else {
+                        return false;
+                    };
+                    let session_id = raw.to_string();
+                    // The command the notification would carry, read before
+                    // `params` moves into the state: the request's target,
+                    // never the call's arguments.
+                    let command = notify::approval_command(&params);
+                    let ch = {
+                        let chat = self.ensure_session(&session_id);
+                        chat.state.apply(AppMsg::ApprovalRequest { id, params })
+                    };
+                    let approval_shown = ch.approval_shown;
+                    self.sync(&session_id, ch, cx);
+                    if approval_shown {
+                        // One notification per new card: a repeated request
+                        // id does not set `approval_shown`, so the same ask
+                        // never notifies twice.
+                        self.notify(NotifyEvent::ApprovalNeeded { command }, cx);
+                    }
+                    return approval_shown;
+                }
+                false
+            }
+            ServerMsg::Died { reason } => {
+                if let Some(client) = &self.client {
+                    let tail = client.stderr_tail();
+                    for chat in self.sessions.values_mut() {
+                        chat.state.stderr_tail = tail.clone();
+                    }
+                }
+                for chat in self.sessions.values_mut() {
+                    chat.running = false;
+                    chat.started = None;
+                }
+                self.stop_tick();
+                // Piece 10 step 7 rule 5: the server is gone — every queue
+                // returns to its composer (the on-screen one to the textarea,
+                // hidden ones to their drafts). Nothing can dispatch anymore.
+                let queued: Vec<String> = self.sessions.keys().cloned().collect();
+                for session_id in queued {
+                    self.return_queue_to_draft(&session_id, None, cx);
+                }
+                if let Some(active) = self.active.clone() {
+                    let ch = {
+                        let chat = self.ensure_session(&active);
+                        chat.state.apply(AppMsg::Died { reason })
+                    };
+                    self.sync(&active, ch, cx);
+                }
+                // The engine died: the error banner shows it on screen;
+                // this is for when the window is not looked at.
+                self.notify(NotifyEvent::EngineDied, cx);
+                false
+            }
+        }
+    }
+
+    /// Notifications from a live `session.event` (the "notifications and
+    /// desktop icon" task): the turn's end and the automatic continues.
+    /// Only this branch — opening a session from the sidebar folds its log
+    /// through `on_events_response`, which never notifies — so past turns
+    /// of an opened session say nothing. `started` is the session's turn
+    /// start mark, read before the idle status clears it.
+    pub(crate) fn note_live_event(
+        &mut self,
+        session: &str,
+        env: &Value,
+        started: Option<Instant>,
+        cx: &mut Context<Self>,
+    ) {
+        if env.get("type").and_then(Value::as_str) == Some("turn/end") {
+            let kind = env
+                .get("data")
+                .and_then(|data| data.get("reason"))
+                .and_then(|reason| reason.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let title = self.session_title(session);
+            let elapsed = started.map(|start| start.elapsed());
+            // An unknown reason kind says nothing rather than guessing;
+            // the user's stop (`aborted`/`interrupted`) decides to none.
+            if let Some(event) = notify::turn_end_event(kind, title, elapsed) {
+                self.notify(event, cx);
+            }
+        } else if let Some(event) = notify::auto_continue_event(env) {
+            // An automatic continue: the decision is made, nothing is sent.
+            self.notify(event, cx);
+        }
+    }
+
+    /// The decision, the send and the log (the "notifications GNOME
+    /// keeps" task): [`notify::notify_event`] is the whole path — event +
+    /// window active -> notification, send, and one line per event in
+    /// serve.log (time, event kind, window active, sent or not,
+    /// notify-send's exit code and stderr). An active state that cannot
+    /// be read is `Unknown`: the window is treated as not active and the
+    /// log says "unknown".
+    pub(crate) fn notify(&mut self, event: NotifyEvent, cx: &mut Context<Self>) {
+        let active = match cx.update_window(self.window_handle, |_, window, _| {
+            window.is_window_active()
+        }) {
+            Ok(true) => notify::ActiveState::Active,
+            Ok(false) => notify::ActiveState::Inactive,
+            Err(_) => notify::ActiveState::Unknown,
+        };
+        notify::notify_event(&event, active);
+    }
+
+    /// Fold non-delta changes into the session's entities. The scroller and
+    /// text states follow the session that is on screen: a background
+    /// session's transcript updates its own state but never the visible
+    /// list (piece 10 step 4b).
+    pub(crate) fn sync(&mut self, session: &str, ch: Changes, cx: &mut Context<Self>) {
+        let is_active = self.active.as_deref() == Some(session);
+        if ch.appended > 0 {
+            if let Some(chat) = self.sessions.get_mut(session) {
+                // Create markdown states for new assistant-text rows before
+                // the list renders them.
+                let start = chat.state.items.len() - ch.appended;
+                for idx in start..chat.state.items.len() {
+                    match chat.state.items[idx].kind {
+                        ItemKind::AssistantText if !chat.text_states.contains_key(&idx) => {
+                            let text = chat.state.items[idx].text.clone();
+                            let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
+                            chat.text_states.insert(idx, ts);
+                        }
+                        // Start the card's click guard from the moment it
+                        // appears (piece 10 step 3).
+                        ItemKind::Approval => {
+                            chat.approval_shown_at
+                                .entry(idx)
+                                .or_insert_with(Instant::now);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if is_active {
+                self.scroller.update(cx, |s, cx| s.append(ch.appended, cx));
+            }
+        }
+        for idx in ch.finalized {
+            if let Some(chat) = self.sessions.get_mut(session) {
+                if let Some(ts) = chat.text_states.get(&idx).cloned() {
+                    let text = chat.state.items[idx].text.clone();
+                    ts.update(cx, |s, cx| s.set_text(&text, cx));
+                }
+            }
+        }
+        for idx in ch.cleared {
+            if let Some(chat) = self.sessions.get_mut(session) {
+                if let Some(ts) = chat.text_states.get(&idx).cloned() {
+                    ts.update(cx, |s, cx| s.set_text("", cx));
+                }
+            }
+        }
+        if is_active && ch.approval_shown {
+            // The new card sits at the end of the list: follow it even when
+            // the user had scrolled up to read older messages.
+            self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        }
+        // Piece 11: a file-changes card landed at the end of the turn;
+        // follow the end so the card is on screen. No attention request:
+        // the card needs no answer.
+        if is_active && ch.changes_shown {
+            self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        }
+        // tools_changed / status / error: the notify below redraws them.
+        self.refresh_row(session);
+        cx.notify();
+    }
+
+    /// Fold a delta's changes: append new rows, push streamed text, and
+    /// re-measure the rows whose height just grew (the GPUI list does not
+    /// re-measure changed heights on its own).
+    pub(crate) fn sync_delta(
+        &mut self,
+        session: &str,
+        ch: Changes,
+        effect: DeltaEffect,
+        cx: &mut Context<Self>,
+    ) {
+        let is_active = self.active.as_deref() == Some(session);
+        if ch.appended > 0 {
+            if let Some(chat) = self.sessions.get_mut(session) {
+                let start = chat.state.items.len() - ch.appended;
+                for idx in start..chat.state.items.len() {
+                    match chat.state.items[idx].kind {
+                        ItemKind::AssistantText if !chat.text_states.contains_key(&idx) => {
+                            let text = chat.state.items[idx].text.clone();
+                            let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
+                            chat.text_states.insert(idx, ts);
+                        }
+                        ItemKind::Approval => {
+                            chat.approval_shown_at
+                                .entry(idx)
+                                .or_insert_with(Instant::now);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if is_active {
+                self.scroller.update(cx, |s, cx| s.append(ch.appended, cx));
+            }
+        }
+        let mut remeasure: Vec<usize> = Vec::new();
+        match effect {
+            DeltaEffect::Text {
+                index,
+                text,
+                created,
+            } => {
+                if !created {
+                    // The state was created with the first delta's text
+                    // already in it; later deltas push.
+                    if let Some(chat) = self.sessions.get_mut(session) {
+                        if let Some(ts) = chat.text_states.get(&index).cloned() {
+                            let text = text.clone();
+                            ts.update(cx, |s, cx| s.push_str(&text, cx));
+                        }
+                    }
+                }
+                remeasure.push(index);
+            }
+            DeltaEffect::Reasoning { index } => remeasure.push(index),
+            DeltaEffect::Reset { indices } => {
+                if let Some(chat) = self.sessions.get_mut(session) {
+                    for idx in &indices {
+                        if let Some(ts) = chat.text_states.get(idx).cloned() {
+                            ts.update(cx, |s, cx| s.set_text("", cx));
+                        }
+                    }
+                }
+                remeasure.extend(indices);
+            }
+            DeltaEffect::Ignored => {}
+        }
+        // Only the visible transcript needs re-measuring (piece 10 step
+        // 4b): a background session's rows grow in their own state.
+        if is_active {
+            for idx in remeasure {
+                self.scroller.update(cx, |s, cx| {
+                    s.remeasure_items(idx..idx + 1, cx);
+                });
+            }
+        }
+        self.refresh_row(session);
+        cx.notify();
+    }
+
+    /// A prompt's response (piece 10 step 4b).
+    pub(crate) fn on_prompt_response(
+        &mut self,
+        session: &str,
+        result: Option<Value>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let failed = error.is_some();
+        let ch = {
+            let Some(chat) = self.sessions.get_mut(session) else {
+                return;
+            };
+            chat.prompt_id = None;
+            match error {
+                Some(e) => {
+                    chat.running = false;
+                    chat.started = None;
+                    chat.state.apply(AppMsg::PromptAck(Err(e)))
+                }
+                None => chat.state.apply(AppMsg::PromptAck(Ok(result.unwrap_or_default()))),
+            }
+        };
+        if failed && !self.active_running() {
+            // A failed prompt ends the visible turn: the footer tick stops
+            // (piece 10 step 3). A background session's failure never stops
+            // the visible turn's tick.
+            self.stop_tick();
+        }
+        // Piece 10 step 7 rule 5: a failed prompt returns the queue to the
+        // composer — the turn never started, so the queued text is the
+        // user's to keep.
+        if failed {
+            self.return_queue_to_draft(session, None, cx);
+        }
+        self.sync(session, ch, cx);
+    }
+
+    /// The resume of a `Loaded` session answered (piece 10 step 4b). On OK
+    /// the carried text goes out now — a prompt, or a `/compact` command (the
+    /// reopened-session compact) — and the textarea cleans with it; on error
+    /// the turn never starts: the draft stays exactly as typed and a muted
+    /// line explains why.
+    pub(crate) fn on_resume_response(
+        &mut self,
+        session: &str,
+        text: String,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(error) = error else {
+            if let Some(chat) = self.sessions.get_mut(session) {
+                chat.resumed = true;
+                chat.notice = None;
+            }
+            // The prompt goes out now: the input cleans with it.
+            let textarea = self.textarea.clone();
+            let window_handle = self.window_handle;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                textarea.update(cx, |s, cx| {
+                    s.clean(window, cx);
+                    s.focus(window, cx);
+                });
+            });
+            if let Some(chat) = self.sessions.get_mut(session) {
+                chat.draft = String::new();
+            }
+            // Piece 10 step 7: the carried text goes out through the shared
+            // dispatch. A loaded session never carries a folder (it runs
+            // where its log says), and the prompt carries the session's
+            // effort (piece 10 step 6). The dispatch recognises a carried
+            // `/compact` (the reopened-session compact, STEP 1) and sends it
+            // as a compaction, not as a prompt.
+            self.dispatch_queued(session, &text, cx);
+            self.refresh_row(session);
+            return;
+        };
+        // Resume failed: the draft stays in the textarea and the session
+        // stays idle, so the user can fix and retry (piece 10 step 4b).
+        if let Some(chat) = self.sessions.get_mut(session) {
+            chat.running = false;
+            chat.started = None;
+            chat.notice = Some(format!("Could not resume the session: {error}"));
+        }
+        if !self.active_running() {
+            self.stop_tick();
+        }
+        self.refresh_row(session);
+        cx.notify();
+    }
+
+    /// The log of a `Loaded` session arrived (piece 10 step 4b): fold its
+    /// events into the state, build the transcript's markdown states, and —
+    /// when the session is on screen — rebuild the list and sit at the
+    /// bottom.
+    pub(crate) fn on_events_response(
+        &mut self,
+        session: &str,
+        result: Option<Value>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.sessions.get_mut(session) else {
+            return;
+        };
+        chat.loaded = true;
+        match error {
+            Some(e) => {
+                chat.notice = Some(format!("Could not open the session log: {e}"));
+            }
+            None => {
+                chat.notice = None;
+                let events = result
+                    .as_ref()
+                    .and_then(|r| r.get("events"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                // Piece 10 step 6: the session's effort is the last
+                // `request/header` the log recorded; a log without one
+                // keeps the inherited effort.
+                let mut logged_effort = None;
+                for env in &events {
+                    if env.get("type").and_then(Value::as_str) != Some("request/header") {
+                        continue;
+                    }
+                    if let Some(effort) = env
+                        .get("data")
+                        .and_then(|data| data.get("header"))
+                        .and_then(|header| header.get("config"))
+                        .and_then(|config| config.get("reasoningEffort"))
+                        .and_then(Value::as_str)
+                    {
+                        logged_effort = Some(effort.to_string());
+                    }
+                }
+                 if let Some(effort) = logged_effort {
+                     chat.effort = effort;
+                 }
+                 // Piece 11: fold the log, marking where each turn ended so
+                 // the saved change reports can be interleaved after the turn
+                 // they belong to.
+                 let mut turn_ends: Vec<(u64, usize)> = Vec::new();
+                 for env in &events {
+                     chat.state.apply(AppMsg::Event(env.clone()));
+                     if env.get("type").and_then(Value::as_str) == Some("turn/end") {
+                         if let Some(turn) = env
+                             .get("data")
+                             .and_then(|data| data.get("turn"))
+                             .and_then(Value::as_u64)
+                         {
+                             turn_ends.push((turn, chat.state.items.len()));
+                         }
+                     }
+                 }
+                 // Piece 11: the saved reports beside the log. Each lands at
+                 // the end of its turn; a report whose turn never closed (a
+                 // turn the log has no `turn/end` for) goes to the end of the
+                 // transcript. A report that parses to no files shows nothing.
+                 let reports: Vec<Value> = result
+                     .as_ref()
+                     .and_then(|r| r.get("changes"))
+                     .and_then(Value::as_array)
+                     .cloned()
+                     .unwrap_or_default();
+                 for report in reports {
+                     let Some(changes) = parse_turn_changes(&report) else {
+                         continue;
+                     };
+                     let idx = turn_ends
+                         .iter()
+                         .rev()
+                         .find(|(turn, _)| *turn == changes.turn)
+                         .map(|(_, idx)| *idx)
+                         .unwrap_or(chat.state.items.len());
+                     chat.state.items.insert(
+                         idx,
+                         Item {
+                             kind: ItemKind::FileChanges,
+                             text: String::new(),
+                             tool: None,
+                             open: false,
+                             approval: None,
+                             changes: Some(changes),
+                         },
+                     );
+                 }
+             }
+         }
+        // The transcript's markdown states and approval guards follow the
+        // folded items.
+        let count = chat.state.items.len();
+        for idx in 0..count {
+            match chat.state.items[idx].kind {
+                ItemKind::AssistantText if !chat.text_states.contains_key(&idx) => {
+                    let text = chat.state.items[idx].text.clone();
+                    let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
+                    chat.text_states.insert(idx, ts);
+                }
+                ItemKind::Approval => {
+                    chat.approval_shown_at
+                        .entry(idx)
+                        .or_insert_with(Instant::now);
+                }
+                _ => {}
+            }
+        }
+        let is_active = self.active.as_deref() == Some(session);
+        if is_active {
+            self.scroller.update(cx, |s, cx| {
+                s.reset(count, cx);
+                s.scroll_to_end(cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// The session list arrived (piece 10 step 4b): replace the rows, then
+    /// re-apply the live dots from the sessions this view knows about.
+    pub(crate) fn on_list_response(&mut self, result: Option<Value>, cx: &mut Context<Self>) {
+        let items = result
+            .as_ref()
+            .and_then(|r| r.get("items"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(id) = item.get("sessionId").and_then(Value::as_str) else {
+                continue;
+            };
+            // Sidebar task step 2: the row's text is the engine's `label`
+            // (what the session did). The `title` stays on the wire as a
+            // fallback for an older server that does not send `label`.
+            let label = item
+                .get("label")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("title").and_then(Value::as_str))
+                .unwrap_or("untitled");
+            let cwd = item.get("cwd").and_then(Value::as_str).unwrap_or("");
+            let updated = item
+                .get("updatedAt")
+                .and_then(Value::as_u64)
+                .or_else(|| item.get("createdAt").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let last_end = item
+                .get("lastEnd")
+                .and_then(Value::as_str)
+                .unwrap_or("open")
+                .to_string();
+            let worked_ms = item.get("workedMs").and_then(Value::as_u64).unwrap_or(0);
+            let turns = item.get("turns").and_then(Value::as_u64).unwrap_or(0);
+            let files_changed = item.get("filesChanged").and_then(Value::as_u64);
+            let added = item.get("added").and_then(Value::as_u64);
+            let removed = item.get("removed").and_then(Value::as_u64);
+            rows.push(SessionRow {
+                id: id.to_string(),
+                label: label.to_string(),
+                cwd: cwd.to_string(),
+                updated,
+                running: false,
+                waiting_approval: false,
+                last_end,
+                worked_ms,
+                turns,
+                files_changed,
+                added,
+                removed,
+            });
+        }
+        // Live dots: the sessions this view already knows (piece 10 step
+        // 4b) carry their own status and approval state.
+        for row in &mut rows {
+            if let Some(chat) = self.sessions.get(&row.id) {
+                row.running = chat.running;
+                row.waiting_approval = chat.state.waiting_for_approval();
+            }
+        }
+        self.rows = rows;
+        cx.notify();
+    }
+
+}

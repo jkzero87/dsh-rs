@@ -1,0 +1,680 @@
+use super::*;
+
+impl ChatView {
+
+    pub(crate) fn sidebar_block(&self, window: &Window, cx: &mut Context<Self>, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, sidebar_width: f32) -> Option<AnyElement> {
+        // The sidebar (design task step 4, sidebar task step 2): a column
+        // with the new-session button and the session rows, grouped under hud
+        // labels by the local date of the last update. The rows container
+        // scrolls on its own; the layout test guards it inside the window.
+        // Three row kinds (sidebar task step 2): a task row (change reports,
+        // 2 minutes or more of worked time, running or waiting) shows the
+        // engine's label under a status mark, over a muted folder · worked ·
+        // ±lines line with the clock time at the right edge; a running row
+        // adds "RUNNING n/m · elapsed" and the current task item; everything
+        // else is a quick chat — one muted line with the label and the clock
+        // time. Hovering any row shows a tooltip with the full label, path,
+        // turns and files changed; the active row keeps its teal background
+        // and gains a 3 px cyan left bar.
+        let sidebar = self.sidebar.then(|| {
+            // Design task step 4: group the rows by the local date of the
+            // last update. The server sends them newest-first, so a group's
+            // header is emitted the first time its group shows up.
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let tz_offset = local_utc_offset_secs();
+            let today = local_day_number(now_ms, tz_offset);
+            let mut rows: Vec<AnyElement> = Vec::new();
+            let mut last_group: Option<SidebarGroup> = None;
+            for row in self.rows.iter() {
+                let group = sidebar_group(local_day_number(row.updated, tz_offset), today);
+                if last_group != Some(group) {
+                    rows.push(group_header(group));
+                    last_group = Some(group);
+                }
+                let active = self.active.as_deref() == Some(row.id.as_str());
+                // Sidebar task step 2: the row's clock time, folder and kind.
+                let clock = clock_label(row.updated, tz_offset, today);
+                let folder = folder_display(&row.cwd);
+                let is_task = row.files_changed.is_some()
+                    || row.worked_ms >= TASK_ROW_MIN_WORKED_MS
+                    || row.running
+                    || row.waiting_approval;
+                // Sidebar task step 2: the live data a running row reads —
+                // the task list (done/total and the current item) and the
+                // turn's elapsed time — from the session this view knows.
+                let live = if row.running {
+                    self.sessions.get(&row.id).map(|chat| {
+                        let todos = chat.state.todos.clone().unwrap_or_default();
+                        let done = todos
+                            .iter()
+                            .filter(|t| t.status == TodoStatus::Completed)
+                            .count();
+                        let current = todos
+                            .iter()
+                            .find(|t| t.status == TodoStatus::InProgress)
+                            .or_else(|| todos.iter().find(|t| t.status == TodoStatus::Pending))
+                            .map(|t| t.content.clone());
+                        let elapsed = elapsed_label(chat.started);
+                        RunningLive {
+                            has_todos: !todos.is_empty(),
+                            done,
+                            total: todos.len(),
+                            current,
+                            elapsed,
+                        }
+                    })
+                } else {
+                    None
+                };
+                let weak_row = weak.clone();
+                let session_id = row.id.clone();
+                // Piece 10 step 5: the skin's row states — active
+                // `#22E4F224`, hover `#22E4F214` (skin.css).
+                let row_bg = if active {
+                    theme::nn_row_active()
+                } else {
+                    Hsla::transparent_black()
+                };
+                // Sidebar task step 2: the hover tooltip — full label, full
+                // path, turn count and change reports.
+                let tooltip_data = RowTooltip {
+                    label: row.label.clone(),
+                    path: row.cwd.clone(),
+                    turns: row.turns,
+                    files_changed: row.files_changed,
+                    added: row.added,
+                    removed: row.removed,
+                };
+                let mut row_el = div()
+                    .id(format!("session-row-{}", row.id))
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .px_3()
+                    .cursor_pointer()
+                    .bg(row_bg)
+                    .tooltip(move |_: &mut Window, cx: &mut App| {
+                        let data = tooltip_data.clone();
+                        cx.new(|_| data).into()
+                    });
+                if row.running || is_task {
+                    row_el = row_el.py_2();
+                } else {
+                    // Sidebar task step 2: quick chats get less vertical
+                    // padding than task and running rows.
+                    row_el = row_el.py_1();
+                }
+                row_el = row_el
+                    .when(!active, |this| {
+                        this.hover(|style| style.bg(theme::nn_row_hover()))
+                    })
+                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        if let Some(view) = weak_row.upgrade() {
+                            view.update(cx, |v, cx| v.open_session(&session_id, cx));
+                        }
+                    });
+                // Sidebar task step 2: the row's content by kind.
+                if row.running {
+                    row_el = row_el.children(running_row_children(row, live.as_ref(), &clock, active));
+                } else if is_task {
+                    row_el = row_el.children(task_row_children(row, &clock, &folder, active));
+                } else {
+                    row_el = row_el.children(quick_row_children(row, &clock));
+                }
+                // Design task step 4: the active row gains a 3 px cyan
+                // bar down its left edge.
+                row_el = row_el.when(active, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(3.))
+                            .bg(theme::nn_cyan()),
+                    )
+                });
+                rows.push(row_el.into_any_element());
+            }
+            // Piece 10 step 5: the frosted sidebar of skin.css — the
+            // pre-blurred wallpaper under a `#040E14C7` wash, and the neon
+            // edge where the skin draws a cyan→magenta border-image. The
+            // photo is loaded from the theme dir; a missing file falls back
+            // to the wash alone (the layout test covers that).
+            let sidebar_photo = self.theme_dir.join("wallpaper-blur.jpg");
+            div()
+                // Sidebar task step 3: the width Juan drags (240..=480,
+                // default 300), resolved from the saved preference.
+                .w(px(sidebar_width))
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .flex_shrink_0()
+                // The window-sized photo inside is clipped to the sidebar
+                // (Juan 2026-12-19); GPUI clips rectangularly, so the wash
+                // and the edge keep their own corners.
+                .overflow_hidden()
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("sidebar".into(), bounds);
+                    }
+                })
+                // The frosted layer: behind the content, full size. The
+                // photo and the wash are both absolute, so the wash covers
+                // the photo instead of being laid out below it and clipped
+                // away at the window edge (Juan 2026-12-19). The photo is
+                // window-sized and pulled up by the title bar height, so
+                // the blurred picture lines up with the wallpaper behind
+                // the chat; the sidebar's overflow-hidden clips it (and it
+                // follows window resizes, read from `window.bounds()` every
+                // frame). GPUI has no object-position, so the crop is
+                // centred instead of the skin's `center 55%` (RESULTS.md,
+                // piece 10 step 5).
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .child(
+                            div()
+                                .absolute()
+                                .top(TITLE_BAR_HEIGHT * -1.)
+                                .left_0()
+                                .w(window.bounds().size.width)
+                                .h(window.bounds().size.height)
+                                .child(
+                                    img(sidebar_photo)
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover)
+                                        .with_fallback(|| div().into_any_element()),
+                                )
+                                .on_prepaint({
+                                    let probe = probe.clone();
+                                    move |bounds, _, _| {
+                                        probe.borrow_mut().insert("photo".into(), bounds);
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .bg(theme::nn_sidebar_overlay())
+                                .on_prepaint({
+                                    let probe = probe.clone();
+                                    move |bounds, _, _| {
+                                        probe.borrow_mut().insert("wash".into(), bounds);
+                                    }
+                                }),
+                        ),
+                )
+                // The neon edge: GPUI gradients take two stops, so the
+                // skin's cyan→magenta→amber fade keeps the first two.
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(1.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(theme::nn_cyan(), 0.),
+                            linear_color_stop(theme::nn_magenta(), 1.),
+                        )),
+                )
+                // Brand mark: the skin's 96 px sidebar header holds the
+                // logo at its 216x65 aspect.
+                .child(
+                    div()
+                        .h(px(96.))
+                        .flex()
+                        .items_center()
+                        .px_3()
+                        .child(
+                            img("brand.svg")
+                                .w(px(216.))
+                                .h(px(65.))
+                                .object_fit(ObjectFit::Contain)
+                                .with_fallback(|| div().into_any_element()),
+                        ),
+                )
+                // New session: the skin's magenta tube — `#FF2E8812` fill,
+                // `#FF2E8899` edge, `#FFD6E8` text, `0 0 10px #FF2E8833`
+                // glow. GPUI cannot vary a glow on hover, so the hover keeps
+                // the fill and only the edge goes full magenta (the skin
+                // keeps the fill there too).
+                .child(
+                    // Design task step 1: the New session button's label is
+                    // 700 (Dosis Bold). The kit Button sets no font_weight of
+                    // its own, so the label inherits it from this wrapper.
+                    div()
+                        .p_2()
+                        .font_weight(FontWeight::BOLD)
+                        .child(
+                            Button::new("new-session")
+                                .label("New session")
+                                .custom(
+                                    ButtonCustomVariant::new(cx)
+                                        .color(theme::nn_magenta())
+                                        .foreground(theme::nn_new_session_text())
+                                        .hover(theme::nn_new_session_bg())
+                                        .active(theme::nn_new_session_bg()),
+                                )
+                                .bg(theme::nn_new_session_bg())
+                                .border_1()
+                                .border_color(theme::nn_new_session_border())
+                                .text_color(theme::nn_new_session_text())
+                                .shadow(vec![BoxShadow::new(
+                                    px(0.),
+                                    px(0.),
+                                    theme::nn_new_session_glow(),
+                                )
+                                .blur_radius(px(10.))])
+                                .on_click({
+                                    let weak = weak.clone();
+                                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                        if let Some(view) = weak.upgrade() {
+                                            view.update(cx, |view, cx| {
+                                                view.new_session(cx)
+                                            });
+                                        }
+                                    }
+                                }),
+                        ),
+                )
+                // The probed flex item wraps the scrollable: the probe then
+                // measures the sidebar's row region (the layout the test
+                // checks), not the scroll content inside it.
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .on_prepaint({
+                            let probe = probe.clone();
+                            move |bounds, _, _| {
+                                probe.borrow_mut().insert("session-rows".into(), bounds);
+                            }
+                        })
+                        .child(
+                            div()
+                                .size_full()
+                                .overflow_y_scrollbar()
+                                .children(rows),
+                        ),
+                )
+                // Sidebar task step 3: the drag handle on the right edge,
+                // above everything (last child, so topmost): 240..=480 px,
+                // double click restores the default 300.
+                .child(self.width_handle(WidthHandle::Sidebar, &weak))
+                .into_any_element()
+        });
+
+        sidebar
+    }
+
+}
+
+/// The live data a running sidebar row reads (sidebar task step 2): the task
+/// list's progress and current item, and the turn's elapsed time.
+struct RunningLive {
+    has_todos: bool,
+    done: usize,
+    total: usize,
+    current: Option<String>,
+    elapsed: Option<String>,
+}
+
+/// The hover tooltip of a sidebar row (sidebar task step 2): the full label,
+/// the full path, the turn count and the change reports.
+#[derive(Clone)]
+struct RowTooltip {
+    label: String,
+    path: String,
+    turns: u64,
+    files_changed: Option<u64>,
+    added: Option<u64>,
+    removed: Option<u64>,
+}
+
+impl Render for RowTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mut col = div()
+            .max_w(px(420.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .bg(theme::nn_card_solid())
+            .border_1()
+            .border_color(theme::nn_line())
+            .rounded(px(6.))
+            .text_sm()
+            .child(self.label.clone())
+            .child(
+                div()
+                    .text_color(theme::nn_dim_ink())
+                    .child(self.path.clone()),
+            )
+            .child(
+                div()
+                    .text_color(theme::nn_dim_ink())
+                    .child(if self.turns == 1 {
+                        "1 turn".to_string()
+                    } else {
+                        format!("{} turns", self.turns)
+                    }),
+            );
+        if let Some(files) = self.files_changed {
+            let mut line = format!("{files} files changed");
+            if let Some(added) = self.added {
+                line.push_str(&format!("  +{added}"));
+            }
+            if let Some(removed) = self.removed {
+                line.push_str(&format!("  −{removed}"));
+            }
+            col = col.child(div().text_color(theme::nn_dim_ink()).child(line));
+        }
+        col
+    }
+}
+
+/// A muted span for the row's info line (sidebar task step 2).
+fn row_muted(text: impl IntoElement) -> AnyElement {
+    div()
+        .text_color(theme::nn_dim_ink())
+        .child(text)
+        .into_any_element()
+}
+
+/// The status mark of a finished session (sidebar task step 2): the glyph,
+/// its colour, and the word that replaces the worked time. `completed` keeps
+/// the worked time, so its word is `None`. The glyphs come from the same set
+/// as the transcript markers (✓ ✗ ▶ ⋯ ○) plus the amber square.
+pub(crate) fn end_mark(last_end: &str) -> (&'static str, Hsla, Option<&'static str>) {
+    match last_end {
+        "completed" => ("✓", theme::nn_cyan().alpha(0.7), None),
+        "aborted" => ("■", theme::nn_amber(), Some("stopped")),
+        "error" => ("✗", theme::nn_diff_del_fg(), Some("failed")),
+        "max-tokens" | "step-limit" => ("⋯", theme::nn_amber(), Some("cut")),
+        "open" => ("○", theme::nn_amber(), Some("interrupted")),
+        _ => ("○", theme::nn_dim_ink(), None),
+    }
+}
+
+/// The folder label for a sidebar row (sidebar task step 2): the cwd's last
+/// path component, or "home" when the cwd is the user's home directory.
+pub(crate) fn folder_display(cwd: &str) -> String {
+    if !cwd.is_empty() {
+        if let Ok(home) = std::env::var("HOME") {
+            if std::path::Path::new(cwd)
+                == std::path::Path::new(home.trim_end_matches('/'))
+            {
+                return "home".to_string();
+            }
+        }
+    }
+    folder_name(cwd)
+}
+
+/// The task row's children (sidebar task step 2): the status mark and the
+/// label (up to two lines, then an ellipsis), then the muted
+/// folder · worked · ±lines line with the clock time at the right edge. A
+/// waiting session says "WAITING FOR YOU" in amber in place of the worked
+/// time; any status but `completed` writes its word ("stopped", "failed",
+/// "cut", "interrupted") in place of the worked time. Parts with no value
+/// are left out.
+fn task_row_children(row: &SessionRow, clock: &str, folder: &str, active: bool) -> Vec<AnyElement> {
+    let (mark, mark_color, end_word) = if row.waiting_approval {
+        ("○", theme::nn_amber(), Some("WAITING FOR YOU"))
+    } else {
+        end_mark(&row.last_end)
+    };
+    let label_line = div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .child(div().text_color(mark_color).child(marker_box(mark)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .line_clamp(2)
+                .when(active, |this| this.font_weight(FontWeight::SEMIBOLD))
+                .child(row.label.clone()),
+        );
+    // The info line: folder · worked (or the status word) · ±lines, then the
+    // clock time at the right edge. Added lines in green, removed in red, as
+    // in the changes card.
+    let mut parts: Vec<AnyElement> = vec![row_muted(folder.to_string())];
+    if let Some(word) = end_word {
+        parts.push(row_muted(" · "));
+        parts.push(
+            div()
+                .text_color(mark_color)
+                .child(word)
+                .into_any_element(),
+        );
+    } else if let Some(worked) = worked_label(row.worked_ms) {
+        parts.push(row_muted(" · "));
+        parts.push(row_muted(worked));
+    }
+    let has_add = row.added.is_some_and(|a| a > 0);
+    let has_del = row.removed.is_some_and(|r| r > 0);
+    if has_add || has_del {
+        parts.push(row_muted(" · "));
+        let mut diff = div().flex().flex_row().gap_1().text_sm();
+        if has_add {
+            diff = diff.child(
+                div()
+                    .text_color(theme::nn_diff_add_fg())
+                    .child(format!("+{}", row.added.unwrap_or(0))),
+            );
+        }
+        if has_del {
+            diff = diff.child(
+                div()
+                    .text_color(theme::nn_diff_del_fg())
+                    .child(format!("−{}", row.removed.unwrap_or(0))),
+            );
+        }
+        parts.push(diff.into_any_element());
+    }
+    let info_line = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .children(parts),
+        )
+        .child(
+            div()
+                .text_color(theme::nn_dim_ink())
+                .text_sm()
+                .whitespace_nowrap()
+                .child(clock.to_string()),
+        );
+    vec![label_line.into_any_element(), info_line.into_any_element()]
+}
+
+/// The running row's children (sidebar task step 2): the cyan mark and the
+/// label, the "RUNNING n/m · elapsed" line from the live task list (or
+/// "WAITING FOR YOU" in amber) with the clock time at the right edge, and
+/// the current task item under it on one muted line. Both update live: the
+/// footer tick re-renders every second while a turn runs.
+fn running_row_children(
+    row: &SessionRow,
+    live: Option<&RunningLive>,
+    clock: &str,
+    active: bool,
+) -> Vec<AnyElement> {
+    let label_line = div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .child(div().text_color(theme::nn_cyan()).child(marker_box("▶")))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .line_clamp(2)
+                .when(active, |this| this.font_weight(FontWeight::SEMIBOLD))
+                .child(row.label.clone()),
+        );
+    let status = if row.waiting_approval {
+        div()
+            .text_color(theme::nn_amber())
+            .child("WAITING FOR YOU")
+    } else {
+        let mut text = String::from("RUNNING");
+        if let Some(live) = live {
+            if live.has_todos {
+                text.push_str(&format!(" {}/{}", live.done, live.total));
+            }
+            if let Some(elapsed) = &live.elapsed {
+                text.push_str(&format!(" · {elapsed}"));
+            }
+        }
+        div().text_color(theme::nn_cyan()).child(text)
+    };
+    let status_line = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .min_w_0()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(status),
+        )
+        .child(
+            div()
+                .text_color(theme::nn_dim_ink())
+                .text_sm()
+                .whitespace_nowrap()
+                .child(clock.to_string()),
+        );
+    let mut children = vec![label_line.into_any_element(), status_line.into_any_element()];
+    if let Some(current) = live.and_then(|live| live.current.clone()) {
+        children.push(
+            div()
+                .text_sm()
+                .text_color(theme::nn_dim_ink())
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(current)
+                .into_any_element(),
+        );
+    }
+    children
+}
+
+/// The quick chat row's children (sidebar task step 2): one muted line, the
+/// label with an ellipsis, and the clock time at the right edge. No folder,
+/// no mark.
+fn quick_row_children(row: &SessionRow, clock: &str) -> Vec<AnyElement> {
+    let line = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .text_color(theme::nn_dim_ink())
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(row.label.clone()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme::nn_dim_ink())
+                .whitespace_nowrap()
+                .child(clock.to_string()),
+        );
+    vec![line.into_any_element()]
+}
+
+// ---------------------------------------------------------------------------
+// Design task step 4: the grouped sidebar. Rows are bucketed by the local
+// date of the last update (the row text is the engine's `label`, sidebar task
+// step 2). The app has no date crate, so the local UTC offset is read once
+// from libc's `localtime_r` (no new crate: an `extern "C"` declaration only).
+// ---------------------------------------------------------------------------
+
+/// The four sidebar groups (design task step 4), in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SidebarGroup {
+    Today,
+    Yesterday,
+    Last7Days,
+    Older,
+}
+
+impl SidebarGroup {
+    /// The hud label that heads the group (design task step 4).
+    fn label(self) -> &'static str {
+        match self {
+            SidebarGroup::Today => "TODAY //",
+            SidebarGroup::Yesterday => "YESTERDAY //",
+            SidebarGroup::Last7Days => "LAST 7 DAYS //",
+            SidebarGroup::Older => "OLDER //",
+        }
+    }
+}
+
+/// Which group a session falls into for a given local day (design task step
+/// 4). `today` is today's local day number; days at or after it are Today, the
+/// day before is Yesterday, the rest within seven days are Last7Days, and
+/// anything older is Older.
+pub(crate) fn sidebar_group(row_day: i64, today: i64) -> SidebarGroup {
+    if row_day >= today {
+        SidebarGroup::Today
+    } else if row_day == today - 1 {
+        SidebarGroup::Yesterday
+    } else if row_day >= today - 7 {
+        SidebarGroup::Last7Days
+    } else {
+        SidebarGroup::Older
+    }
+}
+
+/// The hud label that heads a sidebar group (design task step 4).
+fn group_header(group: SidebarGroup) -> AnyElement {
+    div()
+        .px_3()
+        .pt_3()
+        .pb_1()
+        .child(theme::hud_label(group.label()))
+        .into_any_element()
+}

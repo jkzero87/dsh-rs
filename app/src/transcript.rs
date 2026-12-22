@@ -1,0 +1,756 @@
+use super::*;
+
+impl ChatView {
+
+    pub(crate) fn render_item(
+        &self,
+        index: usize,
+        weak: &WeakEntity<ChatView>,
+        cx: &App,
+    ) -> impl IntoElement {
+        // Piece 10 step 4b: rows render the session on screen; the other
+        // sessions' transcripts live in their own SessionChat and are only
+        // drawn when their row is opened.
+        let Some(chat) = self.active_chat() else {
+            return div();
+        };
+        let Some(item) = chat.state.items.get(index) else {
+            return div();
+        };
+        let tokens = cx.theme().semantic_tokens();
+        match item.kind {
+            // User message: a bubble that fits its text up to 620 px and sits
+            // right-aligned (Juan 2026-12-18). The outer row is a flex
+            // container so `justify_end` right-aligns the shrink-to-fit bubble.
+            ItemKind::User => div()
+                .w_full()
+                .px_4()
+                .flex()
+                .justify_end()
+                .child(
+                    // Piece 10 step 5: the skin's user bubble — the card
+                    // `#081820E0` with a `--nn-line` edge, a 3 px magenta
+                    // left bar and the `-4px 0 14px #FF2E8822` glow. GPUI
+                    // has no per-side border colour, so the bar is a child
+                    // strip with the bubble's rounded left corners.
+                    // Design task step 3: the bubble keeps its card, magenta
+                    // bar and glow, but is capped at 85% of the reading column
+                    // (a fraction, so it scales when the window is narrow).
+                    div()
+                        .max_w(relative(0.85))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme::nn_line())
+                        .bg(theme::nn_card())
+                        .shadow(vec![BoxShadow::new(
+                            px(-4.),
+                            px(0.),
+                            theme::nn_bubble_glow(),
+                        )
+                        .blur_radius(px(14.))])
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(px(3.))
+                                .rounded_tl(px(8.))
+                                .rounded_bl(px(8.))
+                                .bg(theme::nn_magenta()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::nn_ink())
+                                .child(item.text.clone()),
+                        ),
+                ),
+            // Reasoning row: left-aligned with the same left edge, size and
+            // muted colour as the tool rows (Juan 2026-12-18); a plain div,
+            // not a centred button. Clicking toggles the collapsed preview.
+            ItemKind::Reasoning => {
+                let preview = first_line_preview(&item.text, 90);
+                let marker = if item.open { "▾" } else { "▸" };
+                let row = div()
+                    .id(format!("reasoning-{index}"))
+                    // Layout probe (layout_test): the row's painted bounds,
+                    // so the test can measure row heights and the gaps
+                    // between consecutive rows. Zero-cost in normal use.
+                    .on_prepaint({
+                        let probe = self.bounds_probe.clone();
+                        move |bounds, _, _| {
+                            probe
+                                .borrow_mut()
+                                .insert(format!("row-{index}"), bounds);
+                        }
+                    })
+                    .w_full()
+                    .px_4()
+                    .text_sm()
+                    // Design task step 3: reasoning rows are the most muted
+                    // tone in the transcript.
+                    .text_color(theme::nn_dim_ink().alpha(0.65))
+                    .cursor_pointer()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |v, cx| {
+                                    v.toggle_reasoning(index, cx);
+                                });
+                            }
+                        }
+                    })
+                    // Design task step 3: the ▸/▾ marker is a fixed-width
+                    // MONO box (Dosis lacks it); the preview is one line, cut
+                    // with an ellipsis.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .mr(theme::SP_XS)
+                                    .child(marker_box(marker)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(format!("reasoning · {preview}")),
+                            ),
+                    );
+                if item.open {
+                    div()
+                        .child(row)
+                        .child(
+                            div()
+                                .px_6()
+                                .pb_2()
+                                .text_sm()
+                                .text_color(theme::nn_dim_ink().alpha(0.65))
+                                .child(item.text.clone()),
+                        )
+                } else {
+                    div().child(row)
+                }
+            }
+            ItemKind::AssistantText => div()
+                .w_full()
+                .px_4()
+                .child(
+                    chat.text_states
+                        .get(&index)
+                        // Design task step 1: the MONO/13 px code style and a
+                        // 1.55 line height for the assistant prose. gpui's
+                        // line height is a rem/px length, not a pure font
+                        // multiplier, so 1.55 is expressed in rems.
+                        .map(|ts| {
+                            TextView::new(ts)
+                                .selectable(true)
+                                .stream_fade(true)
+                                .style(text_view_style())
+                                // Design task step 3: bullet/number markers get
+                                // the dim ink through the kit's list_style (a
+                                // kit refinement, not a patch), so lists read
+                                // as one calm surface.
+                                .list_style(
+                                    StyleRefinement::default()
+                                        .text_color(theme::nn_dim_ink()),
+                                )
+                                .line_height(rems(1.55))
+                                .into_any_element()
+                        })
+                        .unwrap_or_else(|| div().into_any_element()),
+                ),
+            ItemKind::ToolCall => {
+                let Some(tool) = &item.tool else {
+                    return div();
+                };
+                let (mut marker, mut failed) = match tool.status {
+                    state::ToolStatus::Running => ("⋯", false),
+                    // A ran bash call is never an error in dsh, but a
+                    // non-zero exit or a killed command still reads as a
+                    // failure: the trailing marker in the result text (the
+                    // `result_note`) turns the tick into a cross.
+                    state::ToolStatus::Ok if tool.result_note.is_some() => ("✗", true),
+                    state::ToolStatus::Ok => ("✓", false),
+                    state::ToolStatus::Error => ("✗", true),
+                };
+                let mut note = tool.result_note.clone();
+                // Piece: background commands — a background job row with a job
+                // is driven by the job's state: ⋯ "running" while it runs, and
+                // ✓/✗ with its exit code when it ends. Rows without a job (the
+                // cap refusal, a spawn failure) and every other row keep the
+                // result-driven marker and note above.
+                if tool.background {
+                    if let Some(job) = &tool.job {
+                        marker = job.marker();
+                        failed = !(job.running || job.ok);
+                        note = Some(job.text());
+                    }
+                }
+                // Design task step 3: the tick is cyan while the call is ok or
+                // running and stays red when it failed (red = failed). The
+                // tool name reads in the dim ink and its argument in a more
+                // muted tone; the row is one line, cut with an ellipsis.
+                let tick_color = if failed {
+                    tokens.colors.destructive_foreground
+                } else {
+                    theme::nn_cyan()
+                };
+                let mut argument = String::new();
+                if !tool.args.is_empty() {
+                    argument.push_str(&tool.args);
+                }
+                if let Some(note) = &note {
+                    if !argument.is_empty() {
+                        argument.push(' ');
+                    }
+                    argument.push_str(&format!("— {note}"));
+                }
+                div()
+                    .w_full()
+                    .px_4()
+                    .text_sm()
+                    // Layout probe (layout_test): see the reasoning row.
+                    .on_prepaint({
+                        let probe = self.bounds_probe.clone();
+                        move |bounds, _, _| {
+                            probe
+                                .borrow_mut()
+                                .insert(format!("row-{index}"), bounds);
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_color(tick_color)
+                                    .mr(theme::SP_XS)
+                                    .child(marker_box(marker)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme::nn_dim_ink())
+                                    .flex_shrink_0()
+                                    .child(format!("{} ", tool.name)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(theme::nn_dim_ink().alpha(0.8))
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(argument),
+                            ),
+                    )
+            }
+            ItemKind::Notice => div()
+                .w_full()
+                .px_4()
+                .text_sm()
+                .text_color(tokens.colors.muted_foreground)
+                .child(item.text.clone()),
+            // Approval card (piece 10 step 3): sits where the guarded tool
+            // call is about to appear, shows the full command escaped and
+            // scrollable (never truncated), the folder, plain access words,
+            // the model's own justification and the judge rule that
+            // deferred it, plus the two buttons. Once answered or cancelled
+            // it collapses to one muted line.
+            ItemKind::Approval => {
+                let Some(info) = item.approval.clone() else {
+                    return div();
+                };
+                if info.status != ApprovalStatus::Pending {
+                    let verdict = match info.status {
+                        ApprovalStatus::Allowed => "allowed",
+                        ApprovalStatus::Denied => "denied",
+                        _ => "cancelled",
+                    };
+                    return div()
+                        .w_full()
+                        .px_4()
+                        .text_sm()
+                        .text_color(tokens.colors.muted_foreground)
+                        .child(format!("Approval {verdict} · {}", info.tool));
+                }
+                let deny_button = Button::new(format!("approval-deny-{index}"))
+                    .label("Deny")
+                    .secondary()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.answer_approval(index, false, window, cx);
+                                });
+                            }
+                        }
+                    });
+                let allow_button = Button::new(format!("approval-allow-{index}"))
+                    .label("Allow once")
+                    .primary()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.answer_approval(index, true, window, cx);
+                                });
+                            }
+                        }
+                    });
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_1()
+                    .child(
+                        div()
+                            .max_w(px(620.))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .px_3()
+                            .py_3()
+                            // Piece 10 step 5: the skin has no approval
+                            // surface, so the card takes the theme's
+                            // language — opaque `#0A1C24` (the translucent
+                            // card would need a live blur), the amber neon
+                            // as its edge and a soft amber glow. Design task
+                            // step 5: square corners with amber HUD corners
+                            // over the 1 px border.
+                            .relative()
+                            .border_1()
+                            .border_color(theme::nn_amber())
+                            .bg(theme::nn_card_solid())
+                            .shadow(vec![BoxShadow::new(
+                                px(0.),
+                                px(0.),
+                                theme::nn_amber().alpha(0.15),
+                            )
+                            .blur_radius(px(12.))])
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::nn_amber())
+                                    .child(format!("Approval needed · {}", info.tool)),
+                            )
+                            .child(
+                                // The full command, escaped on the way in:
+                                // no control character can move the cursor
+                                // or hide text, and nothing is truncated —
+                                // the block scrolls instead. The outer div
+                                // carries the cap and the layout probe; the
+                                // Scrollable keeps the caller's maximum size
+                                // as its viewport and scrolls the content
+                                // inside it (the kit strips the max from the
+                                // content so the block can overflow).
+                                div()
+                                    .max_h(px(240.))
+                                    .on_prepaint({
+                                        let probe = self.bounds_probe.clone();
+                                        move |bounds, _, _| {
+                                            probe
+                                                .borrow_mut()
+                                                .insert("approval-target".into(), bounds);
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .max_h(px(240.))
+                                            .font_family(theme::MONO)
+                                            .text_sm()
+                                            .overflow_y_scrollbar()
+                                            .child(info.target.clone()),
+                                    ),
+                            )
+                            // What will be done, from the call's arguments
+                            // (piece 10 step 3): edit's old/new text,
+                            // write's content. Already escaped and capped
+                            // at eight lines on the way in (state.rs), so
+                            // no block scrolls.
+                            .children(info.details.iter().map(|detail| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(tokens.colors.muted_foreground)
+                                            .child(format!("{}:", detail.label)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::MONO)
+                                            .text_sm()
+                                            .child(detail.text.clone()),
+                                    )
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(tokens.colors.muted_foreground)
+                                    .child(format!("Session folder: {}", info.folder)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(tokens.colors.muted_foreground)
+                                    .child(format!("Access: {}", info.access)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child(format!("The model says: {}", info.justification)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(tokens.colors.muted_foreground)
+                                    .child(format!(
+                                        "Why you are asked: {}",
+                                        defer_sentence(&info.rule).unwrap_or(&info.rule)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(deny_button)
+                                    .child(allow_button)
+                            )
+                            // Design task step 5: amber HUD corners in the
+                            // top-left and bottom-right of the approval card.
+                            .child(theme::hud_corners_color(theme::nn_amber())),
+                    )
+            }
+            // Piece 11: the end-of-turn file-changes card. Folded by default
+            // to one header line — "N files changed  +A -R" — that unfolds on
+            // click to a row per file; clicking a file unfolds its diff, one
+            // file at a time, so a large diff never slows the scroll. Added
+            // lines are green, removed red, context neutral, all monospace,
+            // in the theme's diff palette (theme.rs guards the contrast).
+            ItemKind::FileChanges => {
+                let Some(changes) = item.changes.clone() else {
+                    return div();
+                };
+                let n = changes.files.len();
+                let marker = if item.open { "▾" } else { "▸" };
+                // The header: marker + count, then the coloured totals.
+                let header = div()
+                    .id(format!("changes-{index}"))
+                    // Layout probe (layout_test): the row's painted bounds.
+                    .on_prepaint({
+                        let probe = self.bounds_probe.clone();
+                        move |bounds, _, _| {
+                            probe
+                                .borrow_mut()
+                                .insert(format!("row-{index}"), bounds);
+                        }
+                    })
+                    .w_full()
+                    .px_4()
+                    .py_1()
+                    .text_sm()
+                    .text_color(tokens.colors.muted_foreground)
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |v, cx| {
+                                    v.toggle_changes_card(index, cx);
+                                });
+                            }
+                        }
+                    })
+                    // The ▸/▾ marker is a fixed-width MONO box (Dosis lacks
+                    // it), grouped tight against the count.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(marker_box(marker))
+                            .child(format!("{n} files changed")),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme::nn_diff_add_fg())
+                            .child(format!("+{}", changes.added)),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme::nn_diff_del_fg())
+                            .child(format!("-{}", changes.removed)),
+                    );
+                if !item.open {
+                    return div().child(header);
+                }
+                // Unfolded: the file rows, then the one open file's diff.
+                let open_file = chat.open_diff_file.get(&index).copied();
+                let mut card = div()
+                    .w_full()
+                    // Design task step 5: the unfolded file-changes card is a
+                    // HUD card — square corners, 1 px line border, the card
+                    // surface, and cyan corners (added as its last child).
+                    .relative()
+                    .border_1()
+                    .border_color(theme::nn_line())
+                    .bg(theme::nn_card())
+                    .px_4()
+                    .pb_1()
+                    .child(header)
+                    .child(
+                        div()
+                            .px_6()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(changes.files.iter().enumerate().map(|(file_index, file)| {
+                                let status_color = match file.status {
+                                    state::FileChangeStatus::Added => theme::nn_diff_add_fg(),
+                                    state::FileChangeStatus::Deleted => theme::nn_diff_del_fg(),
+                                    state::FileChangeStatus::Modified => theme::nn_amber(),
+                                    state::FileChangeStatus::Renamed => theme::nn_cyan(),
+                                };
+                                let path = match &file.old_path {
+                                    Some(old) if old != &file.path => {
+                                        format!("{old} → {}", file.path)
+                                    }
+                                    _ => file.path.clone(),
+                                };
+                                let row = div()
+                                    .id(format!("changes-file-{index}-{file_index}"))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .on_click({
+                                        let weak = weak.clone();
+                                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                            if let Some(view) = weak.upgrade() {
+                                                view.update(cx, |v, cx| {
+                                                    v.toggle_diff_file(index, file_index, cx);
+                                                });
+                                            }
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .text_color(status_color)
+                                            .child(file.status.marker().to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::MONO)
+                                            .text_color(theme::nn_ink())
+                                            .child(path),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_color(theme::nn_diff_add_fg())
+                                                    .child(format!("+{}", file.added)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme::nn_diff_del_fg())
+                                                    .child(format!("-{}", file.removed)),
+                                            ),
+                                    );
+                                // The open file's diff sits under its row.
+                                if open_file == Some(file_index) {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(row)
+                                        .child(diff_block(file))
+                                        .into_any_element()
+                                } else {
+                                    row.into_any_element()
+                                }
+                            })),
+                    );
+                // The cut marks: the server caps the file list and the total
+                // size; say so plainly when a cap bit.
+                if changes.files_cut || changes.total_cut {
+                    let mut note = String::new();
+                    if changes.files_cut {
+                        note.push_str("the file list is cut — showing the first ");
+                        note.push_str(&n.to_string());
+                    }
+                    if changes.total_cut {
+                        if !note.is_empty() {
+                            note.push_str("; ");
+                        }
+                        note.push_str("some diffs are cut for size");
+                    }
+                    card = card.child(
+                        div()
+                            .px_6()
+                            .pt_1()
+                            .text_sm()
+                            .text_color(tokens.colors.muted_foreground)
+                            .child(format!("… {note}")),
+                    );
+                }
+                // Design task step 5: the cyan HUD corners close the card.
+                card = card.child(theme::hud_corners());
+                div().child(card)
+            }
+        }
+    }
+
+    pub(crate) fn toggle_reasoning(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            chat.state.toggle_reasoning(index);
+        }
+        cx.notify();
+    }
+
+    /// Piece 11: fold or unfold the file-changes card at `index`.
+    pub(crate) fn toggle_changes_card(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            chat.state.toggle_changes_card(index);
+        }
+        cx.notify();
+    }
+
+    /// Piece 11: unfold one file's diff inside the card at `item_index`.
+    /// Clicking the file whose diff is already open closes it; clicking a
+    /// different file switches to it. A card shows one diff at a time, so
+    /// scrolling a large diff stays cheap.
+    pub(crate) fn toggle_diff_file(&mut self, item_index: usize, file_index: usize, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            let open = chat.open_diff_file.entry(item_index).or_insert(file_index);
+            if *open == file_index {
+                chat.open_diff_file.remove(&item_index);
+            } else {
+                *open = file_index;
+            }
+        }
+        cx.notify();
+    }
+
+}
+
+/// Row spacing, defined once (Juan 2026-12-18): 4 px between consecutive
+/// tool/reasoning rows; 12 px around text blocks (assistant markdown) and
+/// user messages. Returns the top margin for the item at `index`; the first
+/// row sits flush against the top of the scroller.
+pub(crate) fn row_gap(items: &[Item], index: usize) -> Pixels {
+    if index == 0 || index >= items.len() {
+        return px(0.);
+    }
+    let prev = items[index - 1].kind;
+    let cur = items[index].kind;
+    // Design task step 3: 24 px before a user message, 16 px around
+    // assistant text, 4 px between tool and reasoning rows.
+    if matches!(cur, ItemKind::User) {
+        return theme::SP_XL;
+    }
+    if matches!(cur, ItemKind::AssistantText) || matches!(prev, ItemKind::AssistantText) {
+        return theme::SP_LG;
+    }
+    theme::SP_XS
+}
+
+/// First non-empty line of `text`, truncated for the collapsed row.
+pub(crate) fn first_line_preview(text: &str, max_chars: usize) -> String {
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut out: String = line.trim().chars().take(max_chars).collect();
+    if line.trim().chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// The assistant text view's style (design task step 1): fenced code renders
+/// in JetBrains Mono at 13 px. Every other `TextViewStyle` field is left at
+/// its default — the kit folds them onto the active theme, so an untouched
+/// field keeps its themed value. STEP 3 extends this with the paragraph gap
+/// and the list markers.
+pub(crate) fn text_view_style() -> TextViewStyle {
+    TextViewStyle::default()
+        // Design task step 3: the paragraph gap is set through the kit's
+        // TextViewStyle (never by patching the kit), a touch tighter than the
+        // 0.75 rem default for a cleaner reading column.
+        .paragraph_gap(rems(0.5))
+        .code_block(
+            StyleRefinement::default()
+                .font_family(theme::MONO)
+                .text_size(px(13.)),
+        )
+        // Juan 2026-12-22: markdown tables rendered on the near-black theme
+        // surface. The table frame sits on the card colour and the header row
+        // is one step lighter, both through the kit's TextViewStyle refinements
+        // (never by patching the kit). The container background is painted from
+        // `table_background().unwrap_or(surface)` then refined by `style.table()`,
+        // so the refinement's background wins; the header row takes
+        // `style.table_head()`'s background over the themed one.
+        .table(StyleRefinement::default().bg(theme::nn_card_solid()))
+        .table_head(StyleRefinement::default().bg(theme::nn_table_head()))
+}
+
+/// Piece 11: one file's diff as coloured monospace lines. A line starting
+/// `+` is added (green on its tint), `-` removed (red on its tint), anything
+/// else — context, hunk headers, file headers — neutral. A binary file has no
+/// diff to show. The server caps each diff at 400 lines, so the block is
+/// bounded and only the one open file's diff is ever rendered.
+pub(crate) fn diff_block(file: &state::FileChange) -> impl IntoElement {
+    if file.binary {
+        return div()
+            .px_2()
+            .text_sm()
+            .text_color(theme::nn_dim_ink())
+            .child("(binary file — no diff)");
+    }
+    if file.diff.trim().is_empty() {
+        return div();
+    }
+    div()
+        .px_2()
+        .py_1()
+        .font_family(theme::MONO)
+        .text_sm()
+        .flex()
+        .flex_col()
+        .children(file.diff.lines().map(|line| {
+            let (fg, bg) = if line.starts_with('+') {
+                (theme::nn_diff_add_fg(), theme::nn_diff_add_bg())
+            } else if line.starts_with('-') {
+                (theme::nn_diff_del_fg(), theme::nn_diff_del_bg())
+            } else {
+                (theme::nn_dim_ink(), theme::nn_card_solid())
+            };
+            div()
+                .w_full()
+                .px_2()
+                .text_color(fg)
+                .bg(bg)
+                .child(line.to_string())
+                .into_any_element()
+        }))
+}
