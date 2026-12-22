@@ -36,7 +36,7 @@ use dsh_agent::live::{
 };
 use dsh_agent::serve::{self, OutWriter, ServeConfig};
 use dsh_agent::session_log::{self, SessionWriter};
-use dsh_agent::todo::TodoState;
+use dsh_agent::todo::{deployed_reminder_config, TodoState};
 use dsh_agent::todo_tools::TodoTools;
 use dsh_agent::RequestHead;
 
@@ -214,12 +214,15 @@ fn run_exec(args: &Args) -> Result<(), String> {
     // protected first message, so no block ever appears.
     let mut user_ledger = UserLedger::new();
     // The session's task list: the wrapper owns `todo_write`, the state is
-    // shared the way serve shares it per session.
+    // shared the way serve shares it per session. Exec always runs with the
+    // task list on, so the advisory reminder deploys with it (2026-12-21
+    // task): the loop folds the steps and fires the reminder at the END of
+    // the conversation when the list stays unfinished.
     let todo_state = Rc::new(RefCell::new(TodoState::new()));
     // Piece: background commands: the run's job registry — the job list
     // belongs to the run, like the task list belongs to the session.
     let jobs = Rc::new(RefCell::new(JobRegistry::new("exec".to_string())));
-    let mut tools = TodoTools::new(
+    let mut tools = TodoTools::with_reminder(
         TimedTools::with_state(
             LocalTools::new(cwd).with_jobs(Rc::clone(&jobs)),
             Rc::clone(&shared),
@@ -227,6 +230,7 @@ fn run_exec(args: &Args) -> Result<(), String> {
             interrupted,
         ),
         Rc::clone(&todo_state),
+        deployed_reminder_config(true),
     );
     let outcome = agent_loop::run_logged_compacting(
         &mut conversation,

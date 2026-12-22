@@ -3090,7 +3090,8 @@ Divergence from dsh: dsh also has a periodic reminder that re-injects the curren
 conversation every `intervalSteps` steps (default 64). That reminder is implemented and tested
 as a pure module (render + truncate) but is not wired into the agent loop: dsh ships it disabled
 by default and the loop has five entry points, so wiring it was left out of scope. The
-restore-on-resume path is wired and tested.
+restore-on-resume path is wired and tested. (2026-12-21: the reminder is now wired — see the
+note at the end of this file.)
 
 Checks: `cargo test --release -p dsh-agent` 173 passed / 0 failed; app tests 79 passed / 0
 failed; `cargo clippy --all-targets` exits 0 in both workspaces (the three pre-existing lints
@@ -3314,5 +3315,41 @@ Closes the E4c-3 B5 open item, from the E5 recording `scratch/e5/c2/python/` (li
   test now expects `STOP` (2 ms after the close) and no `BSTOP`. The `e4c3.py commands` check stays
   20/20 on the stub engine.
 
-**Pending:** the check with the real engine — B5a and B5b on the GPU, under `tools/gpu_check.sh` —
-has not been run yet.
+**Real engine check (2026-12-21, `scratch/gpu/b5-stop-out`):** B5a and B5b ran on the GPU under
+`tools/gpu_check.sh`. B5b: a cancel 1.5 s into a 69,879-token prefill — `STOP` ended the run with
+`BADM 0 0` **1.68 s** after the close, against 13.3 s with `BSTOP` only; the next request was
+answered correctly (equal to its reference), its first token in **2.93 s**, against 16.0 s. B5a: a
+cancel while decoding — the engine ended the run **3 ms** after the close.
+
+## Task list: the reminder, and never show a stale item as running (2026-12-21)
+
+In a real 170-step session the model stopped calling `todo_write` at step 2 of 4: it finished
+all the work, but the window still showed "1 of 4" with step 2 in progress. Two fixes.
+
+**The reminder is wired** — the module was written and tested but not wired (see the note above).
+dsh puts the reminder in the conversation as one more user message with source kind
+`todo-reminder`, and resets its counter when the reminder is injected, when a `todo_write`
+lands, and when a new turn starts. Here it fires after 40 steps without a `todo_write`
+(`REMINDER_INTERVAL_STEPS`) and once after every compaction, mask or summary, only when todo is
+on and the list has unfinished items. It is appended at the END of the conversation — earlier
+messages keep their bytes, so the prompt cache keeps its prefix — logged in the session like
+dsh does (`user_message` with kind `todo-reminder`), and a resumed session rebuilds the counter
+from the replayed messages. The loop's entry points all funnel into `run_logged_inner`; the
+injection sits in one shared place there (`inject_todo_reminder`), and the interrupted-turn fold
+counts the reply it records. With todo off every request stays byte-identical: the recorded
+fixtures pass unchanged, and a test runs the same script twice — plain tools against the wired
+wrapper with an unfinished list left in the state — and compares the requests byte for byte.
+
+Tokens added: 168–180. Measured with crates/engine-tokenizer over the rendered reminder
+(scratch/todo/count-reminder): a 1-of-4 list renders 730 chars / 180 tokens; the 1-of-3 list of
+the tests renders 700 chars / 168 tokens; the prefix alone is 130 tokens.
+
+**The window never shows a stale item as running.** When a turn ends (or the connection dies)
+with the list still unfinished, the card goes stale: the in-progress item takes the neutral mark
+(○) and the header reads "1 of 4 - not updated". The next `todo_write` or a new turn returns it
+to normal.
+
+Checks: `cargo test --release -p dsh-agent` 201 passed / 0 failed / 11 ignored (8 new in
+tests/todo_reminder.rs); app tests 94 passed / 0 failed (6 new); `cargo clippy --all-targets`
+exits 0 in both workspaces (the three pre-existing lints are the only warnings); both release
+builds succeed.

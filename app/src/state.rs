@@ -312,6 +312,13 @@ pub struct ChatState {
     /// opened from the sidebar rebuilds it by folding the same events.
     pub todos: Option<Vec<TodoEntry>>,
 
+    /// The 2026-12-21 task: a turn ended while the task list still had
+    /// unfinished items — the list is stale and no item may look like it is
+    /// running. The card then shows the in-progress item with the neutral
+    /// pending mark and "not updated" in its header. It returns to normal
+    /// at the next `todo_write` or when a new turn starts.
+    pub todos_stale: bool,
+
     /// Piece: background commands — the session's jobs still running: each
     /// `job/registered` adds one, each `job/settled` takes one off. The
     /// footer shows "N job running" while it is above zero. It belongs to the
@@ -361,6 +368,7 @@ impl ChatState {
             turn_active: false,
             auto_continues: 0,
             todos: None,
+            todos_stale: false,
             running_jobs: 0,
             context_tokens: None,
             cache_percent: None,
@@ -404,6 +412,9 @@ impl ChatState {
                 self.error = Some(reason);
                 self.status = Status::Idle;
                 self.turn_active = false;
+                // The 2026-12-21 task: a dead server ends the turn too —
+                // the task list, as of the last `todo_write`, is stale.
+                self.todos_stale = todos_unfinished(&self.todos);
                 ch.status_changed = true;
                 ch.error_changed = true;
                 // A dead server can never answer: every pending card ends.
@@ -554,9 +565,16 @@ impl ChatState {
                 // A new turn restarts the count of automatic continues of
                 // cut replies.
                 self.auto_continues = 0;
+                // The 2026-12-21 task: a new turn returns the task-list card
+                // to normal, stale or not.
+                self.todos_stale = false;
             }
             "turn/end" => {
                 self.turn_active = false;
+                // The 2026-12-21 task: a turn that ends with the list still
+                // unfinished leaves the card stale — no item may look like
+                // it is running until the next `todo_write` or a new turn.
+                self.todos_stale = todos_unfinished(&self.todos);
                 // The turn is over: anything still waiting for an answer
                 // (interrupt, end, error) ends as cancelled (piece 10).
                 self.cancel_pending_approvals(ch);
@@ -705,6 +723,10 @@ impl ChatState {
                     if let Some(call_args) = parse_args_object(data.get("arguments")) {
                         if let Some(entries) = parse_todo_entries(&call_args) {
                             self.todos = Some(entries);
+                            // The 2026-12-21 task: the list just arrived —
+                            // it is fresh again, and the card returns to
+                            // normal whatever it says.
+                            self.todos_stale = false;
                             ch.todos_changed = true;
                         }
                     }
@@ -1317,6 +1339,35 @@ pub fn todo_header(todos: &[TodoEntry]) -> String {
         .filter(|t| t.status == TodoStatus::Completed)
         .count();
     format!("{done} of {}", todos.len())
+}
+
+/// Whether the task list still has items that are not done (the 2026-12-21
+/// task): `None` (no list yet) is not unfinished. A turn that ends with such
+/// a list leaves the card stale — no item may look like it is running.
+pub fn todos_unfinished(todos: &Option<Vec<TodoEntry>>) -> bool {
+    todos
+        .as_ref()
+        .is_some_and(|list| list.iter().any(|t| t.status != TodoStatus::Completed))
+}
+
+/// The status the card shows for an entry (the 2026-12-21 task): while the
+/// card is stale — a turn ended with the list unfinished — the in-progress
+/// entry takes the pending mark, so no item looks like it is running. A
+/// fresh card shows every entry as it is.
+pub fn todo_shown_status(status: TodoStatus, stale: bool) -> TodoStatus {
+    if stale && status == TodoStatus::InProgress {
+        TodoStatus::Pending
+    } else {
+        status
+    }
+}
+
+/// The task-list card's header when the turn ended with the list still
+/// unfinished (the 2026-12-21 task): the count plus "not updated", e.g.
+/// "1 of 4 - not updated". Pure so the card and its tests read the same
+/// text.
+pub fn todo_header_not_updated(todos: &[TodoEntry]) -> String {
+    format!("{} - not updated", todo_header(todos))
 }
 
 fn str_field(args: &Value, key: &str) -> String {
@@ -3288,5 +3339,136 @@ mod tests {
             TodoEntry { content: "g".into(), status: TodoStatus::Pending },
         ];
         assert_eq!(todo_header(&todos), "3 of 7");
+    }
+
+    // The 2026-12-21 task: a turn that ends with the task list still
+    // unfinished must never show an item as running — the card goes stale
+    // ("not updated" in the header, the neutral mark on the in-progress
+    // item) until the next `todo_write` or a new turn.
+
+    fn turn_start_event() -> AppMsg {
+        AppMsg::Event(env("turn/start", json!({ "turn": 1 })))
+    }
+
+    fn turn_end_event() -> AppMsg {
+        AppMsg::Event(env("turn/end", json!({ "turn": 1, "reason": "completed" })))
+    }
+
+    #[test]
+    fn a_turn_ending_with_an_unfinished_list_leaves_the_card_stale() {
+        let mut st = ChatState::new("");
+        assert!(!st.todos_stale, "a fresh card is not stale");
+
+        // The real 170-step session: one item of four done, step 2 marked
+        // in progress, then the turn ends without another todo_write.
+        st.apply(turn_start_event());
+        st.apply(todo_write_event(json!([
+            { "content": "read the sources", "status": "completed" },
+            { "content": "wire the reminder", "status": "in_progress" },
+            { "content": "fix the window", "status": "pending" },
+            { "content": "run the suites", "status": "pending" },
+        ])));
+        assert!(!st.todos_stale, "the list arrived fresh");
+        st.apply(turn_end_event());
+
+        assert!(st.todos_stale, "the turn ended with items unfinished");
+        let list = st.todos.as_ref().expect("the list stays");
+        assert_eq!(todo_header(list), "1 of 4");
+        assert_eq!(todo_header_not_updated(list), "1 of 4 - not updated");
+        // The in-progress item takes the neutral mark while stale.
+        assert_eq!(todo_shown_status(list[1].status, true), TodoStatus::Pending);
+        assert_eq!(todo_shown_status(list[1].status, true).marker(), "○");
+        // Completed and pending entries are untouched by staleness.
+        assert_eq!(todo_shown_status(list[0].status, true), TodoStatus::Completed);
+        assert_eq!(todo_shown_status(list[2].status, true), TodoStatus::Pending);
+    }
+
+    #[test]
+    fn the_next_todo_write_returns_the_card_to_normal() {
+        let mut st = ChatState::new("");
+        st.apply(turn_start_event());
+        st.apply(todo_write_event(json!([
+            { "content": "one", "status": "in_progress" },
+            { "content": "two", "status": "pending" },
+        ])));
+        st.apply(turn_end_event());
+        assert!(st.todos_stale);
+
+        // The model writes again (still unfinished): the list is fresh, so
+        // the card returns to normal whatever the list says.
+        st.apply(todo_write_event(json!([
+            { "content": "one", "status": "completed" },
+            { "content": "two", "status": "in_progress" },
+        ])));
+        assert!(!st.todos_stale, "a todo_write returns the card to normal");
+        let list = st.todos.as_ref().expect("the list updated");
+        assert_eq!(todo_header(list), "1 of 2");
+        // A fresh card shows the in-progress item as running again.
+        assert_eq!(todo_shown_status(list[1].status, false), TodoStatus::InProgress);
+        assert_eq!(todo_shown_status(list[1].status, false).marker(), "▶");
+    }
+
+    #[test]
+    fn a_new_turn_returns_the_card_to_normal() {
+        let mut st = ChatState::new("");
+        st.apply(turn_start_event());
+        st.apply(todo_write_event(json!([
+            { "content": "one", "status": "in_progress" },
+        ])));
+        st.apply(turn_end_event());
+        assert!(st.todos_stale);
+
+        // A new turn starts: the card returns to normal even without a new
+        // todo_write.
+        st.apply(turn_start_event());
+        assert!(!st.todos_stale, "a new turn returns the card to normal");
+        let list = st.todos.as_ref().expect("the list stays");
+        assert_eq!(todo_shown_status(list[0].status, false), TodoStatus::InProgress);
+    }
+
+    #[test]
+    fn an_all_completed_list_never_goes_stale() {
+        let mut st = ChatState::new("");
+        st.apply(turn_start_event());
+        st.apply(todo_write_event(json!([
+            { "content": "done", "status": "completed" },
+        ])));
+        st.apply(turn_end_event());
+        assert!(!st.todos_stale, "nothing is unfinished, nothing is stale");
+        let list = st.todos.as_ref().expect("the list stays");
+        assert_eq!(todo_header(list), "1 of 1");
+        assert_eq!(todo_header_not_updated(list), "1 of 1 - not updated");
+        // The header variant exists for the card; the card itself only uses
+        // it while stale.
+        assert_eq!(todo_shown_status(list[0].status, false), TodoStatus::Completed);
+    }
+
+    #[test]
+    fn a_session_without_a_list_never_goes_stale() {
+        let mut st = ChatState::new("");
+        st.apply(turn_start_event());
+        st.apply(turn_end_event());
+        assert!(!st.todos_stale, "no list, no staleness");
+        assert!(!todos_unfinished(&st.todos));
+        // A cleared list (todos: []) is a list with nothing unfinished.
+        st.apply(todo_write_event(json!([])));
+        st.apply(turn_end_event());
+        assert!(!st.todos_stale, "an empty list is never unfinished");
+    }
+
+    #[test]
+    fn a_dead_server_with_an_unfinished_list_leaves_the_card_stale() {
+        let mut st = ChatState::new("");
+        st.apply(turn_start_event());
+        st.apply(todo_write_event(json!([
+            { "content": "one", "status": "in_progress" },
+            { "content": "two", "status": "pending" },
+        ])));
+        // The connection dies mid-turn: the turn ended without a
+        // todo_write, so the card must not claim anything is running.
+        st.apply(AppMsg::Died { reason: "connection closed".into() });
+        assert!(st.todos_stale, "a dead server ends the turn like turn/end");
+        let list = st.todos.as_ref().expect("the list stays");
+        assert_eq!(todo_shown_status(list[0].status, true), TodoStatus::Pending);
     }
 }

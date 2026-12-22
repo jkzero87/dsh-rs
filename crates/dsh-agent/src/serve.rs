@@ -137,7 +137,7 @@ use crate::live::{self, LiveSummarizer, TimedTools};
 use crate::local_tools::LocalTools;
 use crate::session_log::{AttachOptions, SessionWriter, WriterOptions, resolve_root};
 use crate::session_store;
-use crate::todo::TodoState;
+use crate::todo::{deployed_reminder_config, TodoState};
 use crate::todo_tools::TodoTools;
 use crate::{Message, RequestHead};
 use dsh_protocol::{EventData, Record, parse_line};
@@ -2333,10 +2333,10 @@ fn resume_session(
             user_ledger: replay.user_ledger,
             // The task list, rebuilt from the replayed log the way dsh's
             // restore folds the last successful `todo/write`: the last valid
-            // `todo_write` call in the log wins.
-            todo: Rc::new(RefCell::new(TodoState::with_todos(
-                crate::todo::rebuild_from_messages(&replay.messages),
-            ))),
+            // `todo_write` call in the log wins. The reminder's counter is
+            // rebuilt from the same messages, so a resumed session fires the
+            // advisory reminder like dsh folds its events (2026-12-21 task).
+            todo: Rc::new(RefCell::new(TodoState::restored(&replay.messages))),
             // The job registry: a resumed session starts with an empty list —
             // dsh's jobs never survive a restart, so nothing replays here.
             jobs: Rc::new(RefCell::new(JobRegistry::new(session_id.to_string()))),
@@ -2465,15 +2465,18 @@ fn run_turn(
     // wrapper shares; every other call goes to the local tools as before.
     // Piece: background commands: with the flag on, the session's job
     // registry rides the tools, so every turn starts, reads, and stops the
-    // session's jobs.
+    // session's jobs. The advisory reminder deploys with the task-list flag
+    // (2026-12-21 task): with it off the wrapper hands the loop no text and
+    // every request stays byte-identical.
     let mut local = LocalTools::with_approver(cwd, approver, true)
         .with_interrupt_flag(Arc::clone(&session_flag));
     if config.background_jobs {
         local = local.with_jobs(Rc::clone(&runtime.jobs));
     }
-    let mut tools = TodoTools::new(
+    let mut tools = TodoTools::with_reminder(
         TimedTools::new(local, Arc::clone(interrupted)),
         Rc::clone(&runtime.todo),
+        deployed_reminder_config(config.todo),
     );
     // Compaction (piece 9): one compactor per prompt, priced by the
     // conversation's opening messages; the summarizer goes through the same

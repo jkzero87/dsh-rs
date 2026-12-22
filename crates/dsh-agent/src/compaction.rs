@@ -369,6 +369,13 @@ pub struct Compactor {
     /// then it logs the wait and continues. `None` when no summary has failed
     /// (or the last one landed).
     failure_mark: Option<f64>,
+    /// Whether the last [`Compactor::before_call`] or
+    /// [`Compactor::compact_after_rejection`] rewrote the conversation — a
+    /// prune plan (trim or mask) landed, or a summary spliced a checkpoint.
+    /// The loop asks the task-list reminder to fire once after it: the list
+    /// may have left the model's view (the 2026-12-21 task). Reset on every
+    /// call of the two.
+    changed: bool,
 }
 
 impl Compactor {
@@ -378,7 +385,16 @@ impl Compactor {
             opening_messages,
             basis: None,
             failure_mark: None,
+            changed: false,
         }
+    }
+
+    /// Whether the last `before_call` or `compact_after_rejection` rewrote
+    /// the conversation (a prune plan landed, or a summary spliced a
+    /// checkpoint). The loop folds it into the task-list reminder, which
+    /// then fires once at the END of the conversation.
+    pub fn conversation_changed(&self) -> bool {
+        self.changed
     }
 
     /// Records the estimate basis after one model response (piece 9): the
@@ -429,6 +445,9 @@ impl Compactor {
         turn: u64,
         user_ledger: Option<&mut UserLedger>,
     ) -> Result<(), String> {
+        // Per call: the loop reads [`Compactor::conversation_changed`] right
+        // after this returns.
+        self.changed = false;
         let Some(estimate) = self.estimate(conversation) else {
             return Ok(());
         };
@@ -444,6 +463,7 @@ impl Compactor {
         let savings = self.prune_savings(&plan);
         if !plan.is_empty() {
             self.apply_prune_plan(conversation, log, &plan, estimate);
+            self.changed = true;
             if estimate - savings <= 0.9 * self.compact_at as f64 {
                 return Ok(());
             }
@@ -528,6 +548,9 @@ impl Compactor {
         turn: u64,
         user_ledger: Option<&mut UserLedger>,
     ) -> bool {
+        // Per call: the flag reflects the last call of the two (the loop
+        // also reads the returned bool, which is the same outcome).
+        self.changed = false;
         matches!(
             self.compact(conversation, summarizer, log, turn, user_ledger),
             CompactOutcome::Done
@@ -808,6 +831,7 @@ impl Compactor {
                 &block,
             );
             log.compaction_end(turn, &compaction_id);
+            self.changed = true;
             return CompactOutcome::Done;
         }
         log.compaction_end_error(turn, &compaction_id, &rejection);

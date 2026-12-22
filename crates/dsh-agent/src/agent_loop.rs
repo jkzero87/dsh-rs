@@ -140,6 +140,29 @@ pub trait Tools {
     fn drain_job_events(&mut self) -> Vec<(String, Value)> {
         Vec::new()
     }
+
+    /// The fold of one recorded assistant message into the task-list
+    /// reminder's counter (the 2026-12-21 task): dsh counts the messages
+    /// since the last anchor while a list is unfinished. The default does
+    /// nothing, so a session without a task list keeps its requests
+    /// byte-identical.
+    fn todo_assistant_message(&mut self) {}
+
+    /// The fold of one compaction, mask or summary that rewrote the
+    /// conversation: the task-list reminder fires once after it, whatever
+    /// the counter. The default does nothing.
+    fn todo_compacted(&mut self) {}
+
+    /// The advisory reminder text when one is due (todo on, a list
+    /// unfinished, the interval reached or a compaction pending), and the
+    /// anchor reset that comes with taking it. The loop pushes it at the
+    /// END of the conversation and logs it like dsh logs its `todo-reminder`
+    /// message; earlier messages are never rewritten, so the prompt cache
+    /// keeps its prefix. The default is no text: with todo off every
+    /// request stays byte-identical.
+    fn todo_reminder(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// What one tool call produced.
@@ -563,6 +586,28 @@ Do not plan again: take the next action now, in a small step.",
     notice
 }
 
+/// The advisory reminder at the END of the conversation (the 2026-12-21
+/// task): when the session's task list asks for one — todo on, a list
+/// unfinished, the interval reached or a compaction, mask or summary that
+/// rewrote the conversation since the last anchor — its text enters as one
+/// more user message appended at the end, and is logged like dsh logs its
+/// `todo-reminder` message. Earlier messages are never rewritten, so the
+/// prompt cache keeps its prefix. The loop calls it before every model
+/// call, the main one and the length-rejection retry alike — the one shared
+/// place of the entry points; with todo off the tools hand no text back and
+/// every request stays byte-identical.
+fn inject_todo_reminder(
+    conversation: &mut Conversation,
+    tools: &mut impl Tools,
+    turn: u64,
+    log: &mut impl SessionLog,
+) {
+    if let Some(text) = tools.todo_reminder() {
+        conversation.push(&Message::User(text.clone()));
+        log.user_message(turn, &text, "todo-reminder");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_logged_inner(
     conversation: &mut Conversation,
@@ -609,7 +654,7 @@ fn run_logged_inner(
         if let Some(stop) = stop.as_ref() {
             stop.deltas.borrow_mut().set_step(step);
             if stop.interrupted.load(Ordering::SeqCst) {
-                return Ok(end_interrupted(conversation, turn, step, log, &stop.deltas, None, last_text));
+                return Ok(end_interrupted(conversation, turn, step, tools, log, &stop.deltas, None, last_text));
             }
         }
         // The pre-call compaction check (piece 9, requirement 5): once an
@@ -624,12 +669,24 @@ fn run_logged_inner(
             // A stop during the compaction (the summarization call was
             // interrupted) ends the turn as interrupted, not as an error.
             if let Some(stop) = stop.as_ref() && stop.interrupted.load(Ordering::SeqCst) {
-                return Ok(end_interrupted(conversation, turn, step, log, &stop.deltas, None, last_text));
+                return Ok(end_interrupted(conversation, turn, step, tools, log, &stop.deltas, None, last_text));
             }
             log.step_end(turn, step);
             log.turn_end(turn, TurnEnd::Error(error.clone()));
             return Err(error);
         }
+        // The task-list reminder (the 2026-12-21 task): a compaction, mask
+        // or summary above rewrote the conversation — the list may have
+        // left the model's view — and every 40 steps without a `todo_write`
+        // the reminder fires once. It enters at the END of the conversation
+        // before the request is built; with todo off no text comes back and
+        // the request stays byte-identical.
+        if let Some((compactor, _)) = compaction.as_ref()
+            && compactor.conversation_changed()
+        {
+            tools.todo_compacted();
+        }
+        inject_todo_reminder(conversation, tools, turn, log);
         let mut request_messages_end = conversation.messages_end();
         let request = conversation.request();
         let mut request_bytes = request.len();
@@ -649,6 +706,11 @@ fn run_logged_inner(
             let compacted =
                 compactor.compact_after_rejection(conversation, *summarizer, log, turn, user_ledger.as_deref_mut());
             reply = if compacted {
+                // The summary spliced a checkpoint: the task-list reminder
+                // fires once after it, at the END of the conversation, then
+                // the retried request is built.
+                tools.todo_compacted();
+                inject_todo_reminder(conversation, tools, turn, log);
                 request_messages_end = conversation.messages_end();
                 let request = conversation.request();
                 request_bytes = request.len();
@@ -674,6 +736,7 @@ fn run_logged_inner(
                 conversation,
                 turn,
                 step,
+                tools,
                 log,
                 &stop.deltas,
                 reply.ok(),
@@ -716,6 +779,9 @@ fn run_logged_inner(
                 .retain(|block| !matches!(block, Block::ToolCall { .. }));
         }
         log.assistant_message(turn, step, &reply);
+        // The task-list reminder's counter folds this reply, like dsh folds
+        // its `assistant/message` event while a list is unfinished.
+        tools.todo_assistant_message();
         // Split the reply by moving the strings out of the blocks, without
         // cloning: the parser produces at most one text and one reasoning
         // block, so assigning each string out is the whole content.
@@ -922,10 +988,12 @@ fn run_logged_inner(
 ///   with [`INTERRUPTED_NOT_STARTED`] results without being run.
 ///
 /// Ends with [`TurnEnd::Aborted`] and [`Stop::Interrupted`].
+#[allow(clippy::too_many_arguments)]
 fn end_interrupted(
     conversation: &mut Conversation,
     turn: u64,
     step: u64,
+    tools: &mut impl Tools,
     log: &mut impl SessionLog,
     deltas: &Rc<RefCell<dyn DeltaChannel>>,
     reply: Option<Turn>,
@@ -951,6 +1019,10 @@ fn end_interrupted(
         }
         Some(reply) => {
             log.assistant_message(turn, step, &reply);
+            // The task-list reminder's counter folds this reply too: dsh
+            // folds every `assistant/message` event, interrupted turns
+            // included.
+            tools.todo_assistant_message();
             let mut text = String::new();
             let mut reasoning = String::new();
             let mut calls = Vec::new();

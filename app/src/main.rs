@@ -40,7 +40,8 @@ mod layout_test;
 
 use client::{next_batch, Client, ClientOpts, ServerMsg};
 use state::{
-    defer_sentence, todo_header, AppMsg, ApprovalStatus, ChatState, Changes, DeltaEffect, Item,
+    defer_sentence, todo_header, todo_header_not_updated, todo_shown_status, AppMsg,
+    ApprovalStatus, ChatState, Changes, DeltaEffect, Item,
     ItemKind, Status, TodoStatus,
 };
 
@@ -2140,10 +2141,23 @@ impl Render for ChatView {
         // click handler and the probes borrow only what they need.
         let todo_card: Option<AnyElement> = self
             .active_chat()
-            .map(|chat| (chat.state.todos.clone(), chat.todo_folded))
-            .and_then(|(todos, folded)| {
+            .map(|chat| {
+                (
+                    chat.state.todos.clone(),
+                    chat.todo_folded,
+                    chat.state.todos_stale,
+                )
+            })
+            .and_then(|(todos, folded, stale)| {
                 let todos = todos?;
-                let header = todo_header(&todos);
+                // The 2026-12-21 task: a turn ended with the list still
+                // unfinished — the header says "not updated" and no item
+                // looks like it is running.
+                let header = if stale {
+                    todo_header_not_updated(&todos)
+                } else {
+                    todo_header(&todos)
+                };
                 let mut card = div()
                     .id("todo-card")
                     .flex()
@@ -2209,7 +2223,12 @@ impl Render for ChatView {
                 card = card.child(header_row);
                 if !folded {
                     for entry in &todos {
-                        let (marker_color, text_color) = match entry.status {
+                        // The 2026-12-21 task: while the card is stale the
+                        // in-progress item takes the neutral pending mark —
+                        // a turn ended with the list unfinished, so nothing
+                        // may look like it is running.
+                        let shown = todo_shown_status(entry.status, stale);
+                        let (marker_color, text_color) = match shown {
                             TodoStatus::Completed => (theme::nn_cyan(), theme::nn_dim_ink()),
                             TodoStatus::InProgress => (theme::nn_amber(), theme::nn_ink()),
                             TodoStatus::Pending => (theme::nn_dim_ink(), theme::nn_ink()),
@@ -2225,7 +2244,7 @@ impl Render for ChatView {
                                 .child(
                                     div()
                                         .text_color(marker_color)
-                                        .child(entry.status.marker()),
+                                        .child(shown.marker()),
                                 )
                                 .child(
                                     div()

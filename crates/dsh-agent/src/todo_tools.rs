@@ -14,7 +14,8 @@ use serde_json::Value;
 
 use crate::agent_loop::{ToolOutcome, Tools};
 use crate::todo::{
-    parse_todos, todo_write_error, todo_write_result, TodoState, TODO_WRITE_NAME,
+    TodoReminderConfig, parse_todos, render_reminder, todo_write_error, todo_write_result,
+    TodoState, TODO_WRITE_NAME,
 };
 use crate::ToolCall;
 
@@ -22,12 +23,35 @@ use crate::ToolCall;
 pub struct TodoTools<T: Tools> {
     inner: T,
     state: Rc<RefCell<TodoState>>,
+    reminder_config: TodoReminderConfig,
 }
 
 impl<T: Tools> TodoTools<T> {
-    /// Wraps `inner`, sharing the session's todo state.
+    /// Wraps `inner`, sharing the session's todo state. The advisory
+    /// reminder stays off: every request is byte-identical, as the recorded
+    /// fixtures prove.
     pub fn new(inner: T, state: Rc<RefCell<TodoState>>) -> Self {
-        Self { inner, state }
+        Self {
+            inner,
+            state,
+            reminder_config: TodoReminderConfig::default(),
+        }
+    }
+
+    /// Wraps `inner`, sharing the session's todo state and the reminder
+    /// policy the binary deploys (the 2026-12-21 task): with the policy
+    /// enabled the loop folds the assistant messages and the compactions
+    /// through it and takes the reminder text when one is due.
+    pub fn with_reminder(
+        inner: T,
+        state: Rc<RefCell<TodoState>>,
+        reminder_config: TodoReminderConfig,
+    ) -> Self {
+        Self {
+            inner,
+            state,
+            reminder_config,
+        }
     }
 
     /// One `todo_write` call: parse, validate, update the list, and answer
@@ -71,6 +95,30 @@ impl<T: Tools> Tools for TodoTools<T> {
 
     fn drain_job_events(&mut self) -> Vec<(String, Value)> {
         self.inner.drain_job_events()
+    }
+
+    fn todo_assistant_message(&mut self) {
+        self.state.borrow_mut().reminder_mut().on_assistant_message();
+    }
+
+    fn todo_compacted(&mut self) {
+        self.state.borrow_mut().reminder_mut().on_compaction();
+    }
+
+    fn todo_reminder(&mut self) -> Option<String> {
+        let text = {
+            let state = self.state.borrow();
+            if !state.reminder().should_inject(&self.reminder_config) {
+                return None;
+            }
+            let unfinished = state.reminder().unfinished()?;
+            render_reminder(unfinished, self.reminder_config.max_reminder_chars)
+        };
+        // Taking the reminder is the anchor: the loop pushes it at the END
+        // of the conversation and logs it as dsh logs its `todo-reminder`
+        // message, and the count starts from zero again.
+        self.state.borrow_mut().reminder_mut().on_reminder_injected();
+        Some(text)
     }
 }
 

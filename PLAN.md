@@ -79,7 +79,7 @@ Base: Basalt at 4 bits, plus 16-token copy windows after qwen4_fast. See local-l
 - [x] E2 tokenizer
 - [x] E3a reply parser (thinking, text, tool calls)
 - [x] E3c: stream tool arguments while they are written (tool_start / tool_args), identical to Basalt
-- [x] E4 HTTP server in front of Basalt's engine process (STOP/BSTOP cancel per the E5 recording; see RESULTS.md)
+- [x] E4 HTTP server in front of Basalt's engine process (STOP/BSTOP cancel per the E5 recording; B5 checked on the GPU 2026-12-21, scratch/gpu/b5-stop-out; see RESULTS.md)
 - [ ] E5 engine core (GPU recordings and CPU checks ready: docs/e5-recordings.md)
 
 ## Risks to watch

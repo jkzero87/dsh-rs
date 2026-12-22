@@ -235,6 +235,18 @@ impl TodoState {
         state
     }
 
+    /// A session resumed from a log: the list is the one the last successful
+    /// `todo_write` recorded, and the reminder's counter is rebuilt by
+    /// folding the replayed messages (every assistant message counts, every
+    /// valid write re-anchors, every injected reminder re-anchors), so a
+    /// resumed session fires the reminder like dsh folds its events.
+    pub fn restored(messages: &[Message]) -> Self {
+        let mut state = Self::new();
+        state.todos = rebuild_from_messages(messages);
+        state.reminder = rebuild_reminder_state(messages);
+        state
+    }
+
     /// One successful `todo_write`: replace the list and re-anchor the
     /// reminder.
     pub fn apply(&mut self, todos: Vec<TodoItem>) {
@@ -258,6 +270,12 @@ impl TodoState {
     }
 }
 
+/// Steps without a `todo_write` after which the advisory reminder enters the
+/// conversation (the 2026-12-21 task): dsh's default of 64 never fired in a
+/// real 170-step session where the model stopped updating the list at step 2
+/// of 4; 40 is the interval the binary deploys with the task list on.
+pub const REMINDER_INTERVAL_STEPS: u32 = 40;
+
 /// The advisory reminder (dsh `todo-reminder`): an unfinished list that stays
 /// unchanged across model steps gets a maintenance note injected. Off by
 /// default, as in dsh.
@@ -266,6 +284,18 @@ pub struct TodoReminderConfig {
     pub enabled: bool,
     pub interval_steps: u32,
     pub max_reminder_chars: usize,
+}
+
+/// The reminder policy dsh-rs deploys with the task list on: the
+/// [`REMINDER_INTERVAL_STEPS`] interval and dsh's 16 KiB cap. `enabled` is
+/// the binary's task-list flag: with it off the reminder never fires and
+/// every request stays byte-identical.
+pub fn deployed_reminder_config(enabled: bool) -> TodoReminderConfig {
+    TodoReminderConfig {
+        enabled,
+        interval_steps: REMINDER_INTERVAL_STEPS,
+        max_reminder_chars: 16 * 1024,
+    }
 }
 
 impl Default for TodoReminderConfig {
@@ -284,6 +314,10 @@ impl Default for TodoReminderConfig {
 pub struct TodoReminderState {
     unfinished: Option<Vec<TodoItem>>,
     since_anchor: u32,
+    /// A compaction, mask or summary rewrote the conversation since the last
+    /// anchor: the list may have left the model's view, so the reminder
+    /// fires once after it whatever the counter (the 2026-12-21 task).
+    compact_pending: bool,
 }
 
 impl TodoReminderState {
@@ -295,6 +329,7 @@ impl TodoReminderState {
             .any(|item| item.status != TodoStatus::Completed)
             .then(|| todos.to_vec());
         self.since_anchor = 0;
+        self.compact_pending = false;
     }
 
     /// The fold of one assistant message: the count grows while a list is
@@ -308,12 +343,22 @@ impl TodoReminderState {
     /// The fold of one injected reminder: it is the next anchor.
     pub fn on_reminder_injected(&mut self) {
         self.since_anchor = 0;
+        self.compact_pending = false;
+    }
+
+    /// The fold of one compaction, mask or summary that rewrote the
+    /// conversation: the reminder fires once after it, whatever the counter.
+    pub fn on_compaction(&mut self) {
+        self.compact_pending = true;
     }
 
     /// Whether the reminder fires before the next model call: a list is
-    /// unfinished and the interval has passed.
+    /// unfinished and the interval has passed, or a compaction rewrote the
+    /// conversation since the last anchor.
     pub fn should_inject(&self, config: &TodoReminderConfig) -> bool {
-        config.enabled && self.unfinished.is_some() && self.since_anchor >= config.interval_steps
+        config.enabled
+            && self.unfinished.is_some()
+            && (self.since_anchor >= config.interval_steps || self.compact_pending)
     }
 
     /// The list the reminder would render, when there is one.
@@ -476,6 +521,45 @@ pub fn rebuild_from_messages(messages: &[Message]) -> Vec<TodoItem> {
         }
     }
     todos
+}
+
+/// Rebuild the reminder's folded state from a replayed conversation
+/// (resume), folding the messages the way the loop folds them: every
+/// assistant message counts once while the list is unfinished, every
+/// successful `todo_write` call re-anchors (and an all-completed write
+/// clears), and every injected reminder — recognized by its prefix —
+/// re-anchors. The counter a resumed session starts from is the one the
+/// session had when it stopped, as dsh's projections rebuild theirs.
+pub fn rebuild_reminder_state(messages: &[Message]) -> TodoReminderState {
+    let mut state = TodoReminderState::default();
+    let prefix = reminder_prefix();
+    for message in messages {
+        match message {
+            Message::Assistant { tool_calls, .. } => {
+                // The reply counts first, like the loop's fold of the
+                // assistant/message event; the step's writes re-anchor after.
+                state.on_assistant_message();
+                for call in tool_calls {
+                    if call.name != TODO_WRITE_NAME {
+                        continue;
+                    }
+                    let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
+                        continue;
+                    };
+                    if let Ok(parsed) = parse_todos(&args) {
+                        state.on_write(&parsed);
+                    }
+                }
+            }
+            Message::User(text) => {
+                if text.starts_with(&prefix) {
+                    state.on_reminder_injected();
+                }
+            }
+            Message::ToolResult { .. } => {}
+        }
+    }
+    state
 }
 
 #[cfg(test)]
