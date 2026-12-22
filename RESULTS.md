@@ -3188,3 +3188,18 @@ release builds done. The live end-to-end check could not run in this session: th
 backend still answers `run_in_background is not available in dsh-rs yet` (it predates this change)
 and the exec sandbox is down (bwrap has no user namespaces; systemd-run times out). Juan has to
 check the window.
+
+**Lost kill fixed (2026-12-21, second pass).** The live suite now runs outside the sandbox and
+caught a lost kill: `job_kill` right after the start left the job `stopping` forever. Cause:
+`kill_scope` ignored `systemctl kill`'s exit status, and a scope whose cgroup is not populated
+yet exits 0 while signalling nothing (measured: 9/10 rounds exit 0 with an empty cgroup, 1/10
+`Unit … not loaded`). Fix: `kill_scope` reports delivery; `BackgroundCommand::kill`,
+`kill_escalated` and `kill_and_collect` retry every 50 ms for up to 2 s and then signal the child
+pid directly, never a child that already exited. Three live tests also expected a settled job to
+leave `job_list`; dsh keeps settled records until the session ends (jobs-local `list` returns the
+whole store, only disposal `drop`s), so they now wait for the `completed`/`killed` status, and the
+promoted-job test strips the `]` from its id. `tools/stress.sh` gained `--ignored` and fails with
+a clear message when a run executes 0 tests. Live result:
+`cargo test --release --no-fail-fast -p dsh-exec -p dsh-agent --test background --test local_tools
+-- --ignored --test-threads=1`: 15 passed, 0 failed (6 background, 9 local_tools); the normal
+suites stay green (198 passed, 0 failed).

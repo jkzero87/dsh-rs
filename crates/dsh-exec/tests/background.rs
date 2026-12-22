@@ -104,3 +104,33 @@ fn kill_stops_the_job_with_sigterm() {
         assert_eq!(status.signal(), Some(15), "SIGTERM: {status}");
     }
 }
+
+#[test]
+#[ignore = "needs systemd-run and bwrap"]
+fn a_kill_right_after_the_spawn_is_never_lost() {
+    // Right after the spawn the scope may not be loaded yet, or be loaded
+    // with an empty cgroup (the payload has not entered it): a kill sent in
+    // that window used to be lost. Every round must still end by SIGTERM
+    // within 5 s.
+    for round in 0..20 {
+        let mut cmd = spawn("sleep 60");
+        // No sleep: the kill goes right after the spawn.
+        cmd.kill();
+        let status = cmd
+            .wait_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("round {round}: the job never settled after the kill"));
+        assert!(
+            !status.success(),
+            "round {round}: a killed job must not report success: {status}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                status.signal(),
+                Some(15),
+                "round {round}: the kill must end by SIGTERM: {status}"
+            );
+        }
+    }
+}

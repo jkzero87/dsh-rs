@@ -529,10 +529,8 @@ impl LocalTools {
         call_id: &str,
         jobs: &Rc<RefCell<JobRegistry>>,
     ) -> (String, bool) {
-        if let Some(flag) = &self.interrupted {
-            if flag.load(Ordering::SeqCst) {
-                return (INTERRUPTED_STARTED.to_string(), true);
-            }
+        if let Some(flag) = &self.interrupted && flag.load(Ordering::SeqCst) {
+            return (INTERRUPTED_STARTED.to_string(), true);
         }
         let spec = self.exec_spec(plan, confined);
         let process = match dsh_exec::spawn_background(&spec) {
@@ -597,22 +595,20 @@ impl LocalTools {
                 let text = self.render_job_result(plan, confined, &out, &err, &exit);
                 return (text, false);
             }
-            if let Some(flag) = &self.interrupted {
-                if flag.load(Ordering::SeqCst) {
-                    // dsh's stop('tool call aborted'): kill, wait for the
-                    // settlement, then the record leaves.
-                    let _ = jobs.kill(&id, Some("tool call aborted".to_string()));
-                    let kill_deadline = Instant::now() + Duration::from_secs(8);
-                    loop {
-                        jobs.sweep();
-                        if jobs.peek_exit(&id).is_some() || Instant::now() >= kill_deadline {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(20));
+            if let Some(flag) = &self.interrupted && flag.load(Ordering::SeqCst) {
+                // dsh's stop('tool call aborted'): kill, wait for the
+                // settlement, then the record leaves.
+                let _ = jobs.kill(&id, Some("tool call aborted".to_string()));
+                let kill_deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    jobs.sweep();
+                    if jobs.peek_exit(&id).is_some() || Instant::now() >= kill_deadline {
+                        break;
                     }
-                    jobs.remove(&id);
-                    return (INTERRUPTED_STARTED.to_string(), true);
+                    std::thread::sleep(Duration::from_millis(20));
                 }
+                jobs.remove(&id);
+                return (INTERRUPTED_STARTED.to_string(), true);
             }
             if Instant::now() >= deadline {
                 break;

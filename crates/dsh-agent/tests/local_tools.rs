@@ -750,7 +750,7 @@ fn job_call(tools: &mut LocalTools, name: &str, arguments: Value) -> String {
 #[ignore = "needs systemd-run and bwrap"]
 fn live_background_job_starts_and_waits_for_its_output() {
     let dir = workspace("live-bg-start");
-    let (mut tools, registry) = job_tools(dir.clone());
+    let (mut tools, _registry) = job_tools(dir.clone());
     let started = call(
         &mut tools,
         "bash",
@@ -758,7 +758,7 @@ fn live_background_job_starts_and_waits_for_its_output() {
     );
     assert!(started.starts_with("started background job bash-"), "{started}");
     let id = started.trim_start_matches("started background job ");
-    // The job is on the session's list while it runs or until it is read.
+    // The job is on the session's list.
     let list = job_call(&mut tools, "job_list", json!({}));
     assert!(list.contains(id), "the job is listed: {list}");
     // A wait read answers the output and the settlement.
@@ -768,9 +768,14 @@ fn live_background_job_starts_and_waits_for_its_output() {
         json!({ "job_id": id, "wait": true, "timeout_ms": 10_000 }),
     );
     assert_eq!(read, "hello\n[status: completed, exit code: 0]", "{read}");
-    // The registry is empty again once the job settled and was read.
-    let registry = registry.borrow();
-    assert!(registry.list().is_empty(), "the settled job left the registry");
+    // The settled job stays on the session's list with its status: dsh's
+    // jobs-local keeps settled records, and only the session's disposal drops
+    // them (`disposeOwned` in packages/jobs/jobs-local).
+    let list = job_call(&mut tools, "job_list", json!({}));
+    assert!(
+        list.contains(&format!("{id} [bash] completed —")),
+        "the settled job stays listed as completed: {list}"
+    );
 }
 
 #[test]
@@ -789,13 +794,18 @@ fn live_background_job_reads_its_output_while_running() {
     let first = job_call(&mut tools, "job_output", json!({ "job_id": id }));
     assert!(first == "part\n[status: running]" || first == "(no new output)\n[status: running]", "{first}");
     let _ = job_call(&mut tools, "job_kill", json!({ "job_id": id }));
-    // Wait for the settlement so the session ends clean.
+    // The kill settles the job `killed`, and the settled record stays on the
+    // session's list until the session ends (dsh's jobs-local `drop`).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         {
             let mut registry = registry.borrow_mut();
             registry.sweep();
-            if registry.list().is_empty() {
+            let killed = registry
+                .list()
+                .iter()
+                .any(|job| job.id == id && job.status == dsh_agent::jobs::JobStatus::Killed);
+            if killed {
                 break;
             }
         }
@@ -894,7 +904,9 @@ fn live_timed_out_foreground_command_is_promoted_to_a_background_job() {
     let id = result
         .split_once("moved to background job ")
         .expect("promotion marker")
-        .1;
+        .1
+        // The promoted text ends with "]": the id is the part before it.
+        .trim_end_matches(']');
     // The promoted job is readable like any other: its output continues
     // exactly where the promoted result stopped.
     let read = job_call(
@@ -904,12 +916,18 @@ fn live_timed_out_foreground_command_is_promoted_to_a_background_job() {
     );
     assert_eq!(read, "(no new output)\n[status: running]", "{read}");
     let _ = job_call(&mut tools, "job_kill", json!({ "job_id": id }));
+    // The kill settles the job `killed`, and the settled record stays on the
+    // session's list until the session ends (dsh's jobs-local `drop`).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         {
             let mut registry = registry.borrow_mut();
             registry.sweep();
-            if registry.list().is_empty() {
+            let killed = registry
+                .list()
+                .iter()
+                .any(|job| job.id == id && job.status == dsh_agent::jobs::JobStatus::Killed);
+            if killed {
                 break;
             }
         }

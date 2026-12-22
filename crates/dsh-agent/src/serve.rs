@@ -1924,7 +1924,7 @@ fn worker_loop(
             &shared,
             &output,
             &interrupted,
-            runtime_ref.as_deref_mut(),
+            runtime_ref,
         ) {
             Some(item) => next = item,
             None => break,

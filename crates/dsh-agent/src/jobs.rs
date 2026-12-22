@@ -140,8 +140,11 @@ pub trait JobProcess {
     /// Block until the process settles or `timeout` passes; `None` on the
     /// deadline.
     fn wait_exit(&mut self, timeout: Duration) -> Option<JobExit>;
-    /// Ask the process to stop (SIGTERM to the scope).
-    fn kill(&self);
+    /// Ask the process to stop (SIGTERM to the scope, then to the process
+    /// itself so a kill right after the spawn is never lost). Takes `&mut
+    /// self` so the production kill can check the child is still alive
+    /// before signalling it.
+    fn kill(&mut self);
     /// Escalated stop: SIGTERM, then SIGKILL, then the scope's own kill; the
     /// settled outcome when one is knowable.
     fn kill_escalated(&mut self) -> Option<JobExit>;
@@ -171,7 +174,7 @@ impl JobProcess for dsh_exec::BackgroundCommand {
     fn wait_exit(&mut self, timeout: Duration) -> Option<JobExit> {
         dsh_exec::BackgroundCommand::wait_timeout(self, timeout).as_ref().map(exit_of)
     }
-    fn kill(&self) {
+    fn kill(&mut self) {
         dsh_exec::BackgroundCommand::kill(self);
     }
     fn kill_escalated(&mut self) -> Option<JobExit> {
@@ -560,19 +563,17 @@ impl JobRegistry {
         // The sandbox denial notes (dsh's processOutcome appends them to any
         // outcome): a confined job whose stderr carries the kernel's read-only
         // refusal carries the denial marker and the escalation hint.
-        if record.confined {
-            if let Some(mode) = denial_mode_of(record.process.as_ref()) {
-                detail = format!(
-                    "{detail}; {} {}",
-                    bash_output::sandbox_denial_marker(mode),
-                    bash_output::escalation_hint_marker()
-                );
-            }
+        if record.confined && let Some(mode) = denial_mode_of(record.process.as_ref()) {
+            detail = format!(
+                "{detail}; {} {}",
+                bash_output::sandbox_denial_marker(mode),
+                bash_output::escalation_hint_marker()
+            );
         }
         // The kill reason describes a kill that landed; a job that outran its
         // kill request keeps the producer detail alone (jobs-local `settle`).
-        if status == JobStatus::Killed && record.kill_reason.is_some() {
-            detail = format!("{detail}; {}", record.kill_reason.as_ref().unwrap());
+        if status == JobStatus::Killed && let Some(reason) = &record.kill_reason {
+            detail = format!("{detail}; {reason}");
         }
         record.status = status;
         record.detail = Some(detail.clone());
@@ -937,7 +938,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        fn kill(&self) {
+        fn kill(&mut self) {
             self.state.borrow_mut().killed = true;
         }
         fn kill_escalated(&mut self) -> Option<JobExit> {

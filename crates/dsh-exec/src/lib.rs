@@ -162,7 +162,15 @@ pub struct ExecResult {
 /// --signal=<sig> <unit>.scope` (linux-scope.ts:62,321-327). The systemctl
 /// call is capped at dsh's 5 s (`SYSTEMCTL_TIMEOUT_MS`, line 55); failures are
 /// ignored because the caller escalates to SIGKILL either way.
-fn kill_scope(unit: &str, signal: &str) {
+/// Kill the scope: all processes in its cgroup get the signal, so the
+/// payload dies with the scope. Mirrors dsh's scope kill (linux-scope.ts
+/// lines 321-327: `systemctl --user kill --kill-who=all <unit>.scope`).
+/// Reports whether the signal was delivered: `systemctl` completing with a
+/// successful status. A failure means the caller must not treat the signal
+/// as sent: right after the spawn the scope may not be loaded yet, or be
+/// loaded with an empty cgroup (the payload has not entered it), and the
+/// signal reaches nobody either way.
+fn kill_scope(unit: &str, signal: &str) -> bool {
     let target = format!("{unit}.scope");
     let Ok(mut systemctl) = Command::new("systemctl")
         .args([
@@ -176,25 +184,90 @@ fn kill_scope(unit: &str, signal: &str) {
         .stderr(Stdio::null())
         .spawn()
     else {
-        return;
+        return false;
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match systemctl.try_wait() {
-            Ok(Some(_)) => return,
+            Ok(Some(status)) => return status.success(),
             Ok(None) => {}
             Err(_) => {
                 let _ = systemctl.kill();
                 let _ = systemctl.wait();
-                return;
+                return false;
             }
         }
         if Instant::now() >= deadline {
             let _ = systemctl.kill();
             let _ = systemctl.wait();
-            return;
+            return false;
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The scope kill, retried every 50 ms while systemctl cannot deliver the
+/// signal and the child is still alive, for up to 2 s: right after the
+/// spawn the scope may not be loaded yet, and the signal must not be lost
+/// because the kill arrived a moment too early. `alive` tells whether the
+/// child is still running.
+fn kill_scope_retried(unit: &str, signal: &str, alive: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if !alive() {
+            return;
+        }
+        if kill_scope(unit, signal) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Deliver one signal to a background job without losing it: the scope kill,
+/// retried every 50 ms while systemctl cannot deliver it and the child is
+/// still alive (up to 2 s), then the signal to the child pid itself. The
+/// scope kill alone is not enough: right after the spawn systemctl can
+/// accept a kill into a scope that is still empty — the payload has not
+/// entered the cgroup yet — and the signal is lost (dsh signals its direct
+/// process while the scope establishment is pending, linux-scope.ts
+/// `signal`). Never signals a child that already exited: its pid may belong
+/// to another process by now. Returns the status when the child was observed
+/// to have exited while the signal was being delivered.
+fn signal_job(unit: &str, child: &mut Child, signal: &str) -> Option<ExitStatus> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if kill_scope(unit, signal) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The guarantee: the child itself gets the signal, so a kill right
+    // after the spawn is never lost.
+    match child.try_wait() {
+        Ok(Some(status)) => Some(status),
+        Ok(None) => {
+            // `kill` takes the signal as `-TERM`, never the bare name.
+            let arg = format!("-{signal}");
+            let _ = Command::new("kill")
+                .args([arg.as_str(), child.id().to_string().as_str()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            None
+        }
+        Err(_) => None,
     }
 }
 
@@ -362,28 +435,38 @@ const POLL_SLICE: Duration = Duration::from_millis(50);
 
 /// Kill the scope and collect the final status, the shared timeout/interrupt
 /// path: SIGTERM and wait up to 3 s, then SIGKILL and wait up to 5 s, then
-/// SIGKILL the `systemd-run` process directly and `recv()` the status.
+/// SIGKILL the `systemd-run` process directly and `recv()` the status. Each
+/// scope kill is retried while systemctl cannot deliver it and the child is
+/// still alive: right after the spawn the scope may not be loaded yet, or be
+/// loaded with an empty cgroup, and the signal must not be lost. The direct
+/// SIGKILL at the end never touches a child that already exited.
 fn kill_and_collect(
     unit: &str,
     pid: u32,
     status_rx: &mpsc::Receiver<Result<ExitStatus, std::io::Error>>,
+    child_settled: &AtomicBool,
 ) -> Result<ExitStatus, String> {
-    kill_scope(unit, "SIGTERM");
+    let alive = || !child_settled.load(Ordering::SeqCst);
+    kill_scope_retried(unit, "SIGTERM", alive);
     match status_rx.recv_timeout(Duration::from_secs(3)) {
         Ok(Ok(status)) => Ok(status),
         Ok(Err(error)) => Err(format!("wait: {error}")),
         Err(_) => {
-            kill_scope(unit, "SIGKILL");
+            kill_scope_retried(unit, "SIGKILL", alive);
             match status_rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(Ok(status)) => Ok(status),
                 Ok(Err(error)) => Err(format!("wait: {error}")),
                 Err(_) => {
-                    let pid_arg = pid.to_string();
-                    let _ = Command::new("kill")
-                        .args(["-KILL", pid_arg.as_str()])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+                    // Never signal a child that already exited: the waiter
+                    // has raised the flag and the status is on its way.
+                    if alive() {
+                        let pid_arg = pid.to_string();
+                        let _ = Command::new("kill")
+                            .args(["-KILL", pid_arg.as_str()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
                     status_rx
                         .recv()
                         .map_err(|error| format!("wait: {error}"))?
@@ -448,8 +531,15 @@ fn run_inner(spec: &ExecSpec, interrupted: Option<&AtomicBool>) -> Result<ExecRe
             .ok_or_else(|| "missing stderr pipe".to_string())?,
     );
     let (status_tx, status_rx) = mpsc::channel();
+    // The kill paths must know the child is still alive without taking the
+    // status out of the channel: the waiter raises this flag right before it
+    // sends the status.
+    let child_settled = Arc::new(AtomicBool::new(false));
+    let settled = Arc::clone(&child_settled);
     std::thread::spawn(move || {
-        let _ = status_tx.send(child.wait());
+        let status = child.wait();
+        settled.store(true, Ordering::SeqCst);
+        let _ = status_tx.send(status);
     });
 
     // Wait for the command, polling the interrupt flag in POLL_SLICE slices
@@ -464,7 +554,7 @@ fn run_inner(spec: &ExecSpec, interrupted: Option<&AtomicBool>) -> Result<ExecRe
         let elapsed = start.elapsed();
         if elapsed >= spec.timeout {
             timed_out = true;
-            break kill_and_collect(&unit, pid, &status_rx)?;
+            break kill_and_collect(&unit, pid, &status_rx, &child_settled)?;
         }
         let wait = POLL_SLICE.min(spec.timeout - elapsed);
         match status_rx.recv_timeout(wait) {
@@ -478,7 +568,7 @@ fn run_inner(spec: &ExecSpec, interrupted: Option<&AtomicBool>) -> Result<ExecRe
                     && flag.load(Ordering::SeqCst)
                 {
                     was_interrupted = true;
-                    break kill_and_collect(&unit, pid, &status_rx)?;
+                    break kill_and_collect(&unit, pid, &status_rx, &child_settled)?;
                 }
             }
         }
@@ -762,17 +852,24 @@ impl BackgroundCommand {
         self.child.wait()
     }
 
-    /// dsh's job kill: the scope kill with SIGTERM (`kill_scope`), no wait —
-    /// the settlement lands when the process is observed to have died.
-    pub fn kill(&self) {
-        kill_scope(&self.unit, "SIGTERM");
+    /// dsh's job kill: the scope kill with SIGTERM, retried every 50 ms
+    /// while systemctl cannot deliver it and the child is alive (up to 2 s),
+    /// then the SIGTERM to the child pid itself — a kill right after the
+    /// spawn is never lost, and a child that already exited is never
+    /// signalled. No wait: the settlement lands when the process is observed
+    /// to have died.
+    pub fn kill(&mut self) {
+        signal_job(&self.unit, &mut self.child, "SIGTERM");
     }
 
-    /// The teardown kill: SIGTERM, up to 3 s, then SIGKILL and up to 5 s,
-    /// then the `systemd-run` process directly — the same escalation
-    /// [`kill_and_collect`] uses for a foreground timeout.
+    /// The teardown kill: SIGTERM delivered without being lost (scope kill
+    /// retried, then the process itself), up to 3 s, then SIGKILL the same
+    /// way and up to 5 s — the same escalation [`kill_and_collect`] uses for
+    /// a foreground timeout.
     pub fn kill_escalated(&mut self) -> Option<ExitStatus> {
-        kill_scope(&self.unit, "SIGTERM");
+        if let Some(status) = signal_job(&self.unit, &mut self.child, "SIGTERM") {
+            return Some(status);
+        }
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Ok(Some(status)) = self.child.try_wait() {
@@ -783,7 +880,9 @@ impl BackgroundCommand {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        kill_scope(&self.unit, "SIGKILL");
+        if let Some(status) = signal_job(&self.unit, &mut self.child, "SIGKILL") {
+            return Some(status);
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Ok(Some(status)) = self.child.try_wait() {
@@ -794,12 +893,6 @@ impl BackgroundCommand {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let pid = self.child.id().to_string();
-        let _ = Command::new("kill")
-            .args(["-KILL", pid.as_str()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
         self.child.wait().ok()
     }
 }
