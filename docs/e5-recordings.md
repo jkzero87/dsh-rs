@@ -73,3 +73,21 @@ each request (`ids` = its input tokens). Lines before the first one are the engi
 Used by: E5e. The agent can check on the CPU: replay the `ids` through its own cache policy and compare hits, bytes and
 swaps; test the CPU/VRAM split of each layer. Still needs one `gpu_check.sh` run: real copy times and the speed of its
 own policy.
+
+## C5: drafter (E5f)
+
+The same run as C4: the `ev: window` lines of `scratch/e5/c4/events.jsonl`, one per decode step.
+
+`{"ev":"window","t0":45951370.399,"t1":45951388.544,"slot":0,"win":35,"pos":612,"rows":5,"kind":"decode","src":"lookup","grammar":0,"match":5,"proposed":[220,17,13,15],"chance":[0.99982,...],"accepted":4,"kept":5,"in":4716,"out":[220,17,13,15,888],"skip":0,"fin":""}`
+
+- `src`: `drafter` (the DFlash2 block drafter), `lookup` (copied from earlier text after a match of `match` tokens) or
+  `none` (one row, nothing proposed). `kind: prompt_tail` is the window that reads the last prompt tokens; skip it.
+- `in` is the last token already sent, `proposed` the guesses after it, `out` the tokens sent. Rejected ones are
+  `proposed[accepted:]`. A step sends the accepted guesses plus one token of the model's own.
+- `chance` is the drafter's stated confidence. For `lookup` steps it still holds the drafter's numbers; ignore it.
+- `skip` > 0: the drafter was not started for the next step, because lookup already had a match that long.
+- `win` joins a step to its `experts` lines.
+
+Used by: E5f. The agent can check on the CPU: its lookup proposals against `proposed` where `src` is `lookup` (the text
+so far is the prompt's `ids` plus the `out` lists); its accept rule on every step; its window-size policy from `chance`
+and `accepted`. Still needs one `gpu_check.sh` run: the drafter network's own proposals and the speed gained.
