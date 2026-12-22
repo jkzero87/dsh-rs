@@ -3030,3 +3030,247 @@ fn compact_now_works_without_an_estimate() {
     assert!(request.contains("TASK-1"), "the opening is untouched");
     tool_results_keep_their_calls(&request);
 }
+
+/// A message large enough on its own to fill the tail budget: it anchors the
+/// tail right after the opening, so a compaction leaves it as the only
+/// message after the checkpoint. Models "only the previous checkpoint sits
+/// before the tail".
+const TAIL_ANCHOR_CHARS: usize = 50_000;
+
+/// A second /compact right after the first finds only the previous
+/// checkpoint before the tail. Summarizing that checkpoint would condense
+/// the summary again and lose detail for nothing, so the second call makes
+/// no model call: the large tail message keeps anchoring the tail just past
+/// the checkpoint, and the range holds the checkpoint alone.
+#[test]
+fn compact_now_twice_in_a_row_makes_one_model_call() {
+    let events = Events::new();
+    // The opening, three work groups, then one large message that alone
+    // fills the tail budget: the first compaction shadows the three groups
+    // and leaves [opening, checkpoint, large message].
+    let mut conversation = groups_conversation(3);
+    conversation.push(&Message::User("x".repeat(TAIL_ANCHOR_CHARS)));
+    let mut compactor = Compactor::new(3, 12_000);
+    price(&mut compactor, &mut conversation, 30_000);
+    let mut summarizer = summarizer_with_checkpoints();
+    summarizer.events = events.clone();
+    let mut log = CountingLog { events: Vec::new() };
+
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        1,
+        None,
+        None,
+    );
+    assert!(
+        matches!(outcome, CompactNow::Done { .. }),
+        "the first on-demand compaction landed: {outcome:?}"
+    );
+    assert_eq!(summarizer.requests.len(), 1, "the first summary ran once");
+    assert!(
+        conversation.request().contains(CHECKPOINT_PREAMBLE),
+        "the checkpoint landed"
+    );
+
+    // The second /compact right after: only the checkpoint sits before the
+    // tail, so there is nothing new to condense and no model call.
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        2,
+        None,
+        None,
+    );
+    assert!(
+        matches!(outcome, CompactNow::NothingToCompact),
+        "a second /compact right after the first has nothing to compact: {outcome:?}"
+    );
+    assert_eq!(
+        summarizer.requests.len(),
+        1,
+        "the second /compact made no model call"
+    );
+    assert_eq!(log.count("compaction/start"), 1, "only one compaction started");
+    assert_eq!(log.count("compaction/end"), 1, "only one compaction ended");
+}
+
+/// One new exchange that still fits in the tail: the large message keeps
+/// anchoring the tail, the range still holds only the checkpoint, and the
+/// second /compact makes no model call.
+#[test]
+fn compact_now_with_a_new_exchange_in_the_tail_stays_nothing_to_compact() {
+    let events = Events::new();
+    let mut conversation = groups_conversation(3);
+    conversation.push(&Message::User("x".repeat(TAIL_ANCHOR_CHARS)));
+    let mut compactor = Compactor::new(3, 12_000);
+    price(&mut compactor, &mut conversation, 30_000);
+    let mut summarizer = summarizer_with_checkpoints();
+    summarizer.events = events.clone();
+    let mut log = CountingLog { events: Vec::new() };
+    compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        1,
+        None,
+        None,
+    );
+    assert_eq!(summarizer.requests.len(), 1, "the first summary ran once");
+
+    // One new exchange after the checkpoint, small enough to stay inside
+    // the tail the large message anchors.
+    conversation.push(&Message::User("a short follow-up question".to_string()));
+    conversation.push(&Message::Assistant {
+        content: Some("a short answer".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: vec![],
+    });
+
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        2,
+        None,
+        None,
+    );
+    assert!(
+        matches!(outcome, CompactNow::NothingToCompact),
+        "the new exchange still fits in the tail: {outcome:?}"
+    );
+    assert_eq!(
+        summarizer.requests.len(),
+        1,
+        "the second /compact made no model call"
+    );
+    assert_eq!(log.count("compaction/start"), 1, "only one compaction started");
+}
+
+/// Once enough new messages push the large message out of the tail, the
+/// range holds the checkpoint plus newer messages: the second /compact
+/// compacts again, and the earlier checkpoint is merged into the new one —
+/// the second summary saw it, and exactly one checkpoint is left.
+#[test]
+fn compact_now_compacts_again_when_older_messages_leave_the_tail() {
+    let events = Events::new();
+    let mut conversation = groups_conversation(3);
+    conversation.push(&Message::User("x".repeat(TAIL_ANCHOR_CHARS)));
+    let mut compactor = Compactor::new(3, 12_000);
+    price(&mut compactor, &mut conversation, 30_000);
+    let mut summarizer = summarizer_with_checkpoints();
+    summarizer.events = events.clone();
+    let mut log = CountingLog { events: Vec::new() };
+    compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        1,
+        None,
+        None,
+    );
+    assert_eq!(summarizer.requests.len(), 1, "the first summary ran once");
+
+    // Enough new messages to overflow the tail budget on their own: the
+    // walk breaks before the large message, so the checkpoint and the large
+    // message fall out of the tail into the range.
+    conversation.push(&Message::User("y".repeat(6_000)));
+    conversation.push(&Message::User("z".repeat(6_000)));
+    conversation.push(&Message::User("w".repeat(6_000)));
+
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        2,
+        None,
+        None,
+    );
+    assert!(
+        matches!(outcome, CompactNow::Done { .. }),
+        "the second /compact compacted once the tail overflowed: {outcome:?}"
+    );
+    assert_eq!(summarizer.requests.len(), 2, "the second summary ran once");
+    assert_eq!(log.count("compaction/start"), 2, "two compactions started");
+
+    // The earlier checkpoint was merged: the second summary request carried
+    // it (it sat in the summarized range), and the final conversation holds
+    // exactly one checkpoint — the merged one.
+    assert!(
+        summarizer.requests[1].contains(CHECKPOINT_PREAMBLE),
+        "the second summary saw the earlier checkpoint"
+    );
+    let request = conversation.request();
+    assert_eq!(
+        request.matches(CHECKPOINT_PREAMBLE).count(),
+        1,
+        "the merged checkpoint is the only one left"
+    );
+}
+
+/// A session reopened after a /compact has no basis yet. The same guard
+/// holds at the fallback ratio: the reopened conversation's range is the
+/// checkpoint alone, so /compact makes no model call — unless the user gave
+/// text to preserve, which steps the guard aside.
+#[test]
+fn compact_now_on_a_reopened_session_skips_only_the_checkpoint() {
+    // The reopened conversation: the opening, a checkpoint from the earlier
+    // /compact, and a few recent messages. No basis — the fallback ratio
+    // prices the tail, and the recent messages overflow it just past the
+    // checkpoint, so the range is the checkpoint alone.
+    let mut conversation = opened_conversation();
+    conversation.push(&Message::User(format!(
+        "{CHECKPOINT_PREAMBLE}\n\n{SUMMARY_OPEN_TAG}the migration order is settled and the ZEBRA-DETAIL decisions are final, so the team can proceed with the rollout in the order discussed earlier without revisiting them{SUMMARY_CLOSE_TAG}"
+    )));
+    for i in 0..3 {
+        conversation.push(&Message::User(format!(
+            "recent message {i} {}",
+            "x".repeat(3_200)
+        )));
+    }
+    let mut compactor = Compactor::new(3, 12_000);
+    assert!(
+        compactor.estimate(&conversation).is_none(),
+        "the reopened session has no basis yet"
+    );
+
+    // Without text: the range is the checkpoint alone, nothing new to
+    // condense, no model call.
+    let mut summarizer = summarizer_with_checkpoints();
+    summarizer.events = Events::new();
+    let mut log = CountingLog { events: Vec::new() };
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        1,
+        None,
+        None,
+    );
+    assert!(
+        matches!(outcome, CompactNow::NothingToCompact),
+        "the reopened session's range is the checkpoint alone: {outcome:?}"
+    );
+    assert!(summarizer.requests.is_empty(), "no model call");
+    assert_eq!(log.count("compaction/start"), 0, "no events at all");
+
+    // With text to preserve: the guard steps aside and the compaction runs.
+    let mut summarizer = summarizer_with_checkpoints();
+    summarizer.events = Events::new();
+    let mut log = CountingLog { events: Vec::new() };
+    let outcome = compactor.compact_now(
+        &mut conversation,
+        &mut summarizer,
+        &mut log,
+        2,
+        None,
+        Some("the migration order"),
+    );
+    assert!(
+        matches!(outcome, CompactNow::Done { .. }),
+        "the text to preserve made the compaction run: {outcome:?}"
+    );
+    assert_eq!(summarizer.requests.len(), 1, "the summary ran once");
+}

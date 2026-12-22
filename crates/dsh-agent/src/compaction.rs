@@ -477,7 +477,10 @@ impl Compactor {
     ///   byte-identical to the automatic path's.
     ///
     /// When nothing sits before the tail to summarize, it returns
-    /// [`CompactNow::NothingToCompact`] without calling the model.
+    /// [`CompactNow::NothingToCompact`] without calling the model. So does a
+    /// range holding only an earlier checkpoint and no newer message: a second
+    /// `/compact` right after the first would otherwise summarize the summary,
+    /// unless the user gave text to preserve, which the model still folds in.
     pub fn compact_now(
         &mut self,
         conversation: &mut Conversation,
@@ -512,6 +515,16 @@ impl Compactor {
         else {
             return CompactNow::NothingToCompact;
         };
+        // A second /compact right after the first finds only the previous
+        // checkpoint before the tail: summarizing it would condense the
+        // summary again and lose detail for nothing. When the range holds
+        // only earlier checkpoint(s) and no newer message — and the user gave
+        // no text to preserve — there is nothing new to condense, so stop
+        // here without calling the model.
+        let preserve = instructions.is_some_and(|text| !text.trim().is_empty());
+        if !preserve && self.range_holds_only_checkpoints(conversation, &range) {
+            return CompactNow::NothingToCompact;
+        }
         match self.compact_range(
             conversation,
             summarizer,
@@ -1086,6 +1099,38 @@ impl Compactor {
             end_offset,
             bytes,
             tokens,
+        })
+    }
+
+    /// Whether the range holds only earlier checkpoint message(s) — the
+    /// summaries an earlier compaction already condensed — and no newer
+    /// message. A checkpoint is the user message an earlier compaction spliced
+    /// in: its content opens with [`CHECKPOINT_PREAMBLE`]. The content of each
+    /// span is read from its JSON slice of the request text, the same way the
+    /// rewrite plan reads it; a span whose content cannot be read does not
+    /// count as a checkpoint, so an unreadable range is never treated as "only
+    /// a summary".
+    fn range_holds_only_checkpoints(
+        &self,
+        conversation: &mut Conversation,
+        range: &Range,
+    ) -> bool {
+        if range.first > range.last {
+            return false;
+        }
+        // Copy the spans first: `request` borrows the conversation mutably.
+        let spans = conversation.message_spans().to_vec();
+        let text = conversation.request();
+        spans[range.first..=range.last].iter().all(|span| {
+            serde_json::from_str::<Value>(&text[span.start..span.end])
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .is_some_and(|content| content.starts_with(CHECKPOINT_PREAMBLE))
         })
     }
 }
