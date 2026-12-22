@@ -122,3 +122,96 @@ memory events, the engine's protocol lines and its log lines on one clock (`unix
 Used by: E5d. The agent can check on the CPU: replay the requests and grows through its own allocator, and compare cells,
 slots taken, experts evicted, and which requests reuse what. Still needs one `gpu_check.sh` run: real map, unmap and copy
 times, and that VRAM never runs out.
+
+## C2: scheduler (E5c)
+
+Production mode, except `--max-running 2` in `two`. `scratch/e5/c2/{two,cancel}/trace.jsonl` has every batch in order,
+with the protocol lines that caused it; `start` and `end` are Unix seconds. No two batches overlap.
+
+- `{"start":1797909749.8343,"end":1797909751.0304,"kind":"prefill","slot":1,"pos":0,"tokens":4062,"completed":1}`
+- `{"start":...,"end":...,"kind":"decode","win":3,"tokens":7,"slots":[{"slot":0,"pos":31021,"tokens":3,"kept":3,"reads_prompt":0},{"slot":1,"pos":4062,"tokens":4,"kept":4,"reads_prompt":1}]}`
+- `{"start":...,"end":...,"kind":"line","dir":"I","text":"BGEN 1 256 #2"}`: `I` to the engine, `O` from it.
+
+`tokens` counts rows put in the batch, `kept` the ones that stayed (the rest were rejected drafts). `reads_prompt` marks
+the window that reads the last prompt tokens: it can share a batch with another slot's decode.
+
+`two` is two pairs: a 32K prompt joined by a 4K one, then a 4K joined by a 32K. The second request is sent when the
+first one has begun to decode.
+
+- While a prompt chunk is read, the other slot does not decode. A 4,062-token read is one chunk (1.2 s). The 31K read
+  beside a running slot was cut into a first chunk of 8,192, then the other slot's windows, then the rest.
+- Request 3 (`p4k` in slot 0) took its 4,062 tokens from slot 1. A real server would have sent it to slot 1: see `PMATCH`.
+
+`cancel` is one slot: a 64K prompt stopped after 5 s, `p500`, a 4K prompt stopped after 40 tokens, `p500`. The stopped
+prefill is the batch with `"completed":0`.
+
+Used by: E5c. The agent can check on the CPU: feed the same requests to its scheduler with a fake model that takes the
+recorded times, and compare the order and make-up of the batches. Still needs one `gpu_check.sh` run: real batch times
+and two slots at once on its own engine.
+
+### Cancel, as Basalt's own server does it
+
+`scratch/e5/c2/python/`: the original engine behind Basalt's Python server, with a pass-through that keeps every byte
+(`stdin.bin`, `stdout.bin`, `io.tsv`). `client.json` has what the client saw. A `PROMPT <n>` line is followed by n
+bytes of text, so split stdin by that count, not by line; `c2x()` in `tools/e5read.py` shows how.
+
+| | Client closes during a 62,838-token prefill | Client closes while decoding |
+|---|---|---|
+| Server sends | `STOP` (no slot number), at once | `BSTOP 0`, 15 ms after the close |
+| Engine's last line for the request | `DONE ... cancel ...`, then **`BADM 0 0`. No `BDONE`** | `BDONE 0 44 cancel ...` |
+| Time to that line | 2.51 s (2.46 s in `cancel`) | 4 ms |
+| Next request | whole reply, first token 3.20 s (2.5 s of it waiting) | whole reply, first token 0.56 s |
+| The same prompt again | 0 tokens reused, first token 10.5 s | 4,075 of 4,079 reused, first token 0.12 s |
+
+- After `STOP` the server may send the next request's `PROMPT` (the engine answers it while it stops), but it sends
+  `PFREE`, `PMATCH` and `BGEN` only after `BADM 0 0`.
+- In `cancel`, about 1 s of the 2.5 s is the GPU work already queued; the rest is the engine giving back the expert
+  slots it had borrowed for the read.
+- For comparison, block B measured 13.3 s when only `BSTOP` was sent during a prefill: the engine reads to the end.
+
+For the agent's change to `engine-server` and `tools/replay_engine.py`: send `STOP` while the request is still being
+read (before its `BADM`), `BSTOP` after it, and accept `BADM <slot> 0` as the end of a request.
+
+## Baseline
+
+Production mode, one run per size, 256 greedy tokens, from C4. Decode speed depends on the text (how many drafts are
+accepted), so compare the same prompts only.
+
+| prompt tokens | first token (s) | prefill (tok/s) | decode (tok/s) | expert hit rate, decode | drafts accepted | VRAM (MiB) |
+|---|---|---|---|---|---|---|
+| 499 | 0.50 | 1133 | 193 | 93.9% | 187/275 (68%) | 15191 |
+| 4067 | 1.34 | 3157 | 273 | 92.5% | 215/240 (90%) | 15193 |
+| 31018 | 6.85 | 4579 | 120 | 95.2% | 175/280 (62%) | 15193 |
+| 100208 | 18.35 | 5515 | 102 | 91.2% | 144/282 (51%) | 15193 |
+
+Over the four requests: expert hit rate 93.2%, drafts accepted 721 of 1,077 (67%). An earlier take of the same run
+decoded the 31K prompt at 106 tok/s instead of 120, so treat differences below about 15% as noise.
+
+## What the agent can do without a GPU
+
+- E5b: tokenizer input ids, tensor reader and layouts, embedding, any CPU forward pass checked at layers 0, 20 and 39,
+  greedy choice and top 20 order.
+- E5c: the batch scheduler against the recorded order, with a fake model that takes the recorded times.
+- E5d: the block allocator, checkpoint and prefix reuse, parking, eviction and release, by replaying the timeline.
+- E5e: the cache policy, by replaying the expert ids of every step and layer; the bytes it would move.
+- E5f: the lookup drafter, the accept rule and the window-size policy.
+- Cancel: `STOP` and `BSTOP` in `engine-server` and `tools/replay_engine.py`, against `c2/python/`.
+
+## What still needs one gpu_check.sh run
+
+`tools/gpu_check.sh --max-minutes 10 NAME -- COMMAND` stops production, runs the command and brings production back.
+
+- E5b: its GPU kernels against the C1 tensors and logits.
+- E5c: real batch times, and two slots at once on its own engine.
+- E5d: real map, unmap and copy times, and VRAM staying under the limit.
+- E5e: real copy times, and the speed of its own policy against 93.2%.
+- E5f: the drafter network's proposals, and the speed gained.
+- Cancel: `engine-server` with the real engine: `STOP` to `BADM 0 0` in about 2.5 s instead of 13.3 s.
+
+## Making them again
+
+`tools/e5rec.py run OUT ...` and `python OUT` (GPU), then `tools/e5read.py finish-c1|finish-c3|finish-c2`. The exact
+command lines are in `scratch/e5/c1.sh`, `c4.sh` (C4, C5, C3) and `c2.sh`. The copy's changes are in
+`scratch/e5/instrument.patch`; they do nothing unless `BASALT_E5_LOG` is set. Rebuild with
+`make -j14` in `scratch/e5/basalt-src/build` (seconds, not a full build). After any change to the copy, prove again that
+it equals the original: run both with `--repro` and `+logprobs=20`, and compare their `BT` and `BP` lines.

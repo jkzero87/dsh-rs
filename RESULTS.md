@@ -3266,3 +3266,28 @@ time never needs it. On the real engine only the first request got 0:0, so the r
 tool calls, model 8.3 s (3287, 1225, 871 and 2924 ms), tools 1.3 s, 23,468 prompt and 726 output
 tokens. It named the 14 crates and described engine-server correctly, but not in 3 lines, and it
 corrected its own count (12, then 14) in the answer.
+
+## E5 recordings - what Basalt does, for building the engine core without a GPU (2026-12-21)
+
+Files, formats and checks: `docs/e5-recordings.md`. Data: `scratch/e5/` (not in git). Every recording has a CPU check:
+`python3 tools/e5read.py all`.
+
+Baseline, production mode, one run per size, 256 greedy tokens:
+
+| prompt tokens | first token (s) | prefill (tok/s) | decode (tok/s) | expert hit rate, decode | drafts accepted | VRAM (MiB) |
+|---|---|---|---|---|---|---|
+| 499 | 0.50 | 1133 | 193 | 93.9% | 187/275 (68%) | 15191 |
+| 4067 | 1.34 | 3157 | 273 | 92.5% | 215/240 (90%) | 15193 |
+| 31018 | 6.85 | 4579 | 120 | 95.2% | 175/280 (62%) | 15193 |
+| 100208 | 18.35 | 5515 | 102 | 91.2% | 144/282 (51%) | 15193 |
+
+- **The instrumented copy equals the original**: with `--reproducible`, same tokens and same top 20 log-probabilities,
+  byte for byte, on 4 prompts (first build) and 3 prompts (final build).
+- **C1 is an exact reference**: two `--reproducible` runs gave the same tokens, logits, layer tensors, expert placement
+  and swaps.
+- **Expert misses in decode always ran on the CPU**; none was copied to VRAM for the step that needed it.
+- **A prefix is reused only up to a saved checkpoint** (the end of a user turn), because the model has recurrent state.
+  A next turn reused 32,745 tokens (first token 0.13 s, or 0.51 s from RAM). Two prompts sharing the same 32.7K tokens
+  but differing inside the message reused none, and neither did a changed first system message.
+- **Cancel during a prefill**: `STOP` ends it in 2.5 s, against 13.3 s with `BSTOP` only (B5b). The run then ends with
+  `BADM 0 0`, not `BDONE`. `engine-server` was not changed.

@@ -3,7 +3,7 @@
 
   e5read.py c1|c4|c5|c3|c2|c2x     check one recording; exit 1 on the first failure
   e5read.py all                    every recording that is there
-  e5read.py finish-c1|finish-c3    after recording: c1/reference/ from the two equal runs; c3/timeline.jsonl
+  e5read.py finish-c1|finish-c3|finish-c2   after recording: write c1/reference/, c3/timeline.jsonl, c2/*/trace.jsonl
   e5read.py baseline               the table of speeds and rates, from c4
 """
 import array, hashlib, json, math, os, shutil, sys
@@ -259,6 +259,96 @@ def c5():
     print(f"c5 ok: {n} steps; source: [steps, proposed, accepted] {src}")
 
 
+# ---- C2 ----------------------------------------------------------------------------------------------
+def finish_c2():
+    """c2/{two,cancel}/trace.jsonl: every batch in order, with the protocol lines that caused it (Unix seconds)."""
+    for name in ("two", "cancel"):
+        run = os.path.join(E5, "c2", name)
+        ev, rows, wins, bgen = jsonl(f"{run}/events.jsonl"), [], {}, []
+        base = ev[0]["unix_ms"] - ev[0]["t"]
+        at = lambda ms: round((base + ms) / 1000, 4)
+        for t, w, b in protocol(run):
+            l = b.split(b"\n")[0].decode(errors="replace")
+            if w != "E" and l.startswith(("PMATCH ", "BGEN ", "STOP", "BSTOP ", "RESUME ", "BADM ", "BDONE ")):
+                rows.append({"start": round(t, 4), "end": round(t, 4), "kind": "line", "dir": w, "text": l})
+                if l.startswith("BGEN "):
+                    bgen.append((t, int(l.split()[1])))
+        for e in ev:
+            if e["ev"] == "chunk" and at(e["t0"]) >= bgen[0][0]:       # before it: the engine's warm-up
+                slot = [s for t, s in bgen if t <= at(e["t0"]) + 0.001][-1]     # one prompt is read at a time
+                rows.append({"start": at(e["t0"]), "end": at(e["t1"]), "kind": "prefill", "slot": slot, "pos": e["pos"],
+                             "tokens": e["rows"], "completed": e["completed"]})
+            elif e["ev"] == "window":
+                wins.setdefault(e["win"], []).append(e)
+        for w, es in wins.items():
+            rows.append({"start": at(min(e["t0"] for e in es)), "end": at(max(e["t1"] for e in es)), "kind": "decode", "win": w,
+                         "tokens": sum(e["rows"] for e in es),
+                         "slots": [{"slot": e["slot"], "pos": e["pos"], "tokens": e["rows"], "kept": e["kept"],
+                                    "reads_prompt": int(e["kind"] == "prompt_tail")} for e in es]})
+        with open(f"{run}/trace.jsonl", "w") as f:
+            for d in sorted(rows, key=lambda d: (d["start"], d["end"])):
+                f.write(json.dumps(d) + "\n")
+
+
+def c2():
+    for name in ("two", "cancel"):
+        run = os.path.join(E5, "c2", name)
+        tr, reqs = jsonl(f"{run}/trace.jsonl"), requests(run)
+        b = [e for e in tr if e["kind"] != "line"]
+        for x, y in zip(b, b[1:]):
+            need(y["start"] >= x["end"] - 0.002, f"c2 {name}: two batches overlap at {y['start']}")
+        steps = {}
+        for e in jsonl(f"{run}/events.jsonl"):
+            if e["ev"] == "experts" and e["layer"] == 0:
+                steps[e["win"]] = e["rows"]
+        dec = [e for e in b if e["kind"] == "decode"]
+        need({e["win"]: e["tokens"] for e in dec} == steps, f"c2 {name}: the batches and the model's steps have the same rows")
+        kept = sum(s["kept"] for e in dec for s in e["slots"] if not s["reads_prompt"])
+        need(kept == sum(len(r["tokens"]) for r in reqs), f"c2 {name}: the kept rows are the replies")
+        read = sum(e["tokens"] for e in b if e["kind"] == "prefill" and e["completed"]) + \
+            sum(s["kept"] for e in dec for s in e["slots"] if s["reads_prompt"])
+        due = sum(r["prompt_tokens"] - r["reused"] - 1 for r in reqs if r["finish"] != "stopped_in_prefill")
+        need(read == due, f"c2 {name}: prompt tokens read {read}, expected {due}")
+        both = sum(len(e["slots"]) == 2 for e in dec)
+        need(both > 0 if name == "two" else both == 0, f"c2 {name}: batches with two slots: {both}")
+        if name == "cancel":
+            need([r["finish"] for r in reqs] == ["stopped_in_prefill", "length", "cancel", "length"], "c2: how the four ended")
+            need([e["completed"] for e in b if e["kind"] == "prefill"].count(0) == 1, "c2: one prefill was cut")
+        print(f"c2 {name} ok: {len(b)} batches in order ({len(b) - len(dec)} prefill, {len(dec)} decode, {both} with two slots)")
+
+
+def c2x():
+    """Basalt's Python server: what it sends on a cancel, how long the engine takes, what the next request gets."""
+    p = protocol(os.path.join(E5, "c2/python"))
+    res = {r["what"]: r for r in json.load(open(os.path.join(E5, "c2/python/client.json")))["requests"]}
+    # stdin in commands: a PROMPT line is followed by its byte count of text
+    raw, starts, n = b"".join(b for _, w, b in p if w == "I"), [], 0
+    for t, w, b in p:
+        if w == "I":
+            starts.append((n, t))
+            n += len(b)
+    cmds, i = [], 0
+    while i < len(raw):
+        j = raw.index(b"\n", i)
+        l = raw[i:j].decode()
+        cmds.append(([t for a, t in starts if a <= i][-1], l))
+        i = j + 1 + (int(l.split()[1]) if l.startswith("PROMPT ") else 0)
+    out = [(t, b.decode(errors="replace").strip()) for t, w, b in p if w == "O"]
+    after = lambda t, *starts_: next((u, l) for u, l in out if u >= t and l.startswith(starts_))
+    stop, bstop = [t for t, l in cmds if l == "STOP"], [t for t, l in cmds if l.startswith("BSTOP")]
+    need(len(stop) == len(bstop) == 1, "c2x: one STOP and one BSTOP")
+    t1, l1 = after(stop[0], "BADM", "BDONE")
+    t2, l2 = after(bstop[0], "BADM", "BDONE")
+    need(l1 == "BADM 0 0" and " cancel " in l2 and l2.startswith("BDONE 0 "), f"c2x: the ends are {l1!r} and {l2!r}")
+    order = [l.split()[0] for t, l in cmds if t >= stop[0]][:5]
+    need(order == ["STOP", "PROMPT", "PFREE", "PMATCH", "BGEN"], f"c2x: commands after the cancel: {order}")
+    for k in ("next_after_prefill_cancel", "next_after_decode_cancel", "same_prompt_again", "same_prompt_again_2"):
+        need(res[k]["status"] == 200 and res[k]["done"] and res[k]["out"] == 256, f"c2x: {k} is a whole reply")
+    print(f"c2x ok: close to STOP {1000 * (stop[0] - res['cancel_prefill']['closed_at']):.0f} ms, STOP to '{l1}' {t1 - stop[0]:.2f} s; "
+          f"close to BSTOP {1000 * (bstop[0] - res['cancel_decode']['closed_at']):.0f} ms, BSTOP to BDONE {1000 * (t2 - bstop[0]):.0f} ms; "
+          f"next first token {res['next_after_prefill_cancel']['ttft_s']:.2f} s and {res['next_after_decode_cancel']['ttft_s']:.2f} s")
+
+
 def baseline():
     run = os.path.join(E5, "c4")
     reqs = requests(run)
@@ -277,6 +367,8 @@ if __name__ == "__main__":
         finish_c1()
     elif a[0] == "finish-c3":
         finish_c3()
+    elif a[0] == "finish-c2":
+        finish_c2()
     elif a[0] == "baseline":
         baseline()
     elif a[0] == "all":
