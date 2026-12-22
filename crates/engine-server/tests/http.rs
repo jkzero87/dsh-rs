@@ -17,9 +17,9 @@
 //!    BSTOP for that slot and PFREE, and the next request must still be
 //!    served identically.
 //! d) `http_disconnect_during_prefill`: with the engine waiting in prefill,
-//!    a client that closes after the response headers must get a BSTOP in the
-//!    engine's stdin log within 500 ms of the close, and the next request must
-//!    still be served identically.
+//!    a client that closes after the response headers must get a STOP (never
+//!    BSTOP — the run is in prefill) in the engine's stdin log within 500 ms
+//!    of the close, and the next request must still be served identically.
 //! e) `http_disconnect_while_queued`: while a long reply runs, a client that
 //!    closes after the response headers must never reach the engine — the
 //!    queued job is skipped — and the running and following requests must be
@@ -933,8 +933,8 @@ fn http_client_disconnect_cancel() {
     let server = Server::start(Some(20.0), "c");
     let pairs = load_pairs(&oracle_dir());
 
-    // 1. One complete request first, so the driver is past its first request
-    //    (the PMATCH once-more rule keys on that).
+    // 1. One complete request first: it must be served identically, and the
+    //    tests below start from a known, warm state.
     let p1 = &pairs[0];
     let dir1 = oracle_dir().join("http").join(&p1.request_dir);
     let body1 = fs::read(dir1.join("req.json")).unwrap();
@@ -1043,7 +1043,7 @@ fn http_client_disconnect_cancel() {
 }
 
 // ---------------------------------------------------------------------------
-// d) disconnect during prefill: BSTOP at once, the next request still works
+// d) disconnect during prefill: STOP at once, the next request still works
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1055,8 +1055,8 @@ fn http_disconnect_during_prefill() {
     let server = Server::start_with(None, &["--prefill-ms", "5000"], "d");
     let pairs = load_pairs(&oracle_dir());
 
-    // 1. One complete request first, so the driver is past its first request
-    //    (the PMATCH once-more rule keys on that).
+    // 1. One complete request first: it must be served identically, and the
+    //    tests below start from a known, warm state.
     let p1 = &pairs[0];
     let dir1 = oracle_dir().join("http").join(&p1.request_dir);
     let body1 = fs::read(dir1.join("req.json")).unwrap();
@@ -1086,17 +1086,17 @@ fn http_disconnect_during_prefill() {
     });
     drop(stream2);
 
-    // 3. BSTOP must reach the engine's stdin log less than 500 ms after the
-    //    close: the response body's drop cancels its own run at once. The
-    //    log is the event source; the wait ends on the BSTOP, never on a
-    //    fixed sleep.
+    // 3. STOP must reach the engine's stdin log less than 500 ms after the
+    //    close: the request is in prefill (its BADM has not come), so the
+    //    response body's drop cancels it with STOP — never BSTOP. The log is
+    //    the event source; the wait ends on the STOP, never on a fixed sleep.
     let elapsed = wait_log_condition(&server.stdin_log, Duration::from_secs(8), |cmds| {
         let prompts = prompt_positions(cmds);
-        prompts.len() > 1 && cmds[prompts[1] + 1..].iter().any(|c| c.kind == "BSTOP")
+        prompts.len() > 1 && cmds[prompts[1] + 1..].iter().any(|c| c.kind == "STOP")
     });
     assert!(
         elapsed < Duration::from_millis(500),
-        "the BSTOP reached the engine {} ms after the close, not within 500 ms",
+        "the STOP reached the engine {} ms after the close, not within 500 ms",
         elapsed.as_millis()
     );
 
@@ -1114,7 +1114,10 @@ fn http_disconnect_during_prefill() {
         p3.handle
     );
 
-    // 5. The disconnected request's block: BSTOP then PFREE, in that order.
+    // 5. The disconnected request's block: STOP then PFREE, in that order,
+    //    and no BSTOP anywhere in it — the run was in prefill, so the engine
+    //    ends it with "BADM 0 0" and no BDONE, and the driver closes it with
+    //    PFREE (the E5 recording's cancel during prefill).
     let cmds = parse_stdin_commands(
         &fs::read(&server.stdin_log)
             .unwrap_or_else(|e| panic!("{}: {e}", server.stdin_log.display())),
@@ -1127,18 +1130,22 @@ fn http_disconnect_during_prefill() {
         prompts.len()
     );
     let block = &cmds[prompts[1]..prompts[2]];
-    let bstop = block
+    let stop = block
         .iter()
-        .position(|c| c.kind == "BSTOP")
-        .unwrap_or_else(|| panic!("no BSTOP in the disconnected request's block"));
+        .position(|c| c.kind == "STOP")
+        .unwrap_or_else(|| panic!("no STOP in the disconnected request's block"));
     assert!(
-        block[bstop + 1..].iter().any(|c| c.kind == "PFREE"),
-        "no PFREE after the BSTOP of the disconnected request"
+        block[stop + 1..].iter().any(|c| c.kind == "PFREE"),
+        "no PFREE after the STOP of the disconnected request"
+    );
+    assert!(
+        !block.iter().any(|c| c.kind == "BSTOP"),
+        "a prefill cancel must not send BSTOP; the block holds a BSTOP"
     );
     println!(
         "prefill disconnect: closed during the 5 s prefill of handle {}; \
-         the BSTOP reached the engine {} ms after the close; the next request \
-         is identical",
+         the STOP reached the engine {} ms after the close (no BSTOP); the \
+         next request is identical",
         p2.handle,
         elapsed.as_millis()
     );

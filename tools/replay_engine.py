@@ -12,18 +12,25 @@ speaking the slot protocol (scratch/e4/notes-e4c1.md):
   PMATCH <handle>
       prints the pair's next recorded PMATCH reply, handle rewritten.
   BGEN 0 <left> ... #<handle>
-      prints the pair's prompt-phase lines (RESUME, REUSED, DONE) and then
-      its engine lines (BT, BP, BDONE ...) with handle/slot rewritten. With
-      --drip-ms the generation lines are released one per interval, so a
-      BSTOP can catch the run mid-stream.
-      With --prefill-ms N it waits N ms after the prompt-phase lines before
-      the first generation line, so a BSTOP can catch a run in prefill; a
-      BSTOP during that wait ends the run at once with the same cancelled
-      BDONE format.
+      prints the pair's prompt-phase lines (RESUME, REUSED, DONE), then
+      "BADM 0 2" — the request's BADM: from here on the run is decoding —
+      then its engine lines (BT, BP, BDONE ...) with handle/slot rewritten.
+      With --drip-ms the generation lines are released one per interval, so
+      a BSTOP can catch the run mid-stream. With --prefill-ms N the BADM
+      and the first generation line wait N ms after the prompt-phase lines,
+      so a cancel can catch a run in prefill.
+  STOP
+      cancels the request that is still in prefill: the printer stops before
+      the BADM and the engine prints "BADM 0 0" with no BDONE — the E5
+      recording's cancel during prefill. A STOP at any other time is
+      ignored: the real engine's stop flag belongs to one request and is
+      cleared at the next PROMPT, so a late STOP never cancels the next
+      request.
   BSTOP 0
-      if generation lines are still pending for slot 0, prints a BDONE with
-      finish "cancelled" in the recorded format and stops the run; otherwise
-      prints nothing.
+      if the run is decoding (its BADM is in) and generation lines are still
+      pending for slot 0, prints a BDONE with finish "cancelled" in the
+      recorded format and stops the run; otherwise prints nothing — a BSTOP
+      during prefill does not end the run.
   PFREE <handle>
       forgets the handle.
   QUIT
@@ -159,7 +166,9 @@ class Pair:
         self.pending = []          # generation lines not yet printed
         self.tokens_printed = 0    # BT ids printed so far
         self.thread = None
-        self.stop = threading.Event()
+        self.stop = threading.Event()    # BSTOP received: end the run now
+        self.cancel = threading.Event()  # STOP received in prefill: end early
+        self.badm_sent = False     # the request's BADM 0 2 is out: decoding
         self.running = False       # a generation is in flight
         self.bgen_at = None
 
@@ -199,16 +208,26 @@ class Engine:
     # -- drip printer: releases generation lines one per drip interval -----
     def printer(self, pair):
         if self.prefill_ms:
-            # The prefill wait: no generation line before it ends. A BSTOP
-            # during the wait ends the run at once — on_bstop prints the same
-            # cancelled BDONE it prints for a dripped run (pending is still
-            # the whole tail, so the format holds).
-            if pair.stop.wait(self.prefill_ms / 1000.0):
+            # The prefill wait: no BADM and no generation line before it ends.
+            # A STOP during the wait ends the run at once — on_stop prints
+            # "BADM 0 0" with no BDONE (the E5 recording's cancel during
+            # prefill). A BSTOP during the wait is ignored: the request is
+            # not decoding yet.
+            if pair.cancel.wait(self.prefill_ms / 1000.0):
                 return
         while not pair.stop.is_set():
             with self.lock:
                 if pair.stop.is_set():
                     break
+                if not pair.badm_sent:
+                    # The request's BADM: from here on the run is decoding,
+                    # so a cancel writes BSTOP, not STOP. Set under the lock:
+                    # on_stop can then never print BADM 0 0 for this run. A
+                    # STOP that raced the prefill wait ends here instead.
+                    if pair.cancel.is_set():
+                        break
+                    pair.badm_sent = True
+                    print("BADM 0 2", flush=True)
                 if not pair.pending:
                     pair.running = False
                     break
@@ -269,17 +288,45 @@ class Engine:
                                            daemon=True)
             pair.thread.start()
         else:
+            # Sync mode: the BADM goes out right after the prompt-phase lines
+            # and before the first generation line, the real order (oracle-2:
+            # DONE, BADM 0 2, BT ...). The run is decoding from here on.
+            pair.badm_sent = True
+            print("BADM 0 2", flush=True)
             for l in tail:
                 if l.startswith("BT "):
                     pair.tokens_printed += len(l.split()) - 2
                 print(l, flush=True)
             pair.running = False
 
-    def on_bstop(self):
-        # BSTOP 0: if the slot still has pending generation lines, close the
-        # run with a cancelled BDONE in the recorded format and stop.
+    def on_stop(self):
+        # STOP (no slot): cancels the request that is still in prefill — the
+        # printer stops before the BADM and the run ends with "BADM 0 0",
+        # no BDONE (the E5 recording). A STOP at any other time is ignored:
+        # the real engine's stop flag belongs to one request and is cleared
+        # at the next PROMPT (request_parse.cpp), so a late STOP can never
+        # cancel the next request.
         with self.lock:
-            pair = next((p for p in self.live.values() if p.running), None)
+            pair = next((p for p in self.live.values()
+                         if p.running and not p.badm_sent), None)
+            if pair is None:
+                return
+            pair.cancel.set()
+        if pair.thread is not None:
+            pair.thread.join()
+        with self.lock:
+            pair.pending = []
+            pair.running = False
+            print("BADM 0 0", flush=True)
+
+    def on_bstop(self):
+        # BSTOP 0: if the slot is decoding (its BADM is in) and still has
+        # pending generation lines, close the run with a cancelled BDONE in
+        # the recorded format and stop. A BSTOP during prefill does not end
+        # the run (the request is not decoding: the driver sends STOP there).
+        with self.lock:
+            pair = next((p for p in self.live.values()
+                         if p.running and p.badm_sent), None)
             if pair is None:
                 return
             pair.stop.set()
@@ -330,6 +377,8 @@ class Engine:
                 self.on_bgen(cmd_line.decode())
             elif kind == b"BSTOP":
                 self.on_bstop()
+            elif kind == b"STOP":
+                self.on_stop()
             elif kind == b"PFREE":
                 self.on_pfree(cmd_line.decode())
             elif kind == b"QUIT":
@@ -339,6 +388,7 @@ class Engine:
         # let any drip printer finish before exiting
         for p in self.live.values():
             p.stop.set()
+            p.cancel.set()
             if p.thread is not None:
                 p.thread.join()
 
@@ -353,9 +403,10 @@ def main():
                     help="release BGEN generation lines one per this many ms "
                          "(0 = all at once)")
     ap.add_argument("--prefill-ms", type=float, default=0.0,
-                    help="wait this many ms after BGEN before the first "
-                     "generation line (0 = today's behaviour); a BSTOP "
-                     "during the wait ends the run at once")
+                    help="wait this many ms after BGEN before the BADM and "
+                     "the first generation line (0 = today's behaviour); a "
+                     "STOP during the wait ends the run at once with BADM "
+                     "0 0 and no BDONE")
     ap.add_argument("--die-after", type=int, default=0,
                     help="exit with code 3 when the Nth BGEN arrives "
                          "(0 = never)")

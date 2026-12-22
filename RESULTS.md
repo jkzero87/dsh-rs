@@ -3253,8 +3253,8 @@ No measurable difference.
   but its first token took 16.0 s.
 - Cause: BSTOP only acts on a slot that is already decoding. Basalt's Python server sends `STOP`
   during a prefill (serve/engine/process_batch.py:510), which sets the flag the read loop checks
-  (src/program/serve/protocol.cpp:442). The E4c-2b notes missed it. **Open:** send `STOP` while the
-  run is in prefill.
+  (src/program/serve/protocol.cpp:442). The E4c-2b notes missed it. **Done in the E5 cancel work
+  below:** `STOP` before the request's BADM, `BSTOP` after it.
 
 **B6 - PMATCH.** The rule "ask once more when the answer is 0:0" is wrong, and harmless. Basalt asks
 again only when a slot changed since its last PMATCH (`epoch != slot_epoch`, process_batch.py:67). In
@@ -3290,4 +3290,29 @@ Baseline, production mode, one run per size, 256 greedy tokens:
   A next turn reused 32,745 tokens (first token 0.13 s, or 0.51 s from RAM). Two prompts sharing the same 32.7K tokens
   but differing inside the message reused none, and neither did a changed first system message.
 - **Cancel during a prefill**: `STOP` ends it in 2.5 s, against 13.3 s with `BSTOP` only (B5b). The run then ends with
-  `BADM 0 0`, not `BDONE`. `engine-server` was not changed.
+  `BADM 0 0`, not `BDONE`. `engine-server` was not changed at the time of this recording (the cancel
+  section below implements it).
+
+## engine-server: STOP cancels a run during prefill (2026-12-21)
+
+Closes the E4c-3 B5 open item, from the E5 recording `scratch/e5/c2/python/` (lines copied in
+`scratch/e4/notes-stop.md`). What changed in `engine-server`:
+
+- Before the request's BADM a cancel sends `STOP`; after it, `BSTOP 0`. The decision is made under the
+  same lock that protects `active_run`, so a cancel can never pick the wrong phase or touch the next
+  request: a `STOP` written before activation is flushed by the activation block, and once the BADM is
+  read the run counts as decoding.
+- `BADM <slot> 0` is accepted as the end of a cancelled run: the driver answers with `PFREE <slot>`
+  and returns (no BDONE, no SSE tail), exactly as the recording shows.
+- The "ask PMATCH once more on 0:0" rule is gone (E4c-3 B6): PMATCH is asked once per request.
+- `tools/replay_engine.py` now implements the recording's cancel semantics: `STOP` ends a simulated
+  prefill early with `BADM 0 0` and no BDONE; `BSTOP` during prefill is a no-op; a `STOP` at any other
+  time never cancels the next request.
+- Three new replay tests (ignored, run with the oracle): cancel during prefill sends `STOP` and the
+  next request is byte-identical to the recording; cancel while decoding sends `BSTOP` and no `STOP`;
+  a cancel at the prefill/decode boundary never breaks the next request. The http prefill-disconnect
+  test now expects `STOP` (2 ms after the close) and no `BSTOP`. The `e4c3.py commands` check stays
+  20/20 on the stub engine.
+
+**Pending:** the check with the real engine — B5a and B5b on the GPU, under `tools/gpu_check.sh` —
+has not been run yet.

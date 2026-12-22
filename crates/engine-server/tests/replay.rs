@@ -17,15 +17,20 @@
 //!   recording;
 //! - cancel: with a dripped engine, cancelling after the first BT must end
 //!   the run with a cancelled BDONE (the last engine line) and a valid,
-//!   truncated SSE.
+//!   truncated SSE;
+//! - E5 (scratch/e5/c2/python): cancelling during prefill sends STOP — the
+//!   run ends with "BADM 0 0" and no BDONE — and cancelling while decoding
+//!   sends BSTOP; a cancel at the prefill/decode boundary never breaks the
+//!   next request, whose SSE must stay byte-identical to the recording.
 //!
 //! Ignored because it reads the recordings and the real tokenizer:
 //!   cargo test --release -p engine-server --test replay -- --ignored
 
-use engine_server::Driver;
+use engine_server::{CancelToken, Driver};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 fn workspace(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
@@ -290,10 +295,18 @@ fn load_pairs(oracle: &Path) -> Vec<Pair> {
     pairs
 }
 
+/// The handles the recording asked PMATCH twice for (E4c-3 B6, verified on
+/// all 139 recorded requests): another request was running, so Basalt re-asked
+/// once the slot epoch changed. The driver asks PMATCH once; these two handles
+/// are the only accepted difference from the recorded stdin.
+const EXTRA_PMATCH_HANDLES: [u64; 2] = [12, 20];
+
 /// The recorded stdin commands for one request handle, in canonical order:
 /// PROMPT (with its body), its PMATCH replies, BGEN, the one BSTOP inside the
 /// BGEN..PFREE window, PFREE. (STEP 1 verified this shape on all 139 recorded
-/// requests: every window holds exactly one BSTOP.)
+/// requests: every window holds exactly one BSTOP.) The driver asks PMATCH
+/// once; the recording's second PMATCH for the two handles in
+/// EXTRA_PMATCH_HANDLES is accepted and dropped, nothing else differs.
 fn recorded_request_commands(recorded: &[Cmd], bodies: &Path, handle: u64) -> Vec<Cmd> {
     let body = fs::read(bodies.join(format!("prompt-{handle}.body")))
         .unwrap_or_else(|e| panic!("handle {handle}: no body file: {e}"));
@@ -310,9 +323,15 @@ fn recorded_request_commands(recorded: &[Cmd], bodies: &Path, handle: u64) -> Ve
         .filter(|c| c.kind == "PMATCH" && c.line.as_slice() == pmatch_line.as_bytes())
         .cloned()
         .collect();
-    assert!(
-        (1..=2).contains(&pms.len()),
-        "handle {handle}: {} PMATCH commands",
+    let expected_pms = if EXTRA_PMATCH_HANDLES.contains(&handle) {
+        2
+    } else {
+        1
+    };
+    assert_eq!(
+        pms.len(),
+        expected_pms,
+        "handle {handle}: {} PMATCH commands, expected {expected_pms}",
         pms.len()
     );
     let bgen_suffix = format!("#{handle}");
@@ -337,7 +356,9 @@ fn recorded_request_commands(recorded: &[Cmd], bodies: &Path, handle: u64) -> Ve
         bstops.len()
     );
     let mut out = vec![prom];
-    out.extend(pms);
+    // Only the first PMATCH: the driver asks once (the recording's second one
+    // for the two extra handles served the request that was still running).
+    out.push(pms[0].clone());
     out.push(recorded[bgen_idx].clone());
     out.push(bstops[0].clone());
     out.push(recorded[pf_idx].clone());
@@ -658,4 +679,468 @@ fn cancel_after_first_bt() {
         "no BSTOP reached the engine"
     );
     println!("cancel: {n} of {} tokens fed, cancelled BDONE, valid cut SSE", p.bdone_n);
+}
+
+// -- E5: cancel during prefill, during decode, and at the boundary ----------
+
+/// Parse as much of the stdin log as has landed completely: the engine logs
+/// what it reads, so the log trails the driver's writes by a moment. Stop at
+/// the first incomplete command — a line without its newline yet, or a PROMPT
+/// whose body has not fully landed — instead of panicking the way
+/// [`parse_stdin_commands`] does. Port of the same helper in tests/http.rs.
+fn parse_stdin_commands_so_far(data: &[u8]) -> Vec<Cmd> {
+    let mut cmds: Vec<Cmd> = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let (line, after) = match data[pos..].iter().position(|b| *b == b'\n') {
+            Some(off) => (&data[pos..pos + off][..], pos + off + 1),
+            None => break, // a line without its newline yet: not complete
+        };
+        if line.is_empty() {
+            pos = after;
+            continue;
+        }
+        if line.starts_with(b"PROMPT ") {
+            let parts: Vec<&[u8]> = line.splitn(3, |b| *b == b' ').collect();
+            if parts.len() != 3 {
+                break;
+            }
+            let Ok(nbytes) = std::str::from_utf8(parts[1])
+                .map(|s| s.parse::<usize>())
+                .unwrap_or(Ok(0))
+            else {
+                break;
+            };
+            let Some(body) = data.get(after..after + nbytes) else {
+                break; // the body has not fully landed
+            };
+            cmds.push(Cmd {
+                kind: "PROMPT".to_string(),
+                line: line.to_vec(),
+                body: Some(body.to_vec()),
+            });
+            pos = after + nbytes;
+        } else {
+            let kind = line
+                .split(|b| *b == b' ')
+                .next()
+                .unwrap()
+                .to_vec();
+            cmds.push(Cmd {
+                kind: String::from_utf8_lossy(&kind).to_string(),
+                line: line.to_vec(),
+                body: None,
+            });
+            pos = after;
+        }
+    }
+    cmds
+}
+
+/// Wait until the stdin log satisfies `pred` (polling the lenient parse):
+/// the log line is the event; the sleep is only the polling granularity.
+/// Panics on timeout.
+fn wait_stdin(path: &Path, cap: Duration, pred: impl Fn(&[Cmd]) -> bool) {
+    let started = std::time::Instant::now();
+    loop {
+        let data = fs::read(path).unwrap_or_default();
+        let cmds = parse_stdin_commands_so_far(&data);
+        if pred(&cmds) {
+            return;
+        }
+        if started.elapsed() >= cap {
+            panic!(
+                "the engine's stdin log never satisfied the condition within {} ms",
+                cap.as_millis()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The stdin log split into request blocks, PROMPT .. PFREE inclusive, in
+/// order: the driver chats one request at a time, so its commands form
+/// sequential blocks. The log must be complete (call [`wait_stdin`] first).
+fn stdin_blocks(path: &Path) -> Vec<Vec<Cmd>> {
+    let cmds = parse_stdin_commands(
+        &fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+    );
+    let mut blocks: Vec<Vec<Cmd>> = Vec::new();
+    let mut cur: Vec<Cmd> = Vec::new();
+    for c in cmds {
+        let starts_request = c.kind == "PROMPT";
+        let ends_request = c.kind == "PFREE";
+        if starts_request && !cur.is_empty() {
+            blocks.push(std::mem::take(&mut cur));
+        }
+        cur.push(c);
+        if ends_request {
+            blocks.push(std::mem::take(&mut cur));
+        }
+    }
+    assert!(cur.is_empty(), "the stdin log ends mid-request");
+    blocks
+}
+
+/// The request body of a pair, as recorded.
+fn load_request(oracle: &Path, p: &Pair) -> serde_json::Value {
+    let http_dir = oracle.join("http").join(&p.request_dir);
+    serde_json::from_str(
+        &fs::read_to_string(http_dir.join("req.json"))
+            .unwrap_or_else(|e| panic!("{}: {e}", http_dir.display())),
+    )
+    .unwrap_or_else(|e| panic!("{}: {e}", http_dir.display()))
+}
+
+/// E5 STEP 1: cancel during prefill. The request's BADM has not come yet, so
+/// the cancel sends STOP — never BSTOP. The engine ends the run with
+/// "BADM 0 0" and no BDONE; the driver closes it with PFREE; and the next
+/// request is served in full, byte-identical to the recording.
+#[test]
+#[ignore]
+fn cancel_during_prefill_sends_stop() {
+    set_tokenizer_env();
+    let oracle = oracle_dir();
+    let stdin_log = workspace("scratch/e4/replay-stdin-stop-prefill.log");
+    let _ = fs::remove_file(&stdin_log);
+    let cmd: Vec<String> = vec![
+        "python3".to_string(),
+        workspace("tools/replay_engine.py").display().to_string(),
+        "--oracle".to_string(),
+        oracle.display().to_string(),
+        // A long prefill: the cancel lands far inside it, before the BADM.
+        "--prefill-ms".to_string(),
+        "2000".to_string(),
+        "--stdin-log".to_string(),
+        stdin_log.display().to_string(),
+    ];
+    let mut driver =
+        Driver::spawn(&cmd).unwrap_or_else(|e| panic!("cannot spawn the replay engine: {e}"));
+    let pairs = load_pairs(&oracle);
+    assert!(pairs.len() >= 2, "need two complete pairs");
+    let (p1, p2) = (&pairs[0], &pairs[1]);
+    let req1 = load_request(&oracle, p1);
+    let req2 = load_request(&oracle, p2);
+
+    // The cancel waits for the event — the driver's BGEN is in the engine's
+    // stdin log — then cancels. The run is in prefill, so cancel_run must
+    // write STOP (or the activation block writes it when the cancel raced
+    // ahead of the activation: either way, exactly one STOP).
+    let token = Arc::new(CancelToken::new());
+    let d2 = driver.clone();
+    let token2 = Arc::clone(&token);
+    let log2 = stdin_log.clone();
+    let canceler = std::thread::spawn(move || {
+        wait_stdin(&log2, Duration::from_secs(30), |cmds| {
+            cmds.iter().any(|c| c.kind == "BGEN")
+        });
+        d2.cancel_run(&token2);
+    });
+
+    let mut out: Vec<u8> = Vec::new();
+    let ran = driver
+        .chat_stream_token(&req1, token, &mut |piece| {
+            out.extend_from_slice(piece);
+            true
+        })
+        .expect("the run ends with BADM 0 0");
+    canceler.join().expect("cancel thread");
+    assert!(ran, "the run happened");
+    // No SSE piece: prefill ended in BADM 0 0 — no BDONE, no generation.
+    assert!(
+        !out.ends_with(b"data: [DONE]\n\n"),
+        "a STOP-cancelled prefill must not complete the SSE"
+    );
+    // The engine's last line for the run: BADM 0 0, and no BDONE came.
+    let last = driver
+        .last_engine_line()
+        .expect("an engine line was read");
+    assert_eq!(last, "BADM 0 0", "the run must end with BADM 0 0: {last}");
+
+    // The first request's stdin block: PROMPT, PMATCH, BGEN, STOP, PFREE —
+    // STOP, never BSTOP (the run was in prefill), and PFREE only after the
+    // BADM 0 0 (the recording's rule).
+    wait_stdin(&stdin_log, Duration::from_secs(8), |cmds| {
+        cmds.iter().filter(|c| c.kind == "PFREE").count() >= 1
+    });
+    let blocks = stdin_blocks(&stdin_log);
+    assert_eq!(blocks.len(), 1, "one request so far");
+    let kinds: Vec<&str> = blocks[0].iter().map(|c| c.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["PROMPT", "PMATCH", "BGEN", "STOP", "PFREE"],
+        "the cancelled request's stdin commands"
+    );
+
+    // The next request is served in full, byte-identical to the recording:
+    // the late STOP ended with the run it belonged to and never touched this
+    // one.
+    let sse2 = driver.chat(&req2).expect("the next request works");
+    let resp2 = fs::read(oracle.join("http").join(&p2.request_dir).join("resp.raw"))
+        .unwrap_or_else(|e| panic!("{}: {e}", p2.request_dir));
+    assert_eq!(
+        normalize(&sse2),
+        normalize(&resp2),
+        "the next request's SSE differs from the recording"
+    );
+    let last = driver
+        .last_engine_line()
+        .expect("an engine line was read");
+    assert!(
+        last.starts_with("BDONE ") && !last.contains("cancel"),
+        "the next request ends with a normal BDONE: {last}"
+    );
+    wait_stdin(&stdin_log, Duration::from_secs(8), |cmds| {
+        cmds.iter().filter(|c| c.kind == "PFREE").count() >= 2
+    });
+    let blocks = stdin_blocks(&stdin_log);
+    assert_eq!(blocks.len(), 2, "two requests so far");
+    let kinds: Vec<&str> = blocks[1].iter().map(|c| c.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["PROMPT", "PMATCH", "BGEN", "BSTOP", "PFREE"],
+        "the next request's stdin commands"
+    );
+    println!("cancel during prefill: STOP, BADM 0 0, no BDONE; next request identical");
+}
+
+/// E5 STEP 1: cancel while decoding. The request's BADM is in (the first BT
+/// proves the run reached generation), so the cancel sends BSTOP — never
+/// STOP. The engine answers with a cancelled BDONE; the run closes; and the
+/// next request is served in full.
+#[test]
+#[ignore]
+fn cancel_while_decoding_sends_bstop_no_stop() {
+    set_tokenizer_env();
+    let oracle = oracle_dir();
+    let stdin_log = workspace("scratch/e4/replay-stdin-bstop-decode.log");
+    let _ = fs::remove_file(&stdin_log);
+    let cmd: Vec<String> = vec![
+        "python3".to_string(),
+        workspace("tools/replay_engine.py").display().to_string(),
+        "--oracle".to_string(),
+        oracle.display().to_string(),
+        "--drip-ms".to_string(),
+        "20".to_string(),
+        "--stdin-log".to_string(),
+        stdin_log.display().to_string(),
+    ];
+    let mut driver =
+        Driver::spawn(&cmd).unwrap_or_else(|e| panic!("cannot spawn the replay engine: {e}"));
+    let pairs = load_pairs(&oracle);
+    assert!(pairs.len() >= 2, "need two complete pairs");
+    let (p1, p2) = (&pairs[0], &pairs[1]);
+    let req1 = load_request(&oracle, p1);
+    let req2 = load_request(&oracle, p2);
+
+    // Cancel on the event, never on a wait: a thread that wakes when the
+    // driver reads the first BT of this run cancels right there. The BADM is
+    // in by then (the engine prints it before the first generation line), so
+    // cancel_run must write BSTOP.
+    let rx = driver.on_first_bt();
+    let token = Arc::new(CancelToken::new());
+    let d2 = driver.clone();
+    let token2 = Arc::clone(&token);
+    let canceler = std::thread::spawn(move || {
+        rx.recv().expect("the first BT of the run");
+        d2.cancel_run(&token2);
+    });
+
+    let mut out: Vec<u8> = Vec::new();
+    let ran = driver
+        .chat_stream_token(&req1, token, &mut |piece| {
+            out.extend_from_slice(piece);
+            true
+        })
+        .expect("chat returns when the cancelled BDONE arrives");
+    canceler.join().expect("cancel thread");
+    assert!(ran, "the run happened");
+
+    // A valid, truncated SSE: the cancelled BDONE closed the block.
+    assert!(
+        out.ends_with(b"data: [DONE]\n\n"),
+        "the cut SSE must end with data: [DONE]"
+    );
+    let last = driver
+        .last_engine_line()
+        .expect("an engine line was read");
+    assert!(
+        last.starts_with("BDONE ") && last.contains("cancel"),
+        "the last engine line is not a cancelled BDONE: {last}"
+    );
+
+    // The cancelled request's stdin: BSTOP (the cancel), then the close's
+    // BSTOP and PFREE — and no STOP anywhere in the log.
+    wait_stdin(&stdin_log, Duration::from_secs(8), |cmds| {
+        cmds.iter().filter(|c| c.kind == "PFREE").count() >= 1
+    });
+    let blocks = stdin_blocks(&stdin_log);
+    assert_eq!(blocks.len(), 1, "one request so far");
+    let kinds: Vec<&str> = blocks[0].iter().map(|c| c.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["PROMPT", "PMATCH", "BGEN", "BSTOP", "BSTOP", "PFREE"],
+        "the cancelled request's stdin commands"
+    );
+    let all_kinds: Vec<&str> = blocks.iter().flatten().map(|c| c.kind.as_str()).collect();
+    assert!(
+        !all_kinds.contains(&"STOP"),
+        "a decode-phase cancel must never send STOP"
+    );
+
+    // The next request is served in full, byte-identical to the recording.
+    let sse2 = driver.chat(&req2).expect("the next request works");
+    let resp2 = fs::read(oracle.join("http").join(&p2.request_dir).join("resp.raw"))
+        .unwrap_or_else(|e| panic!("{}: {e}", p2.request_dir));
+    assert_eq!(
+        normalize(&sse2),
+        normalize(&resp2),
+        "the next request's SSE differs from the recording"
+    );
+    wait_stdin(&stdin_log, Duration::from_secs(8), |cmds| {
+        cmds.iter().filter(|c| c.kind == "PFREE").count() >= 2
+    });
+    let blocks = stdin_blocks(&stdin_log);
+    assert_eq!(blocks.len(), 2, "two requests so far");
+    let kinds: Vec<&str> = blocks[1].iter().map(|c| c.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["PROMPT", "PMATCH", "BGEN", "BSTOP", "PFREE"],
+        "the next request's stdin commands"
+    );
+    println!("cancel while decoding: BSTOP, cancelled BDONE, cut SSE; next request identical");
+}
+
+/// E5 STEP 1: a cancel exactly when prefill turns into decode — the thread
+/// cancels the moment the driver's last engine line is the request's BADM (or
+/// anything past it). Every interleaving is valid: the BADM flips the run to
+/// decoding under the run lock, so the cancel writes BSTOP; a STOP that won
+/// the lock race is ignored by the engine (its BADM is already out) and the
+/// run finishes; a cancel that lands after the run ended is a no-op. What
+/// must never happen: the run ending in an error, the next request breaking.
+#[test]
+#[ignore]
+fn cancel_at_prefill_decode_boundary() {
+    set_tokenizer_env();
+    let oracle = oracle_dir();
+    let stdin_log = workspace("scratch/e4/replay-stdin-race.log");
+    let _ = fs::remove_file(&stdin_log);
+    let cmd: Vec<String> = vec![
+        "python3".to_string(),
+        workspace("tools/replay_engine.py").display().to_string(),
+        "--oracle".to_string(),
+        oracle.display().to_string(),
+        // A short prefill and a drip: the BADM stays the driver's last line
+        // long enough for the cancel thread to see the boundary.
+        "--prefill-ms".to_string(),
+        "300".to_string(),
+        "--drip-ms".to_string(),
+        "10".to_string(),
+        "--stdin-log".to_string(),
+        stdin_log.display().to_string(),
+    ];
+    let mut driver =
+        Driver::spawn(&cmd).unwrap_or_else(|e| panic!("cannot spawn the replay engine: {e}"));
+    let pairs = load_pairs(&oracle);
+    assert!(pairs.len() >= 2, "need two complete pairs");
+    let (p1, p2) = (&pairs[0], &pairs[1]);
+    let req1 = load_request(&oracle, p1);
+    let req2 = load_request(&oracle, p2);
+
+    let token = Arc::new(CancelToken::new());
+    let d2 = driver.clone();
+    let token2 = Arc::clone(&token);
+    let canceler = std::thread::spawn(move || {
+        // Wait for the event: the driver has read the request's BADM — the
+        // exact moment prefill turns into decode — or anything past it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let at_boundary = d2
+                .last_engine_line()
+                .map(|l| l == "BADM 0 2" || l.starts_with("BT ") || l.starts_with("BDONE "))
+                .unwrap_or(false);
+            if at_boundary || std::time::Instant::now() > deadline {
+                // The run may already be over by now: cancel_run is then a
+                // no-op, and that is a valid outcome too.
+                d2.cancel_run(&token2);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+
+    let mut out: Vec<u8> = Vec::new();
+    let ran = driver
+        .chat_stream_token(&req1, token, &mut |piece| {
+            out.extend_from_slice(piece);
+            true
+        })
+        .expect("the run ends on every interleaving");
+    canceler.join().expect("cancel thread");
+    assert!(ran, "the run happened");
+    // Every outcome ends with a BDONE (a STOP written at the boundary is
+    // ignored by the engine — its BADM is already out — so the run finishes;
+    // a BSTOP gets a cancelled BDONE; a missed cancel lets the run finish).
+    assert!(
+        out.ends_with(b"data: [DONE]\n\n"),
+        "the SSE must end with data: [DONE] on every interleaving"
+    );
+    let last = driver
+        .last_engine_line()
+        .expect("an engine line was read");
+    assert!(
+        last.starts_with("BDONE "),
+        "the run must end with a BDONE: {last}"
+    );
+
+    // The first request's stdin: it ends with PFREE, and the stop lines
+    // between the BGEN and the PFREE are the valid outcomes: a BSTOP that
+    // won the phase lock (the run finishes cancelled: BSTOP from the cancel,
+    // BSTOP from the close); a STOP that won it (the engine ignores it — its
+    // BADM is already out — so the run finishes: STOP, then the close's
+    // BSTOP); or a cancel that landed after the run ended (only the close's
+    // BSTOP). What must never happen: two STOPs, or a stop line after the
+    // PFREE.
+    wait_stdin(&stdin_log, Duration::from_secs(8), |cmds| {
+        cmds.iter().filter(|c| c.kind == "PFREE").count() >= 1
+    });
+    let blocks = stdin_blocks(&stdin_log);
+    assert_eq!(blocks.len(), 1, "one request so far");
+    let b1: Vec<&str> = blocks[0].iter().map(|c| c.kind.as_str()).collect();
+    assert_eq!(b1.first().copied(), Some("PROMPT"), "block starts with PROMPT: {b1:?}");
+    assert_eq!(b1.last().copied(), Some("PFREE"), "block ends with PFREE: {b1:?}");
+    let mid = &b1[1..b1.len() - 1];
+    let n_stop = mid.iter().filter(|k| **k == "STOP").count();
+    let n_bstop = mid.iter().filter(|k| **k == "BSTOP").count();
+    assert!(n_stop <= 1, "at most one STOP per run: {b1:?}");
+    assert!(n_bstop <= 2, "at most two BSTOPs (the cancel's and the close's): {b1:?}");
+    for k in mid {
+        assert!(
+            matches!(*k, "PMATCH" | "BGEN" | "STOP" | "BSTOP"),
+            "unexpected command in the cancelled block: {b1:?}"
+        );
+    }
+
+    // The next request is served in full, byte-identical to the recording:
+    // the boundary cancel never broke it.
+    let sse2 = driver.chat(&req2).expect("the next request works");
+    let resp2 = fs::read(oracle.join("http").join(&p2.request_dir).join("resp.raw"))
+        .unwrap_or_else(|e| panic!("{}: {e}", p2.request_dir));
+    assert_eq!(
+        normalize(&sse2),
+        normalize(&resp2),
+        "the next request's SSE differs from the recording"
+    );
+    wait_stdin(&stdin_log, Duration::from_secs(8), |cmds| {
+        cmds.iter().filter(|c| c.kind == "PFREE").count() >= 2
+    });
+    let blocks = stdin_blocks(&stdin_log);
+    assert_eq!(blocks.len(), 2, "two requests so far");
+    let kinds: Vec<&str> = blocks[1].iter().map(|c| c.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["PROMPT", "PMATCH", "BGEN", "BSTOP", "PFREE"],
+        "the next request's stdin commands"
+    );
+    println!("boundary cancel: {b1:?}; next request identical");
 }

@@ -10,11 +10,12 @@
 //!
 //! E4c-2b: each request carries a [`CancelToken`] shared by its response
 //! body and the driver. When the body drops — the client is gone — the token
-//! cancels its own run at once ([`Driver::cancel_run`]: BSTOP only while
-//! that run is the driver's active one), so a disconnect during prefill or
-//! while the job waits in the queue is acted on without waiting for the
-//! next SSE piece. A job whose token was cancelled before it starts is
-//! skipped: nothing is written to the engine. When the engine closes its
+//! cancels its own run at once ([`Driver::cancel_run`]: STOP while that run
+//! is still in prefill, BSTOP once it is decoding — and only while it is the
+//! driver's active one), so a disconnect during prefill or while the job
+//! waits in the queue is acted on without waiting for the next SSE piece. A
+//! job whose token was cancelled before it starts is skipped: nothing is
+//! written to the engine. When the engine closes its
 //! stdout, the driver ends every body, prints the engine's last stderr
 //! lines, and the server exits with code 3 once the connections in flight
 //! have finished.
