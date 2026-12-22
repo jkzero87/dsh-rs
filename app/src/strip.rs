@@ -125,19 +125,21 @@ impl ChatView {
         status_text
     }
 
-    /// Status strip task STEP 2/3: the TIME cell's time-estimate text. While
-    /// the turn waits for approval the text freezes: the wait is not work,
-    /// so the estimate must not drift while nobody answers — the last text
-    /// computed before the wait is the estimate until the turn runs again.
-    /// `None` when the rule says show nothing.
-    fn eta_text(&mut self) -> Option<String> {
-        let waiting = self
-            .active_chat()
-            .is_some_and(|chat| chat.state.waiting_for_approval());
+    /// Status strip task STEP 2/3, correction 1b: the time-estimate text of
+    /// ONE session. While that session's turn waits for approval the text
+    /// freezes: the wait is not work, so the estimate must not drift while
+    /// nobody answers — the last text computed before the wait is the
+    /// estimate until the turn runs again. The freeze lives per session
+    /// (`SessionChat::eta_frozen`), so the strip reads the active session's
+    /// text and every running sidebar row reads its own. `None` when the
+    /// rule says show nothing or the session is unknown.
+    pub(crate) fn session_eta_text(&mut self, session_id: &str) -> Option<String> {
+        let chat = self.sessions.get_mut(session_id)?;
+        let waiting = chat.state.waiting_for_approval();
         // The estimate's inputs, read before the borrow ends so the freeze
         // can be written: the turn's elapsed minutes, the STEP 1 progress,
         // whether a task list exists and the running prompt's length.
-        let inputs = self.active_chat().map(|chat| {
+        let (elapsed_min, progress, has_task_list, prompt_chars) = {
             let elapsed_min = chat
                 .started
                 .map(|started| started.elapsed().as_secs_f64() / 60.0)
@@ -160,10 +162,9 @@ impl ChatView {
                 count.is_some(),
                 prompt_chars,
             )
-        })?;
-        let (elapsed_min, progress, has_task_list, prompt_chars) = inputs;
+        };
         if waiting {
-            return self.eta_frozen.clone();
+            return chat.eta_frozen.clone();
         }
         let text = eta::estimate_text(
             &self.task_minutes,
@@ -173,7 +174,7 @@ impl ChatView {
             prompt_chars,
         );
         if text.is_some() {
-            self.eta_frozen = text.clone();
+            chat.eta_frozen = text.clone();
         }
         text
     }
@@ -282,7 +283,11 @@ impl ChatView {
             .unwrap_or((
                 false, false, false, 0, 0, None, None, None, None, 0, 0, 0, None,
             ));
-        let eta = self.eta_text();
+        // Correction 1b: the strip's estimate is the active session's own.
+        let eta = self
+            .active
+            .clone()
+            .and_then(|id| self.session_eta_text(&id));
         // The TIME cell's elapsed label while the turn runs, and the idle
         // figures from the session's row: the worked time and the finish
         // clock. The row may not exist yet (a brand-new session); those

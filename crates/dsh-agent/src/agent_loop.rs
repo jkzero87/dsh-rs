@@ -187,6 +187,9 @@ pub enum DecidedBy {
     Judge(String),
     /// A user at a terminal answered the approval prompt.
     User,
+    /// A turn grant covered the ask ("Allow for this task"): the user's
+    /// grant from earlier in the same turn answered it, without asking.
+    TurnGrant,
     /// No answerer could ask (no terminal): the ask failed closed.
     NoTerminal,
 }
@@ -197,6 +200,7 @@ impl DecidedBy {
         match self {
             DecidedBy::Judge(_) => "judge",
             DecidedBy::User => "user",
+            DecidedBy::TurnGrant => "turn-grant",
             DecidedBy::NoTerminal => "no-terminal",
         }
     }

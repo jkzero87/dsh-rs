@@ -777,6 +777,281 @@ async fn approval_card_with_200_line_target_keeps_the_layout(cx: &mut TestAppCon
     );
 }
 
+/// The turn grant ("Allow for this task"), card layout: a card whose
+/// `canGrantTurn` is true shows the third button between the other two —
+/// the probe wrapper around it — and the muted line under the buttons.
+#[gpui_kit::test]
+async fn the_grant_card_shows_the_third_button_and_the_note_under_them(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.active_state_mut().unwrap().apply(super::state::AppMsg::ApprovalRequest {
+                id: 7,
+                params: serde_json::json!({
+                    "sessionId": "s1",
+                    "toolName": "bash",
+                    "target": "ls $GRANT_VAR",
+                    "mode": "danger-full-access",
+                    "justification": "grant card layout test",
+                    "rule": "defer.escalation-target-unknown",
+                    "canGrantTurn": true,
+                }),
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+
+    let bounds = capture.borrow();
+    let grant_button = bounds
+        .get("approval-grant-button")
+        .cloned()
+        .expect("the grant card has no grant button");
+    assert!(
+        grant_button.size.width > px(0.) && grant_button.size.height > px(0.),
+        "the grant button collapsed: {grant_button:?}"
+    );
+    let buttons = bounds
+        .get("approval-buttons")
+        .cloned()
+        .expect("the button row");
+    let note = bounds
+        .get("approval-grant-note")
+        .cloned()
+        .expect("the grant card has no note under the buttons");
+    assert!(
+        note.origin.y >= buttons.origin.y + buttons.size.height - px(1.),
+        "the note does not sit under the buttons: {note:?} vs {buttons:?}"
+    );
+    assert!(
+        note.size.height > px(0.),
+        "the note collapsed: {note:?}"
+    );
+}
+
+/// A card the rule does not cover keeps the card as it is: the two buttons
+/// and no grant button, no note.
+#[gpui_kit::test]
+async fn a_plain_card_keeps_two_buttons_and_no_grant_note(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.active_state_mut().unwrap().apply(super::state::AppMsg::ApprovalRequest {
+                id: 7,
+                params: serde_json::json!({
+                    "sessionId": "s1",
+                    "toolName": "write",
+                    "target": "/tmp/outside.txt",
+                    "mode": "danger-full-access",
+                    "justification": "plain card layout test",
+                    "rule": "defer.escalation-outside-home",
+                }),
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+
+    let bounds = capture.borrow();
+    assert!(
+        bounds.get("approval-buttons").is_some(),
+        "the plain card lost its button row: {:?}",
+        bounds.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        bounds.get("approval-grant-button").is_none(),
+        "a plain card shows the grant button"
+    );
+    assert!(
+        bounds.get("approval-grant-note").is_none(),
+        "a plain card shows the grant note"
+    );
+}
+
+/// The turn grant's amber line (piece: allow for this task): answering a
+/// coverable card with `allowed-turn` arms it, and the line above the
+/// composer card counts the covered calls — each an `approval/decided` with
+/// decidedBy `turn-grant`. Revoke drops the line at once, and so does the
+/// turn ending; the composer card's position proves the line is there and
+/// gone (probes persist across frames, positions do not).
+#[gpui_kit::test]
+async fn the_grant_line_counts_commands_and_dies_with_revoke_or_turn_end(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // One message, so the session is not empty and the bottom stack
+            // (where the amber line lives) draws.
+            view.active_state_mut().unwrap().apply(super::state::AppMsg::Event(
+                serde_json::json!({
+                    "type": "user/message",
+                    "seq": 1,
+                    "time": "2026-12-22T00:00:00Z",
+                    "data": { "turn": 1, "step": 1, "source": { "kind": "user" },
+                              "content": [ { "type": "text", "text": "hi" } ] }
+                }),
+            ));
+            view
+        })
+    })
+    .await;
+
+    let redraw = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    let conversation_h = |cx: &mut TestAppContext| {
+        cx.update(|app| {
+            view.update(app, |v, _| {
+                v.bounds_probe
+                    .borrow()
+                    .get("conversation")
+                    .map(|b| b.size.height)
+            })
+        })
+        .expect("the conversation probe")
+    };
+    let grant_text = |cx: &mut TestAppContext| {
+        cx.update(|app| {
+            view.update(app, |v, _| {
+                v.text_probe
+                    .borrow()
+                    .get("grant-line-text")
+                    .cloned()
+            })
+        })
+        .expect("the text probe")
+    };
+
+    // A coverable card, with the click guard's 500 ms already behind it.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let st = v.active_state_mut().expect("the active session");
+            st.apply(super::state::AppMsg::ApprovalRequest {
+                id: 7,
+                params: serde_json::json!({
+                    "sessionId": "s1",
+                    "toolName": "bash",
+                    "target": "ls $GRANT_VAR",
+                    "mode": "danger-full-access",
+                    "justification": "grant line test",
+                    "rule": "defer.escalation-target-unknown",
+                    "canGrantTurn": true,
+                }),
+            });
+            let idx = st.items.len() - 1;
+            v.active_chat_mut()
+                .expect("the active session")
+                .approval_shown_at
+                .insert(idx, Instant::now() - Duration::from_secs(1));
+        })
+    });
+
+    redraw(cx);
+    let conv_before = conversation_h(cx);
+    assert!(
+        capture.borrow().get("grant-line").is_none(),
+        "the line shows before the grant is armed"
+    );
+
+    // "Allow for this task": the grant arms, the line shows. The bottom
+    // stack is pinned to the column's bottom, so the line eats the
+    // conversation's height instead of moving the composer card.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let idx = v.active_chat().expect("the active session").state.items.len() - 1;
+            v.answer_approval(idx, super::ApprovalChoice::Turn, window, cx);
+        })
+    })
+    .unwrap();
+    redraw(cx);
+    assert!(
+        capture.borrow().get("grant-line").is_some(),
+        "answering allowed-turn did not arm the line"
+    );
+    assert_eq!(
+        grant_text(cx),
+        "Full access for this task · 0 commands",
+        "the armed line does not count zero commands"
+    );
+    let conv_with_line = conversation_h(cx);
+    assert!(
+        conv_with_line + px(20.) < conv_before,
+        "the armed line did not take height from the conversation: {conv_before} -> {conv_with_line}"
+    );
+
+    // Two covered calls and one user decision: only the covered ones count.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let st = v.active_state_mut().expect("the active session");
+            for (id, decided_by) in [(1, "turn-grant"), (2, "turn-grant"), (3, "user")] {
+                st.apply(super::state::AppMsg::Event(serde_json::json!({
+                    "type": "approval/decided",
+                    "seq": 1,
+                    "time": "2026-12-22T00:00:00Z",
+                    "data": { "id": id, "toolName": "bash",
+                              "callId": format!("call-{id}"),
+                              "outcome": "allowed-once",
+                              "decidedBy": decided_by }
+                })));
+            }
+        })
+    });
+    redraw(cx);
+    assert_eq!(
+        grant_text(cx),
+        "Full access for this task · 2 commands",
+        "the line does not count the covered calls"
+    );
+
+    // Revoke: the line goes at once, the conversation's height returns.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.revoke_grant(cx);
+        })
+    });
+    redraw(cx);
+    let conv_after_revoke = conversation_h(cx);
+    assert!(
+        (conv_after_revoke - conv_before).abs() <= px(1.),
+        "Revoke did not drop the line: {conv_before} -> {conv_with_line} -> {conv_after_revoke}"
+    );
+
+    // Re-arm and end the turn: the line goes with it.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let st = v.active_state_mut().expect("the active session");
+            st.turn_grant_active = true;
+            st.turn_grant_commands = 5;
+            st.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/end",
+                "seq": 1,
+                "time": "2026-12-22T00:00:00Z",
+                "data": { "turn": 1, "reason": { "kind": "completed" } }
+            })));
+        })
+    });
+    redraw(cx);
+    let conv_after_turn_end = conversation_h(cx);
+    assert!(
+        (conv_after_turn_end - conv_before).abs() <= px(1.),
+        "turn/end did not drop the line: {conv_before} -> {conv_after_turn_end}"
+    );
+}
+
 /// Whole path (piece 10 step 3): a real `Client` against a fake server
 /// whose only job is to answer `initialize`, driven through the production
 /// event pump. After the response arrives the view must be `initialized`
@@ -990,7 +1265,9 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
 /// `session/events`, `session/resume`, `session/compact` (a "done" outcome
 /// with token figures) and `session/prompt`, and after every prompt or
 /// compact sends a `session.status` idle notification for that session — the
-/// turn end that refreshes the sidebar list. With `resume_error`,
+/// turn end that refreshes the sidebar list. Every prompt also sends the
+/// turn's first `step/start` event right after its receipt (correction 1a):
+/// that is what refreshes the list while a turn runs. With `resume_error`,
 /// `session/resume` answers with that error instead of OK. With
 /// `idle_after_prompt` false, a prompt answers OK but sends no idle: the
 /// turn stays open, so a test can watch the session while it runs.
@@ -1035,7 +1312,9 @@ while read -r line; do
         if [ -n "$items" ]; then items="$items,"; fi
         items="$items{\"sessionId\":\"$sid\",\"title\":\"Session\",\"cwd\":\"/tmp/dsh-layout-test\",\"updatedAt\":0}"
       done
-      resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"items\":[$items]}}"; printf '%s\n' "$resp"
+      # Correction 1b: the sample rides the list answer, so a running row
+      # can read its own time left.
+      resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"items\":[$items],\"taskMinutes\":[12,15,20,25,30,35,40,45]}}"; printf '%s\n' "$resp"
       ;;
     *session/resume*)
       __RESUME__
@@ -1048,6 +1327,10 @@ while read -r line; do
     *session/prompt*)
       resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"; printf '%s\n' "$resp"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      # Correction 1a: the turn's first step/start goes out right after the
+      # receipt, like the real engine — it is what refreshes the sidebar
+      # list while the turn runs.
+      resp="{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"$sid\",\"event\":{\"type\":\"step/start\",\"seq\":1,\"time\":0,\"data\":{\"turn\":1,\"step\":1}}}}"; printf '%s\n' "$resp"
       __PROMPT_IDLE__
       ;;
     *)
@@ -1479,7 +1762,8 @@ async fn a_new_session_appears_once_in_the_list_after_its_first_message(cx: &mut
     })
     .unwrap();
     // The prompt's turn end sends a session.status idle notification, which
-    // refreshes the list: the server has now seen the session and lists it.
+    // refreshes the list (the first `step/start` refreshes it while the turn
+    // runs): the server has now seen the session and lists it.
     pump_view_until(cx, &view, "the refreshed list", |v| {
         v.rows.iter().any(|r| r.id == c_id)
     });
@@ -1498,10 +1782,11 @@ async fn a_new_session_appears_once_in_the_list_after_its_first_message(cx: &mut
 }
 
 /// Status strip task STEP 4: a running new session is a running row before
-/// its turn ends. The list refreshes at the start of every turn too, so the
-/// row appears while the turn runs — exactly once — with its live step count
-/// and time. The fake server keeps the turn open: the prompt answers OK but
-/// sends no idle, so no turn-end refresh can be what brings the row.
+/// its turn ends. The list refreshes at the first `step/start` of every turn
+/// too (correction 1a), so the row appears while the turn runs — exactly
+/// once — with its live step count and time. The fake server keeps the turn
+/// open: the prompt answers OK but sends no idle, so no turn-end refresh can
+/// be what brings the row.
 #[gpui_kit::test]
 async fn a_running_new_session_is_a_running_row_before_its_turn_ends(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
@@ -1647,6 +1932,16 @@ async fn a_running_new_session_is_a_running_row_before_its_turn_ends(cx: &mut Te
     assert!(
         elapsed.is_some(),
         "the running row has no live time before its turn ends"
+    );
+
+    // Correction 1b: the row's time left is computed for the row's own
+    // session — the per-session eta_frozen, not one field for the view.
+    let eta = cx.update(|app| {
+        view.update(app, |v, _| v.session_eta_text(&c_id))
+    });
+    assert!(
+        eta.as_deref().is_some_and(|t| t.ends_with("left")),
+        "the running row's own session has no time left: {eta:?}"
     );
 
     leak_client(cx, &view);

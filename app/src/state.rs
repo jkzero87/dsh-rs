@@ -50,6 +50,30 @@ pub enum ApprovalStatus {
     Cancelled,
 }
 
+/// How the user answered a pending approval card — the wire outcome each
+/// button sends. The turn grant ("Allow for this task") only appears on a
+/// card whose `canGrantTurn` is true; answering it sends `allowed-turn`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ApprovalChoice {
+    /// "Allow once" — `allowed-once`.
+    Once,
+    /// "Allow for this task" — `allowed-turn`.
+    Turn,
+    /// "Deny" — `rejected`.
+    Deny,
+}
+
+impl ApprovalChoice {
+    /// The wire outcome string.
+    pub fn outcome(self) -> &'static str {
+        match self {
+            ApprovalChoice::Once => "allowed-once",
+            ApprovalChoice::Turn => "allowed-turn",
+            ApprovalChoice::Deny => "rejected",
+        }
+    }
+}
+
 /// Footer status. The wire `session.status` only carries `running` and
 /// `idle`; `Compacting` is derived from the `compaction/start` and
 /// `compaction/end` events, which bracket a compaction inside a running turn.
@@ -196,6 +220,10 @@ pub struct ApprovalInfo {
     pub rule: String,
     /// The session folder the call runs in.
     pub folder: String,
+    /// The turn grant ("Allow for this task"): true only when the request's
+    /// `canGrantTurn` said the rule may cover this ask. The card then shows
+    /// the third button and the muted line under the buttons.
+    pub can_grant_turn: bool,
     pub status: ApprovalStatus,
 }
 
@@ -464,6 +492,17 @@ pub struct ChatState {
     /// the same events.
     pub running_jobs: u64,
 
+    /// The turn grant ("Allow for this task"): active once the user answered
+    /// `allowed-turn` to a card the rule may cover. The engine drops the
+    /// grant when the turn ends, is stopped or fails; `turn/end` drops it
+    /// here the same way, and Revoke drops it at once. The amber line above
+    /// the composer shows while it holds.
+    pub turn_grant_active: bool,
+    /// Commands run under the grant: one per `approval/decided` with
+    /// decidedBy `turn-grant` — the covered calls the loop logs. The amber
+    /// line's "N commands".
+    pub turn_grant_commands: u64,
+
     /// Piece 10 step 7: the status bar's data. Filled in `apply_event` (and
     /// `apply_delta` for the tok/s mark), so a session opened from the
     /// sidebar — whose log folds through the same events — shows them too.
@@ -516,6 +555,8 @@ impl ChatState {
             todos: None,
             todos_stale: false,
             running_jobs: 0,
+            turn_grant_active: false,
+            turn_grant_commands: 0,
             context_tokens: None,
             cache_percent: None,
             tokens_read: 0,
@@ -784,6 +825,10 @@ impl ChatState {
                 // The turn is over: anything still waiting for an answer
                 // (interrupt, end, error) ends as cancelled (piece 10).
                 self.cancel_pending_approvals(ch);
+                // The turn grant dies with the turn — the engine drops it
+                // the same way — so the amber line goes away with it.
+                self.turn_grant_active = false;
+                self.turn_grant_commands = 0;
                 let kind = data
                     .get("reason")
                     .and_then(|r| r.get("kind"))
@@ -1115,10 +1160,23 @@ impl ChatState {
                     }
                 }
             }
-            // Everything else (request headers, step/end, approval/* session
-            // events) has no row in this step's UI: the approval card comes
-            // from the `approval/request` JSON-RPC request itself, not from
-            // the `approval/asked` event.
+            // The turn grant ("Allow for this task"): every covered call is
+            // logged as an `approval/decided` with decidedBy `turn-grant` —
+            // the amber line above the composer counts them. A session
+            // folded from a log counts the same events; its `turn/end`
+            // (which every closed turn carries) drops the count again.
+            "approval/decided"
+                if data
+                    .get("decidedBy")
+                    .and_then(Value::as_str)
+                    == Some("turn-grant") =>
+            {
+                self.turn_grant_commands += 1;
+            }
+            // Everything else (request headers, step/end, the other
+            // approval/* session events) has no row in this step's UI: the
+            // approval card comes from the `approval/request` JSON-RPC
+            // request itself, not from the `approval/asked` event.
             _ => {}
         }
     }
@@ -1293,6 +1351,13 @@ impl ChatState {
                 justification: str_field("justification"),
                 rule: str_field("rule"),
                 folder,
+                // The turn grant (piece: allow for this task): the card may
+                // offer "Allow for this task" only when the rule says the
+                // ask may be covered. An old server sends no such field.
+                can_grant_turn: params
+                    .get("canGrantTurn")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 status: ApprovalStatus::Pending,
             }),
             changes: None,
@@ -2717,6 +2782,71 @@ mod tests {
         assert!(st.answer_approval(7, false));
         assert_eq!(approval_of(&st, 0).status, ApprovalStatus::Denied);
         assert!(!st.waiting_for_approval());
+    }
+
+    /// The turn grant ("Allow for this task"): the card may offer the third
+    /// button only when the request carries `canGrantTurn: true`. An old
+    /// server sends no such field, and a card without it keeps two buttons.
+    #[test]
+    fn the_card_offers_the_turn_grant_only_when_the_request_says_so() {
+        let mut st = ChatState::new("");
+        st.apply(approval_request(7));
+        assert!(
+            !approval_of(&st, 0).can_grant_turn,
+            "a request without the field gets no grant button"
+        );
+        let mut st = ChatState::new("");
+        st.apply(AppMsg::ApprovalRequest {
+            id: 7,
+            params: json!({
+                "sessionId": "s1",
+                "toolName": "bash",
+                "callId": "call-1",
+                "reason": "escalate sandbox to danger-full-access: the target is an unresolved variable",
+                "target": "ls $GRANT_VAR",
+                "mode": "danger-full-access",
+                "justification": "the test needs the listing",
+                "rule": "defer.escalation-target-unknown",
+                "cwd": "/home/jk/work",
+                "canGrantTurn": true,
+            }),
+        });
+        assert!(
+            approval_of(&st, 0).can_grant_turn,
+            "a request with canGrantTurn gets the grant button"
+        );
+    }
+
+    /// The turn grant's counter: one `approval/decided` with decidedBy
+    /// `turn-grant` per covered call; the user's own decisions — the answer
+    /// that created the grant, a rejection — do not count. `turn/end` drops
+    /// the grant and the count with it, the way the engine drops the grant.
+    #[test]
+    fn the_turn_grant_counter_follows_covered_calls_and_dies_with_the_turn() {
+        let mut st = ChatState::new("");
+        st.turn_grant_active = true;
+        st.turn_grant_commands = 0;
+        st.apply(AppMsg::Event(env(
+            "approval/decided",
+            json!({ "id": 1, "toolName": "bash", "callId": "call-1", "outcome": "allowed-once", "decidedBy": "turn-grant" }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "approval/decided",
+            json!({ "id": 2, "toolName": "bash", "callId": "call-2", "outcome": "allowed-once", "decidedBy": "turn-grant" }),
+        )));
+        // The creating answer and any other decision are the user's: no count.
+        st.apply(AppMsg::Event(env(
+            "approval/decided",
+            json!({ "id": 0, "toolName": "bash", "callId": "call-0", "outcome": "allowed-once", "decidedBy": "user" }),
+        )));
+        assert_eq!(st.turn_grant_commands, 2, "only covered calls count");
+        // The turn ends: the engine drops the grant, and the line goes too.
+        st.apply(AppMsg::Event(env(
+            "turn/end",
+            json!({ "turn": 1, "reason": { "kind": "completed" } }),
+        )));
+        assert!(!st.turn_grant_active, "turn/end drops the grant");
+        assert_eq!(st.turn_grant_commands, 0, "turn/end drops the count");
     }
 
     #[test]

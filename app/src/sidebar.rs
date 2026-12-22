@@ -2,7 +2,7 @@ use super::*;
 
 impl ChatView {
 
-    pub(crate) fn sidebar_block(&self, window: &Window, cx: &mut Context<Self>, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, sidebar_width: f32) -> Option<AnyElement> {
+    pub(crate) fn sidebar_block(&mut self, window: &Window, cx: &mut Context<Self>, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, sidebar_width: f32) -> Option<AnyElement> {
         // The sidebar (design task step 4, sidebar task step 2): a column
         // with the new-session button and the session rows, grouped under hud
         // labels by the local date of the last update. The rows container
@@ -11,7 +11,9 @@ impl ChatView {
         // 2 minutes or more of worked time, running or waiting) shows the
         // engine's label under a status mark, over a muted folder · worked ·
         // ±lines line with the clock time at the right edge; a running row
-        // adds "RUNNING n/m · elapsed" and the current task item; everything
+        // adds "RUNNING n/m · elapsed · time left" (correction 1b: the time
+        // left is that row's own session's estimate) and the current task
+        // item; everything
         // else is a quick chat — one muted line with the label and the clock
         // time. Hovering any row shows a tooltip with the full label, path,
         // turns and files changed; the active row keeps its teal background
@@ -28,6 +30,22 @@ impl ChatView {
             let today = local_day_number(now_ms, tz_offset);
             let mut rows: Vec<AnyElement> = Vec::new();
             let mut last_group: Option<SidebarGroup> = None;
+            // Correction 1b: the time-left estimate of every running row,
+            // computed before the row loop — the loop borrows `self.rows`
+            // and the estimate needs `&mut self` (it writes the session's
+            // freeze). The strip reads the active session's; the freeze
+            // lives per session now.
+            let mut etas: HashMap<String, Option<String>> = HashMap::new();
+            let running_ids: Vec<String> = self
+                .rows
+                .iter()
+                .filter(|row| row.running)
+                .map(|row| row.id.clone())
+                .collect();
+            for id in running_ids {
+                let eta = self.session_eta_text(&id);
+                etas.insert(id, eta);
+            }
             for row in self.rows.iter() {
                 let group = sidebar_group(local_day_number(row.updated, tz_offset), today);
                 if last_group != Some(group) {
@@ -60,11 +78,20 @@ impl ChatView {
                                 .map(|c| format!("{} {}/{}", c.word, c.current, c.total)),
                             current: count.and_then(|c| c.current_content),
                             elapsed,
+                            // Correction 1b: filled below, from the row's
+                            // own session.
+                            eta: None,
                         }
                     })
                 } else {
                     None
                 };
+                // Correction 1b: the row's own time-left estimate, read from
+                // the table computed above.
+                let mut live = live;
+                if let Some(l) = live.as_mut() {
+                    l.eta = etas.get(&row.id).cloned().flatten();
+                }
                 let weak_row = weak.clone();
                 let session_id = row.id.clone();
                 // Piece 10 step 5: the skin's row states — active
@@ -319,13 +346,17 @@ impl ChatView {
 }
 
 /// The live data a running sidebar row reads (sidebar task step 2): the task
-/// list's step count, current item, and the turn's elapsed time.
+/// list's step count, current item, the turn's elapsed time and, correction
+/// 1b, the row's own time-left estimate.
 struct RunningLive {
     /// "STEP 3/4" / "TASK 2/4" / "DONE 4/4" from [`step_count`], or `None`
     /// with no task list.
     step_text: Option<String>,
     current: Option<String>,
     elapsed: Option<String>,
+    /// Correction 1b: the session's own estimate text ("20–40m left"), or
+    /// `None` when the rule says show nothing.
+    eta: Option<String>,
 }
 
 /// The hover tooltip of a sidebar row (sidebar task step 2): the full label,
@@ -576,10 +607,11 @@ fn task_row_children(row: &SessionRow, clock: &str, folder: &str) -> Vec<AnyElem
 /// column with the title, the status line and the current task item. The
 /// title carries the same pale pink 700 styling as every task title; a
 /// label's short prefix leads the status line lower-cased. The status line
-/// reads "RUNNING {step_text} · {elapsed}" (cyan) — the step text is the
-/// count of the live task list ("STEP 3/4", or "TASK 3/4" when the list
-/// carries no numbered steps), the elapsed time the turn's clock — while
-/// the turn runs. A row waiting for approval reads "WAITING FOR YOU"
+/// reads "RUNNING {step_text} · {elapsed} · {eta}" (cyan) — the step text
+/// is the count of the live task list ("STEP 3/4", or "TASK 3/4" when the
+/// list carries no numbered steps), the elapsed time the turn's clock, and
+/// the time left ("20–40m left") the row's own session's estimate (correction
+/// 1b) — while the turn runs. A row waiting for approval reads "WAITING FOR YOU"
 /// (amber) instead: the turn is stopped on the approval, not running. Under
 /// it, the current task item (`data.current_content` from
 /// [`crate::step_count`]) in one muted line. All lines are 13 px; the clock
@@ -621,6 +653,10 @@ fn running_row_children(
             }
             if let Some(elapsed) = &live.elapsed {
                 text.push_str(&format!(" · {elapsed}"));
+            }
+            // Correction 1b: the row's own time left, the strip's text.
+            if let Some(eta) = &live.eta {
+                text.push_str(&format!(" · {eta}"));
             }
         }
         (text, theme::nn_cyan())

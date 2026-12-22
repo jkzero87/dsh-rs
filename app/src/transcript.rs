@@ -291,7 +291,7 @@ impl ChatView {
                         move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                             if let Some(view) = weak.upgrade() {
                                 view.update(cx, |view, cx| {
-                                    view.answer_approval(index, false, window, cx);
+                                    view.answer_approval(index, ApprovalChoice::Deny, window, cx);
                                 });
                             }
                         }
@@ -304,11 +304,94 @@ impl ChatView {
                         move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                             if let Some(view) = weak.upgrade() {
                                 view.update(cx, |view, cx| {
-                                    view.answer_approval(index, true, window, cx);
+                                    view.answer_approval(index, ApprovalChoice::Once, window, cx);
                                 });
                             }
                         }
                     });
+                // The turn grant ("Allow for this task"): the third button
+                // sits between Deny and Allow once, and only on a card whose
+                // `canGrantTurn` is true. It answers `allowed-turn`; the
+                // muted line under the buttons says what the grant covers.
+                let grant_button = if info.can_grant_turn {
+                    Some(
+                        // The wrapper carries the layout-test probe: the
+                        // grant button exists only on coverable cards.
+                        div()
+                            .on_prepaint({
+                                let probe = self.bounds_probe.clone();
+                                move |bounds, _, _| {
+                                    probe.borrow_mut().insert(
+                                        "approval-grant-button".into(),
+                                        bounds,
+                                    );
+                                }
+                            })
+                            .child(
+                                Button::new(format!("approval-allow-turn-{index}"))
+                                    .label("Allow for this task")
+                                    .secondary()
+                                    .on_click({
+                                        let weak = weak.clone();
+                                        move |_: &ClickEvent,
+                                              window: &mut Window,
+                                              cx: &mut App| {
+                                            if let Some(view) = weak.upgrade() {
+                                                view.update(cx, |view, cx| {
+                                                    view.answer_approval(
+                                                        index,
+                                                        ApprovalChoice::Turn,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }
+                                    }),
+                            ),
+                    )
+                } else {
+                    None
+                };
+                let buttons = div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .pt_1()
+                    // Layout test: the painted bounds of the button row.
+                    .on_prepaint({
+                        let probe = self.bounds_probe.clone();
+                        move |bounds, _, _| {
+                            probe
+                                .borrow_mut()
+                                .insert("approval-buttons".into(), bounds);
+                        }
+                    })
+                    .child(deny_button);
+                let buttons = match grant_button {
+                    Some(grant_button) => buttons.child(grant_button),
+                    None => buttons,
+                };
+                let buttons = buttons.child(allow_button);
+                let grant_note = if info.can_grant_turn {
+                    Some(
+                        div()
+                            .on_prepaint({
+                                let probe = self.bounds_probe.clone();
+                                move |bounds, _, _| {
+                                    probe.borrow_mut().insert(
+                                        "approval-grant-note".into(),
+                                        bounds,
+                                    );
+                                }
+                            })
+                            .text_sm()
+                            .text_color(tokens.colors.muted_foreground)
+                            .child("Commands run outside the sandbox until this turn ends."),
+                    )
+                } else {
+                    None
+                };
                 div()
                     .w_full()
                     .px_4()
@@ -422,15 +505,11 @@ impl ChatView {
                                         defer_sentence(&info.rule).unwrap_or(&info.rule)
                                     )),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_2()
-                                    .pt_1()
-                                    .child(deny_button)
-                                    .child(allow_button)
-                            )
+                            .child(buttons)
+                            // The muted line under the buttons, on a grant
+                            // card only: it says what "Allow for this task"
+                            // lets run, and for how long.
+                            .when_some(grant_note, |this, note| this.child(note))
                             // Design task step 5: amber HUD corners in the
                             // top-left and bottom-right of the approval card.
                             .child(theme::hud_corners_color(theme::nn_amber())),

@@ -98,6 +98,9 @@ impl ChatView {
                         }
                         PendingRequest::List => self.on_list_response(result, cx),
                         PendingRequest::Interrupt => {}
+                        // The Revoke ack needs no handling: the window drops
+                        // its grant state when the button is clicked.
+                        PendingRequest::Revoke => {}
                         PendingRequest::Compact { session } => {
                             self.on_compact_response(&session, result, error, cx)
                         }
@@ -195,6 +198,32 @@ impl ChatView {
                             // on the wire (serve.rs `mark_idle`).
                             (ch, chat.started)
                         };
+                        // Correction 1a: the sidebar list refreshes at the
+                        // first `step/start` of every turn, once per turn.
+                        // By the first step the worker has the session's
+                        // user message in the log, so the list holds the
+                        // running session with its label while the turn is
+                        // still open. `turn/end` arms the next turn.
+                        match env
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                        {
+                            "step/start" => {
+                                if let Some(chat) = self.sessions.get_mut(&session_id) {
+                                    if !chat.turn_list_refreshed {
+                                        chat.turn_list_refreshed = true;
+                                        self.request_list();
+                                    }
+                                }
+                            }
+                            "turn/end" => {
+                                if let Some(chat) = self.sessions.get_mut(&session_id) {
+                                    chat.turn_list_refreshed = false;
+                                }
+                            }
+                            _ => {}
+                        }
                         self.sync(&session_id, ch, cx);
                         self.note_live_event(&session_id, env, started, cx);
                     }

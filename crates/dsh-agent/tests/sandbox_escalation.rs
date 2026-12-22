@@ -11,7 +11,7 @@
 use dsh_agent::agent_loop::{
     ApprovalOutcome, DecidedBy, Model, Stop, ToolOutcome, Tools, run_logged,
 };
-use dsh_agent::approval::{Approver, EscalationAsk};
+use dsh_agent::approval::{Approver, AskOutcome, EscalationAsk};
 use dsh_agent::conversation::Conversation;
 use dsh_agent::live::OpeningMessage;
 use dsh_agent::local_tools::LocalTools;
@@ -112,7 +112,7 @@ impl ScriptedApprover {
 }
 
 impl Approver for ScriptedApprover {
-    fn ask(&mut self, ask: &EscalationAsk) -> bool {
+    fn ask(&mut self, ask: &EscalationAsk) -> AskOutcome {
         self.state.borrow_mut().asked.push(CapturedAsk {
             tool_name: ask.tool_name.to_string(),
             target: ask.target.to_string(),
@@ -120,7 +120,10 @@ impl Approver for ScriptedApprover {
             justification: ask.justification.to_string(),
             rule: ask.rule.to_string(),
         });
-        self.state.borrow_mut().answers.pop_front().unwrap_or(false)
+        match self.state.borrow_mut().answers.pop_front() {
+            Some(true) => AskOutcome::Allowed,
+            _ => AskOutcome::Rejected,
+        }
     }
 }
 

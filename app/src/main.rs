@@ -56,8 +56,8 @@ use client::{next_batch, Client, ClientOpts, ServerMsg};
 use notify::NotifyEvent;
 use state::{
     defer_sentence, parse_turn_changes, step_count, todo_shown_status,
-    AppMsg, ApprovalStatus, ChatState, Changes, DeltaEffect, Item, ItemKind, Status,
-    TodoStatus,
+    AppMsg, ApprovalChoice, ApprovalStatus, ChatState, Changes, DeltaEffect, Item, ItemKind,
+    Status, TodoStatus,
 };
 use cli::{parse_args, resolve_server, send_test_notification};
 use clock::{clock_label, elapsed_label, local_day_number, local_utc_offset_secs, worked_label};
@@ -196,6 +196,20 @@ struct SessionChat {
     /// is collapsed by default and expands on a click; the state is kept per
     /// session, so folding one session does not fold another.
     todo_folded: bool,
+    /// Correction 1a: the sidebar list refreshes at the first `step/start`
+    /// of every turn, once per turn. By the first step the worker has the
+    /// session's user message in the log, so the running row is there while
+    /// the turn runs — the dispatch-time refresh answered before that. The
+    /// flag says the refresh already went out for the current turn;
+    /// `turn/end` clears it for the next one.
+    turn_list_refreshed: bool,
+    /// STEP 2/3 of the status strip task, correction 1b: the time-estimate
+    /// text the last frame computed while THIS session's turn ran. While the
+    /// turn waits for approval the text freezes: the wait is not work, so
+    /// the estimate must not drift while nobody answers. The field was one
+    /// field for the whole view; the sidebar's running rows read their own
+    /// session's estimate, so it lives per session.
+    eta_frozen: Option<String>,
 }
 
 impl SessionChat {
@@ -223,6 +237,11 @@ impl SessionChat {
             // Design task step 5: the task list starts collapsed; a click in
             // the composer card's first line expands it for this session.
             todo_folded: true,
+            // Correction 1a: the list refresh goes out at the first
+            // `step/start` of the turn; no turn has run yet.
+            turn_list_refreshed: false,
+            // Correction 1b: no estimate computed yet.
+            eta_frozen: None,
         }
     }
 }
@@ -267,6 +286,9 @@ enum PendingRequest {
     /// Interrupt acks need no handling: the server ends the turn with an
     /// `idle` status like any other end (piece 10 step 3).
     Interrupt,
+    /// The turn grant's Revoke: the window drops its grant state when the
+    /// button is clicked, so the ack needs no handling — like Interrupt.
+    Revoke,
     List,
     /// A `session/compact` (the `/compact` command): the response is one
     /// muted line in the transcript and updates the context figure.
@@ -288,11 +310,8 @@ struct ChatView {
     /// in minutes of every completed turn of 10 minutes or more in all
     /// sessions, oldest first, newest 60. The cwd filter does not touch it.
     task_minutes: Vec<f64>,
-    /// STEP 2/3 of the status strip task: the time-estimate text the last
-    /// frame computed while the turn ran. While the turn waits for approval
-    /// the text freezes: the wait is not work, so the estimate must not
-    /// drift while nobody answers.
-    eta_frozen: Option<String>,
+    // Correction 1b: `eta_frozen` moved to `SessionChat` — the estimate is
+    // per session, so the sidebar's running rows can read their own.
     /// Whether the sidebar is shown.
     sidebar: bool,
     /// In-flight client requests by their id, so responses route back to the
@@ -399,9 +418,7 @@ impl ChatView {
             // STEP 2 of the status strip task: empty until the first
             // `session/list` answers.
             task_minutes: Vec::new(),
-            // STEP 2/3: the frozen time-estimate text; empty until the first
-            // running frame computes one.
-            eta_frozen: None,
+            // Correction 1b: the frozen estimate moved to `SessionChat`.
             sidebar: true,
             pending_requests: HashMap::new(),
             client,
@@ -1066,6 +1083,74 @@ impl Render for ChatView {
 
         let queue_slot = self.queue_card(weak.clone(), probe.clone(), &tokens);
 
+        // The turn grant's amber line (piece: allow for this task): above
+        // the composer card while the session on screen has an active
+        // grant — "Full access for this task · N commands" with a small
+        // Revoke that drops the grant at once. `turn/end` and the engine's
+        // own drops clear the state, so the line goes away with the turn.
+        let grant_line = if self
+            .active_chat()
+            .is_some_and(|chat| chat.state.turn_grant_active)
+        {
+            let count = self
+                .active_chat()
+                .map(|chat| chat.state.turn_grant_commands)
+                .unwrap_or(0);
+            let text = format!(
+                "Full access for this task · {count} command{}",
+                if count == 1 { "" } else { "s" }
+            );
+            let weak_line = weak.clone();
+            let text_probe_line = self.text_probe.clone();
+            let text_for_probe = text.clone();
+            Some(
+                div()
+                    .w_full()
+                    .px_4()
+                    .pb_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe
+                                .borrow_mut()
+                                .insert("grant-line".into(), bounds);
+                        }
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::nn_amber())
+                            .on_prepaint({
+                                move |_, _, _| {
+                                    text_probe_line.borrow_mut().insert(
+                                        "grant-line-text".into(),
+                                        text_for_probe.clone(),
+                                    );
+                                }
+                            })
+                            .child(text),
+                    )
+                    .child(
+                        Button::new("grant-revoke")
+                            .label("Revoke")
+                            .secondary()
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                if let Some(view) = weak_line.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        view.revoke_grant(cx);
+                                    });
+                                }
+                            }),
+                    ),
+            )
+        } else {
+            None
+        };
+
         // Piece 10 step 6b: the empty session shows one centred block —
         // the question line and the composer card 20 px below it — at
         // most 640 px wide, with 16 px margins when the column is
@@ -1163,6 +1248,9 @@ impl Render for ChatView {
                         .pt_1()
                         .pb_2()
                         .child(queue_slot)
+                        // The turn grant's amber line sits above the
+                        // composer card while a grant is active.
+                        .when_some(grant_line, |this, line| this.child(line))
                         .child(composer_card)
                         .when_some(strip.take(), |this, strip| this.child(strip))
                         .into_any_element()

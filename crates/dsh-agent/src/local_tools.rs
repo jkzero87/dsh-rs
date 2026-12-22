@@ -50,7 +50,7 @@ use serde_json::Value;
 use crate::agent_loop::{
     ApprovalOutcome, ApprovalRecord, DecidedBy, INTERRUPTED_STARTED, ToolOutcome, Tools,
 };
-use crate::approval::Approver;
+use crate::approval::{Approver, AskOutcome};
 use crate::bash_output::{BashResult, Exit, Stream, render_bash};
 use crate::escalation;
 use crate::jobs::{JobExit, JobRegistry};
@@ -1511,57 +1511,79 @@ impl LocalTools {
                     call_id: &call.id,
                     arguments: args,
                 };
-                if self.approver.ask(&ask) {
-                    let approvals =
-                        vec![approval_record(
+                match self.approver.ask(&ask) {
+                    // The answerer allowed this call: `allowed-once` over the
+                    // wire, `y` at a terminal. An `allowed-turn` answer also
+                    // lands here — the wire approver created the session's
+                    // turn grant inside `ask` — and the record of the
+                    // creating answer is the user's decision, as dsh's is.
+                    AskOutcome::Allowed | AskOutcome::AllowedTurn => {
+                        let approvals = vec![approval_record(
                             &id,
                             call,
                             &reason,
                             ApprovalOutcome::AllowedOnce,
                             DecidedBy::User,
                         )];
-                    let (content, is_error) = self.run_validated(&plan, true, &call.id);
-                    (content, is_error, approvals)
-                } else if self.approver_reaches_user {
-                    // dsh's rejection text (escalation.ts): the call stays
-                    // denied; the model must stop and explain, not work
-                    // around it.
-                    let subject = if call.name == "bash" {
-                        "command"
-                    } else {
-                        "operation"
-                    };
-                    let text = format!(
-                        "Error: the user rejected escalating this {subject} to \"{mode}\"; it stays denied, so stop and explain instead of working around it"
-                    );
-                    (
-                        text,
-                        true,
-                        vec![approval_record(
+                        let (content, is_error) = self.run_validated(&plan, true, &call.id);
+                        (content, is_error, approvals)
+                    }
+                    // An active turn grant covered this ask: no wire request
+                    // went out, the call runs, and the pair is still logged —
+                    // decided by the grant, not by a new answer.
+                    AskOutcome::Covered => {
+                        let approvals = vec![approval_record(
                             &id,
                             call,
                             &reason,
-                            ApprovalOutcome::Rejected,
-                            DecidedBy::User,
-                        )],
-                    )
-                } else {
-                    // dsh's unavailable text (escalation.ts): without an
-                    // answerer the ask fails closed.
-                    let text = format!(
-                        "Error: sandbox escalation to \"{mode}\" requires approval, but no approval channel is available"
-                    );
-                    (
-                        text,
-                        true,
-                        vec![approval_record(
-                            &id,
-                            call,
-                            &reason,
-                            ApprovalOutcome::Unavailable,
-                            DecidedBy::NoTerminal,
-                        )],
-                    )
+                            ApprovalOutcome::AllowedOnce,
+                            DecidedBy::TurnGrant,
+                        )];
+                        let (content, is_error) = self.run_validated(&plan, true, &call.id);
+                        (content, is_error, approvals)
+                    }
+                    AskOutcome::Rejected if self.approver_reaches_user => {
+                        // dsh's rejection text (escalation.ts): the call stays
+                        // denied; the model must stop and explain, not work
+                        // around it.
+                        let subject = if call.name == "bash" {
+                            "command"
+                        } else {
+                            "operation"
+                        };
+                        let text = format!(
+                            "Error: the user rejected escalating this {subject} to \"{mode}\"; it stays denied, so stop and explain instead of working around it"
+                        );
+                        (
+                            text,
+                            true,
+                            vec![approval_record(
+                                &id,
+                                call,
+                                &reason,
+                                ApprovalOutcome::Rejected,
+                                DecidedBy::User,
+                            )],
+                        )
+                    }
+                    AskOutcome::Rejected => {
+                        // dsh's unavailable text (escalation.ts): without an
+                        // answerer the ask fails closed.
+                        let text = format!(
+                            "Error: sandbox escalation to \"{mode}\" requires approval, but no approval channel is available"
+                        );
+                        (
+                            text,
+                            true,
+                            vec![approval_record(
+                                &id,
+                                call,
+                                &reason,
+                                ApprovalOutcome::Unavailable,
+                                DecidedBy::NoTerminal,
+                            )],
+                        )
+                    }
                 }
             }
         }

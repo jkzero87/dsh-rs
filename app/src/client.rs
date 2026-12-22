@@ -220,17 +220,17 @@ impl Client {
         id
     }
 
-    /// Answer a pending approval request: `allowed-once` when `allow`,
-    /// `rejected` otherwise. Returns false when this id was already
-    /// answered, so a duplicated answer never reaches the wire.
-    pub fn answer(&self, id: i64, allow: bool) -> bool {
+    /// Answer a pending approval request with the wire outcome
+    /// (`allowed-once`, `allowed-turn` or `rejected`). Returns false when
+    /// this id was already answered, so a duplicated answer never reaches
+    /// the wire.
+    pub fn answer(&self, id: i64, outcome: &str) -> bool {
         {
             let mut answered = self.answered.lock().unwrap_or_else(|p| p.into_inner());
             if !answered.insert(id) {
                 return false;
             }
         }
-        let outcome = if allow { "allowed-once" } else { "rejected" };
         let _ = self.cmd_tx.send(Cmd::Answer {
             id,
             outcome: outcome.to_string(),
@@ -783,9 +783,15 @@ mod tests {
         }
 
         // The first answer goes out; the second for the same id sends nothing.
-        assert!(client.answer(7, true), "the first answer is sent");
-        assert!(!client.answer(7, false), "a second answer is refused");
-        assert!(!client.answer(7, true), "a third answer is refused");
+        assert!(
+            client.answer(7, "allowed-once"),
+            "the first answer is sent"
+        );
+        assert!(!client.answer(7, "rejected"), "a second answer is refused");
+        assert!(
+            !client.answer(7, "allowed-turn"),
+            "a third answer is refused"
+        );
 
         // The recorded file must hold exactly one frame, with the right id
         // and outcome. Give the writer a moment, then check again after a

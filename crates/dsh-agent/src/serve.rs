@@ -50,7 +50,15 @@
 //! - Server-to-client request `approval/request` when `initialize` set
 //!   `approvalRequests`: an escalated call the judge deferred is put to the
 //!   client; an error answer, a closed stdin, or an unknown outcome rejects
-//!   it (the ask fails closed, as dsh does without an answerer).
+//!   it (the ask fails closed, as dsh does without an answerer). The request
+//!   carries `canGrantTurn`: true only when the turn-grant rule may cover
+//!   this ask, and the client may then answer `allowed-turn` — the ask runs
+//!   and later coverable asks of the same turn run without asking, until the
+//!   turn ends or `approval/revoke` drops the grant.
+//! - `approval/revoke`: drops the session's turn grant at once. The reader
+//!   clears the session's grant flag and answers `{}` right away — it never
+//!   waits on the worker. Revoking a session with no active grant is not an
+//!   error, as an interrupt of an idle session is not.
 //!
 //! - `session/resume` (piece 10 step 4a): reopens a killed session by id,
 //!   with dsh's name and params: `sessionId` (a non-empty string) and an
@@ -129,7 +137,7 @@ use crate::agent_loop::{
     DeltaAttachment, DeltaChannel, Model, RetryRecord, SessionLog, StopState, Tools, TurnEnd,
     run_logged_interruptible,
 };
-use crate::approval::{Approver, DenyAllApprover, EscalationAsk};
+use crate::approval::{Approver, AskOutcome, DenyAllApprover, EscalationAsk};
 use crate::compaction::{Basis, CompactNow, Compactor, UserLedger};
 use crate::conversation::Conversation;
 use crate::escalation::escalation_reason;
@@ -214,6 +222,12 @@ struct State {
     /// every turn, so an interrupt that lands while a session waits cannot
     /// abort the session's next prompt.
     interrupts: HashMap<String, Arc<AtomicBool>>,
+    /// The turn grant ("Allow for this task"): client session id -> the
+    /// session's grant flag. `approval/revoke` clears it at once; the worker
+    /// clears it at the start of every turn, so a grant never crosses turns.
+    /// The worker's approver is the only other writer: it sets the flag when
+    /// the user answers `allowed-turn`.
+    turn_grants: HashMap<String, Arc<AtomicBool>>,
     /// Piece 10 step 1: whether the client asked for live deltas
     /// (`initialize`'s `deltas`). Off means no `session.delta` notifications
     /// go out and the rest of the wire is byte-identical to before.
@@ -237,6 +251,7 @@ impl Shared {
                 pending: HashMap::new(),
                 running: HashSet::new(),
                 interrupts: HashMap::new(),
+                turn_grants: HashMap::new(),
                 deltas: false,
                 stdin_closed: false,
             }),
@@ -699,6 +714,9 @@ fn handle_request(
         // Piece 10 step 1: stop the session's running turn. The reader
         // answers it directly — it never waits on the worker.
         "session/interrupt" => handle_interrupt(id, params, output, shared, pending_calls),
+        // The turn grant: drop the session's grant at once. The reader
+        // answers it directly — it never waits on the worker.
+        "approval/revoke" => handle_revoke(id, params, output, shared),
         // Piece 10 step 4a: resume is enqueued for the worker (it rebuilds
         // the session and answers the request); list and events read the
         // session root and are answered by the reader directly.
@@ -1199,6 +1217,43 @@ fn handle_interrupt(
                 let _ = tx.send(Err(()));
             }
         }
+    }
+    output.send(&response_frame(id, json!({})));
+}
+
+/// The turn grant ("Allow for this task"): `approval/revoke` drops the
+/// session's grant at once. The reader clears the session's grant flag, so
+/// the next covered ask asks again; the worker clears the same flag at the
+/// start of every turn. Revoking a session with no active grant — or one the
+/// server never saw — is not an error, as an interrupt of an idle session is
+/// not: the answer is `{}` either way.
+fn handle_revoke(id: Value, params: Option<Value>, output: &Arc<OutWriter>, shared: &Arc<Shared>) {
+    let Some(params) = params.and_then(|p| p.as_object().cloned()) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "approval/revoke: params are required".to_string(),
+        ));
+        return;
+    };
+    let session_id = match params.get("sessionId").and_then(Value::as_str) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "approval/revoke: sessionId is required".to_string(),
+            ));
+            return;
+        }
+    };
+    {
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .turn_grants
+            .entry(session_id)
+            .or_default()
+            .store(false, Ordering::SeqCst);
     }
     output.send(&response_frame(id, json!({})));
 }
@@ -2883,6 +2938,32 @@ fn run_turn(
             .cloned()
             .unwrap_or_else(|| route.cwd.clone())
     };
+    // Piece 10 step 1: the session's interrupt flag. The worker clears it at
+    // the start of every turn, so an interrupt that lands while the session
+    // waits cannot abort its next prompt. The same flag stops the model call
+    // (LiveModel), kills a running tool (LocalTools), and ends the turn at
+    // the loop's boundaries (StopState).
+    //
+    // The turn grant's flag rides the same path: the worker clears it at the
+    // start of every turn, so a grant never crosses turns. The reader clears
+    // it at once on `approval/revoke`; the approver shares it, so a revoke
+    // lands on the next ask.
+    let (session_flag, deltas_enabled, grant_flag) = {
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let flag = state
+            .interrupts
+            .entry(session_id.to_string())
+            .or_default()
+            .clone();
+        flag.store(false, Ordering::SeqCst);
+        let grant = state
+            .turn_grants
+            .entry(session_id.to_string())
+            .or_default()
+            .clone();
+        grant.store(false, Ordering::SeqCst);
+        (flag, state.deltas, grant)
+    };
     // The approver: the client when initialize enabled approval requests,
     // the deny-all approver otherwise (the ask then fails closed, as dsh
     // does without an answerer).
@@ -2892,24 +2973,13 @@ fn run_turn(
             cwd: cwd.to_string_lossy().into_owned(),
             out: Arc::clone(output),
             pending: Arc::clone(pending_calls),
+            // The turn grant starts empty every turn: the flag is cleared
+            // above, and `approval/revoke` is the only other clearer.
+            home: std::env::var("HOME").unwrap_or_default(),
+            grant: grant_flag,
         })
     } else {
         Box::new(DenyAllApprover)
-    };
-    // Piece 10 step 1: the session's interrupt flag. The worker clears it at
-    // the start of every turn, so an interrupt that lands while the session
-    // waits cannot abort its next prompt. The same flag stops the model call
-    // (LiveModel), kills a running tool (LocalTools), and ends the turn at
-    // the loop's boundaries (StopState).
-    let (session_flag, deltas_enabled) = {
-        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        let flag = state
-            .interrupts
-            .entry(session_id.to_string())
-            .or_default()
-            .clone();
-        flag.store(false, Ordering::SeqCst);
-        (flag, state.deltas)
     };
     // The live-text channel of this turn. It is attached even with deltas off
     // (a silent sink), so the interrupt path can still record the partial
@@ -3027,18 +3097,60 @@ fn shutdown_state(shared: &Arc<Shared>) {
 
 /// The answerer of escalated asks over the wire (piece 8 step 13): an
 /// `approval/request` goes to the client, and the answer decides. An error
-/// answer, a closed stdin, or any outcome other than `allowed-once`
-/// rejects: the ask fails closed, as dsh does without an answerer.
+/// answer, a closed stdin, or any outcome other than `allowed-once` (or an
+/// `allowed-turn` the rule may cover) rejects: the ask fails closed, as dsh
+/// does without an answerer.
+///
+/// The turn grant ("Allow for this task"): when the rule
+/// ([`crate::approval::may_grant_turn`]) says an ask may be covered, the
+/// request carries `canGrantTurn: true` and the client may answer
+/// `allowed-turn`. The grant is a shared per-session flag — the worker clears
+/// it at the start of every turn and the reader clears it on
+/// `approval/revoke` — so it is dropped when the turn ends, is stopped or
+/// fails, is revoked at once, and never reaches another session or another
+/// turn. While it is active, a covered ask ends in [`AskOutcome::Covered`]
+/// without a wire request; the loop still logs the asked/decided pair with
+/// decidedBy `turn-grant`.
 struct JsonRpcApprover {
     session_id: String,
     /// The session folder, shown on the client's approval card.
     cwd: String,
     out: Arc<OutWriter>,
     pending: Arc<PendingCalls>,
+    /// $HOME, which the turn-grant scan judges paths against — the same
+    /// source [`crate::local_tools::LocalTools`] uses for the judge.
+    home: String,
+    /// The session's turn grant, once the user answered `allowed-turn` to an
+    /// ask the rule may cover. Shared with the reader thread so
+    /// `approval/revoke` can drop it while the turn runs. In memory only,
+    /// per session, per turn.
+    grant: Arc<AtomicBool>,
 }
 
 impl Approver for JsonRpcApprover {
-    fn ask(&mut self, ask: &EscalationAsk) -> bool {
+    fn ask(&mut self, ask: &EscalationAsk) -> AskOutcome {
+        // The turn-grant rule: may this ask be covered by a grant? The scan
+        // reads the whole raw command text (heredoc bodies included), so a
+        // dangerous command behind an "unparseable" or "target-unknown" defer
+        // is never coverable.
+        let command = ask
+            .arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let can_grant = crate::approval::may_grant_turn(
+            ask.tool_name,
+            ask.mode,
+            ask.rule,
+            command,
+            &self.home,
+        );
+        // A covered call runs without asking: the active grant answers it
+        // here, and the loop logs the asked/decided pair (decidedBy
+        // `turn-grant`) around it.
+        if self.grant.load(Ordering::SeqCst) && can_grant {
+            return AskOutcome::Covered;
+        }
         let id = Value::Number(
             self.pending
                 .next_id
@@ -3073,15 +3185,29 @@ impl Approver for JsonRpcApprover {
                 // The call's arguments (piece 10 step 3): the client's card
                 // shows what will be done from them, never by reading files.
                 "arguments": ask.arguments,
+                // The turn grant (piece: allow for this task): true only
+                // when the rule says this ask may be covered by a grant the
+                // user makes now. An `allowed-turn` answer to a false card is
+                // rejected, as dsh treats every unknown outcome.
+                "canGrantTurn": can_grant,
             },
         }));
         match rx.recv() {
             // The reader rejects (Err) when stdin closed or the answer was
             // an error frame; either way the ask fails closed.
-            Ok(Ok(result)) => {
-                result.get("outcome").and_then(Value::as_str) == Some("allowed-once")
-            }
-            Ok(Err(())) | Err(_) => false,
+            Ok(Ok(result)) => match result.get("outcome").and_then(Value::as_str) {
+                Some("allowed-once") => AskOutcome::Allowed,
+                // `allowed-turn`: this call allowed and the turn granted —
+                // but only when the card said the ask may be covered; an
+                // old client never sends it, and a false card treats it as
+                // rejected.
+                Some("allowed-turn") if can_grant => {
+                    self.grant.store(true, Ordering::SeqCst);
+                    AskOutcome::AllowedTurn
+                }
+                _ => AskOutcome::Rejected,
+            },
+            Ok(Err(())) | Err(_) => AskOutcome::Rejected,
         }
     }
 }

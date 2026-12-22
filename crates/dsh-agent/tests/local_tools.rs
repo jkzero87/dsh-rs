@@ -3,7 +3,7 @@
 
 use dsh_agent::agent_loop::Tools;
 use dsh_agent::ToolCall;
-use dsh_agent::approval::{Approver, EscalationAsk};
+use dsh_agent::approval::{Approver, AskOutcome, EscalationAsk};
 use dsh_agent::local_tools::LocalTools;
 use serde_json::{Value, json};
 use std::fs;
@@ -582,8 +582,8 @@ fn write_creates_and_updates_files() {
 struct AllowApprover;
 
 impl Approver for AllowApprover {
-    fn ask(&mut self, _ask: &EscalationAsk) -> bool {
-        true
+    fn ask(&mut self, _ask: &EscalationAsk) -> AskOutcome {
+        AskOutcome::Allowed
     }
 }
 

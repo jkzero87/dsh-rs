@@ -3731,10 +3731,18 @@ elapsed, total = exp((1-f) ln h + f ln max(el/f, 1.03 el)), range total/k with
 k = 1.5 below f 0.6 and 1.3 from 0.6 on; text "20–40m left", "usually 20–73m"
 without a task list, frozen while the turn waits for approval. The ignored
 replay (`tests/eta_replay.rs`, reads ~/.local/share/dsh-rs/sessions read-only)
-replays the 21 real completed turns of 10 minutes or more, predicting each
-only from earlier ones at every 1/40 of its duration: the real total lands
-inside the range 71.7% of the time (264/368) for f < 0.6 and 98.9% (269/272)
-for f >= 0.6. Constants not tuned.
+replays the real completed turns of 10 minutes or more, predicting each only
+from earlier ones at every 1/40 of its duration. Correction 1c (2026-12-22,
+"Allow for this task" task): the replay fed `f = elapsed fraction`, which
+nobody knows in real life; it now feeds the progress of the last `todo_write`
+before each moment under the `step_count` rule and skips moments with no task
+list. Current run: 22 turns in the sample (asserted equal to the engine's
+`taskMinutes`), 600 moments over 17 turns — the real total lands inside the
+range 75.1% of the time (292/389) for f < 0.6 and 82.9% (175/211) for
+f >= 0.6. The original run reported 71.7% (264/368) and 98.9% (269/272) over
+21 turns; those numbers meant nothing. Constants not tuned; the variant table
+and the check that no tried variant reaches the task's near 80%/87% live in
+scratch/eta-replay.md.
 
 3) Status strip replaces the footer line (footer.rs became strip.rs): four
 cells TIME / CONTEXT / SESSION TOKENS / SPEED under the composer card, thin
@@ -3760,3 +3768,39 @@ including the replay); app suite 215 passed / 0 failed. cargo clippy
 --all-targets: app workspace 0 warnings; root workspace only pre-existing
 warnings in untouched files (compaction.rs, tests/compaction.rs, tests/web.rs,
 dsh-web). Both release builds succeed.
+
+## Approvals: allow for this task (2026-12-22)
+
+A deferred bash escalation whose judge rule is `defer.bash-unparseable` or
+`defer.escalation-target-unknown` can now be answered "Allow for this task":
+the grant covers later covered calls of the same session until the turn ends
+(`turn/end`, interrupt or error), never reaches another session, and lives in
+memory only. The rule (`may_grant_turn`, `crates/dsh-agent/src/approval.rs`)
+requires bash + danger-full-access, one of those two rules, and a scan of the
+whole raw command text — heredoc bodies included — through the guard's own
+patterns: no dangerous rule, no sensitive path, none of sudo/pkexec/su/
+run_as_root, no absolute path outside $HOME. When in doubt, ask.
+
+The engine sends `canGrantTurn` on `approval/request` only when the rule says
+yes; the client may answer `allowed-turn`, and that answer on a card without
+the flag is treated as rejected, so old clients and old servers work as
+before. Covered calls run without asking; `approval/asked` +
+`approval/decided` are still logged, decidedBy `turn-grant` (the answer that
+created the grant is `user`). `approval/revoke` drops the grant at once. The
+window adds the third button between the other two only on coverable cards,
+the muted line under them ("Commands run outside the sandbox until this turn
+ends."), and the amber line "Full access for this task · N commands" with
+Revoke while the grant lives; the line and the count die with the turn.
+
+Replay of the real asks in ~/.local/share/dsh-rs/sessions (read-only,
+`approval/decided` with decidedBy `user`, bash only): 25 asks over 5 sessions,
+23 covered, 2 not — both heredoc bodies referencing paths outside $HOME
+(`/tmp/fixtures-proj` and `/`), which the scan refuses.
+
+Known limit: the scan reads the command text, not what a script it runs does —
+a covered call is covered only for what its text shows.
+
+Tests: cargo test --release -p dsh-agent 281 passed / 0 failed (14 ignored,
+including the replay); app suite 220 passed / 0 failed. cargo clippy
+--all-targets: app workspace 0 warnings; root workspace only pre-existing
+warnings in untouched files. Both release builds succeed.

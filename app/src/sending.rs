@@ -165,13 +165,12 @@ impl ChatView {
                     session: session_id.to_string(),
                 },
             );
-            // Status strip task STEP 4: the sidebar list refreshes at the
-            // start of every turn too. A brand-new session's log is still
-            // empty when "New session" refreshes the list, so without this
-            // a running new session is missing from the sidebar until its
-            // turn ends; the prompt is on the wire before this request, so
-            // the server has seen the session by the time the list answers.
-            self.request_list();
+            // Correction 1a: the sidebar list does NOT refresh here. The
+            // engine answers `session/list` on its reader thread, before the
+            // worker has written the user message to the log, so a new
+            // running session is still missing. The refresh moved to the
+            // first `step/start` of the turn (server_events.rs), once per
+            // turn.
         }
         self.ensure_tick(cx);
         cx.notify();
@@ -485,19 +484,20 @@ impl ChatView {
     }
 
     /// Answer the approval card at `index` (piece 10 step 3). "Allow once"
-    /// ignores clicks within 500 ms of the card appearing — a click landing
-    /// right as the card shows up is a misclick; Deny has no guard. The
-    /// state refuses a second answer for the same request, and the client
-    /// guards duplicates on the wire. Afterwards the keyboard goes back to
-    /// the input, so Enter and Space can never re-trigger a button.
+    /// and "Allow for this task" ignore clicks within 500 ms of the card
+    /// appearing — a click landing right as the card shows up is a misclick;
+    /// Deny has no guard. The state refuses a second answer for the same
+    /// request, and the client guards duplicates on the wire. Afterwards the
+    /// keyboard goes back to the input, so Enter and Space can never
+    /// re-trigger a button.
     pub(crate) fn answer_approval(
         &mut self,
         index: usize,
-        allow: bool,
+        choice: ApprovalChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if allow {
+        if choice != ApprovalChoice::Deny {
             let shown_at = self
                 .active_chat()
                 .and_then(|chat| chat.approval_shown_at.get(&index).copied())
@@ -514,14 +514,25 @@ impl ChatView {
         else {
             return;
         };
+        let allow = choice != ApprovalChoice::Deny;
         let answered = self
             .active_chat_mut()
             .is_some_and(|chat| chat.state.answer_approval(request_id, allow));
         if !answered {
             return; // already answered or cancelled: nothing goes out
         }
+        if choice == ApprovalChoice::Turn {
+            // The turn grant is active from this answer: the amber line
+            // shows above the composer, and its count starts at zero — the
+            // covered calls follow, each one an `approval/decided` with
+            // decidedBy `turn-grant`.
+            if let Some(chat) = self.active_chat_mut() {
+                chat.state.turn_grant_active = true;
+                chat.state.turn_grant_commands = 0;
+            }
+        }
         if let Some(client) = &self.client {
-            client.answer(request_id, allow);
+            client.answer(request_id, choice.outcome());
         }
         // Keep the keyboard in the input: a clicked button must not hold
         // focus, or Enter/Space would fire it again.
@@ -530,6 +541,30 @@ impl ChatView {
         // 4b).
         if let Some(active) = self.active.clone() {
             self.refresh_row(&active);
+        }
+        cx.notify();
+    }
+
+    /// The turn grant's Revoke (piece: allow for this task): drop the grant
+    /// at once. The window's state goes first — the amber line disappears —
+    /// and the engine's grant flag with `approval/revoke`, whose `{}` ack
+    /// needs no handling. The next covered ask asks again.
+    pub(crate) fn revoke_grant(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active.clone() else {
+            return;
+        };
+        let Some(chat) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        if !chat.state.turn_grant_active {
+            return;
+        }
+        chat.state.turn_grant_active = false;
+        chat.state.turn_grant_commands = 0;
+        if let Some(client) = &self.client {
+            let request_id =
+                client.request("approval/revoke", json!({ "sessionId": session_id }));
+            self.pending_requests.insert(request_id, PendingRequest::Revoke);
         }
         cx.notify();
     }

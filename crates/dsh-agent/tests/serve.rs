@@ -1460,6 +1460,11 @@ fn an_escalated_write_runs_when_the_client_allows_it() {
         json!("escalated"),
         "the arguments are on the wire: {frame}"
     );
+    assert_eq!(
+        frame["params"]["canGrantTurn"],
+        json!(false),
+        "a write ask is never covered by a turn grant: {frame}"
+    );
     let approval_id = frame["id"].clone();
 
     // allowed-once: the tool runs.
@@ -1690,6 +1695,730 @@ fn an_interrupt_while_an_approval_waits_cancels_the_call_and_the_next_prompt_wor
 
     server.close_stdin();
     server.join();
+}
+
+// ---------------------------------------------------------------------------
+// 3b. The turn grant: "Allow for this task" (canGrantTurn / allowed-turn)
+// ---------------------------------------------------------------------------
+
+/// A turn that calls `bash` with the escalation arguments. The command is
+/// what makes the judge defer with a grantable rule: `$GRANT_VAR` never
+/// resolves, so the judge defers `defer.escalation-target-unknown`, and the
+/// turn-grant scan finds nothing dangerous in the command — the card may
+/// offer the grant. (Escalated bash runs through systemd-run, which this
+/// sandbox has no user bus for: the tool result is an error, and the ask
+/// flow — what these tests assert — is independent of that.)
+fn bash_escalation_turn(id: &str, command: &str) -> Turn {
+    Turn {
+        content: vec![Block::ToolCall {
+            id: id.to_string(),
+            name: "bash".to_string(),
+            arguments: json!({
+                "command": command,
+                "description": "the test's escalated command",
+                "sandbox_permissions": "danger-full-access",
+                "justification": "the test needs a command outside the workspace",
+            })
+            .to_string(),
+        }],
+        stop_reason: "toolUse".to_string(),
+        usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+    }
+}
+
+/// The model of the turn-grant tests: the factory builds one instance per
+/// prompt, so `calls` counts the current turn's model calls. The mark in
+/// the prompt selects the script; `hold`, when set, makes the mark's second
+/// call announce itself on the gate and hold until the test releases it,
+/// which keeps the turn — and its grant — open while the test acts.
+struct TurnGrantModel {
+    calls: usize,
+    hold: Option<Arc<Gate>>,
+}
+
+impl Model for TurnGrantModel {
+    fn turn(&mut self, request: &str) -> Result<Turn, String> {
+        self.calls += 1;
+        // The mark order matters: a later turn's request carries the earlier
+        // turn's mark in its history, so the later mark is checked first.
+        if request.contains("COVER-MARK") {
+            // One turn: two escalating bash asks; the second is covered by
+            // the grant the first answer creates.
+            match self.calls {
+                1 => Ok(bash_escalation_turn("call-1", "ls $GRANT_VAR_ONE")),
+                2 => Ok(bash_escalation_turn("call-2", "ls $GRANT_VAR_TWO")),
+                _ => Ok(text_turn("done")),
+            }
+        } else if request.contains("G2-MARK") {
+            match self.calls {
+                1 => Ok(bash_escalation_turn("call-1", "ls $GRANT_VAR_THREE")),
+                _ => Ok(text_turn("second done")),
+            }
+        } else if request.contains("G1-MARK") {
+            match self.calls {
+                1 => Ok(bash_escalation_turn("call-1", "ls $GRANT_VAR_ONE")),
+                2 => Ok(bash_escalation_turn("call-2", "ls $GRANT_VAR_TWO")),
+                _ => Ok(text_turn("first done")),
+            }
+        } else if request.contains("AGAIN-MARK") {
+            match self.calls {
+                1 => Ok(bash_escalation_turn("call-1", "ls $GRANT_VAR_THREE")),
+                _ => Ok(text_turn("again done")),
+            }
+        } else if request.contains("STOP-MARK") {
+            // Call 2 holds on the gate; the interrupt lands while it does.
+            match self.calls {
+                1 => Ok(bash_escalation_turn("call-1", "ls $GRANT_VAR_ONE")),
+                2 => {
+                    let gate = self.hold.as_ref().expect("the stop test has a gate");
+                    let _ = gate.entry_tx.send(request.to_string());
+                    let guard = gate.go_rx.lock().unwrap_or_else(|p| p.into_inner());
+                    // Safety net: a failed test releases nothing; the bounded
+                    // wait lets the worker finish and the suite move on.
+                    let _ = guard.recv_timeout(Duration::from_secs(25));
+                    Ok(text_turn("held done"))
+                }
+                _ => Ok(text_turn("stop done")),
+            }
+        } else if request.contains("ERR-MARK") {
+            match self.calls {
+                1 => Ok(bash_escalation_turn("call-1", "ls $GRANT_VAR_ONE")),
+                _ => Err("model exploded".to_string()),
+            }
+        } else if request.contains("S1-MARK") {
+            // Call 2 holds on the gate: s1's turn — and its grant — stay
+            // open while s2 asks.
+            match self.calls {
+                1 => Ok(bash_escalation_turn("call-1", "ls $GRANT_VAR_ONE")),
+                2 => {
+                    let gate = self.hold.as_ref().expect("the sessions test has a gate");
+                    let _ = gate.entry_tx.send(request.to_string());
+                    let guard = gate.go_rx.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = guard.recv_timeout(Duration::from_secs(25));
+                    Ok(text_turn("held done"))
+                }
+                _ => Ok(text_turn("s1 done")),
+            }
+        } else if request.contains("S2-MARK") {
+            match self.calls {
+                1 => Ok(bash_escalation_turn("call-1", "ls $GRANT_VAR_TWO")),
+                _ => Ok(text_turn("s2 done")),
+            }
+        } else if request.contains("DANGER-MARK") {
+            // Call 2 is dangerous behind an unknown target: the judge
+            // defers it (dangerous rule), and the grant rule says no.
+            match self.calls {
+                1 => Ok(bash_escalation_turn("call-1", "ls $GRANT_VAR_ONE")),
+                2 => Ok(bash_escalation_turn("call-2", "rm -rf $GRANT_VAR_TWO")),
+                _ => Ok(text_turn("danger done")),
+            }
+        } else if request.contains("REVOKE-MARK") {
+            // Ask 1 creates the grant; ask 2 is covered by it (no wire
+            // request); call 3 holds on the gate so the test revokes between
+            // the covered call and the next ask; ask 3 then asks again.
+            match self.calls {
+                1 => Ok(bash_escalation_turn("call-1", "ls $GRANT_VAR_ONE")),
+                2 => Ok(bash_escalation_turn("call-2", "ls $GRANT_VAR_TWO")),
+                3 => {
+                    let gate = self.hold.as_ref().expect("the revoke test has a gate");
+                    let _ = gate.entry_tx.send(request.to_string());
+                    let guard = gate.go_rx.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = guard.recv_timeout(Duration::from_secs(25));
+                    Ok(bash_escalation_turn("call-3", "ls $GRANT_VAR_THREE"))
+                }
+                _ => Ok(text_turn("revoke done")),
+            }
+        } else {
+            Err(format!("the test never marks a prompt: {request}"))
+        }
+    }
+}
+
+/// A turn-grant server: one factory per prompt, the model of the marks
+/// above. Returns the server and the handles the tests drain with.
+struct TurnGrantServer {
+    server: Server,
+    entry_rx: Option<Receiver<String>>,
+    go_tx: Option<Sender<()>>,
+}
+
+fn spawn_turn_grant_server(
+    port: u16,
+    dir: &Path,
+    hold: bool,
+) -> TurnGrantServer {
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let (gate, entry_rx, go_tx) = make_gate(&[]);
+    let hold_gate = if hold { Some(Arc::clone(&gate)) } else { None };
+    let server = spawn_with_factory(
+        format!("http://127.0.0.1:{port}/v1"),
+        Arc::new(move || {
+            Box::new(TurnGrantModel {
+                calls: 0,
+                hold: hold_gate.clone(),
+            }) as Box<dyn Model>
+        }),
+        Arc::clone(&requests),
+        Arc::clone(&interrupted),
+        dir.join("sessions"),
+        dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        dsh_agent::live::default_retry_delays(),
+        None,
+    );
+    TurnGrantServer {
+        server,
+        entry_rx: if hold { Some(entry_rx) } else { None },
+        go_tx: if hold { Some(go_tx) } else { None },
+    }
+}
+
+/// Drains frames until the next `approval/request`, returning it. Status,
+/// events and receipts on the way are ignored.
+fn recv_approval_request(server: &Server) -> Value {
+    loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("approval/request")
+        {
+            return frame;
+        }
+    }
+}
+
+/// Drains frames until the answer to `wait_id` arrives; counts every
+/// `approval/request` seen on the way and skips the `receipt_id` receipt.
+fn drain_to_wait(server: &Server, receipt_id: i64, wait_id: i64) -> usize {
+    let mut requests_seen = 0;
+    loop {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("approval/request") => requests_seen += 1,
+            Some("session.status") | Some("session.event") => {}
+            _ => {
+                if frame["id"] == json!(receipt_id) {
+                    continue;
+                }
+                assert_eq!(frame["id"], json!(wait_id), "the wait answer: {frame}");
+                return requests_seen;
+            }
+        }
+    }
+}
+
+/// The approval events of every session log under the root, in log order:
+/// (type, data) for each `approval/asked` and `approval/decided`.
+fn approval_log_events(root: &Path) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    for log in find_session_logs(root) {
+        let text = fs::read_to_string(&log).expect("the log reads");
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let event: Value = serde_json::from_str(line).expect("every line parses");
+            let ty = event["type"].as_str().unwrap_or_default();
+            if ty == "approval/asked" || ty == "approval/decided" {
+                out.push((ty.to_string(), event["data"].clone()));
+            }
+        }
+    }
+    out
+}
+
+/// The grant covers a second ask of the same turn: the second ask never
+/// goes out on the wire, its call runs, and the log's second pair says the
+/// grant decided it.
+#[test]
+fn a_turn_grant_covers_the_second_ask_of_the_turn() {
+    let dir = workspace("serve-turn-grant-cover");
+    let mut tg = spawn_turn_grant_server(8094, &dir, false);
+    let server = &mut tg.server;
+    initialize(server, &dir, true);
+
+    prompt(server, 2, "s1", "COVER-MARK");
+    wait(server, 3, "s1");
+
+    // The first ask: the rule says it may be covered.
+    let frame = recv_approval_request(server);
+    assert_eq!(frame["params"]["sessionId"], "s1");
+    assert_eq!(frame["params"]["toolName"], "bash");
+    assert_eq!(frame["params"]["rule"], "defer.escalation-target-unknown");
+    assert_eq!(
+        frame["params"]["canGrantTurn"],
+        json!(true),
+        "the rule may cover this ask: {frame}"
+    );
+    let first_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": first_id,
+        "result": {"outcome": "allowed-turn"},
+    }));
+
+    // The second ask never goes out: the grant covers it. Drain to the wait
+    // answer; exactly one approval/request crossed the wire.
+    let requests_seen = drain_to_wait(server, 2, 3);
+    assert_eq!(
+        requests_seen, 0,
+        "the covered ask went out on the wire: {requests_seen}"
+    );
+
+    // The log carries both pairs: the creating answer is the user's, the
+    // covered call is the grant's.
+    let events = approval_log_events(&dir.join("sessions"));
+    let asked: Vec<&Value> = events
+        .iter()
+        .filter(|(ty, _)| ty == "approval/asked")
+        .map(|(_, data)| data)
+        .collect();
+    let decided: Vec<&Value> = events
+        .iter()
+        .filter(|(ty, _)| ty == "approval/decided")
+        .map(|(_, data)| data)
+        .collect();
+    assert_eq!(asked.len(), 2, "both asks are logged: {events:?}");
+    assert_ne!(asked[0]["id"], asked[1]["id"], "the pairs have own ids");
+    assert_eq!(asked[0]["callId"], "call-1");
+    assert_eq!(asked[1]["callId"], "call-2");
+    assert_eq!(decided.len(), 2, "both decisions are logged: {events:?}");
+    assert_eq!(decided[0]["id"], asked[0]["id"]);
+    assert_eq!(decided[0]["outcome"], "allowed-once");
+    assert_eq!(decided[0]["decidedBy"], "user", "the creating answer is the user's");
+    assert_eq!(decided[1]["id"], asked[1]["id"]);
+    assert_eq!(decided[1]["outcome"], "allowed-once");
+    assert_eq!(decided[1]["decidedBy"], "turn-grant", "the grant decided the covered call");
+
+    tg.server.close_stdin();
+    tg.server.join();
+}
+
+/// The grant lives for one turn: the next turn asks again.
+#[test]
+fn a_turn_grant_asks_again_in_the_next_turn() {
+    let dir = workspace("serve-turn-grant-next");
+    let mut tg = spawn_turn_grant_server(8095, &dir, false);
+    let server = &mut tg.server;
+    initialize(server, &dir, true);
+
+    // Turn 1: the first ask may be covered; the user grants the turn.
+    prompt(server, 2, "s1", "G1-MARK");
+    wait(server, 3, "s1");
+    let frame = recv_approval_request(server);
+    assert_eq!(frame["params"]["canGrantTurn"], json!(true));
+    let first_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": first_id,
+        "result": {"outcome": "allowed-turn"},
+    }));
+    let requests_seen = drain_to_wait(server, 2, 3);
+    assert_eq!(requests_seen, 0, "turn 1's second ask is covered");
+
+    // Turn 2: the grant is gone with turn 1 — the session asks again.
+    prompt(server, 4, "s1", "G2-MARK");
+    wait(server, 5, "s1");
+    let frame = recv_approval_request(server);
+    assert_eq!(frame["params"]["sessionId"], "s1");
+    assert_eq!(
+        frame["params"]["canGrantTurn"],
+        json!(true),
+        "the next turn asks again: {frame}"
+    );
+    let second_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": second_id,
+        "result": {"outcome": "allowed-once"},
+    }));
+    drain_to_wait(server, 4, 5);
+
+    tg.server.close_stdin();
+    tg.server.join();
+}
+
+/// The grant dies when the turn is stopped: an interrupt after the grant
+/// ended the turn, and the next prompt asks again.
+#[test]
+fn a_turn_grant_dies_when_the_turn_is_interrupted() {
+    let dir = workspace("serve-turn-grant-stop");
+    let mut tg = spawn_turn_grant_server(8096, &dir, true);
+    let server = &mut tg.server;
+    initialize(server, &dir, true);
+
+    prompt(server, 2, "s1", "STOP-MARK");
+    wait(server, 3, "s1");
+
+    // The first ask: allowed-turn creates the grant.
+    let frame = recv_approval_request(server);
+    assert_eq!(frame["params"]["canGrantTurn"], json!(true));
+    let first_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": first_id,
+        "result": {"outcome": "allowed-turn"},
+    }));
+
+    // The turn's next model call holds on the gate: the turn — and its
+    // grant — are open while the test stops the session.
+    let entry_rx = tg.entry_rx.as_ref().expect("the hold test has a gate");
+    let _entry = recv_entry(entry_rx);
+
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "session/interrupt",
+        "params": {"sessionId": "s1"},
+    }));
+
+    // The interrupt's answer proves the flag is set before the held call is
+    // released: the loop then sees the stop at its boundary.
+    loop {
+        let frame = server.recv();
+        if frame["id"] == json!(4) {
+            break;
+        }
+    }
+
+    let go_tx = tg.go_tx.take().expect("the hold test has a release");
+
+    // Release the held call: the loop's stop check ends the turn as aborted.
+    go_tx.send(()).expect("the release");
+    let mut saw_abort = false;
+    let mut saw_wait_answer = false;
+    while !(saw_abort && saw_wait_answer) {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.event") => {
+                if frame["params"]["event"]["type"] == json!("turn/end") {
+                    assert_eq!(
+                        frame["params"]["event"]["data"]["reason"]["kind"],
+                        "aborted",
+                        "the interrupted turn ends aborted: {frame}"
+                    );
+                    saw_abort = true;
+                }
+            }
+            Some("session.status") => {}
+            _ => {
+                if frame["id"] == json!(3) {
+                    saw_wait_answer = true;
+                }
+            }
+        }
+    }
+    assert!(saw_abort && saw_wait_answer);
+
+    // The next prompt asks again: the grant died with the interrupted turn.
+    prompt(server, 5, "s1", "AGAIN-MARK");
+    wait(server, 6, "s1");
+    let frame = recv_approval_request(server);
+    assert_eq!(frame["params"]["sessionId"], "s1");
+    assert_eq!(
+        frame["params"]["canGrantTurn"],
+        json!(true),
+        "the next prompt asks again: {frame}"
+    );
+    let second_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": second_id,
+        "result": {"outcome": "allowed-once"},
+    }));
+    drain_to_wait(server, 5, 6);
+
+    tg.server.close_stdin();
+    tg.server.join();
+}
+
+/// The grant dies when the turn fails: a model error ended the turn after
+/// the grant, and the next prompt asks again.
+#[test]
+fn a_turn_grant_dies_when_the_turn_ends_with_an_error() {
+    let dir = workspace("serve-turn-grant-error");
+    let mut tg = spawn_turn_grant_server(8097, &dir, false);
+    let server = &mut tg.server;
+    initialize(server, &dir, true);
+
+    // Turn 1: allowed-turn creates the grant; the next model call errors.
+    prompt(server, 2, "s1", "ERR-MARK");
+    wait(server, 3, "s1");
+    let frame = recv_approval_request(server);
+    assert_eq!(frame["params"]["canGrantTurn"], json!(true));
+    let first_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": first_id,
+        "result": {"outcome": "allowed-turn"},
+    }));
+    drain_to_wait(server, 2, 3);
+
+    // Turn 2: the grant is gone with the failed turn — the session asks again.
+    prompt(server, 4, "s1", "AGAIN-MARK");
+    wait(server, 5, "s1");
+    let frame = recv_approval_request(server);
+    assert_eq!(frame["params"]["sessionId"], "s1");
+    assert_eq!(
+        frame["params"]["canGrantTurn"],
+        json!(true),
+        "the next prompt asks again: {frame}"
+    );
+    let second_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": second_id,
+        "result": {"outcome": "allowed-once"},
+    }));
+    drain_to_wait(server, 4, 5);
+
+    tg.server.close_stdin();
+    tg.server.join();
+}
+
+/// The grant never reaches another session: s2 asks its own card while
+/// s1's grant is active and s1's turn is still open.
+#[test]
+fn a_turn_grant_never_reaches_another_session() {
+    let dir = workspace("serve-turn-grant-sessions");
+    let mut tg = spawn_turn_grant_server(8098, &dir, true);
+    let server = &mut tg.server;
+    initialize(server, &dir, true);
+
+    // s1: allowed-turn creates the grant; s1's next model call holds, so
+    // s1's turn — and its grant — stay open.
+    prompt(server, 2, "s1", "S1-MARK");
+    wait(server, 3, "s1");
+    let frame = recv_approval_request(server);
+    assert_eq!(frame["params"]["sessionId"], "s1");
+    assert_eq!(frame["params"]["canGrantTurn"], json!(true));
+    let first_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": first_id,
+        "result": {"outcome": "allowed-turn"},
+    }));
+    let entry_rx = tg.entry_rx.as_ref().expect("the hold test has a gate");
+    let _entry = recv_entry(entry_rx);
+
+    // s2 asks while s1's grant is active: s2 gets its own card, not s1's
+    // grant.
+    prompt(server, 4, "s2", "S2-MARK");
+    wait(server, 5, "s2");
+    let frame = recv_approval_request(server);
+    assert_eq!(
+        frame["params"]["sessionId"], "s2",
+        "s2 asks its own ask: {frame}"
+    );
+    assert_eq!(
+        frame["params"]["canGrantTurn"],
+        json!(true),
+        "s2's own ask may be covered: {frame}"
+    );
+    let second_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": second_id,
+        "result": {"outcome": "allowed-once"},
+    }));
+    drain_to_wait(server, 4, 5);
+
+    // Release s1's held call; its turn finishes with the grant unused.
+    let go_tx = tg.go_tx.take().expect("the hold test has a release");
+    go_tx.send(()).expect("the release");
+    loop {
+        let frame = server.recv();
+        if frame["id"] == json!(3) {
+            break;
+        }
+    }
+
+    tg.server.close_stdin();
+    tg.server.join();
+}
+
+/// A dangerous command still asks while a grant is active: its card says
+/// `canGrantTurn: false`, and an `allowed-turn` answer to it is rejected.
+#[test]
+fn a_dangerous_command_asks_even_while_a_turn_grant_is_active() {
+    let dir = workspace("serve-turn-grant-danger");
+    let mut tg = spawn_turn_grant_server(8099, &dir, false);
+    let server = &mut tg.server;
+    initialize(server, &dir, true);
+
+    // The clean first ask: allowed-turn creates the grant.
+    prompt(server, 2, "s1", "DANGER-MARK");
+    wait(server, 3, "s1");
+    let frame = recv_approval_request(server);
+    assert_eq!(frame["params"]["canGrantTurn"], json!(true));
+    let first_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": first_id,
+        "result": {"outcome": "allowed-turn"},
+    }));
+
+    // The dangerous ask goes out even with the grant active, and its card
+    // says no grant: canGrantTurn false.
+    let frame = recv_approval_request(server);
+    assert_eq!(frame["params"]["toolName"], "bash");
+    assert_eq!(
+        frame["params"]["canGrantTurn"],
+        json!(false),
+        "the dangerous ask is not coverable: {frame}"
+    );
+    // An allowed-turn answer to a false card is treated as rejected.
+    let second_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": second_id,
+        "result": {"outcome": "allowed-turn"},
+    }));
+
+    // The rejection rides the tool result; drain to the wait answer and
+    // find it among the events.
+    let mut saw_rejection = false;
+    loop {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") => {}
+            Some("session.event") => {
+                let event = frame["params"]["event"].to_string();
+                if event.contains("the user rejected escalating this command") {
+                    saw_rejection = true;
+                }
+            }
+            _ => {
+                if frame["id"] == json!(2) {
+                    continue;
+                }
+                assert_eq!(frame["id"], json!(3), "the wait answer: {frame}");
+                break;
+            }
+        }
+    }
+    assert!(saw_rejection, "the rejection text rides the tool result");
+
+    // The log: the second pair is the user's rejection, not the grant's.
+    let events = approval_log_events(&dir.join("sessions"));
+    let decided: Vec<&Value> = events
+        .iter()
+        .filter(|(ty, _)| ty == "approval/decided")
+        .map(|(_, data)| data)
+        .collect();
+    assert_eq!(decided.len(), 2, "both asks are logged: {events:?}");
+    assert_eq!(decided[0]["decidedBy"], "user");
+    assert_eq!(decided[0]["outcome"], "allowed-once");
+    assert_eq!(decided[1]["decidedBy"], "user", "the false card rejected, not granted");
+    assert_eq!(decided[1]["outcome"], "rejected");
+
+    tg.server.close_stdin();
+    tg.server.join();
+}
+
+/// Revoke drops the grant at once: the covered ask runs while the grant is
+/// active, then `approval/revoke` clears it, and the next covered ask asks
+/// again. Revoking a session with no active grant is not an error, as an
+/// interrupt of an idle session is not.
+#[test]
+fn a_revoke_drops_the_turn_grant_at_once() {
+    let dir = workspace("serve-turn-grant-revoke");
+    let mut tg = spawn_turn_grant_server(8100, &dir, true);
+    let server = &mut tg.server;
+    initialize(server, &dir, true);
+
+    prompt(server, 2, "s1", "REVOKE-MARK");
+    wait(server, 3, "s1");
+
+    // The first ask: allowed-turn creates the grant.
+    let frame = recv_approval_request(server);
+    assert_eq!(frame["params"]["canGrantTurn"], json!(true));
+    let first_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": first_id,
+        "result": {"outcome": "allowed-turn"},
+    }));
+
+    // The second ask is covered: no wire request. The third model call holds
+    // on the gate, which proves the covered call finished before the test
+    // acts. A stray ask for the covered call would cross the wire before the
+    // gate entry — the next ask below would then carry the wrong variable.
+    let entry_rx = tg.entry_rx.as_ref().expect("the revoke test has a gate");
+    let _entry = recv_entry(entry_rx);
+
+    // Revoke the grant — and revoke a session that never had one: both
+    // answer {}, before the held call is released.
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "approval/revoke",
+        "params": {"sessionId": "s1"},
+    }));
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "approval/revoke",
+        "params": {"sessionId": "s2"},
+    }));
+    let mut saw_s1 = false;
+    let mut saw_s2 = false;
+    while !(saw_s1 && saw_s2) {
+        let frame = server.recv();
+        if frame.get("result").is_none() {
+            continue;
+        }
+        if frame["id"] == json!(4) {
+            saw_s1 = true;
+        } else if frame["id"] == json!(5) {
+            saw_s2 = true;
+        }
+    }
+
+    // Release the held call: its ask goes out again — the grant is gone.
+    let go_tx = tg.go_tx.take().expect("the revoke test has a release");
+    go_tx.send(()).expect("the release");
+    let frame = recv_approval_request(server);
+    assert_eq!(
+        frame["params"]["rule"], "defer.escalation-target-unknown",
+        "the ask after the revoke: {frame}"
+    );
+    assert_eq!(
+        frame["params"]["canGrantTurn"],
+        json!(true),
+        "the ask after the revoke is coverable again: {frame}"
+    );
+    let third_id = frame["id"].clone();
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "id": third_id,
+        "result": {"outcome": "allowed-once"},
+    }));
+    drain_to_wait(server, 2, 3);
+
+    // The log carries three pairs: the creating answer is the user's, the
+    // covered call is the grant's, the ask after the revoke is the user's.
+    let events = approval_log_events(&dir.join("sessions"));
+    let asked: Vec<&Value> = events
+        .iter()
+        .filter(|(ty, _)| ty == "approval/asked")
+        .map(|(_, data)| data)
+        .collect();
+    let decided: Vec<&Value> = events
+        .iter()
+        .filter(|(ty, _)| ty == "approval/decided")
+        .map(|(_, data)| data)
+        .collect();
+    assert_eq!(asked.len(), 3, "three asks are logged: {events:?}");
+    assert_eq!(asked[0]["callId"], "call-1");
+    assert_eq!(asked[1]["callId"], "call-2", "the covered call is logged");
+    assert_eq!(asked[2]["callId"], "call-3");
+    assert_eq!(decided.len(), 3, "three decisions are logged: {events:?}");
+    assert_eq!(decided[0]["decidedBy"], "user");
+    assert_eq!(decided[1]["decidedBy"], "turn-grant");
+    assert_eq!(decided[1]["outcome"], "allowed-once");
+    assert_eq!(decided[2]["decidedBy"], "user");
+
+    tg.server.close_stdin();
+    tg.server.join();
 }
 
 // ---------------------------------------------------------------------------
@@ -3674,6 +4403,93 @@ fn session_list_carries_task_minutes() {
         json!([12.0, 10.0, 20.0]),
         "the cwd filter does not affect taskMinutes"
     );
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn session_list_holds_the_new_session_after_the_first_step_start() {
+    // Correction 1a: the window asks for the sidebar list at the first
+    // `step/start` of every turn, not at dispatch time. At dispatch time the
+    // engine answers `session/list` on its reader thread before the worker
+    // has written the user message to the log, so a new running session is
+    // still missing. Real serve code, scripted model: the first model call
+    // is gated, so the turn stays open. At the first `step/start` the list
+    // must hold the new session with its label while the turn runs.
+    pin_empty_instructions_home();
+    let dir = workspace("serve-list-at-step-start");
+    let root = dir.join("sessions");
+    let (gate, _entry_rx, go_tx) = make_gate(&[1]);
+    let (mut server, _requests) = spawn_gated_server(
+        Arc::clone(&gate),
+        vec![text_turn("the reply")],
+        root.clone(),
+    );
+    initialize(&mut server, &dir, false);
+
+    // The client's own v4 id: the log keeps it, so the list entry matches.
+    let session = "session-12345678-1234-4123-8123-123456789abc";
+    prompt(
+        &server,
+        2,
+        session,
+        "GOAL: the list holds the new session",
+    );
+
+    // Drain until the first `step/start`, watching that no idle arrived:
+    // the gated model call keeps the turn open.
+    let mut saw_idle = false;
+    loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("session.status")
+            && frame["params"]["status"] == "idle"
+        {
+            saw_idle = true;
+            break;
+        }
+        if frame.get("method").and_then(Value::as_str) == Some("session.event")
+            && frame["params"]["event"]["type"] == "step/start"
+        {
+            break;
+        }
+    }
+    assert!(
+        !saw_idle,
+        "the turn ended before its first step/start"
+    );
+
+    // The list request goes out at the first step/start, while the turn is
+    // still open.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "session/list",
+    }));
+    let frame = loop {
+        let frame = server.recv();
+        if frame.get("method").is_none() && frame["id"] == json!(3) {
+            break frame;
+        }
+        assert!(
+            !(frame.get("method").and_then(Value::as_str) == Some("session.status")
+                && frame["params"]["status"] == "idle"),
+            "the turn ended while the list was requested"
+        );
+    };
+    let items = frame["result"]["items"]
+        .as_array()
+        .expect("the items");
+    let entry = items
+        .iter()
+        .find(|item| item["sessionId"] == json!(session))
+        .unwrap_or_else(|| panic!("the new session is missing from the list: {items:?}"));
+    assert_eq!(
+        entry["label"],
+        json!("the list holds the new session"),
+        "the entry carries the session's label"
+    );
+
+    // Teardown: release the gate, close stdin, let the process end.
+    let _ = go_tx.send(());
+    gate.closed.store(true, Ordering::SeqCst);
     server.close_stdin();
     server.join();
 }
