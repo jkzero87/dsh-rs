@@ -45,6 +45,8 @@ cargo build --release --target x86_64-unknown-linux-musl -p dsh-runner
 
 The differential tests need the original dsh and plugin sources plus real session logs; see RESULTS.md for each piece's exact commands.
 
+Desktop icon: `tools/install_desktop.sh` installs the `dsh-rs` desktop entry and icon under `~/.local/share` (run it twice safely; `--uninstall` removes only those two files).
+
 ## License
 
 MIT. DeepSeek Harness is MIT (Copyright 2026 DeepSeek); code rewritten after it keeps its notices — see [NOTICE](NOTICE). Independent project, not affiliated with DeepSeek.

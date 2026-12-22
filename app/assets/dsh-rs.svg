@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- dsh-rs desktop icon: a terminal prompt with RS, in the app's own
+       colours (cyan #22E4F2, pink #FF2E88, base #050E14, hairline #17474D
+       from theme.rs). Original drawing; no brand mark. -->
+  <rect width="128" height="128" rx="28" fill="#050E14"/>
+  <rect x="1.5" y="1.5" width="125" height="125" rx="26.5" fill="none" stroke="#17474D" stroke-width="3"/>
+  <text x="64" y="87" text-anchor="middle" font-family="'DejaVu Sans Mono',monospace" font-size="52" font-weight="bold"><tspan fill="#22E4F2">&gt;</tspan><tspan fill="#FF2E88">RS</tspan></text>
+</svg>

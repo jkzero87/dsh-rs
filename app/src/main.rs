@@ -33,12 +33,14 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 mod client;
+mod notify;
 mod state;
 mod theme;
 #[cfg(test)]
 mod layout_test;
 
 use client::{next_batch, Client, ClientOpts, ServerMsg};
+use notify::NotifyEvent;
 use state::{
     defer_sentence, todo_header, todo_header_not_updated, todo_shown_status, AppMsg,
     ApprovalStatus, ChatState, Changes, DeltaEffect, Item,
@@ -1124,11 +1126,16 @@ impl ChatView {
                             return false;
                         };
                         let session_id = raw.to_string();
-                        let ch = {
+                        let (ch, started) = {
                             let chat = self.ensure_session(&session_id);
-                            chat.state.apply(AppMsg::Event(env.clone()))
+                            let ch = chat.state.apply(AppMsg::Event(env.clone()));
+                            // The turn's start mark, read before the idle
+                            // status clears it: `turn/end` precedes the idle
+                            // on the wire (serve.rs `mark_idle`).
+                            (ch, chat.started)
                         };
                         self.sync(&session_id, ch, cx);
+                        self.note_live_event(&session_id, env, started, cx);
                     }
                 }
                 "session.delta" => {
@@ -1170,12 +1177,22 @@ impl ChatView {
                         return false;
                     };
                     let session_id = raw.to_string();
+                    // The command the notification would carry, read before
+                    // `params` moves into the state: the request's target,
+                    // never the call's arguments.
+                    let command = notify::approval_command(&params);
                     let ch = {
                         let chat = self.ensure_session(&session_id);
                         chat.state.apply(AppMsg::ApprovalRequest { id, params })
                     };
                     let approval_shown = ch.approval_shown;
                     self.sync(&session_id, ch, cx);
+                    if approval_shown {
+                        // One notification per new card: a repeated request
+                        // id does not set `approval_shown`, so the same ask
+                        // never notifies twice.
+                        self.notify(NotifyEvent::ApprovalNeeded { command }, cx);
+                    }
                     return approval_shown;
                 }
                 false
@@ -1206,9 +1223,80 @@ impl ChatView {
                     };
                     self.sync(&active, ch, cx);
                 }
+                // The engine died: the error banner shows it on screen;
+                // this is for when the window is not looked at.
+                self.notify(NotifyEvent::EngineDied, cx);
                 false
             }
         }
+    }
+
+    /// Notifications from a live `session.event` (the "notifications and
+    /// desktop icon" task): the turn's end and the automatic continues.
+    /// Only this branch — opening a session from the sidebar folds its log
+    /// through `on_events_response`, which never notifies — so past turns
+    /// of an opened session say nothing. `started` is the session's turn
+    /// start mark, read before the idle status clears it.
+    fn note_live_event(
+        &mut self,
+        session: &str,
+        env: &Value,
+        started: Option<Instant>,
+        cx: &mut Context<Self>,
+    ) {
+        if env.get("type").and_then(Value::as_str) == Some("turn/end") {
+            let kind = env
+                .get("data")
+                .and_then(|data| data.get("reason"))
+                .and_then(|reason| reason.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let title = self.session_title(session);
+            let elapsed = started.map(|start| start.elapsed());
+            // An unknown reason kind says nothing rather than guessing;
+            // the user's stop (`aborted`/`interrupted`) decides to none.
+            if let Some(event) = notify::turn_end_event(kind, title, elapsed) {
+                self.notify(event, cx);
+            }
+        } else if let Some(event) = notify::auto_continue_event(env) {
+            // An automatic continue: the decision is made, nothing is sent.
+            self.notify(event, cx);
+        }
+    }
+
+    /// The decision and the send (the "notifications and desktop icon"
+    /// task): [`notify::decide`] is the pure part — event + window active
+    /// -> notification or none; this supplies the window's active state
+    /// and logs a failed spawn (one line), so the window never blocks.
+    fn notify(&mut self, event: NotifyEvent, cx: &mut Context<Self>) {
+        let window_active = cx
+            .update_window(self.window_handle, |_, window, _| {
+                window.is_window_active()
+            })
+            .unwrap_or(false);
+        if let Some(notification) = notify::decide(&event, window_active) {
+            if let Err(e) = notify::send(&notification) {
+                notify::log_send_failure(&notification.summary, &e);
+            }
+        }
+    }
+
+    /// The title a notification carries for a session: its sidebar row's
+    /// title once the list knows it, else the session folder's basename (a
+    /// brand-new session's row arrives only after its first idle), else
+    /// the plain word.
+    fn session_title(&self, session: &str) -> String {
+        self.rows
+            .iter()
+            .find(|row| row.id == session)
+            .map(|row| row.title.clone())
+            .or_else(|| {
+                self.sessions
+                    .get(session)
+                    .and_then(|chat| chat.folder.as_deref())
+                    .map(folder_name)
+            })
+            .unwrap_or_else(|| "session".to_string())
     }
 
     /// The session on screen, if any (piece 10 step 4b).
@@ -3319,26 +3407,39 @@ fn resolve_cwd(value: &str) -> String {
 /// Where to find the server binary: explicit path, else walk up from the
 /// executable's directory for target/release/dsh-rs, then target/debug/dsh-rs
 /// (the app lives in app/, the server in the repo root's target/), else PATH.
+/// Launched from the desktop menu there is no terminal PATH, so the walk-up
+/// from the executable — which does not need PATH — is what finds the
+/// engine (the "desktop icon" task checked this).
 fn resolve_server(explicit: Option<String>) -> String {
     if let Some(p) = explicit {
         return p;
     }
-    let mut dir: std::path::PathBuf = std::env::current_exe()
+    let start: std::path::PathBuf = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| std::path::PathBuf::from("."));
+    match find_server_above(&start) {
+        Some(candidate) => candidate.to_string_lossy().into_owned(),
+        None => "dsh-rs".to_string(),
+    }
+}
+
+/// Walk `dir` and its parents for `target/{release,debug}/dsh-rs`; the
+/// first hit wins. Pure — it takes the starting directory (the executable's
+/// own), so a test can feed it a synthetic tree.
+fn find_server_above(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut dir = dir.to_path_buf();
     loop {
         for sub in ["release", "debug"] {
             let candidate = dir.join("target").join(sub).join("dsh-rs");
             if candidate.is_file() {
-                return candidate.to_string_lossy().into_owned();
+                return Some(candidate);
             }
         }
         if !dir.pop() {
-            break;
+            return None;
         }
     }
-    "dsh-rs".to_string()
 }
 
 /// Asset source (piece 10 step 5): the kit's icon catalog plus the app's
@@ -3397,6 +3498,12 @@ fn main() {
             options.window_bounds =
                 Some(WindowBounds::centered(None, size(px(960.), px(700.)), cx));
             options.window_decorations = Some(WindowDecorations::Client);
+            // The window's app id matches the desktop file the installer
+            // writes (~/.local/share/applications/dsh-rs.desktop), so the
+            // dock groups the window under the dsh-rs icon: Wayland takes
+            // it as the xdg_toplevel app_id, X11 as WM_CLASS (the
+            // "desktop icon" task).
+            options.app_id = Some("dsh-rs".to_string());
             options.titlebar = Some(TitlebarOptions {
                 title: Some(folder.into()),
                 ..TitleBar::title_bar_options()
@@ -3430,4 +3537,58 @@ fn main() {
             )
             .detach_and_log_err(cx);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    // No `use super::*`: globbing the crate root trips a rustc 1.100.0
+    // recursion limit while expanding `#[test]` (the bin target is fine);
+    // explicit imports keep the test target building.
+    use super::find_server_above;
+
+    /// A synthetic tree: the repo root's `target/release/dsh-rs` exists,
+    /// the app's own `target` carries none. Walking up from the app's
+    /// directory finds the engine — that is how the menu launch, which has
+    /// no terminal PATH, finds it (the "desktop icon" task).
+    #[test]
+    fn server_found_by_walking_up_from_the_app_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "dsh-app-resolve-{}-found",
+            std::process::id()
+        ));
+        let bin = root.join("target/release/dsh-rs");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"").unwrap();
+        let start = root.join("app/target/release");
+        assert_eq!(find_server_above(&start), Some(bin));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The debug build is found too: a tree with only the debug binary
+    /// resolves to it.
+    #[test]
+    fn debug_build_is_found_too() {
+        let root = std::env::temp_dir().join(format!(
+            "dsh-app-resolve-{}-debug",
+            std::process::id()
+        ));
+        let bin = root.join("target/debug/dsh-rs");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"").unwrap();
+        assert_eq!(find_server_above(&root), Some(bin));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// No binary anywhere in the tree: the walk returns None, and the
+    /// caller falls back to the bare name on PATH.
+    #[test]
+    fn no_server_in_the_tree_is_none() {
+        let root = std::env::temp_dir().join(format!(
+            "dsh-app-resolve-{}-none",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("app/target/release")).unwrap();
+        assert_eq!(find_server_above(&root.join("app/target/release")), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

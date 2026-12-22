@@ -271,9 +271,11 @@ impl TodoState {
 }
 
 /// Steps without a `todo_write` after which the advisory reminder enters the
-/// conversation (the 2026-12-21 task): dsh's default of 64 never fired in a
-/// real 170-step session where the model stopped updating the list at step 2
-/// of 4; 40 is the interval the binary deploys with the task list on.
+/// conversation (the 2026-12-21 task): 40 is the interval the binary deploys
+/// with the task list on. The real 170-step session that motivated the task —
+/// where the model stopped updating the list at step 2 of 4 — predates the
+/// reminder: it was not wired then, so no interval, dsh's 64 included, could
+/// have fired in it.
 pub const REMINDER_INTERVAL_STEPS: u32 = 40;
 
 /// The advisory reminder (dsh `todo-reminder`): an unfinished list that stays

@@ -3353,3 +3353,46 @@ Checks: `cargo test --release -p dsh-agent` 201 passed / 0 failed / 11 ignored (
 tests/todo_reminder.rs); app tests 94 passed / 0 failed (6 new); `cargo clippy --all-targets`
 exits 0 in both workspaces (the three pre-existing lints are the only warnings); both release
 builds succeed.
+
+## Notifications and desktop icon (2026-12-21)
+
+The app now says so when something happened while its window was not looked at,
+and it can be launched from the desktop menu with its own icon.
+
+**Notifications** (`app/src/notify.rs`, decided in one pure function). The
+decision takes the event and whether the window was active and returns the
+notification or nothing — with the window active nothing goes out. A finished
+turn notifies "Done" plus the session title and the elapsed time; a turn ended
+by a limit, by an error, or by the engine dying says which; an approval asks
+"Needs your permission" plus the request's target — the exact command for bash,
+the resolved path for edit/write — clamped to 100 characters and one line. The
+user's stop and the automatic continues never notify; at most one notification
+per event (one `turn/end` per turn, one new approval card, one death). A
+notification carries no reasoning and no file contents: the approval text is
+the target, never the call's arguments. `notify-send` is spawned without a
+shell and never waited on; a missing binary or a failed spawn is one line in
+the app's log and the run goes on. Only live events notify — opening a session
+from the sidebar folds its log silently.
+
+**Desktop icon.** `app/assets/dsh-rs.svg` is an original terminal-prompt icon
+(the app's cyan `#22E4F2` and pink `#FF2E88` on the base `#050E14`; no brand
+mark). `tools/install_desktop.sh` writes `~/.local/share/applications/dsh-rs.desktop`
+and the icon under `~/.local/share/icons/hicolor/scalable/apps`, with an
+absolute path to `app/target/release/dsh-app`; running it twice changes nothing
+(identical content is left untouched, mtime included), and `--uninstall` removes
+only those two files. The window's app id is `dsh-rs` (`WindowOptions.app_id`),
+matching the desktop file, so the dock shows the icon (Wayland xdg_toplevel
+app_id, X11 WM_CLASS + StartupWMClass).
+
+**Menu launch without PATH.** The engine lookup walks up from the executable
+(`app/target/release/dsh-app` -> the repo root's `target/release/dsh-rs`), so
+the menu launch — which has no terminal PATH — finds the engine; the walk-up is
+now a pure function (`find_server_above`) with three unit tests. Verified on the
+real binary: `env -i` (no PATH, no DISPLAY) started the app and it spawned
+`/home/jkzero/dsh-rs/target/release/dsh-rs serve`.
+
+Checks: app tests 107 passed / 0 failed (`cargo test --release`, 13 new: 10
+decision/text-limit tests in notify.rs, 3 engine-lookup tests); `cargo clippy
+--all-targets` in app exits 0 with no warnings; both release builds succeed
+(`app: cargo build --release`, root: `cargo build --release -p dsh-agent`);
+`desktop-file-validate` passes on the installed desktop file.

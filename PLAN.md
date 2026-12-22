@@ -67,7 +67,7 @@ Needed, in this order:
 - [x] task list
 - [x] background commands
 - [ ] file changes per turn, in colour
-- [ ] notifications and desktop icon
+- [x] notifications and desktop icon (notify-send when the window is away; `tools/install_desktop.sh` writes the desktop entry and icon)
 
 Useful, after those: questions with options; root terminal; images and attachments; progress and time left; repeated-call reminder; @ files and / commands; search, rename, archive and export sessions; model and permission choice; verified sources; go back to an earlier message.
 Later: skills; plan mode; files and terminal beside the chat; scheduled tasks; time per step panel; worktree per agent.
