@@ -265,6 +265,13 @@ pub struct ChatState {
     /// `step/start` and a `reset` delta clear it; the first delta of a step
     /// (any kind, `tool` included) sets it.
     delta_start: Option<Instant>,
+    /// Total output tokens of every finished step that produced a rate —
+    /// the session average's numerator, beside `tok_per_s`' last step.
+    rate_tokens: u64,
+    /// Total time from first delta to step end of those same steps — the
+    /// average's denominator. Both fold through `record_usage`, so a session
+    /// opened from the sidebar rebuilds them from its log's events.
+    rate_ms: u64,
 }
 
 impl ChatState {
@@ -289,6 +296,8 @@ impl ChatState {
             last_turn_failed: false,
             tok_per_s: None,
             delta_start: None,
+            rate_tokens: 0,
+            rate_ms: 0,
         }
     }
 
@@ -725,10 +734,28 @@ impl ChatState {
         // tok/s needs the step's output mark; a message with no deltas (a
         // replayed log) has none, so the rate keeps its old value.
         if let Some(start) = self.delta_start {
-            if let Some(rate) = tok_rate(output, start.elapsed()) {
-                self.tok_per_s = Some(rate);
-            }
+            self.note_rate(output, start.elapsed());
         }
+    }
+
+    /// Fold one finished step's output sample. The step's rate becomes the
+    /// footer's tok/s; its output tokens and its time — first delta to step
+    /// end — join the session average. A step under the sample floor (a
+    /// short blip) joins neither, so neither number goes noisy.
+    fn note_rate(&mut self, output: u64, elapsed: Duration) {
+        let Some(rate) = tok_rate(output, elapsed) else {
+            return;
+        };
+        self.tok_per_s = Some(rate);
+        self.rate_tokens = self.rate_tokens.saturating_add(output);
+        self.rate_ms = self.rate_ms.saturating_add(elapsed.as_millis() as u64);
+    }
+
+    /// The session average: total output tokens over total time from first
+    /// delta to step end, across every finished step of the session that
+    /// produced a rate. `None` while no step has.
+    pub fn avg_tok_per_s(&self) -> Option<u32> {
+        avg_rate(self.rate_tokens, self.rate_ms)
     }
 
     /// Finalize a step's `assistant/message`: partial rows (deltas on) get
@@ -1176,6 +1203,18 @@ fn tok_rate(tokens: u64, elapsed: Duration) -> Option<u32> {
     Some(((per_mille + ms / 2) / ms) as u32)
 }
 
+/// The session average rate: total output tokens over total time from first
+/// delta to step end, across every finished step that produced a rate —
+/// rounded like `tok_rate`. Under the sample floor (20 tokens, 200 ms) it is
+/// `None`, so the average never shows before the first real step.
+fn avg_rate(tokens: u64, ms: u64) -> Option<u32> {
+    if tokens < 20 || ms < 200 {
+        return None;
+    }
+    let per_mille = tokens.saturating_mul(1000);
+    Some(((per_mille + ms / 2) / ms) as u32)
+}
+
 /// Step 7: one status bar segment. `amber` marks the context part, which the
 /// view paints `nn_amber` from 80 % up; the rest keep the muted footer
 /// colour.
@@ -1209,9 +1248,10 @@ fn elapsed_text(seconds: u64) -> String {
 
 /// Step 7: the status bar footer's parts, in order, joined later with " · ".
 /// A part is left out when it has no value: the step shows only while the
-/// turn runs, and context, cache and tok/s need their usage sample. Pure so
-/// the tests can check it; the view paints the parts and the text probe
-/// stores the joined line.
+/// turn runs, and context, cache and tok/s need their usage sample — the
+/// speed carries the session average beside it, "(avg 141)", once one exists.
+/// Pure so the tests can check it; the view paints the parts and the text
+/// probe stores the joined line.
 #[allow(clippy::too_many_arguments)]
 pub fn footer_parts(
     status: &str,
@@ -1221,6 +1261,7 @@ pub fn footer_parts(
     context_tokens: Option<u64>,
     cache_percent: Option<u8>,
     tok_per_s: Option<u32>,
+    avg_tok_per_s: Option<u32>,
     context_window: u64,
     model: &str,
 ) -> Vec<FooterPart> {
@@ -1261,8 +1302,14 @@ pub fn footer_parts(
         });
     }
     if let Some(tok_per_s) = tok_per_s {
+        // The last step's rate, with the session average beside it once one
+        // exists: "226 tok/s (avg 141)".
+        let text = match avg_tok_per_s {
+            Some(avg) => format!("{tok_per_s} tok/s (avg {avg})"),
+            None => format!("{tok_per_s} tok/s"),
+        };
         parts.push(FooterPart {
-            text: format!("{tok_per_s} tok/s"),
+            text,
             amber: false,
         });
     }
@@ -1284,6 +1331,7 @@ pub fn footer_text(
     context_tokens: Option<u64>,
     cache_percent: Option<u8>,
     tok_per_s: Option<u32>,
+    avg_tok_per_s: Option<u32>,
     context_window: u64,
     model: &str,
 ) -> String {
@@ -1295,6 +1343,7 @@ pub fn footer_text(
         context_tokens,
         cache_percent,
         tok_per_s,
+        avg_tok_per_s,
         context_window,
         model,
     )
@@ -2307,6 +2356,130 @@ mod tests {
         assert_eq!(tok_rate(100, Duration::from_millis(300)), Some(333));
     }
 
+    /// The session average over a known sequence of finished steps: total
+    /// output tokens over total time from first delta to step end.
+    #[test]
+    fn avg_rate_over_known_steps() {
+        // One step: 226 tokens in 1000 ms = 226 tok/s, average included.
+        assert_eq!(avg_rate(226, 1000), Some(226));
+        // Three steps — (500 tok, 2000 ms), (300 tok, 1000 ms), (100 tok,
+        // 500 ms): 900 tokens over 3500 ms ≈ 257 tok/s.
+        assert_eq!(avg_rate(900, 3500), Some(257));
+        // The sample floor holds for the totals too: no average before the
+        // first real step.
+        assert_eq!(avg_rate(0, 0), None);
+        assert_eq!(avg_rate(19, 5000), None);
+        assert_eq!(avg_rate(500, 199), None);
+    }
+
+    /// `note_rate` folds each finished step into the footer's rate and the
+    /// session average; a step under the sample floor joins neither.
+    #[test]
+    fn note_rate_folds_steps_into_the_average() {
+        use std::time::Duration;
+        let mut st = ChatState::new("");
+        // Step 1: 500 tokens in 2000 ms = 250 tok/s; the average equals it
+        // with a single step.
+        st.note_rate(500, Duration::from_millis(2000));
+        assert_eq!(st.tok_per_s, Some(250));
+        assert_eq!(st.avg_tok_per_s(), Some(250));
+        // Step 2: the footer's rate is the last step's; the average covers
+        // both — 800 tokens over 3000 ms ≈ 267 tok/s.
+        st.note_rate(300, Duration::from_millis(1000));
+        assert_eq!(st.tok_per_s, Some(300));
+        assert_eq!(st.avg_tok_per_s(), Some(267));
+        // A blip under the floor joins neither total, and does not replace
+        // the last step's rate.
+        st.note_rate(10, Duration::from_millis(5000));
+        assert_eq!(st.tok_per_s, Some(300));
+        assert_eq!(st.rate_tokens, 800);
+        assert_eq!(st.avg_tok_per_s(), Some(267));
+    }
+
+    /// The footer's speed part carries the session average beside the last
+    /// step's rate: "226 tok/s (avg 141)".
+    #[test]
+    fn footer_speed_shows_the_session_average() {
+        assert_eq!(
+            footer_text(
+                "running",
+                None,
+                true,
+                3,
+                None,
+                None,
+                Some(226),
+                Some(141),
+                131_072,
+                "m"
+            ),
+            "running · step 3 · 226 tok/s (avg 141) · m"
+        );
+        // Before any step has produced a rate, the average is absent.
+        assert_eq!(
+            footer_text(
+                "running",
+                None,
+                true,
+                1,
+                None,
+                None,
+                Some(226),
+                None,
+                131_072,
+                "m"
+            ),
+            "running · step 1 · 226 tok/s · m"
+        );
+        // No rate at all: no speed part, average included.
+        assert!(footer_parts(
+            "idle", None, false, 0, None, None, None, Some(141), 131_072, "m"
+        )
+        .iter()
+        .all(|part| !part.text.contains("tok/s")));
+    }
+
+    /// The speed folds through the real event path: a step's first delta
+    /// marks the output start, its assistant/message folds the usage. The
+    /// average rebuilds from folded events, so a session opened from the
+    /// sidebar — whose log folds through the same events — gets it too.
+    #[test]
+    fn speed_folds_through_delta_and_message() {
+        use std::time::Duration;
+        let mut st = ChatState::new("");
+        // A fast sample is under the 200 ms floor: no rate, nothing folded —
+        // as in a replayed log, whose events carry no deltas.
+        st.apply_delta(1, "text", "hello");
+        st.apply(assistant_message_with_usage(json!({ "outputTokens": 100 })));
+        assert_eq!(st.tok_per_s, None);
+        assert_eq!(st.avg_tok_per_s(), None);
+        assert_eq!(st.rate_tokens, 0);
+        // Two finished steps with real elapsed time: each step/start clears
+        // the mark, each delta sets it, each message folds the sample.
+        for (step, tokens) in [(2u64, 100u64), (3, 400)] {
+            st.apply(AppMsg::Event(env(
+                "step/start",
+                json!({ "turn": 1, "step": step }),
+            )));
+            st.apply_delta(step, "text", "x");
+            std::thread::sleep(Duration::from_millis(220));
+            st.apply(assistant_message_with_usage(json!({ "outputTokens": tokens })));
+        }
+        // Both steps folded their output into the totals; the footer shows
+        // the last step's rate with the average beside it. Loose bounds keep
+        // the test off the scheduler's shoulder — the exact values are the
+        // known-sequence tests' job.
+        assert_eq!(st.rate_tokens, 500);
+        let last = st.tok_per_s.expect("a rate after real samples");
+        let avg = st.avg_tok_per_s().expect("an average after real samples");
+        assert!((100..100_000).contains(&last), "last rate {last}");
+        assert!((100..100_000).contains(&avg), "average {avg}");
+        let line = footer_text(
+            "running", None, true, 3, None, None, st.tok_per_s, st.avg_tok_per_s(), 131_072, "m",
+        );
+        assert!(line.contains("(avg "), "footer line: {line}");
+    }
+
     #[test]
     fn footer_text_with_all_parts_and_none() {
         // Every part present: status + elapsed, step (running), context,
@@ -2320,6 +2493,7 @@ mod tests {
                 Some(42_310),
                 Some(96),
                 Some(182),
+                None,
                 131_072,
                 "qwen4-35b-a3b-nvfp4"
             ),
@@ -2336,6 +2510,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 131_072,
                 "qwen4-35b-a3b-nvfp4"
             ),
@@ -2343,10 +2518,21 @@ mod tests {
         );
         // The context part turns amber from 80 % up.
         let context_part = |tokens: u64| {
-            footer_parts("idle", None, false, 0, Some(tokens), None, None, 131_072, "m")
-                .into_iter()
-                .find(|part| part.text.contains('/'))
-                .unwrap()
+            footer_parts(
+                "idle",
+                None,
+                false,
+                0,
+                Some(tokens),
+                None,
+                None,
+                None,
+                131_072,
+                "m",
+            )
+            .into_iter()
+            .find(|part| part.text.contains('/'))
+            .unwrap()
         };
         assert!(context_part(110_000).amber); // 83 %
         assert!(!context_part(42_310).amber); // 32 %
@@ -2362,7 +2548,18 @@ mod tests {
     fn footer_elapsed_time_in_minutes() {
         // The audit's 601 s run shows as minutes, not seconds.
         assert_eq!(
-            footer_text("running", Some(601), true, 1, None, None, None, 131_072, "m"),
+            footer_text(
+                "running",
+                Some(601),
+                true,
+                1,
+                None,
+                None,
+                None,
+                None,
+                131_072,
+                "m"
+            ),
             "running (10m 01s) · step 1 · m"
         );
         // The format function itself, at every edge.

@@ -2367,7 +2367,7 @@ impl Render for ChatView {
         // left out. The pure builder lives in state.rs; the whole line lands
         // in the text probe so the layout tests can read it. One line always:
         // nowrap and clipped at the right edge.
-        let (step, context_tokens, cache_percent, tok_per_s) = self
+        let (step, context_tokens, cache_percent, tok_per_s, avg_tok_per_s) = self
             .active_chat()
             .map(|chat| {
                 (
@@ -2375,9 +2375,10 @@ impl Render for ChatView {
                     chat.state.context_tokens,
                     chat.state.cache_percent,
                     chat.state.tok_per_s,
+                    chat.state.avg_tok_per_s(),
                 )
             })
-            .unwrap_or((0, None, None, None));
+            .unwrap_or((0, None, None, None, None));
         let footer_parts = if empty_session {
             Vec::new()
         } else {
@@ -2389,6 +2390,7 @@ impl Render for ChatView {
                 context_tokens,
                 cache_percent,
                 tok_per_s,
+                avg_tok_per_s,
                 CONTEXT_WINDOW,
                 MODEL,
             )
@@ -2407,6 +2409,7 @@ impl Render for ChatView {
                     context_tokens,
                     cache_percent,
                     tok_per_s,
+                    avg_tok_per_s,
                     CONTEXT_WINDOW,
                     MODEL,
                 )
