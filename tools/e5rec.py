@@ -11,9 +11,12 @@ Run the GPU modes under tools/gpu_check.sh. The formats are in docs/e5-recording
       STEP: NAME[+k=v...]     one greedy request of prompts/NAME.txt, 256 tokens (k=v goes to BGEN)
             A,B               two at once: B is sent when A has begun to decode (needs --running 2)
             NAME!prefill:S    STOP S seconds after BGEN        NAME!decode:N   BSTOP after N tokens
+  e5rec.py python OUT              (GPU) Basalt's own Python server and original engine, with a tee between them:
+                                   a request closed during a 60K+ prefill, one closed while decoding, what follows
   e5rec.py tee DIR -- CMD...       pass-through between a server and its engine: DIR/{stdin.bin,stdout.bin,io.tsv}
 
-io.tsv: unix time, I (to the engine) or O (from it), byte offset, byte length in stdin.bin / stdout.bin.
+io.tsv: unix time, I (to the engine), O (from it) or E (its log), byte offset, byte length in
+stdin.bin / stdout.bin / stderr.bin.
 """
 import json, os, subprocess, sys, threading, time
 
@@ -36,8 +39,9 @@ class Rec:
     """The exact bytes of both directions, and an index with the time of each piece."""
     def __init__(self, d):
         os.makedirs(d, exist_ok=True)
-        self.f = {"I": open(os.path.join(d, "stdin.bin"), "wb"), "O": open(os.path.join(d, "stdout.bin"), "wb")}
-        self.at, self.ix, self.mu = {"I": 0, "O": 0}, open(os.path.join(d, "io.tsv"), "w", buffering=1), threading.Lock()
+        self.f = {"I": open(os.path.join(d, "stdin.bin"), "wb"), "O": open(os.path.join(d, "stdout.bin"), "wb"),
+                  "E": open(os.path.join(d, "stderr.bin"), "wb")}
+        self.at, self.ix, self.mu = {"I": 0, "O": 0, "E": 0}, open(os.path.join(d, "io.tsv"), "w", buffering=1), threading.Lock()
 
     def note(self, w, b):
         with self.mu:
@@ -57,8 +61,9 @@ class Engine:
         self.rec, self.lines, self.cv = Rec(out), [], threading.Condition()
         t = time.time()
         self.p = subprocess.Popen(argv + list(extra), cwd=e["cwd"], env={**os.environ, **e["env"], **(env or {})},
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(os.path.join(out, "stderr.log"), "wb"))
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         threading.Thread(target=self.pump, daemon=True).start()
+        threading.Thread(target=self.pump_log, daemon=True).start()
         self.wait(lambda l: l.startswith("READY"), 0, 180)
         log(f"engine ready in {time.time() - t:.1f}s, VRAM {vram()} MiB")
 
@@ -71,6 +76,10 @@ class Engine:
         with self.cv:
             self.lines.append((time.time(), "EOF"))
             self.cv.notify_all()
+
+    def pump_log(self):
+        for l in self.p.stderr:
+            self.rec.note("E", l)
 
     def send(self, line, body=b""):
         b = line.encode() + b"\n" + body
@@ -89,7 +98,7 @@ class Engine:
                     t, l = self.lines[i]
                     if pred(l):
                         return i, t, l
-                    if l == "EOF" or l.startswith("ERR"):
+                    if l == "EOF" or l.startswith(("ERR", "BWAIT")):
                         raise SystemExit(f"the engine said {l!r}")
                 i = len(self.lines)
                 if not self.cv.wait(max(0.01, end - time.time())) and time.time() > end:
@@ -121,8 +130,10 @@ class Request:
                 self.e.cv.wait(1)
 
     def end(self):
-        i, t, l = self.e.wait(lambda l: l.startswith(f"BDONE {self.slot} "), self.at)
-        w, ls = l.split(), [x for x in self.e.lines[self.at:i + 1]]
+        # a request stopped while its prompt is read never reaches the slot: BADM <slot> 0 is its last line
+        i, t, l = self.e.wait(lambda l: l.startswith(f"BDONE {self.slot} ") or l == f"BADM {self.slot} 0", self.at)
+        ls = [x for x in self.e.lines[self.at:i + 1]]
+        w = l.split() if l.startswith("BDONE") else ["", "", "0", "stopped_in_prefill", "0"] + ["0"] * 6
         first = next((x for x, y in ls if y.startswith(f"BT {self.slot} ")), None)
         done = next((y.split() for x, y in ls if y.startswith("DONE ")), None)
         reused = next((int(y.split()[1]) for x, y in ls if y.startswith("REUSED ")), 0)
@@ -132,7 +143,7 @@ class Request:
              "finish": w[3], "bgen_at": self.t, "first_token_s": first and round(first - self.t, 4), "end_s": round(t - self.t, 4),
              "prefill_ms": done and float(done[3]), "decode_ms": float(w[4]), "accepted": int(w[5]), "offered": int(w[6]),
              "windows": int(w[7]), "hits": int(w[8]), "lookups": int(w[9]), "offloaded": int(w[10]), "vram_mib": vram(),
-             "pmatch": self.match, "bdone": l}
+             "pmatch": self.match, "last_line": l}
         log(f"{self.name}: prompt {self.n} reused {reused} out {len(toks)} {w[3]} ttft {f['first_token_s']} "
             f"decode {len(toks) / max(1e-9, f['decode_ms']) * 1000:.0f} tok/s accepted {w[5]}/{w[6]} hits {w[8]}/{w[9]} VRAM {f['vram_mib']}")
         return f
@@ -152,6 +163,8 @@ def run(out, a):
     if dump and not orig:
         env["BASALT_E5_DUMP"] = os.path.join(out, "tensors")
     e = Engine(out, orig, ["--reproducible"] if repro else [], env, running)
+    if not repro:
+        e.send("STATS")               # as the Python server does: CONV, XSLOT and XMAP lines
     res = []
     for step in a:
         if "," in step:
@@ -184,7 +197,7 @@ def tee(d, cmd):
     if "--serve" not in cmd:
         os.execv(cmd[0], cmd)
     rec = Rec(d)
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)   # the log stays the server's
 
     def pump_in():
         try:
@@ -201,6 +214,48 @@ def tee(d, cmd):
         sys.stdout.buffer.write(l)
         sys.stdout.buffer.flush()
     sys.exit(p.wait())
+
+
+def python_server(out):
+    """C2 extra. The client is e4c3.py's: chat() closes its socket after some seconds or some chunks."""
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    import e4c3
+    out = os.path.abspath(out)
+    os.makedirs(out, exist_ok=True)
+    wrap, port, slog = os.path.join(out, "engine"), e4c3.PY_PORT, os.path.join(out, "server.log")
+    open(wrap, "w").write(f'#!/bin/sh\nexec {sys.executable} {os.path.abspath(__file__)} tee {out} -- {e4c3.BASALT}/bin/basalt "$@"\n')
+    os.chmod(wrap, 0o755)
+    cmd = [f"{e4c3.BASALT}/.venv/bin/python", "-m", "serve.server", "--engine-bin", wrap, "--model", e4c3.MODEL, *e4c3.PY_FLAGS,
+           "--host", "127.0.0.1", "--port", str(port), "--api-key-file", e4c3.KEYFILE]
+    p = subprocess.Popen(cmd, cwd=e4c3.BASALT, stdin=subprocess.DEVNULL, stdout=open(slog, "wb"), stderr=subprocess.STDOUT)
+    res = []
+
+    def ask(what, name, **close):
+        text = open(os.path.join(PROMPTS, name + ".txt")).read()
+        sys_, user = text.split("<|im_start|>system\n")[1].split("<|im_end|>\n<|im_start|>user\n", 1)
+        user = user.rsplit("<|im_end|>\n<|im_start|>assistant", 1)[0]
+        t = time.time()
+        _, f = e4c3.chat(port, {"model": "qwen4-35b-a3b-nvfp4", "stream": True, "stream_options": {"include_usage": True}, "temperature": 0,
+                                "max_completion_tokens": 256, "messages": [{"role": "system", "content": sys_}, {"role": "user", "content": user}]}, **close)
+        res.append({"what": what, "prompt_name": name, "sent_at": t, **f})
+        log(what, {k: v for k, v in f.items() if k != "timings"}, "cached", (f.get("timings") or {}).get("cache_n"))
+    try:
+        end = time.time() + 180
+        while "weights  loaded" not in open(slog, errors="replace").read():
+            if p.poll() is not None or time.time() > end:
+                raise SystemExit("the server did not start: " + open(slog, errors="replace").read()[-1500:])
+            time.sleep(0.3)
+        log("python server ready")
+        ask("cancel_prefill", "p64k", close_after_s=6)
+        ask("next_after_prefill_cancel", "p500")
+        ask("same_prompt_again", "p64k")
+        ask("cancel_decode", "p4k", stop_after=40)
+        ask("next_after_decode_cancel", "p500")
+        ask("same_prompt_again_2", "p4k")
+    finally:
+        p.terminate()
+        p.wait(60)
+    json.dump({"binary": "original", "requests": res}, open(os.path.join(out, "client.json"), "w"), indent=1)
 
 
 def prompts():
@@ -223,6 +278,10 @@ def prompts():
     w["k30_a"] = chat(base + " Task D.", shared + "\nQuestion: what does the first file do?")
     w["k30_b"] = chat(base + " Task D.", shared + "\nQuestion: which of these files has the most error handling?")
     w["k30_sys"] = chat(base + " Task E, a changed first system message.", shared + "\nQuestion: what does the first file do?")
+    # what a client sends next: the first request, the reply it got, a new user turn
+    follow = "\n</think>\n\nIt defines a part of the agent.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    w["k30_next"] = w["k30_a"] + follow.format("Which errors can its functions return?")
+    w["k30_next2"] = w["k30_a"] + follow.format("Write a unit test for its first function.")
     w["p64k"] = chat(base + " Task F.", "List the public functions in these files.\n" + cut(every, 780000, 69000))
     print("source chars", len(every))
     for n, s in w.items():
@@ -236,6 +295,8 @@ if __name__ == "__main__":
         prompts()
     elif a[0] == "run":
         run(a[1], a[2:])
+    elif a[0] == "python":
+        python_server(a[1])
     elif a[0] == "tee":
         tee(a[1], a[3:])
     else:

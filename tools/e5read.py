@@ -3,12 +3,13 @@
 
   e5read.py c1|c4|c5|c3|c2|c2x     check one recording; exit 1 on the first failure
   e5read.py all                    every recording that is there
-  e5read.py finish-c1              after recording: write c1/reference/ from the two equal runs
+  e5read.py finish-c1|finish-c3    after recording: c1/reference/ from the two equal runs; c3/timeline.jsonl
+  e5read.py baseline               the table of speeds and rates, from c4
 """
 import array, hashlib, json, math, os, shutil, sys
 
 E5 = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scratch/e5")
-LAYERS, EXPERTS, TOPK = 40, 256, 10
+LAYERS, EXPERTS, TOPK = 40, 256, 8
 
 
 def need(ok, what):
@@ -29,15 +30,16 @@ def requests(run):
 
 
 def protocol(run):
-    """io.tsv + stdin.bin + stdout.bin -> [(unix time, 'I' or 'O', bytes)], every byte accounted for."""
-    data = {w: open(os.path.join(run, n), "rb").read() for w, n in (("I", "stdin.bin"), ("O", "stdout.bin"))}
-    at, out = {"I": 0, "O": 0}, []
+    """io.tsv and the .bin files -> [(unix time, 'I', 'O' or 'E', bytes)], every byte accounted for."""
+    names = {"I": "stdin.bin", "O": "stdout.bin", "E": "stderr.bin"}      # E only where the recorder ran the engine itself
+    data = {w: open(os.path.join(run, n), "rb").read() for w, n in names.items() if os.path.exists(os.path.join(run, n))}
+    at, out = dict.fromkeys(data, 0), []
     for l in open(os.path.join(run, "io.tsv")):
         t, w, off, n = l.split("\t")
         need(int(off) == at[w], f"{run}/io.tsv: a gap at {w} {off}")
         out.append((float(t), w, data[w][at[w]:at[w] + int(n)]))
         at[w] += int(n)
-    need(all(at[w] == len(data[w]) > 0 for w in at), f"{run}: io.tsv does not cover the bytes")
+    need(all(at[w] == len(data[w]) for w in at) and at["I"] and at["O"], f"{run}: io.tsv does not cover the bytes")
     return out
 
 
@@ -136,7 +138,7 @@ def c1():
 
 # ---- C4 ----------------------------------------------------------------------------------------------
 def c4_facts(es):
-    """One request's decode experts: entries (rows x 10 per layer) by where they ran, bytes and times."""
+    """One request's decode experts: entries (rows x 8 per layer) by where they ran, bytes and times."""
     f = {"vram": 0, "pcie": 0, "cpu": 0, "dropped": 0, "pcie_bytes": 0, "swaps": 0, "swap_bytes_in": 0, "swap_bytes_out": 0}
     for e in es:
         if e["ev"] == "experts":
@@ -166,16 +168,67 @@ def c4():
                 steps.setdefault(e["win"], []).append(e["layer"])
                 n += 1
             elif e["ev"] == "pexperts":
-                need(sum(c for _, c, _ in e["use"]) == e["rows"] * TOPK, "c4: prompt experts cover rows x 10")
+                need(sum(c for _, c, _ in e["use"]) == e["rows"] * TOPK, "c4: prompt experts cover rows x 8")
         need(all(l == list(range(LAYERS)) for l in steps.values()), "c4: every step has layers 0 to 39 in order")
         wins = [e["win"] for e in es if e["ev"] == "window"]
         need(wins == sorted(steps), f"c4 {r['name']}: the windows and the expert steps are the same steps")
-        f = c4_facts(es)
+        chunks = {e["pos"]: e for e in es if e["ev"] == "chunk"}
+        for pos, ch in chunks.items():
+            pe = [e for e in es if e["ev"] == "pexperts" and e["pos"] == pos]
+            ms = [e["ms"] for e in es if e["ev"] == "layer_ms" and e["pos"] == pos]
+            need(sorted(e["layer"] for e in pe) == list(range(LAYERS)), f"c4 {r['name']}: prompt experts of every layer")
+            need(len(ms) == 1 and len(ms[0]) == LAYERS and 0 < sum(ms[0]) <= 1.02 * (ch["t1"] - ch["t0"]), "c4: layer times")
+        need(chunks, f"c4 {r['name']}: no prompt chunk")
+        # the engine's counts leave out the windows that read the prompt's last tokens
+        tail = {e["win"] for e in es if e["ev"] == "window" and e["kind"] == "prompt_tail"}
+        f = c4_facts(e for e in es if e.get("win") not in tail)
         need(f["vram"] == r["hits"], f"c4 {r['name']}: VRAM entries {f['vram']}, the engine counted {r['hits']}")
         need(f["vram"] + f["cpu"] == r["lookups"], f"c4 {r['name']}: lookups")
         need(f["pcie"] == r["offloaded"], f"c4 {r['name']}: PCIe entries")
     need(sum(e["ev"] == "swaps" for e in ev), "c4: no swap rounds")
     print(f"c4 ok: {len(reqs)} requests, {n} layer steps; VRAM, CPU and PCIe entries equal the engine's own counts")
+
+
+# ---- C3 ----------------------------------------------------------------------------------------------
+def finish_c3():
+    """c3/timeline.jsonl: the memory events, the engine's memory lines and its log lines on one clock (Unix seconds)."""
+    run = os.path.join(E5, "c3")
+    ev = jsonl(f"{run}/events.jsonl")
+    base = ev[0]["unix_ms"] - ev[0]["t"]
+    rows = [((base + e["t0"]) / 1000, {"what": "kv_" + e["op"], **{k: v for k, v in e.items() if k not in ("ev", "op")}})
+            for e in ev if e["ev"] == "kv"]
+    for t, w, b in protocol(run):
+        l = b.decode(errors="replace").strip()
+        if w == "O" and l.startswith(("PROMPT ", "PMATCH ", "RESUME ", "REUSED ", "CONV ", "BDONE ")):
+            rows.append((t, {"what": "line", "text": l}))
+        elif w == "E" and ("conversation cache: the outgoing" in l or "conversation cache: restored" in l):
+            rows.append((t, {"what": "log", "text": l}))
+    with open(f"{run}/timeline.jsonl", "w") as f:
+        for t, d in sorted(rows, key=lambda x: x[0]):
+            f.write(json.dumps({"unix": round(t, 4), **d}) + "\n")
+
+
+def c3():
+    run = os.path.join(E5, "c3")
+    reqs, tl = {r["name"]: r for r in requests(run)}, jsonl(f"{run}/timeline.jsonl")
+    kv = [e for e in tl if e["what"].startswith("kv_")]
+    need([e["unix"] for e in tl] == sorted(e["unix"] for e in tl), "c3: the timeline is in order")
+    for e in kv:
+        (c0, c1), (b0, b1), (s0, s1) = e["cells"], e["kv_bytes"], e["expert_slots"]
+        grow = e["what"] == "kv_grow"
+        need((c1 > c0 and b1 >= b0) if grow else (c1 < c0 and b1 <= b0), "c3: a grow grows, a release releases")
+        if grow:
+            need(s0 - s1 == len(e["evicted_experts"]), "c3: the slots a grow takes are the experts it evicts")
+        need(e["vram_used"] < 16 * 2 ** 30, "c3: VRAM")
+    need({e["what"] for e in kv} == {"kv_grow", "kv_release"}, "c3: both kinds of event")
+    for a, b in zip(kv, kv[1:]):
+        need(b["cells"][0] == a["cells"][1], "c3: the cells of one event are where the last one left them")
+    shared = reqs["k30_a"]["prompt_tokens"] - 5         # up to the turn checkpoint, 5 tokens before the prompt's end
+    need(reqs["k30_next"]["reused"] == reqs["k30_next2"]["reused"] == shared, "c3: a next turn reuses the checkpoint")
+    need(reqs["k30_b"]["reused"] == reqs["k30_sys"]["reused"] == 0, "c3: no reuse past a change inside a message")
+    text = " ".join(e.get("text", "") for e in tl)
+    need(f"restored {shared} tokens" in text, "c3: one restore from RAM")
+    print(f"c3 ok: {len(kv)} grow and release events, {len(tl)} timeline rows, {shared} tokens reused live and from RAM")
 
 
 # ---- C5 ----------------------------------------------------------------------------------------------
@@ -206,11 +259,26 @@ def c5():
     print(f"c5 ok: {n} steps; source: [steps, proposed, accepted] {src}")
 
 
+def baseline():
+    run = os.path.join(E5, "c4")
+    reqs = requests(run)
+    print("| prompt tokens | first token (s) | prefill (tok/s) | decode (tok/s) | expert hit rate, decode | drafts accepted | VRAM (MiB) |")
+    print("|---|---|---|---|---|---|---|")
+    for r in reqs:
+        print(f"| {r['prompt_tokens']} | {r['first_token_s']:.2f} | {r['prompt_tokens'] / r['prefill_ms'] * 1000:.0f} | "
+              f"{len(r['tokens']) / r['decode_ms'] * 1000:.0f} | {100 * r['hits'] / r['lookups']:.1f}% | "
+              f"{r['accepted']}/{r['offered']} ({100 * r['accepted'] / r['offered']:.0f}%) | {r['vram_mib']} |")
+
+
 if __name__ == "__main__":
     a = sys.argv[1:] or ["help"]
     known = {k: v for k, v in globals().items() if k in ("c1", "c4", "c5", "c3", "c2", "c2x")}
     if a[0] == "finish-c1":
         finish_c1()
+    elif a[0] == "finish-c3":
+        finish_c3()
+    elif a[0] == "baseline":
+        baseline()
     elif a[0] == "all":
         for k in known:
             if os.path.isdir(os.path.join(E5, {"c5": "c4", "c2x": "c2/python"}.get(k, k))):

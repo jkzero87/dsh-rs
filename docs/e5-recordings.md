@@ -11,14 +11,14 @@ and checked on the CPU. The data is in `scratch/e5/` (not in git); this file say
 
 Common to all recordings:
 
-- Model: 40 layers (0 to 39), 256 experts per layer (10,240 in total), 10 experts per token and layer, width 2048,
+- Model: 40 layers (0 to 39), 256 experts per layer (10,240 in total), 8 experts per token and layer, width 2048,
   residual of 4 streams = 8192 values per token.
 - Requests are greedy, 256 output tokens, sent straight to the engine child over its line protocol. The prompts are
   `scratch/e5/prompts/NAME.txt`: UTF-8 with the chat template's marks, cut from this repo's sources at commit `12b7cad`.
 - `events.jsonl`: one JSON object per line, written by an instrumented copy of Basalt (`scratch/e5/basalt-src`).
   `t`, `t0`, `t1` are milliseconds of one monotonic clock; the first line (`ev: start`) pairs it with Unix time.
 - `requests.json`: per request the token ids of the reply, times, draft and expert counts, VRAM, and the engine's own
-  `BDONE` line.
+  `last line for it.
 - `stdin.bin`, `stdout.bin`: every byte to and from the engine. `io.tsv` has one row per piece: Unix time, direction
   (`I` to the engine, `O` from it, `E` its log), byte offset, byte length.
 - **Production mode is not repeatable**: experts are split between GPU and CPU by measured time, so a greedy reply can
@@ -47,3 +47,29 @@ binary gave the same tokens and the same top 20 log-probabilities, byte for byte
 Used by: E5b. The agent can check on the CPU: tokenizer output against `input`; tensor reading, shapes and the 4-stream
 layout; the embedding against layer -1; any CPU forward pass, layer by layer, at layers 0, 20 and 39; greedy selection
 and the top 20 order. Still needs one `gpu_check.sh` run: the agent's own GPU kernels against these tensors and logits.
+
+## C4: expert cache (E5e)
+
+Production mode, `scratch/e5/c4/events.jsonl`, the four prompts in order on a fresh engine. An `ev: prompt` line starts
+each request (`ids` = its input tokens). Lines before the first one are the engine's own warm-up.
+
+| `ev` | Meaning | Example |
+|---|---|---|
+| `experts` | one decode step (`win`) and layer | `{"ev":"experts","t":45950687.490,"win":0,"layer":0,"rows":4,"k":8,"ids":[8,223,...],"kind":[0,-1,...],"pcie_bytes":0,"cpu_jobs":6,"plan_ms":0.154,"cpu_ms":0.429,"ext":1}` |
+| `swaps` | one round of the adaptive cache, `[layer in, expert in, slot, layer out, expert out]` | `{"ev":"swaps","t":45950710.171,"win":0,"swaps":[[29,96,6668,7,94],...],"bytes_in":23003344,"bytes_out":0}` |
+| `pexperts` | one prompt chunk and layer, `use` = `[expert, rows routed to it, where]` | `{"ev":"pexperts","pos":0,"layer":0,"rows":494,"k":8,"use":[[0,11,0],[1,28,1],...],"copied_bytes":...}` |
+| `layer_ms` | GPU time of each layer of a prompt chunk | `{"ev":"layer_ms","pos":0,"rows":494,"ms":[40 numbers]}` |
+
+- `ids` and `kind` are row by row, `k` = 8 per row. Where an expert ran: 0 = in VRAM (hit); -1 = on the CPU (miss);
+  1 = copied to VRAM for this use. In `pexperts`, `"streamed":1` marks the path for chunks of 15,360 tokens or more,
+  which copies every expert that is not in VRAM; there `t` is when the host queued the layer, not when it ran.
+- `plan_ms` is the host's planning, `cpu_ms` the CPU experts' run. `cpu_jobs` is the number of CPU jobs.
+- **In decode no miss was ever copied: every one ran on the CPU.** VRAM contents change only through `swaps`, which
+  run beside the windows. `bytes_out` is small because most victims already have a copy in RAM.
+- The engine's "hit rate" counts entries (rows x 8 per layer), not distinct experts, and leaves out the window that reads
+  the last prompt tokens. The check proves that these events add up to the engine's own counts exactly.
+- Not recorded: the time each swap's copy took on the bus. Only its bytes and the round's start are known.
+
+Used by: E5e. The agent can check on the CPU: replay the `ids` through its own cache policy and compare hits, bytes and
+swaps; test the CPU/VRAM split of each layer. Still needs one `gpu_check.sh` run: real copy times and the speed of its
+own policy.
