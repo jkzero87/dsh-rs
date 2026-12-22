@@ -75,6 +75,7 @@ fn write_log(root: &Path, id: &str, lines: &[Value]) -> PathBuf {
 /// One entry per log of a root, keyed by session id.
 fn list_by_id(root: &Path) -> std::collections::HashMap<String, dsh_agent::session_store::SessionEntry> {
     list_sessions(root, None)
+        .entries
         .into_iter()
         .map(|entry| (entry.session_id.clone(), entry))
         .collect()
@@ -571,6 +572,171 @@ fn the_cache_rereads_a_log_that_grew() {
 }
 
 // ---------------------------------------------------------------------------
+// STEP 2 of the status strip task: the taskMinutes sample
+// ---------------------------------------------------------------------------
+
+#[test]
+fn task_minutes_from_completed_turns_of_ten_minutes_or_more() {
+    let dir = workspace("task-minutes-basic");
+    let root = dir.join("sessions");
+    let t0 = 1_600_000_000_000u64;
+    // Turn 1: 5 minutes, completed — under 10, out.
+    // Turn 2: exactly 10 minutes, completed — in.
+    // Turn 3: 20 minutes, completed — in.
+    // Turn 4: 30 minutes, aborted — out.
+    write_log(
+        &root,
+        "one",
+        &[
+            header_line("s-one"),
+            user_msg(1, t0, "GOAL: the sample", Some("user")),
+            turn_start(2, t0 + 1, 1),
+            turn_end(3, t0 + 5 * 60_000, 1, "completed"),
+            turn_start(4, t0 + 5 * 60_000, 2),
+            turn_end(5, t0 + 15 * 60_000, 2, "completed"),
+            turn_start(6, t0 + 15 * 60_000, 3),
+            turn_end(7, t0 + 35 * 60_000, 3, "completed"),
+            turn_start(8, t0 + 35 * 60_000, 4),
+            turn_end(9, t0 + 65 * 60_000, 4, "aborted"),
+        ],
+    );
+    let list = list_sessions(&root, None);
+    // Oldest first by turn end: the 10-minute turn, then the 20-minute one.
+    assert_eq!(list.task_minutes, vec![10.0, 20.0]);
+}
+
+#[test]
+fn task_minutes_span_sessions_and_cap_at_the_newest_60() {
+    let dir = workspace("task-minutes-cap");
+    let root = dir.join("sessions");
+    let t0 = 1_600_000_000_000u64;
+    // One session: 65 completed turns of 11 to 75 minutes, one hour apart,
+    // oldest first.
+    let mut lines = vec![
+        header_line("s-many"),
+        user_msg(1, t0, "GOAL: many turns", Some("user")),
+    ];
+    let mut seq = 2u64;
+    let mut time = t0;
+    for turn in 1..=65u64 {
+        let minutes = 10 + turn; // 11..=75
+        lines.push(turn_start(seq, time, turn));
+        seq += 1;
+        time += minutes * 60_000;
+        lines.push(turn_end(seq, time, turn, "completed"));
+        seq += 1;
+        time += 3_600_000; // one hour between turns
+    }
+    write_log(&root, "many", &lines);
+    let list = list_sessions(&root, None);
+    // The sample keeps the newest 60: the cap drops the oldest five turns
+    // (11..15 minutes), keeping 16..75, oldest first.
+    assert_eq!(list.task_minutes.len(), 60, "the cap holds at 60 values");
+    assert_eq!(
+        list.task_minutes[0], 16.0,
+        "the oldest five turns are dropped"
+    );
+    assert_eq!(
+        *list.task_minutes.last().expect("the last"),
+        75.0,
+        "the newest turn stays"
+    );
+    assert!(
+        list.task_minutes.windows(2).all(|w| w[0] <= w[1]),
+        "the sample is oldest first"
+    );
+}
+
+#[test]
+fn task_minutes_order_across_sessions_by_turn_end() {
+    let dir = workspace("task-minutes-across");
+    let root = dir.join("sessions");
+    let t0 = 1_600_000_000_000u64;
+    // Session X: a 20-minute turn ending at t0+20min. Session Y: a
+    // 30-minute turn ending earlier, at t0+10min. Oldest first means by
+    // turn end, so Y's 30 comes first even though X was written first.
+    write_log(
+        &root,
+        "x",
+        &[
+            header_line("s-x"),
+            user_msg(1, t0, "GOAL: x", Some("user")),
+            turn_start(2, t0, 1),
+            turn_end(3, t0 + 20 * 60_000, 1, "completed"),
+        ],
+    );
+    write_log(
+        &root,
+        "y",
+        &[
+            header_line("s-y"),
+            user_msg(1, t0, "GOAL: y", Some("user")),
+            turn_start(2, t0 - 20 * 60_000, 1),
+            turn_end(3, t0 + 10 * 60_000, 1, "completed"),
+        ],
+    );
+    let list = list_sessions(&root, None);
+    assert_eq!(list.task_minutes, vec![30.0, 20.0]);
+}
+
+#[test]
+fn task_minutes_ignore_the_cwd_filter() {
+    let dir = workspace("task-minutes-filter");
+    let root = dir.join("sessions");
+    let t0 = 1_600_000_000_000u64;
+    // Two sessions under two different header cwds, each with one 12-minute
+    // completed turn.
+    let header_cwd = |id: &str, cwd: &str| {
+        json!({
+            "type": "session", "version": 4, "id": id,
+            "createdAt": t0, "cwd": cwd,
+            "isSeeded": false, "delegationDepth": 0,
+        })
+    };
+    let session = |id: &str, cwd: &str| {
+        vec![
+            header_cwd(id, cwd),
+            user_msg(1, t0, "GOAL: the turn", Some("user")),
+            turn_start(2, t0, 1),
+            turn_end(3, t0 + 12 * 60_000, 1, "completed"),
+        ]
+    };
+    write_log(&root, "one", &session("s-one", "/tmp/here"));
+    write_log(&root, "two", &session("s-two", "/tmp/there"));
+    // The filter keeps one entry, but the sample comes from both sessions.
+    let list = list_sessions(&root, Some("/tmp/here"));
+    assert_eq!(list.entries.len(), 1, "the filter keeps one session");
+    assert_eq!(
+        list.task_minutes,
+        vec![12.0, 12.0],
+        "the cwd filter does not affect taskMinutes"
+    );
+}
+
+#[test]
+fn task_minutes_come_from_the_cache_too() {
+    let dir = workspace("task-minutes-cache");
+    let root = dir.join("sessions");
+    let t0 = 1_600_000_000_000u64;
+    write_log(
+        &root,
+        "one",
+        &[
+            header_line("s-one"),
+            user_msg(1, t0, "GOAL: cached sample", Some("user")),
+            turn_start(2, t0, 1),
+            turn_end(3, t0 + 14 * 60_000, 1, "completed"),
+        ],
+    );
+    // The first call reads the log; the second serves from the cache, and
+    // the sample comes with the cached summary — the log is not read again.
+    let first = list_sessions(&root, None);
+    let second = list_sessions(&root, None);
+    assert_eq!(first.task_minutes, vec![14.0]);
+    assert_eq!(second.task_minutes, vec![14.0]);
+}
+
+// ---------------------------------------------------------------------------
 // The real session root (ignored: reads ~/.local/share/dsh-rs/sessions)
 // ---------------------------------------------------------------------------
 
@@ -596,12 +762,12 @@ fn real_sessions_first_and_second_call_timing_and_labels() {
     println!(
         "first call: {:?} ({} sessions), second call: {:?} ({} sessions)",
         first_call,
-        first.len(),
+        first.entries.len(),
         second_call,
-        second.len()
+        second.entries.len()
     );
-    println!("labels of the {} newest real sessions:", 25.min(first.len()));
-    for entry in first.iter().take(25) {
+    println!("labels of the {} newest real sessions:", 25.min(first.entries.len()));
+    for entry in first.entries.iter().take(25) {
         println!(
             "{}\tlastEnd={}\tturns={}\tworkedMs={}\tfilesChanged={:?}\t+{:?}\u{2212}{:?}",
             entry.label,

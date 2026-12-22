@@ -32,9 +32,10 @@ use gpui_kit::{
 };
 
 use super::client::{Client, ClientOpts, ServerMsg};
+use super::clock::elapsed_label;
 use super::state::{
     FileChange, FileChangeStatus, Item, ItemKind, TodoEntry, TodoStatus, ToolInfo, ToolStatus,
-    TurnChanges,
+    TurnChanges, step_count,
 };
 use super::{ChatView, SessionRow};
 
@@ -990,8 +991,14 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
 /// with token figures) and `session/prompt`, and after every prompt or
 /// compact sends a `session.status` idle notification for that session — the
 /// turn end that refreshes the sidebar list. With `resume_error`,
-/// `session/resume` answers with that error instead of OK.
-fn spawn_fake_sidebar_server(record: &str, resume_error: Option<&str>) -> Client {
+/// `session/resume` answers with that error instead of OK. With
+/// `idle_after_prompt` false, a prompt answers OK but sends no idle: the
+/// turn stays open, so a test can watch the session while it runs.
+fn spawn_fake_sidebar_server(
+    record: &str,
+    resume_error: Option<&str>,
+    idle_after_prompt: bool,
+) -> Client {
     let opts = ClientOpts {
         // The fake server never touches the directory; /tmp always exists.
         cwd: "/tmp".into(),
@@ -1005,6 +1012,14 @@ fn spawn_fake_sidebar_server(record: &str, resume_error: Option<&str>) -> Client
             "resp=\"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"error\\\":{{\\\"message\\\":\\\"{msg}\\\"}}}}\"; printf '%s\\n' \"$resp\""
         ),
         None => "resp=\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{\\\"ok\\\":true}}\"; printf '%s\\n' \"$resp\"".to_string(),
+    };
+    // Status strip task STEP 4: with `idle_after_prompt` false the prompt
+    // answers OK but sends no idle notification — the turn stays open.
+    let prompt_idle = if idle_after_prompt {
+        "resp=\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"method\\\":\\\"session.status\\\",\\\"params\\\":{\\\"sessionId\\\":\\\"$sid\\\",\\\"status\\\":\\\"idle\\\"}}\"; printf '%s\\n' \"$resp\""
+            .to_string()
+    } else {
+        String::new()
     };
     let script = r#"REC='__REC__'
 while read -r line; do
@@ -1033,7 +1048,7 @@ while read -r line; do
     *session/prompt*)
       resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"; printf '%s\n' "$resp"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      resp="{\"jsonrpc\":\"2.0\",\"method\":\"session.status\",\"params\":{\"sessionId\":\"$sid\",\"status\":\"idle\"}}"; printf '%s\n' "$resp"
+      __PROMPT_IDLE__
       ;;
     *)
       resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"; printf '%s\n' "$resp"
@@ -1041,7 +1056,8 @@ while read -r line; do
   esac
 done"#
     .replace("__REC__", record)
-    .replace("__RESUME__", &resume_resp);
+    .replace("__RESUME__", &resume_resp)
+    .replace("__PROMPT_IDLE__", &prompt_idle);
     Client::spawn_with("/bin/sh", &["-c", &script], &opts).expect("spawn fake server")
 }
 
@@ -1197,7 +1213,7 @@ async fn opening_a_row_resumes_once_before_the_first_prompt(cx: &mut TestAppCont
         std::process::id()
     ));
     let _ = std::fs::remove_file(&rec);
-    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None, true);
 
     let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
     let s = slot.clone();
@@ -1315,7 +1331,7 @@ async fn a_failed_resume_keeps_the_draft(cx: &mut TestAppContext) {
         std::process::id()
     ));
     let _ = std::fs::remove_file(&rec);
-    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), Some("no log for this session"));
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), Some("no log for this session"), true);
 
     let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
     let s = slot.clone();
@@ -1411,7 +1427,7 @@ async fn a_new_session_appears_once_in_the_list_after_its_first_message(cx: &mut
         std::process::id()
     ));
     let _ = std::fs::remove_file(&rec);
-    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None, true);
 
     let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
     let s = slot.clone();
@@ -1477,6 +1493,161 @@ async fn a_new_session_appears_once_in_the_list_after_its_first_message(cx: &mut
         "the new session's row appears more than once: {rows:?}"
     );
     assert_eq!(rows.len(), 2, "the list lost or duplicated rows: {rows:?}");
+
+    leak_client(cx, &view);
+}
+
+/// Status strip task STEP 4: a running new session is a running row before
+/// its turn ends. The list refreshes at the start of every turn too, so the
+/// row appears while the turn runs — exactly once — with its live step count
+/// and time. The fake server keeps the turn open: the prompt answers OK but
+/// sends no idle, so no turn-end refresh can be what brings the row.
+#[gpui_kit::test]
+async fn a_running_new_session_is_a_running_row_before_its_turn_ends(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    // The fake server answers from its own thread; see open_bare_view.
+    cx.executor().allow_parking();
+    let rec = std::env::temp_dir().join(format!(
+        "dsh-rs-sidebar-{}-running-new.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&rec);
+    let client = spawn_fake_sidebar_server(
+        rec.display().to_string().as_str(),
+        None,
+        false,
+    );
+
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let capture = probe();
+    let cap = capture.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(WIDTH), px(HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        ChatView::new(window, cx, Some(client), CWD.into(), cap.clone())
+                    });
+                    *s.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    let view = slot.borrow().as_ref().expect("the view was never built").clone();
+
+    pump_view_until(cx, &view, "the startup session/list answer", |v| {
+        v.rows.iter().any(|r| r.id == "sess-loaded")
+    });
+
+    let c_id = cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.new_session(cx);
+            v.active.clone().expect("the new session is active")
+        })
+    });
+
+    // The session's task list before the prompt goes out: the live step
+    // count the row reads ("TASK 2/3" — one done, one in progress, one
+    // pending, none numbered).
+    let event = serde_json::json!({
+        "type": "tool/call",
+        "seq": 1,
+        "time": "2026-12-22T00:00:00Z",
+        "data": {
+            "callId": "call-1",
+            "name": "todo_write",
+            "arguments": {
+                "todos": [
+                    { "content": "first step", "status": "completed" },
+                    { "content": "second step", "status": "in_progress" },
+                    { "content": "third step", "status": "pending" }
+                ]
+            }
+        }
+    });
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(
+                ServerMsg::Notification {
+                    method: "session.event".into(),
+                    params: serde_json::json!({ "sessionId": c_id, "event": event }),
+                },
+                cx,
+            );
+        })
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            // Type the message, then send what Enter would send.
+            v.textarea.update(cx, |t, cx| t.set_value("hola", window, cx));
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            v.send(&text, window, cx);
+        });
+    })
+    .unwrap();
+    // The turn-start list refresh brings the session back while it still
+    // runs: no idle has come, so the row is a running row.
+    pump_view_until(cx, &view, "the turn-start list refresh", |v| {
+        v.rows.iter().any(|r| r.id == c_id)
+    });
+
+    let (row_count, row_running, step_text, elapsed) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let row_count = v.rows.iter().filter(|r| r.id == c_id).count();
+            let row_running = v
+                .rows
+                .iter()
+                .find(|r| r.id == c_id)
+                .map(|r| (r.running, v.sessions.contains_key(&r.id)));
+            let live = v.sessions.get(&c_id).map(|chat| {
+                let todos = chat.state.todos.clone().unwrap_or_default();
+                let count = step_count(&todos, chat.state.todos_stale);
+                (
+                    count
+                        .as_ref()
+                        .map(|c| format!("{} {}/{}", c.word, c.current, c.total)),
+                    elapsed_label(chat.started),
+                )
+            });
+            (
+                row_count,
+                row_running,
+                live.as_ref().and_then(|l| l.0.clone()),
+                live.as_ref().and_then(|l| l.1.clone()),
+            )
+        })
+    });
+    assert_eq!(
+        row_count, 1,
+        "the running session's row appears {row_count} times"
+    );
+    assert_eq!(
+        row_running,
+        Some((true, true)),
+        "the new session is not a running row with a live session before its turn ends"
+    );
+    assert_eq!(
+        step_text.as_deref(),
+        Some("TASK 2/3"),
+        "the row's live step count is wrong: {step_text:?}"
+    );
+    assert!(
+        elapsed.is_some(),
+        "the running row has no live time before its turn ends"
+    );
 
     leak_client(cx, &view);
 }
@@ -2429,7 +2600,7 @@ async fn queued_messages_go_out_in_order_one_prompt_each(cx: &mut TestAppContext
         std::process::id()
     ));
     let _ = std::fs::remove_file(&rec);
-    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None, true);
 
     let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
     let s = slot.clone();
@@ -3545,7 +3716,7 @@ async fn a_compact_in_a_loaded_session_resumes_first_then_compacts(
         std::process::id()
     ));
     let _ = std::fs::remove_file(&rec);
-    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None, true);
 
     let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
     let s = slot.clone();
@@ -3762,7 +3933,7 @@ async fn a_bare_compact_in_a_loaded_session_resumes_first(cx: &mut TestAppContex
         std::process::id()
     ));
     let _ = std::fs::remove_file(&rec);
-    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None, true);
 
     let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
     let s = slot.clone();

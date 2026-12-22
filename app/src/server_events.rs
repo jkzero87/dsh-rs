@@ -779,6 +779,16 @@ impl ChatView {
             }
         }
         self.rows = rows;
+        // STEP 2 of the status strip task: the top-level `taskMinutes` — the
+        // time-estimate sample. An older server that does not send it leaves
+        // the sample as it was (empty until one answers).
+        if let Some(minutes) = result
+            .as_ref()
+            .and_then(|r| r.get("taskMinutes"))
+            .and_then(Value::as_array)
+        {
+            self.task_minutes = minutes.iter().filter_map(Value::as_f64).collect();
+        }
         cx.notify();
     }
 

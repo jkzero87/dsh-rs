@@ -471,6 +471,14 @@ pub struct ChatState {
     pub context_tokens: Option<u64>,
     /// Cache-read share of the prompt, in percent, of the last usage.
     pub cache_percent: Option<u8>,
+    /// Status strip (STEP 3): the session's token totals — `tokens_read` the
+    /// sum of `inputTokens` (new tokens only), `tokens_written` the sum of
+    /// `outputTokens`, `tokens_cached` the sum of `cacheReadTokens` — over
+    /// every `assistant/message` and every `compaction/summary` usage, live
+    /// and folded from a saved session's log (both go through `apply_event`).
+    pub tokens_read: u64,
+    pub tokens_written: u64,
+    pub tokens_cached: u64,
     /// The step the current turn is on (from `step/start`; 0 at `turn/start`).
     pub step: u64,
     /// True when the last turn ended with reason kind `error`.
@@ -510,6 +518,9 @@ impl ChatState {
             running_jobs: 0,
             context_tokens: None,
             cache_percent: None,
+            tokens_read: 0,
+            tokens_written: 0,
+            tokens_cached: 0,
             step: 0,
             last_turn_failed: false,
             tok_per_s: None,
@@ -1010,6 +1021,14 @@ impl ChatState {
                 self.status = Status::Compacting;
                 ch.status_changed = true;
             }
+            "compaction/summary" => {
+                // Status strip (STEP 3): the compaction's usage joins the
+                // session's token totals — read, written and cached — and
+                // nothing else: the context figure, the cache share and the
+                // rates follow the assistant messages only. A resumed
+                // session folds the same event from its log.
+                self.fold_usage_totals(&data);
+            }
             "compaction/end" => {
                 self.status = if self.turn_active {
                     Status::Running
@@ -1104,6 +1123,20 @@ impl ChatState {
         }
     }
 
+    /// Status strip (STEP 3): fold one event's `usage` into the session's
+    /// token totals only — `tokens_read` (new tokens), `tokens_written` and
+    /// `tokens_cached`. The context figure, the cache share and the rates are
+    /// untouched: a compaction's usage is not a step's prompt.
+    fn fold_usage_totals(&mut self, data: &Value) {
+        let Some(usage) = data.get("usage").filter(|u| u.is_object()) else {
+            return;
+        };
+        let field = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        self.tokens_read = self.tokens_read.saturating_add(field("inputTokens"));
+        self.tokens_written = self.tokens_written.saturating_add(field("outputTokens"));
+        self.tokens_cached = self.tokens_cached.saturating_add(field("cacheReadTokens"));
+    }
+
     /// Step 7: fold one `assistant/message`'s usage into the status bar. The
     /// wire shape comes from session_log.rs `usage_of` / dsh-protocol's
     /// `Usage`: `inputTokens`, `outputTokens`, and `cacheReadTokens` only
@@ -1117,6 +1150,12 @@ impl ChatState {
         let input = field("inputTokens");
         let cache_read = field("cacheReadTokens");
         let output = field("outputTokens");
+        // Status strip (STEP 3): the session's token totals. New tokens only
+        // count as read — cache reads live in their own total, for the
+        // strip's tooltip.
+        self.tokens_read = self.tokens_read.saturating_add(input);
+        self.tokens_written = self.tokens_written.saturating_add(output);
+        self.tokens_cached = self.tokens_cached.saturating_add(cache_read);
         self.context_tokens = Some(input + cache_read + output);
         let prompt = input + cache_read;
         if let Some(percent) = cache_read.saturating_mul(100).checked_div(prompt) {
@@ -1596,6 +1635,127 @@ pub fn todo_header_not_updated(todos: &[TodoEntry]) -> String {
     format!("{} - not updated", todo_header(todos))
 }
 
+/// STEP 1 of the status strip task: whether an item's text starts with
+/// "STEP <number>" — the word `STEP`, whitespace, then a digit ("STEP 3/4").
+/// Such items are the counted ones of a numbered list; anything else (a
+/// lowercase "step", "STEP" without a number) does not count.
+pub fn item_starts_with_step_number(content: &str) -> bool {
+    let Some(rest) = content.strip_prefix("STEP") else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some(c) if c.is_whitespace() => {}
+        _ => return false,
+    }
+    matches!(chars.next(), Some(c) if c.is_ascii_digit())
+}
+
+/// The task list's step count (STEP 1 of the status strip task), one pure
+/// result the composer's task line, the sidebar's running row and the time
+/// estimate read, so all three show the same numbers.
+///
+/// Counting: when one or more items start with "STEP <number>", only those
+/// count — the other items stay in the list but are not counted; otherwise
+/// every item counts. `current` is the 1-based position of the in-progress
+/// counted item, or the first pending one when none is in progress (`total`
+/// when all are done). `progress` is (completed + 0.5) / total, at most
+/// 0.97, and 1 when all are done. `half` is the 0-based index of the
+/// half-lit segment of the bar — the current item's — or `None` when the
+/// list is stale (the turn ended) or all are done.
+pub struct StepCount {
+    /// The word the line leads with: "STEP" for a numbered list, "TASK"
+    /// otherwise, "DONE" when every counted item is completed.
+    pub word: &'static str,
+    /// Counted items completed.
+    pub completed: usize,
+    /// Counted items: the "STEP <number>" ones when the list has any, else
+    /// every item.
+    pub total: usize,
+    /// 1-based position of the current counted item (see [`StepCount`]).
+    pub current: usize,
+    /// The current item's text, for the lines that show it; `None` when all
+    /// counted items are done.
+    pub current_content: Option<String>,
+    /// (completed + 0.5) / total, at most 0.97; 1 when all are done.
+    pub progress: f64,
+    /// 0-based index of the half-lit segment, or `None` when stale or done.
+    pub half: Option<usize>,
+}
+
+/// The pure step count behind [`StepCount`]. `stale` is the list's staleness
+/// (a turn ended with items unfinished): it only darkens the bar's half
+/// segment. `None` when there is nothing to count.
+pub fn step_count(todos: &[TodoEntry], stale: bool) -> Option<StepCount> {
+    let numbered = todos
+        .iter()
+        .any(|t| item_starts_with_step_number(&t.content));
+    let counted: Vec<&TodoEntry> = if numbered {
+        todos
+            .iter()
+            .filter(|t| item_starts_with_step_number(&t.content))
+            .collect()
+    } else {
+        todos.iter().collect()
+    };
+    let total = counted.len();
+    if total == 0 {
+        return None;
+    }
+    let completed = counted
+        .iter()
+        .filter(|t| t.status == TodoStatus::Completed)
+        .count();
+    let all_done = completed == total;
+    let current = if all_done {
+        total
+    } else {
+        // The in-progress counted item; the first pending one when no item
+        // is in progress. With something unfinished there is always one.
+        counted
+            .iter()
+            .position(|t| t.status == TodoStatus::InProgress)
+            .or_else(|| counted.iter().position(|t| t.status == TodoStatus::Pending))
+            .map(|position| position + 1)
+            .unwrap_or(total)
+    };
+    let current_content = if all_done {
+        None
+    } else {
+        counted
+            .iter()
+            .find(|t| t.status == TodoStatus::InProgress)
+            .or_else(|| counted.iter().find(|t| t.status == TodoStatus::Pending))
+            .map(|t| t.content.clone())
+    };
+    let progress = if all_done {
+        1.0
+    } else {
+        (((completed as f64) + 0.5) / (total as f64)).min(0.97)
+    };
+    let half = if stale || all_done {
+        None
+    } else {
+        Some(current - 1)
+    };
+    let word = if all_done {
+        "DONE"
+    } else if numbered {
+        "STEP"
+    } else {
+        "TASK"
+    };
+    Some(StepCount {
+        word,
+        completed,
+        total,
+        current,
+        current_content,
+        progress,
+        half,
+    })
+}
+
 fn str_field(args: &Value, key: &str) -> String {
     args.get(key)
         .and_then(Value::as_str)
@@ -1662,155 +1822,88 @@ fn avg_rate(tokens: u64, ms: u64) -> Option<u32> {
     Some(((per_mille + ms / 2) / ms) as u32)
 }
 
-/// Step 7: one status bar segment. `amber` marks the context part, which the
-/// view paints `nn_amber` from 80 % up; the rest keep the muted footer
-/// colour.
-pub struct FooterPart {
-    pub text: String,
-    pub amber: bool,
-}
-
-/// Step 7: tokens in thousands of 1000 — `42310 -> "42K"`, `131072 -> "131K"`
-/// — and below 1000 the plain number, so a tiny context never reads "0K".
-pub fn thousands(n: u64) -> String {
+/// Status strip (STEP 3 of the task): the compact number format — below
+/// 1000 the plain number, below a million whole thousands ("12K", "820K"),
+/// above it millions rounded to one decimal with a trailing ".0" stripped
+/// ("2.5M", "38.5M", "1M"). A missing value is the caller's dash, never
+/// this function's: it always has a number to format.
+pub fn short_number(n: u64) -> String {
     if n < 1000 {
         format!("{n}")
-    } else {
+    } else if n < 1_000_000 {
         format!("{}K", n / 1000)
-    }
-}
-
-/// The 2026-12-21 audit: the footer showed "running (601s)" for a run of ten
-/// minutes. Elapsed time shows in minutes: under 60 s "45s", from 60 s
-/// "10m 01s", from 3600 s "1h 05m".
-fn elapsed_text(seconds: u64) -> String {
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds < 3600 {
-        format!("{}m {:02}s", seconds / 60, seconds % 60)
     } else {
-        format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60)
+        let tenths = (n + 50_000) / 100_000;
+        if tenths.is_multiple_of(10) {
+            format!("{}M", tenths / 10)
+        } else {
+            format!("{}.{}M", tenths / 10, tenths % 10)
+        }
     }
 }
 
-/// Step 7: the status bar footer's parts, in order, joined later with " · ".
-/// A part is left out when it has no value: the step shows only while the
-/// turn runs, and context, cache and tok/s need their usage sample — the
-/// speed carries the session average beside it, "(avg 141)", once one exists.
-/// Pure so the tests can check it; the view paints the parts and the text
-/// probe stores the joined line.
-#[allow(clippy::too_many_arguments)]
-pub fn footer_parts(
-    status: &str,
-    elapsed_s: Option<u64>,
-    running: bool,
-    step: u64,
-    context_tokens: Option<u64>,
-    cache_percent: Option<u8>,
-    tok_per_s: Option<u32>,
-    avg_tok_per_s: Option<u32>,
-    context_window: u64,
-    model: &str,
-    running_jobs: u64,
-) -> Vec<FooterPart> {
-    let mut parts = Vec::new();
-    let mut status_text = status.to_string();
-    if let Some(seconds) = elapsed_s {
-        status_text.push_str(&format!(" ({})", elapsed_text(seconds)));
-    }
-    parts.push(FooterPart {
-        text: status_text,
-        amber: false,
-    });
-    if running {
-        parts.push(FooterPart {
-            text: format!("step {step}"),
-            amber: false,
-        });
-    }
-    // Piece: background commands — the session's jobs still running, beside
-    // the step while the turn runs: "1 job running", "2 jobs running".
+/// Status strip (STEP 3): the CONTEXT cell's use of the context window —
+/// the percent (0..=100, rounded by integer division) and whether it reads
+/// amber, from 80 % up. `None` when no usage sample has arrived.
+pub fn context_percent(context_tokens: Option<u64>, context_window: u64) -> Option<(u64, bool)> {
+    let tokens = context_tokens?;
+    let percent = tokens
+        .saturating_mul(100)
+        .checked_div(context_window)
+        .unwrap_or(0);
+    Some((percent, percent >= 80))
+}
+
+/// Status strip (STEP 3): the TIME cell's muted line while the turn runs —
+/// the model step count, and the background jobs beside it: "step 142",
+/// "step 142 · 1 job running", "step 3 · 2 jobs running".
+pub fn time_running_muted(step: u64, running_jobs: u64) -> String {
+    let mut line = format!("step {step}");
     if running_jobs > 0 {
-        let text = if running_jobs == 1 {
+        let jobs = if running_jobs == 1 {
             "1 job running".to_string()
         } else {
             format!("{running_jobs} jobs running")
         };
-        parts.push(FooterPart { text, amber: false });
+        line.push_str(" · ");
+        line.push_str(&jobs);
     }
-    if let Some(context_tokens) = context_tokens {
-        let percent = context_tokens
-            .saturating_mul(100)
-            .checked_div(context_window)
-            .unwrap_or(0);
-        parts.push(FooterPart {
-            text: format!(
-                "{} / {} ({}%)",
-                thousands(context_tokens),
-                thousands(context_window),
-                percent
-            ),
-            amber: percent >= 80,
-        });
-    }
-    if let Some(cache_percent) = cache_percent {
-        parts.push(FooterPart {
-            text: format!("cache {cache_percent}%"),
-            amber: false,
-        });
-    }
-    if let Some(tok_per_s) = tok_per_s {
-        // The last step's rate, with the session average beside it once one
-        // exists: "226 tok/s (avg 141)".
-        let text = match avg_tok_per_s {
-            Some(avg) => format!("{tok_per_s} tok/s (avg {avg})"),
-            None => format!("{tok_per_s} tok/s"),
-        };
-        parts.push(FooterPart {
-            text,
-            amber: false,
-        });
-    }
-    parts.push(FooterPart {
-        text: model.to_string(),
-        amber: false,
-    });
-    parts
+    line
 }
 
-/// Step 7: the footer's whole line — the parts joined with " · " — the text
-/// the view stores in the text probe.
-#[allow(clippy::too_many_arguments)]
-pub fn footer_text(
-    status: &str,
-    elapsed_s: Option<u64>,
-    running: bool,
-    step: u64,
-    context_tokens: Option<u64>,
-    cache_percent: Option<u8>,
-    tok_per_s: Option<u32>,
-    avg_tok_per_s: Option<u32>,
-    context_window: u64,
-    model: &str,
-    running_jobs: u64,
-) -> String {
-    footer_parts(
-        status,
-        elapsed_s,
-        running,
-        step,
-        context_tokens,
-        cache_percent,
-        tok_per_s,
-        avg_tok_per_s,
-        context_window,
-        model,
-        running_jobs,
+/// Status strip (STEP 3): the SPEED cell's muted line — the session average
+/// beside the cache share: "avg 180 · cache 97%". A part with no value is
+/// left out; with neither the dash.
+pub fn speed_muted(avg_tok_per_s: Option<u32>, cache_percent: Option<u8>) -> String {
+    let mut parts = Vec::new();
+    if let Some(avg) = avg_tok_per_s {
+        parts.push(format!("avg {avg}"));
+    }
+    if let Some(cache) = cache_percent {
+        parts.push(format!("cache {cache}%"));
+    }
+    if parts.is_empty() {
+        "—".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Status strip (STEP 3): the SESSION TOKENS cell's muted line — read and
+/// written in [`short_number`]: "1.5M read · 1.1M written".
+pub fn tokens_muted(read: u64, written: u64) -> String {
+    format!(
+        "{} read · {} written",
+        short_number(read),
+        short_number(written)
     )
-    .iter()
-    .map(|part| part.text.as_str())
-    .collect::<Vec<_>>()
-    .join(" · ")
+}
+
+/// Status strip (STEP 3): the SESSION TOKENS cell's tooltip line — the
+/// cached total beside the read and written: "38.5M more came from the
+/// cache".
+pub fn tokens_tooltip(cached: u64) -> String {
+    format!("{} more came from the cache", short_number(cached))
 }
 
 #[cfg(test)]
@@ -2980,51 +3073,6 @@ mod tests {
         assert_eq!(st.avg_tok_per_s(), Some(267));
     }
 
-    /// The footer's speed part carries the session average beside the last
-    /// step's rate: "226 tok/s (avg 141)".
-    #[test]
-    fn footer_speed_shows_the_session_average() {
-        assert_eq!(
-            footer_text(
-                "running",
-                None,
-                true,
-                3,
-                None,
-                None,
-                Some(226),
-                Some(141),
-                131_072,
-                "m",
-                0
-            ),
-            "running · step 3 · 226 tok/s (avg 141) · m"
-        );
-        // Before any step has produced a rate, the average is absent.
-        assert_eq!(
-            footer_text(
-                "running",
-                None,
-                true,
-                1,
-                None,
-                None,
-                Some(226),
-                None,
-                131_072,
-                "m",
-                0
-            ),
-            "running · step 1 · 226 tok/s · m"
-        );
-        // No rate at all: no speed part, average included.
-        assert!(footer_parts(
-            "idle", None, false, 0, None, None, None, Some(141), 131_072, "m", 0
-        )
-        .iter()
-        .all(|part| !part.text.contains("tok/s")));
-    }
-
     /// The speed folds through the real event path: a step's first delta
     /// marks the output start, its assistant/message folds the usage. The
     /// average rebuilds from folded events, so a session opened from the
@@ -3051,115 +3099,118 @@ mod tests {
             std::thread::sleep(Duration::from_millis(220));
             st.apply(assistant_message_with_usage(json!({ "outputTokens": tokens })));
         }
-        // Both steps folded their output into the totals; the footer shows
-        // the last step's rate with the average beside it. Loose bounds keep
-        // the test off the scheduler's shoulder — the exact values are the
-        // known-sequence tests' job.
+        // Both steps folded their output into the totals; the strip's speed
+        // cell shows the last step's rate with the average beside it. Loose
+        // bounds keep the test off the scheduler's shoulder — the exact
+        // values are the known-sequence tests' job.
         assert_eq!(st.rate_tokens, 500);
         let last = st.tok_per_s.expect("a rate after real samples");
         let avg = st.avg_tok_per_s().expect("an average after real samples");
         assert!((100..100_000).contains(&last), "last rate {last}");
         assert!((100..100_000).contains(&avg), "average {avg}");
-        let line = footer_text(
-            "running", None, true, 3, None, None, st.tok_per_s, st.avg_tok_per_s(), 131_072, "m", 0,
-        );
-        assert!(line.contains("(avg "), "footer line: {line}");
+        // The muted line carries both, in the strip's format.
+        let muted = speed_muted(st.tok_per_s, st.cache_percent);
+        assert!(muted.contains("avg "), "muted line: {muted}");
     }
 
+    /// Status strip (STEP 3): the compact number format at every edge —
+    /// below 1000 the plain number, whole thousands below a million,
+    /// millions with one decimal and the ".0" stripped.
     #[test]
-    fn footer_text_with_all_parts_and_none() {
-        // Every part present: status + elapsed, step (running), context,
-        // cache, tok/s and the model, joined with " · ".
-        assert_eq!(
-            footer_text(
-                "running",
-                Some(12),
-                true,
-                7,
-                Some(42_310),
-                Some(96),
-                Some(182),
-                None,
-                131_072,
-                "qwen4-35b-a3b-nvfp4",
-                0
-            ),
-            "running (12s) · step 7 · 42K / 131K (32%) · cache 96% · 182 tok/s · qwen4-35b-a3b-nvfp4"
-        );
-        // Nothing but status and model: not running (no elapsed, no step) and
-        // no usage sample.
-        assert_eq!(
-            footer_text(
-                "idle",
-                None,
-                false,
-                0,
-                None,
-                None,
-                None,
-                None,
-                131_072,
-                "qwen4-35b-a3b-nvfp4",
-                0
-            ),
-            "idle · qwen4-35b-a3b-nvfp4"
-        );
-        // The context part turns amber from 80 % up.
-        let context_part = |tokens: u64| {
-            footer_parts(
-                "idle",
-                None,
-                false,
-                0,
-                Some(tokens),
-                None,
-                None,
-                None,
-                131_072,
-                "m",
-                0,
-            )
-            .into_iter()
-            .find(|part| part.text.contains('/'))
-            .unwrap()
-        };
-        assert!(context_part(110_000).amber); // 83 %
-        assert!(!context_part(42_310).amber); // 32 %
-        // Below 1000 tokens the plain number, never "0K".
-        assert_eq!(thousands(999), "999");
-        assert_eq!(thousands(1000), "1K");
+    fn short_number_formats_the_strip_numbers() {
+        assert_eq!(short_number(999), "999");
+        assert_eq!(short_number(1000), "1K");
+        assert_eq!(short_number(12_000), "12K");
+        assert_eq!(short_number(820_000), "820K");
+        assert_eq!(short_number(999_999), "999K");
+        assert_eq!(short_number(1_000_000), "1M");
+        assert_eq!(short_number(1_500_000), "1.5M");
+        assert_eq!(short_number(2_500_000), "2.5M");
+        assert_eq!(short_number(38_500_000), "38.5M");
+        // Rounded to one decimal, ".0" stripped.
+        assert_eq!(short_number(1_049_999), "1M");
+        assert_eq!(short_number(1_050_000), "1.1M");
     }
 
-    /// The 2026-12-21 audit: the footer showed "running (601s)" for a run of
-    /// ten minutes. Elapsed time shows in minutes: under 60 s "45s", from
-    /// 60 s "10m 01s", from 3600 s "1h 05m".
+    /// Status strip (STEP 3): the context percent and its amber threshold —
+    /// 80 % up reads amber; no usage sample is `None`.
     #[test]
-    fn footer_elapsed_time_in_minutes() {
-        // The audit's 601 s run shows as minutes, not seconds.
-        assert_eq!(
-            footer_text(
-                "running",
-                Some(601),
-                true,
-                1,
-                None,
-                None,
-                None,
-                None,
-                131_072,
-                "m",
-                0
-            ),
-            "running (10m 01s) · step 1 · m"
-        );
-        // The format function itself, at every edge.
-        assert_eq!(elapsed_text(0), "0s");
-        assert_eq!(elapsed_text(59), "59s");
-        assert_eq!(elapsed_text(60), "1m 00s");
-        assert_eq!(elapsed_text(601), "10m 01s");
-        assert_eq!(elapsed_text(3599), "59m 59s");
-        assert_eq!(elapsed_text(3600), "1h 00m");
-        assert_eq!(elapsed_text(3725), "1h 02m");
+    fn context_percent_and_amber_threshold() {
+        assert_eq!(context_percent(None, 131_072), None);
+        assert_eq!(context_percent(Some(42_310), 131_072), Some((32, false)));
+        assert_eq!(context_percent(Some(110_000), 131_072), Some((83, true)));
+        assert_eq!(context_percent(Some(104_857), 131_072), Some((79, false)));
+        assert_eq!(context_percent(Some(104_858), 131_072), Some((80, true)));
+    }
+
+    /// Status strip (STEP 3): the TIME cell's running muted line — the step
+    /// count with the background jobs beside it.
+    #[test]
+    fn time_running_muted_carries_the_jobs() {
+        assert_eq!(time_running_muted(142, 0), "step 142");
+        assert_eq!(time_running_muted(3, 1), "step 3 · 1 job running");
+        assert_eq!(time_running_muted(3, 2), "step 3 · 2 jobs running");
+    }
+
+    /// Status strip (STEP 3): the SPEED cell's muted line — average and
+    /// cache share, each part left out without a value, the dash with
+    /// neither.
+    #[test]
+    fn speed_muted_drops_the_parts_without_values() {
+        assert_eq!(speed_muted(Some(180), Some(97)), "avg 180 · cache 97%");
+        assert_eq!(speed_muted(Some(180), None), "avg 180");
+        assert_eq!(speed_muted(None, Some(97)), "cache 97%");
+        assert_eq!(speed_muted(None, None), "—");
+    }
+
+    /// Status strip (STEP 3): the SESSION TOKENS cell's muted line and
+    /// tooltip.
+    #[test]
+    fn tokens_lines_format_read_written_and_cache() {
+        assert_eq!(tokens_muted(1_500_000, 1_100_000), "1.5M read · 1.1M written");
+        assert_eq!(tokens_tooltip(38_500_000), "38.5M more came from the cache");
+    }
+
+    /// Status strip (STEP 3): the token totals fold through the real event
+    /// path — every `assistant/message` usage and every `compaction/summary`
+    /// usage, read (new tokens only), written and cached — and a resumed
+    /// session rebuilds them from the same events, since its log folds
+    /// through `apply_event` too.
+    #[test]
+    fn token_totals_fold_messages_and_compactions() {
+        let mut st = ChatState::new("");
+        st.apply(assistant_message_with_usage(json!({
+            "inputTokens": 1000, "cacheReadTokens": 4000, "outputTokens": 200
+        })));
+        assert_eq!(st.tokens_read, 1000);
+        assert_eq!(st.tokens_written, 200);
+        assert_eq!(st.tokens_cached, 4000);
+        // A second message adds up; the context figure keeps following the
+        // last usage only.
+        st.apply(assistant_message_with_usage(json!({
+            "inputTokens": 500, "cacheReadTokens": 100, "outputTokens": 900
+        })));
+        assert_eq!(st.tokens_read, 1500);
+        assert_eq!(st.tokens_written, 1100);
+        assert_eq!(st.tokens_cached, 4100);
+        assert_eq!(st.context_tokens, Some(500 + 100 + 900));
+        // A compaction's usage joins the totals and nothing else.
+        st.apply(AppMsg::Event(env(
+            "compaction/summary",
+            json!({ "compactionId": "c1", "maxTokens": 1000,
+                    "usage": { "inputTokens": 90_000, "cacheReadTokens": 5_000,
+                               "outputTokens": 300 } }),
+        )));
+        assert_eq!(st.tokens_read, 91_500);
+        assert_eq!(st.tokens_written, 1400);
+        assert_eq!(st.tokens_cached, 9100);
+        assert_eq!(st.context_tokens, Some(500 + 100 + 900)); // untouched
+        // A compaction without usage changes nothing.
+        st.apply(AppMsg::Event(env(
+            "compaction/summary",
+            json!({ "compactionId": "c2", "maxTokens": 1000, "usage": null }),
+        )));
+        assert_eq!(st.tokens_read, 91_500);
     }
 
     /// Piece: background commands — a `bash` call asking for
@@ -3278,30 +3329,16 @@ mod tests {
         assert!(!job.ok);
     }
 
-    /// Piece: background commands — the footer shows "N job running" while the
-    /// session has jobs running: one job "1 job running", several "N jobs
-    /// running", none no part. The count belongs to the session and folds
-    /// through the same events, so a session opened from the sidebar shows it.
+    /// Piece: background commands — the strip's TIME cell shows "N job
+    /// running" while the session has jobs running: one job "1 job running",
+    /// several "N jobs running", none no part. The count belongs to the
+    /// session and folds through the same events, so a session opened from
+    /// the sidebar shows it.
     #[test]
-    fn footer_shows_the_running_job_count() {
+    fn running_job_count_folds_and_feeds_the_time_line() {
         let mut st = ChatState::new("");
-        let line = |st: &ChatState| {
-            footer_text(
-                "idle",
-                None,
-                false,
-                0,
-                None,
-                None,
-                None,
-                None,
-                131_072,
-                "m",
-                st.running_jobs,
-            )
-        };
         // No jobs: no part.
-        assert_eq!(line(&st), "idle · m");
+        assert_eq!(time_running_muted(0, st.running_jobs), "step 0");
         // One job registered: "1 job running".
         st.apply(AppMsg::Event(env(
             "job/registered",
@@ -3309,7 +3346,10 @@ mod tests {
                     "label": "sleep 20", "startedAt": 1 }),
         )));
         assert_eq!(st.running_jobs, 1);
-        assert_eq!(line(&st), "idle · 1 job running · m");
+        assert_eq!(
+            time_running_muted(3, st.running_jobs),
+            "step 3 · 1 job running"
+        );
         // A second job: "2 jobs running".
         st.apply(AppMsg::Event(env(
             "job/registered",
@@ -3317,7 +3357,10 @@ mod tests {
                     "label": "sleep 5", "startedAt": 2 }),
         )));
         assert_eq!(st.running_jobs, 2);
-        assert_eq!(line(&st), "idle · 2 jobs running · m");
+        assert_eq!(
+            time_running_muted(3, st.running_jobs),
+            "step 3 · 2 jobs running"
+        );
         // Both settle: no part again.
         for id in ["bash-a", "bash-b"] {
             st.apply(AppMsg::Event(env(
@@ -3329,7 +3372,7 @@ mod tests {
             )));
         }
         assert_eq!(st.running_jobs, 0);
-        assert_eq!(line(&st), "idle · m");
+        assert_eq!(time_running_muted(0, st.running_jobs), "step 0");
     }
 
     /// A foreground `bash` call — even one the engine registers as a job — is
@@ -3804,6 +3847,134 @@ mod tests {
         st.apply(todo_write_event(json!([])));
         st.apply(turn_end_event());
         assert!(!st.todos_stale, "an empty list is never unfinished");
+    }
+
+    // STEP 1 of the status strip task: the pure step count. Today the card
+    // and the running row show finished/total, so "3/5" appears while the
+    // fourth item is running; the count leads with the current position.
+
+    fn entry(content: &str, status: TodoStatus) -> TodoEntry {
+        TodoEntry {
+            content: content.into(),
+            status,
+        }
+    }
+
+    #[test]
+    fn step_detection_reads_the_step_prefix() {
+        assert!(item_starts_with_step_number("STEP 1/4 — read the repo"));
+        assert!(item_starts_with_step_number("STEP 12 done"));
+        // The word, whitespace, then a digit — nothing else counts.
+        assert!(!item_starts_with_step_number("step 1 lowercase"));
+        assert!(!item_starts_with_step_number("STEP without a number"));
+        assert!(!item_starts_with_step_number("STEP1 no space"));
+        assert!(!item_starts_with_step_number("read the repo"));
+    }
+
+    #[test]
+    fn a_list_without_step_prefix_counts_every_item_and_says_task() {
+        let todos = vec![
+            entry("read the sources", TodoStatus::Completed),
+            entry("wire the reminder", TodoStatus::InProgress),
+            entry("fix the window", TodoStatus::Pending),
+            entry("run the suites", TodoStatus::Pending),
+        ];
+        let count = step_count(&todos, false).expect("a list counts");
+        assert_eq!(count.word, "TASK");
+        assert_eq!(count.total, 4);
+        assert_eq!(count.completed, 1);
+        // The current position: the in-progress item, not the finished count.
+        assert_eq!(count.current, 2);
+        assert_eq!(count.current_content.as_deref(), Some("wire the reminder"));
+        // progress = (1 + 0.5) / 4.
+        assert!((count.progress - 0.375).abs() < 1e-9);
+        assert_eq!(count.half, Some(1));
+    }
+
+    #[test]
+    fn a_list_with_step_prefix_counts_only_the_numbered_items() {
+        let todos = vec![
+            entry("STEP 1/4 read", TodoStatus::Completed),
+            entry("STEP 2/4 wire", TodoStatus::Completed),
+            entry("STEP 3/4 test", TodoStatus::InProgress),
+            entry("STEP 4/4 report", TodoStatus::Pending),
+            // Not counted, but still in the list.
+            entry("extra note", TodoStatus::Pending),
+        ];
+        let count = step_count(&todos, false).expect("a numbered list counts");
+        assert_eq!(count.word, "STEP");
+        assert_eq!(count.total, 4, "the unnumbered item does not count");
+        assert_eq!(count.completed, 2);
+        assert_eq!(count.current, 3);
+        assert_eq!(count.current_content.as_deref(), Some("STEP 3/4 test"));
+        assert!((count.progress - 0.625).abs() < 1e-9);
+        assert_eq!(count.half, Some(2));
+    }
+
+    #[test]
+    fn current_falls_back_to_the_first_pending_item() {
+        let todos = vec![
+            entry("one", TodoStatus::Completed),
+            entry("two", TodoStatus::Completed),
+            entry("three", TodoStatus::Pending),
+            entry("four", TodoStatus::Pending),
+        ];
+        let count = step_count(&todos, false).expect("a list counts");
+        assert_eq!(count.current, 3, "no item runs, so the first pending one");
+        assert_eq!(count.current_content.as_deref(), Some("three"));
+        assert_eq!(count.half, Some(2));
+    }
+
+    #[test]
+    fn an_all_done_list_says_done_with_progress_one() {
+        let todos = vec![
+            entry("STEP 1/4", TodoStatus::Completed),
+            entry("STEP 2/4", TodoStatus::Completed),
+            entry("STEP 3/4", TodoStatus::Completed),
+            entry("STEP 4/4", TodoStatus::Completed),
+        ];
+        let count = step_count(&todos, false).expect("a list counts");
+        assert_eq!(count.word, "DONE");
+        assert_eq!(count.current, 4);
+        assert_eq!(count.total, 4);
+        assert_eq!(count.progress, 1.0);
+        assert_eq!(count.half, None, "nothing is half lit when all are done");
+        assert_eq!(count.current_content, None);
+    }
+
+    #[test]
+    fn progress_caps_at_97_percent_until_all_are_done() {
+        // 19 of 20 done: (19 + 0.5) / 20 = 0.975, over the cap.
+        let mut todos: Vec<TodoEntry> = (0..19)
+            .map(|i| entry(&format!("item {i}"), TodoStatus::Completed))
+            .collect();
+        todos.push(entry("item last", TodoStatus::InProgress));
+        let count = step_count(&todos, false).expect("a list counts");
+        assert!((count.progress - 0.97).abs() < 1e-9);
+        // One item left, not done: the cap holds.
+        todos[19].status = TodoStatus::Pending;
+        let count = step_count(&todos, false).expect("a list counts");
+        assert!((count.progress - 0.97).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_stale_list_darkens_the_half_segment_but_keeps_the_count() {
+        let todos = vec![
+            entry("STEP 1/3", TodoStatus::Completed),
+            entry("STEP 2/3", TodoStatus::InProgress),
+            entry("STEP 3/3", TodoStatus::Pending),
+        ];
+        let count = step_count(&todos, true).expect("a list counts");
+        assert_eq!(count.current, 2);
+        assert_eq!(count.half, None, "the turn ended: no half-lit segment");
+        // A fresh list keeps the half-lit current segment.
+        let fresh = step_count(&todos, false).expect("a list counts");
+        assert_eq!(fresh.half, Some(1));
+    }
+
+    #[test]
+    fn an_empty_list_has_no_count() {
+        assert!(step_count(&[], false).is_none());
     }
 
     #[test]

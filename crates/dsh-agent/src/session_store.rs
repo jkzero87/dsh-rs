@@ -36,6 +36,12 @@
 //!   only the `user/message`, `turn/start` and `turn/end` lines are parsed —
 //!   and each log's result is cached in memory keyed by path, mtime and size:
 //!   an unchanged session is not read again.
+//! - The same pass collects the time-estimate sample (STEP 2 of the status
+//!   strip task): `list_sessions` returns the durations in minutes of every
+//!   completed turn of 10 minutes or more in all sessions, oldest first,
+//!   newest 60, as `taskMinutes`. The cwd filter does not affect it; the
+//!   sample rides the cached summaries, so the logs are never read again
+//!   for it.
 //! - `read_events`: every event line of one session as parsed JSON, header
 //!   excluded. Unparseable lines are skipped: a killed writer can leave the
 //!   last line half-written, and this endpoint is informational and never
@@ -135,6 +141,9 @@ struct SessionSummary {
     worked_ms: u64,
     turns: u64,
     changes: Option<ChangeStats>,
+    /// STEP 2 of the status strip task: this session's completed turns of
+    /// [`TASK_MIN_TURN_MS`] or more, as `(end time, minutes)`.
+    task_minutes: Vec<(u64, f64)>,
 }
 
 /// The change figures of one session, from the `changes/turn-N.json` reports
@@ -162,12 +171,29 @@ struct CachedSummary {
 /// requested at every turn end, so the cache outlives single calls.
 static SUMMARY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSummary>>> = OnceLock::new();
 
+/// The result of `session/list`: the entries plus the top-level
+/// `taskMinutes` sample (STEP 2 of the status strip task).
+pub struct SessionList {
+    /// The session entries, sorted as [`list_sessions`] sorts them.
+    pub entries: Vec<SessionEntry>,
+    /// The durations in minutes of every completed turn of
+    /// [`TASK_MIN_TURN_MS`] or more in all sessions, oldest first, newest
+    /// [`TASK_MINUTES_MAX`]. The cwd filter does not affect it: it is a
+    /// property of the engine's whole history, not of one folder.
+    pub task_minutes: Vec<f64>,
+}
+
 /// Every readable session under `root`, sorted by `updatedAt` descending
 /// (ties: session id ascending). `cwd_filter`, when given, keeps only the
 /// sessions whose header `cwd` equals it exactly. Unreadable logs, logs
 /// without a header, and logs without a title-eligible user message are
 /// skipped, never fatal. Unchanged logs come from the in-memory cache.
-pub fn list_sessions(root: &Path, cwd_filter: Option<&str>) -> Vec<SessionEntry> {
+///
+/// STEP 2 of the status strip task: the result also carries `taskMinutes` —
+/// the completed turns of 10 minutes or more of every session (the cwd
+/// filter does not touch it), oldest first, newest 60 — collected in the
+/// same scan pass as the entries, so no log is read twice.
+pub fn list_sessions(root: &Path, cwd_filter: Option<&str>) -> SessionList {
     let mut logs = Vec::new();
     collect_logs(root, &mut logs);
     logs.sort();
@@ -176,6 +202,8 @@ pub fn list_sessions(root: &Path, cwd_filter: Option<&str>) -> Vec<SessionEntry>
     // is a speed aid, so the stale entries are taken as they are.
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     let mut entries = Vec::new();
+    // The time-estimate sample of every session, before the cwd filter.
+    let mut all_minutes: Vec<(u64, f64)> = Vec::new();
     for path in logs {
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
@@ -200,6 +228,7 @@ pub fn list_sessions(root: &Path, cwd_filter: Option<&str>) -> Vec<SessionEntry>
         let Some(summary) = summary else {
             continue;
         };
+        all_minutes.extend(summary.task_minutes.iter().copied());
         if let Some(filter) = cwd_filter && summary.cwd != filter {
             continue;
         }
@@ -228,7 +257,14 @@ pub fn list_sessions(root: &Path, cwd_filter: Option<&str>) -> Vec<SessionEntry>
             .cmp(&a.updated_at)
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
-    entries
+    // Oldest first, newest 60.
+    all_minutes.sort_by_key(|(end, _)| *end);
+    let from = all_minutes.len().saturating_sub(TASK_MINUTES_MAX);
+    let task_minutes = all_minutes[from..].iter().map(|(_, minutes)| *minutes).collect();
+    SessionList {
+        entries,
+        task_minutes,
+    }
 }
 
 /// One pass over one log for the list: the header, the title-eligible prompts
@@ -249,6 +285,7 @@ fn build_summary(path: &Path) -> Option<SessionSummary> {
         worked_ms: scan.worked_ms,
         turns: scan.turns,
         changes: change_stats(path),
+        task_minutes: scan.task_minutes,
     })
 }
 
@@ -259,7 +296,20 @@ struct LogScan {
     turns: u64,
     worked_ms: u64,
     last_end: String,
+    /// STEP 2 of the status strip task: the `(end time, minutes)` of every
+    /// completed turn of [`TASK_MIN_TURN_MS`] or more, in log order. The
+    /// time estimate's sample, collected in the same pass — the logs are
+    /// never read a second time for it.
+    task_minutes: Vec<(u64, f64)>,
 }
+
+/// The time-estimate sample floor (STEP 2 of the status strip task): only
+/// completed turns of this duration or more join `taskMinutes`.
+const TASK_MIN_TURN_MS: u64 = 10 * 60 * 1000;
+
+/// The time-estimate sample cap (STEP 2 of the status strip task): the
+/// newest this many minutes of completed turns reach the app.
+const TASK_MINUTES_MAX: usize = 60;
 
 /// The event lines the list needs, as the compact `"type":"..."` the writer's
 /// `to_line` produces. A line without one of them is skipped unparsed: the
@@ -275,6 +325,7 @@ fn scan_log(path: &Path) -> Option<LogScan> {
     let mut worked_ms = 0u64;
     let mut open = false;
     let mut last_end: Option<String> = None;
+    let mut task_minutes: Vec<(u64, f64)> = Vec::new();
     for line in BufReader::new(file).lines() {
         let Ok(line) = line else { break };
         if !line.contains("\"type\":\"user/message\"")
@@ -308,7 +359,14 @@ fn scan_log(path: &Path) -> Option<LogScan> {
                 open = false;
                 last_end = Some(data.reason.kind.clone());
                 if let Some(start) = starts.get(&data.turn) {
-                    worked_ms = worked_ms.saturating_add(event.time.saturating_sub(*start));
+                    let duration = event.time.saturating_sub(*start);
+                    worked_ms = worked_ms.saturating_add(duration);
+                    // STEP 2 of the status strip task: a completed turn of
+                    // 10 minutes or more joins the time estimate's sample,
+                    // keyed by its end time so the list can order it.
+                    if data.reason.kind == "completed" && duration >= TASK_MIN_TURN_MS {
+                        task_minutes.push((event.time, duration as f64 / 60_000.0));
+                    }
                 }
             }
             _ => {}
@@ -327,6 +385,7 @@ fn scan_log(path: &Path) -> Option<LogScan> {
         turns,
         worked_ms,
         last_end,
+        task_minutes,
     })
 }
 

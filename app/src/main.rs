@@ -46,16 +46,18 @@ mod sending;
 mod server_events;
 mod transcript;
 mod composer;
-mod footer;
+mod eta;
 mod sidebar;
+mod strip;
 #[cfg(test)]
 mod layout_test;
 
 use client::{next_batch, Client, ClientOpts, ServerMsg};
 use notify::NotifyEvent;
 use state::{
-    defer_sentence, parse_turn_changes, todo_shown_status,
-    AppMsg, ApprovalStatus, ChatState, Changes, DeltaEffect, Item, ItemKind, Status, TodoStatus,
+    defer_sentence, parse_turn_changes, step_count, todo_shown_status,
+    AppMsg, ApprovalStatus, ChatState, Changes, DeltaEffect, Item, ItemKind, Status,
+    TodoStatus,
 };
 use cli::{parse_args, resolve_server, send_test_notification};
 use clock::{clock_label, elapsed_label, local_day_number, local_utc_offset_secs, worked_label};
@@ -281,6 +283,16 @@ struct ChatView {
     /// The sidebar rows from the last `session/list` response, plus the live
     /// dots (piece 10 step 4b).
     rows: Vec<SessionRow>,
+    /// STEP 2 of the status strip task: the engine's time-estimate sample —
+    /// the top-level `taskMinutes` of the last `session/list`: the durations
+    /// in minutes of every completed turn of 10 minutes or more in all
+    /// sessions, oldest first, newest 60. The cwd filter does not touch it.
+    task_minutes: Vec<f64>,
+    /// STEP 2/3 of the status strip task: the time-estimate text the last
+    /// frame computed while the turn ran. While the turn waits for approval
+    /// the text freezes: the wait is not work, so the estimate must not
+    /// drift while nobody answers.
+    eta_frozen: Option<String>,
     /// Whether the sidebar is shown.
     sidebar: bool,
     /// In-flight client requests by their id, so responses route back to the
@@ -384,6 +396,12 @@ impl ChatView {
             sessions,
             active: Some(first_id),
             rows: Vec::new(),
+            // STEP 2 of the status strip task: empty until the first
+            // `session/list` answers.
+            task_minutes: Vec::new(),
+            // STEP 2/3: the frozen time-estimate text; empty until the first
+            // running frame computes one.
+            eta_frozen: None,
             sidebar: true,
             pending_requests: HashMap::new(),
             client,
@@ -1061,6 +1079,24 @@ impl Render for ChatView {
         // standalone card that used to sit above the composer is gone.
 
         let empty_session = self.active_items().is_empty();
+        // Status strip task STEP 3: the narrow rule — under 700 px of width
+        // the strip's four cells become two rows of two. The width the
+        // strip really has is the reading column clipped by the chat area
+        // (the window minus the sidebar when it shows).
+        let chat_area_width = f32::from(window.bounds().size.width)
+            - if self.sidebar { sidebar_width } else { 0. };
+        let strip_narrow = reading_width.min(chat_area_width) < 700.;
+        // Status strip task STEP 3: the strip replaces the footer line. The
+        // session with messages carries it in the bottom stack, directly
+        // under the composer card; the empty session carries its status
+        // text under the centred block, as the footer did.
+        let mut strip = self.status_strip(
+            empty_session,
+            &tokens,
+            probe.clone(),
+            self.text_probe.clone(),
+            strip_narrow,
+        );
         let (conversation, composer_bottom): (AnyElement, Option<AnyElement>) = if empty_session {
             (
                 div()
@@ -1117,6 +1153,9 @@ impl Render for ChatView {
                     // card's first line, so the bottom stack is the queue and
                     // the composer card only. The queue keeps working above the
                     // composer, as do the warnings.
+                    // Status strip task STEP 3: the strip is the stack's last
+                    // child, directly under the composer card — same width,
+                    // same edges, inside the same padding.
                     div()
                         .flex_shrink_0()
                         .w_full()
@@ -1125,13 +1164,11 @@ impl Render for ChatView {
                         .pb_2()
                         .child(queue_slot)
                         .child(composer_card)
+                        .when_some(strip.take(), |this, strip| this.child(strip))
                         .into_any_element()
                 }),
             )
         };
-
-        let footer =
-            self.footer(empty_session, &tokens, probe.clone(), self.text_probe.clone());
 
         let sidebar =
             self.sidebar_block(window, cx, weak.clone(), probe.clone(), sidebar_width);
@@ -1238,25 +1275,25 @@ impl Render for ChatView {
                     ),
             );
         }
-        if let Some(footer) = footer {
-            // Sidebar task step 4: the footer line joins the reading column —
-            // the same centred max-width column as the transcript rows and the
-            // composer — so its text starts at the column's left edge (the
-            // rows' and the composer's px_4 inset) instead of the chat area's
-            // left edge. Juan 2026-12-22: the footer drifted left of the
-            // reading column once the column became draggable.
-            chat_column = chat_column.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(reading_width))
-                            .child(footer),
-                    ),
-            );
+        // Status strip task STEP 3: the empty session's strip keeps the
+        // footer's place — the status text under the centred block. The
+        // session with messages carries the strip in the bottom stack
+        // above, directly under the composer card.
+        if empty_session {
+            if let Some(strip) = strip {
+                chat_column = chat_column.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(reading_width))
+                                .child(strip),
+                        ),
+                );
+            }
         }
         // Sidebar task step 3: the reading column's two drag handles, on a
         // layer added last, so topmost: a plain wrapper the same width as

@@ -3582,6 +3582,103 @@ fn session_list_carries_the_sidebar_fields() {
 }
 
 #[test]
+fn session_list_carries_task_minutes() {
+    // STEP 2 of the status strip task: the top-level `taskMinutes` — the
+    // durations in minutes of every completed turn of 10 minutes or more in
+    // all sessions, oldest first, newest 60. The cwd filter does not affect
+    // it, and a turn under 10 minutes or not completed never joins.
+    let dir = workspace("serve-list-task-minutes");
+    let root = dir.join("sessions");
+    let w1 = dir.join("w1");
+    let w2 = dir.join("w2");
+    fs::create_dir_all(&w1).expect("w1");
+    fs::create_dir_all(&w2).expect("w2");
+
+    let user_msg = |seq: u64, text: &str| {
+        json!({"type": "user/message", "seq": seq, "time": 1,
+            "data": {"content": [{"type": "text", "text": text}],
+                     "role": "user", "id": format!("msg-{seq}"),
+                     "source": {"kind": "user"}}})
+    };
+    let turn = |kind: &str, _start: u64, end: u64, turn_no: u64, seq: u64| {
+        json!({"type": "turn/end", "seq": seq, "time": end,
+            "data": {"turn": turn_no, "reason": {"kind": kind}}})
+    };
+    let start = |time: u64, turn_no: u64, seq: u64| {
+        json!({"type": "turn/start", "seq": seq, "time": time, "data": {"turn": turn_no}})
+    };
+    // Session A (w1): a 5-minute completed turn (under 10, out), an exactly
+    // 10-minute completed turn (in), a 20-minute completed turn (in) and a
+    // 30-minute turn that did not complete (out).
+    write_log(
+        &root,
+        "proj-key",
+        "s-a",
+        &[
+            header_line("s-a", 1_600_000_000_000, &w1),
+            user_msg(1, "GOAL: session a"),
+            start(0, 1, 2),
+            turn("completed", 0, 300_000, 1, 3),
+            start(300_000, 2, 4),
+            turn("completed", 300_000, 900_000, 2, 5),
+            start(900_000, 3, 6),
+            turn("completed", 900_000, 2_100_000, 3, 7),
+            start(2_100_000, 4, 8),
+            turn("aborted", 2_100_000, 3_900_000, 4, 9),
+        ],
+        None,
+    );
+    // Session B (w2): one 12-minute completed turn ending before A's last.
+    write_log(
+        &root,
+        "proj-key",
+        "s-b",
+        &[
+            header_line("s-b", 1_600_000_000_000, &w2),
+            user_msg(1, "GOAL: session b"),
+            start(0, 1, 2),
+            turn("completed", 0, 720_000, 1, 3),
+        ],
+        None,
+    );
+
+    let mut server = spawn_server(vec![], root.clone());
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "session/list",
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(1), "the list answer: {frame}");
+    // Oldest first by turn end: B's 12m, A's 10m, A's 20m.
+    assert_eq!(
+        frame["result"]["taskMinutes"],
+        json!([12.0, 10.0, 20.0]),
+        "the sample orders by turn end, 10 minutes or more, completed only"
+    );
+
+    // The cwd filter narrows the items but never the sample.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/list",
+        "params": {"cwd": w2.to_string_lossy()},
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(2));
+    let ids: Vec<&str> = frame["result"]["items"]
+        .as_array()
+        .expect("the items")
+        .iter()
+        .map(|item| item["sessionId"].as_str().expect("the id"))
+        .collect();
+    assert_eq!(ids, vec!["s-b"], "the cwd filter keeps one session");
+    assert_eq!(
+        frame["result"]["taskMinutes"],
+        json!([12.0, 10.0, 20.0]),
+        "the cwd filter does not affect taskMinutes"
+    );
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
 fn session_events_returns_the_log_without_the_header() {
     // `session/events` is dsh-rs's own extension too: the session's log
     // events as parsed JSON, the header excluded, unparseable lines skipped

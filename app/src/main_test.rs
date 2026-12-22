@@ -11,7 +11,8 @@ use crate::clock::{
 };
 use crate::commands::{classify_send, is_unknown_command,
                       named_repo_path, repo_warning, SendKind};
-use crate::sidebar::{end_mark, folder_display, sidebar_group, SidebarGroup};
+use crate::sidebar::{end_mark, folder_display, sidebar_group, split_label_prefix,
+                     SidebarGroup};
 use crate::widths::{apply_width_drag, resolve_reading_width,
                     resolve_sidebar_width};
 
@@ -101,6 +102,61 @@ fn sidebar_group_buckets_by_local_day() {
     assert_eq!(sidebar_group(998, today), SidebarGroup::Last7Days);
     assert_eq!(sidebar_group(993, today), SidebarGroup::Last7Days);
     assert_eq!(sidebar_group(992, today), SidebarGroup::Older);
+}
+
+// ------------------------------------------------------------------
+// Status strip task STEP 4: the short-prefix split of row labels.
+// ------------------------------------------------------------------
+
+#[test]
+fn split_label_prefix_takes_the_short_prefix_out_of_the_title() {
+    // The task's own example: "Window: useful sidebar rows" — the prefix
+    // "window" leads the details, the title keeps the rest capitalised.
+    assert_eq!(
+        split_label_prefix("Window: useful sidebar rows"),
+        (Some("window".to_string()), "Useful sidebar rows".to_string())
+    );
+    // The prefix is lower-cased even when the label capitalises it.
+    assert_eq!(
+        split_label_prefix("WINDOW: x"),
+        (Some("window".to_string()), "X".to_string())
+    );
+    // Sixteen characters is the cap: exactly 16 splits, 17 does not.
+    let sixteen = "a".repeat(16);
+    assert_eq!(
+        split_label_prefix(&format!("{sixteen}: t")),
+        (Some(sixteen.clone()), "T".to_string())
+    );
+    let seventeen = "a".repeat(17);
+    assert_eq!(
+        split_label_prefix(&format!("{seventeen}: t")),
+        (None, format!("{seventeen}: t"))
+    );
+    // A prefix with a space is not a prefix.
+    assert_eq!(
+        split_label_prefix("My Window: t"),
+        (None, "My Window: t".to_string())
+    );
+    // A prefix starting with "/" is a path, not a kind.
+    assert_eq!(
+        split_label_prefix("/home/jk: t"),
+        (None, "/home/jk: t".to_string())
+    );
+    // No ": " at all: the label stands.
+    assert_eq!(
+        split_label_prefix("useful sidebar rows"),
+        (None, "useful sidebar rows".to_string())
+    );
+    // An empty rest is no title: the label stands.
+    assert_eq!(
+        split_label_prefix("Window: "),
+        (None, "Window: ".to_string())
+    );
+    // The first ": " wins: later ones stay in the title.
+    assert_eq!(
+        split_label_prefix("Window: a: b"),
+        (Some("window".to_string()), "A: b".to_string())
+    );
 }
 
 #[test]

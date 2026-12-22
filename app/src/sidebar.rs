@@ -48,21 +48,17 @@ impl ChatView {
                 let live = if row.running {
                     self.sessions.get(&row.id).map(|chat| {
                         let todos = chat.state.todos.clone().unwrap_or_default();
-                        let done = todos
-                            .iter()
-                            .filter(|t| t.status == TodoStatus::Completed)
-                            .count();
-                        let current = todos
-                            .iter()
-                            .find(|t| t.status == TodoStatus::InProgress)
-                            .or_else(|| todos.iter().find(|t| t.status == TodoStatus::Pending))
-                            .map(|t| t.content.clone());
+                        // STEP 1 of the status strip task: the same pure
+                        // count as the composer's task line — the word and
+                        // the current position ("STEP 3/4"), not the
+                        // finished count.
+                        let count = step_count(&todos, chat.state.todos_stale);
                         let elapsed = elapsed_label(chat.started);
                         RunningLive {
-                            has_todos: !todos.is_empty(),
-                            done,
-                            total: todos.len(),
-                            current,
+                            step_text: count
+                                .as_ref()
+                                .map(|c| format!("{} {}/{}", c.word, c.current, c.total)),
+                            current: count.and_then(|c| c.current_content),
                             elapsed,
                         }
                     })
@@ -118,9 +114,9 @@ impl ChatView {
                     });
                 // Sidebar task step 2: the row's content by kind.
                 if row.running {
-                    row_el = row_el.children(running_row_children(row, live.as_ref(), &clock, active));
+                    row_el = row_el.children(running_row_children(row, live.as_ref(), &clock));
                 } else if is_task {
-                    row_el = row_el.children(task_row_children(row, &clock, &folder, active));
+                    row_el = row_el.children(task_row_children(row, &clock, &folder));
                 } else {
                     row_el = row_el.children(quick_row_children(row, &clock));
                 }
@@ -323,11 +319,11 @@ impl ChatView {
 }
 
 /// The live data a running sidebar row reads (sidebar task step 2): the task
-/// list's progress and current item, and the turn's elapsed time.
+/// list's step count, current item, and the turn's elapsed time.
 struct RunningLive {
-    has_todos: bool,
-    done: usize,
-    total: usize,
+    /// "STEP 3/4" / "TASK 2/4" / "DONE 4/4" from [`step_count`], or `None`
+    /// with no task list.
+    step_text: Option<String>,
     current: Option<String>,
     elapsed: Option<String>,
 }
@@ -425,38 +421,78 @@ pub(crate) fn folder_display(cwd: &str) -> String {
     folder_name(cwd)
 }
 
-/// The task row's children (sidebar task step 2): the status mark and the
-/// label (up to two lines, then an ellipsis), then the muted
-/// folder · worked · ±lines line with the clock time at the right edge. A
-/// waiting session says "WAITING FOR YOU" in amber in place of the worked
-/// time; any status but `completed` writes its word ("stopped", "failed",
-/// "cut", "interrupted") in place of the worked time. Parts with no value
-/// are left out.
-fn task_row_children(row: &SessionRow, clock: &str, folder: &str, active: bool) -> Vec<AnyElement> {
+/// Capitalise the title's first letter (status strip task STEP 4): the part
+/// of the label after a short prefix starts the title with a capital.
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// The short-prefix split of a row label (status strip task STEP 4). A label
+/// like "Window: useful sidebar rows" carries the session's kind as a short
+/// prefix: the text before the first ": " is at most 16 characters, has no
+/// spaces and does not start with "/" (a path is never a prefix). When the
+/// label carries one, it comes back lower-cased first in the details line
+/// ("window · dsh-rs · 40m · +3060 −345") and the title keeps the part after
+/// the prefix, capitalised ("Useful sidebar rows"). Display only: the row's
+/// data keeps the full label. Without a prefix the label is the title as it
+/// stands.
+pub(crate) fn split_label_prefix(label: &str) -> (Option<String>, String) {
+    let Some((prefix, rest)) = label.split_once(": ") else {
+        return (None, label.to_string());
+    };
+    if prefix.is_empty()
+        || prefix.chars().count() > 16
+        || prefix.contains(' ')
+        || prefix.starts_with('/')
+        || rest.is_empty()
+    {
+        return (None, label.to_string());
+    }
+    (
+        Some(prefix.to_lowercase()),
+        capitalize_first(rest),
+    )
+}
+
+/// The task row's children (sidebar task step 2, status strip task STEP 4):
+/// the status mark beside a column with the title and the details line under
+/// it — the details start under the title text, not under the status mark.
+/// The title is the New session button's pale pink at weight 700 and the
+/// body size, active and inactive rows alike. A label's short prefix ("Window"
+/// of "Window: useful sidebar rows") leads the details line lower-cased, and
+/// the title keeps the rest, capitalised. The muted details carry the folder
+/// · worked · ±lines line with the clock time at the right edge; a waiting
+/// session says "WAITING FOR YOU" in amber in place of the worked time; any
+/// status but `completed` writes its word ("stopped", "failed", "cut",
+/// "interrupted") in place of the worked time. Added lines in green, removed
+/// in red, both softened. Parts with no value are left out.
+fn task_row_children(row: &SessionRow, clock: &str, folder: &str) -> Vec<AnyElement> {
+    let (prefix, title) = split_label_prefix(&row.label);
     let (mark, mark_color, end_word) = if row.waiting_approval {
         ("○", theme::nn_amber(), Some("WAITING FOR YOU"))
     } else {
         end_mark(&row.last_end)
     };
-    let label_line = div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap_2()
-        .child(div().text_color(mark_color).child(marker_box(mark)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_sm()
-                .line_clamp(2)
-                .when(active, |this| this.font_weight(FontWeight::SEMIBOLD))
-                .child(row.label.clone()),
-        );
-    // The info line: folder · worked (or the status word) · ±lines, then the
-    // clock time at the right edge. Added lines in green, removed in red, as
-    // in the changes card.
-    let mut parts: Vec<AnyElement> = vec![row_muted(folder.to_string())];
+    let title_el = div()
+        .flex_1()
+        .min_w_0()
+        .text_size(theme::TEXT_BODY)
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme::nn_new_session_text())
+        .line_clamp(2)
+        .child(title);
+    // The info line: prefix · folder · worked (or the status word) ·
+    // ±lines, then the clock time at the right edge.
+    let mut parts: Vec<AnyElement> = Vec::new();
+    if let Some(prefix) = &prefix {
+        parts.push(row_muted(prefix.clone()));
+        parts.push(row_muted(" · "));
+    }
+    parts.push(row_muted(folder.to_string()));
     if let Some(word) = end_word {
         parts.push(row_muted(" · "));
         parts.push(
@@ -473,18 +509,18 @@ fn task_row_children(row: &SessionRow, clock: &str, folder: &str, active: bool) 
     let has_del = row.removed.is_some_and(|r| r > 0);
     if has_add || has_del {
         parts.push(row_muted(" · "));
-        let mut diff = div().flex().flex_row().gap_1().text_sm();
+        let mut diff = div().flex().flex_row().gap_1().text_size(px(13.));
         if has_add {
             diff = diff.child(
                 div()
-                    .text_color(theme::nn_diff_add_fg())
+                    .text_color(theme::nn_diff_add_fg().alpha(0.8))
                     .child(format!("+{}", row.added.unwrap_or(0))),
             );
         }
         if has_del {
             diff = diff.child(
                 div()
-                    .text_color(theme::nn_diff_del_fg())
+                    .text_color(theme::nn_diff_del_fg().alpha(0.8))
                     .child(format!("−{}", row.removed.unwrap_or(0))),
             );
         }
@@ -502,7 +538,7 @@ fn task_row_children(row: &SessionRow, clock: &str, folder: &str, active: bool) 
                 .items_center()
                 .flex_1()
                 .min_w_0()
-                .text_sm()
+                .text_size(px(13.))
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .children(parts),
@@ -510,54 +546,84 @@ fn task_row_children(row: &SessionRow, clock: &str, folder: &str, active: bool) 
         .child(
             div()
                 .text_color(theme::nn_dim_ink())
-                .text_sm()
+                .text_size(px(13.))
                 .whitespace_nowrap()
                 .child(clock.to_string()),
         );
-    vec![label_line.into_any_element(), info_line.into_any_element()]
+    // The mark and the title/details column share one row, so the details
+    // line starts under the title text instead of under the mark.
+    vec![
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_2()
+            .child(div().text_color(mark_color).child(marker_box(mark)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(title_el)
+                    .child(info_line),
+            )
+            .into_any_element(),
+    ]
 }
 
-/// The running row's children (sidebar task step 2): the cyan mark and the
-/// label, the "RUNNING n/m · elapsed" line from the live task list (or
-/// "WAITING FOR YOU" in amber) with the clock time at the right edge, and
-/// the current task item under it on one muted line. Both update live: the
-/// footer tick re-renders every second while a turn runs.
+/// The running row's children (status strip task STEP 4): the mark and a
+/// column with the title, the status line and the current task item. The
+/// title carries the same pale pink 700 styling as every task title; a
+/// label's short prefix leads the status line lower-cased. The status line
+/// reads "RUNNING {step_text} · {elapsed}" (cyan) — the step text is the
+/// count of the live task list ("STEP 3/4", or "TASK 3/4" when the list
+/// carries no numbered steps), the elapsed time the turn's clock — while
+/// the turn runs. A row waiting for approval reads "WAITING FOR YOU"
+/// (amber) instead: the turn is stopped on the approval, not running. Under
+/// it, the current task item (`data.current_content` from
+/// [`crate::step_count`]) in one muted line. All lines are 13 px; the clock
+/// stays at the status line's right edge. Both update live: the footer tick
+/// re-renders every second while a turn runs.
 fn running_row_children(
     row: &SessionRow,
     live: Option<&RunningLive>,
     clock: &str,
-    active: bool,
 ) -> Vec<AnyElement> {
-    let label_line = div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap_2()
-        .child(div().text_color(theme::nn_cyan()).child(marker_box("▶")))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_sm()
-                .line_clamp(2)
-                .when(active, |this| this.font_weight(FontWeight::SEMIBOLD))
-                .child(row.label.clone()),
-        );
-    let status = if row.waiting_approval {
-        div()
-            .text_color(theme::nn_amber())
-            .child("WAITING FOR YOU")
+    let (prefix, title) = split_label_prefix(&row.label);
+    let title_el = div()
+        .flex_1()
+        .min_w_0()
+        .text_size(theme::TEXT_BODY)
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme::nn_new_session_text())
+        .line_clamp(2)
+        .child(title);
+    // The status line: the prefix first, then RUNNING/WAITING, the step
+    // text and the elapsed time — or "WAITING FOR YOU" in amber.
+    let (status_text, status_color) = if row.waiting_approval {
+        (
+            prefix
+                .map(|p| format!("{p} · WAITING FOR YOU"))
+                .unwrap_or_else(|| "WAITING FOR YOU".to_string()),
+            theme::nn_amber(),
+        )
     } else {
-        let mut text = String::from("RUNNING");
+        let mut text = prefix
+            .map(|p| format!("{p} · RUNNING"))
+            .unwrap_or_else(|| "RUNNING".to_string());
         if let Some(live) = live {
-            if live.has_todos {
-                text.push_str(&format!(" {}/{}", live.done, live.total));
+            // STEP 1 of the status strip task: the step count leads with
+            // the current position ("RUNNING STEP 3/4"), the same pure count
+            // as the composer's task line.
+            if let Some(step_text) = &live.step_text {
+                text.push_str(&format!(" {step_text}"));
             }
             if let Some(elapsed) = &live.elapsed {
                 text.push_str(&format!(" · {elapsed}"));
             }
         }
-        div().text_color(theme::nn_cyan()).child(text)
+        (text, theme::nn_cyan())
     };
     let status_line = div()
         .flex()
@@ -568,23 +634,46 @@ fn running_row_children(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_sm()
+                .text_size(px(13.))
+                .text_color(status_color)
                 .whitespace_nowrap()
                 .overflow_hidden()
-                .child(status),
+                .child(status_text),
         )
         .child(
             div()
                 .text_color(theme::nn_dim_ink())
-                .text_sm()
+                .text_size(px(13.))
                 .whitespace_nowrap()
                 .child(clock.to_string()),
         );
-    let mut children = vec![label_line.into_any_element(), status_line.into_any_element()];
+    let mut children: Vec<AnyElement> = vec![
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_2()
+            .child(
+                div()
+                    .text_color(theme::nn_cyan())
+                    .child(marker_box("▶")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(title_el)
+                    .child(status_line),
+            )
+            .into_any_element(),
+    ];
+    // The current task item under the status line, in one muted line.
     if let Some(current) = live.and_then(|live| live.current.clone()) {
         children.push(
             div()
-                .text_sm()
+                .text_size(px(13.))
                 .text_color(theme::nn_dim_ink())
                 .whitespace_nowrap()
                 .overflow_hidden()

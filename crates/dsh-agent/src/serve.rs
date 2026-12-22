@@ -1453,7 +1453,9 @@ fn handle_list(
             return;
         }
     };
-    let items: Vec<Value> = session_store::list_sessions(&root, cwd_filter.as_deref())
+    let list = session_store::list_sessions(&root, cwd_filter.as_deref());
+    let items: Vec<Value> = list
+        .entries
         .into_iter()
         .map(|entry| {
             let mut item = json!({
@@ -1478,7 +1480,14 @@ fn handle_list(
             item
         })
         .collect();
-    output.send(&response_frame(id, json!({"items": items})));
+    // STEP 2 of the status strip task: the time-estimate sample rides the
+    // list at the top level — every completed turn of 10 minutes or more in
+    // all sessions, oldest first, newest 60. The cwd filter does not touch
+    // it.
+    output.send(&response_frame(
+        id,
+        json!({"items": items, "taskMinutes": list.task_minutes}),
+    ));
 }
 
 /// Piece 10 step 4a: `session/events`, a dsh-rs extension dsh does not have.

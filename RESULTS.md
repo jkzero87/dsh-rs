@@ -3713,3 +3713,50 @@ and results is identical to the STEP 1 baseline (diff empty). cargo
 clippy --all-targets in app/ exits 0 with no warnings; the app release build
 succeeds. Sizes: main.rs 1,523 < 1,800; largest new file 785
 (server_events.rs) < 1,200.
+
+## Window: status strip, time left, clearer sidebar (2026-12-22)
+
+Four steps. 1) Step counting: `state::step_count(todos, stale)` is the one
+pure function behind the composer task line, the sidebar running row and the
+time estimate. It counts only items starting with "STEP <n>" when any exist
+("TASK" otherwise), progress = (completed + 0.5)/total capped at 0.97 (1 when
+all done), and the segment bar lights the current segment at half brightness
+only while the list is fresh. Long items wrap to two lines.
+
+2) Time estimate: `session/list` carries top-level `taskMinutes` — durations
+of every completed turn of 10 minutes or more in all sessions, oldest first,
+newest 60, collected in the existing log scan and immune to the cwd filter.
+`app/src/eta.rs` holds the pure window maths: h = median of P above the
+elapsed, total = exp((1-f) ln h + f ln max(el/f, 1.03 el)), range total/k with
+k = 1.5 below f 0.6 and 1.3 from 0.6 on; text "20–40m left", "usually 20–73m"
+without a task list, frozen while the turn waits for approval. The ignored
+replay (`tests/eta_replay.rs`, reads ~/.local/share/dsh-rs/sessions read-only)
+replays the 21 real completed turns of 10 minutes or more, predicting each
+only from earlier ones at every 1/40 of its duration: the real total lands
+inside the range 71.7% of the time (264/368) for f < 0.6 and 98.9% (269/272)
+for f >= 0.6. Constants not tuned.
+
+3) Status strip replaces the footer line (footer.rs became strip.rs): four
+cells TIME / CONTEXT / SESSION TOKENS / SPEED under the composer card, thin
+separators, HUD labels in JetBrains Mono, two rows of two under 700 px.
+Waiting for approval and compacting show amber values; the strip keeps the
+"footer" probe key, so the layout tests that read it needed no change (none
+were edited). CTX left the composer; the model name moved next to High,
+muted. Token totals fold assistant/message and compaction/summary usage, live
+and from folded logs; the cached total appears only in a tooltip. Background
+jobs count in the TIME muted line.
+
+4) Sidebar: task titles in nn_new_session_text at 17 px weight 700, details
+and clock 13 px muted, added/removed lines at 0.8 alpha; details start under
+the title text, not the status mark. A short label prefix ("Window:") moves
+to lower case first in the details and the title starts with a capital. The
+list now refreshes at the first step of every turn too, so a running new
+session is a running row before its turn ends — tested with a fake server
+that keeps the turn open: the row appears exactly once with its live step
+count ("TASK 2/3") and time.
+
+Tests: cargo test --release -p dsh-agent 263 passed / 0 failed (13 ignored,
+including the replay); app suite 215 passed / 0 failed. cargo clippy
+--all-targets: app workspace 0 warnings; root workspace only pre-existing
+warnings in untouched files (compaction.rs, tests/compaction.rs, tests/web.rs,
+dsh-web). Both release builds succeed.

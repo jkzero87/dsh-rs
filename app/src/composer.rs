@@ -116,16 +116,12 @@ impl ChatView {
                 if todos.is_empty() {
                     return None;
                 }
-                let done = todos
-                    .iter()
-                    .filter(|t| t.status == TodoStatus::Completed)
-                    .count();
-                let total = todos.len();
-                let current = todos
-                    .iter()
-                    .find(|t| t.status == TodoStatus::InProgress)
-                    .or_else(|| todos.iter().find(|t| t.status == TodoStatus::Pending))
-                    .map(|t| t.content.clone());
+                // STEP 1 of the status strip task: one pure count behind the
+                // line — the word (TASK/STEP/DONE), the current position
+                // ("STEP 3/4", not the finished count) and the bar's half
+                // segment. The same function feeds the sidebar's running row
+                // and the time estimate.
+                let count = step_count(&todos, stale)?;
                 let mut section = div()
                     .id("todo-card")
                     .flex()
@@ -162,16 +158,26 @@ impl ChatView {
                             });
                         }
                     })
-                    .child(theme::hud_label("TASK"))
+                    // STEP 1 of the status strip task: the word (TASK/STEP/
+                    // DONE) and the current position — "STEP 3/4" while the
+                    // third item runs, not the finished count "2/4".
+                    .child(theme::hud_label(count.word))
                     .child(
                         div()
                             .font_family(theme::MONO)
                             .text_size(theme::TEXT_LABEL)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::nn_cyan())
-                            .child(format!("{done}/{total}")),
+                            .child(format!("{}/{}", count.current, count.total)),
                     )
-                    .child(theme::segment_bar(done, total))
+                    // The bar: completed segments full, the current one at
+                    // half brightness, the rest empty; no half segment when
+                    // the list is stale or all done.
+                    .child(theme::segment_bar_step(
+                        count.completed,
+                        count.half,
+                        count.total,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -181,7 +187,7 @@ impl ChatView {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(current.unwrap_or_default()),
+                            .child(count.current_content.unwrap_or_default()),
                     )
                     .child(marker_box(if folded { "▸" } else { "▾" }));
                 section = section.child(task_line);
@@ -219,8 +225,11 @@ impl ChatView {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
+                                        .min_w_0()
+                                        // STEP 1 of the status strip task: a
+                                        // long item wraps to a second line
+                                        // instead of being cut.
+                                        .line_clamp(2)
                                         .text_color(text_color)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(entry.content.clone()),
@@ -232,45 +241,6 @@ impl ChatView {
             });
 
         task_section
-    }
-
-    pub(crate) fn ctx_block(&self) -> AnyElement {
-        // Design task step 5: the context use lives on the composer's right
-        // side — "CTX 47%" with an eight-block bar, amber from 80 %. With no
-        // value the bar is empty and the number is a dash.
-        let ctx_tokens = self.active_chat().and_then(|chat| chat.state.context_tokens);
-        let ctx_percent = ctx_tokens.map(|t| {
-            ((t as f64) * 100.0 / (CONTEXT_WINDOW as f64))
-                .round()
-                .clamp(0.0, 100.0) as usize
-        });
-        let ctx_color = if ctx_percent.unwrap_or(0) >= 80 {
-            theme::nn_amber()
-        } else {
-            theme::nn_cyan()
-        };
-        let ctx_filled = ctx_percent.map(|p| (p * 8 + 50) / 100).unwrap_or(0);
-        let ctx_block: AnyElement = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .flex_shrink_0()
-            .child(theme::hud_label("CTX"))
-            .child(
-                div()
-                    .font_family(theme::MONO)
-                    .text_size(theme::TEXT_LABEL)
-                    .text_color(ctx_color)
-                    .child(match ctx_percent {
-                        Some(p) => format!("{p}%"),
-                        None => "—".to_string(),
-                    }),
-            )
-            .child(theme::segment_bar_color(ctx_filled, 8, ctx_color))
-            .into_any_element();
-
-        ctx_block
     }
 
     pub(crate) fn composer_card(&self, window: &Window, cx: &mut Context<Self>, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, tokens: &SemanticThemeTokens) -> Div {
@@ -315,7 +285,15 @@ impl ChatView {
             theme::nn_line()
         };
         let task_section = self.task_section(weak.clone(), probe.clone());
-        let ctx_block = self.ctx_block();
+        // Status strip task STEP 3: the model name moves next to the effort
+        // control ("High"), muted — the context figure lives in the status
+        // strip now, and the strip's SPEED cell carries the rates.
+        let model_name = div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .text_sm()
+            .text_color(tokens.colors.muted_foreground)
+            .child(MODEL);
         let composer_card = div()
             .flex()
             .flex_col()
@@ -354,8 +332,10 @@ impl ChatView {
                     .flex_wrap()
                     .child(folder_control)
                     .child(effort_control)
+                    // Status strip task STEP 3: the model name sits next to
+                    // the effort label, muted.
+                    .child(model_name)
                     .child(div().flex_1())
-                    .child(ctx_block)
                     .child(
                         send_button
                             .disabled(send_disabled)

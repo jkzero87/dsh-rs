@@ -407,7 +407,7 @@ pub fn nn_hud_label() -> Hsla {
     Hsla::from(rgb(0x6FB9C2))
 }
 
-/// The "off" fill of a [`segment_bar`]: a dark teal block.
+/// The "off" fill of the segment bars: a dark teal block.
 pub fn nn_segment_empty() -> Hsla {
     Hsla::from(rgb(0x12343B))
 }
@@ -459,26 +459,25 @@ pub fn hud_corners_color(color: Hsla) -> impl IntoElement {
         .child(bottom_right)
 }
 
-/// A progress bar of `total` blocks, 7x9 px each and 2 px apart: the first
-/// `filled` are cyan (the running/active neon), the rest the dark teal "off"
-/// fill. Used by the task line and the context figure (design task step 5).
-pub fn segment_bar(filled: usize, total: usize) -> impl IntoElement {
-    segment_bar_color(filled, total, nn_cyan())
-}
-
-/// [`segment_bar`] with another neon for the filled blocks: the context
-/// figure fills in amber from 80 % (design task step 5).
-pub fn segment_bar_color(filled: usize, total: usize, on: Hsla) -> impl IntoElement {
+/// The task line's bar with the current segment half lit (STEP 1 of the
+/// status strip task): the first `filled` blocks full cyan, the `half`-th
+/// block — the current item's — at half brightness, the rest the dark teal
+/// "off" fill. `half` is `None` when nothing is half lit: a stale list (the
+/// turn ended) or all items done.
+pub fn segment_bar_step(filled: usize, half: Option<usize>, total: usize) -> impl IntoElement {
     let filled = filled.min(total);
     div()
         .flex()
         .flex_row()
         .children((0..total).map(|i| {
-            let lit = i < filled;
-            let mut block = div()
-                .w(px(7.))
-                .h(px(9.))
-                .bg(if lit { on } else { nn_segment_empty() });
+            let color = if i < filled {
+                nn_cyan()
+            } else if Some(i) == half {
+                nn_cyan().alpha(0.5)
+            } else {
+                nn_segment_empty()
+            };
+            let mut block = div().w(px(7.)).h(px(9.)).bg(color);
             if i > 0 {
                 block = block.ml(px(2.));
             }

@@ -623,7 +623,7 @@ fn an_auto_continue_message_replays_without_titling_or_ledgering() {
     );
 
     // Title: the automatic continue never titles; the real question does.
-    let entries = list_sessions(&root, None);
+    let entries = list_sessions(&root, None).entries;
     assert_eq!(entries.len(), 1, "one session under the root");
     assert_eq!(
         entries[0].title, "the real question",

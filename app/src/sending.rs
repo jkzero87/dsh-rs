@@ -165,6 +165,13 @@ impl ChatView {
                     session: session_id.to_string(),
                 },
             );
+            // Status strip task STEP 4: the sidebar list refreshes at the
+            // start of every turn too. A brand-new session's log is still
+            // empty when "New session" refreshes the list, so without this
+            // a running new session is missing from the sidebar until its
+            // turn ends; the prompt is on the wire before this request, so
+            // the server has seen the session by the time the list answers.
+            self.request_list();
         }
         self.ensure_tick(cx);
         cx.notify();
