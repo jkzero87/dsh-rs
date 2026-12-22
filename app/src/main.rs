@@ -2379,6 +2379,12 @@ impl Render for ChatView {
                 )
             })
             .unwrap_or((0, None, None, None, None));
+        // Piece: background commands — the active session's jobs still
+        // running, for the footer's "N job running" part.
+        let running_jobs = self
+            .active_chat()
+            .map(|chat| chat.state.running_jobs)
+            .unwrap_or(0);
         let footer_parts = if empty_session {
             Vec::new()
         } else {
@@ -2393,6 +2399,7 @@ impl Render for ChatView {
                 avg_tok_per_s,
                 CONTEXT_WINDOW,
                 MODEL,
+                running_jobs,
             )
         };
         let footer = if footer_idle_and_empty {
@@ -2412,6 +2419,7 @@ impl Render for ChatView {
                     avg_tok_per_s,
                     CONTEXT_WINDOW,
                     MODEL,
+                    running_jobs,
                 )
             };
             text_probe.borrow_mut().insert("footer".into(), line);
@@ -2932,7 +2940,7 @@ impl ChatView {
                 let Some(tool) = &item.tool else {
                     return div();
                 };
-                let (marker, color) = match tool.status {
+                let (mut marker, mut color) = match tool.status {
                     state::ToolStatus::Running => ("⋯", tokens.colors.muted_foreground),
                     // A ran bash call is never an error in dsh, but a
                     // non-zero exit or a killed command still reads as a
@@ -2944,12 +2952,29 @@ impl ChatView {
                     state::ToolStatus::Ok => ("✓", tokens.colors.muted_foreground),
                     state::ToolStatus::Error => ("✗", tokens.colors.destructive_foreground),
                 };
+                let mut note = tool.result_note.clone();
+                // Piece: background commands — a background job row with a job
+                // is driven by the job's state: ⋯ "running" while it runs, and
+                // ✓/✗ with its exit code when it ends. Rows without a job (the
+                // cap refusal, a spawn failure) and every other row keep the
+                // result-driven marker and note above.
+                if tool.background {
+                    if let Some(job) = &tool.job {
+                        marker = job.marker();
+                        color = if job.running || job.ok {
+                            tokens.colors.muted_foreground
+                        } else {
+                            tokens.colors.destructive_foreground
+                        };
+                        note = Some(job.text());
+                    }
+                }
                 let mut line = format!("{marker} {}", tool.name);
                 if !tool.args.is_empty() {
                     line.push(' ');
                     line.push_str(&tool.args);
                 }
-                if let Some(note) = &tool.result_note {
+                if let Some(note) = &note {
                     line.push_str(&format!(" — {note}"));
                 }
                 div()

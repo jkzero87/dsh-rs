@@ -543,6 +543,8 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
                             args: format!("\"scratch/file{i}.txt\""),
                             status: ToolStatus::Ok,
                             result_note: None,
+                            background: false,
+                            job: None,
                         })
                     } else {
                         None

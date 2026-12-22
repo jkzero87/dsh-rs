@@ -68,6 +68,70 @@ pub struct ToolInfo {
     /// signal: {s}]`) as `exit {n}` / `killed by signal {s}`. `None` for
     /// every other tool and for a clean exit; the row shows ✗ with it.
     pub result_note: Option<String>,
+    /// True when the call asked for a background job (`run_in_background:
+    /// true`) — piece: background commands. Only these rows are driven by the
+    /// job's lifecycle: the row shows "running" while the job runs and its
+    /// exit code when the job ends, and the call's result ("started
+    /// background job …") never flips it. A foreground `bash` call the engine
+    /// happens to register as a job keeps `false`: its result drives the row
+    /// as always.
+    pub background: bool,
+    /// The background job this row tracks, set by `job/registered` and updated
+    /// by `job/settled`. `None` until the job registers — the row shows
+    /// "running" from the call — and on every row that is not a background
+    /// job.
+    pub job: Option<JobState>,
+}
+
+/// The state of a background job a tool row tracks (piece: background
+/// commands). A row whose `bash` call asked for `run_in_background` shows
+/// "running" while its job runs and the exit code when the job ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobState {
+    pub job_id: String,
+    /// True between `job/registered` and `job/settled`.
+    pub running: bool,
+    /// The settlement's `detail` once the job ended — `exit code: 0`,
+    /// `signal: SIGTERM; reason`, … — `None` while running.
+    pub note: Option<String>,
+    /// The marker's verdict: ✓ when the job completed with exit code 0.
+    pub ok: bool,
+}
+
+impl JobState {
+    /// The row's marker: ⋯ while running, ✓ when it ended clean, ✗ otherwise.
+    pub fn marker(&self) -> &'static str {
+        if self.running {
+            "⋯"
+        } else if self.ok {
+            "✓"
+        } else {
+            "✗"
+        }
+    }
+
+    /// The row's note: "running" while the job runs, its exit code (the
+    /// settlement detail) once it ends.
+    pub fn text(&self) -> String {
+        if self.running {
+            "running".to_string()
+        } else {
+            self.note.clone().unwrap_or_default()
+        }
+    }
+}
+
+/// A settled job's verdict from its `job/settled` status and detail: a job
+/// completed with exit code 0 is ✓; a signal, a non-zero exit or a kill is ✗.
+/// A `completed` settlement with no recognisable detail counts as clean.
+fn job_settled_ok(status: &str, detail: Option<&str>) -> bool {
+    if status != "completed" {
+        return false;
+    }
+    match detail.and_then(|d| d.strip_prefix("exit code: ")) {
+        Some(code) => code.trim() == "0",
+        None => true,
+    }
 }
 
 /// The three states a `todo_write` entry can be in (dsh's task list). The
@@ -248,6 +312,13 @@ pub struct ChatState {
     /// opened from the sidebar rebuilds it by folding the same events.
     pub todos: Option<Vec<TodoEntry>>,
 
+    /// Piece: background commands — the session's jobs still running: each
+    /// `job/registered` adds one, each `job/settled` takes one off. The
+    /// footer shows "N job running" while it is above zero. It belongs to the
+    /// session, so a session opened from the sidebar rebuilds it by folding
+    /// the same events.
+    pub running_jobs: u64,
+
     /// Piece 10 step 7: the status bar's data. Filled in `apply_event` (and
     /// `apply_delta` for the tok/s mark), so a session opened from the
     /// sidebar — whose log folds through the same events — shows them too.
@@ -290,6 +361,7 @@ impl ChatState {
             turn_active: false,
             auto_continues: 0,
             todos: None,
+            running_jobs: 0,
             context_tokens: None,
             cache_percent: None,
             step: 0,
@@ -618,6 +690,13 @@ impl ChatState {
                     .unwrap_or_default()
                     .to_string();
                 let args = summarize_args(&name, data.get("arguments"), &self.cwd);
+                // Piece: background commands — a `bash` call asking for
+                // `run_in_background` starts a detached job: its row is driven
+                // by the job's lifecycle (`job/registered` / `job/settled`),
+                // not by the call's result.
+                let background = parse_args_object(data.get("arguments"))
+                    .and_then(|args| args.get("run_in_background").and_then(Value::as_bool))
+                    == Some(true);
                 // dsh's todo_write: the call's arguments carry the whole new
                 // list, so the task list is replaced here as the call arrives.
                 // A call whose arguments are not a `todos` array leaves the
@@ -639,6 +718,8 @@ impl ChatState {
                         args,
                         status: ToolStatus::Running,
                         result_note: None,
+                        background,
+                        job: None,
                     }),
                     open: false,
                     approval: None,
@@ -666,30 +747,41 @@ impl ChatState {
                     .unwrap_or(false)
                     || data.get("error").is_some();
                 if let Some(&idx) = self.tool_index.get(call_id) {
-                    // A ran call is never an error in dsh (non-zero exits
-                    // are reported, not errored), so the row reads the
-                    // result text: a `bash` result ending in a failure
-                    // marker gets the note the row shows ✗ with.
-                    let name = self
-                        .items[idx]
+                    // Piece: background commands — a background job row whose
+                    // job registered is owned by the job's lifecycle: its
+                    // result ("started background job …") never flips it,
+                    // `job/settled` does. A result with no job behind it (the
+                    // cap refusal, a spawn failure) still shows.
+                    let owned_by_job = self.items[idx]
                         .tool
                         .as_ref()
-                        .map(|tool| tool.name.clone())
-                        .unwrap_or_default();
-                    let result_note = if name == "bash" {
-                        let text = join_content(data.get("message").and_then(|m| m.get("content")));
-                        bash_result_note(&text)
-                    } else {
-                        None
-                    };
-                    if let Some(tool) = &mut self.items[idx].tool {
-                        tool.status = if is_error {
-                            ToolStatus::Error
+                        .is_some_and(|tool| tool.background && tool.job.is_some());
+                    if !owned_by_job {
+                        // A ran call is never an error in dsh (non-zero exits
+                        // are reported, not errored), so the row reads the
+                        // result text: a `bash` result ending in a failure
+                        // marker gets the note the row shows ✗ with.
+                        let name = self
+                            .items[idx]
+                            .tool
+                            .as_ref()
+                            .map(|tool| tool.name.clone())
+                            .unwrap_or_default();
+                        let result_note = if name == "bash" {
+                            let text = join_content(data.get("message").and_then(|m| m.get("content")));
+                            bash_result_note(&text)
                         } else {
-                            ToolStatus::Ok
+                            None
                         };
-                        tool.result_note = result_note;
-                        ch.tools_changed.push(idx);
+                        if let Some(tool) = &mut self.items[idx].tool {
+                            tool.status = if is_error {
+                                ToolStatus::Error
+                            } else {
+                                ToolStatus::Ok
+                            };
+                            tool.result_note = result_note;
+                            ch.tools_changed.push(idx);
+                        }
                     }
                 }
             }
@@ -704,6 +796,84 @@ impl ChatState {
                     Status::Idle
                 };
                 ch.status_changed = true;
+            }
+            // Piece: background commands — a job registered. The count feeds
+            // the footer ("N job running"); the row the call started (matched
+            // by the job's tool call) tracks the job from here on.
+            "job/registered" => {
+                let job_id = data
+                    .get("jobId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if job_id.is_empty() {
+                    return;
+                }
+                self.running_jobs += 1;
+                ch.status_changed = true;
+                let call_id = data
+                    .get("toolCall")
+                    .and_then(|tc| tc.get("callId"))
+                    .and_then(Value::as_str);
+                if let Some(call_id) = call_id {
+                    if let Some(&idx) = self.tool_index.get(call_id) {
+                        if let Some(tool) = &mut self.items[idx].tool {
+                            tool.job = Some(JobState {
+                                job_id: job_id.clone(),
+                                running: true,
+                                note: None,
+                                ok: false,
+                            });
+                            ch.tools_changed.push(idx);
+                        }
+                    }
+                }
+            }
+            // A job ended: the count drops, and the row tracking it shows the
+            // settlement's exit code (the detail) with its verdict. Only a
+            // background job row lets the settlement drive its status; a
+            // foreground row's result still does.
+            "job/settled" => {
+                let job_id = data
+                    .get("jobId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if job_id.is_empty() {
+                    return;
+                }
+                self.running_jobs = self.running_jobs.saturating_sub(1);
+                ch.status_changed = true;
+                let status = data
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let detail = data.get("detail").and_then(Value::as_str);
+                let ok = job_settled_ok(status, detail);
+                let call_id = data
+                    .get("toolCall")
+                    .and_then(|tc| tc.get("callId"))
+                    .and_then(Value::as_str);
+                if let Some(call_id) = call_id {
+                    if let Some(&idx) = self.tool_index.get(call_id) {
+                        if let Some(tool) = &mut self.items[idx].tool {
+                            if let Some(job) = &mut tool.job {
+                                if job.job_id == job_id {
+                                    job.running = false;
+                                    job.note = detail.map(str::to_string);
+                                    job.ok = ok;
+                                    if tool.background {
+                                        tool.status = if ok {
+                                            ToolStatus::Ok
+                                        } else {
+                                            ToolStatus::Error
+                                        };
+                                    }
+                                    ch.tools_changed.push(idx);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             // Everything else (request headers, step/end, approval/* session
             // events) has no row in this step's UI: the approval card comes
@@ -1264,6 +1434,7 @@ pub fn footer_parts(
     avg_tok_per_s: Option<u32>,
     context_window: u64,
     model: &str,
+    running_jobs: u64,
 ) -> Vec<FooterPart> {
     let mut parts = Vec::new();
     let mut status_text = status.to_string();
@@ -1279,6 +1450,16 @@ pub fn footer_parts(
             text: format!("step {step}"),
             amber: false,
         });
+    }
+    // Piece: background commands — the session's jobs still running, beside
+    // the step while the turn runs: "1 job running", "2 jobs running".
+    if running_jobs > 0 {
+        let text = if running_jobs == 1 {
+            "1 job running".to_string()
+        } else {
+            format!("{running_jobs} jobs running")
+        };
+        parts.push(FooterPart { text, amber: false });
     }
     if let Some(context_tokens) = context_tokens {
         let percent = context_tokens
@@ -1334,6 +1515,7 @@ pub fn footer_text(
     avg_tok_per_s: Option<u32>,
     context_window: u64,
     model: &str,
+    running_jobs: u64,
 ) -> String {
     footer_parts(
         status,
@@ -1346,6 +1528,7 @@ pub fn footer_text(
         avg_tok_per_s,
         context_window,
         model,
+        running_jobs,
     )
     .iter()
     .map(|part| part.text.as_str())
@@ -2411,7 +2594,8 @@ mod tests {
                 Some(226),
                 Some(141),
                 131_072,
-                "m"
+                "m",
+                0
             ),
             "running · step 3 · 226 tok/s (avg 141) · m"
         );
@@ -2427,13 +2611,14 @@ mod tests {
                 Some(226),
                 None,
                 131_072,
-                "m"
+                "m",
+                0
             ),
             "running · step 1 · 226 tok/s · m"
         );
         // No rate at all: no speed part, average included.
         assert!(footer_parts(
-            "idle", None, false, 0, None, None, None, Some(141), 131_072, "m"
+            "idle", None, false, 0, None, None, None, Some(141), 131_072, "m", 0
         )
         .iter()
         .all(|part| !part.text.contains("tok/s")));
@@ -2475,7 +2660,7 @@ mod tests {
         assert!((100..100_000).contains(&last), "last rate {last}");
         assert!((100..100_000).contains(&avg), "average {avg}");
         let line = footer_text(
-            "running", None, true, 3, None, None, st.tok_per_s, st.avg_tok_per_s(), 131_072, "m",
+            "running", None, true, 3, None, None, st.tok_per_s, st.avg_tok_per_s(), 131_072, "m", 0,
         );
         assert!(line.contains("(avg "), "footer line: {line}");
     }
@@ -2495,7 +2680,8 @@ mod tests {
                 Some(182),
                 None,
                 131_072,
-                "qwen4-35b-a3b-nvfp4"
+                "qwen4-35b-a3b-nvfp4",
+                0
             ),
             "running (12s) · step 7 · 42K / 131K (32%) · cache 96% · 182 tok/s · qwen4-35b-a3b-nvfp4"
         );
@@ -2512,7 +2698,8 @@ mod tests {
                 None,
                 None,
                 131_072,
-                "qwen4-35b-a3b-nvfp4"
+                "qwen4-35b-a3b-nvfp4",
+                0
             ),
             "idle · qwen4-35b-a3b-nvfp4"
         );
@@ -2529,6 +2716,7 @@ mod tests {
                 None,
                 131_072,
                 "m",
+                0,
             )
             .into_iter()
             .find(|part| part.text.contains('/'))
@@ -2558,7 +2746,8 @@ mod tests {
                 None,
                 None,
                 131_072,
-                "m"
+                "m",
+                0
             ),
             "running (10m 01s) · step 1 · m"
         );
@@ -2570,6 +2759,242 @@ mod tests {
         assert_eq!(elapsed_text(3599), "59m 59s");
         assert_eq!(elapsed_text(3600), "1h 00m");
         assert_eq!(elapsed_text(3725), "1h 02m");
+    }
+
+    /// Piece: background commands — a `bash` call asking for
+    /// `run_in_background` starts a detached job: the row shows "running"
+    /// while the job runs and its exit code when the job ends, and the call's
+    /// result ("started background job …") never flips it.
+    #[test]
+    fn background_job_row_shows_running_then_exit_code() {
+        let mut st = ChatState::new("");
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "c1", "name": "bash",
+                    "arguments": { "command": "sleep 20", "run_in_background": true } }),
+        )));
+        let tool = st.items[0].tool.as_ref().expect("the tool row");
+        assert!(tool.background);
+        assert_eq!(tool.job, None); // no job/registered yet
+        // The job registers: the row tracks it, the count rises.
+        st.apply(AppMsg::Event(env(
+            "job/registered",
+            json!({ "jobId": "bash-abc", "owner": "s", "kind": "bash",
+                    "label": "sleep 20", "startedAt": 1,
+                    "toolCall": { "callId": "c1", "rootCallId": "c1" } }),
+        )));
+        assert_eq!(st.running_jobs, 1);
+        let job = st.items[0].tool.as_ref().expect("the tool row").job.as_ref().expect("the job");
+        assert_eq!(job.job_id, "bash-abc");
+        assert!(job.running);
+        assert_eq!(job.marker(), "⋯");
+        assert_eq!(job.text(), "running");
+        // The call's result ("started background job …") does not flip the row.
+        st.apply(AppMsg::Event(env(
+            "tool/result",
+            json!({ "turn": 1, "step": 1, "message": {
+                "role": "tool", "toolCallId": "c1", "isError": false,
+                "content": [ { "type": "text", "text": "started background job bash-abc" } ]
+            } }),
+        )));
+        let tool = st.items[0].tool.as_ref().expect("the tool row");
+        assert_eq!(tool.status, ToolStatus::Running); // untouched
+        assert!(tool.job.as_ref().expect("the job").running);
+        // The job ends clean: the row shows the exit code, the count drops.
+        st.apply(AppMsg::Event(env(
+            "job/settled",
+            json!({ "jobId": "bash-abc", "owner": "s", "kind": "bash",
+                    "label": "sleep 20", "startedAt": 1, "finishedAt": 2,
+                    "status": "completed", "cause": "producer", "producerReported": true,
+                    "detail": "exit code: 0",
+                    "toolCall": { "callId": "c1", "rootCallId": "c1" } }),
+        )));
+        assert_eq!(st.running_jobs, 0);
+        let tool = st.items[0].tool.as_ref().expect("the tool row");
+        let job = tool.job.as_ref().expect("the job");
+        assert!(!job.running);
+        assert_eq!(job.marker(), "✓");
+        assert_eq!(job.text(), "exit code: 0");
+        assert!(job.ok);
+        assert_eq!(tool.status, ToolStatus::Ok);
+    }
+
+    /// A background job that ends with a non-zero exit or a signal reads as a
+    /// failure: the row shows ✗ with the settlement's detail.
+    #[test]
+    fn background_job_row_failure_shows_the_detail() {
+        let mut st = ChatState::new("");
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "c1", "name": "bash",
+                    "arguments": { "command": "false", "run_in_background": true } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "job/registered",
+            json!({ "jobId": "bash-abc", "owner": "s", "kind": "bash",
+                    "label": "false", "startedAt": 1,
+                    "toolCall": { "callId": "c1", "rootCallId": "c1" } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "job/settled",
+            json!({ "jobId": "bash-abc", "owner": "s", "kind": "bash",
+                    "label": "false", "startedAt": 1, "finishedAt": 2,
+                    "status": "completed", "cause": "producer", "producerReported": true,
+                    "detail": "exit code: 3",
+                    "toolCall": { "callId": "c1", "rootCallId": "c1" } }),
+        )));
+        let tool = st.items[0].tool.as_ref().expect("the tool row");
+        let job = tool.job.as_ref().expect("the job");
+        assert_eq!(job.marker(), "✗");
+        assert_eq!(job.text(), "exit code: 3");
+        assert!(!job.ok);
+        assert_eq!(tool.status, ToolStatus::Error);
+        // A killed job: the signal detail, ✗.
+        let mut st = ChatState::new("");
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "c2", "name": "bash",
+                    "arguments": { "command": "sleep 30", "run_in_background": true } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "job/registered",
+            json!({ "jobId": "bash-def", "owner": "s", "kind": "bash",
+                    "label": "sleep 30", "startedAt": 1,
+                    "toolCall": { "callId": "c2", "rootCallId": "c2" } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "job/settled",
+            json!({ "jobId": "bash-def", "owner": "s", "kind": "bash",
+                    "label": "sleep 30", "startedAt": 1, "finishedAt": 2,
+                    "status": "killed", "cause": "kill", "producerReported": true,
+                    "detail": "signal: SIGTERM; reason: job_kill",
+                    "toolCall": { "callId": "c2", "rootCallId": "c2" } }),
+        )));
+        let tool = st.items[0].tool.as_ref().expect("the tool row");
+        let job = tool.job.as_ref().expect("the job");
+        assert_eq!(job.marker(), "✗");
+        assert_eq!(job.text(), "signal: SIGTERM; reason: job_kill");
+        assert!(!job.ok);
+    }
+
+    /// Piece: background commands — the footer shows "N job running" while the
+    /// session has jobs running: one job "1 job running", several "N jobs
+    /// running", none no part. The count belongs to the session and folds
+    /// through the same events, so a session opened from the sidebar shows it.
+    #[test]
+    fn footer_shows_the_running_job_count() {
+        let mut st = ChatState::new("");
+        let line = |st: &ChatState| {
+            footer_text(
+                "idle",
+                None,
+                false,
+                0,
+                None,
+                None,
+                None,
+                None,
+                131_072,
+                "m",
+                st.running_jobs,
+            )
+        };
+        // No jobs: no part.
+        assert_eq!(line(&st), "idle · m");
+        // One job registered: "1 job running".
+        st.apply(AppMsg::Event(env(
+            "job/registered",
+            json!({ "jobId": "bash-a", "owner": "s", "kind": "bash",
+                    "label": "sleep 20", "startedAt": 1 }),
+        )));
+        assert_eq!(st.running_jobs, 1);
+        assert_eq!(line(&st), "idle · 1 job running · m");
+        // A second job: "2 jobs running".
+        st.apply(AppMsg::Event(env(
+            "job/registered",
+            json!({ "jobId": "bash-b", "owner": "s", "kind": "bash",
+                    "label": "sleep 5", "startedAt": 2 }),
+        )));
+        assert_eq!(st.running_jobs, 2);
+        assert_eq!(line(&st), "idle · 2 jobs running · m");
+        // Both settle: no part again.
+        for id in ["bash-a", "bash-b"] {
+            st.apply(AppMsg::Event(env(
+                "job/settled",
+                json!({ "jobId": id, "owner": "s", "kind": "bash", "label": "x",
+                        "startedAt": 1, "finishedAt": 2, "status": "completed",
+                        "cause": "producer", "producerReported": true,
+                        "detail": "exit code: 0" }),
+            )));
+        }
+        assert_eq!(st.running_jobs, 0);
+        assert_eq!(line(&st), "idle · m");
+    }
+
+    /// A foreground `bash` call — even one the engine registers as a job — is
+    /// driven by its result: `job/registered` / `job/settled` do not take the
+    /// row over, so the footer's transient count never changes its marker.
+    #[test]
+    fn foreground_rows_are_driven_by_their_result() {
+        let mut st = ChatState::new("");
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "c1", "name": "bash",
+                    "arguments": { "command": "false", "description": "fail" } }),
+        )));
+        assert!(!st.items[0].tool.as_ref().expect("the tool row").background);
+        // The engine registers the call as a job and it settles (exit 1).
+        st.apply(AppMsg::Event(env(
+            "job/registered",
+            json!({ "jobId": "bash-abc", "owner": "s", "kind": "bash",
+                    "label": "false", "startedAt": 1,
+                    "toolCall": { "callId": "c1", "rootCallId": "c1" } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "job/settled",
+            json!({ "jobId": "bash-abc", "owner": "s", "kind": "bash",
+                    "label": "false", "startedAt": 1, "finishedAt": 2,
+                    "status": "completed", "cause": "producer", "producerReported": true,
+                    "detail": "exit code: 1",
+                    "toolCall": { "callId": "c1", "rootCallId": "c1" } }),
+        )));
+        // The result drives the row: exit 1 reads as a failure with its note.
+        st.apply(AppMsg::Event(env(
+            "tool/result",
+            json!({ "turn": 1, "step": 1, "message": {
+                "role": "tool", "toolCallId": "c1", "isError": false,
+                "content": [ { "type": "text", "text": "output\n[exit code: 1]" } ]
+            } }),
+        )));
+        let tool = st.items[0].tool.as_ref().expect("the tool row");
+        assert_eq!(tool.status, ToolStatus::Ok);
+        assert_eq!(tool.result_note.as_deref(), Some("exit 1"));
+        // The job tracked the row but did not set its status.
+        assert!(!tool.job.as_ref().expect("the job").running);
+    }
+
+    /// A background call refused at the cap has no job: its result (the
+    /// error) drives the row, which never shows "running".
+    #[test]
+    fn background_row_without_a_job_shows_the_result() {
+        let mut st = ChatState::new("");
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "c1", "name": "bash",
+                    "arguments": { "command": "sleep 1", "run_in_background": true } }),
+        )));
+        // No job/registered (the cap refusal): the error result drives the row.
+        st.apply(AppMsg::Event(env(
+            "tool/result",
+            json!({ "turn": 1, "step": 1, "message": {
+                "role": "tool", "toolCallId": "c1", "isError": true,
+                "content": [ { "type": "text", "text": "Error: at most 10 background jobs" } ]
+            } }),
+        )));
+        let tool = st.items[0].tool.as_ref().expect("the tool row");
+        assert!(tool.background);
+        assert_eq!(tool.job, None);
+        assert_eq!(tool.status, ToolStatus::Error);
     }
 
     /// A `user/message` of kind `auto-continue` — the agent going on by
