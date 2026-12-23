@@ -54,6 +54,8 @@ mod server_events;
 mod transcript;
 mod composer;
 mod eta;
+// Images task (Juan 2026-12-23): thumbnails for the pasted image markers.
+mod images;
 mod sidebar;
 mod session_actions;
 mod strip;
@@ -1606,7 +1608,10 @@ impl Render for ChatView {
                 .flex_row()
                 .items_center()
                 .gap(px(10.))
-                .whitespace_nowrap();
+                .whitespace_nowrap()
+                // A long step text shrinks instead of pushing the graphics
+                // card out of the title bar.
+                .min_w_0();
             if let Some(count) = &task.counter {
                 let weak_counter = weak.clone();
                 row = row

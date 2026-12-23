@@ -2048,23 +2048,6 @@ pub fn context_percent(context_tokens: Option<u64>, context_window: u64) -> Opti
     Some((percent, percent >= 80))
 }
 
-/// Status strip (STEP 3): the TIME cell's muted line while the turn runs —
-/// the model step count, and the background jobs beside it: "step 142",
-/// "step 142 · 1 job running", "step 3 · 2 jobs running".
-pub fn time_running_muted(step: u64, running_jobs: u64) -> String {
-    let mut line = format!("step {step}");
-    if running_jobs > 0 {
-        let jobs = if running_jobs == 1 {
-            "1 job running".to_string()
-        } else {
-            format!("{running_jobs} jobs running")
-        };
-        line.push_str(" · ");
-        line.push_str(&jobs);
-    }
-    line
-}
-
 /// Status strip (STEP 3), dock cells task STEP 2: the SPEED cell's detail in
 /// two parts — the cache share at the left edge and the session average at
 /// the right: ("cache 97%", "avg 180"). A part with no value is the empty
@@ -3695,15 +3678,6 @@ mod tests {
         assert_eq!(context_percent(Some(104_858), 131_072), Some((80, true)));
     }
 
-    /// Status strip (STEP 3): the TIME cell's running muted line — the step
-    /// count with the background jobs beside it.
-    #[test]
-    fn time_running_muted_carries_the_jobs() {
-        assert_eq!(time_running_muted(142, 0), "step 142");
-        assert_eq!(time_running_muted(3, 1), "step 3 · 1 job running");
-        assert_eq!(time_running_muted(3, 2), "step 3 · 2 jobs running");
-    }
-
     /// Status strip (STEP 3), dock cells task STEP 2: the SPEED cell's
     /// detail in two parts — the cache share at the left and the session
     /// average at the right, each part empty without a value.
@@ -3908,39 +3882,29 @@ mod tests {
         assert!(!job.ok);
     }
 
-    /// Piece: background commands — the strip's TIME cell shows "N job
-    /// running" while the session has jobs running: one job "1 job running",
-    /// several "N jobs running", none no part. The count belongs to the
-    /// session and folds through the same events, so a session opened from
-    /// the sidebar shows it.
+    /// Piece: background commands — the session's running jobs count folds
+    /// through the same events, so a session opened from the sidebar shows
+    /// it: one job 1, several N, none 0.
     #[test]
-    fn running_job_count_folds_and_feeds_the_time_line() {
+    fn running_job_count_folds() {
         let mut st = ChatState::new("");
-        // No jobs: no part.
-        assert_eq!(time_running_muted(0, st.running_jobs), "step 0");
-        // One job registered: "1 job running".
+        // No jobs: none.
+        assert_eq!(st.running_jobs, 0);
+        // One job registered: 1.
         st.apply(AppMsg::Event(env(
             "job/registered",
             json!({ "jobId": "bash-a", "owner": "s", "kind": "bash",
                     "label": "sleep 20", "startedAt": 1 }),
         )));
         assert_eq!(st.running_jobs, 1);
-        assert_eq!(
-            time_running_muted(3, st.running_jobs),
-            "step 3 · 1 job running"
-        );
-        // A second job: "2 jobs running".
+        // A second job: 2.
         st.apply(AppMsg::Event(env(
             "job/registered",
             json!({ "jobId": "bash-b", "owner": "s", "kind": "bash",
                     "label": "sleep 5", "startedAt": 2 }),
         )));
         assert_eq!(st.running_jobs, 2);
-        assert_eq!(
-            time_running_muted(3, st.running_jobs),
-            "step 3 · 2 jobs running"
-        );
-        // Both settle: no part again.
+        // Both settle: none again.
         for id in ["bash-a", "bash-b"] {
             st.apply(AppMsg::Event(env(
                 "job/settled",
@@ -3951,7 +3915,6 @@ mod tests {
             )));
         }
         assert_eq!(st.running_jobs, 0);
-        assert_eq!(time_running_muted(0, st.running_jobs), "step 0");
     }
 
     /// A foreground `bash` call — even one the engine registers as a job — is

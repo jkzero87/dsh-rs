@@ -594,6 +594,27 @@ impl ChatView {
         } else {
             inner_text_box
         };
+        // Images task (Juan 2026-12-23): when the text box holds valid
+        // `[image: <file>]` markers, a row of thumbnails draws above the box,
+        // inside the same wrapper; the markers stay in the text box. A body
+        // without a marker never touches the disk and nothing changes.
+        let textarea_value = self.textarea.read(cx).value().to_string();
+        let (_text, composer_images) = crate::images::split_images(&textarea_value);
+        let images_row = if composer_images.is_empty() {
+            None
+        } else {
+            Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .mb(px(8.))
+                    .children(composer_images.into_iter().map(|path| {
+                        img(path).h(px(64.)).max_w(px(120.)).rounded(px(6.))
+                    }))
+                    .into_any_element(),
+            )
+        };
         // "@" file mentions and "/" commands (window task STEP 3/4): a
         // relative wrapper around the text box. The popup is drawn above it.
         // Tab and Up/Down/Escape are captured on the wrapper, so while the
@@ -708,6 +729,7 @@ impl ChatView {
                     cx.stop_propagation();
                 }
             })
+            .when_some(images_row, |this, row| this.child(row))
             .child(text_box)
             .children(self.popup_element(weak.clone()))
             .into_any_element();

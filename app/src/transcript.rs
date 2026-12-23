@@ -128,13 +128,40 @@ impl ChatView {
         match item.kind {
             // User message: a bubble that fits its text up to 620 px and sits
             // right-aligned (Juan 2026-12-18). The outer row is a flex
-            // container so `justify_end` right-aligns the shrink-to-fit bubble.
-            ItemKind::User => div()
-                .w_full()
-                .px_4()
-                .flex()
-                .justify_end()
-                .child(
+            // container so `justify_end` right-aligns the shrink-to-fit
+            // bubble. Images task (Juan 2026-12-23): the valid
+            // `[image: <file>]` markers draw as thumbnails above the
+            // remaining text; the stored item text does not change.
+            ItemKind::User => {
+                let (text, images) = crate::images::split_images(&item.text);
+                let content: AnyElement = if images.is_empty() {
+                    user_message_text(&item.text)
+                } else {
+                    let mut col = div().flex().flex_col().gap(px(8.));
+                    col = col.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .children(images.into_iter().map(|path| {
+                                img(path)
+                                    .max_w(px(360.))
+                                    .max_h(px(240.))
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded(px(6.))
+                            })),
+                    );
+                    if !text.is_empty() {
+                        col = col.child(user_message_text(&text));
+                    }
+                    col.into_any_element()
+                };
+                div()
+                    .w_full()
+                    .px_4()
+                    .flex()
+                    .justify_end()
+                    .child(
                     // Piece 10 step 5: the skin's user bubble — the card
                     // `#081820E0` with a `--nn-line` edge, a 3 px magenta
                     // left bar and the `-4px 0 14px #FF2E8822` glow. GPUI
@@ -170,8 +197,9 @@ impl ChatView {
                         )
                         // "@" file mentions are drawn in cyan inside the sent
                         // message (the prompt still receives the plain text).
-                        .child(user_message_text(&item.text)),
-                ),
+                        .child(content),
+                    )
+            }
             // Reasoning row: left-aligned with the same left edge, size and
             // muted colour as the tool rows (Juan 2026-12-18); a plain div,
             // not a centred button. Clicking toggles the collapsed preview.

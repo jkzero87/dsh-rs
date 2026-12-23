@@ -716,17 +716,6 @@ pub fn dock_bar_track() -> Hsla {
     Hsla::from(rgb(0x12303A))
 }
 
-/// TIME: tint `#0C2C37` at the top of the cell's gradient, the HUD label
-/// and the progress bar in `#22E4F2` (the same value as [`nn_cyan`]).
-pub fn dock_cell_time_tint() -> Hsla {
-    Hsla::from(rgb(0x0C2C37))
-}
-
-/// TIME's label colour: `#22E4F2`.
-pub fn dock_cell_time_color() -> Hsla {
-    Hsla::from(rgb(0x22E4F2))
-}
-
 /// CONTEXT: tint `#1C1C3A`, label `#8FA8FF`.
 pub fn dock_cell_context_tint() -> Hsla {
     Hsla::from(rgb(0x1C1C3A))
@@ -816,7 +805,7 @@ mod tests {
         nn_diff_add_fg, nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink, nn_hud_label, nn_ink,
         nn_table_head, register_embedded_fonts, dock_bg_top, dock_cell_context_color,
         dock_cell_context_tint, dock_cell_muted, dock_cell_speed_color, dock_cell_speed_tint,
-        dock_cell_time_color, dock_cell_time_tint, dock_cell_tokens_color, dock_cell_tokens_tint,
+        dock_cell_tokens_color, dock_cell_tokens_tint,
         dock_chip_folder_bg, dock_chip_folder_text, dock_chip_high_bg, dock_chip_high_text,
         dock_chip_model_bg, dock_chip_model_text, dock_send_text, dock_stop_bg, dock_stop_text,
         dock_tag_bg, dock_tag_text, dock_textbox_bg, DOSSIS_FAMILY, MONO,
@@ -1075,11 +1064,6 @@ mod tests {
                 dock_textbox_bg(),
             ),
             (
-                "TIME label",
-                dock_cell_time_color(),
-                dock_cell_time_tint(),
-            ),
-            (
                 "CONTEXT label",
                 dock_cell_context_color(),
                 dock_cell_context_tint(),
@@ -1093,11 +1077,6 @@ mod tests {
                 "SPEED label",
                 dock_cell_speed_color(),
                 dock_cell_speed_tint(),
-            ),
-            (
-                "TIME value",
-                nn_ink(),
-                dock_cell_time_tint(),
             ),
             (
                 "CONTEXT value",
@@ -1115,19 +1094,9 @@ mod tests {
                 dock_cell_speed_tint(),
             ),
             (
-                "WAITING/COMPACTING amber on TIME tint",
-                nn_amber(),
-                dock_cell_time_tint(),
-            ),
-            (
                 "amber on the dock background",
                 nn_amber(),
                 dock_bg_top(),
-            ),
-            (
-                "TIME muted",
-                dock_cell_muted(),
-                dock_cell_time_tint(),
             ),
             (
                 "CONTEXT muted",
@@ -1161,7 +1130,6 @@ mod tests {
     #[test]
     fn dock_detail_line_clears_seven_to_one() {
         let pairs = [
-            ("TIME detail", dock_cell_muted(), dock_cell_time_tint()),
             ("CONTEXT detail", dock_cell_muted(), dock_cell_context_tint()),
             ("TOKENS detail", dock_cell_muted(), dock_cell_tokens_tint()),
             ("SPEED detail", dock_cell_muted(), dock_cell_speed_tint()),
