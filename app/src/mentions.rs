@@ -193,6 +193,24 @@ pub(crate) fn matched_ranges(name: &str, query: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+/// The label and the right-hand detail of one `@` popup row (sessions task
+/// STEP 1). A file row shows the file name with its folder; a folder row
+/// shows its name with a trailing `/` and its *parent* folder, so no row
+/// reads as a file with its own full path beside it. A top-level folder has
+/// no parent: its detail stays empty.
+pub(crate) fn row_label_and_detail(path: &str, is_dir: bool) -> (String, String) {
+    // A trailing slash (a folder candidate typed inside itself) is not part
+    // of the name; `folder_of` strips it too.
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    let name = file_name_of(trimmed);
+    let detail = folder_of(path, false);
+    if is_dir {
+        (format!("{name}/"), detail)
+    } else {
+        (name, detail)
+    }
+}
+
 /// The folder part of a workspace-relative path, shown muted beside the file
 /// name. A top-level file has no folder (empty); a directory shows its own
 /// path without the trailing slash.
@@ -336,6 +354,30 @@ mod tests {
         assert_eq!(folder_of("src/main.rs", false), "src");
         assert_eq!(folder_of("main.rs", false), "");
         assert_eq!(folder_of("src/deep/", true), "src/deep");
+    }
+
+    #[test]
+    fn folder_rows_show_name_with_slash_and_parent_folder() {
+        // Sessions task STEP 1: a folder row shows its name with a trailing
+        // "/" and, on the right, its parent folder — never its own path.
+        let (label, detail) = row_label_and_detail("src/utils", true);
+        assert_eq!(label, "utils/");
+        assert_eq!(detail, "src");
+        // A top-level folder has no parent: the detail stays empty.
+        let (label, detail) = row_label_and_detail("docs", true);
+        assert_eq!(label, "docs/");
+        assert_eq!(detail, "");
+        // A trailing slash on the candidate does not shift the parent.
+        let (label, detail) = row_label_and_detail("src/deep/", true);
+        assert_eq!(label, "deep/");
+        assert_eq!(detail, "src");
+        // File rows keep their name and their folder.
+        let (label, detail) = row_label_and_detail("src/main.rs", false);
+        assert_eq!(label, "main.rs");
+        assert_eq!(detail, "src");
+        let (label, detail) = row_label_and_detail("main.rs", false);
+        assert_eq!(label, "main.rs");
+        assert_eq!(detail, "");
     }
 
     #[test]

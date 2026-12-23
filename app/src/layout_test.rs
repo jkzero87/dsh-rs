@@ -5432,3 +5432,336 @@ async fn row_hover_leave_cancels_a_pending_tooltip(cx: &mut TestAppContext) {
     let shown: bool = cx.update(|app| view.update(app, |v, _| v.row_tooltip.is_some()));
     assert!(!shown, "a cancelled show still drew its card");
 }
+
+// ---------------------------------------------------------------------------
+// Sessions task STEP 1: real keystrokes in the layout test window with the
+// `@`/`/` list open. The list opens by typing; the file rows are injected
+// the way the engine's `files/list` answer would deliver them (the test
+// window has no client, so the engine never answers on its own).
+// ---------------------------------------------------------------------------
+
+fn file_item(label: &str, detail: &str, path: &str, is_dir: bool) -> super::popup::PopupItem {
+    super::popup::PopupItem {
+        label: label.to_string(),
+        detail: detail.to_string(),
+        candidate: Some(super::mentions::FileCandidate {
+            path: path.to_string(),
+            is_dir,
+        }),
+        matched: vec![],
+        command: None,
+    }
+}
+
+/// Type `@doc` so the file list opens, then give it two file rows: the
+/// second one is what Down + Enter must accept.
+async fn open_files_popup_with_two_rows(
+    cx: &mut TestAppContext,
+    view: Entity<ChatView>,
+    handle: gpui_kit::AnyWindowHandle,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("@doc", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let kind = cx.update(|app| view.update(app, |v, _| v.popup.kind));
+    assert_eq!(
+        kind,
+        Some(super::popup::PopupKind::Files),
+        "typing `@doc` did not open the file list"
+    );
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            v.popup.set_items(vec![
+                file_item("first.md", "docs", "docs/first.md", false),
+                file_item("second.md", "docs", "docs/second.md", false),
+            ]);
+        })
+    });
+}
+
+/// Down then Enter inserts the second row's mention into the text box and
+/// sends nothing: with the session initialized, a send would have gone
+/// running (no client) and grown the queue or the transcript.
+#[gpui_kit::test]
+async fn down_then_enter_inserts_the_second_row_and_sends_nothing(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+    open_files_popup_with_two_rows(cx, view.clone(), handle).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let state = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let value = v.textarea.update(cx, |t, _| t.value().to_string());
+            let items = v.active_state_mut().map(|s| s.items.len()).unwrap_or(0);
+            let (running, queue) = v
+                .active_chat()
+                .map(|chat| (chat.running, chat.queue.len()))
+                .unwrap_or((false, 0));
+            (value, v.popup.is_open(), items, running, queue)
+        })
+    });
+    let (value, open, items, running, queue) = state;
+    assert_eq!(
+        value, "@docs/second.md ",
+        "Enter did not insert the second row's mention"
+    );
+    assert!(!open, "accepting a file row closes the list");
+    assert_eq!(items, 0, "the Enter sent something: the transcript grew");
+    assert!(!running, "the Enter sent something: the session went running");
+    assert_eq!(queue, 0, "the Enter sent something: the queue grew");
+}
+
+/// Esc closes the list and does NOT stop a running turn; a second Esc, with
+/// the list closed, does stop it. The stop is visible: `stop` returns the
+/// queue to the composer.
+#[gpui_kit::test]
+async fn escape_closes_the_list_then_a_second_escape_stops_the_turn(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    // The session on screen runs with a message waiting in the queue.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            if let Some(chat) = v.sessions.get_mut(&id) {
+                chat.running = true;
+            }
+            v.send("queued", window, cx);
+        });
+    })
+    .unwrap();
+    let (running, queue) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v.active.clone().expect("an active session");
+            let chat = v.sessions.get(&id).expect("the chat");
+            (chat.running, chat.queue.clone())
+        })
+    });
+    assert!(running, "the session did not go running");
+    assert_eq!(queue, vec!["queued".to_string()], "the message did not queue");
+
+    // Open the `@` list (no rows: without a client the engine never answers).
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("@", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        cx.update(|app| view.update(app, |v, _| v.popup.is_open())),
+        "typing `@` did not open the list"
+    );
+
+    // The first Esc closes the list and does not stop the running turn.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let (open, queue, draft) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            let chat = v.sessions.get(&id).expect("the chat");
+            let draft = v.textarea.update(cx, |t, _| t.value().to_string());
+            (v.popup.is_open(), chat.queue.clone(), draft)
+        })
+    });
+    assert!(!open, "the first Esc did not close the list");
+    assert_eq!(
+        queue,
+        vec!["queued".to_string()],
+        "the first Esc stopped the running turn"
+    );
+    // The list closed around the `@` token: the text itself stays.
+    assert_eq!(draft, "@", "the first Esc changed the composer");
+
+    // The token goes away (as backspacing it would) so the next assertion
+    // sees the queue alone.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("", window, cx));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // A second Esc, with the list closed, stops it: the queue returns to the
+    // composer.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let (queue, draft) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            let chat = v.sessions.get(&id).expect("the chat");
+            let draft = v.textarea.update(cx, |t, _| t.value().to_string());
+            (chat.queue.clone(), draft)
+        })
+    });
+    assert!(queue.is_empty(), "the second Esc did not stop the turn");
+    assert_eq!(
+        draft, "queued",
+        "the stopped turn did not return the queue to the composer"
+    );
+}
+
+/// Tab accepts the selected row: the mention lands in the text box and the
+/// list closes (a file row), nothing is sent.
+#[gpui_kit::test]
+async fn tab_accepts_the_selected_row(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+    open_files_popup_with_two_rows(cx, view.clone(), handle).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("tab", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let state = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let value = v.textarea.update(cx, |t, _| t.value().to_string());
+            let items = v.active_state_mut().map(|s| s.items.len()).unwrap_or(0);
+            let running = v.active_chat().map(|chat| chat.running).unwrap_or(false);
+            (value, v.popup.is_open(), items, running)
+        })
+    });
+    let (value, open, items, running) = state;
+    assert_eq!(
+        value, "@docs/first.md ",
+        "Tab did not insert the selected row's mention"
+    );
+    assert!(!open, "accepting a file row closes the list");
+    assert_eq!(items, 0, "the Tab sent something: the transcript grew");
+    assert!(!running, "the Tab sent something: the session went running");
+}
+
+/// `/he` + Enter completes `/help ` (the popup accepts the only match); the
+/// next Enter runs it: one muted notice and a clean composer.
+#[gpui_kit::test]
+async fn he_then_enter_completes_help_and_the_next_enter_runs_it(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("/he", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let labels: Vec<String> = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.popup
+                .items
+                .iter()
+                .map(|item| item.label.clone())
+                .collect()
+        })
+    });
+    assert_eq!(
+        labels,
+        vec!["/help".to_string()],
+        "`/he` did not filter the command list to /help"
+    );
+
+    // Enter completes "/help " and closes the list.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let value = cx.update(|app| {
+        view.update(app, |v, cx| v.textarea.update(cx, |t, _| t.value().to_string()))
+    });
+    assert_eq!(value, "/help ", "Enter did not complete `/help `");
+    assert!(
+        !cx.update(|app| view.update(app, |v, _| v.popup.is_open())),
+        "accepting the command left the list open"
+    );
+
+    // The next Enter runs it.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let (value, notices) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let value = v.textarea.update(cx, |t, _| t.value().to_string());
+            let notices = v
+                .active_state_mut()
+                .map(|s| {
+                    s.items
+                        .iter()
+                        .filter(|item| item.kind == ItemKind::Notice)
+                        .map(|item| item.text.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (value, notices)
+        })
+    });
+    assert_eq!(value, "", "the command ran: the composer should be clean");
+    assert_eq!(notices.len(), 1, "the command did not leave one muted line");
+    assert!(
+        notices[0].starts_with("Commands:"),
+        "the muted line is not the help: {}",
+        notices[0]
+    );
+}

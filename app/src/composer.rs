@@ -417,7 +417,10 @@ impl ChatView {
                     .px(theme::DOCK_CHIP_PAD_X)
                     .when(send_disabled, |this| this.opacity(0.5));
             } else {
-                button = button.danger();
+                // Sessions task STEP 1: the empty card's buttons carry the
+                // dock's 10 px inner padding on each side, Send and Stop
+                // alike — the two card states of the same button.
+                button = button.danger().px(theme::DOCK_CHIP_PAD_X);
             }
             button
         } else {
@@ -443,7 +446,9 @@ impl ChatView {
                     .px(theme::DOCK_CHIP_PAD_X)
                     .when(send_disabled, |this| this.opacity(0.5));
             } else {
-                button = button.primary();
+                // Sessions task STEP 1: the empty card's Send carries the
+                // dock's 10 px inner padding on each side.
+                button = button.primary().px(theme::DOCK_CHIP_PAD_X);
             }
             button
         };

@@ -30,9 +30,14 @@ impl ChatView {
             .filter_map(|c| {
                 let path = c.get("path").and_then(Value::as_str)?;
                 let is_dir = c.get("kind").and_then(Value::as_str) == Some("directory");
-                let label = crate::mentions::file_name_of(path);
+                // Sessions task STEP 1: a folder row shows its name with a
+                // trailing "/" and, on the right, its parent folder; a file
+                // row keeps its name and folder. No row reads as a file with
+                // its own full path beside it.
+                let (label, detail) =
+                    crate::mentions::row_label_and_detail(path, is_dir);
                 Some(popup::PopupItem {
-                    detail: crate::mentions::folder_of(path, is_dir),
+                    detail,
                     candidate: Some(crate::mentions::FileCandidate {
                         path: path.to_string(),
                         is_dir,
