@@ -3320,6 +3320,178 @@ fn resume_replays_the_log_and_the_next_request_matches_the_original_process() {
 }
 
 #[test]
+fn fork_before_a_turn_matches_the_original_request() {
+    // The fork variant: A runs three prompts (one model request each) and
+    // dies; B forks A's session just before turn 3, resumes the fork and
+    // sends the same third prompt. B's request must be A's third request,
+    // byte for byte: the copy carries everything before the turn and the
+    // existing resume replays it exactly. The original log is only read.
+    let dir = workspace("serve-fork-plain");
+    let root = dir.join("sessions");
+
+    // A: three prompts, then the process ends.
+    let mut server_a = spawn_server(
+        vec![text_turn("one"), text_turn("two"), text_turn("three")],
+        root.clone(),
+    );
+    initialize(&mut server_a, &dir, false);
+    prompt(&server_a, 1, "s1", "first");
+    wait(&server_a, 2, "s1");
+    collect_until_idle(&server_a, "s1");
+    prompt(&server_a, 3, "s1", "second");
+    wait(&server_a, 4, "s1");
+    collect_until_idle(&server_a, "s1");
+    prompt(&server_a, 5, "s1", "third");
+    wait(&server_a, 6, "s1");
+    collect_until_idle(&server_a, "s1");
+    let req_a = server_a.request_log();
+    assert_eq!(req_a.len(), 3, "A sent three model requests: {req_a:#?}");
+    server_a.close_stdin();
+    server_a.join();
+    let id_a = only_session_id(&root);
+    let log_a =
+        dsh_agent::session_store::find_session_log(&root, &id_a).expect("the original log");
+    let bytes_before = fs::read(&log_a).expect("the original log reads");
+
+    // B: the fork request — answered by the reader directly — then the
+    // resume of the fork and the same third prompt.
+    let mut server_b = spawn_server(vec![text_turn("third-b")], root.clone());
+    initialize(&mut server_b, &dir, false);
+    server_b.send(json!({
+        "jsonrpc": "2.0", "id": 10, "method": "session/fork",
+        "params": {"sessionId": id_a, "turn": 3},
+    }));
+    let fork_frame = loop {
+        let frame = server_b.recv();
+        if frame.get("id") == Some(&json!(10)) {
+            break frame;
+        }
+    };
+    assert!(
+        fork_frame.get("error").is_none(),
+        "the fork answers with an error: {fork_frame}"
+    );
+    let id_fork = fork_frame["result"]["sessionId"]
+        .as_str()
+        .expect("the fork result carries the new id")
+        .to_string();
+    assert_ne!(id_fork, id_a, "the fork carries a fresh id");
+    // The original log is only read: its bytes are the same after the fork.
+    let bytes_after = fs::read(&log_a).expect("the original log reads");
+    assert_eq!(
+        bytes_before, bytes_after,
+        "the fork only reads the original log"
+    );
+    // The fork's header carries the parent session.
+    let fork_log =
+        dsh_agent::session_store::find_session_log(&root, &id_fork).expect("the fork log");
+    let fork_header: Value = {
+        let text = fs::read_to_string(&fork_log).expect("the fork log reads");
+        let line = text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .expect("the fork log has a header");
+        serde_json::from_str(line).expect("the header parses")
+    };
+    assert_eq!(fork_header["id"], json!(id_fork), "the fork header's id");
+    assert_eq!(
+        fork_header["parentSession"],
+        json!(id_a),
+        "the fork header carries the parent"
+    );
+
+    // The resume of the fork, then the same third prompt.
+    let frame = resume(&server_b, 11, &id_fork);
+    assert_eq!(frame["result"], json!({}), "the resume answers {}: {frame}", frame);
+    prompt(&server_b, 12, &id_fork, "third");
+    wait(&server_b, 13, &id_fork);
+    drain_until_response(&server_b, 13);
+    let req_b = server_b.request_log();
+    assert_eq!(req_b.len(), 1, "B sent one model request: {req_b:#?}");
+    server_b.close_stdin();
+    server_b.join();
+
+    // B's request is A's third request, byte for byte: the copy cut before
+    // turn 3 replays to the same conversation the third request saw.
+    assert_eq!(
+        req_b[0], req_a[2],
+        "the forked third request differs from the original third request"
+    );
+}
+
+#[test]
+fn fork_errors_create_nothing() {
+    // One session with one turn, then three failed fork requests: turn 1 is
+    // below the cut floor, a turn that does not exist and an unknown session
+    // each answer an error. The number of session logs under the root does
+    // not change: a failed fork creates nothing.
+    let dir = workspace("serve-fork-errors");
+    let root = dir.join("sessions");
+    let mut server = spawn_server(vec![text_turn("one")], root.clone());
+    initialize(&mut server, &dir, false);
+    prompt(&server, 1, "s1", "first");
+    wait(&server, 2, "s1");
+    collect_until_idle(&server, "s1");
+    let id = only_session_id(&root);
+
+    let send_fork = |server: &Server, params: Value, req_id: i64| -> Value {
+        server.send(json!({
+            "jsonrpc": "2.0", "id": req_id, "method": "session/fork",
+            "params": params,
+        }));
+        loop {
+            let frame = server.recv();
+            if frame.get("id") == Some(&json!(req_id)) {
+                return frame;
+            }
+        }
+    };
+
+    // Turn 1: below the cut floor.
+    let frame = send_fork(&server, json!({"sessionId": id, "turn": 1}), 10);
+    assert!(frame.get("error").is_some(), "turn 1 answers an error: {frame}");
+    assert_eq!(
+        frame["error"]["message"], "session/fork: turn must be 2 or more",
+        "the error names the floor"
+    );
+    only_session_id(&root);
+
+    // A turn that does not exist: the error names the turn.
+    let frame = send_fork(&server, json!({"sessionId": id, "turn": 99}), 11);
+    let message = frame["error"]["message"]
+        .as_str()
+        .expect("the error message");
+    assert!(
+        message.starts_with("session/fork: "),
+        "the error carries the method name: {message}"
+    );
+    assert!(message.contains("99"), "the error names the turn: {message}");
+    only_session_id(&root);
+
+    // An unknown session: the error names the root walk.
+    let frame = send_fork(
+        &server,
+        json!({"sessionId": "session-no-such-session", "turn": 3}),
+        12,
+    );
+    let message = frame["error"]["message"]
+        .as_str()
+        .expect("the error message");
+    assert!(
+        message.starts_with("session/fork: "),
+        "the error carries the method name: {message}"
+    );
+    assert!(
+        message.contains("session-no-such-session"),
+        "the error names the session: {message}"
+    );
+    only_session_id(&root);
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
 fn resume_after_compaction_replays_the_checkpoint_and_the_next_request_matches() {
     // The compaction variant: A's second turn compacts at its second call
     // (the compactor is per prompt: the first call prices the basis at 3000

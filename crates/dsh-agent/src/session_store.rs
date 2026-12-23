@@ -64,18 +64,18 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dsh_protocol::{EventData, Record, parse_line};
+use dsh_protocol::{EventData, Record, parse_line, to_line};
 use serde_json::Value;
 
 use crate::agent_loop::{INTERRUPTED_NOT_STARTED, INTERRUPTED_STARTED};
 use crate::compaction::{CHECKPOINT_PREAMBLE, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG, UserLedger};
-use crate::session_log::FILE_NAME;
+use crate::session_log::{FILE_NAME, encode_segment, ensure_dir_0700, now_ms, uuid_v4};
 use crate::{Message, ToolCall};
 
 /// The title length cap: the first line of the first eligible user message,
@@ -689,6 +689,156 @@ pub fn find_session_log(root: &Path, session_id: &str) -> Result<PathBuf, String
         "no session log for {session_id} under {}",
         root.display()
     ))
+}
+
+/// `session/fork`: a new session with everything that happened before one
+/// turn of `session_id`. The cut is always just before a `turn/start` line,
+/// so the copy has no open calls to close and needs no new replay code; the
+/// client opens the copy with the existing `session/resume`. The original
+/// session is only read. The new folder sits next to the original's, in the
+/// same project folder; a step that fails after the folder was created
+/// removes only that new folder. Returns the new session id.
+pub fn fork_session(root: &Path, session_id: &str, turn: u64) -> Result<String, String> {
+    if turn < 2 {
+        return Err("turn must be 2 or more".to_string());
+    }
+    let log = find_session_log(root, session_id)?;
+    // Read the log's lines in order. The first non-blank line is the header;
+    // every following line is copied byte for byte, without parsing and
+    // re-writing it, until the event turn/start whose data.turn == turn: the
+    // stop is before that line, so no turn is open in the copy. A line is
+    // parsed only when it contains the compact `"type":"turn/start"`.
+    let mut header_line: Option<String> = None;
+    let mut copied: Vec<String> = Vec::new();
+    let mut found = false;
+    for line in BufReader::new(File::open(&log).map_err(|e| {
+        format!("opening {}: {e}", log.display())
+    })?)
+    .lines()
+    {
+        let line = line.map_err(|e| format!("reading {}: {e}", log.display()))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if header_line.is_none() {
+            header_line = Some(line);
+            continue;
+        }
+        if line.contains("\"type\":\"turn/start\"") {
+            if let Ok(Record::Event(event)) = parse_line(&line)
+                && let EventData::TurnStart(data) = &event.data
+                && data.turn == turn
+            {
+                found = true;
+                break;
+            }
+        }
+        copied.push(line);
+    }
+    let Some(header_line) = header_line else {
+        return Err(format!("session log {} has no header", log.display()));
+    };
+    if !found {
+        return Err(format!("session {session_id} has no turn {turn} to fork before"));
+    }
+    let Record::Header(mut header) =
+        parse_line(&header_line).map_err(|e| format!("session log {}: {e}", log.display()))?
+    else {
+        return Err(format!("session log {} has no session header", log.display()));
+    };
+    // The new header: the original's with a fresh id, a fresh created_at and
+    // the original as its parent; every other field stays.
+    let new_id = format!(
+        "session-{}",
+        uuid_v4().ok_or("cannot read /dev/urandom for a new session id")?
+    );
+    header.id = new_id.clone();
+    header.created_at = now_ms();
+    header.parent_session = Some(session_id.to_string());
+    if !header.keys.iter().any(|key| key == "parentSession") {
+        header.keys.push("parentSession".to_string());
+    }
+    let mut body = to_line(&Record::Header(header));
+    body.push('\n');
+
+    let Some(original_dir) = log.parent() else {
+        return Err(format!("session log {} has no folder", log.display()));
+    };
+    let new_dir = original_dir.join(encode_segment(&new_id));
+    ensure_dir_0700(&new_dir)?;
+    let result = (|| -> Result<(), String> {
+        let new_log = new_dir.join(FILE_NAME);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&new_log)
+            .map_err(|e| format!("opening {}: {e}", new_log.display()))?;
+        // The create mode is masked by umask; pin 0600 like the writer does.
+        if file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .is_err()
+        {
+            return Err(format!(
+                "setting 0600 on {}: permission failed",
+                new_log.display()
+            ));
+        }
+        for line in &copied {
+            body.push_str(line);
+            body.push('\n');
+        }
+        file.write_all(body.as_bytes())
+            .map_err(|e| format!("writing {}: {e}", new_log.display()))?;
+        // The saved per-turn change reports of the turns before the cut.
+        let changes_dir = original_dir.join("changes");
+        let mut changes_copied = false;
+        for n in 1..turn {
+            let src = changes_dir.join(format!("turn-{n}.json"));
+            if !src.exists() {
+                continue;
+            }
+            if !changes_copied {
+                ensure_dir_0700(&new_dir.join("changes"))?;
+                changes_copied = true;
+            }
+            let data =
+                std::fs::read(&src).map_err(|e| format!("reading {}: {e}", src.display()))?;
+            let dest = new_dir.join("changes").join(format!("turn-{n}.json"));
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&dest)
+                .map_err(|e| format!("opening {}: {e}", dest.display()))?;
+            if out
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .is_err()
+            {
+                return Err(format!(
+                    "setting 0600 on {}: permission failed",
+                    dest.display()
+                ));
+            }
+            out.write_all(&data)
+                .map_err(|e| format!("writing {}: {e}", dest.display()))?;
+        }
+        // The title: the original's custom title, else its label, followed
+        // by " (fork)"; never archived.
+        let title = read_meta(&log)
+            .title
+            .or_else(|| build_summary(&log).map(|summary| summary.label))
+            .map(|label| format!("{label} (fork)"));
+        write_meta(&new_log, &SessionMeta {
+            title,
+            archived: false,
+        })
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_dir_all(&new_dir);
+        return Err(e);
+    }
+    Ok(new_id)
 }
 
 /// Every event of one session as parsed JSON, the header excluded. A line

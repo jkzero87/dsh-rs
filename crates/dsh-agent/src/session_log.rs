@@ -934,7 +934,7 @@ fn usage_of(usage: &Value) -> Option<Usage> {
 }
 
 /// Milliseconds since the Unix epoch.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1009,7 +1009,7 @@ pub fn resolve_root(sessions_root: Option<&Path>) -> Result<PathBuf, String> {
 /// Creates `path` and every missing parent with mode 0700. `create_dir_all`
 /// would leave the mode to the umask, so each level is created here; an
 /// existing level is left as it is.
-fn ensure_dir_0700(path: &Path) -> Result<(), String> {
+pub(crate) fn ensure_dir_0700(path: &Path) -> Result<(), String> {
     let mut missing: Vec<PathBuf> = Vec::new();
     let mut current = path;
     while !current.exists() {
@@ -1042,7 +1042,7 @@ fn is_safe_unit(unit: u16) -> bool {
 /// Port of dsh's `encodeSegment` (session-persistence-jsonl format.ts):
 /// safe code units stay literal, every other one becomes `~XXXX` with the
 /// upper-case hex code unit. Operates on UTF-16 code units as dsh does.
-fn encode_segment(raw: &str) -> String {
+pub(crate) fn encode_segment(raw: &str) -> String {
     if raw == "." {
         return "~002E".to_string();
     }

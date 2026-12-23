@@ -759,6 +759,7 @@ fn handle_request(
         "session/search" => handle_search(id, params, output, sessions_root),
         "session/export" => handle_export(id, params, output, sessions_root),
         "session/events" => handle_events(id, params, output, sessions_root),
+        "session/fork" => handle_fork(id, params, output, sessions_root),
         // The `@` file mentions (STEP 3): the workspace file index. Answered
         // on its own thread so the reader never blocks on the walk or the
         // git listing.
@@ -2476,6 +2477,77 @@ fn handle_events(
             id,
             INTERNAL_ERROR,
             format!("session/events: {e}"),
+        )),
+    }
+}
+
+/// `session/fork`: a new session with everything that happened before one
+/// turn of an existing session. The reader answers it directly, like
+/// `session/events` — the copy is built beside the log, no worker involved.
+fn handle_fork(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    sessions_root: &Option<PathBuf>,
+) {
+    let Some(params) = params.and_then(|p| p.as_object().cloned()) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/fork: params are required".to_string(),
+        ));
+        return;
+    };
+    let session_id = match params.get("sessionId").and_then(Value::as_str) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/fork: sessionId is required".to_string(),
+            ));
+            return;
+        }
+    };
+    let turn = match params.get("turn").and_then(Value::as_u64) {
+        Some(value) => value,
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/fork: turn is required".to_string(),
+            ));
+            return;
+        }
+    };
+    if let Some(key) = params
+        .keys()
+        .find(|key| key.as_str() != "sessionId" && key.as_str() != "turn")
+    {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            format!("session/fork: unknown parameter {key:?}; expected sessionId and turn"),
+        ));
+        return;
+    }
+    let root = match resolve_root(sessions_root.as_deref()) {
+        Ok(root) => root,
+        Err(e) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                format!("session/fork: {e}"),
+            ));
+            return;
+        }
+    };
+    match session_store::fork_session(&root, &session_id, turn) {
+        Ok(new_id) => output.send(&response_frame(id, json!({"sessionId": new_id}))),
+        Err(e) => output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            format!("session/fork: {e}"),
         )),
     }
 }
