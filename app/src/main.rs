@@ -57,6 +57,8 @@ mod eta;
 mod sidebar;
 mod session_actions;
 mod strip;
+// Title status task (Juan 2026-12-23): the title-bar git and GPU reads.
+mod title_status;
 // Dock-polish task STEP 3: the row tooltip's card and data.
 use sidebar::{RowTooltip, row_tooltip_card};
 #[cfg(test)]
@@ -86,6 +88,10 @@ actions!(chat, [Stop, FocusSessionSearch]);
 const CHAT_CONTEXT: &str = "Chat";
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Title status task: how often the title bar re-reads the git state and
+/// the graphics cards while the window is active.
+const TITLE_STATUS_INTERVAL: Duration = Duration::from_secs(5);
 
 const PROVIDER: &str = "basalt-local";
 const MODEL: &str = "qwen4-35b-a3b-nvfp4";
@@ -434,6 +440,11 @@ struct ChatView {
     /// when the generation moves (stop, or a newer tick superseded it), so
     /// an idle app wakes on nothing but server messages (piece 10 step 3).
     tick_generation: u64,
+    /// Title status task (Juan 2026-12-23): the last title-bar read — the
+    /// git text of the folder on screen and the graphics cards. `None`
+    /// until the first background read answers;
+    /// [`ChatView::start_title_status`] is the only writer.
+    title_status: Option<title_status::TitleStatus>,
     /// Bounds captured during paint by the `on_prepaint` probes in `render`
     /// (composer card, Send/Stop button, footer). The layout tests read this
     /// after a draw; in normal use it is written but never read.
@@ -559,6 +570,10 @@ impl ChatView {
             init_id,
             window_handle: window.window_handle(),
             tick_generation: 0,
+            // Title status task: empty until the first read answers; the
+            // tests never start the reads (only `main` calls
+            // `start_title_status`).
+            title_status: None,
             bounds_probe,
             text_probe: Rc::new(RefCell::new(HashMap::new())),
             theme_dir: theme::default_theme_dir(),
@@ -711,6 +726,80 @@ impl ChatView {
     /// refreshing every second. Any in-flight tick exits at its next wake.
     fn stop_tick(&mut self) {
         self.tick_generation += 1;
+    }
+
+    /// The folder the title status reads (title status task): the active
+    /// chat's folder, else its sidebar row's cwd when not empty, else the
+    /// view's cwd.
+    fn title_status_folder(&self) -> String {
+        if let Some(folder) = self
+            .active_chat()
+            .and_then(|chat| chat.folder.as_deref())
+            .filter(|folder| !folder.is_empty())
+        {
+            return folder.to_string();
+        }
+        if let Some(id) = self.active.as_deref() {
+            if let Some(row) = self.rows.iter().find(|row| row.id == id) {
+                if !row.cwd.is_empty() {
+                    return row.cwd.clone();
+                }
+            }
+        }
+        self.cwd.clone()
+    }
+
+    /// Start the title status refresh (title status task): read the git
+    /// state of the folder on screen and the graphics cards every five
+    /// seconds, and once at once without the active check. Both commands
+    /// run on background threads via [`BackgroundExecutor::spawn`], never
+    /// on the main thread; the result is stored and `cx.notify()` fires
+    /// only when it changed. The loop exits when the view goes away.
+    fn start_title_status(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let mut last: Option<title_status::TitleStatus> = None;
+            let mut first = true;
+            loop {
+                if first {
+                    // The first read runs at once, without the active check.
+                    first = false;
+                } else {
+                    cx.background_executor().timer(TITLE_STATUS_INTERVAL).await;
+                    let handle = match this.update(cx, |view, _| view.window_handle) {
+                        Ok(handle) => handle,
+                        Err(_) => return,
+                    };
+                    let active = cx
+                        .update_window(handle, |_, window, _| window.is_window_active())
+                        .unwrap_or(false);
+                    if !active {
+                        continue;
+                    }
+                }
+                let folder = match this.update(cx, |view, _| view.title_status_folder()) {
+                    Ok(folder) => folder,
+                    Err(_) => return,
+                };
+                let git = cx
+                    .background_executor()
+                    .spawn(async move { title_status::git_status(&folder) })
+                    .await;
+                let gpus = cx
+                    .background_executor()
+                    .spawn(async move { title_status::gpu_cards() })
+                    .await;
+                let status = title_status::TitleStatus { git, gpus };
+                if last.as_ref() == Some(&status) {
+                    continue;
+                }
+                last = Some(status.clone());
+                let _ = this.update(cx, |view, cx| {
+                    view.title_status = Some(status);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// "New session" (piece 10 step 4b): a fresh `session-<uuid>` chat on
@@ -1382,6 +1471,87 @@ impl Render for ChatView {
                     }
                 }
             });
+        // Title status task (Juan 2026-12-23): the git text right after the
+        // session name, and one bar + text per graphics card after the
+        // badges. Both read the last background refresh (`start_title_status`);
+        // nothing shows until the first read answers.
+        let git_element = self
+            .title_status
+            .as_ref()
+            .and_then(|status| status.git.clone())
+            .map(|text| {
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .mx_1()
+                    .font_family(theme::MONO)
+                    .text_size(px(11.))
+                    .text_color(tokens.colors.muted_foreground)
+                    .child(text)
+            });
+        let gpu_cards: Vec<title_status::GpuCard> = self
+            .title_status
+            .as_ref()
+            .map_or_else(Vec::new, |status| status.gpus.clone());
+        let gpu_group = (!gpu_cards.is_empty()).then(|| {
+            let mut group = div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .mx_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.));
+            for (index, card) in gpu_cards.iter().enumerate() {
+                // Two or more cards name each bar ("GPU 1", "GPU 2").
+                if gpu_cards.len() >= 2 {
+                    group = group.child(
+                        div()
+                            .font_family(theme::MONO)
+                            .text_size(px(11.))
+                            .text_color(tokens.colors.muted_foreground)
+                            .child(format!("GPU {}", index + 1)),
+                    );
+                }
+                let fill_width = if card.total_mb > 0 {
+                    card.used_mb as f32 / card.total_mb as f32 * 54.
+                } else {
+                    0.
+                };
+                let used_gb = f64::from(card.used_mb) / 1024.;
+                let total_gb = f64::from(card.total_mb) / 1024.;
+                // A card at or above 80 degrees paints its temperature amber.
+                let temp_color = if card.temp_c >= 80 {
+                    theme::nn_gpu_hot()
+                } else {
+                    tokens.colors.muted_foreground
+                };
+                group = group
+                    .child(
+                        div()
+                            .w(px(54.))
+                            .h(px(6.))
+                            .rounded(px(3.))
+                            .bg(theme::nn_gpu_track())
+                            .child(
+                                div()
+                                    .w(px(fill_width))
+                                    .h(px(6.))
+                                    .rounded(px(3.))
+                                    .bg(theme::nn_gpu_fill()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::MONO)
+                            .text_size(px(11.))
+                            .text_color(tokens.colors.muted_foreground)
+                            .child(format!("{:.1}/{:.0} GB · ", used_gb, total_gb))
+                            .child(div().text_color(temp_color).child(format!("{}°", card.temp_c))),
+                    );
+            }
+            group
+        });
         let title_bar = div()
             .flex_shrink_0()
             .on_prepaint({
@@ -1408,9 +1578,11 @@ impl Render for ChatView {
                             .text_color(theme::nn_new_session_text())
                             .child(session_label),
                     )
+                    .when_some(git_element, |this, element| this.child(element))
                     .child(div().flex_1())
                     .when(working_count > 0, |this| this.child(working_badge))
-                    .when(needs_you_count > 0, |this| this.child(needs_you_badge)),
+                    .when(needs_you_count > 0, |this| this.child(needs_you_badge))
+                    .when_some(gpu_group, |this, element| this.child(element)),
             );
 
         // The notice and the error banner follow the session on screen
@@ -2181,6 +2353,10 @@ fn main() {
                                 }
                             }
                         }
+                        // Title status task: the git and GPU reads start
+                        // here — never in `ChatView::new`, so the layout
+                        // tests do not spawn them.
+                        view.start_title_status(cx);
                         view
                     })
                 },

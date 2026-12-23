@@ -164,6 +164,22 @@ pub fn nn_badge_needs_you_text() -> Hsla {
     Hsla::from(rgb(0xF0B8CE))
 }
 
+/// Title status task (Juan 2026-12-23): the title bar's graphics-card
+/// memory bar — a 54 px by 6 px track `#0E3A42` (the working badge's fill)
+/// with a fill `#3FA3AD` (the working badge's text) as wide as used/total.
+pub fn nn_gpu_track() -> Hsla {
+    Hsla::from(rgb(0x0E3A42))
+}
+
+pub fn nn_gpu_fill() -> Hsla {
+    Hsla::from(rgb(0x3FA3AD))
+}
+
+/// A graphics card at or above 80 degrees paints its temperature `#D9A441`.
+pub fn nn_gpu_hot() -> Hsla {
+    Hsla::from(rgb(0xD9A441))
+}
+
 /// New-session button: fill `#FF2E8812`, border `#FF2E8899`, text `#FFD6E8`,
 /// glow `0 0 10px #FF2E8833` (skin.css).
 pub fn nn_new_session_bg() -> Hsla {
