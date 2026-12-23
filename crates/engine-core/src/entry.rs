@@ -1,4 +1,4 @@
-//! The C entry point: reads the requests the environment names, drives `generate` over the engine's sessions and
+//! The C entry point: reads the requests the environment names, drives `generate` on slot 0 for every name and
 //! writes one comparison line per name. The release profile panics on abort, so nothing here unwraps, expects or
 //! indexes unchecked on data that comes from files or from C++: every step returns its error text and `e5_main`
 //! puts it on stderr and returns 1.
@@ -63,26 +63,25 @@ fn run(api: *const E5Api) -> Result<(), String> {
         .open(&out_path)
         .map_err(|e| format!("e5_main: cannot open {out_path}: {e}"))?;
 
-    // One name per session: the i-th name of E5_NAMES runs on session i, which starts with nothing held.
-    for (index, name) in names.iter().enumerate() {
-        let slot = index as i32;
-        if slot >= engine.n_sessions() {
-            return Err(format!(
-                "e5_main: E5_NAMES names {} requests but the engine holds {} sessions",
-                names.len(),
-                engine.n_sessions()
-            ));
-        }
+    // Every name of E5_NAMES runs on slot 0, one after another; each starts at pos 0.
+    for name in &names {
         let request = requests.get(name).ok_or_else(|| {
             format!("e5_main: E5_NAMES names '{name}', which {requests_path} does not carry")
         })?;
-        let made = generate(&engine, slot, &request.input, request.output.len())?;
-        let equal = made.tokens == request.output;
-        let first_diff = made
+        let made = generate(&engine, 0, &request.input, request.output.len())?;
+        // equal: the count of equal tokens from the start; first_diff: the index of the first different token,
+        // the first missing one counting as the difference, and null when all are equal.
+        let equal = made
             .tokens
             .iter()
             .zip(request.output.iter())
-            .position(|(a, b)| a != b);
+            .take_while(|(a, b)| a == b)
+            .count();
+        let first_diff = if equal == made.tokens.len() && equal == request.output.len() {
+            None
+        } else {
+            Some(equal)
+        };
         let line = comparison_line(
             name,
             equal,
@@ -169,7 +168,7 @@ fn split_names(raw: &str) -> Vec<String> {
 #[allow(clippy::too_many_arguments)]
 fn comparison_line(
     name: &str,
-    equal: bool,
+    equal: usize,
     total: usize,
     first_diff: Option<usize>,
     top20: &[i32],
@@ -181,7 +180,7 @@ fn comparison_line(
     line.push_str("{\"name\": ");
     line.push_str(&json_string(name)?);
     line.push_str(", \"equal\": ");
-    line.push_str(if equal { "true" } else { "false" });
+    line.push_str(&equal.to_string());
     line.push_str(", \"total\": ");
     line.push_str(&total.to_string());
     line.push_str(", \"first_diff\": ");

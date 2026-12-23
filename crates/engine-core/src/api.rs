@@ -224,15 +224,13 @@ pub struct Generated {
     pub decode_ms: f64,
 }
 
-/// The rows one tail window holds when the model's own window allows it.
-const TAIL_ROWS: i32 = 5;
 /// The slack kv_back takes over the input and the output: positions the generation can still reach.
 const KV_SLACK: i64 = 64;
 
-/// Greedy generation on `slot` over `input`: prepare, kv_back of input + max_new + 64, prefill of all but the
-/// last five tokens at pos 0 (rows_after 4, total input), one decode window of those five tokens (smaller when
-/// the model's window is smaller) with the logits of the first pick, end_prompt, then one-token windows. The
-/// picks come from the windows' row_tokens; the top 20 ids come from the first window's logits.
+/// Greedy generation on `slot` over `input`, as adapter_prompt in Basalt does: prepare, kv_back of input +
+/// max_new + 64, prefill of all but the last token at pos 0 (rows_after 0, total input), one decode window of
+/// only the last token with the logits of the first pick, end_prompt, then one-token windows. The picks come
+/// from the windows' row_tokens; the top 20 ids come from the first window's logits.
 pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Result<Generated, String> {
     if input.is_empty() {
         return Err("generate: empty input".to_string());
@@ -248,21 +246,18 @@ pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Re
     engine.prepare(slot)?;
     let need = input.len() as i64 + max_new as i64 + KV_SLACK;
     engine.kv_back(slot, need)?;
-    let rows = engine.max_window(slot)?;
-    let window = rows.clamp(1, TAIL_ROWS);
-    let tail_from = input.len().saturating_sub(window as usize);
-    let tail = &input[tail_from..];
-    if tail_from > 0 {
-        // The read still holds the tail's rows but the last one, which the window decodes: rows_after.
-        engine.prefill(slot, &input[..tail_from], 0, tail.len() as i64 - 1, input.len() as i32)?;
+    let n_pre = input.len() - 1;
+    if n_pre > 0 {
+        // The read still holds no rows past the last one, which the window decodes: rows_after 0.
+        engine.prefill(slot, &input[..n_pre], 0, 0, input.len() as i32)?;
     }
     let want_logits = max_new > 0 && engine.n_vocab() > 0;
-    let mut row_tokens = vec![0i32; tail.len()];
+    let mut row_tokens = [0i32; 1];
     let mut logits = vec![0f32; engine.n_vocab().max(0) as usize];
     engine.decode(
         slot,
-        tail,
-        tail_from as i64,
+        &input[n_pre..],
+        n_pre as i64,
         &mut row_tokens,
         if want_logits { Some(&mut logits[..]) } else { None },
     )?;
@@ -273,8 +268,8 @@ pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Re
     let mut tokens: Vec<i32> = Vec::with_capacity(max_new);
     let mut top20: Vec<i32> = Vec::new();
     if max_new > 0 {
-        // The pick after the window's last row (the last input token) is the first generated token.
-        let first = row_tokens[row_tokens.len() - 1];
+        // The pick after the window's one row (the last input token) is the first generated token.
+        let first = row_tokens[0];
         tokens.push(first);
         if want_logits {
             top20 = top_k(&logits, 20);

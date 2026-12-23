@@ -170,9 +170,9 @@ fn fake_with(emit: Vec<i32>, fail_decode: bool) -> Fake {
 
 #[test]
 fn generate_sends_the_right_calls_for_a_twelve_token_input() {
-    // The tail window's five rows hand back 0 0 0 0 15, so the first pick is 15; the one-token windows hand
-    // back 16 and 17.
-    let mut fake = fake_with(vec![0, 0, 0, 0, 15, 16, 17], false);
+    // The one-row window over the last token hands back 15, so the first pick is 15; the one-token windows
+    // hand back 16 and 17.
+    let mut fake = fake_with(vec![15, 16, 17], false);
     let (api, ptr) = fake_api(&mut fake);
     let engine = Engine::new(api);
     let input: Vec<i32> = (1..=12).collect();
@@ -187,18 +187,17 @@ fn generate_sends_the_right_calls_for_a_twelve_token_input() {
                 slot: 0,
                 positions: 12 + 3 + 64
             },
-            Call::MaxWindow { slot: 0 },
             Call::Prefill {
                 slot: 0,
-                tokens: vec![1, 2, 3, 4, 5, 6, 7],
+                tokens: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
                 pos: 0,
-                rows_after: 4,
+                rows_after: 0,
                 total: 12
             },
             Call::Decode {
                 slot: 0,
-                tokens: vec![8, 9, 10, 11, 12],
-                pos: 7,
+                tokens: vec![12],
+                pos: 11,
                 logits: true
             },
             Call::EndPrompt { slot: 0 },
@@ -243,9 +242,10 @@ fn e5_main_writes_the_comparison_line_for_a_third_token_that_differs() {
     )
     .expect("the requests file");
 
-    // Input of three tokens: no prefill part, one tail window of three rows handing back 0 0 10, then the
-    // one-token windows handing back 20 and 31: the run equals [10, 20, 31] and differs at the third token.
-    let mut fake = fake_with(vec![0, 0, 10, 20, 31], false);
+    // Input of three tokens: prefill reads the first two, the one-row window over the last hands back 10, then
+    // the one-token windows hand back 20 and 31: the run is [10, 20, 31], two tokens equal from the start and
+    // the third different.
+    let mut fake = fake_with(vec![10, 20, 31], false);
     let (api, _ptr) = fake_api(&mut fake);
 
     std::env::set_var("E5_REQUESTS", &requests);
@@ -263,7 +263,7 @@ fn e5_main_writes_the_comparison_line_for_a_third_token_that_differs() {
     assert_eq!(lines.len(), 1);
     let value: serde_json::Value = serde_json::from_str(lines[0]).expect("the line is JSON");
     assert_eq!(value["name"], serde_json::json!("r1"));
-    assert_eq!(value["equal"], serde_json::json!(false));
+    assert_eq!(value["equal"], serde_json::json!(2));
     assert_eq!(value["total"], serde_json::json!(3));
     assert_eq!(value["first_diff"], serde_json::json!(2));
     assert_eq!(value["output"], serde_json::json!([10, 20, 31]));
