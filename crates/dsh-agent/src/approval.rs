@@ -596,12 +596,14 @@ fn scan_path_token(token: &str, home: &str) -> Option<String> {
         if is_harmless_dev_path(&expanded) {
             return None;
         }
-        // Dock-polish task STEP 4: the first folder under $HOME. A `~` or
-        // `$HOME` path reaching into any other folder of the home directory
-        // asks — only the tool directories (.cargo, .rustup, .cache,
-        // .local) are routine there. "~" and "$HOME" alone (no folder) fall
-        // through to the checks below. `expand_home_in_token` only replaces
-        // `$HOME`, so a `~` root is read off the raw token.
+        // The hidden-folder rule: a `~` or `$HOME` path reaching into a
+        // HIDDEN folder of the home directory — the first component starts
+        // with "." — asks; only the tool directories (.cargo, .rustup,
+        // .cache, .local) are routine there. Normal folders (~/dsh-rs,
+        // ~/biblioteca, ~/notes.md) stay covered. "~" and "$HOME" alone
+        // (no folder) fall through to the checks below.
+        // `expand_home_in_token` only replaces `$HOME`, so a `~` root is
+        // read off the raw token.
         if home_rooted {
             let rest = expanded
                 .strip_prefix(home)
@@ -609,9 +611,12 @@ fn scan_path_token(token: &str, home: &str) -> Option<String> {
             if let Some(rest) = rest {
                 let first = rest.trim_start_matches('/').split('/').next().unwrap_or("");
                 if !first.is_empty()
+                    && first.starts_with('.')
                     && !matches!(first, ".cargo" | ".rustup" | ".cache" | ".local")
                 {
-                    return Some(format!("path '{token}' reaches into '{first}' of $HOME"));
+                    return Some(format!(
+                        "path '{token}' reaches into hidden '{first}' of $HOME"
+                    ));
                 }
             }
         }
@@ -808,13 +813,12 @@ mod tests {
     fn absolute_paths_outside_home_are_not_covered() {
         assert!(!may("$(echo x) cat /etc/passwd"));
         assert!(!may("$(echo x) ls /usr/bin"));
-        // Inside $HOME, and the harmless /dev pseudo-paths, pass. Dock-polish
-        // task STEP 4: a `~` path now also needs its first folder to be a
-        // tool directory, so `~/notes.md` asks — the absolute path inside
-        // $HOME below is the covered case.
+        // Inside $HOME, and the harmless /dev pseudo-paths, pass.
         assert!(may("$(echo x) cat /home/test/notes.md"));
         assert!(may("$(echo x) cat /dev/null"));
-        assert!(!may("$(echo x) cat ~/notes.md"));
+        // `~/notes.md` is a normal folder of $HOME: covered — only hidden
+        // folders (first component starting with ".") ask.
+        assert!(may("$(echo x) cat ~/notes.md"));
     }
 
     #[test]
@@ -983,13 +987,19 @@ mod tests {
     }
 
     #[test]
-    fn home_paths_outside_the_tool_directories_ask() {
-        // A `~`/`$HOME` path whose first folder is not a tool directory
-        // asks — writing into the home directory itself is the example.
+    fn hidden_home_folders_ask_normal_ones_stay_covered() {
+        // A `~`/`$HOME` path whose first folder is hidden (starts with ".")
+        // asks — the tool directories (.cargo, .rustup, .cache, .local) are
+        // the routine exception.
         assert!(!may("echo hi > ~/.bashrc"));
-        assert!(!may("cat ~/.zshrc"));
-        assert!(!may("ls $HOME/Documents"));
-        assert!(!may("cat ~/notes.md"));
+        assert!(!may("cat ~/.config/x"));
+        assert!(!may("cat ~/.ssh/id_rsa"));
+        assert!(!may("cat $HOME/.gitconfig"));
+        assert!(!may("cat ~/.ss*/id_rsa"));
+        // Normal folders of $HOME stay covered.
+        assert!(may("cd ~/dsh-rs && cargo test $(x)"));
+        assert!(may("cat $HOME/biblioteca/a.py"));
+        assert!(may("cat ~/notes.md"));
         // The tool directories stay covered.
         assert!(may("ls ~/.cargo/registry"));
         assert!(may("cat ~/.local/share/file"));
