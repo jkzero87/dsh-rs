@@ -24,6 +24,7 @@ use serde_json::Value;
 use crate::conversation::Conversation;
 use crate::compaction::{self, Compactor, Summarizer, UserLedger};
 use crate::live::OpeningMessage;
+use crate::repeat::RepeatGuard;
 use crate::{Message, ToolCall};
 
 /// The model side of the loop: one call produces one turn from a request.
@@ -632,6 +633,10 @@ fn run_logged_inner(
     // go on by themselves up to two times in a row. A reply that is not cut
     // resets the run, and every turn starts a fresh one.
     let mut continues = 0u32;
+    // The repeat-call guard of this turn (the 2026-12-23 task): one chain
+    // per turn, started empty; a reminder at a threshold enters after the
+    // step's tool results, never between them.
+    let mut repeat_guard = RepeatGuard::default();
     let turn = start_turn;
     log.turn_start(turn);
     for step in 1..=max_steps {
@@ -886,6 +891,9 @@ fn run_logged_inner(
             tool_calls: calls,
         };
         conversation.push(&assistant);
+        // The last repeat reminder this step's calls produce, for the point
+        // after ALL the step's tool results (the 2026-12-23 task).
+        let mut repeat_text: Option<String> = None;
         match assistant {
             Message::Assistant {
                 content,
@@ -962,12 +970,24 @@ fn run_logged_inner(
                         content: outcome.content,
                         tool_call_id: call.id.clone(),
                     });
+                    // The repeat-call guard (the 2026-12-23 task): advance
+                    // this step's chain; the last Some text waits for the
+                    // point after every tool result of the step.
+                    if let Some(text) = repeat_guard.observe(&call.name, &call.arguments, outcome.is_error) {
+                        repeat_text = Some(text);
+                    }
                 }
                 last_text = content.unwrap_or_default();
             }
             Message::User(_) | Message::ToolResult { .. } => {
                 unreachable!("the assistant message was just built above")
             }
+        }
+        // The repeat-call reminder (the 2026-12-23 task): entered after ALL
+        // the step's tool results, never between them, before the step ends.
+        if let Some(text) = repeat_text {
+            conversation.push(&Message::User(text.clone()));
+            log.user_message(turn, &text, "repeat-tool-reminder");
         }
         log.step_end(turn, step);
     }

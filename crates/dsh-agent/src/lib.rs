@@ -20,6 +20,7 @@ pub mod jobs;
 pub mod live;
 pub mod local_tools;
 pub mod read_output;
+pub mod repeat;
 pub mod serve;
 pub mod session_log;
 pub mod session_store;

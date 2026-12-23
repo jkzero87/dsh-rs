@@ -1018,6 +1018,22 @@ impl ChatState {
                         },
                         ch,
                     );
+                } else if kind == Some("repeat-tool-reminder") {
+                    // The agent made the same tool call in a row and was
+                    // told to try something else: one muted notice, like
+                    // the auto-continue branch, never a user bubble.
+                    self.push_item(
+                        Item {
+                            kind: ItemKind::Notice,
+                            text: "Repeated call: the agent was told to try something else".to_string(),
+                            tool: None,
+                            open: false,
+                            approval: None,
+                            changes: None,
+                            time: None,
+                        },
+                        ch,
+                    );
                 } else if !text.is_empty() && kind == Some("user") {
                     self.push_item(
                         Item {
