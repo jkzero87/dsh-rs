@@ -31,13 +31,13 @@ The rule: a Rust piece replaces the TypeScript one only if it makes the same dec
 
 | Piece | What | Correctness | Original | Rust | Verdict |
 |---|---|---|---|---|---|
-| 1 | log reader | 792/792 rows identical | 9.42 s, 66 MiB (Python) | 0.39 s, 48 MiB | **Rust**, 24x faster |
-| 2 | session events | 158,571/158,571 parsed lines identical | 2.78 s, 222 MiB (TS, 1 thread) | 1.03 s, 4.5 MiB (Rust, 1 thread) | **Rust**, faster on time and RAM |
-| 3 | safety judge | 0 mismatches over 79,493 cases | 22,755 ns/decision (TS, median of 3) | 7,958 ns/decision (Rust, median of 3) | **Rust**, 2.9x faster; inside dsh's plugin the JS stays (below) |
-| 3c | judge core, Rust-shaped | 0 mismatches over 79,493 cases vs JS and vs literal | 22,755 ns/decision (node, median of 3 interleaved rounds) | 7,958 ns/decision (median, 3 rounds), 19.8 allocs/decision | **Rust**, 2.9x faster than JS under the same load |
-| 3d/3e | judge core as WASM inside the plugin | 0 verdict and 0 target diffs over 79,493 cases | 37.332 us/decision steady (cycle 5, node) | 51.714 vs 4.151 ms cold (5-cycle e2e-warm, wasm) | **Keep TypeScript**: WASM loses on the measured protocol (cold +163%) |
-| 4 | tool core (measurement study) | 810 real sessions + replay of logged calls | read 11 ms, edit 11 ms, grep 166 ms, glob 216 ms (logged p50) | n/a (port not started) | **Keep TypeScript**: plumbing adds 10.89-10.98 ms per read/edit |
-| 4b | subprocess runner | 19/19 differential cases identical to the JS runner | bash p50 251 ms, grep p50 243 ms (JS runner) | bash p50 77 ms, grep p50 52 ms (dsh-runner) | **Rust**, shipped |
+| 1 | `dsh-logs`: session log reader | CSV identical, 792/792 rows | 9.42 s (Python) | 0.39 s | **Rust**, 24x |
+| 2 | `dsh-protocol`: typed session events | 159,438/159,438 lines round-trip byte-identical | 2.78 s, 222 MiB (Node parse) | 1.03 s, 4.5 MiB (borrowed fast path, 1 thread) | **Rust** |
+| 3 | `dsh-guard`: auto-approve judge, literal port behind a JSON WASM call | 0 mismatches | 50.9 us/decision e2e | 70.8 us | **Keep JS** |
+| 3c | `dsh-guard`: same judge redesigned for Rust (`judge_fast`) | 0 mismatches over 79,493 cases | 22,755 ns/decision | 7,958 ns, 19.8 allocs (literal port: 149) | 2.9x in-process |
+| 3d/3e | `judge_fast` inside the Node plugin (thin raw-string ABI) | 0 mismatches | cold 4.2 ms, steady 21-37 us | cold 12.6 ms, steady 22 us | **Keep JS** (cold start worse) |
+| 4 | tool core (read/edit/grep): measured before porting | - | read 11 ms logged | the work itself is 0.1 ms | **Keep JS**: nothing to win |
+| 4b | `dsh-runner`: the Linux subprocess runner | 19/19 differential cases vs the JS runner | 127.5 ms per spawn | 2.1 ms per spawn | **Rust**, shipped |
 | 8.10 | the agent loop, end to end on one real task (3 runs each side) | 3/3 successful runs each side | 705.5 ms non-model per step (median) | 315.6 ms per step (median) | **Rust**, passes the rule |
 | 9 | compaction on a long real task, same task twice | same 14-row table in both runs; 13/14 rows exactly `wc -l` | - | 231.0 s wall, 1 summary (est. 123628 -> 29631 tokens) | shipped, on by default |
 | W1 | web fetch (page text) | 120/120 oracle cases byte-identical | 445.7 ms median per 120-case pass (node) | 332.2 ms median (1.34x) | **Rust** |
@@ -45,6 +45,8 @@ The rule: a Rust piece replaces the TypeScript one only if it makes the same dec
 | E2 | tokenizer | 2,628,560 real-prompt tokens and 1,895,054 fuzz tokens identical | 41.5 ms cold, 25.3 ms warm, 248,876 kB peak | 5.4 ms cold, 2.7 ms warm, 67,188 kB (7.7x / 9.2x) | **Rust** |
 | E3 | reply parser | 223 real replies, 187,550 tokens identical | 3.008 us/token (Python) | 1.381 us/token | **Rust** |
 | E4 | HTTP server over the real engine | prompt and cached tokens equal for all 20 requests, all 7 passes; PROMPT/BGEN bytes identical 20/20 | first token 3.52 s, decode 148.5 tok/s (median) | 3.53 s, 147.2 tok/s | tie: no measurable difference (Basalt is not identical to itself) |
+
+4b in the installed desktop app, same session type, only the runner changed: **bash p50 251 -> 77 ms, grep p50 243 -> 52 ms.** It ships by default in the Linux port: [dsh-desktop-linux v0.3.0-rc.3-linux-port.2](https://github.com/jkzero87/dsh-desktop-linux/releases/tag/v0.3.0-rc.3-linux-port.2). Upstream report: [deepseek-harness discussion #15978](https://github.com/deepseek-ai/deepseek-harness/discussions/15978).
 
 Full method, raw numbers and caveats: [RESULTS.md](RESULTS.md). Plan and piece status: [PLAN.md](PLAN.md).
 
@@ -94,13 +96,15 @@ target/release/dsh-rs exec --base-url http://127.0.0.1:8094/v1 "TASK"
 target/release/dsh-rs serve --base-url http://127.0.0.1:8094/v1
 
 # Window: its own workspace (pins Rust 1.100.0)
-cd app && cargo build --release                # app/target/release/dsh-app
+( cd app && cargo build --release )      # app/target/release/dsh-app
 app/target/release/dsh-app                     # finds the engine walking up from the binary
 
 # Tests
 cargo test --release                           # root workspace
 cd app && cargo test --release                 # window
 ```
+
+Desktop icon: `tools/install_desktop.sh` installs the `dsh-rs` desktop entry and icon under `~/.local/share` (run it twice safely; `--uninstall` removes only those two files).
 
 ## Known limits
 
@@ -110,9 +114,4 @@ cd app && cargo test --release                 # window
 
 ## License
 
-dsh-rs is released under the MIT License. See [LICENSE](LICENSE) for details.
-
-Parts of this project are derived from or rewritten after other projects, which keep
-their own licenses. See [NOTICE](NOTICE) for details.
-
-This is an independent project and is not affiliated with DeepSeek.
+MIT. DeepSeek Harness is MIT (Copyright 2026 DeepSeek); code rewritten after it keeps its notices — see [NOTICE](NOTICE). Independent project, not affiliated with DeepSeek.
