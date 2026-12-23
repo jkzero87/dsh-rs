@@ -2094,7 +2094,7 @@ fn root_terminal_hint(command: &str, text: &str, run_as_root: &str) -> Option<St
         return None;
     }
     Some(format!(
-        "[sudo does not work in this shell. To run a command as root: {run_as_root} \"one short reason\" \"the command, without sudo\", with sandbox_permissions danger-full-access. A window opens and the user types the password there.]"
+        "[sudo does not work in this shell. To run a command as root: {run_as_root} \"one short reason\" \"the command, without sudo\", with sandbox_permissions danger-full-access and a justification. A window opens and the user types the password there. Send only the part that needs root, and do not redirect its output to a file: the output comes back to you.]"
     ))
 }
 
@@ -2109,8 +2109,9 @@ mod root_terminal_hint_tests {
         let hint = root_terminal_hint(command, text, "/tmp").expect("a hint for a failed sudo");
         assert!(hint.starts_with("[sudo does not work in this shell."));
         assert!(hint.contains("/tmp \"one short reason\""));
-        assert!(hint.contains("sandbox_permissions danger-full-access"));
-        assert!(hint.ends_with("the user types the password there.]"));
+        assert!(hint.contains("sandbox_permissions danger-full-access and a justification"));
+        assert!(hint.contains("Send only the part that needs root"));
+        assert!(hint.ends_with("the output comes back to you.]"));
     }
 
     #[test]
