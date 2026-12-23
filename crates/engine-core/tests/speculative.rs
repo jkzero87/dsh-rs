@@ -5,7 +5,7 @@
 //! answers with scripted proposals. Four checks: drafts all right, some wrong, all wrong and none all give the
 //! true text with the kept counts the windows make; an end token in the middle of an accepted window sends
 //! nothing after it and live plus two tokens continues from live with no restore; max_new reached in the middle
-//! of a window does the same; and with w = 1 there is not a single draft or own_window call.
+//! of a window does the same; and with w = 1 or drafts = false there is not a single draft or own_window call.
 
 use engine_core::{Conversation, Engine, Event, Finish, RunOptions, Run, E5Api};
 use std::collections::VecDeque;
@@ -393,14 +393,15 @@ fn fake_api(fake: &mut Strict) -> (E5Api, *mut Strict) {
     (api, ptr)
 }
 
-/// One run of `input` over `conv` with these stops and eos: the run, and every window's sent tokens as events
-/// saw them.
+/// One run of `input` over `conv` with these stops, eos and drafts word: the run, and every window's sent
+/// tokens as events saw them.
 fn serve(
     conv: &mut Conversation,
     fake: &mut Strict,
     input: &[i32],
     eos: &[i32],
     max_new: usize,
+    drafts: bool,
 ) -> (Run, Vec<Vec<i32>>) {
     let (api, _ptr) = fake_api(fake);
     let engine = Engine::new(api);
@@ -415,6 +416,7 @@ fn serve(
                 eos,
                 cancel: None,
                 top20: true,
+                drafts,
             },
             &mut |event| {
                 if let Event::Tokens(tokens) = event {
@@ -431,7 +433,7 @@ fn drafts_all_right_some_wrong_all_wrong_and_none_all_give_the_true_text() {
     // All right: the first window carries one token, the second holds it plus the four drafts and accepts all.
     let mut fake = Strict::new(5, vec![slice(9, 13)]);
     let mut conv = Conversation::new(0);
-    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 6);
+    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 6, true);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 14));
@@ -445,7 +447,7 @@ fn drafts_all_right_some_wrong_all_wrong_and_none_all_give_the_true_text() {
     // window is cut to two rows by max_new; the text is still the true text.
     let mut fake = Strict::new(5, vec![vec![1009, 1010, 5555, 1012], slice(12, 16)]);
     let mut conv = Conversation::new(0);
-    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 6);
+    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 6, true);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 14));
@@ -467,7 +469,7 @@ fn drafts_all_right_some_wrong_all_wrong_and_none_all_give_the_true_text() {
         ],
     );
     let mut conv = Conversation::new(0);
-    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 6);
+    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 6, true);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 14));
@@ -479,7 +481,7 @@ fn drafts_all_right_some_wrong_all_wrong_and_none_all_give_the_true_text() {
     // None: the drafter offers nothing, so every window is one row and the text is still the true text.
     let mut fake = Strict::new(5, vec![]);
     let mut conv = Conversation::new(0);
-    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 6);
+    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 6, true);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 14));
@@ -495,7 +497,7 @@ fn an_end_token_in_the_middle_of_an_accepted_window_sends_nothing_after_it() {
     let mut fake = Strict::new(5, vec![slice(9, 13)]);
     let mut conv = Conversation::new(0);
     let eos = vec![1010];
-    let (run, events) = serve(&mut conv, &mut fake, &input(), &eos, 10);
+    let (run, events) = serve(&mut conv, &mut fake, &input(), &eos, 10, true);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Stop);
     assert_eq!(run.tokens, vec![1008, 1009, 1010]);
@@ -513,7 +515,7 @@ fn an_end_token_in_the_middle_of_an_accepted_window_sends_nothing_after_it() {
     let mut input2 = conv.live().to_vec();
     input2.extend_from_slice(&TT[10..12]);
     fake.calls.clear();
-    let (run2, _) = serve(&mut conv, &mut fake, &input2, &eos, 1);
+    let (run2, _) = serve(&mut conv, &mut fake, &input2, &eos, 1, true);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run2.resumed_at, 10);
     assert_eq!(run2.tokens, vec![1012]);
@@ -526,7 +528,7 @@ fn max_new_reached_in_the_middle_of_a_window() {
     // holds the carried token alone although the drafter offered four.
     let mut fake = Strict::new(5, vec![slice(9, 13), slice(14, 18)]);
     let mut conv = Conversation::new(0);
-    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 7);
+    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 7, true);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 15));
@@ -550,7 +552,7 @@ fn max_new_reached_in_the_middle_of_a_window() {
     let mut input2 = conv.live().to_vec();
     input2.extend_from_slice(&TT[14..16]);
     fake.calls.clear();
-    let (run2, _) = serve(&mut conv, &mut fake, &input2, &[], 1);
+    let (run2, _) = serve(&mut conv, &mut fake, &input2, &[], 1, true);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run2.resumed_at, 14);
     assert_eq!(run2.tokens, vec![1016]);
@@ -561,7 +563,7 @@ fn max_new_reached_in_the_middle_of_a_window() {
 fn w_one_makes_no_draft_and_no_own_window_call() {
     let mut fake = Strict::new(1, vec![slice(9, 13)]);
     let mut conv = Conversation::new(0);
-    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 3);
+    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 3, true);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 11));
@@ -571,6 +573,23 @@ fn w_one_makes_no_draft_and_no_own_window_call() {
     assert_eq!(run.drafts_accepted, 0);
     assert_eq!(events, vec![vec![1008], vec![1009], vec![1010]]);
     // Not a single draft or own_window call, and three single-row windows with no drafts drawn.
+    assert!(!fake.has_draft_or_own_window());
+    assert_eq!(
+        fake.decodes(),
+        vec![(1, false, true), (1, false, false), (1, false, false)]
+    );
+    // The same with drafts = false over window 8: no draft and no own_window call, and the same text.
+    let mut fake = Strict::new(8, vec![slice(9, 13)]);
+    let mut conv = Conversation::new(0);
+    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 3, false);
+    assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
+    assert_eq!(run.finish, Finish::Length);
+    assert_eq!(run.tokens, slice(8, 11));
+    assert_eq!(fake.kept_counts(), vec![1, 1, 1]);
+    assert_eq!(run.windows, 3);
+    assert_eq!(run.drafts_offered, 0);
+    assert_eq!(run.drafts_accepted, 0);
+    assert_eq!(events, vec![vec![1008], vec![1009], vec![1010]]);
     assert!(!fake.has_draft_or_own_window());
     assert_eq!(
         fake.decodes(),

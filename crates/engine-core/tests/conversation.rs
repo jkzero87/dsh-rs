@@ -347,6 +347,7 @@ fn run_plain(
             eos: &[],
             cancel: None,
             top20: true,
+            drafts: true,
         },
         &mut |_event: Event| {},
     )
@@ -596,6 +597,7 @@ fn an_end_token_ends_the_run_and_live_is_right() {
                 eos: &[101],
                 cancel: None,
                 top20: true,
+                drafts: true,
             },
             &mut |event| {
                 if let Event::Tokens(tokens) = event {
@@ -635,6 +637,7 @@ fn a_cancel_during_the_second_part_of_a_read_restores_the_snapshot() {
                 eos: &[],
                 cancel: Some(&flag),
                 top20: true,
+                drafts: true,
             },
             &mut |_event: Event| {},
         )
@@ -664,6 +667,7 @@ fn a_cancel_during_the_second_part_of_a_read_restores_the_snapshot() {
                 eos: &[],
                 cancel: None,
                 top20: true,
+                drafts: true,
             },
             &mut |_event: Event| {},
         )
@@ -696,6 +700,7 @@ fn a_cancel_while_writing_then_live_plus_two_tokens_continues_with_no_restore() 
                 eos: &[],
                 cancel: Some(&flag),
                 top20: true,
+                drafts: true,
             },
             &mut |_event: Event| {},
         )
@@ -724,6 +729,7 @@ fn a_cancel_while_writing_then_live_plus_two_tokens_continues_with_no_restore() 
                 eos: &[],
                 cancel: None,
                 top20: true,
+                drafts: true,
             },
             &mut |_event: Event| {},
         )

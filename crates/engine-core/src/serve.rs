@@ -45,9 +45,9 @@ enum Command {
 }
 
 /// Serves one request at a time: `engine` on slot 0 over `reader`/`writer`, `tokenizer` for the prompt bodies,
-/// `context` the slot's room and `eos` the end tokens. The listener thread owns `reader`; the worker (this
-/// thread) owns `writer` and the engine. Returns when `QUIT` or end of input closes the channel, or on a write
-/// failure or a listener panic.
+/// `context` the slot's room, `eos` the end tokens and `drafts` whether the decode loop drafts. The listener
+/// thread owns `reader`; the worker (this thread) owns `writer` and the engine. Returns when `QUIT` or end of
+/// input closes the channel, or on a write failure or a listener panic.
 pub fn serve<R, W>(
     engine: &Engine,
     tokenizer: &mut Tokenizer,
@@ -55,6 +55,7 @@ pub fn serve<R, W>(
     mut writer: W,
     context: i64,
     eos: &[i32],
+    drafts: bool,
 ) -> Result<(), String>
 where
     R: BufRead + Send + 'static,
@@ -150,6 +151,7 @@ where
                         eos,
                         cancel: Some(&cancel),
                         top20: false,
+                        drafts,
                     },
                     &mut |event| match event {
                         Event::Resumed(position) => {

@@ -4121,3 +4121,17 @@ step 7: n 16246  resumed 14124/14124  read_ms 922.7/956.5  tok_s 97.0/90.5  equa
 ```
 
 "equal 0" was a bug of the script, which dropped Basalt's first token; aligned, the texts agree for 14, 37, 2, 21, 35, 9 and 16 tokens. Rust took its first snapshot at token 4,991 and Basalt at 6,397, so the two reads were cut at different places; fixed in this commit, not measured yet.
+
+## E5f: draft windows (2026-12-23)
+
+```
+step 1: n 8761 8761 8761 8761  resumed 0 0 0 0  tok_s 99.0 89.5 153.5 170.9  drafts basalt8 81/126/53  rust8 85/136/43  equal rust0/basalt0 19  rust8/rust0 10  rust8/basalt8 11
+step 2: n 9021 9021 9021 9021  resumed 8757 8757 8757 8757  tok_s 99.2 91.9 147.3 151.0  drafts basalt8 81/138/51  rust8 72/146/56  equal rust0/basalt0 3  rust8/rust0 3  rust8/basalt8 52
+step 3: n 9964 9964 9964 9964  resumed 9017 9017 9017 9017  tok_s 97.1 91.4 165.5 164.9  drafts basalt8 85/128/43  rust8 72/112/56  equal rust0/basalt0 17  rust8/rust0 3  rust8/basalt8 6
+step 4: n 11143 11143 11143 11143  resumed 9960 9960 9960 9960  tok_s 97.8 90.7 150.8 127.8  drafts basalt8 74/127/54  rust8 62/122/66  equal rust0/basalt0 5  rust8/rust0 0  rust8/basalt8 0
+step 5: n 11839 11839 11839 11839  resumed 11139 11139 11139 11139  tok_s 98.1 92.0 137.9 162.0  drafts basalt8 75/116/55  rust8 76/117/51  equal rust0/basalt0 22  rust8/rust0 22  rust8/basalt8 22
+step 6: n 14128 14128 14128 14128  resumed 11835 11835 11835 11835  tok_s 95.9 94.9 169.6 165.7  drafts basalt8 90/139/40  rust8 86/135/42  equal rust0/basalt0 0  rust8/rust0 0  rust8/basalt8 0
+step 7: n 16246 16246 16246 16246  resumed 14124 14124 14124 14124  tok_s 99.6 92.9 135.7 146.8  drafts basalt8 73/125/60  rust8 73/105/55  equal rust0/basalt0 22  rust8/rust0 16  rust8/basalt8 16
+```
+
+the check says DIFFERS because it asked for the same text from two starts with a different number of experts on the card (7,099 slots with the drafter, 7,261 without). Basalt does not pass that rule either: basalt 8 vs basalt 0 agree for 10, 47, 3, 5, 22, 0 and 35 tokens, while two runs of basalt with the same flags agree in full. A fair check follows.

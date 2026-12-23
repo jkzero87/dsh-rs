@@ -70,6 +70,7 @@ fn run_resume(
                 eos: &[],
                 cancel: None,
                 top20: true,
+                drafts: true,
             },
             &mut |_event: Event| {},
         )?;
@@ -83,6 +84,7 @@ fn run_resume(
                 eos: &[],
                 cancel: None,
                 top20: true,
+                drafts: true,
             },
             &mut |_event: Event| {},
         )?;
@@ -106,6 +108,7 @@ fn run_resume(
                 eos: &[],
                 cancel: None,
                 top20: true,
+                drafts: true,
             },
             &mut |_event: Event| {},
         )?;
@@ -119,6 +122,7 @@ fn run_resume(
                 eos: &[],
                 cancel: None,
                 top20: true,
+                drafts: true,
             },
             &mut |_event: Event| {},
         )?;
@@ -147,6 +151,7 @@ fn run_resume(
                 eos: &[],
                 cancel: Some(&*flag),
                 top20: true,
+                drafts: true,
             },
             &mut |_event: Event| {},
         );
@@ -173,6 +178,7 @@ fn run_resume(
                 eos: &[],
                 cancel: None,
                 top20: true,
+                drafts: true,
             },
             &mut |_event: Event| {},
         )?;
@@ -261,7 +267,8 @@ fn env_or_err(name: &str) -> Result<String, String> {
 }
 
 /// E5_MODE=serve: the tokenizer of DSH_TOKENIZER_DIR and the end tokens of E5_EOS (default 248044,248046), then
-/// `serve` over stdin and stdout.
+/// `serve` over stdin and stdout. The drafts follow E5_DRAFTS: the loop drafts unless the environment has
+/// E5_DRAFTS=0, and then no draft and no own_window call is made at all.
 fn run_serve(engine: &Engine) -> Result<(), String> {
     let dir = env_or_err("DSH_TOKENIZER_DIR")?;
     let mut tokenizer = Tokenizer::load(&dir)?;
@@ -279,7 +286,8 @@ fn run_serve(engine: &Engine) -> Result<(), String> {
     let stdin = std::io::stdin();
     let reader = std::io::BufReader::new(stdin);
     let stdout = std::io::stdout();
-    serve(engine, &mut tokenizer, reader, stdout.lock(), engine.max_context(), &eos)
+    let drafts = std::env::var("E5_DRAFTS").map_or(true, |value| value != "0");
+    serve(engine, &mut tokenizer, reader, stdout.lock(), engine.max_context(), &eos, drafts)
 }
 
 fn run(api: *const E5Api) -> Result<(), String> {

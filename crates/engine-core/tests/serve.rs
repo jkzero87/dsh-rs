@@ -419,6 +419,7 @@ fn spawn_serve(fake: &mut Fake) -> (mpsc::Sender<Vec<u8>>, Lines, std::thread::J
             ChanWriter { tx: out_tx, buf: Vec::new() },
             CONTEXT,
             &[EOS],
+            true,
         )
     });
     (cmd_tx, Lines { rx: out_rx, acc: Vec::new() }, handle)
@@ -712,6 +713,7 @@ fn one_pair(pair: &std::path::Path, tok_dir: &str, mismatches: &mut Vec<String>)
             ChanWriter { tx: out_tx, buf: Vec::new() },
             131072,
             &[248044, 248046],
+            true,
         )
     });
     let mut lines = Lines { rx: out_rx, acc: Vec::new() };

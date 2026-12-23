@@ -58,6 +58,9 @@ pub struct RunOptions<'a> {
     /// Whether the first window asks for the logits and the run sorts them into `Run::top20`. When false, no
     /// logits buffer is allocated and `top20` stays empty.
     pub top20: bool,
+    /// Whether the decode loop drafts. When false the loop makes no draft and no own_window call, whatever
+    /// `max_window` is; everything else, kv_back sizes included, stays the same.
+    pub drafts: bool,
 }
 
 /// Whether the cancel flag is set (`None` never cancels).
@@ -186,6 +189,7 @@ impl Conversation {
             eos,
             cancel,
             top20: want_top20,
+            drafts: want_drafts,
         } = options;
         if input.is_empty() {
             return Err("conversation: empty input".to_string());
@@ -288,7 +292,7 @@ impl Conversation {
         // in eos ends the run with Stop, and on_event sees one Event::Tokens per window after its decode_kept.
         // ReadDone comes after end_prompt and before the first window; the cancelled read above never comes here.
         // With drafts the window holds the carried token plus the drafter's proposals, one window verifies them
-        // and keeps the accepted prefix; with w = 1 no draft or own_window call is made at all.
+        // and keeps the accepted prefix; with w = 1 or drafts false no draft or own_window call is made at all.
         engine.end_prompt(slot)?;
         on_event(Event::ReadDone);
         let prompt_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -382,8 +386,8 @@ impl Conversation {
                 finish = Finish::Stop;
                 break;
             }
-            // The next window's drafts, for the models that have a drafter and the room for one.
-            if made < max_new && w > 1 {
+            // The next window's drafts, for the models that have a drafter, the room for one and the run's word.
+            if want_drafts && made < max_new && w > 1 {
                 let want = (w - 1) as usize;
                 let n_drafts = engine.draft(
                     slot,

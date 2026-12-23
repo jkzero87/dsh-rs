@@ -14,14 +14,22 @@ line) and the draft figures of BDONE (accepted, offered, windows). It runs four 
 --suffix-draft 0 (E5_MODE=serve and DSH_TOKENIZER_DIR for the rust ones), waiting for the card to hold under
 500 MiB between them. On stdout it prints one line per step (n, resumed and tok/s of the four, accepted/
 offered/windows of the two with drafts, and three equal counts: rust 0 vs basalt 0, rust 8 vs rust 0, rust 8
-vs basalt 8) and ends with TALK OK when every n and every resumed are the same in the four, Rust ended every
-step with BDONE and rust 8 vs rust 0 is every token in every step, else TALK DIFFERS.
+vs basalt 8) and ends with TALK OK when every n and every resumed are the same in the four and Rust ended
+every step with BDONE, else TALK DIFFERS. The rust 8 vs rust 0 count no longer counts in the verdict, since
+the two starts hold different experts on the card; it is printed as information.
+
+With --drafts-only it runs two starts instead, both basalt-e5 with --spec 8 --suffix-draft 0: the first with
+E5_DRAFTS=0 (rust8off) and then without it (rust8on); E5_DRAFTS is cleared from the environment before every
+other start. Per step it prints n, resumed and tok/s of both, the accepted/offered/windows of the second, and
+the equal tokens from the start with the length of both texts; the last line is DRAFTS OK when in every step n
+and resumed are the same, rust8off offered 0 drafts and the two texts are the same in full, else DRAFTS DIFFER.
 
 The engine is driven through tools/e5_ref.py's Engine class (it reads lines, watches for silence and always
 ends the engine); its send is for lines, so the prompt bodies go as raw bytes.
 
-  e5_talk.py            run the real conversation (it needs the GPU)
-  e5_talk.py --dry-run  parse the recording only and print the steps with their token counts and sizes
+  e5_talk.py                run the real conversation (it needs the GPU)
+  e5_talk.py --drafts-only  run the fair drafts check, rust8off vs rust8on (it needs the GPU)
+  e5_talk.py --dry-run      parse the recording only and print the steps with their token counts and sizes
 
 The output (talk.jsonl and each engine's stderr) goes to $GPU_CHECK_DIR when set, else scratch/e5/talk.
 """
@@ -285,25 +293,58 @@ def common_prefix(a, b, limit):
     return eq
 
 
-def run_conversation(steps):
+def drafts_verdict(runs):
+    """The per-step lines and the verdict of the --drafts-only mode: rust8off against rust8on."""
+    ok = True
+    for i in range(len(runs["rust8off"])):
+        off, on = runs["rust8off"][i], runs["rust8on"][i]
+        n = f"{off['n']} {on['n']}"
+        resumed = f"{off['resumed']} {on['resumed']}"
+        tok_s = f"{fmt(off['tok_s'])} {fmt(on['tok_s'])}"
+        drafts = f"{fmt(on['acc'])}/{fmt(on['off'])}/{fmt(on['win'])}"
+        eq = common_prefix(off["tokens"], on["tokens"], MAX_NEW)
+        lens = f"{len(off['tokens'])}/{len(on['tokens'])}"
+        print(f"step {i + 1}: n {n}  resumed {resumed}  tok_s {tok_s}  "
+              f"accepted/offered/windows rust8on {drafts}  equal {eq}  lens {lens}")
+        if off["n"] != on["n"] or off["resumed"] != on["resumed"]:
+            ok = False
+        if off["off"] != 0:
+            ok = False                               # rust8off offers no draft at all
+        if off["tokens"] != on["tokens"]:
+            ok = False                               # the two texts are the same in full
+    print("DRAFTS OK" if ok else "DRAFTS DIFFER")
+    return 0
+
+
+def run_conversation(steps, drafts_only):
     outdir = os.environ.get("GPU_CHECK_DIR") or os.path.join(REPO, "scratch/e5/talk")
     os.makedirs(outdir, exist_ok=True)
     model = model_path()
-    # The four starts, in order: Basalt and basalt-e5 without drafts, then both with the drafter only.
-    engines = [
-        ("basalt0", os.path.join(BIN, "basalt"), common_flags(model, 0, None), {}),
-        ("rust0", os.path.join(BIN, "basalt-e5"), common_flags(model, 0, None),
-         {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR}),
-        ("basalt8", os.path.join(BIN, "basalt"), common_flags(model, 8, 0), {}),
-        ("rust8", os.path.join(BIN, "basalt-e5"), common_flags(model, 8, 0),
-         {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR}),
-    ]
+    if drafts_only:
+        # The two starts of the fair check, both basalt-e5 with the drafter: the first with E5_DRAFTS=0.
+        engines = [
+            ("rust8off", os.path.join(BIN, "basalt-e5"), common_flags(model, 8, 0),
+             {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR, "E5_DRAFTS": "0"}),
+            ("rust8on", os.path.join(BIN, "basalt-e5"), common_flags(model, 8, 0),
+             {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR}),
+        ]
+    else:
+        # The four starts, in order: Basalt and basalt-e5 without drafts, then both with the drafter only.
+        engines = [
+            ("basalt0", os.path.join(BIN, "basalt"), common_flags(model, 0, None), {}),
+            ("rust0", os.path.join(BIN, "basalt-e5"), common_flags(model, 0, None),
+             {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR}),
+            ("basalt8", os.path.join(BIN, "basalt"), common_flags(model, 8, 0), {}),
+            ("rust8", os.path.join(BIN, "basalt-e5"), common_flags(model, 8, 0),
+             {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR}),
+        ]
     runs = {}
     try:
         for i, (name, binary, flags, env) in enumerate(engines):
             if i > 0:
                 wait_card_free(60)                   # the free card between two engines
-            for key in ("E5_MODE", "DSH_TOKENIZER_DIR"):   # Basalt runs in the ambient environment.
+            # The other starts run in the ambient environment: E5_DRAFTS goes with them.
+            for key in ("E5_MODE", "DSH_TOKENIZER_DIR", "E5_DRAFTS"):
                 os.environ.pop(key, None)
             runs[name] = run_engine(name, binary, flags, env, steps, outdir)
     except Fail as e:
@@ -313,6 +354,8 @@ def run_conversation(steps):
         for name, _, _, _ in engines:
             for s in runs[name]:
                 w.write(json.dumps({"engine": name, **s}) + "\n")
+    if drafts_only:
+        return drafts_verdict(runs)
     names = ("basalt0", "rust0", "basalt8", "rust8")
     ok = True
     for i in range(len(runs["basalt0"])):
@@ -332,8 +375,7 @@ def run_conversation(steps):
         for k in ("rust0", "rust8"):
             if not runs[k][i]["bdone"]:
                 ok = False
-        if runs["rust8"][i]["tokens"] != runs["rust0"][i]["tokens"]:
-            ok = False                               # rust 8 vs rust 0 must be every token in every step
+        # The rust 8 vs rust 0 count is information only: the two starts hold different experts on the card.
     print("TALK OK" if ok else "TALK DIFFERS")
     return 0
 
@@ -343,6 +385,8 @@ def main(argv):
                                  description="One real conversation through Basalt and basalt-e5.")
     ap.add_argument("--dry-run", action="store_true",
                     help="parse the recording only and print the steps with their token counts and sizes")
+    ap.add_argument("--drafts-only", action="store_true",
+                    help="run the fair drafts check: two basalt-e5 starts, E5_DRAFTS=0 then without it")
     args = ap.parse_args(argv)
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
@@ -355,7 +399,7 @@ def main(argv):
         for i, s in enumerate(steps, 1):
             print(f"step {i}: handle {s['handle']}  n={s['n']}  body={len(s['body'])} bytes")
         return 0
-    return run_conversation(steps)
+    return run_conversation(steps, args.drafts_only)
 
 
 if __name__ == "__main__":
