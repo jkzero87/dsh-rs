@@ -2266,8 +2266,9 @@ impl Render for ChatView {
                 .child(
                     // Dock-polish task STEP 1: the composer rows keep the
                     // dock's 18 px side padding and the 6 px above the first
-                    // row; below the controls row, the row's own 10 px of
-                    // space separates it from the cells.
+                    // row. Window task (Juan 2026-12-23): the card below
+                    // carries 10 px of space to the CONTEXT, TOKENS and
+                    // SPEED cells — they touched before.
                     div()
                         .w_full()
                         .flex()
@@ -2297,6 +2298,10 @@ impl Render for ChatView {
                                         .rounded(px(10.))
                                         .px(px(12.))
                                         .pb(px(8.))
+                                        // Window task (Juan 2026-12-23):
+                                        // 10 px between the card and the
+                                        // strip's cells below it.
+                                        .mb(px(10.))
                                         .child(text_box)
                                         .child(controls_row),
                                 ),

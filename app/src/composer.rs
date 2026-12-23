@@ -40,11 +40,14 @@ impl ChatView {
         let folder_control: AnyElement = if folder_editable {
             let weak_pick = weak.clone();
             let mut button = Button::new("folder-control")
-                .label(folder_label.clone())
+                // Window task (Juan 2026-12-23): the four controls' text is
+                // exactly 15 px. The button's own label ignores the size
+                // (a button's text is `text_base`), so the text is a child
+                // div at 15 px; the button keeps the label as its name.
+                .accessibility_label(folder_label.clone())
+                .child(div().text_size(px(15.)).child(folder_label))
                 // Dock-polish task STEP 1: the row's controls all sit at one
-                // height (`DOCK_CONTROL_H`) with 15 px chip text. The button
-                // size mechanism scales its text by 0.875: 17.14 px of size
-                // gives 15 px of text.
+                // height (`DOCK_CONTROL_H`).
                 .with_size(px(15. / 0.875))
                 .h(theme::DOCK_CONTROL_H)
                 .dropdown_caret(true)
@@ -106,9 +109,11 @@ impl ChatView {
         };
         let weak_effort = weak.clone();
         let mut effort = Button::new("effort-control")
-            .label(effort_label(&effort_value))
-            // Dock-polish task STEP 1: one height and 15 px chip text like
-            // the folder control.
+            // Window task (Juan 2026-12-23): 15 px child div, like the
+            // folder control — the button's own label ignores the size.
+            .accessibility_label(effort_label(&effort_value))
+            .child(div().text_size(px(15.)).child(effort_label(&effort_value)))
+            // Dock-polish task STEP 1: one height, like the folder control.
             .with_size(px(15. / 0.875))
             .h(theme::DOCK_CONTROL_H)
             .dropdown_caret(true)
@@ -152,8 +157,12 @@ impl ChatView {
         // and menu code. The label shows the session's current choice; the
         // menu carries both, the current one checked.
         let weak_perm = weak.clone();
+        let permission_label = if auto_approve { "Auto" } else { "Ask" };
         let mut permission = Button::new("permission-control")
-            .label(if auto_approve { "Auto" } else { "Ask" })
+            // Window task (Juan 2026-12-23): 15 px child div, like the
+            // folder control — the button's own label ignores the size.
+            .accessibility_label(permission_label)
+            .child(div().text_size(px(15.)).child(permission_label))
             .with_size(px(15. / 0.875))
             .h(theme::DOCK_CONTROL_H)
             .dropdown_caret(true)
@@ -412,7 +421,7 @@ impl ChatView {
     /// before.
     pub(crate) fn composer_rows(
         &self,
-        _window: &Window,
+        window: &Window,
         cx: &mut Context<Self>,
         weak: WeakEntity<ChatView>,
         probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
@@ -502,16 +511,63 @@ impl ChatView {
         // the textarea carries no placeholder of its own; the hint drawn
         // over the wrapper below shows while the box is empty. The padding
         // is the same above and below (`py_3`).
+        // Window task (Juan 2026-12-23): in the empty session's card the
+        // cursor starts in the centre and the text grows from the centre
+        // while Juan types. The kit cannot do it — `set_text_align` does
+        // nothing on a multi-line Textarea — so the centring is the
+        // textarea's left padding: half the box minus the text, never
+        // under 12 px; the right padding stays 12 px, so the text never
+        // wraps early. A value with a line break, or text wider than the
+        // box minus the two 12 px paddings, falls back to the 12 px left
+        // padding. The box width is the text box wrapper's last frame
+        // width (12 px before the first frame); the text is shaped with
+        // the window's text system in the font and size the textarea
+        // draws. The dock keeps today's padding.
+        let textarea_value = self.textarea.read(cx).value().to_string();
+        let box_width = probe
+            .borrow()
+            .get("text-box")
+            .map(|bounds| bounds.size.width)
+            .unwrap_or(px(12.));
+        let left_padding = if dock || textarea_value.contains('\n') {
+            px(12.)
+        } else {
+            let text_width = if textarea_value.is_empty() {
+                px(0.)
+            } else {
+                let style = window.text_style();
+                let run = TextRun {
+                    len: textarea_value.len(),
+                    font: style.font(),
+                    color: Hsla::transparent_black(),
+                    ..Default::default()
+                };
+                window
+                    .text_system()
+                    .layout_line(
+                        textarea_value.as_str(),
+                        style.font_size.to_pixels(window.rem_size()),
+                        &[run],
+                        None,
+                    )
+                    .width
+            };
+            if text_width > box_width - px(24.) {
+                px(12.)
+            } else {
+                px(((f32::from(box_width) - f32::from(text_width)) / 2.).max(12.))
+            }
+        };
         let text_box = Textarea::new(&self.textarea)
             .appearance(false)
             .px_3()
             .py_3()
+            .when(!dock, |this| this.pl(left_padding))
             .into_any_element();
         // Images task (Juan 2026-12-23): when the text box holds valid
         // `[image: <file>]` markers, a row of thumbnails draws above the box,
         // inside the same wrapper; the markers stay in the text box. A body
         // without a marker never touches the disk and nothing changes.
-        let textarea_value = self.textarea.read(cx).value().to_string();
         let (_text, composer_images) = crate::images::split_images(&textarea_value);
         let images_row = if composer_images.is_empty() {
             None
@@ -540,6 +596,15 @@ impl ChatView {
         let text_box = div()
             .relative()
             .w_full()
+            // Window task (Juan 2026-12-23): the wrapper's bounds feed the
+            // centred cursor's left padding above — the box width of the
+            // last frame, like the other probes.
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("text-box".into(), bounds);
+                }
+            })
             .capture_action({
                 let weak = weak.clone();
                 move |_: &MoveDown, _window: &mut Window, cx: &mut App| {
@@ -648,7 +713,10 @@ impl ChatView {
             // draws over it — absolute, filling the box, centred both ways,
             // dim ink at 0.6, 15 px. No mouse listeners, so a click still
             // focuses the text box; the first character makes it go away.
-            .when(textarea_value.is_empty(), |this| {
+            // Window task (Juan 2026-12-23): only in the dock now — in the
+            // empty card the centred cursor sits where the hint was, and
+            // the controls row carries the Enter reminder instead.
+            .when(textarea_value.is_empty() && dock, |this| {
                 this.child(
                     div()
                         .absolute()
@@ -686,6 +754,22 @@ impl ChatView {
             .child(permission_control)
             .child(model_name)
             .child(div().flex_1())
+            // Window task (Juan 2026-12-23): in the empty card the centred
+            // hint is gone (the cursor sits there now); the row carries the
+            // Enter reminder just before the Send button — 13 px, dim ink
+            // at 0.6, one line, the first thing to shrink. The dock keeps
+            // no reminder.
+            .when(!dock, |this| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(13.))
+                        .text_color(theme::nn_dim_ink().alpha(0.6))
+                        .child("Enter sends · Shift+Enter newline"),
+                )
+            })
             .child(
                 send_button
                     .disabled(send_disabled)
