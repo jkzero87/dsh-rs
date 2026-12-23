@@ -47,6 +47,12 @@ impl ChatView {
                 etas.insert(id, eta);
             }
             for row in self.rows.iter() {
+                // Sessions task STEP 3: archived rows leave the list unless
+                // the "Archived (n)" toggle shows them, and the search
+                // field's filter hides the rest — label and folder at once.
+                if !self.row_visible(row) {
+                    continue;
+                }
                 let group = sidebar_group(local_day_number(row.updated, tz_offset), today);
                 if last_group != Some(group) {
                     rows.push(group_header(group));
@@ -149,8 +155,13 @@ impl ChatView {
                             if *hovered {
                                 v.row_hover = Some(id.clone());
                                 v.show_row_tooltip_after_delay(data, cx);
+                                // Sessions task STEP 3: the hover "⋯" button
+                                // reads `row_hover` — the repaint it needs
+                                // comes from here.
+                                cx.notify();
                             } else {
                                 v.row_hover_leave(&id, cx);
+                                cx.notify();
                             }
                         });
                     });
@@ -170,8 +181,21 @@ impl ChatView {
                             view.update(cx, |v, cx| v.open_session(&session_id, cx));
                         }
                     });
-                // Sidebar task step 2: the row's content by kind.
-                if row.running {
+                // Sidebar task step 2: the row's content by kind. Sessions
+                // task STEP 3: a renamed row's content is the rename text
+                // box instead — the label edits in place.
+                let renaming_row = self.renaming.as_deref() == Some(row.id.as_str());
+                if renaming_row {
+                    row_el = row_el.child(
+                        div()
+                            .w_full()
+                            .child(
+                                Input::new(&self.rename_input)
+                                    .appearance(false)
+                                    .w_full(),
+                            ),
+                    );
+                } else if row.running {
                     row_el = row_el.children(running_row_children(row, live.as_ref(), &clock));
                 } else if is_task {
                     row_el = row_el.children(task_row_children(row, &clock, &folder));
@@ -191,7 +215,192 @@ impl ChatView {
                             .bg(theme::nn_cyan()),
                     )
                 });
+                // Sessions task STEP 3: rename edits the label in place —
+                // Enter saves, Esc cancels, and an empty text brings back
+                // the automatic label (the engine's empty title removes the
+                // custom one). The keys are captured on the row wrapper,
+                // like the composer captures them for the "@" popup: while
+                // the row renames they act and stop; otherwise they pass.
+                let weak_rename_enter = weak.clone();
+                let weak_rename_escape = weak.clone();
+                row_el = row_el
+                    .capture_action(move |_: &InputEnter, window: &mut Window, cx: &mut App| {
+                        let Some(view) = weak_rename_enter.upgrade() else {
+                            return;
+                        };
+                        if view.read(cx).renaming.is_some() {
+                            view.update(cx, |view, cx| view.save_rename(window, cx));
+                            cx.stop_propagation();
+                        }
+                    })
+                    .capture_action(move |_: &InputEscape, window: &mut Window, cx: &mut App| {
+                        let Some(view) = weak_rename_escape.upgrade() else {
+                            return;
+                        };
+                        if view.read(cx).renaming.is_some() {
+                            view.update(cx, |view, cx| view.cancel_rename(window, cx));
+                            cx.stop_propagation();
+                        }
+                    });
+                // Sessions task STEP 3: the "⋯" button appears on hover and
+                // opens the row's menu — the same builder the right click
+                // uses. The wrapper stops the press from reaching the row:
+                // a ⋯ press must not open the session.
+                if !renaming_row && self.row_hover.as_deref() == Some(row.id.as_str()) {
+                    let weak_more = weak.clone();
+                    let more_id = row.id.clone();
+                    let more_archived = row.archived;
+                    let more_can_archive = !row.running && !row.waiting_approval;
+                    row_el = row_el.child(
+                        div()
+                            // The id makes the wrapper stateful, which is
+                            // what carries the fluent `on_click` in this
+                            // gpui; the stop keeps a ⋯ press from opening
+                            // the session underneath.
+                            .id(format!("row-more-wrap-{}", row.id))
+                            .absolute()
+                            .right(px(6.))
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                Button::new(format!("row-more-{}", row.id))
+                                    .label("⋯")
+                                    .text()
+                                    .text_color(theme::nn_dim_ink())
+                                    .dropdown_menu(move |menu, window, cx| {
+                                        ChatView::row_menu(
+                                            menu,
+                                            &weak_more,
+                                            &more_id,
+                                            more_archived,
+                                            more_can_archive,
+                                            window,
+                                            cx,
+                                        )
+                                    }),
+                            )
+                            // Observed like the row: the layout test
+                            // clicks the wrapper by id and checks the
+                            // press never opened the session.
+                            .test_support(),
+                    );
+                }
+                // Sessions task STEP 3: the right click opens the row's
+                // menu — the same builder the hover "⋯" button uses.
+                let weak_menu = weak.clone();
+                let menu_id = row.id.clone();
+                let menu_archived = row.archived;
+                let menu_can_archive = !row.running && !row.waiting_approval;
+                // context_menu wraps the row, so it shadows the binding
+                // instead of reassigning it. The row registers for UI
+                // observation (`.test_support()` — transparent in
+                // production, an observation node under test): the layout
+                // tests right click it by id.
+                let row_el = row_el
+                    .test_support()
+                    .context_menu(move |menu, window, cx| {
+                    ChatView::row_menu(
+                        menu,
+                        &weak_menu,
+                        &menu_id,
+                        menu_archived,
+                        menu_can_archive,
+                        window,
+                        cx,
+                    )
+                });
                 rows.push(row_el.into_any_element());
+            }
+            // Sessions task STEP 3: the "IN CONVERSATIONS" section — the
+            // `session/search` hits the live filter does not already show
+            // (they were found by their content alone), under the hud
+            // header, each with its snippet: muted text, the match in cyan.
+            let hits = self.conversation_hits();
+            if !hits.is_empty() {
+                rows.push(
+                    div()
+                        .id("in-conversations")
+                        .px_3()
+                        .pt_3()
+                        .pb_1()
+                        .child(theme::hud_label("IN CONVERSATIONS"))
+                        .test_support()
+                        .into_any_element(),
+                );
+                for hit in hits {
+                    let weak_hit = weak.clone();
+                    let hit_id = hit.session_id.clone();
+                    let hit_label = if hit.label.is_empty() {
+                        "untitled".to_string()
+                    } else {
+                        hit.label.clone()
+                    };
+                    let snippet = hit.snippet.clone();
+                    let query = self.session_filter.clone();
+                    let mut hit_el = div()
+                        .id(format!("in-conversation-{}", hit.session_id))
+                        .px_3()
+                        .py_1()
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak_hit.upgrade() {
+                                view.update(cx, |v, cx| v.open_session(&hit_id, cx));
+                            }
+                        });
+                    hit_el = hit_el.child(
+                        div()
+                            .text_size(px(13.))
+                            .child(row_muted(hit_label)),
+                    );
+                    hit_el = hit_el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .text_size(px(12.))
+                            .children(
+                                session_actions::snippet_spans(&snippet, &query)
+                                    .into_iter()
+                                    .map(|(text, is_match)| {
+                                        let color = if is_match {
+                                            theme::nn_cyan()
+                                        } else {
+                                            theme::nn_dim_ink()
+                                        };
+                                        div().text_color(color).child(text).into_any_element()
+                                    }),
+                            ),
+                    );
+                    rows.push(hit_el.test_support().into_any_element());
+                }
+            }
+            // Sessions task STEP 3: the "Archived (n)" toggle at the bottom
+            // of the list — muted; a click shows or hides the archived rows.
+            let archived_count = self.archived_count();
+            if archived_count > 0 {
+                let weak_toggle = weak.clone();
+                rows.push(
+                    div()
+                        .id("archived-toggle")
+                        .px_3()
+                        .py_1()
+                        .cursor_pointer()
+                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak_toggle.upgrade() {
+                                view.update(cx, |view, cx| view.toggle_show_archived(cx));
+                            }
+                        })
+                        .child(row_muted(format!("Archived ({archived_count})")))
+                        .test_support()
+                        .into_any_element(),
+                );
             }
             // Piece 10 step 5: the frosted sidebar of skin.css — the
             // pre-blurred wallpaper under a `#040E14C7` wash, and the neon
@@ -344,6 +553,14 @@ impl ChatView {
                                 }),
                         ),
                 )
+                // Sessions task STEP 3: the search field under "New
+                // session" — the text box's colours (sunken `#040C13`,
+                // 1 px `#1D5561` edge that turns cyan with focus, radius
+                // 8). Typing filters the rows by label and folder at once;
+                // from three characters, after a 300 ms pause, it also asks
+                // the engine (`session/search`). Esc clears the field;
+                // Ctrl+K focuses it.
+                .child(self.sidebar_search_field(weak.clone(), window, cx))
                 // The probed flex item wraps the scrollable: the probe then
                 // measures the sidebar's row region (the layout the test
                 // checks), not the scroll content inside it.
@@ -372,6 +589,77 @@ impl ChatView {
         });
 
         sidebar
+    }
+
+    /// Sessions task STEP 3: the sidebar's search field — the text box's
+    /// colours (the dock's sunken `#040C13`, the 1 px `#1D5561` edge that
+    /// turns cyan with focus, radius 8), the live row filter's input and
+    /// the home of the debounced `session/search` (session_actions.rs).
+    /// Esc clears the field; with an empty field the action goes on to the
+    /// window (its Esc stops the turn). Ctrl+K focuses it from anywhere in
+    /// the chat context (main.rs).
+    fn sidebar_search_field(
+        &self,
+        weak: WeakEntity<ChatView>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let focused = self
+            .session_search
+            .read(cx)
+            .presentation()
+            .focus_handle()
+            .is_focused(window);
+        let border = if focused {
+            theme::dock_textbox_focus()
+        } else {
+            theme::dock_textbox_border()
+        };
+        let weak_escape = weak.clone();
+        div()
+            .px_2()
+            .pb_2()
+            .child(
+                div()
+                    .id("session-search")
+                    .w_full()
+                    .bg(theme::dock_textbox_bg())
+                    .border_1()
+                    .border_color(border)
+                    .rounded(px(8.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .child(
+                        Input::new(&self.session_search)
+                            .appearance(false)
+                            .w_full(),
+                    )
+                    // Esc clears the field; an empty field passes the
+                    // action on (the window's Esc stops the turn).
+                    .capture_action(move |_: &InputEscape, window: &mut Window, cx: &mut App| {
+                        let Some(view) = weak_escape.upgrade() else {
+                            return;
+                        };
+                        if view.read(cx).session_filter.trim().is_empty() {
+                            return;
+                        }
+                        view.update(cx, |view, cx| {
+                            let input = view.session_search.clone();
+                            input.update(cx, |s, cx| {
+                                s.set_value("", &mut *window, cx);
+                            });
+                            // The field's Change listener does not fire for
+                            // a programmatic set, so the filter state is
+                            // synced here.
+                            view.on_session_search_changed(window, cx);
+                        });
+                        cx.stop_propagation();
+                    })
+                    // Observed so the layout test can check the field's
+                    // bounds inside the window.
+                    .test_support(),
+            )
+            .into_any_element()
     }
 
 }

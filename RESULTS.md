@@ -3914,3 +3914,38 @@ Tests: cargo test --release -p dsh-agent 308 passed / 0 failed (14 ignored); app
 suite 283 passed / 0 failed. cargo clippy --all-targets: app workspace 0
 warnings; root workspace only pre-existing warnings in untouched files. Both
 release builds succeed.
+
+## Sessions: search, rename, archive and export (2026-12-22)
+
+Sessions task. STEP 1: the "@" list's folder rows show their name with a
+trailing "/" and the parent folder on the right, the empty screen's Send gets
+the dock's 10 px side padding, and real-keystroke tests pin Down/Enter,
+Esc-then-Esc, Tab and "/he". STEP 2 (engine): the session log stays append-only
+and gains a `meta.json` beside it (title, archived) written through a temporary
+file and renamed; `session/update` sets or removes the title and the archived
+flag while the session runs; `session/list` adds `archived` and `customTitle`
+(the label is the custom title when there is one), reading `meta.json` fresh and
+never from the mtime+size summary cache; `session/search` runs on its own thread
+over user messages and assistant text only (≥3 chars, case-insensitive, ≤30
+sessions newest first, one ≤120-char snippet, probing the raw line before
+parsing so JSON-escaped words are not missed); `session/export` writes Markdown
+and never overwrites. STEP 3 (window): a search field under "New session"
+filters rows by label and folder and from 3 chars calls session/search —
+content-only hits show under an "IN CONVERSATIONS" header with the match in
+cyan, a late answer for an older query is dropped, Esc clears and Ctrl+K
+focuses; a right click and a hover "⋯" button open the kit's popup menu (Rename,
+Archive/Unarchive, Export); rename edits the label in place; archived sessions
+leave the list behind an "Archived (n)" toggle and a running or waiting
+session's Archive entry is disabled; export writes to the download folder and
+shows the path; /rename and /export join the "/" list.
+
+Testing note: search, rename, archive and export have engine tests
+(crates/dsh-agent/tests/serve.rs) but NO click tests in the window for rename,
+archive and export — Juan checks those by hand. The window tests cover the
+search field, the menu opening from the right click and the "⋯" button, the "IN
+CONVERSATIONS" section and the late-answer drop.
+
+Tests: cargo test --release -p dsh-agent: the full suite passed; app suite 295
+passed / 0 failed. cargo clippy --all-targets: app workspace 0 warnings; root
+workspace only pre-existing warnings in untouched files. Both release builds
+succeed.

@@ -46,6 +46,31 @@ impl ChatView {
                 self.run_help_command(&session_id, window, cx);
                 return;
             }
+            // Sessions task STEP 3: the session on screen's own commands.
+            // `/rename` alone opens the row's label as the rename field;
+            // `/rename <name>` sends the title right away. `/export` writes
+            // the session's Markdown to the download folder. Both work while
+            // a turn runs and never enter the queue.
+            SendKind::Rename(name) => {
+                self.clear_composer(window, cx);
+                if name.trim().is_empty() {
+                    self.begin_rename(&session_id, window, cx);
+                } else {
+                    self.apply_session_title(&session_id, name.trim());
+                }
+                return;
+            }
+            SendKind::Export => {
+                self.clear_composer(window, cx);
+                let label = self
+                    .rows
+                    .iter()
+                    .find(|row| row.id == session_id)
+                    .map(|row| row.label.clone())
+                    .unwrap_or_default();
+                self.export_row(&session_id, &label, cx);
+                return;
+            }
             SendKind::Message => {}
         }
         // The 2026-12-21 audit: a task naming another repo folder is not
@@ -603,6 +628,18 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.stop(window, cx);
+    }
+
+    /// Sessions task STEP 3: Ctrl+K — focus the sidebar's search field so a
+    /// query can be typed from anywhere in the window.
+    pub(crate) fn on_focus_session_search(
+        &mut self,
+        _action: &FocusSessionSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_search.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
     }
 
     /// Answer the approval card at `index` (piece 10 step 3). "Allow once"

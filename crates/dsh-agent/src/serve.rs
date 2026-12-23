@@ -87,11 +87,31 @@
 //!   and lists the session root's sessions, optionally filtered by that
 //!   exact directory, newest first: id, title (the first line of the first
 //!   user-typed message, cut at 80 characters), cwd, createdAt, updatedAt
-//!   (the log's mtime). Unreadable logs and logs without a user-typed
-//!   message are skipped, never fatal. `session/events` takes a `sessionId`
-//!   and returns the session's log events as JSON, header excluded; an
-//!   unparseable line is skipped, so a killed log's half-written tail never
-//!   fails it. Neither needs `initialize`: they only read the session root.
+//!   (the log's mtime). Every item also carries `archived` and `customTitle`
+//!   from the session's `meta.json` (the sessions task), and `label` is the
+//!   custom title when the session carries one. Unreadable logs and logs
+//!   without a user-typed message are skipped, never fatal. `session/events`
+//!   takes a `sessionId` and returns the session's log events as JSON,
+//!   header excluded; an unparseable line is skipped, so a killed log's
+//!   half-written tail never fails it. Neither needs `initialize`: they only
+//!   read the session root.
+//! - `session/update` (the sessions task): `{sessionId, title?, archived?}`
+//!   writes the session's `meta.json` — a small file beside the log, written
+//!   to a temporary file and renamed, never the log itself, so the log stays
+//!   append-only and a resume is byte-identical. `title` is trimmed, must be
+//!   one line of at most 120 characters, and an empty one removes the custom
+//!   title; `archived` sets the archive flag. It works while the session
+//!   runs: the meta is independent of the log.
+//! - `session/search` (the sessions task): `{query, limit?}` searches user
+//!   messages and assistant text only — no reasoning, no tool output, no
+//!   producer text — case-insensitively, at least 3 characters, newest first,
+//!   up to 30 sessions, each with one snippet of at most 120 characters
+//!   around the first match. It runs on its own thread, like `files/list`.
+//! - `session/export` (the sessions task): `{sessionId, path}` writes the
+//!   session as Markdown — title, folder, dates, then user messages and
+//!   assistant text in order and each tool call as one line; no reasoning
+//!   and no tool output. It never overwrites: a taken name gains `-2`, `-3`,
+//!   ... and the final path comes back.
 //!
 //! Everything else — `session/query`, `session/working-directory/set`,
 //! `shutdown`, image content blocks, subagents — answers a JSON-RPC error
@@ -731,6 +751,13 @@ fn handle_request(
         // the request is answered once, when the compact finishes.
         "session/compact" => handle_compact(id, params, output, shared, prompt_tx),
         "session/list" => handle_list(id, params, output, sessions_root),
+        // The sessions task: the three session tools. `session/update` and
+        // `session/export` read and write beside the log (meta.json, a
+        // Markdown file) — the reader answers them directly; `session/search`
+        // scans every log, so it runs on its own thread, like `files/list`.
+        "session/update" => handle_update(id, params, output, sessions_root),
+        "session/search" => handle_search(id, params, output, sessions_root),
+        "session/export" => handle_export(id, params, output, sessions_root),
         "session/events" => handle_events(id, params, output, sessions_root),
         // The `@` file mentions (STEP 3): the workspace file index. Answered
         // on its own thread so the reader never blocks on the walk or the
@@ -1529,6 +1556,10 @@ fn handle_list(
                 "createdAt": entry.created_at,
                 "updatedAt": entry.updated_at,
                 "label": entry.label,
+                // The sessions task: the meta.json beside the log rides
+                // every item, read fresh (never from the summary cache).
+                "archived": entry.archived,
+                "customTitle": entry.custom_title,
                 "lastEnd": entry.last_end,
                 "workedMs": entry.worked_ms,
                 "turns": entry.turns,
@@ -1552,6 +1583,366 @@ fn handle_list(
         id,
         json!({"items": items, "taskMinutes": list.task_minutes}),
     ));
+}
+
+// ---- Sessions task: session/update, session/search, session/export ----
+//
+// The three session tools. `session/update` writes the small `meta.json`
+// beside a session log — never the log itself, so the log stays append-only
+// and a resume of the session is byte-identical. `session/search` scans the
+// logs and runs on its own thread, like `files/list`. `session/export` reads
+// one log and writes a Markdown file, never overwriting.
+
+/// The custom title cap of `session/update`: at most this many characters.
+const UPDATE_TITLE_MAX_CHARS: usize = 120;
+
+/// `session/search` (the sessions task): the query must carry at least this
+/// many characters, and the answer carries at most this many sessions.
+const SEARCH_MIN_QUERY_CHARS: usize = 3;
+const SEARCH_MAX_LIMIT: usize = 30;
+
+/// `session/update {sessionId, title?, archived?}` (the sessions task):
+/// writes the session's `meta.json`, the small file beside the log. The log
+/// is never touched, so it stays append-only. `title` is trimmed, must be
+/// one line of at most [`UPDATE_TITLE_MAX_CHARS`] characters, and an empty
+/// one removes the custom title; `archived` sets the archive flag. It works
+/// while the session runs: the meta is independent of the log.
+fn handle_update(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    sessions_root: &Option<PathBuf>,
+) {
+    let Some(object) = params.as_ref().and_then(Value::as_object) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/update: params must be an object".to_string(),
+        ));
+        return;
+    };
+    if let Some(key) = object.keys().find(|key| {
+        key.as_str() != "sessionId" && key.as_str() != "title" && key.as_str() != "archived"
+    }) {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            format!(
+                "session/update: unknown parameter {key:?}; expected sessionId, title or archived"
+            ),
+        ));
+        return;
+    }
+    let Some(Value::String(session_id)) = object.get("sessionId") else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/update: sessionId must be a string".to_string(),
+        ));
+        return;
+    };
+    if session_id.is_empty() {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/update: sessionId must not be empty".to_string(),
+        ));
+        return;
+    }
+    // The nested option: the outer one says the `title` field is present at
+    // all, the inner one says what to set (`None` of the inner removes the
+    // custom title, an empty one after trimming being the task's rule).
+    let title: Option<Option<String>> = match object.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.contains('\n') {
+                output.send(&error_frame(
+                    id,
+                    INTERNAL_ERROR,
+                    "session/update: title must be one line".to_string(),
+                ));
+                return;
+            }
+            if trimmed.chars().count() > UPDATE_TITLE_MAX_CHARS {
+                output.send(&error_frame(
+                    id,
+                    INTERNAL_ERROR,
+                    format!(
+                        "session/update: title must be at most {UPDATE_TITLE_MAX_CHARS} characters"
+                    ),
+                ));
+                return;
+            }
+            Some(if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            })
+        }
+        Some(_) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/update: title must be a string".to_string(),
+            ));
+            return;
+        }
+    };
+    let archived = match object.get("archived") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/update: archived must be a boolean".to_string(),
+            ));
+            return;
+        }
+    };
+    if title.is_none() && archived.is_none() {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/update: nothing to update; expected title or archived".to_string(),
+        ));
+        return;
+    }
+    let root = match resolve_root(sessions_root.as_deref()) {
+        Ok(root) => root,
+        Err(e) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                format!("session/update: {e}"),
+            ));
+            return;
+        }
+    };
+    let log = match session_store::find_session_log(&root, session_id) {
+        Ok(log) => log,
+        Err(e) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                format!("session/update: {e}"),
+            ));
+            return;
+        }
+    };
+    let mut meta = session_store::read_meta(&log);
+    if let Some(title) = title {
+        meta.title = title;
+    }
+    if let Some(archived) = archived {
+        meta.archived = archived;
+    }
+    if let Err(e) = session_store::write_meta(&log, &meta) {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            format!("session/update: {e}"),
+        ));
+        return;
+    }
+    output.send(&response_frame(id, json!({})));
+}
+
+/// `session/search {query, limit?}` (the sessions task): answers the
+/// sessions whose user messages or assistant text carry `query`
+/// (case-insensitive, at least [`SEARCH_MIN_QUERY_CHARS`] characters),
+/// newest first, up to [`SEARCH_MAX_LIMIT`] of them, each with one snippet
+/// of at most 120 characters around the first match. The scan runs on its
+/// own thread — like `files/list` — so the reader never blocks. No
+/// `initialize` needed: it only reads the session root.
+fn handle_search(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    sessions_root: &Option<PathBuf>,
+) {
+    let Some(object) = params.as_ref().and_then(Value::as_object) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/search: params must be an object".to_string(),
+        ));
+        return;
+    };
+    if let Some(key) = object
+        .keys()
+        .find(|key| key.as_str() != "query" && key.as_str() != "limit")
+    {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            format!(
+                "session/search: unknown parameter {key:?}; expected query or limit"
+            ),
+        ));
+        return;
+    }
+    let query = match object.get("query") {
+        Some(Value::String(value)) => value.trim().to_string(),
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/search: query must be a string".to_string(),
+            ));
+            return;
+        }
+    };
+    if query.chars().count() < SEARCH_MIN_QUERY_CHARS {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            format!(
+                "session/search: query must be at least {SEARCH_MIN_QUERY_CHARS} characters"
+            ),
+        ));
+        return;
+    }
+    let limit = match object.get("limit") {
+        None | Some(Value::Null) => SEARCH_MAX_LIMIT,
+        Some(Value::Number(value)) => match value.as_u64() {
+            Some(value) if value >= 1 => (value as usize).min(SEARCH_MAX_LIMIT),
+            _ => {
+                output.send(&error_frame(
+                    id,
+                    INTERNAL_ERROR,
+                    "session/search: limit must be a positive integer".to_string(),
+                ));
+                return;
+            }
+        },
+        Some(_) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/search: limit must be a number".to_string(),
+            ));
+            return;
+        }
+    };
+    let root = match resolve_root(sessions_root.as_deref()) {
+        Ok(root) => root,
+        Err(e) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                format!("session/search: {e}"),
+            ));
+            return;
+        }
+    };
+    let output = Arc::clone(output);
+    thread::spawn(move || {
+        let hits = session_store::search_sessions(&root, &query, limit);
+        let items: Vec<Value> = hits
+            .into_iter()
+            .map(|hit| {
+                json!({
+                    "sessionId": hit.session_id,
+                    "label": hit.label,
+                    "cwd": hit.cwd,
+                    "updatedAt": hit.updated_at,
+                    "snippet": hit.snippet,
+                })
+            })
+            .collect();
+        output.send(&response_frame(id, json!({"items": items})));
+    });
+}
+
+/// `session/export {sessionId, path}` (the sessions task): writes the
+/// session as Markdown — title, folder, dates, then user messages and
+/// assistant text in order and each tool call as one line; no reasoning and
+/// no tool output. It never overwrites: a taken name gains `-2`, `-3`, ...
+/// before its extension, and the final path comes back. No `initialize`
+/// needed: it only reads the session root.
+fn handle_export(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    sessions_root: &Option<PathBuf>,
+) {
+    let Some(object) = params.as_ref().and_then(Value::as_object) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/export: params must be an object".to_string(),
+        ));
+        return;
+    };
+    if let Some(key) = object
+        .keys()
+        .find(|key| key.as_str() != "sessionId" && key.as_str() != "path")
+    {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            format!(
+                "session/export: unknown parameter {key:?}; expected sessionId and path"
+            ),
+        ));
+        return;
+    }
+    let Some(Value::String(session_id)) = object.get("sessionId") else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/export: sessionId must be a string".to_string(),
+        ));
+        return;
+    };
+    if session_id.is_empty() {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/export: sessionId must not be empty".to_string(),
+        ));
+        return;
+    }
+    let Some(Value::String(path)) = object.get("path") else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/export: path must be a string".to_string(),
+        ));
+        return;
+    };
+    if path.is_empty() {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/export: path must not be empty".to_string(),
+        ));
+        return;
+    }
+    let root = match resolve_root(sessions_root.as_deref()) {
+        Ok(root) => root,
+        Err(e) => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                format!("session/export: {e}"),
+            ));
+            return;
+        }
+    };
+    match session_store::export_session(&root, session_id, Path::new(path)) {
+        Ok(final_path) => output.send(&response_frame(
+            id,
+            json!({"path": final_path.display().to_string()}),
+        )),
+        Err(e) => output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            format!("session/export: {e}"),
+        )),
+    }
 }
 
 // ---- STEP 3: the `@` file mentions — the `files/list` workspace index ----

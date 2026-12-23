@@ -23,10 +23,12 @@ use gpui_kit::assets::Assets;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{
-    Escape as InputEscape, IndentInline, InputEvent, MoveDown, MoveUp,
-    Textarea, TextareaState,
+    Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
+    MoveDown, MoveUp, Textarea, TextareaState,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{
+    ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem,
+};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::Sizable as _;
@@ -53,6 +55,7 @@ mod transcript;
 mod composer;
 mod eta;
 mod sidebar;
+mod session_actions;
 mod strip;
 // Dock-polish task STEP 3: the row tooltip's card and data.
 use sidebar::{RowTooltip, row_tooltip_card};
@@ -68,14 +71,14 @@ use state::{
 };
 use cli::{parse_args, resolve_server, send_test_notification};
 use clock::{
-    clock_label, elapsed_label, idle_worked_label, local_day_number, local_utc_offset_secs,
-    worked_label,
+    civil_from_days, clock_label, elapsed_label, idle_worked_label, local_day_number,
+    local_utc_offset_secs, worked_label,
 };
 use commands::{classify_send, repo_warning, SendKind};
 use widths::{WidthDrag, WidthHandle};
 use transcript::{first_line_preview, row_gap, RowMark};
 
-actions!(chat, [Stop]);
+actions!(chat, [Stop, FocusSessionSearch]);
 
 /// Context for app-level key bindings (Escape -> Stop when the input is not
 /// focused; the input's own "Input" context handles Escape while focused and
@@ -296,6 +299,10 @@ struct SessionRow {
     files_changed: Option<u64>,
     added: Option<u64>,
     removed: Option<u64>,
+    /// Sessions task STEP 3: `true` when the engine's meta.json archives
+    /// the session. Archived rows leave the sidebar list; the bottom
+    /// "Archived (n)" toggle brings them back.
+    archived: bool,
 }
 
 /// What a pending request id is waiting for, so responses and errors route
@@ -324,6 +331,19 @@ enum PendingRequest {
     /// shows, so an answer for an older query is dropped instead of replacing
     /// the newer rows.
     FileList { query: String },
+    /// Sessions task STEP 3: a `session/search` from the sidebar's search
+    /// field. `query` and `generation` mark the ask — an answer for an older
+    /// query (or an older generation) is dropped instead of replacing the
+    /// newer hits.
+    SessionSearch { query: String, generation: u64 },
+    /// Sessions task STEP 3: a `session/update` (rename or archive) from a
+    /// row's menu or the `/rename` command. The response only says OK; the
+    /// fresh list arrives with the next `session/list`.
+    SessionUpdate { session: String },
+    /// Sessions task STEP 3: a `session/export` from a row's menu or the
+    /// `/export` command. The answer carries the final path as a muted
+    /// notice in the session's transcript.
+    SessionExport { session: String },
 }
 
 /// Dock-polish task STEP 2: at most this many list requests per turn when
@@ -380,6 +400,30 @@ struct ChatView {
     /// The `@`/`/` popup floating above the composer's text box (mentions and
     /// commands share it). `None` kind means closed.
     popup: popup::PopupState,
+    /// Sessions task STEP 3: the sidebar's search field under "New session".
+    /// Its text is the live filter (rows match on label and folder) and, from
+    /// three characters on, the query of a debounced `session/search`.
+    session_search: Entity<InputState>,
+    /// The filter text the rows are matched against, synced from
+    /// `session_search` on every change.
+    session_filter: String,
+    /// Bumped on every search-field change; an answer whose generation is no
+    /// longer current is dropped (the search twin of the file popup's query
+    /// guard).
+    search_generation: u64,
+    /// The last `session/search` answer: hits for the current query. Rows
+    /// already shown by the live filter are skipped when the
+    /// "IN CONVERSATIONS" section draws, so only sessions found by their
+    /// content appear there.
+    search_hits: Vec<session_actions::SearchHit>,
+    /// Sessions task STEP 3: the row being renamed in place. Its label
+    /// becomes the `rename_input` text box; Enter saves, Esc cancels.
+    renaming: Option<String>,
+    /// The rename text box, created with the view and reused by every row.
+    rename_input: Entity<InputState>,
+    /// Sessions task STEP 3: the "Archived (n)" toggle. `false` keeps
+    /// archived rows out of the list.
+    show_archived: bool,
     initialized: bool,
     init_id: i64,
     /// This view's window. The event pump asks the window for attention
@@ -435,6 +479,16 @@ impl ChatView {
         bounds_probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     ) -> Self {
         let init_id = client.as_ref().map_or(0, Client::init_id);
+        // Window key bindings: escape stops the turn on screen, Ctrl+K focuses
+        // the sidebar's search field from anywhere. Bound here (not in `main`)
+        // so the layout tests exercise the same bindings the running window
+        // uses; `Context` derefs to `App`, so this registers app-wide.
+        cx.bind_keys([
+            KeyBinding::new("escape", Stop, Some(CHAT_CONTEXT)),
+            // Sessions task STEP 3: Ctrl+K focuses the sidebar's search
+            // field from anywhere in the window.
+            KeyBinding::new("ctrl-k", FocusSessionSearch, Some(CHAT_CONTEXT)),
+        ]);
         // Sidebar task step 3: the saved layout (reading column and sidebar
         // widths) loads here; a missing or corrupt file leaves the defaults.
         let layout = layout::load();
@@ -448,6 +502,14 @@ impl ChatView {
                 // with the text up to 8, then scrolls inside.
                 .auto_grow(1, 8)
         });
+        // Sessions task STEP 3: the sidebar's search field and the in-place
+        // rename text box. Both are kit inputs; the search field's changes
+        // drive the live row filter and the debounced `session/search` (the
+        // subscription below).
+        let session_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search sessions…  (Ctrl+K)")
+        });
+        let rename_input = cx.new(|cx| InputState::new(window, cx));
 
         // The first session: created here, empty, no resume (piece 10 step
         // 4b). Its id has the UUID form the server adopts as the log id.
@@ -483,6 +545,16 @@ impl ChatView {
             scroller,
             textarea: textarea.clone(),
             popup: popup::PopupState::new(),
+            // Sessions task STEP 3: the sidebar's search field and the
+            // in-place rename text box start empty; no filter, no hits, no
+            // row being renamed, archived rows hidden.
+            session_search: session_search.clone(),
+            session_filter: String::new(),
+            search_generation: 0,
+            search_hits: Vec::new(),
+            renaming: None,
+            rename_input,
+            show_archived: false,
             initialized: false,
             init_id,
             window_handle: window.window_handle(),
@@ -536,6 +608,19 @@ impl ChatView {
                 // the view.
                 InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
+            }
+        })
+        .detach();
+
+        // Sessions task STEP 3: every edit of the sidebar's search field
+        // syncs the live row filter and (re)arms the debounced
+        // `session/search`. `set_value` does not emit Change, so the
+        // programmatic paths call the handler themselves.
+        cx.subscribe_in(&session_search, window, {
+            move |this: &mut ChatView, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.on_session_search_changed(window, cx);
+                }
             }
         })
         .detach();
@@ -1803,6 +1888,9 @@ impl Render for ChatView {
             .key_context(CHAT_CONTEXT)
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::on_input_escape))
+            // Sessions task STEP 3: Ctrl+K focuses the sidebar's search
+            // field.
+            .on_action(cx.listener(Self::on_focus_session_search))
             // Sidebar task step 3: the width drags live here. The root is
             // full window, so its listeners see every mouse move and up no
             // matter what sits under the pointer — a drag does not depend
@@ -1975,7 +2063,9 @@ fn main() {
             // Piece 10 step 5: the Neon Nocturno palette over the kit's
             // dark theme (tokens, buttons, scrollbars, title bar).
             theme::apply_neon_nocturno(cx, fonts_registered);
-            cx.bind_keys([KeyBinding::new("escape", Stop, Some(CHAT_CONTEXT))]);
+            // The window key bindings (escape stops the turn, Ctrl+K focuses
+            // the sidebar search) are bound in `ChatView::new`, so the layout
+            // tests exercise the same bindings the running window uses.
             // The kit TitleBar draws min/max/close itself; client-side
             // decorations are what make those controls appear on Linux
             // (Juan 2026-12-18). The window title is the folder name.

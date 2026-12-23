@@ -8579,3 +8579,1166 @@ fn files_list_rejects_bad_params() {
     let _ = fs::remove_dir_all(&sessions);
 }
 
+
+// ---------------------------------------------------------------------------
+// Sessions task STEP 2: session/update, the session/list meta fields,
+// session/search and session/export
+// ---------------------------------------------------------------------------
+
+/// One `user/message` event line. `kind` None writes no `source` at all
+/// (counts as user, the module's rule).
+fn user_msg_line(seq: u64, time: u64, text: &str, kind: Option<&str>) -> Value {
+    let mut data = json!({
+        "role": "user",
+        "content": [{"type": "text", "text": text}],
+        "id": format!("msg-{seq}"),
+    });
+    if let Some(kind) = kind {
+        data["source"] = json!({"kind": kind});
+    }
+    json!({"type": "user/message", "seq": seq, "time": time, "data": data})
+}
+
+/// One `tool/call` event line.
+fn tool_call_line(
+    seq: u64,
+    time: u64,
+    turn: u64,
+    step: u64,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+) -> Value {
+    json!({
+        "type": "tool/call", "seq": seq, "time": time,
+        "data": {
+            "turn": turn, "step": step, "callId": call_id,
+            "name": name, "arguments": arguments,
+        },
+    })
+}
+
+/// One raw `user/message` line whose text carries placeholders: after
+/// serialization each `(placeholder, escaped)` pair is replaced in the line,
+/// so a hand-crafted log can carry the escaped forms (`\u00f1`, `\"`) a JSON
+/// writer escapes text into — forms serde would never write from a Value.
+fn raw_user_line(seq: u64, text: &str, escapes: &[(&str, &str)]) -> String {
+    let data = json!({
+        "role": "user",
+        "content": [{"type": "text", "text": text}],
+        "source": {"kind": "user"},
+        "id": format!("msg-{seq}"),
+    });
+    let line = json!({"type": "user/message", "seq": seq, "time": 1, "data": data});
+    let mut out = serde_json::to_string(&line).expect("the line serializes");
+    for (placeholder, escaped) in escapes {
+        out = out.replace(placeholder, escaped);
+    }
+    out
+}
+
+/// Writes one raw log — the header line first, then the given lines, each
+/// with its newline — under `root/proj-key/<id>/session.v4.jsonl`, and
+/// returns the log's path.
+fn write_raw_log(root: &Path, id: &str, lines: &[String]) -> PathBuf {
+    let dir = root.join("proj-key").join(format!("session-{id}"));
+    fs::create_dir_all(&dir).expect("the session directory");
+    let header =
+        serde_json::to_string(&header_line(id, 1, Path::new("/tmp"))).expect("the header serializes");
+    let mut text = header;
+    text.push('\n');
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    let path = dir.join("session.v4.jsonl");
+    fs::write(&path, text).expect("the log writes");
+    path
+}
+
+/// Sets one log's mtime, so the search order (newest first) is the test's.
+fn set_mtime(path: &Path, secs: u64) {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("the log opens");
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+        .expect("the mtime sets");
+}
+
+/// The frame with `id`, asserting it carries an error, and its message.
+fn error_reply(server: &Server, id: i64) -> String {
+    loop {
+        let frame = server.recv();
+        if frame.get("id") == Some(&json!(id)) {
+            let message = frame["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert!(!message.is_empty(), "the error frame: {frame}");
+            return message;
+        }
+    }
+}
+
+/// `session/list` over the wire: the items, in the server's order.
+fn wire_list(server: &Server, id: i64) -> Vec<Value> {
+    server.send(json!({"jsonrpc": "2.0", "id": id, "method": "session/list"}));
+    let frame = drain_until_response(server, id);
+    frame["result"]["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn session_update_sets_a_title_the_list_uses_and_an_empty_one_removes_it() {
+    let dir = workspace("serve-update-title");
+    let root = dir.join("sessions");
+    let mut server = spawn_server(vec![text_turn("hi there")], root.clone());
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 1, "s1", "hello world");
+    wait(&server, 2, "s1");
+    collect_until_idle(&server, "s1");
+
+    let id = only_session_id(&root);
+    let log = find_session_log(&root);
+    let bytes_before = fs::read(&log).expect("the log reads");
+
+    // The automatic label rides the first list.
+    let items = wire_list(&server, 3);
+    let auto_label = items
+        .iter()
+        .find(|item| item["sessionId"] == json!(id))
+        .expect("the session in the list")["label"]
+        .as_str()
+        .expect("the label")
+        .to_string();
+    assert!(
+        !auto_label.is_empty(),
+        "the session carries an automatic label: {auto_label:?}"
+    );
+
+    // The rename: a padded title lands trimmed in meta.json beside the log.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 10, "method": "session/update",
+        "params": {"sessionId": id, "title": "  Renamed session  "},
+    }));
+    let frame = drain_until_response(&server, 10);
+    assert_eq!(frame["result"], json!({}), "the update answers: {frame}");
+
+    let meta = dsh_agent::session_store::read_meta(&log);
+    assert_eq!(
+        meta.title.as_deref(),
+        Some("Renamed session"),
+        "the title lands trimmed"
+    );
+    assert!(!meta.archived, "the archive flag is untouched");
+
+    // The meta file itself: beside the log, valid JSON, no temporary left.
+    let meta_path = log.parent().expect("the log has a folder").join("meta.json");
+    let meta_value: Value =
+        serde_json::from_slice(&fs::read(&meta_path).expect("the meta reads"))
+            .expect("the meta parses");
+    assert_eq!(meta_value["title"], json!("Renamed session"));
+    assert_eq!(meta_value["archived"], json!(false));
+    let temps: Vec<String> = fs::read_dir(log.parent().expect("the folder"))
+        .expect("the folder reads")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(temps.is_empty(), "no temporary file is left: {temps:?}");
+
+    // The log stays untouched: append-only, never rewritten.
+    assert_eq!(
+        fs::read(&log).expect("the log reads"),
+        bytes_before,
+        "the rename never touches the log"
+    );
+
+    // The list uses the custom title.
+    let items = wire_list(&server, 11);
+    let item = items
+        .iter()
+        .find(|item| item["sessionId"] == json!(id))
+        .expect("the session in the list");
+    assert_eq!(item["customTitle"], json!("Renamed session"));
+    assert_eq!(item["label"], json!("Renamed session"));
+    assert_eq!(item["archived"], json!(false));
+
+    // An empty title removes it: the automatic label comes back.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 12, "method": "session/update",
+        "params": {"sessionId": id, "title": ""},
+    }));
+    drain_until_response(&server, 12);
+    let meta = dsh_agent::session_store::read_meta(&log);
+    assert_eq!(meta.title, None, "the empty title removes the custom one");
+    let items = wire_list(&server, 13);
+    let item = items
+        .iter()
+        .find(|item| item["sessionId"] == json!(id))
+        .expect("the session in the list");
+    assert_eq!(
+        item["customTitle"],
+        Value::Null,
+        "the custom title is gone from the list"
+    );
+    assert_eq!(
+        item["label"],
+        json!(auto_label),
+        "the automatic label comes back"
+    );
+
+    // The archive flag.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 14, "method": "session/update",
+        "params": {"sessionId": id, "archived": true},
+    }));
+    drain_until_response(&server, 14);
+    assert!(
+        dsh_agent::session_store::read_meta(&log).archived,
+        "the archive flag lands"
+    );
+    let items = wire_list(&server, 15);
+    let item = items
+        .iter()
+        .find(|item| item["sessionId"] == json!(id))
+        .expect("the session in the list");
+    assert_eq!(item["archived"], json!(true));
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn session_update_rejects_bad_params_and_unknown_sessions() {
+    let dir = workspace("serve-update-bad");
+    let root = dir.join("sessions");
+    let mut server = spawn_server(vec![text_turn("hi there")], root.clone());
+    initialize(&mut server, &dir, false);
+    prompt(&server, 1, "s1", "hello world");
+    wait(&server, 2, "s1");
+    collect_until_idle(&server, "s1");
+    let id = only_session_id(&root);
+    let log = find_session_log(&root);
+
+    // No params at all.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 10, "method": "session/update",
+    }));
+    assert!(
+        error_reply(&server, 10).contains("params must be an object"),
+        "the missing params"
+    );
+
+    // An unknown session.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 11, "method": "session/update",
+        "params": {"sessionId": "nope", "title": "x"},
+    }));
+    let message = error_reply(&server, 11);
+    assert!(message.contains("no session log for nope"), "{message}");
+
+    // A missing or empty sessionId.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 12, "method": "session/update",
+        "params": {"title": "x"},
+    }));
+    assert!(
+        error_reply(&server, 12).contains("sessionId must be a string"),
+        "the missing sessionId"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 13, "method": "session/update",
+        "params": {"sessionId": "", "title": "x"},
+    }));
+    assert!(
+        error_reply(&server, 13).contains("sessionId must not be empty"),
+        "the empty sessionId"
+    );
+
+    // A title of the wrong type, more than one line, or too long.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 14, "method": "session/update",
+        "params": {"sessionId": id, "title": 5},
+    }));
+    assert!(
+        error_reply(&server, 14).contains("title must be a string"),
+        "the numeric title"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 15, "method": "session/update",
+        "params": {"sessionId": id, "title": "a\nb"},
+    }));
+    assert!(
+        error_reply(&server, 15).contains("title must be one line"),
+        "the multi-line title"
+    );
+    let long = "x".repeat(121);
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 16, "method": "session/update",
+        "params": {"sessionId": id, "title": long},
+    }));
+    assert!(
+        error_reply(&server, 16).contains("at most 120 characters"),
+        "the long title"
+    );
+
+    // An archive flag of the wrong type, an unknown key, nothing to update.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 17, "method": "session/update",
+        "params": {"sessionId": id, "archived": "yes"},
+    }));
+    assert!(
+        error_reply(&server, 17).contains("archived must be a boolean"),
+        "the string archive flag"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 18, "method": "session/update",
+        "params": {"sessionId": id, "archived": true, "bogus": 1},
+    }));
+    assert!(
+        error_reply(&server, 18).contains("unknown parameter"),
+        "the unknown key"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 19, "method": "session/update",
+        "params": {"sessionId": id},
+    }));
+    assert!(
+        error_reply(&server, 19).contains("nothing to update"),
+        "neither field"
+    );
+
+    // None of the errors wrote a meta file.
+    let meta_path = log.parent().expect("the folder").join("meta.json");
+    assert!(!meta_path.exists(), "no error wrote the meta");
+
+    // A broken meta file is rewritten cleanly: the update still works.
+    fs::write(&meta_path, "not json{").expect("the broken meta writes");
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 20, "method": "session/update",
+        "params": {"sessionId": id, "archived": true},
+    }));
+    drain_until_response(&server, 20);
+    let meta = dsh_agent::session_store::read_meta(&log);
+    assert!(
+        meta.archived,
+        "the archive flag lands over the broken meta"
+    );
+    assert_eq!(meta.title, None, "the broken title is gone");
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn session_update_works_while_the_session_runs() {
+    let dir = workspace("serve-update-running");
+    let root = dir.join("sessions");
+    let (gate, entry_rx, go_tx) = make_gate(&[1]);
+    let (mut server, _requests) = spawn_gated_server(gate, vec![text_turn("done")], root.clone());
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 1, "s1", "tell me about the zebra");
+    // The model call is in flight and blocked: the session runs.
+    recv_entry(&entry_rx);
+    let id = only_session_id(&root);
+
+    // The rename lands while the turn runs.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/update",
+        "params": {"sessionId": id, "title": "Running rename"},
+    }));
+    drain_until_response(&server, 2);
+
+    // The list and the search answer while the turn runs.
+    let items = wire_list(&server, 3);
+    let item = items.first().expect("the session in the list");
+    assert_eq!(item["customTitle"], json!("Running rename"));
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "session/search",
+        "params": {"query": "zebra"},
+    }));
+    let frame = drain_until_response(&server, 4);
+    let hits = frame["result"]["items"]
+        .as_array()
+        .expect("the hits array");
+    assert_eq!(
+        hits.len(),
+        1,
+        "the running session carries the prompt: {hits:?}"
+    );
+
+    // Release the model call and let the turn end.
+    go_tx.send(()).expect("the release");
+    wait(&server, 5, "s1");
+    collect_until_idle(&server, "s1");
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn session_list_adds_archived_and_custom_title() {
+    let dir = workspace("serve-list-meta");
+    let root = dir.join("sessions");
+
+    // Three hand-built sessions: a custom title and archive, a broken meta
+    // file, and no meta file at all.
+    let custom = write_log(
+        &root,
+        "proj",
+        "session-s-cust",
+        &[
+            header_line("s-cust", 1, &dir),
+            user_msg_line(1, 1, "the custom session", Some("user")),
+        ],
+        None,
+    );
+    fs::write(
+        custom.parent().expect("the folder").join("meta.json"),
+        r#"{"title": "Custom", "archived": true}"#,
+    )
+    .expect("the custom meta");
+    let broken = write_log(
+        &root,
+        "proj",
+        "session-s-broken",
+        &[
+            header_line("s-broken", 1, &dir),
+            user_msg_line(1, 1, "the broken meta session", Some("user")),
+        ],
+        None,
+    );
+    fs::write(
+        broken.parent().expect("the folder").join("meta.json"),
+        "not json{",
+    )
+    .expect("the broken meta");
+    write_log(
+        &root,
+        "proj",
+        "session-s-none",
+        &[
+            header_line("s-none", 1, &dir),
+            user_msg_line(1, 1, "the plain session", Some("user")),
+        ],
+        None,
+    );
+
+    let mut server = spawn_server(vec![], root.clone());
+    let items = wire_list(&server, 1);
+    assert_eq!(items.len(), 3, "three sessions in the list: {items:?}");
+
+    let by_id = |id: &str| {
+        items
+            .iter()
+            .find(|item| item["sessionId"] == json!(id))
+            .unwrap_or_else(|| panic!("the session {id} in the list"))
+            .clone()
+    };
+    let custom = by_id("s-cust");
+    assert_eq!(custom["customTitle"], json!("Custom"));
+    assert_eq!(custom["label"], json!("Custom"));
+    assert_eq!(custom["archived"], json!(true));
+    let broken = by_id("s-broken");
+    assert_eq!(
+        broken["customTitle"],
+        Value::Null,
+        "a broken meta means no title"
+    );
+    assert_eq!(broken["archived"], json!(false), "a broken meta means not archived");
+    assert_eq!(
+        broken["label"],
+        json!("the broken meta session"),
+        "the automatic label serves a broken meta"
+    );
+    let plain = by_id("s-none");
+    assert_eq!(plain["customTitle"], Value::Null, "no meta means no title");
+    assert_eq!(plain["archived"], json!(false), "no meta means not archived");
+    assert_eq!(
+        plain["label"],
+        json!("the plain session"),
+        "the automatic label serves no meta"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn session_search_finds_user_and_assistant_text_only() {
+    let dir = workspace("serve-search-text-only");
+    let root = dir.join("sessions");
+
+    // s1: the user message carries the word.
+    let s1 = write_log(
+        &root,
+        "proj",
+        "session-s1",
+        &[
+            header_line("s1", 1, &dir),
+            user_msg_line(1, 1, "the fox jumps over", Some("user")),
+        ],
+        None,
+    );
+    set_mtime(&s1, 5);
+
+    // s2: only a reasoning block carries the word.
+    let s2 = write_log(
+        &root,
+        "proj",
+        "session-s2",
+        &[
+            header_line("s2", 1, &dir),
+            json!({"type": "assistant/message", "seq": 1, "time": 1, "data": {
+                "turn": 1, "step": 1,
+                "message": {"role": "assistant", "content": [
+                    {"type": "reasoning", "text": "I think about the fox"},
+                ]},
+                "stream": [],
+            }}),
+        ],
+        None,
+    );
+    set_mtime(&s2, 4);
+
+    // s3: only a tool call and its result carry the word.
+    let s3 = write_log(
+        &root,
+        "proj",
+        "session-s3",
+        &[
+            header_line("s3", 1, &dir),
+            tool_call_line(1, 1, 1, 1, "c1", "grep", "{\"pattern\":\"fox\"}"),
+            json!({"type": "tool/result", "seq": 2, "time": 1, "data": {
+                "turn": 1, "step": 1,
+                "message": {"role": "tool", "content": "the fox is here"},
+            }}),
+        ],
+        None,
+    );
+    set_mtime(&s3, 3);
+
+    // s4: only a producer (non-user) message carries the word.
+    let s4 = write_log(
+        &root,
+        "proj",
+        "session-s4",
+        &[
+            header_line("s4", 1, &dir),
+            user_msg_line(1, 1, "the injected fox context", Some("agent")),
+        ],
+        None,
+    );
+    set_mtime(&s4, 2);
+
+    // s5: a user message plus an assistant text block carrying the word in
+    // another case.
+    let s5 = write_log(
+        &root,
+        "proj",
+        "session-s5",
+        &[
+            header_line("s5", 1, &dir),
+            user_msg_line(1, 1, "what did the wolf say", Some("user")),
+            json!({"type": "assistant/message", "seq": 2, "time": 1, "data": {
+                "turn": 1, "step": 1,
+                "message": {"role": "assistant", "content": [
+                    {"type": "text", "text": "The FOX waited by the river."},
+                ]},
+                "stream": [],
+            }}),
+        ],
+        None,
+    );
+    set_mtime(&s5, 6);
+
+    // s6: a long user message — the snippet stays within its cap.
+    let long_text = format!("{} needle {}", "a".repeat(100), "b".repeat(200));
+    let s6 = write_log(
+        &root,
+        "proj",
+        "session-s6",
+        &[
+            header_line("s6", 1, &dir),
+            user_msg_line(1, 1, &long_text, Some("user")),
+        ],
+        None,
+    );
+    set_mtime(&s6, 7);
+
+    let hits = dsh_agent::session_store::search_sessions(&root, "fox", 30);
+    let ids: Vec<&str> = hits.iter().map(|hit| hit.session_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["s5", "s1"],
+        "only user text and assistant text match, newest first: {ids:?}"
+    );
+    // The snippet: at most 120 characters, around the first match, the match
+    // as written.
+    let s5_hit = hits.iter().find(|hit| hit.session_id == "s5").expect("the s5 hit");
+    assert!(
+        s5_hit.snippet.contains("FOX"),
+        "the snippet keeps the match: {:?}",
+        s5_hit.snippet
+    );
+    assert!(
+        s5_hit.snippet.chars().count() <= 120,
+        "the snippet stays within its cap: {:?}",
+        s5_hit.snippet
+    );
+    // The label: the title of the first user message.
+    let s1_hit = hits.iter().find(|hit| hit.session_id == "s1").expect("the s1 hit");
+    assert_eq!(
+        s1_hit.label, "the fox jumps over",
+        "the label is the first user message title"
+    );
+
+    // The limit and the snippet cap on a long text.
+    let hits = dsh_agent::session_store::search_sessions(&root, "fox", 1);
+    assert_eq!(
+        hits.len(),
+        1,
+        "the limit cuts the hits: {hits:?}"
+    );
+    assert_eq!(hits[0].session_id, "s5", "the newest hit first");
+    let hits = dsh_agent::session_store::search_sessions(&root, "needle", 30);
+    assert_eq!(hits.len(), 1, "the long-text session: {hits:?}");
+    assert!(
+        hits[0].snippet.contains("needle"),
+        "the snippet carries the match: {:?}",
+        hits[0].snippet
+    );
+    assert!(
+        hits[0].snippet.chars().count() <= 120,
+        "the snippet stays within its cap: {:?}",
+        hits[0].snippet
+    );
+
+    // The cap: 31 matching sessions, at most 30 of them, newest first.
+    let root2 = dir.join("sessions-cap");
+    for n in 0..31 {
+        let id = format!("s-{n:02}");
+        let log = write_log(
+            &root2,
+            "proj",
+            &format!("session-{id}"),
+            &[
+                header_line(&id, 1, &dir),
+                user_msg_line(1, 1, "the common word here", Some("user")),
+            ],
+            None,
+        );
+        set_mtime(&log, 100 + n);
+    }
+    let hits = dsh_agent::session_store::search_sessions(&root2, "common", 30);
+    assert_eq!(hits.len(), 30, "the cap holds at 30: {}", hits.len());
+    assert!(
+        hits.iter().all(|hit| hit.session_id != "s-00"),
+        "the oldest of the 31 is cut: {:?}",
+        hits.iter().map(|hit| &hit.session_id).collect::<Vec<_>>()
+    );
+    assert_eq!(hits[0].session_id, "s-30", "the newest first");
+}
+
+#[test]
+fn session_search_handles_escaped_words() {
+    let dir = workspace("serve-search-escaped");
+    let root = dir.join("sessions");
+
+    // A `ñ` written as the `\u00f1` escape: the raw-line gate must carry the
+    // escaped form of the query, or the line is never parsed.
+    write_raw_log(
+        &root,
+        "s-n",
+        &[raw_user_line(1, "la ni{E}ita llego tarde", &[("{E}", "\\u00f1")])],
+    );
+    // An upper-case escape `\u00D1` against a lower-case query.
+    write_raw_log(
+        &root,
+        "s-m",
+        &[raw_user_line(
+            1,
+            "ma{E}ana llovi{O}",
+            &[("{E}", "\\u00D1"), ("{O}", "\\u00f3")],
+        )],
+    );
+    // A quoted word: serde escapes the quotes itself, so the raw line
+    // carries `dijo \"hola\"`.
+    write_log(
+        &root,
+        "proj",
+        "session-s-q",
+        &[
+            header_line("s-q", 1, &dir),
+            user_msg_line(1, 1, "el dijo \"hola\" fuerte", Some("user")),
+        ],
+        None,
+    );
+
+    let hits = dsh_agent::session_store::search_sessions(&root, "niñita", 30);
+    assert_eq!(hits.len(), 1, "the escaped ñ matches: {hits:?}");
+    assert_eq!(hits[0].session_id, "s-n");
+    assert!(
+        hits[0].snippet.contains("niñita"),
+        "the snippet decodes the escape: {:?}",
+        hits[0].snippet
+    );
+
+    let hits = dsh_agent::session_store::search_sessions(&root, "mañana", 30);
+    assert_eq!(hits.len(), 1, "the upper-case escape matches: {hits:?}");
+    assert_eq!(hits[0].session_id, "s-m");
+    assert!(
+        hits[0].snippet.to_lowercase().contains("mañana"),
+        "the snippet decodes the escape: {:?}",
+        hits[0].snippet
+    );
+
+    let hits = dsh_agent::session_store::search_sessions(&root, "dijo \"hola\"", 30);
+    assert_eq!(hits.len(), 1, "the escaped quotes match: {hits:?}");
+    assert_eq!(hits[0].session_id, "s-q");
+}
+
+#[test]
+fn session_search_rejects_bad_params() {
+    let dir = workspace("serve-search-bad");
+    let root = dir.join("sessions");
+    let mut server = spawn_server(vec![], root.clone());
+
+    // No params.
+    server.send(json!({"jsonrpc": "2.0", "id": 10, "method": "session/search"}));
+    assert!(
+        error_reply(&server, 10).contains("params must be an object"),
+        "the missing params"
+    );
+
+    // A query shorter than 3 characters, of any type.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 11, "method": "session/search",
+        "params": {"query": "ab"},
+    }));
+    assert!(
+        error_reply(&server, 11).contains("at least 3 characters"),
+        "the short query"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 12, "method": "session/search",
+        "params": {"query": "  ab  "},
+    }));
+    assert!(
+        error_reply(&server, 12).contains("at least 3 characters"),
+        "the short query after trimming"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 13, "method": "session/search",
+        "params": {"query": 5},
+    }));
+    assert!(
+        error_reply(&server, 13).contains("query must be a string"),
+        "the numeric query"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 14, "method": "session/search",
+        "params": {"limit": 5},
+    }));
+    assert!(
+        error_reply(&server, 14).contains("query must be a string"),
+        "the missing query"
+    );
+
+    // A bad limit.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 15, "method": "session/search",
+        "params": {"query": "zebra", "limit": 0},
+    }));
+    assert!(
+        error_reply(&server, 15).contains("positive integer"),
+        "the zero limit"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 16, "method": "session/search",
+        "params": {"query": "zebra", "limit": -1},
+    }));
+    assert!(
+        error_reply(&server, 16).contains("positive integer"),
+        "the negative limit"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 17, "method": "session/search",
+        "params": {"query": "zebra", "limit": "x"},
+    }));
+    assert!(
+        error_reply(&server, 17).contains("limit must be a number"),
+        "the string limit"
+    );
+
+    // An unknown key.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 18, "method": "session/search",
+        "params": {"query": "zebra", "bogus": 1},
+    }));
+    assert!(
+        error_reply(&server, 18).contains("unknown parameter"),
+        "the unknown key"
+    );
+
+    // A valid query over an empty root: no hits, and a limit over the cap
+    // clamps to it.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 19, "method": "session/search",
+        "params": {"query": "zebra", "limit": 100},
+    }));
+    let frame = drain_until_response(&server, 19);
+    assert_eq!(
+        frame["result"]["items"],
+        json!([]),
+        "the empty root has no hits: {frame}"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn session_search_on_a_running_session() {
+    let dir = workspace("serve-search-running");
+    let root = dir.join("sessions");
+    let (gate, entry_rx, go_tx) = make_gate(&[1]);
+    let (mut server, _requests) = spawn_gated_server(gate, vec![text_turn("done")], root.clone());
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 1, "s1", "the zebra crossing");
+    recv_entry(&entry_rx);
+
+    // The prompt is in the log while the model call is blocked.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/search",
+        "params": {"query": "zebra"},
+    }));
+    let frame = drain_until_response(&server, 2);
+    let hits = frame["result"]["items"]
+        .as_array()
+        .expect("the hits array");
+    assert_eq!(
+        hits.len(),
+        1,
+        "the running session's prompt is searchable: {hits:?}"
+    );
+    assert!(
+        hits[0]["snippet"]
+            .as_str()
+            .expect("the snippet")
+            .contains("zebra"),
+        "the snippet carries the match: {hits:?}"
+    );
+
+    go_tx.send(()).expect("the release");
+    wait(&server, 3, "s1");
+    collect_until_idle(&server, "s1");
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn session_export_writes_markdown_and_never_overwrites() {
+    let dir = workspace("serve-export");
+    fs::write(dir.join("seed.txt"), "seed content\nline two\n").expect("seed.txt");
+    let root = dir.join("sessions");
+    let mut server = spawn_server(read_then_text_turns(), root.clone());
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 1, "s1", "read the seed please");
+    wait(&server, 2, "s1");
+    collect_until_idle(&server, "s1");
+    let id = only_session_id(&root);
+
+    let export_dir = dir.join("exports");
+    let target = export_dir.join("notes.md");
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 10, "method": "session/export",
+        "params": {"sessionId": id, "path": target.to_string_lossy()},
+    }));
+    let frame = drain_until_response(&server, 10);
+    let written = frame["result"]["path"].as_str().expect("the final path");
+    assert_eq!(
+        written,
+        target.to_string_lossy(),
+        "the first export takes the name"
+    );
+
+    let body = fs::read_to_string(&target).expect("the export reads");
+    // Title, folder and dates.
+    assert!(
+        body.starts_with("# read the seed please\n\n"),
+        "the automatic title heads the export: {}",
+        &body[..body.len().min(60)]
+    );
+    assert!(
+        body.contains(&format!("- Folder: {}", dir.to_string_lossy())),
+        "the folder line: {body}"
+    );
+    assert!(body.contains("- Created: "), "the created line: {body}");
+    assert!(body.contains("- Updated: "), "the updated line: {body}");
+    // The user message and the assistant text, in order; the tool call as
+    // one line with its name and path.
+    assert!(
+        body.contains("## User\n\nread the seed please\n\n"),
+        "the user message: {body}"
+    );
+    assert!(
+        body.contains("## Assistant\n\nI read it\n\n"),
+        "the assistant text: {body}"
+    );
+    assert!(
+        body.contains("- Tool call: `read` — seed.txt\n\n"),
+        "the tool call line: {body}"
+    );
+    // No reasoning, no tool output.
+    assert!(
+        !body.contains("I should read the seed file"),
+        "no reasoning: {body}"
+    );
+    assert!(!body.contains("seed content"), "no tool output: {body}");
+
+    // Never overwrites: the second and third exports gain -2 and -3.
+    for (req_id, name) in [(11, "notes-2.md"), (12, "notes-3.md")] {
+        server.send(json!({
+            "jsonrpc": "2.0", "id": req_id, "method": "session/export",
+            "params": {"sessionId": id, "path": target.to_string_lossy()},
+        }));
+        let frame = drain_until_response(&server, req_id);
+        let expected = export_dir.join(name);
+        assert_eq!(
+            frame["result"]["path"].as_str(),
+            expected.to_str(),
+            "the numbered export"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&target).expect("the first export reads"),
+        body,
+        "the first export is untouched"
+    );
+
+    // A custom title wins over the automatic one.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 13, "method": "session/update",
+        "params": {"sessionId": id, "title": "My exported session"},
+    }));
+    drain_until_response(&server, 13);
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 14, "method": "session/export",
+        "params": {"sessionId": id, "path": export_dir.join("titled.md").to_string_lossy()},
+    }));
+    drain_until_response(&server, 14);
+    let titled =
+        fs::read_to_string(export_dir.join("titled.md")).expect("the titled export reads");
+    assert!(
+        titled.starts_with("# My exported session\n\n"),
+        "the custom title heads the export: {}",
+        &titled[..titled.len().min(60)]
+    );
+
+    // A broken meta file falls back to the automatic title.
+    let log = find_session_log(&root);
+    fs::write(
+        log.parent().expect("the folder").join("meta.json"),
+        "not json{",
+    )
+    .expect("the broken meta");
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 15, "method": "session/export",
+        "params": {"sessionId": id, "path": export_dir.join("broken.md").to_string_lossy()},
+    }));
+    drain_until_response(&server, 15);
+    let broken =
+        fs::read_to_string(export_dir.join("broken.md")).expect("the broken-meta export reads");
+    assert!(
+        broken.starts_with("# read the seed please\n\n"),
+        "the automatic title over a broken meta: {}",
+        &broken[..broken.len().min(60)]
+    );
+
+    // Bad params: an unknown session, a missing sessionId, a missing or
+    // empty path, a non-string, an unknown key.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 16, "method": "session/export",
+        "params": {"sessionId": "nope", "path": "/tmp/x.md"},
+    }));
+    assert!(
+        error_reply(&server, 16).contains("no session log for nope"),
+        "the unknown session"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 17, "method": "session/export",
+        "params": {"path": "/tmp/x.md"},
+    }));
+    assert!(
+        error_reply(&server, 17).contains("sessionId must be a string"),
+        "the missing sessionId"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 18, "method": "session/export",
+        "params": {"sessionId": id},
+    }));
+    assert!(
+        error_reply(&server, 18).contains("path must be a string"),
+        "the missing path"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 19, "method": "session/export",
+        "params": {"sessionId": id, "path": ""},
+    }));
+    assert!(
+        error_reply(&server, 19).contains("path must not be empty"),
+        "the empty path"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 20, "method": "session/export",
+        "params": {"sessionId": id, "path": 5},
+    }));
+    assert!(
+        error_reply(&server, 20).contains("path must be a string"),
+        "the numeric path"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 21, "method": "session/export",
+        "params": {"sessionId": id, "path": "/tmp/x.md", "bogus": 1},
+    }));
+    assert!(
+        error_reply(&server, 21).contains("unknown parameter"),
+        "the unknown key"
+    );
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 22, "method": "session/export",
+    }));
+    assert!(
+        error_reply(&server, 22).contains("params must be an object"),
+        "the missing params"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn session_export_works_while_the_session_runs() {
+    let dir = workspace("serve-export-running");
+    fs::write(dir.join("seed.txt"), "seed content\nline two\n").expect("seed.txt");
+    let root = dir.join("sessions");
+    let (gate, entry_rx, go_tx) = make_gate(&[1]);
+    let (mut server, _requests) =
+        spawn_gated_server(gate, read_then_text_turns(), root.clone());
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 1, "s1", "read the seed please");
+    recv_entry(&entry_rx);
+
+    // The log carries the prompt while the model call is blocked: the
+    // export writes what is there.
+    let id = only_session_id(&root);
+    let target = dir.join("exports").join("partial.md");
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 10, "method": "session/export",
+        "params": {"sessionId": id, "path": target.to_string_lossy()},
+    }));
+    let frame = drain_until_response(&server, 10);
+    let written = frame["result"]["path"].as_str().expect("the final path");
+    let body = fs::read_to_string(written).expect("the partial export reads");
+    assert!(
+        body.contains("## User\n\nread the seed please\n\n"),
+        "the prompt is in the partial export: {body}"
+    );
+    assert!(
+        !body.contains("## Assistant"),
+        "the turn has not answered yet: {body}"
+    );
+
+    go_tx.send(()).expect("the release");
+    wait(&server, 11, "s1");
+    collect_until_idle(&server, "s1");
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn a_rename_leaves_the_log_untouched_so_a_resume_is_byte_identical() {
+    // A runs one prompt and dies; B renames A's session, resumes it and
+    // runs the second prompt; C runs both prompts in one process without
+    // any rename. B's second request must equal C's: the rename wrote only
+    // the meta file, and the log stayed append-only.
+    let dir = workspace("serve-rename-resume");
+    fs::write(dir.join("seed.txt"), "seed content\nline two\n").expect("seed.txt");
+    let root_a = dir.join("sessions");
+    let root_c = dir.join("sessions-c");
+
+    // A: one prompt, then the process ends.
+    let mut server_a = spawn_server(read_then_text_turns(), root_a.clone());
+    initialize(&mut server_a, &dir, false);
+    prompt(&server_a, 1, "s1", "first");
+    wait(&server_a, 2, "s1");
+    collect_until_idle(&server_a, "s1");
+    server_a.close_stdin();
+    server_a.join();
+    let id_a = only_session_id(&root_a);
+    let log_a = find_session_log(&root_a);
+    let bytes_before = fs::read(&log_a).expect("the log reads");
+
+    // C: the same two prompts in one process, the reference.
+    let mut script_c = read_then_text_turns();
+    script_c.push(text_turn("done-c"));
+    let mut server_c = spawn_server(script_c, root_c.clone());
+    initialize(&mut server_c, &dir, false);
+    prompt(&server_c, 1, "s1", "first");
+    wait(&server_c, 2, "s1");
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 3, "s1", "second");
+    wait(&server_c, 4, "s1");
+    collect_until_idle(&server_c, "s1");
+    let req_c = server_c.request_log();
+    assert_eq!(req_c.len(), 3, "C sent three model requests: {req_c:#?}");
+    server_c.close_stdin();
+    server_c.join();
+
+    // B: rename A's session, then resume it and run the second prompt.
+    let mut server_b = spawn_server(vec![text_turn("done-b")], root_a.clone());
+    initialize(&mut server_b, &dir, false);
+    server_b.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "session/update",
+        "params": {"sessionId": id_a, "title": "Renamed session"},
+    }));
+    let frame = drain_until_response(&server_b, 1);
+    assert_eq!(frame["result"], json!({}), "the rename answers: {frame}");
+
+    // The rename never touches the log.
+    assert_eq!(
+        fs::read(&log_a).expect("the log reads"),
+        bytes_before,
+        "the rename leaves the log untouched"
+    );
+
+    let frame = resume(&server_b, 2, &id_a);
+    assert_eq!(frame["result"], json!({}), "the resume answers: {frame}");
+    prompt(&server_b, 3, &id_a, "second");
+    wait(&server_b, 4, &id_a);
+    drain_until_response(&server_b, 4);
+    let req_b = server_b.request_log();
+    assert_eq!(req_b.len(), 1, "B sent one model request: {req_b:#?}");
+    server_b.close_stdin();
+    server_b.join();
+
+    // B's request equals C's second request — the rename changed nothing
+    // but the meta file.
+    assert_eq!(
+        normalize_time_line(&req_b[0]),
+        normalize_time_line(&req_c[2]),
+        "the resumed request after the rename differs from the reference"
+    );
+}

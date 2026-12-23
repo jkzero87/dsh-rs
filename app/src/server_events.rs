@@ -159,6 +159,19 @@ impl ChatView {
                         PendingRequest::FileList { query } => {
                             self.on_file_list_response(query, result, error, cx)
                         }
+                        // Sessions task STEP 3: the search field's answers
+                        // (stale generations drop in the handler), the
+                        // rename/archive acks (the fresh list follows) and
+                        // the export's final path (one muted notice).
+                        PendingRequest::SessionSearch { query, generation } => {
+                            self.on_session_search_response(&query, generation, result, cx)
+                        }
+                        PendingRequest::SessionUpdate { session } => {
+                            self.on_session_update_response(&session, result)
+                        }
+                        PendingRequest::SessionExport { session } => {
+                            self.on_export_response(&session, result, cx)
+                        }
                     }
                 }
                 // Interrupt acks need no handling: the server ends the turn
@@ -868,6 +881,10 @@ impl ChatView {
             let files_changed = item.get("filesChanged").and_then(Value::as_u64);
             let added = item.get("added").and_then(Value::as_u64);
             let removed = item.get("removed").and_then(Value::as_u64);
+            // Sessions task STEP 3: the engine's archive flag. The label
+            // already carries the custom title (the engine's own rule), so
+            // the row only needs to know whether it is archived.
+            let archived = item.get("archived").and_then(Value::as_bool).unwrap_or(false);
             rows.push(SessionRow {
                 id: id.to_string(),
                 label: label.to_string(),
@@ -881,6 +898,7 @@ impl ChatView {
                 files_changed,
                 added,
                 removed,
+                archived,
             });
         }
         // Live dots: the sessions this view already knows (piece 10 step

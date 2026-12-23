@@ -62,10 +62,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dsh_protocol::{EventData, Record, parse_line};
@@ -109,8 +111,16 @@ pub struct SessionEntry {
     /// What the session did, in one line of at most 120 characters: the last
     /// quoted name after the word "commit" of the newest prompt that carries
     /// one, else the text after "GOAL:", else the first sentence of the first
-    /// non-boilerplate prompt, else the title (see `session_label`).
+    /// non-boilerplate prompt, else the title (see `session_label`) — or the
+    /// custom title of the session's `meta.json` when it carries one (the
+    /// sessions task).
     pub label: String,
+    /// The custom title of the session's `meta.json`, when it carries one
+    /// (the sessions task). Read beside the summary cache, never from it:
+    /// renaming writes meta.json without touching the log.
+    pub custom_title: Option<String>,
+    /// Whether the session's `meta.json` marks it archived.
+    pub archived: bool,
     /// The reason kind of the last `turn/end` (`completed`, `aborted`,
     /// `error`, `max-tokens`, ...) or `"open"` when the log's last turn never
     /// closed (and when it has no turns at all).
@@ -237,13 +247,20 @@ pub fn list_sessions(root: &Path, cwd_filter: Option<&str>) -> SessionList {
             .ok()
             .map(|age| age.as_millis() as u64)
             .unwrap_or(0);
+        // The meta is read beside the cache, never from it: renaming or
+        // archiving writes meta.json without touching the log, so the log's
+        // mtime and size — the cache key — do not change (the sessions task).
+        let session_meta = read_meta(&path);
+        let label = session_meta.title.clone().unwrap_or(summary.label);
         entries.push(SessionEntry {
             session_id: summary.session_id,
             title: summary.title,
             cwd: summary.cwd,
             created_at: summary.created_at,
             updated_at,
-            label: summary.label,
+            label,
+            custom_title: session_meta.title,
+            archived: session_meta.archived,
             last_end: summary.last_end,
             worked_ms: summary.worked_ms,
             turns: summary.turns,
@@ -1322,4 +1339,618 @@ pub fn closer_text(started: bool) -> &'static str {
     } else {
         INTERRUPTED_NOT_STARTED
     }
+}
+
+// ---------------------------------------------------------------------------
+// Sessions task STEP 2: meta.json, session/search, session/export
+// ---------------------------------------------------------------------------
+
+/// The meta file beside each session log: a small JSON object carrying the
+/// session's custom title and archive flag. Written to a temporary file and
+/// renamed, so a reader never sees half of one. A missing or broken file
+/// means no title and not archived.
+pub const META_FILE_NAME: &str = "meta.json";
+
+/// What one session's `meta.json` says.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct SessionMeta {
+    /// The custom title, when the session carries one.
+    pub title: Option<String>,
+    /// Whether the session is archived.
+    pub archived: bool,
+}
+
+/// Reads one session's `meta.json` — the file beside the log `log_path`.
+/// A missing, unreadable or broken file gives the default (no title, not
+/// archived), and a field of the wrong type is that field's default on its
+/// own: a title that is not a string, or is blank, counts as no title.
+pub fn read_meta(log_path: &Path) -> SessionMeta {
+    let Some(dir) = log_path.parent() else {
+        return SessionMeta::default();
+    };
+    let Ok(data) = std::fs::read(dir.join(META_FILE_NAME)) else {
+        return SessionMeta::default();
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&data) else {
+        return SessionMeta::default();
+    };
+    let Some(object) = value.as_object() else {
+        return SessionMeta::default();
+    };
+    SessionMeta {
+        title: object
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string),
+        archived: object
+            .get("archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+/// The counter that keeps temporary meta file names distinct within a
+/// process.
+static META_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Writes one session's `meta.json`: the JSON goes to a temporary file in
+/// the log's folder and is renamed over the target, so the file is never
+/// seen half-written and an existing one is never left broken. The file
+/// carries `archived` always and `title` only when the session has one.
+pub fn write_meta(log_path: &Path, meta: &SessionMeta) -> Result<(), String> {
+    let Some(dir) = log_path.parent() else {
+        return Err(format!(
+            "{}: the log has no folder",
+            log_path.display()
+        ));
+    };
+    let mut object = serde_json::Map::new();
+    if let Some(title) = &meta.title {
+        object.insert("title".to_string(), Value::String(title.clone()));
+    }
+    object.insert("archived".to_string(), Value::Bool(meta.archived));
+    let body = serde_json::to_string_pretty(&Value::Object(object))
+        .map_err(|e| format!("serializing the meta of {}: {e}", log_path.display()))?;
+    let seq = META_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = dir.join(format!(
+        ".{}-{}-{}.tmp",
+        META_FILE_NAME,
+        std::process::id(),
+        seq
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.write_all(body.as_bytes())?;
+        file.flush()
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("writing {}: {e}", temp.display()));
+    }
+    std::fs::rename(&temp, dir.join(META_FILE_NAME))
+        .map_err(|e| format!("renaming {} into place: {e}", temp.display()))?;
+    Ok(())
+}
+
+/// One hit of `session/search` (the sessions task).
+#[derive(Debug)]
+pub struct SearchHit {
+    pub session_id: String,
+    /// The label to show: the custom title when the session carries one,
+    /// else the title of its first user message.
+    pub label: String,
+    pub cwd: String,
+    /// The log's mtime in milliseconds, as `session/list`'s `updatedAt`.
+    pub updated_at: u64,
+    /// One snippet of at most [`SNIPPET_MAX_CHARS`] characters around the
+    /// session's first match.
+    pub snippet: String,
+}
+
+/// The snippet cap: at most this many characters around the first match.
+pub const SNIPPET_MAX_CHARS: usize = 120;
+
+/// What one log scan found for `session/search`.
+struct SearchFound {
+    snippet: String,
+    /// The title of the first eligible user message the scan passed: the
+    /// hit's label when the session carries no custom title.
+    first_title: Option<String>,
+}
+
+/// `session/search` (the sessions task): the sessions under `root` whose
+/// user messages or assistant text carry `query`, case-insensitively, newest
+/// first (the log's mtime, ties by session id ascending), up to `limit` of
+/// them. Reasoning, tool output and producer text never match: only
+/// `user/message` events the user typed and the `text` blocks of assistant
+/// messages are searched. Each hit carries one snippet of at most
+/// [`SNIPPET_MAX_CHARS`] characters around the session's first match.
+///
+/// The scan gates on the raw line first: a line is parsed only when its raw
+/// text carries the query in one of the forms a writer may have escaped it
+/// into — as it is, lower-cased, and JSON-escaped (quotes and backslashes
+/// escaped, non-ASCII characters as `\uXXXX`) — so a word the JSON escaped,
+/// a `ñ` written as `\u00f1` or a quote as `\"`, is never missed, and the
+/// tens of megabytes of lines a root carries are not parsed for nothing.
+pub fn search_sessions(root: &Path, query: &str, limit: usize) -> Vec<SearchHit> {
+    let mut logs = Vec::new();
+    collect_logs(root, &mut logs);
+    // Newest first, as `list_sessions` orders: the log's mtime descending,
+    // ties by session id ascending. The header gives the id and the cwd.
+    let mut candidates: Vec<(SystemTime, String, PathBuf, String)> = Vec::new();
+    for path in &logs {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            continue;
+        };
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let Some((id, _, cwd)) = read_header(path) else {
+            continue;
+        };
+        candidates.push((modified, id, path.clone(), cwd));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let probes = search_probes(query);
+    let mut hits = Vec::new();
+    for (modified, session_id, path, cwd) in candidates {
+        if hits.len() >= limit {
+            break;
+        }
+        let Some(found) = scan_log_for_search(&path, &probes, query) else {
+            continue;
+        };
+        let updated_at = modified
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|age| age.as_millis() as u64)
+            .unwrap_or(0);
+        let meta = read_meta(&path);
+        hits.push(SearchHit {
+            session_id,
+            label: meta.title.or(found.first_title).unwrap_or_default(),
+            cwd,
+            updated_at,
+            snippet: found.snippet,
+        });
+    }
+    hits
+}
+
+/// One log's scan for `session/search`: `None` when no searched line
+/// matches. The raw-line gate comes first (the probes), the parse decides:
+/// only the text of a `user/message` the user typed and of an assistant
+/// message's `text` blocks are searched, and the first match ends the scan —
+/// a session needs one snippet, around its first match.
+fn scan_log_for_search(path: &Path, probes: &[String], query: &str) -> Option<SearchFound> {
+    let file = File::open(path).ok()?;
+    let mut first_title: Option<String> = None;
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            // A half-written last line ends the scan, as everywhere here.
+            break;
+        };
+        if !probes.iter().any(|probe| contains_insensitive(&line, probe)) {
+            continue;
+        }
+        let Ok(Record::Event(event)) = parse_line(&line) else {
+            continue;
+        };
+        let text = match &event.data {
+            EventData::UserMessage(data) => {
+                // Only what the user typed: producer kinds (injected
+                // context, auto-continue) never match, as in the title rule.
+                match data.source.get("kind").and_then(Value::as_str) {
+                    Some("user") | None => {}
+                    Some(_) => continue,
+                }
+                let text = block_text(&data.content);
+                if first_title.is_none() {
+                    first_title = title_from_text(&text);
+                }
+                text
+            }
+            EventData::AssistantMessage(data) => {
+                // Only the text blocks: no reasoning, no tool-call blocks.
+                let Some(blocks) = data.message.get("content").and_then(Value::as_array) else {
+                    continue;
+                };
+                blocks
+                    .iter()
+                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|block| block.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            _ => continue,
+        };
+        let Some(start) = find_case_insensitive(&text, query) else {
+            continue;
+        };
+        return Some(SearchFound {
+            snippet: snippet_around(&text, start, query.chars().count()),
+            first_title,
+        });
+    }
+    None
+}
+
+/// The raw-line gate's probe forms of one query: the query as it is and
+/// lower-cased, their JSON-escaped forms, and — while the query carries at
+/// most two non-ASCII characters — the case-swapped variants with their
+/// escaped forms. The comparison folds ASCII case on both sides, so one
+/// escaped form covers `\u00f1` and `\u00F1` alike.
+fn search_probes(query: &str) -> Vec<String> {
+    let mut probes = Vec::new();
+    let push = |probe: String, probes: &mut Vec<String>| {
+        if !probes.contains(&probe) {
+            probes.push(probe);
+        }
+    };
+    let lower = query.to_lowercase();
+    push(query.to_string(), &mut probes);
+    push(lower.clone(), &mut probes);
+    push(json_escape_probe(query), &mut probes);
+    push(json_escape_probe(&lower), &mut probes);
+    let non_ascii: Vec<char> = query.chars().filter(|c| !c.is_ascii()).collect();
+    if non_ascii.len() <= 2 {
+        for swapped in case_swaps(query, &non_ascii) {
+            push(swapped.clone(), &mut probes);
+            push(json_escape_probe(&swapped), &mut probes);
+        }
+    }
+    probes
+}
+
+/// The queries that swap each non-ASCII character of `query` for its other
+/// case, one swap at a time (a character whose two cases are the same yields
+/// nothing). At most `2 * chars.len()` results, deduplicated.
+fn case_swaps(query: &str, chars: &[char]) -> Vec<String> {
+    let mut swaps = Vec::new();
+    for target in chars {
+        for other in [target.to_lowercase().next(), target.to_uppercase().next()] {
+            let Some(other) = other else {
+                continue;
+            };
+            if other == *target {
+                continue;
+            }
+            let swapped: String = query
+                .chars()
+                .map(|c| if c == *target { other } else { c })
+                .collect();
+            if !swaps.contains(&swapped) {
+                swaps.push(swapped);
+            }
+        }
+    }
+    swaps
+}
+
+/// The JSON-escaped form of one probe: the characters a JSON writer escapes
+/// come out escaped — `"` and `\` and the control characters — and every
+/// non-ASCII character as `\uXXXX` with lower-case hex digits (a character
+/// outside the BMP as its UTF-16 surrogate pair, the form the common writers
+/// use for it).
+fn json_escape_probe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if !c.is_ascii() => {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Case-insensitive containment on one raw line: ASCII case folds on both
+/// sides, non-ASCII bytes compare as they are — the probe forms carry the
+/// case variants the query needs. The first byte of the needle (in either
+/// case) locates the candidate starts with [`memchr`].
+fn contains_insensitive(hay: &str, needle: &str) -> bool {
+    let hb = hay.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let folded: Vec<u8> = nb.iter().map(u8::to_ascii_lowercase).collect();
+    let first = folded[0];
+    let upper = first.to_ascii_uppercase();
+    let mut at = 0;
+    while let Some(found) = if first == upper {
+        memchr::memchr(first, &hb[at..])
+    } else {
+        memchr::memchr2(first, upper, &hb[at..])
+    } {
+        let pos = at + found;
+        if pos + nb.len() > hb.len() {
+            // Every later start is closer to the end: none can fit.
+            return false;
+        }
+        if hb[pos..pos + nb.len()]
+            .iter()
+            .zip(folded.iter())
+            .all(|(h, n)| h.to_ascii_lowercase() == *n)
+        {
+            return true;
+        }
+        at = pos + 1;
+    }
+    false
+}
+
+/// Whether two characters match case-insensitively: equal, ASCII case, or
+/// both sides lower-case to the same single character (the accented Latin
+/// the sessions carry). Full Unicode folding — a `ß` matching an `ss` — is
+/// out of scope: a search query is one word of a conversation.
+fn chars_eq_ignore_case(a: char, b: char) -> bool {
+    if a == b || a.eq_ignore_ascii_case(&b) {
+        return true;
+    }
+    let a: String = a.to_lowercase().collect();
+    let b: String = b.to_lowercase().collect();
+    a == b
+}
+
+/// The character index of the first case-insensitive occurrence of `query`
+/// in `text`, or `None` when it carries none.
+fn find_case_insensitive(text: &str, query: &str) -> Option<usize> {
+    let text: Vec<char> = text.chars().collect();
+    let query: Vec<char> = query.chars().collect();
+    if query.is_empty() {
+        return Some(0);
+    }
+    if query.len() > text.len() {
+        return None;
+    }
+    (0..=text.len() - query.len()).find(|start| {
+        text[*start..*start + query.len()]
+            .iter()
+            .zip(query.iter())
+            .all(|(t, q)| chars_eq_ignore_case(*t, *q))
+    })
+}
+
+/// One snippet of at most [`SNIPPET_MAX_CHARS`] characters around the match
+/// starting at character `start` of `text`, the match `match_chars`
+/// characters long: the window centres on the match when it fits, else it
+/// takes the text from the match on, so the match is always inside. The
+/// edges are trimmed; newlines stay (the row renders the snippet on one
+/// line).
+fn snippet_around(text: &str, start: usize, match_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let cap = SNIPPET_MAX_CHARS;
+    let before = cap.saturating_sub(match_chars.min(cap)) / 2;
+    let from = start.saturating_sub(before);
+    let to = (from + cap).min(chars.len());
+    chars[from..to].iter().collect::<String>().trim().to_string()
+}
+
+/// The automatic title of one log: the title of its first eligible user
+/// message. `None` when the log carries none.
+fn export_title(log: &Path) -> Option<String> {
+    let file = File::open(log).ok()?;
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let Ok(Record::Event(event)) = parse_line(&line) else {
+            continue;
+        };
+        let EventData::UserMessage(data) = &event.data else {
+            continue;
+        };
+        match data.source.get("kind").and_then(Value::as_str) {
+            Some("user") | None => {}
+            Some(_) => continue,
+        }
+        if let Some(title) = title_from_text(&block_text(&data.content)) {
+            return Some(title);
+        }
+    }
+    None
+}
+
+/// `session/export` (the sessions task): the Markdown body of one session —
+/// the title, the folder and the dates, then the user messages and the
+/// assistant text in log order and each tool call as one line (its name and
+/// its description, path or command). No reasoning and no tool output. The
+/// log is only read, never rewritten.
+pub fn export_markdown(log: &Path) -> Result<String, String> {
+    let Some((id, created_at, cwd)) = read_header(log) else {
+        return Err(format!(
+            "session/export: the log {} carries no header",
+            log.display()
+        ));
+    };
+    let meta = read_meta(log);
+    let title = meta
+        .title
+        .or_else(|| export_title(log))
+        .unwrap_or(id);
+    let updated_at = std::fs::metadata(log)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|age| age.as_millis() as u64)
+        .unwrap_or(0);
+
+    let mut body = String::new();
+    body.push_str(&format!("# {title}\n\n"));
+    body.push_str(&format!("- Folder: {cwd}\n"));
+    body.push_str(&format!("- Created: {}\n", format_utc_ms(created_at)));
+    body.push_str(&format!("- Updated: {}\n", format_utc_ms(updated_at)));
+    body.push('\n');
+
+    let file = File::open(log).map_err(|e| format!("opening {}: {e}", log.display()))?;
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            // A half-written last line ends the walk, as everywhere here.
+            break;
+        };
+        let Ok(Record::Event(event)) = parse_line(&line) else {
+            continue;
+        };
+        match &event.data {
+            EventData::UserMessage(data) => {
+                // Only what the user typed, as in the title and search rules.
+                match data.source.get("kind").and_then(Value::as_str) {
+                    Some("user") | None => {}
+                    Some(_) => continue,
+                }
+                let text = block_text(&data.content);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                body.push_str("## User\n\n");
+                body.push_str(text.trim_end());
+                body.push_str("\n\n");
+            }
+            EventData::AssistantMessage(data) => {
+                // Only the text blocks: no reasoning, no tool-call blocks.
+                let Some(blocks) = data.message.get("content").and_then(Value::as_array) else {
+                    continue;
+                };
+                let texts: Vec<&str> = blocks
+                    .iter()
+                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|block| block.get("text").and_then(Value::as_str))
+                    .collect();
+                if texts.is_empty() {
+                    continue;
+                }
+                body.push_str("## Assistant\n\n");
+                body.push_str(&texts.join("\n\n"));
+                body.push_str("\n\n");
+            }
+            EventData::ToolCall(data) => {
+                body.push_str(&format!(
+                    "- Tool call: `{}` — {}\n\n",
+                    data.name,
+                    tool_call_detail(&data.arguments)
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(body)
+}
+
+/// `session/export` (the sessions task): writes [`export_markdown`] to
+/// `path`. Never overwrites: the file is created with `create_new`, and a
+/// name that is taken gains `-2`, `-3`, ... before its extension; the final
+/// path comes back.
+pub fn export_session(root: &Path, session_id: &str, path: &Path) -> Result<PathBuf, String> {
+    let log = find_session_log(root, session_id)?;
+    let body = export_markdown(&log)?;
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    let mut candidate = path.to_path_buf();
+    let mut n = 2u32;
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut file) => {
+                file.write_all(body.as_bytes())
+                    .map_err(|e| format!("writing {}: {e}", candidate.display()))?;
+                file.flush().ok();
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate = numbered_variant(path, n);
+                n += 1;
+            }
+            Err(e) => return Err(format!("creating {}: {e}", candidate.display())),
+        }
+    }
+}
+
+/// The name `path` with `-N` before its extension: `notes.md` becomes
+/// `notes-2.md`, and a name without an extension becomes `notes-2`.
+fn numbered_variant(path: &Path, n: u32) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = match path.extension() {
+        Some(ext) => format!("{stem}-{n}.{}", ext.to_string_lossy()),
+        None => format!("{stem}-{n}"),
+    };
+    parent.join(name)
+}
+
+/// One line of detail for a tool call: its `description`, else its `path`,
+/// `file_path` or `command` (first line), else the arguments cut at 100
+/// characters. The arguments are a JSON object the tools agree on; one that
+/// does not parse yields the raw string cut.
+fn tool_call_detail(arguments: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(arguments) {
+        for key in ["description", "path", "file_path", "command"] {
+            if let Some(text) = value.get(key).and_then(Value::as_str) {
+                let first_line = text.trim().lines().next().unwrap_or_default().trim();
+                if !first_line.is_empty() {
+                    return first_line.chars().take(100).collect();
+                }
+            }
+        }
+    }
+    arguments.chars().take(100).collect()
+}
+
+/// Formats milliseconds since the Unix epoch as UTC `YYYY-MM-DD HH:MM:SS`,
+/// the export's date lines. The engine has no date crate (as the app has
+/// none), so the conversion is the same civil-from-days the app's clock
+/// uses.
+fn format_utc_ms(ms: u64) -> String {
+    let secs = ms / 1000;
+    let days = (secs / 86_400) as i64;
+    let secs_of_day = secs % 86_400;
+    let (year, month, mday) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{mday:02} {:02}:{:02}:{:02}",
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60
+    )
+}
+
+/// Days since the Unix epoch to a civil date (Howard Hinnant's
+/// `civil_from_days`): (year, month 1..=12, day 1..=31).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    // The era starts in March, so January and February belong to the next
+    // calendar year.
+    (y + i64::from(m <= 2), m as u32, d as u32)
 }

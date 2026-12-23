@@ -99,6 +99,10 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("/folder", "choose the session folder"),
     ("/effort", "set the effort: low, high or xhigh"),
     ("/help", "show this command list"),
+    // Sessions task STEP 3: the session on screen's own commands — rename
+    // its label and export its transcript to the download folder.
+    ("/rename", "rename the session on screen"),
+    ("/export", "export the session on screen"),
 ];
 
 /// The commands whose name starts with `query` (case-insensitive), in list
@@ -334,8 +338,11 @@ mod tests {
         let detect = detect_popup("/", 1).unwrap();
         popup.open_commands(detect);
         popup.set_items(command_items(""));
-        // Six commands; the selection starts on the first.
-        assert_eq!(popup.items.len(), 6);
+        // Every command is a row and the selection starts on the first. The
+        // row count is read from the list, so adding a command (the sessions
+        // task added /rename and /export) does not stale this test.
+        let rows = popup.items.len();
+        assert_eq!(rows, COMMANDS.len());
         assert_eq!(popup.selected, 0);
         popup.move_selection(1);
         assert_eq!(popup.selected, 1);
@@ -347,7 +354,7 @@ mod tests {
         for _ in 0..20 {
             popup.move_selection(1);
         }
-        assert_eq!(popup.selected, 5);
+        assert_eq!(popup.selected, rows - 1);
         for _ in 0..20 {
             popup.move_selection(-1);
         }

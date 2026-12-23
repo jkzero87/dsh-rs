@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{Hsla, font, FontWeight, TextSystem};
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{ElementSnapshot, TestQueryExt, TestWindowExt};
 use gpui_kit::{
     App, AppContext, Bounds, Entity, Pixels, TestAppContext, Window, WindowBounds, WindowOptions,
     px, size,
@@ -1097,6 +1097,7 @@ async fn idle_time_cell_shows_seconds_not_a_dash(cx: &mut TestAppContext) {
                 files_changed: None,
                 added: None,
                 removed: None,
+                archived: false,
             });
             view.open_session("sess-worked", cx);
             view.active_state_mut().unwrap().items.push(Item {
@@ -2960,6 +2961,7 @@ async fn two_hundred_rows_scroll_the_sidebar_in_a_900x600_window(cx: &mut TestAp
                     files_changed: None,
                     added: None,
                     removed: None,
+                    archived: false,
                 })
                 .collect();
             view
@@ -3297,6 +3299,7 @@ async fn the_folder_comes_from_the_row_and_locks_with_the_first_message(
                 files_changed: None,
                 added: None,
                 removed: None,
+                archived: false,
             });
             v.open_session("sess-loaded", cx);
         });
@@ -5763,5 +5766,595 @@ async fn he_then_enter_completes_help_and_the_next_enter_runs_it(
         notices[0].starts_with("Commands:"),
         "the muted line is not the help: {}",
         notices[0]
+    );
+}
+// ---------------------------------------------------------------------------
+// Sessions task STEP 3: the sidebar's search field, the row menu, the
+// in-place rename, the archive toggle and the export.
+// ---------------------------------------------------------------------------
+
+/// The fake engine of the session-action tests: `session/list` reads the
+/// items from `list_file` at request time (the test rewrites the file
+/// between phases, so a refresh after an update can carry the new state),
+/// `session/search` echoes the query into one snippet — and answers the
+/// query `aaa` a second late, so a late answer has something to lose the
+/// race with — and `session/update` / `session/export` answer OK / with a
+/// fixed path. Every frame lands in `record`.
+fn spawn_session_actions_server(record: &str, list_file: &str) -> Client {
+    let opts = ClientOpts {
+        // The fake server never touches the directory; /tmp always exists.
+        cwd: "/tmp".into(),
+        provider: "test".into(),
+        model: "test-model".into(),
+        reasoning_effort: "xhigh".into(),
+        max_tokens: 8192,
+    };
+    let script = format!(
+        r#"
+REC='{}'
+LIST='{}'
+while read -r line; do
+  printf '%s\n' "$line" >> "$REC"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*)
+      resp="{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1,\"agent\":{{\"name\":\"dsh-fake\"}}}}}}"
+      ;;
+    *session/list*)
+      items=$(cat "$LIST" | tr -d '\n')
+      resp="{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"items\":$items,\"taskMinutes\":[]}}}}"
+      ;;
+    *session/search*)
+      q=$(printf '%s' "$line" | sed -n 's/.*"query":"\([^"]*\)".*/\1/p')
+      if [ "$q" = "aaa" ]; then sleep 1; fi
+      resp="{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"items\":[{{\"sessionId\":\"sess-beta\",\"label\":\"Beta chat\",\"cwd\":\"/tmp/dsh-layout-test/beta\",\"updatedAt\":2000,\"snippet\":\"match for $q\"}}]}}}}"
+      ;;
+    *session/update*)
+      resp="{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+      ;;
+    *session/export*)
+      resp="{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"path\":\"/tmp/dsh-layout-test/Downloads/export-test.md\"}}}}"
+      ;;
+    *)
+      resp="{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"ok\":true}}}}"
+      ;;
+  esac
+  printf '%s\n' "$resp"
+done
+"#,
+        record, list_file
+    );
+    Client::spawn_with("/bin/sh", &["-c", &script], &opts)
+        .expect("spawn session-actions fake server")
+}
+
+/// The three sessions the tests serve: two live in
+/// `/tmp/dsh-layout-test/alpha` (one by label, one by folder) and one in
+/// `beta`. The filter word `alpha` finds the first and the third; `ñandú`
+/// finds none of them by label or folder — only a conversation hit can
+/// surface it.
+fn action_list_items() -> &'static str {
+    r#"[
+      {"sessionId":"sess-alpha","label":"Alpha work","cwd":"/tmp/dsh-layout-test/alpha","updatedAt":1000,"turns":1,"lastEnd":"completed"},
+      {"sessionId":"sess-beta","label":"Beta chat","cwd":"/tmp/dsh-layout-test/beta","updatedAt":2000,"turns":1,"lastEnd":"completed"},
+      {"sessionId":"sess-gamma","label":"Gamma notes","cwd":"/tmp/dsh-layout-test/alpha","updatedAt":3000,"turns":1,"lastEnd":"completed"}
+    ]"#
+}
+
+fn write_action_list(dir: &std::path::Path, items: &str) -> String {
+    let path = dir.join("list.json");
+    std::fs::write(&path, items).expect("write the fake session list");
+    path.to_string_lossy().to_string()
+}
+
+/// A session-actions test window: the fake server wired in, and the list
+/// read (three rows) before the test body runs.
+async fn open_session_actions_view(
+    cx: &mut TestAppContext,
+    record: &str,
+    list_file: &str,
+) -> (Entity<ChatView>, gpui_kit::AnyWindowHandle) {
+    let client = spawn_session_actions_server(record, list_file);
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, Some(client), CWD.into(), probe());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view
+        })
+    })
+    .await;
+    pump_view_until(cx, &view, "the session list arrived", |v| {
+        v.rows.len() == 3
+    });
+    (view, handle)
+}
+
+/// The search field filters the rows by label and folder at once: `alpha`
+/// keeps the session called Alpha and the one that ran in the alpha folder;
+/// Esc clears the field and brings every row back; `gamma` keeps the one
+/// called Gamma.
+#[gpui_kit::test]
+async fn the_search_field_filters_rows_by_label_and_folder(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            for (id, label, cwd) in [
+                ("sess-alpha", "Alpha work", "/tmp/dsh-layout-test/alpha"),
+                ("sess-beta", "Beta chat", "/tmp/dsh-layout-test/beta"),
+                ("sess-gamma", "Gamma notes", "/tmp/dsh-layout-test/alpha"),
+            ] {
+                view.rows.push(SessionRow {
+                    id: id.into(),
+                    label: label.into(),
+                    cwd: cwd.into(),
+                    updated: 0,
+                    running: false,
+                    waiting_approval: false,
+                    last_end: "completed".into(),
+                    worked_ms: 0,
+                    turns: 1,
+                    files_changed: None,
+                    added: None,
+                    removed: None,
+                    archived: false,
+                });
+            }
+            view
+        })
+    })
+    .await;
+    // Focus the field the way Ctrl+K would, then type with real keystrokes.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.session_search.update(cx, |s, cx| s.focus(window, cx));
+        });
+        window.render_frame(cx);
+        window.input("alpha", cx);
+    })
+    .unwrap();
+    // The field emits Change; the subscription that syncs the filter runs
+    // on the executor.
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let visible = view.update(cx, |v, _| {
+            v.rows
+                .iter()
+                .map(|row| (row.id.clone(), v.row_visible(row)))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            visible,
+            vec![
+                ("sess-alpha".to_string(), true),
+                ("sess-beta".to_string(), false),
+                ("sess-gamma".to_string(), true),
+            ],
+            "the filter must match on label and folder at once"
+        );
+        // The hidden row is gone from the tree, the visible ones are there.
+        assert!(
+            window.try_find("session-row-sess-beta").is_none(),
+            "a filtered-out row must leave the tree"
+        );
+        assert!(
+            window.try_find("session-row-sess-alpha").is_some(),
+            "the visible row must be in the tree"
+        );
+
+        // Esc clears the field and the filter.
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let (value, filter, visible) = view.update(cx, |v, cx| {
+            (
+                v.session_search.read(cx).value(),
+                v.session_filter.clone(),
+                v.rows.iter().filter(|row| v.row_visible(row)).count(),
+            )
+        });
+        assert_eq!(value, "", "Esc must clear the search field");
+        assert_eq!(filter, "", "Esc must clear the live filter");
+        assert_eq!(visible, 3, "every row must come back");
+        // A label word keeps the row it names.
+        window.input("gamma", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let visible = view.update(cx, |v, _| {
+            v.rows
+                .iter()
+                .filter(|row| v.row_visible(row))
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(visible, vec!["sess-gamma".to_string()]);
+    })
+    .unwrap();
+}
+
+/// Ctrl+K focuses the search field from anywhere in the window: the composer
+/// holds the focus (as it does from the moment the window opens), Ctrl+K moves
+/// it to the sidebar's search field.
+#[gpui_kit::test]
+async fn ctrl_k_focuses_the_search_field(cx: &mut TestAppContext) {
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), probe());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        // The composer holds the focus, like in the running window.
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.focus(window, cx));
+        });
+        window.render_frame(cx);
+        let before = view.update(cx, |v, cx| {
+            v.session_search
+                .read(cx)
+                .presentation()
+                .focus_handle()
+                .is_focused(window)
+        });
+        assert!(!before, "the search field must not start focused");
+        // A real keystroke: the binding registered by `ChatView::new` moves the
+        // focus from the composer to the sidebar's search field.
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        let focused = view.update(cx, |v, cx| {
+            v.session_search
+                .read(cx)
+                .presentation()
+                .focus_handle()
+                .is_focused(window)
+        });
+        assert!(focused, "Ctrl+K must focus the sidebar's search field");
+    })
+    .unwrap();
+}
+
+/// Sessions task STEP 3 (a): a query no row's label or folder matches goes to
+/// `session/search` after the debounce pause; the hits the live filter does
+/// not already show appear under an "IN CONVERSATIONS" header with their
+/// snippet. The hit here is found by its content alone, so the row itself is
+/// filtered out and only the conversation row shows.
+#[gpui_kit::test]
+async fn a_content_only_hit_appears_under_in_conversations(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "dsh-rs-session-search-conversations-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the test dir");
+    let rec = dir.join("frames.txt");
+    let list = write_action_list(&dir, action_list_items());
+    let record = rec.to_string_lossy().to_string();
+    let list_path = list.clone();
+    let (view, handle) = open_session_actions_view(cx, &record, &list_path).await;
+
+    // A word no label or folder contains: only a conversation hit can surface
+    // it. Focus the field the way Ctrl+K would, then type with real keystrokes.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.session_search.update(cx, |s, cx| s.focus(window, cx));
+        });
+        window.render_frame(cx);
+        window.input("ñandú", cx);
+    })
+    .unwrap();
+
+    // The kit runs the background clock, so the 300 ms debounce does not
+    // elapse on its own: let the Change subscription arm the ask, then advance
+    // the clock past the pause so the timer fires and the ask goes out.
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+
+    // The engine answers on its own thread; wait for the hit, never for time.
+    pump_view_until(cx, &view, "the conversation-search answer", |v| {
+        !v.search_hits.is_empty()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // No row matches "ñandú", so the hit shows only under IN CONVERSATIONS.
+        assert!(
+            window.try_find("in-conversations").is_some(),
+            "the IN CONVERSATIONS section must appear for a content-only hit"
+        );
+        assert!(
+            window.try_find("in-conversation-sess-beta").is_some(),
+            "the conversation hit must be listed under the header"
+        );
+        assert!(
+            window.try_find("session-row-sess-beta").is_none(),
+            "a hit found by content alone must not also show as a row"
+        );
+        // The span split that paints the match in cyan is unit-tested in
+        // search_filter_and_snippet_spans; here the section and its row are
+        // what matter.
+    })
+    .unwrap();
+}
+
+/// Sessions task STEP 3 (a): a late answer for an older query is dropped. The
+/// field moved on — a newer generation and a newer filter — so the stale
+/// answer must not replace the hits the newer query already folded in.
+#[gpui_kit::test]
+async fn a_late_search_answer_for_an_older_query_is_dropped(cx: &mut TestAppContext) {
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), probe());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view
+        })
+    })
+    .await;
+
+    // The field settled on "bbb" (generation 5) and its answer folded in.
+    let bbb = serde_json::json!({
+        "items": [{ "sessionId": "sess-bbb", "label": "Bbb", "snippet": "match for bbb" }]
+    });
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.session_filter = "bbb".to_string();
+            v.search_generation = 5;
+            v.on_session_search_response("bbb", 5, Some(bbb), cx);
+        })
+    });
+    let before = cx.update(|app| view.update(app, |v, _| v.search_hits.clone()));
+    assert_eq!(before.len(), 1, "the newer answer must fold in");
+
+    // A LATE answer for the older query "aaa" (generation 1) arrives now.
+    let aaa = serde_json::json!({
+        "items": [{ "sessionId": "sess-aaa", "label": "Aaa", "snippet": "match for aaa" }]
+    });
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_session_search_response("aaa", 1, Some(aaa), cx);
+        })
+    });
+
+    let after = cx.update(|app| view.update(app, |v, _| v.search_hits.clone()));
+    assert_eq!(after.len(), 1, "the late answer must not add hits");
+    assert_eq!(after[0].session_id, "sess-bbb", "the newer hits must stay");
+    assert!(
+        after[0].snippet.contains("bbb"),
+        "the newer snippet must not be replaced by the late one"
+    );
+}
+
+/// Render frames until the kit menu item with this accessible label is
+/// observed. The menu draws in a deferred layer, so the caller parks the
+/// executor first (the menu only lands once the deferred pass runs); this
+/// then normally finds it on the first frame and fails loudly if it never
+/// opened.
+fn menu_item(window: &mut Window, label: &str, cx: &mut App) -> ElementSnapshot {
+    for _ in 0..12 {
+        window.render_frame(cx);
+        if let Some(item) = window.try_find_by_label(label) {
+            return item;
+        }
+    }
+    panic!("the row menu never offered {label:?}")
+}
+
+/// Sessions task STEP 3 (b): right click on a row opens the row menu — Rename,
+/// Archive and Export — the kit menu. The menu is drawn in a deferred layer,
+/// so the executor is parked after the press before the items are looked for.
+/// Opening the menu closes the hover tooltip. `row_hover` stays set so a
+/// "⋯" dropdown keeps its trigger element (only the tooltip card goes away).
+#[gpui_kit::test]
+async fn row_menu_opens_from_a_right_click(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "dsh-rs-session-actions-rightclick-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the test dir");
+    let rec = dir.join("frames.txt");
+    let list = write_action_list(&dir, action_list_items());
+    let record = rec.to_string_lossy().to_string();
+    let list_path = list.clone();
+    let (view, handle) = open_session_actions_view(cx, &record, &list_path).await;
+
+    // Hover first: the row registers the hover, which opening the menu must
+    // clear — that is the "the tooltip closes when the menu opens" behaviour.
+    cx.update_window(handle, |_, window, cx| {
+        window.hover("session-row-sess-beta", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let hovered = cx.update(|app| view.update(app, |v, _| v.row_hover.clone()));
+    assert_eq!(
+        hovered.as_deref(),
+        Some("sess-beta"),
+        "hovering a row must register it before the menu opens"
+    );
+
+    // Put a tooltip card on screen so that closing it by the menu is
+    // observable (the delayed show itself is not waited for).
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            v.row_tooltip = Some(RowTooltip {
+                id: "sess-beta".into(),
+                label: "Beta chat".into(),
+                path: "/tmp/dsh-layout-test/beta".into(),
+                turns: 0,
+                worked_ms: 0,
+                clock: "17:47".into(),
+                files_changed: None,
+                added: None,
+                removed: None,
+            });
+        });
+    });
+    let tooltip_before = cx.update(|app| view.update(app, |v, _| v.row_tooltip.is_some()));
+    assert!(
+        tooltip_before,
+        "the tooltip card must be on screen before the menu opens"
+    );
+
+    // Right click: the context menu opens in a deferred layer.
+    cx.update_window(handle, |_, window, cx| {
+        window.right_click("session-row-sess-beta", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        let rename = menu_item(window, "Rename", cx);
+        let archive = menu_item(window, "Archive", cx);
+        let export = menu_item(window, "Export", cx);
+        // A non-archived, non-running session offers a live Archive (the kit
+        // reports "not disabled" as None, "disabled" as Some(true)).
+        assert_ne!(
+            archive.disabled(),
+            Some(true),
+            "Archive must be enabled for a non-archived, non-running session"
+        );
+        // Every menu item sits inside the window.
+        for item in [&rename, &archive, &export] {
+            let b = item.bounds();
+            assert!(
+                b.origin.y >= px(0.) && b.origin.x >= px(0.),
+                "a menu item lies outside the window: {b:?}"
+            );
+        }
+    })
+    .unwrap();
+
+    // Opening the menu closed the tooltip card that was on screen.
+    let tooltip = cx.update(|app| view.update(app, |v, _| v.row_tooltip.clone()));
+    assert!(
+        tooltip.is_none(),
+        "the hover tooltip must close when the menu opens"
+    );
+}
+
+/// Sessions task STEP 3 (b): the "⋯" button that appears on hover opens the
+/// same menu, and clicking it does not open the session (the wrapper stops the
+/// press from reaching the row's own click).
+#[gpui_kit::test]
+async fn row_menu_opens_from_the_hover_dots_button(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "dsh-rs-session-actions-dots-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the test dir");
+    let rec = dir.join("frames.txt");
+    let list = write_action_list(&dir, action_list_items());
+    let record = rec.to_string_lossy().to_string();
+    let list_path = list.clone();
+    let (view, handle) = open_session_actions_view(cx, &record, &list_path).await;
+
+    // Hover the row: the "⋯" button appears, then click it.
+    cx.update_window(handle, |_, window, cx| {
+        window.hover("session-row-sess-beta", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("row-more-sess-beta").is_some(),
+            "the hover \"⋯\" button must appear on the row"
+        );
+        window.click("row-more-sess-beta", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        menu_item(window, "Rename", cx);
+        menu_item(window, "Archive", cx);
+        menu_item(window, "Export", cx);
+    })
+    .unwrap();
+
+    // The press opened the menu, not the session: the active session is
+    // untouched (it was never sess-beta).
+    let active = cx.update(|app| view.update(app, |v, _| v.active.clone()));
+    assert_ne!(
+        active.as_deref(),
+        Some("sess-beta"),
+        "clicking the \"⋯\" button must not open the session, got {active:?}"
+    );
+}
+
+/// The pure pieces of the search field: the filter matches label and folder
+/// case-insensitively, the snippet's match span is exactly the query, and
+/// the export file name is the label plus the local date.
+#[test]
+fn search_filter_and_snippet_spans() {
+    let row = SessionRow {
+        id: "s".into(),
+        label: "El ñandú y la mañana".into(),
+        cwd: "/home/jkzero/projects/MAÑANA".into(),
+        updated: 0,
+        running: false,
+        waiting_approval: false,
+        last_end: "completed".into(),
+        worked_ms: 0,
+        turns: 1,
+        files_changed: None,
+        added: None,
+        removed: None,
+        archived: false,
+    };
+    assert!(super::session_actions::row_matches_filter(&row, ""));
+    assert!(super::session_actions::row_matches_filter(&row, "ñandú"));
+    assert!(super::session_actions::row_matches_filter(&row, "MAÑANA"));
+    assert!(super::session_actions::row_matches_filter(&row, "la"));
+    assert!(!super::session_actions::row_matches_filter(&row, "nope"));
+    // The snippet's spans: the match in cyan, the rest muted, joined back
+    // into the snippet.
+    let spans =
+        super::session_actions::snippet_spans("el ñandú comió a las ocho", "ñandú");
+    assert_eq!(spans.len(), 3, "before, match, after");
+    assert!(!spans[0].1, "the text before the match is muted");
+    assert!(spans[1].1, "the match is cyan");
+    assert_eq!(spans[1].0, "ñandú");
+    assert!(!spans[2].1);
+    assert_eq!(
+        spans.iter().map(|(t, _)| t.as_str()).collect::<String>(),
+        "el ñandú comió a las ocho"
+    );
+    // A query with no match in the snippet keeps it whole and muted.
+    let spans = super::session_actions::snippet_spans("sin palabra", "zzz");
+    assert_eq!(spans.len(), 1);
+    assert!(!spans[0].1);
+    // The export file name: the label with the unsafe characters turned
+    // into dashes, plus the local date.
+    let name = super::session_actions::export_file_name("El ñandú: mañana!");
+    assert!(
+        name.starts_with("El ñandú- mañana-"),
+        "got {name}"
+    );
+    assert!(name.ends_with(".md"));
+    let today = super::session_actions::local_date_string();
+    assert!(name.ends_with(&format!("{today}.md")), "got {name}");
+    let empty = super::session_actions::export_file_name("");
+    assert_eq!(empty, format!("session-{today}.md"), "got {empty}");
+    assert_eq!(today.len(), 10, "the date is YYYY-MM-DD: {today}");
+    assert!(
+        today.chars().filter(|c| *c == '-').count() == 2,
+        "the date is YYYY-MM-DD: {today}"
     );
 }

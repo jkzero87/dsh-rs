@@ -18,6 +18,12 @@ pub(crate) enum SendKind {
     Effort(String),
     /// `/help`: show the command list as one muted notice.
     Help,
+    /// Sessions task STEP 3: `/rename` (alone: the row's label becomes the
+    /// rename field) or `/rename <name>` (the new title sent right away).
+    Rename(String),
+    /// Sessions task STEP 3: `/export` — the session on screen's Markdown
+    /// to the download folder.
+    Export,
     /// A one-word `/…` that is not a known command and not a path.
     UnknownCommand,
 }
@@ -25,6 +31,8 @@ pub(crate) enum SendKind {
 /// Classify a trimmed Send. `/compact` and `/compact <text>` (also across a
 /// line break) compact on demand; `/new`, `/stop`, `/folder` and `/help` are
 /// commands with no argument; `/effort` and `/effort <level>` carry the effort;
+/// `/rename` alone and `/rename <name>` rename the session on screen, and
+/// `/export` exports it (sessions task STEP 3);
 /// a single word starting with `/` that is none of these and not a path is an
 /// unknown command; everything else is a message. `/compactar` and a `/compact`
 /// inside a sentence stay ordinary messages.
@@ -49,6 +57,18 @@ pub(crate) fn classify_send(text: &str) -> SendKind {
     }
     if text == "/help" {
         return SendKind::Help;
+    }
+    // Sessions task STEP 3: `/rename` (alone) and `/rename <name>` carry
+    // the session on screen's new title; `/export` writes it to the
+    // download folder.
+    if text == "/export" {
+        return SendKind::Export;
+    }
+    if text == "/rename" {
+        return SendKind::Rename(String::new());
+    }
+    if let Some(rest) = text.strip_prefix("/rename ") {
+        return SendKind::Rename(rest.trim().to_string());
     }
     if let Some(rest) = text.strip_prefix("/effort") {
         // `/effort` alone, or `/effort` followed by whitespace and the level.
