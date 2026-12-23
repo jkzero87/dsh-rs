@@ -172,6 +172,10 @@ impl ChatView {
                         PendingRequest::SessionExport { session } => {
                             self.on_export_response(&session, result, error, cx)
                         }
+                        // "Go back" task: the fork's answer opens the copy.
+                        PendingRequest::Fork { source, text } => {
+                            self.on_fork_response(&source, text, result, error, cx)
+                        }
                     }
                 }
                 // Interrupt acks need no handling: the server ends the turn
@@ -788,7 +792,9 @@ impl ChatView {
                 chat.notice = Some(format!("Could not open the session log: {e}"));
             }
             None => {
-                chat.notice = None;
+                // "Go back" task: a copy's owed notice shows with its opened
+                // log; every other session's notice clears as before.
+                chat.notice = chat.open_notice.take();
                 let events = result
                     .as_ref()
                     .and_then(|r| r.get("events"))
@@ -899,6 +905,59 @@ impl ChatView {
                 s.scroll_to_end(cx);
             });
         }
+        cx.notify();
+    }
+
+    /// "Go back" task: the `session/fork` answer. On error the source
+    /// chat's notice says why. On OK the answer's new session id gets a
+    /// `Loaded` chat built like the one `open_session` makes — but with
+    /// the source's folder and effort, because the new session is not in
+    /// the sidebar rows yet — carrying the message's text as its draft
+    /// and the copy's notice as its `open_notice` (the events answer
+    /// moves it to `notice`). Opening it folds the copy's log; the list
+    /// refresh brings its sidebar row.
+    pub(crate) fn on_fork_response(
+        &mut self,
+        source: &str,
+        text: String,
+        result: Option<Value>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(error) = error {
+            if let Some(chat) = self.sessions.get_mut(source) {
+                chat.notice = Some(format!("Could not go back: {error}"));
+            }
+            cx.notify();
+            return;
+        }
+        let Some(new_id) = result
+            .and_then(|r| r.get("sessionId").and_then(Value::as_str).map(str::to_string))
+        else {
+            return;
+        };
+        let (folder, effort) = self
+            .sessions
+            .get(source)
+            .map(|chat| (chat.folder.clone(), chat.effort.clone()))
+            .unwrap_or((None, self.default_effort.clone()));
+        let cwd = folder.clone().unwrap_or_else(|| self.cwd.clone());
+        let mut chat = SessionChat::new(
+            ChatState::new(cwd),
+            SessionKind::Loaded,
+            folder,
+            effort,
+        );
+        // The message's text waits in the copy's text box — not sent — and
+        // the copy owes the user one muted line about what the copy is.
+        chat.draft = text;
+        chat.open_notice = Some(
+            "Copy of the session up to here. Files changed after this message were not restored."
+                .to_string(),
+        );
+        self.sessions.insert(new_id.clone(), chat);
+        self.open_session(&new_id, cx);
+        self.request_list(None);
         cx.notify();
     }
 

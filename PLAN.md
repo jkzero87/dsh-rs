@@ -102,8 +102,8 @@ All done, each with its commit:
 3. [x] Permission choice (Ask or Auto)
 4. [ ] Model choice
 5. [x] Images: pasted images done (Ctrl+V); other attachments not done
-6. Questions with options
-7. Go back to an earlier message
+6. [x] Questions with options
+7. [x] Go back to an earlier message
 8. Root terminal, repeated-call reminder, verified sources
 9. E5 engine core
 

@@ -203,6 +203,10 @@ struct SessionChat {
     /// A muted line above the input: the last resume's error, or a log that
     /// would not load. Cleared on the next successful message.
     notice: Option<String>,
+    /// "Go back" task: the muted line a forked copy owes the user — set
+    /// when the copy is created, moved to [`notice`] when its log opens
+    /// (the answer that sets `notice` to `None` takes it instead).
+    open_notice: Option<String>,
     /// The 2026-12-21 audit: the wrong-folder warning. Two tasks that said
     /// "Repo: ~/biblioteca" were sent from a session whose folder was
     /// ~/dsh-rs. When the text to send names another repo folder, the first
@@ -269,6 +273,7 @@ impl SessionChat {
             effort,
             prompted: false,
             notice: None,
+            open_notice: None,
             repo_warning: None,
             queue: Vec::new(),
             // Design task step 5: the task list starts collapsed; a click in
@@ -362,6 +367,11 @@ enum PendingRequest {
     /// `/export` command. The answer carries the final path as a muted
     /// notice in the session's transcript.
     SessionExport { session: String },
+    /// "Go back" task: a `session/fork` of the session on screen at a turn
+    /// ("Go back" on one of its user messages). `source` is the session
+    /// the fork came from; `text` is the message's text, which goes back
+    /// in the copy's text box once the new session's log is open.
+    Fork { source: String, text: String },
 }
 
 /// Dock-polish task STEP 2: at most this many list requests per turn when

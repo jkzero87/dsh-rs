@@ -215,6 +215,67 @@ impl ChatView {
         cx.notify();
     }
 
+    /// "Go back" task (Juan 2026-12-23): a user message's "Go back" opens a
+    /// copy of the session that ends just before it, with the message's
+    /// text back in the text box, not sent. Nothing happens when there is
+    /// no session on screen, its turn runs, or the item is not a user
+    /// bubble. Turn 1 needs no engine round trip — a fresh session is the
+    /// copy. Turn 2 and up: `session/fork` with the turn; the answer builds
+    /// the copy (server_events.rs).
+    pub(crate) fn go_back(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_id) = self.active.clone() else {
+            return;
+        };
+        let (turn, text) = {
+            let Some(chat) = self.sessions.get(&session_id) else {
+                return;
+            };
+            if chat.state.turn_running() {
+                return;
+            }
+            let Some(turn) = chat.state.turn_of_item(index) else {
+                return;
+            };
+            let Some(item) = chat.state.items.get(index) else {
+                return;
+            };
+            (turn, item.text.clone())
+        };
+        if turn >= 2 {
+            // Turn 2 and up: the engine forks the session at the turn —
+            // the copy ends just before the message. The answer opens the
+            // copy with the text in its text box.
+            if let Some(client) = &self.client {
+                let request_id = client.request(
+                    "session/fork",
+                    json!({ "sessionId": session_id, "turn": turn }),
+                );
+                self.pending_requests.insert(
+                    request_id,
+                    PendingRequest::Fork {
+                        source: session_id,
+                        text,
+                    },
+                );
+            }
+        } else {
+            // Turn 1: the copy is a fresh session — the source's folder
+            // and effort ride along through `new_session` — and the
+            // message's text goes back in the text box, not sent.
+            self.new_session(cx);
+            self.textarea.update(cx, |s, cx| {
+                s.set_value(&text, window, cx);
+                s.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
     /// Send one prompt out (piece 10 step 7): the part of `send` that puts
     /// a message on the wire. No window, no textarea, no draft — it serves
     /// the first send, the resume's OK branch and the queue alike. The

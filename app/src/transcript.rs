@@ -156,12 +156,48 @@ impl ChatView {
                     }
                     col.into_any_element()
                 };
-                div()
+                // "Go back" task (Juan 2026-12-23): the row's "Go back"
+                // button opens a copy of the session that ends just before
+                // this message. It shows only when the message names a
+                // turn and no turn runs; it is invisible until the mouse
+                // is over the row (gpui group / group_hover) — `invisible`
+                // keeps its space, so the row's height never changes.
+                let show_go_back =
+                    chat.state.turn_of_item(index).is_some() && !chat.state.turn_running();
+                let mut row = div()
                     .w_full()
                     .px_4()
                     .flex()
                     .justify_end()
-                    .child(
+                    .items_center()
+                    .group(format!("user-row-{index}"));
+                if show_go_back {
+                    row = row.child(
+                        div()
+                            .id(format!("go-back-{index}"))
+                            .text_size(px(14.))
+                            .text_color(theme::nn_dim_ink())
+                            .group_hover(format!("user-row-{index}"), |style| {
+                                style.visible().text_color(theme::nn_cyan())
+                            })
+                            .mr(px(10.))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .invisible()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                    if let Some(view) = weak.upgrade() {
+                                        view.update(cx, |view, cx| {
+                                            view.go_back(index, window, cx);
+                                        });
+                                    }
+                                }
+                            })
+                            .child("Go back"),
+                    );
+                }
+                row.child(
                     // Piece 10 step 5: the skin's user bubble — the card
                     // `#081820E0` with a `--nn-line` edge, a 3 px magenta
                     // left bar and the `-4px 0 14px #FF2E8822` glow. GPUI
@@ -198,7 +234,7 @@ impl ChatView {
                         // "@" file mentions are drawn in cyan inside the sent
                         // message (the prompt still receives the plain text).
                         .child(content),
-                    )
+                )
             }
             // Reasoning row: left-aligned with the same left edge, size and
             // muted colour as the tool rows (Juan 2026-12-18); a plain div,
@@ -307,6 +343,7 @@ impl ChatView {
                     if !chat.state.turn_running() {
                         col = col.child(
                             div()
+                                .mt(px(10.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_size(px(16.))
                                 .text_color(theme::nn_ink())
@@ -318,6 +355,8 @@ impl ChatView {
                         if !answered {
                             col = col.child(
                                 div()
+                                    .mt(px(8.))
+                                    .w_full()
                                     .flex()
                                     .flex_row()
                                     .flex_wrap()
@@ -326,6 +365,8 @@ impl ChatView {
                                         |(oi, option)| {
                                             div()
                                                 .id(format!("ask-option-{index}-{oi}"))
+                                                .max_w_full()
+                                                .whitespace_normal()
                                                 .cursor_pointer()
                                                 .px_3()
                                                 .py_1()

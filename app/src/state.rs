@@ -475,6 +475,17 @@ pub struct ChatState {
     /// line "(N of 2)"; a reply that was not cut — which the `tool/call`
     /// below marks — or a new turn restarts the count.
     auto_continues: u32,
+    /// "Go back" task: the turn number of the turn in progress, from
+    /// `turn/start`'s `data.turn`. Every `user/message` that pushes a user
+    /// bubble records it in `user_turns`, so a user message can name the
+    /// turn it belongs to.
+    current_turn: u64,
+    /// "Go back" task: the turn of every user bubble pushed so far, in
+    /// order. [`turn_of_item`] maps a user item's position among the user
+    /// items to its turn — the turn lives here, not on the item, since
+    /// other items are inserted in the middle of the list and an index
+    /// cannot be stored on it.
+    user_turns: Vec<u64>,
 
     /// The session's task list, from its `todo_write` calls (dsh's
     /// todo_write). `None` until the first `todo_write` of the session: the
@@ -570,6 +581,8 @@ impl ChatState {
             approvals: HashMap::new(),
             turn_active: false,
             auto_continues: 0,
+            current_turn: 0,
+            user_turns: Vec::new(),
             todos: None,
             todos_stale: false,
             running_jobs: 0,
@@ -814,6 +827,23 @@ impl ChatState {
         self.turn_active
     }
 
+    /// "Go back" task: the turn a User item belongs to. `None` when the
+    /// item is not a user bubble; otherwise the number of user items
+    /// before `index` picks the recorded turn at that position. The turn
+    /// lives in `user_turns`, not on the item: other items are inserted in
+    /// the middle of the list, so an item's index cannot be stored on it.
+    pub fn turn_of_item(&self, index: usize) -> Option<u64> {
+        if self.items.get(index).map(|item| item.kind) != Some(ItemKind::User) {
+            return None;
+        }
+        let position = self
+            .items[..index]
+            .iter()
+            .filter(|item| item.kind == ItemKind::User)
+            .count();
+        self.user_turns.get(position).copied()
+    }
+
     /// Piece 11: fold or unfold a file-changes card. The card starts folded;
     /// unfolding shows the per-file rows.
     pub fn toggle_changes_card(&mut self, index: usize) {
@@ -855,6 +885,9 @@ impl ChatState {
         match ty {
             "turn/start" => {
                 self.turn_active = true;
+                // "Go back" task: remember the turn the window is on —
+                // every user bubble of it records this number.
+                self.current_turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
                 // Step 7: a new turn restarts the step counter and clears the
                 // previous turn's failure flag.
                 self.step = 0;
@@ -998,6 +1031,9 @@ impl ChatState {
                         },
                         ch,
                     );
+                    // "Go back" task: the bubble records the turn it
+                    // belongs to, in the order the bubbles arrive.
+                    self.user_turns.push(self.current_turn);
                 }
             }
             "assistant/message" => {
@@ -2429,6 +2465,72 @@ mod tests {
             ] }),
         )));
         assert!(st.has_messages(), "a user message is a message");
+    }
+
+    /// "Go back" task: two turns folded from events, then an item inserted
+    /// between them (a file-changes card lands mid-list); `turn_of_item`
+    /// still answers 1 and 2.
+    #[test]
+    fn turn_of_item_survives_an_item_inserted_between_turns() {
+        let mut st = ChatState::new("");
+        feed(
+            &mut st,
+            vec![
+                Feed::Msg(AppMsg::Event(env(
+                    "turn/start",
+                    json!({ "turn": 1 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "user/message",
+                    json!({ "turn": 1, "step": 1, "source": { "kind": "user" }, "content": [
+                        { "type": "text", "text": "one" }
+                    ] }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "turn/start",
+                    json!({ "turn": 2 }),
+                ))),
+                Feed::Msg(AppMsg::Event(env(
+                    "user/message",
+                    json!({ "turn": 2, "step": 1, "source": { "kind": "user" }, "content": [
+                        { "type": "text", "text": "two" }
+                    ] }),
+                ))),
+            ],
+        );
+        let first = st
+            .items
+            .iter()
+            .position(|i| i.kind == ItemKind::User)
+            .unwrap();
+        let second = st
+            .items
+            .iter()
+            .rposition(|i| i.kind == ItemKind::User)
+            .unwrap();
+        // An item inserted between the two turns, like the file-changes
+        // card piece 11 lands after its turn.
+        st.items.insert(
+            second,
+            Item {
+                kind: ItemKind::FileChanges,
+                text: String::new(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            },
+        );
+        let second = st
+            .items
+            .iter()
+            .rposition(|i| i.kind == ItemKind::User)
+            .unwrap();
+        assert_eq!(st.turn_of_item(first), Some(1));
+        assert_eq!(st.turn_of_item(second), Some(2));
+        // A row that is not a user bubble has no turn.
+        assert_eq!(st.turn_of_item(first + 1), None);
     }
 
     /// push_notice appends one muted line and reports the appended change.
