@@ -162,6 +162,10 @@ impl Model for LiveModel {
     }
 
     fn turn(&mut self, request: &str) -> Result<Turn, String> {
+        // Images: the `[image: <file>]` markers of the user messages become
+        // `image_url` parts in the bytes that go to the server; the
+        // conversation and the session log keep the markers.
+        let request = crate::images::expand_images(request);
         // stdin closed: stop before the next model step; the loop logs the
         // step end and the turn end around this error (serve's exit path).
         if self.interrupted.load(Ordering::SeqCst) {
@@ -347,6 +351,8 @@ impl Summarizer for LiveSummarizer {
         if self.interrupted.load(Ordering::SeqCst) {
             return Err(self.interrupted_message());
         }
+        // Images: expand the markers in the bytes that go to the server.
+        let request = crate::images::expand_images(request);
         let started = Instant::now();
         let result = match &self.live {
             // The on-demand path: the session's flag cuts the call mid-flight.

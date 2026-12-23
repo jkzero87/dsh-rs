@@ -406,7 +406,10 @@ impl ChatView {
                             self.notify(NotifyEvent::ApprovalNeeded { command }, cx);
                         }
                     }
-                    return approval_shown;
+                    // Images: the card landed, but the desktop is not asked
+                    // for attention for it — the request is answered here,
+                    // auto-granted or waiting on the card.
+                    return false;
                 }
                 false
             }

@@ -390,8 +390,8 @@ struct ChatView {
     row_tooltip: Option<RowTooltip>,
     /// STEP 2 of the status strip task: the engine's time-estimate sample —
     /// the top-level `taskMinutes` of the last `session/list`: the durations
-    /// in minutes of every completed turn of 10 minutes or more in all
-    /// sessions, oldest first, newest 60. The cwd filter does not touch it.
+    /// in minutes of every completed turn of 1 minute or more in all
+    /// sessions, oldest first, newest 12. The cwd filter does not touch it.
     task_minutes: Vec<f64>,
     // Correction 1b: `eta_frozen` moved to `SessionChat` — the estimate is
     // per session, so the sidebar's running rows can read their own.

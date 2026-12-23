@@ -14,6 +14,7 @@ pub mod bash_output;
 pub mod compaction;
 pub mod conversation;
 pub mod escalation;
+pub mod images;
 pub mod instructions;
 pub mod jobs;
 pub mod live;

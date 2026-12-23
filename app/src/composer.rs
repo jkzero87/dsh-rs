@@ -1,5 +1,6 @@
 use super::*;
 use gpui_kit::component::SemanticThemeTokens;
+use gpui_kit::component::input::Paste as InputPaste;
 
 impl ChatView {
 
@@ -648,6 +649,55 @@ impl ChatView {
                     }
                 }
             })
+            // Images: Ctrl+V of a clipboard image saves its bytes to the
+            // images folder and inserts the `[image: <file>]` marker at the
+            // cursor; any other paste falls through untouched, so text
+            // pastes as before.
+            .capture_action({
+                let weak = weak.clone();
+                move |_: &InputPaste, window: &mut Window, cx: &mut App| {
+                    let Some(view) = weak.upgrade() else {
+                        return;
+                    };
+                    let Some(item) = cx.read_from_clipboard() else {
+                        return;
+                    };
+                    let Some(image) = item.entries().iter().find_map(|entry| match entry {
+                        ClipboardEntry::Image(image) => Some(image),
+                        _ => None,
+                    }) else {
+                        return;
+                    };
+                    let ext = match image.format {
+                        ImageFormat::Png => "png",
+                        ImageFormat::Jpeg => "jpg",
+                        ImageFormat::Webp => "webp",
+                        ImageFormat::Gif => "gif",
+                        _ => return,
+                    };
+                    match save_pasted_image(&image.bytes, ext) {
+                        Ok(name) => {
+                            let marker = format!("[image: {name}] ");
+                            view.update(cx, |view, cx| {
+                                view.textarea.update(cx, |textarea, cx| {
+                                    textarea.insert(marker, window, cx);
+                                });
+                                cx.notify();
+                            });
+                        }
+                        Err(error) => {
+                            view.update(cx, |view, cx| {
+                                if let Some(chat) = view.active_chat_mut() {
+                                    chat.notice =
+                                        Some(format!("Could not save the image: {error}"));
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }
+                    cx.stop_propagation();
+                }
+            })
             .child(text_box)
             .children(self.popup_element(weak.clone()))
             .into_any_element();
@@ -971,4 +1021,53 @@ impl ChatView {
         queue_slot
     }
 
+}
+
+/// Images: the local date-time stamp of a pasted image's file name,
+/// `<YYYYMMDD>-<HHMMSS>` at the machine's UTC offset — the same conversion
+/// the sidebar clock does, with [`civil_from_days`] and
+/// [`local_utc_offset_secs`].
+fn local_stamp() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let local = now + local_utc_offset_secs();
+    let (year, month, day) = civil_from_days(local.div_euclid(86_400));
+    let hour = local.div_euclid(3_600).rem_euclid(24);
+    let minute = local.div_euclid(60).rem_euclid(60);
+    let second = local.rem_euclid(60);
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+/// Images: save pasted image bytes as `<local date>-<local time>-<n>.<ext>`
+/// in `~/.local/share/dsh-rs/images` (the folder 0700, the file 0600), never
+/// overwriting a file: `create_new` fails on a name already on disk and the
+/// loop moves to the next `n`. Returns the file name on success.
+fn save_pasted_image(bytes: &[u8], ext: &str) -> Result<String, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let home = std::env::home_dir().ok_or("no home folder")?;
+    let dir = home.join(".local/share/dsh-rs/images");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let stamp = local_stamp();
+    for n in 1u64.. {
+        let name = format!("{stamp}-{n}.{ext}");
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(&name))
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        // The open mode above is masked by umask; set 0600 for sure.
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        return Ok(name);
+    }
+    Err("no free image name".to_string())
 }
