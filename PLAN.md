@@ -104,7 +104,7 @@ All done, each with its commit:
 5. [x] Images: pasted images done (Ctrl+V); other attachments not done
 6. [x] Questions with options
 7. [x] Go back to an earlier message
-8. Root terminal, repeated-call reminder, verified sources (repeated-call reminder done)
+8. [x] repeated-call reminder, [x] root terminal, [ ] verified sources
 9. E5 engine core
 
 Second GPU (when it is mounted): measure one card against two, then choose the mode.

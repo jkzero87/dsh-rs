@@ -1601,7 +1601,17 @@ impl LocalTools {
         call_id: &str,
     ) -> (String, bool) {
         match plan {
-            ValidatedCall::Bash(plan) => self.bash_apply(plan, !escalated, call_id),
+            ValidatedCall::Bash(plan) => {
+                let (content, is_error) = self.bash_apply(plan, !escalated, call_id);
+                // A sudo that failed inside the sandbox: point at the root
+                // terminal tool when it is installed.
+                let run_as_root =
+                    format!("{}/.local/bin/run_as_root", self.home_dir.trim_end_matches('/'));
+                match root_terminal_hint(&plan.command, &content, &run_as_root) {
+                    Some(hint) => (format!("{content}\n\n{hint}"), is_error),
+                    None => (content, is_error),
+                }
+            }
             ValidatedCall::Edit(plan) => self.edit_apply(plan, escalated),
             ValidatedCall::Write(plan) => self.write_apply(plan, escalated),
         }
@@ -2057,5 +2067,65 @@ fn resolve_why(shown: &str, error: &std::io::Error) -> String {
             format!("cannot resolve \"{shown}\": a parent path segment is not a directory")
         }
         _ => format!("cannot resolve \"{shown}\": {}", io_why(error)),
+    }
+}
+
+/// Whether `command` holds `word` as a whole word: no letter, digit or
+/// underscore on either side, so `sudo_log.txt` is not a `sudo` command.
+fn has_whole_word(command: &str, word: &str) -> bool {
+    let free = |c: Option<char>| !matches!(c, Some(c) if c.is_alphanumeric() || c == '_');
+    command.match_indices(word).any(|(start, _)| {
+        let before = command[..start].chars().next_back();
+        let after = command[start + word.len()..].chars().next();
+        free(before) && free(after)
+    })
+}
+
+/// The hint appended to a `bash` result when sudo failed and the root
+/// terminal tool is installed: the command asks for sudo as a whole word,
+/// the result carries sudo's failure marker "sudo:", and `run_as_root`
+/// (the absolute path of the root-terminal entry point) exists. `None`
+/// when the hint does not apply.
+fn root_terminal_hint(command: &str, text: &str, run_as_root: &str) -> Option<String> {
+    if !has_whole_word(command, "sudo") || !text.contains("sudo:") {
+        return None;
+    }
+    if !Path::new(run_as_root).exists() {
+        return None;
+    }
+    Some(format!(
+        "[sudo does not work in this shell. To run a command as root: {run_as_root} \"one short reason\" \"the command, without sudo\", with sandbox_permissions danger-full-access. A window opens and the user types the password there.]"
+    ))
+}
+
+#[cfg(test)]
+mod root_terminal_hint_tests {
+    use super::root_terminal_hint;
+
+    #[test]
+    fn hint_for_failed_sudo() {
+        let command = "sudo systemctl restart nginx";
+        let text = "sudo: a password is required";
+        let hint = root_terminal_hint(command, text, "/tmp").expect("a hint for a failed sudo");
+        assert!(hint.starts_with("[sudo does not work in this shell."));
+        assert!(hint.contains("/tmp \"one short reason\""));
+        assert!(hint.contains("sandbox_permissions danger-full-access"));
+        assert!(hint.ends_with("the user types the password there.]"));
+    }
+
+    #[test]
+    fn no_hint_without_a_sudo_failure() {
+        // No sudo in the command, even though the text carries "sudo:".
+        assert!(root_terminal_hint("systemctl restart nginx", "sudo: x", "/tmp").is_none());
+        // The command only prints a file whose name holds the word sudo (not
+        // a whole word) and the text has no "sudo:" marker.
+        assert!(root_terminal_hint("cat sudo_notes.txt", "notes on sudo", "/tmp").is_none());
+        // A failed sudo with no run_as_root installed: no hint.
+        assert!(root_terminal_hint(
+            "sudo apt update",
+            "sudo: 1 incorrect password attempt",
+            "/nonexistent/run_as_root"
+        )
+        .is_none());
     }
 }

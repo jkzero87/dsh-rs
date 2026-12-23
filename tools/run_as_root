@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Run tools/run_as_root.mjs, resolved through this script's real path (it is
+# symlinked from ~/.local/bin), with node from PATH, or the local node-current.
+set -euo pipefail
+real="$(readlink -f "$0")"
+dir="$(dirname "$real")"
+if command -v node >/dev/null 2>&1; then
+  exec node "$dir/run_as_root.mjs" "$@"
+fi
+exec "$HOME/.local/node-current/bin/node" "$dir/run_as_root.mjs" "$@"
