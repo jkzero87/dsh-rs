@@ -1,8 +1,115 @@
 use super::*;
 
+/// Window dock task STEP 4: what the transcript draws for one item index.
+/// One list row per item keeps the indices: a closed run's head draws the
+/// fold line, its other members draw nothing and take no gap.
+pub(crate) enum RowMark {
+    /// The row draws itself as today.
+    Normal,
+    /// The first item of a closed run: the row draws the run's fold line
+    /// ("▸ Worked 4m 12s · read 9 files, ...") and nothing else.
+    ClosedRunHead(StepRun),
+    /// The first item of an open run: the fold line plus the row as today.
+    OpenRunHead(StepRun),
+    /// A hidden member of a closed run: nothing, no gap.
+    Hidden,
+}
+
 impl ChatView {
 
+    /// Window dock task STEP 4: one item's row. A closed run's head draws
+    /// only its fold line; an open run's head draws the fold line plus the
+    /// item's row as today; a hidden member draws nothing.
     pub(crate) fn render_item(
+        &self,
+        index: usize,
+        weak: &WeakEntity<ChatView>,
+        cx: &App,
+    ) -> AnyElement {
+        match self.row_mark(index) {
+            RowMark::Hidden => div().into_any_element(),
+            RowMark::ClosedRunHead(run) => {
+                self.step_run_fold_line(&run, false, weak).into_any_element()
+            }
+            RowMark::OpenRunHead(run) => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(self.step_run_fold_line(&run, true, weak))
+                .child(self.render_item_body(index, weak, cx))
+                .into_any_element(),
+            RowMark::Normal => self.render_item_body(index, weak, cx).into_any_element(),
+        }
+    }
+
+    /// Window dock task STEP 4: what `index` draws — from the active
+    /// session's grouped agent steps. A run's open state lives on the
+    /// session (keyed by the run's start), so it survives new messages.
+    pub(crate) fn row_mark(&self, index: usize) -> RowMark {
+        let Some(chat) = self.active_chat() else {
+            return RowMark::Normal;
+        };
+        let runs = agent_step_runs(&chat.state.items, chat.state.turn_running());
+        for run in &runs {
+            if index == run.start {
+                return if chat.state.step_run_open(run.start) {
+                    RowMark::OpenRunHead(run.clone())
+                } else {
+                    RowMark::ClosedRunHead(run.clone())
+                };
+            }
+            if index > run.start && index < run.start + run.len {
+                return RowMark::Hidden;
+            }
+        }
+        RowMark::Normal
+    }
+
+    /// Window dock task STEP 4: the fold line of a grouped run — the ▸/▾
+    /// marker box and the run's text, muted. Clicking it opens the run (the
+    /// rows as today appear under the line) and closes it again.
+    fn step_run_fold_line(
+        &self,
+        run: &StepRun,
+        open: bool,
+        weak: &WeakEntity<ChatView>,
+    ) -> impl IntoElement {
+        let start = run.start;
+        let text = run.text.clone();
+        let marker = if open { "▾" } else { "▸" };
+        div()
+            .id(format!("step-run-{start}"))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_4()
+            .text_sm()
+            // The line is muted, like the reasoning rows it replaces.
+            .text_color(theme::nn_dim_ink())
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .on_click({
+                let weak = weak.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |v, cx| {
+                            v.toggle_step_run(start, cx);
+                        });
+                    }
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(marker_box(marker))
+                    .child(text),
+            )
+    }
+
+    fn render_item_body(
         &self,
         index: usize,
         weak: &WeakEntity<ChatView>,
@@ -705,6 +812,15 @@ impl ChatView {
     pub(crate) fn toggle_reasoning(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(chat) = self.active_chat_mut() {
             chat.state.toggle_reasoning(index);
+        }
+        cx.notify();
+    }
+
+    /// Window dock task STEP 4: fold or unfold the agent-step run whose
+    /// first item sits at `index`.
+    pub(crate) fn toggle_step_run(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            chat.state.toggle_step_run(index);
         }
         cx.notify();
     }

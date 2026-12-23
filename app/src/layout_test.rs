@@ -271,6 +271,7 @@ async fn chat_wash_covers_the_column_in_both_states(cx: &mut TestAppContext) {
                 open: false,
                 approval: None,
                 changes: None,
+                time: None,
             });
             v.scroller.update(cx, |s, cx| s.append(1, cx));
         });
@@ -328,6 +329,7 @@ async fn reading_panel_is_centred_and_capped(cx: &mut TestAppContext) {
                 open: false,
                 approval: None,
                 changes: None,
+                time: None,
             });
             v.scroller.update(cx, |s, cx| s.append(1, cx));
         });
@@ -394,6 +396,7 @@ async fn reading_layout_holds_at_width(cx: &mut TestAppContext, width: f32) {
                     open: false,
                     approval: None,
                     changes: None,
+                    time: None,
                 });
             }
             view.scroller.update(cx, |s, cx| s.append(200, cx));
@@ -511,11 +514,11 @@ async fn layout_at_1700px_centres_the_column_and_keeps_the_composer_visible(
 }
 
 /// Sidebar task step 3: at three saved reading widths — a narrow drag
-/// result, a wide preference and the default — the panel, the transcript
-/// rows and the composer all share the one width: the panel is the text
-/// width plus the 48 px gutter and stays centred, the rows and the composer
-/// never exceed the text width, the sidebar keeps its default, and nothing
-/// leaves the window.
+/// result, a wide preference and the default — the panel and the transcript
+/// rows share the one text width, and nothing leaves the window. Window
+/// dock task STEP 2: the composer rows moved to the bottom dock — the dock
+/// spans the chat area (window minus sidebar) at every reading width, and
+/// the composer rows fill the dock's width inside its 18 px padding.
 #[gpui_kit::test]
 async fn widths_from_preferences_line_up_panel_rows_and_composer(cx: &mut TestAppContext) {
     const W: f32 = 1700.;
@@ -542,6 +545,7 @@ async fn widths_from_preferences_line_up_panel_rows_and_composer(cx: &mut TestAp
                         open: false,
                         approval: None,
                         changes: None,
+                        time: None,
                     });
                 }
                 view.scroller.update(cx, |s, cx| s.append(4, cx));
@@ -568,6 +572,7 @@ async fn widths_from_preferences_line_up_panel_rows_and_composer(cx: &mut TestAp
             "conversation",
             "chat-column",
             "chat-panel",
+            "dock",
             "row-column",
             "sidebar",
         ] {
@@ -598,8 +603,8 @@ async fn widths_from_preferences_line_up_panel_rows_and_composer(cx: &mut TestAp
             "the panel is not centred at {pref:?}: column {column:?}, panel {panel:?}"
         );
 
-        // The transcript rows and the composer share the text width: never
-        // wider than it, and the rows fill it.
+        // The transcript rows still share the text width: never wider than
+        // it, and the rows fill it.
         let rows = get("row-column");
         assert!(
             f32::from(rows.size.width) <= expect_text + f32::from(px(1.)),
@@ -609,10 +614,20 @@ async fn widths_from_preferences_line_up_panel_rows_and_composer(cx: &mut TestAp
             (f32::from(rows.size.width) - expect_text).abs() <= 1.,
             "the transcript rows do not fill the {expect_text}px column at {pref:?}: {rows:?}"
         );
+        // Window dock task STEP 2: the composer rows live in the bottom
+        // dock now — they share the dock's full width (the dock's 18 px
+        // side padding each side), not the reading column. The dock spans
+        // the chat area: the chat column's width (window minus sidebar),
+        // whatever the reading preference is.
         let composer = get("composer");
+        let dock = get("dock");
         assert!(
-            f32::from(composer.size.width) <= expect_text + f32::from(px(2.)),
-            "the composer is wider than the {expect_text}px column at {pref:?}: {composer:?}"
+            (f32::from(dock.size.width) - f32::from(column.size.width)).abs() <= 1.,
+            "the dock does not span the chat area at {pref:?}: {dock:?} vs column {column:?}"
+        );
+        assert!(
+            (f32::from(composer.size.width) - (f32::from(dock.size.width) - 36.)).abs() <= 2.,
+            "the composer rows do not fill the dock at {pref:?}: {composer:?} vs {dock:?}"
         );
 
         // The sidebar keeps its default at this window size.
@@ -624,13 +639,12 @@ async fn widths_from_preferences_line_up_panel_rows_and_composer(cx: &mut TestAp
     }
 }
 
-/// Sidebar task step 4: the footer line joins the reading column. Its left
-/// edge lines up with the transcript rows' centred column (the same column the
-/// composer sits in) instead of hanging off the chat area's left edge. The
-/// slack absorbs a scrollbar/rounding difference between the scroller and the
-/// footer; the fault it guards is ~300 px at this width, far outside it.
+/// Window dock task STEP 2: the four status cells live in the bottom dock
+/// and share its full width — the dock's 18 px side padding each side —
+/// instead of the centred reading column. The cells sit below the composer
+/// rows, inside the dock, and stay inside the window.
 #[gpui_kit::test]
-async fn footer_joins_the_reading_column(cx: &mut TestAppContext) {
+async fn footer_cells_span_the_dock_width(cx: &mut TestAppContext) {
     const W: f32 = 1700.;
     const H: f32 = 800.;
     let capture = probe();
@@ -648,6 +662,7 @@ async fn footer_joins_the_reading_column(cx: &mut TestAppContext) {
                 open: false,
                 approval: None,
                 changes: None,
+                time: None,
             });
             view.scroller.update(cx, |s, cx| s.append(1, cx));
             view
@@ -666,24 +681,176 @@ async fn footer_joins_the_reading_column(cx: &mut TestAppContext) {
             .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
     };
     let footer = get("footer");
-    let rows = get("row-column");
-    // The footer's left edge is the reading column's left edge: the same
-    // centred column the transcript rows live in.
+    let dock = get("dock");
+    let composer = get("composer");
+    // The cells share the dock's width: the dock minus its 18 px side
+    // padding, and no wider than the dock itself.
     assert!(
-        (f32::from(footer.origin.x) - f32::from(rows.origin.x)).abs() <= 20.,
-        "the footer is not on the reading column's left edge: {footer:?} vs rows {rows:?}"
+        (f32::from(footer.size.width) - (f32::from(dock.size.width) - 36.)).abs() <= 2.,
+        "the cells do not share the dock's width: {footer:?} vs dock {dock:?}"
     );
-    // It stays inside the window and below the composer card.
+    assert!(
+        footer.origin.x >= dock.origin.x
+            && footer.origin.x + footer.size.width <= dock.origin.x + dock.size.width,
+        "the cells leave the dock: {footer:?} vs {dock:?}"
+    );
+    // It stays inside the window and below the composer rows.
     assert!(
         footer.origin.x >= px(0.)
             && footer.origin.x + footer.size.width <= px(W)
             && footer.origin.y + footer.size.height <= px(H),
         "the footer is outside the {W}px window: {footer:?}"
     );
-    let composer = get("composer");
     assert!(
         footer.origin.y >= composer.origin.y + composer.size.height,
-        "the footer is not below the composer card: {footer:?} vs {composer:?}"
+        "the footer is not below the composer rows: {footer:?} vs {composer:?}"
+    );
+}
+
+/// Window dock task STEP 2: the bottom dock is static — it spans from the
+/// sidebar's right edge (or the window's left edge when the sidebar is
+/// hidden) to the window's right edge, pinned to the window's bottom edge,
+/// and the transcript ends exactly at its top edge. Dragging the reading
+/// width (changing its preference and redrawing) must not move or resize
+/// it. Three window sizes, two reading widths, plus the hidden sidebar.
+#[gpui_kit::test]
+async fn dock_is_static_at_the_bottom_of_the_chat_area(cx: &mut TestAppContext) {
+    for (w, h) in [(760., 600.), (WIDTH, HEIGHT), (1700., 800.)] {
+        for pref in [Some(640.), Some(900.)] {
+            let capture = probe();
+            let cap = capture.clone();
+            let (view, handle) = open_bare_view(cx, w, h, move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                    view.reading_width_pref = pref;
+                    view.sidebar_width_pref = None;
+                    view.active_state_mut().unwrap().items.push(Item {
+                        kind: ItemKind::User,
+                        text: "hola".into(),
+                        tool: None,
+                        open: false,
+                        approval: None,
+                        changes: None,
+                        time: None,
+                    });
+                    view.scroller.update(cx, |s, cx| s.append(1, cx));
+                    view
+                })
+            })
+            .await;
+            let redraw = |cx: &mut TestAppContext| {
+                cx.update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                })
+                .unwrap();
+            };
+            let bounds = |cx: &mut TestAppContext| {
+                cx.update(|app| {
+                    view.update(app, |v, _| v.bounds_probe.borrow().clone())
+                })
+            };
+            redraw(cx);
+            let b = bounds(cx);
+            let get = |name: &str| -> Bounds<Pixels> {
+                b.get(name)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("no bounds for `{name}` at {w}x{h} {pref:?}"))
+            };
+            let dock = get("dock");
+            let sidebar = get("sidebar");
+            let transcript = get("transcript");
+            let column = get("chat-column");
+
+            // The dock spans the chat area: from the sidebar's right edge
+            // to the window's right edge, pinned to the window's bottom.
+            let sidebar_right = sidebar.origin.x + sidebar.size.width;
+            assert!(
+                (f32::from(dock.origin.x) - f32::from(sidebar_right)).abs() <= 1.,
+                "the dock does not start at the sidebar's right edge at {w}x{h} {pref:?}: {dock:?} vs sidebar {sidebar:?}"
+            );
+            assert!(
+                (f32::from(dock.origin.x) + f32::from(dock.size.width) - w).abs() <= 1.,
+                "the dock does not reach the window's right edge at {w}x{h} {pref:?}: {dock:?}"
+            );
+            assert!(
+                (f32::from(dock.origin.y) + f32::from(dock.size.height) - h).abs() <= 1.,
+                "the dock is not at the window's bottom edge at {w}x{h} {pref:?}: {dock:?}"
+            );
+            assert!(
+                (f32::from(dock.size.width) - f32::from(column.size.width)).abs() <= 1.,
+                "the dock does not span the chat column at {w}x{h} {pref:?}: {dock:?} vs {column:?}"
+            );
+            // The transcript ends exactly at the dock's top edge.
+            assert!(
+                (f32::from(transcript.origin.y)
+                    + f32::from(transcript.size.height)
+                    - f32::from(dock.origin.y))
+                    .abs() <= 2.,
+                "the transcript does not end at the dock's top edge at {w}x{h} {pref:?}: {transcript:?} vs {dock:?}"
+            );
+
+            // The reading width drag: the preference changes (what a drag
+            // does), a redraw follows — the dock must not move or resize.
+            let other = if pref == Some(640.) { Some(900.) } else { Some(640.) };
+            cx.update(|app| {
+                view.update(app, |v, cx| {
+                    v.reading_width_pref = other;
+                    cx.notify();
+                })
+            });
+            redraw(cx);
+            let dock_after = bounds(cx)
+                .get("dock")
+                .cloned()
+                .expect("the dock after the width drag");
+            assert!(
+                (f32::from(dock_after.origin.x) - f32::from(dock.origin.x)).abs() <= 1.
+                    && (f32::from(dock_after.origin.y) - f32::from(dock.origin.y)).abs() <= 1.
+                    && (f32::from(dock_after.size.width) - f32::from(dock.size.width)).abs()
+                        <= 1.
+                    && (f32::from(dock_after.size.height) - f32::from(dock.size.height)).abs()
+                        <= 1.,
+                "the width drag moved the dock at {w}x{h} {pref:?}: {dock:?} -> {dock_after:?}"
+            );
+        }
+    }
+
+    // The hidden sidebar: the dock starts at the window's left edge.
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.sidebar = false;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let b = capture.borrow();
+    let dock = b.get("dock").cloned().expect("the dock without the sidebar");
+    assert!(
+        f32::from(dock.origin.x) <= 1.,
+        "the dock does not start at the window's left edge without the sidebar: {dock:?}"
+    );
+    assert!(
+        (f32::from(dock.origin.x) + f32::from(dock.size.width) - WIDTH).abs() <= 1.,
+        "the dock does not reach the window's right edge without the sidebar: {dock:?}"
     );
 }
 
@@ -709,6 +876,7 @@ async fn fifty_items_keep_controls_inside_the_window(cx: &mut TestAppContext) {
                     open: false,
                     approval: None,
                     changes: None,
+                    time: None,
                 });
             }
             view.scroller.update(cx, |s, cx| s.append(50, cx));
@@ -878,10 +1046,11 @@ async fn a_plain_card_keeps_two_buttons_and_no_grant_note(cx: &mut TestAppContex
 
 /// The turn grant's amber line (piece: allow for this task): answering a
 /// coverable card with `allowed-turn` arms it, and the line above the
-/// composer card counts the covered calls — each an `approval/decided` with
+/// composer counts the covered calls — each an `approval/decided` with
 /// decidedBy `turn-grant`. Revoke drops the line at once, and so does the
-/// turn ending; the composer card's position proves the line is there and
-/// gone (probes persist across frames, positions do not).
+/// turn ending. Window dock task STEP 2: the line sits above the dock in
+/// the reading column, so arming it eats the transcript's height — the
+/// dock never moves (probes persist across frames, positions do not).
 #[gpui_kit::test]
 async fn the_grant_line_counts_commands_and_dies_with_revoke_or_turn_end(
     cx: &mut TestAppContext,
@@ -913,16 +1082,24 @@ async fn the_grant_line_counts_commands_and_dies_with_revoke_or_turn_end(
         })
         .unwrap();
     };
-    let conversation_h = |cx: &mut TestAppContext| {
+    let transcript_h = |cx: &mut TestAppContext| {
         cx.update(|app| {
             view.update(app, |v, _| {
                 v.bounds_probe
                     .borrow()
-                    .get("conversation")
+                    .get("transcript")
                     .map(|b| b.size.height)
             })
         })
-        .expect("the conversation probe")
+        .expect("the transcript probe")
+    };
+    let dock_top = |cx: &mut TestAppContext| {
+        cx.update(|app| {
+            view.update(app, |v, _| {
+                v.bounds_probe.borrow().get("dock").map(|b| b.origin.y)
+            })
+        })
+        .expect("the dock probe")
     };
     let grant_text = |cx: &mut TestAppContext| {
         cx.update(|app| {
@@ -961,7 +1138,8 @@ async fn the_grant_line_counts_commands_and_dies_with_revoke_or_turn_end(
     });
 
     redraw(cx);
-    let conv_before = conversation_h(cx);
+    let transcript_before = transcript_h(cx);
+    let dock_before = dock_top(cx);
     assert!(
         capture.borrow().get("grant-line").is_none(),
         "the line shows before the grant is armed"
@@ -987,10 +1165,16 @@ async fn the_grant_line_counts_commands_and_dies_with_revoke_or_turn_end(
         "Full access for this task · 0 commands",
         "the armed line does not count zero commands"
     );
-    let conv_with_line = conversation_h(cx);
+    let transcript_with_line = transcript_h(cx);
     assert!(
-        conv_with_line + px(20.) < conv_before,
-        "the armed line did not take height from the conversation: {conv_before} -> {conv_with_line}"
+        transcript_with_line + px(20.) < transcript_before,
+        "the armed line did not take height from the transcript: {transcript_before} -> {transcript_with_line}"
+    );
+    // The dock is static: the line eats the transcript, not the dock.
+    assert!(
+        (dock_top(cx) - dock_before).abs() <= px(1.),
+        "the armed line moved the dock: {dock_before} -> {:?}",
+        dock_top(cx)
     );
 
     // Two covered calls and one user decision: only the covered ones count.
@@ -1024,10 +1208,10 @@ async fn the_grant_line_counts_commands_and_dies_with_revoke_or_turn_end(
         })
     });
     redraw(cx);
-    let conv_after_revoke = conversation_h(cx);
+    let transcript_after_revoke = transcript_h(cx);
     assert!(
-        (conv_after_revoke - conv_before).abs() <= px(1.),
-        "Revoke did not drop the line: {conv_before} -> {conv_with_line} -> {conv_after_revoke}"
+        (transcript_after_revoke - transcript_before).abs() <= px(1.),
+        "Revoke did not drop the line: {transcript_before} -> {transcript_with_line} -> {transcript_after_revoke}"
     );
 
     // Re-arm and end the turn: the line goes with it.
@@ -1045,10 +1229,10 @@ async fn the_grant_line_counts_commands_and_dies_with_revoke_or_turn_end(
         })
     });
     redraw(cx);
-    let conv_after_turn_end = conversation_h(cx);
+    let transcript_after_turn_end = transcript_h(cx);
     assert!(
-        (conv_after_turn_end - conv_before).abs() <= px(1.),
-        "turn/end did not drop the line: {conv_before} -> {conv_after_turn_end}"
+        (transcript_after_turn_end - transcript_before).abs() <= px(1.),
+        "turn/end did not drop the line: {transcript_before} -> {transcript_after_turn_end}"
     );
 }
 
@@ -1224,6 +1408,7 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
                     open: false,
                     approval: None,
                     changes: None,
+                    time: None,
                 });
             }
             view.scroller.update(cx, |s, cx| s.append(6, cx));
@@ -2173,6 +2358,7 @@ async fn one_item_puts_the_composer_at_the_bottom(cx: &mut TestAppContext) {
                 open: false,
                 approval: None,
                 changes: None,
+                time: None,
             });
             view.scroller.update(cx, |s, cx| s.append(1, cx));
             view
@@ -3370,6 +3556,7 @@ async fn task_line_is_the_first_row_of_the_composer_card_below_the_transcript(
                         open: false,
                         approval: None,
                         changes: None,
+                        time: None,
                     });
                     chat.state.todos = Some(vec![
                         TodoEntry {
@@ -3494,6 +3681,7 @@ async fn a_folded_file_changes_card_keeps_the_layout(cx: &mut TestAppContext) {
                 open: false,
                 approval: None,
                 changes: Some(changes_card_files()),
+                time: None,
             });
             view.scroller.update(cx, |s, cx| s.append(1, cx));
             view
@@ -3521,6 +3709,7 @@ async fn an_unfolded_file_changes_card_with_a_long_diff_keeps_the_layout(
                 open: true,
                 approval: None,
                 changes: Some(changes_card_files()),
+                time: None,
             });
             // Unfold the first file's diff: the long one.
             if let Some(chat) = view.active_chat_mut() {
@@ -3883,6 +4072,7 @@ async fn a_compact_typed_while_a_turn_runs_waits_and_is_dispatched_on_idle(
                     open: false,
                     approval: None,
                     changes: None,
+                    time: None,
                 });
             }
             if let Some(chat) = v.active_chat_mut() {

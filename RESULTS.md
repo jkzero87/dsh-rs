@@ -3804,3 +3804,45 @@ Tests: cargo test --release -p dsh-agent 281 passed / 0 failed (14 ignored,
 including the replay); app suite 220 passed / 0 failed. cargo clippy
 --all-targets: app workspace 0 warnings; root workspace only pre-existing
 warnings in untouched files. Both release builds succeed.
+
+## Window: bottom dock and grouped steps (2026-12-22)
+
+Four-step window task on top of the split-module main.rs.
+
+**Approvals (STEP 1).** Closed the holes the task named in the turn-grant
+scan (`turn_grant_scan_block`, crates/dsh-agent/src/approval.rs): on every
+token of the raw text, heredoc bodies included — strip a leading backslash and
+any directory before comparing a command name (refuse rm/rmdir/unlink/shred/
+truncate/dd/eval/mkfs*, chmod/chown with -R/--recursive, find with -delete);
+the destructive git forms (push -f/--force*/--delete/--mirror/+ref, clean,
+restore, checkout "--"/".", reset --hard, branch -D, stash drop/clear); a pipe
+or process substitution into sh/bash/zsh/dash/python*/node/perl/ruby; path
+tokens with a ".." component or another "$" behind "/", "~" or $HOME (also in
+the part after "="); a command word containing "$"; and the rmtree/os.remove/
+os.unlink/os.rmdir/unlinkSync/rmSync/rmdirSync texts. Grant replay of the real
+asks: 25 asks over 5 sessions, 16 covered, 9 not — 4 with a ".." component, 3
+hidden behind "$" in the binary path, 2 heredoc bodies outside $HOME. No rule
+was loosened to raise the number.
+
+**Window (STEPS 2–4).** The composer card and status strip are now one element
+fixed at the bottom of the chat area (sidebar's right edge to the window's
+right edge), so dragging the reading width does not move or resize it; the
+transcript, reading panel and drag handles end at the dock's top edge. Inside,
+top to bottom: step line, text box, the folder/High/model/Send-Stop row, then
+the four TIME/CONTEXT/TOKENS/SPEED cells sharing the full width; the dock grows
+upwards and the cells never move. Every dock colour is named in theme.rs (2 px
+cyan→magenta edge line with glow, gradient dock background, STEP tag and 22x6
+segments, sunken text box, chips, per-cell tints and bars, the SPEED cell a
+16 px column chart of the last 30 step rates kept in ChatState); a test
+computes the contrast for all 21 text/background pairs at ≥4.5:1. Agent steps
+group: runs of 3+ consecutive Reasoning/ToolCall items fold into one muted line
+("Worked 4m 12s · read 9 files, 6 searches, 5 commands"); assistant text, user
+messages, notices, approvals, file-change cards, edit/write/apply_patch calls
+and any failed call break a run; the end run of a still-running turn is not
+grouped; the open state lives on the session and survives new messages; hidden
+run members draw nothing and take no gap, so no item index changes.
+
+Tests: cargo test --release -p dsh-agent 298 passed / 0 failed (14 ignored,
+including the replay); app suite 230 passed / 0 failed. cargo clippy
+--all-targets: app workspace 0 warnings; root workspace only pre-existing
+warnings in untouched files. Both release builds succeed.

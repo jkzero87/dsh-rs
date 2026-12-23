@@ -76,7 +76,12 @@ impl ChatView {
                             step_text: count
                                 .as_ref()
                                 .map(|c| format!("{} {}/{}", c.word, c.current, c.total)),
-                            current: count.and_then(|c| c.current_content),
+                            // Window dock task STEP 2: the step text next to
+                            // the counter already says "STEP 3/4" — the item
+                            // text does not repeat it (display only).
+                            current: count
+                                .and_then(|c| c.current_content)
+                                .map(|text| strip_step_prefix(&text)),
                             elapsed,
                             // Correction 1b: filled below, from the row's
                             // own session.

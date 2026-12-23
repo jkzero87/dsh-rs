@@ -713,6 +713,7 @@ impl ChatView {
                              open: false,
                              approval: None,
                              changes: Some(changes),
+                             time: None,
                          },
                      );
                  }

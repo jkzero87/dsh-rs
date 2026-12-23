@@ -3,14 +3,23 @@ use gpui_kit::component::SemanticThemeTokens;
 
 impl ChatView {
 
-    pub(crate) fn folder_and_effort_controls(&self, weak: WeakEntity<ChatView>, tokens: &SemanticThemeTokens) -> (AnyElement, impl IntoElement) {
+    pub(crate) fn folder_and_effort_controls(
+        &self,
+        weak: WeakEntity<ChatView>,
+        tokens: &SemanticThemeTokens,
+        cx: &mut Context<Self>,
+        dock: bool,
+    ) -> (AnyElement, impl IntoElement) {
         // Piece 10 step 6b: the folder and effort controls move into the
         // composer card's bottom row. The folder always shows the folder
         // name (also for the default folder) and keeps a down chevron and
         // a click while the session has no messages — the first prompt
         // records the folder server-side — and becomes a plain label
         // after; the effort dropdown rides every prompt, so a change
-        // applies from the next message on.
+        // applies from the next message on. Window dock task STEP 3: in the
+        // dock both controls are chips — folder `#0F2F3A`/`#9FEFF6`, High
+        // `#2B1230`/`#FF9CCB`, radius 6; the empty card keeps the ghost
+        // buttons.
         let folder_editable = self
             .active_chat()
             .is_some_and(|chat| chat.state.items.is_empty());
@@ -27,9 +36,8 @@ impl ChatView {
         let label_probe = folder_label.clone();
         let folder_control: AnyElement = if folder_editable {
             let weak_pick = weak.clone();
-            Button::new("folder-control")
+            let mut button = Button::new("folder-control")
                 .label(folder_label.clone())
-                .ghost()
                 .xsmall()
                 .dropdown_caret(true)
                 .min_w_0()
@@ -45,7 +53,44 @@ impl ChatView {
                     if let Some(view) = weak_pick.upgrade() {
                         view.update(cx, |view, cx| view.pick_folder(cx));
                     }
+                });
+            if dock {
+                button = button
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(theme::dock_chip_folder_bg())
+                            .foreground(theme::dock_chip_folder_text())
+                            .hover(theme::dock_chip_folder_bg())
+                            .active(theme::dock_chip_folder_bg()),
+                    )
+                    .bg(theme::dock_chip_folder_bg())
+                    .text_color(theme::dock_chip_folder_text())
+                    .rounded(px(6.));
+            } else {
+                button = button.ghost();
+            }
+            button.into_any_element()
+        } else if dock {
+            div()
+                .id("folder-control")
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_sm()
+                .rounded(px(6.))
+                .px(px(8.))
+                .py(px(3.))
+                .bg(theme::dock_chip_folder_bg())
+                .text_color(theme::dock_chip_folder_text())
+                .on_prepaint({
+                    let text_probe = text_probe.clone();
+                    move |_, _, _| {
+                        text_probe
+                            .borrow_mut()
+                            .insert("folder-label".into(), label_probe.to_string());
+                    }
                 })
+                .child(folder_label.clone())
                 .into_any_element()
         } else {
             div()
@@ -67,36 +112,56 @@ impl ChatView {
                 .into_any_element()
         };
         let weak_effort = weak.clone();
-        let effort_control = Button::new("effort-control")
+        let mut effort = Button::new("effort-control")
             .label(effort_label(&effort_value))
-            .ghost()
             .xsmall()
             .dropdown_caret(true)
-            .flex_shrink_0()
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu;
-                for (label, value) in EFFORT_CHOICES {
-                    let weak_item = weak_effort.clone();
-                    let value = value.to_string();
-                    let checked = value == effort_value;
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(checked)
-                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                if let Some(view) = weak_item.upgrade() {
-                                    view.update(cx, |view, cx| {
-                                        view.set_effort(&value, cx);
-                                    });
-                                }
-                            }),
-                    );
-                }
-                menu
-            });
-        (folder_control, effort_control)
+            .flex_shrink_0();
+        // The variant goes on the button before the dropdown wraps it.
+        if dock {
+            effort = effort
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(theme::dock_chip_high_bg())
+                        .foreground(theme::dock_chip_high_text())
+                        .hover(theme::dock_chip_high_bg())
+                        .active(theme::dock_chip_high_bg()),
+                )
+                .bg(theme::dock_chip_high_bg())
+                .text_color(theme::dock_chip_high_text())
+                .rounded(px(6.));
+        } else {
+            effort = effort.ghost();
+        }
+        let effort = effort.dropdown_menu(move |menu, _, _| {
+            let mut menu = menu;
+            for (label, value) in EFFORT_CHOICES {
+                let weak_item = weak_effort.clone();
+                let value = value.to_string();
+                let checked = value == effort_value;
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(checked)
+                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak_item.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.set_effort(&value, cx);
+                                });
+                            }
+                        }),
+                );
+            }
+            menu
+        });
+        (folder_control, effort)
     }
 
-    pub(crate) fn task_section(&self, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>) -> Option<AnyElement> {
+    pub(crate) fn task_section(
+        &self,
+        weak: WeakEntity<ChatView>,
+        probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+        dock: bool,
+    ) -> Option<AnyElement> {
         // Design task step 5: the task list is the composer card's first
         // line. Collapsed by default it reads "TASK 2/4" + a segment bar +
         // the current task; a click expands the full list. The fold state is
@@ -160,24 +225,56 @@ impl ChatView {
                     })
                     // STEP 1 of the status strip task: the word (TASK/STEP/
                     // DONE) and the current position — "STEP 3/4" while the
-                    // third item runs, not the finished count "2/4".
-                    .child(theme::hud_label(count.word))
-                    .child(
-                        div()
-                            .font_family(theme::MONO)
-                            .text_size(theme::TEXT_LABEL)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::nn_cyan())
-                            .child(format!("{}/{}", count.current, count.total)),
-                    )
+                    // third item runs, not the finished count "2/4". Window
+                    // dock task STEP 3: in the dock the counter is one small
+                    // solid cyan tag — `#22E4F2` with `#04141B` text — and
+                    // the bar is 22 x 6 px segments: done cyan, current
+                    // magenta `#FF2E88`, pending `#17404A`.
+                    .when(dock, |this| {
+                        this.child(
+                            div()
+                                .bg(theme::dock_tag_bg())
+                                .text_color(theme::dock_tag_text())
+                                .rounded(px(3.))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .font_family(theme::MONO)
+                                .text_size(theme::TEXT_LABEL)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!(
+                                    "{} {}/{}",
+                                    count.word, count.current, count.total
+                                )),
+                        )
+                    })
+                    .when(!dock, |this| {
+                        this.child(theme::hud_label(count.word))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO)
+                                    .text_size(theme::TEXT_LABEL)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::nn_cyan())
+                                    .child(format!("{}/{}", count.current, count.total)),
+                            )
+                    })
                     // The bar: completed segments full, the current one at
                     // half brightness, the rest empty; no half segment when
                     // the list is stale or all done.
-                    .child(theme::segment_bar_step(
-                        count.completed,
-                        count.half,
-                        count.total,
-                    ))
+                    .when(dock, |this| {
+                        this.child(theme::dock_segment_bar(
+                            count.completed,
+                            count.half,
+                            count.total,
+                        ))
+                    })
+                    .when(!dock, |this| {
+                        this.child(theme::segment_bar_step(
+                            count.completed,
+                            count.half,
+                            count.total,
+                        ))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -187,7 +284,17 @@ impl ChatView {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(count.current_content.unwrap_or_default()),
+                            // Window dock task STEP 2: the counter beside the
+                            // text already says "STEP 3/4", so the item text
+                            // does not repeat it — display only, the stored
+                            // item keeps its prefix.
+                            .child(
+                                count
+                                    .current_content
+                                    .as_deref()
+                                    .map(strip_step_prefix)
+                                    .unwrap_or_default(),
+                            ),
                     )
                     .child(marker_box(if folded { "▸" } else { "▾" }));
                 section = section.child(task_line);
@@ -243,16 +350,66 @@ impl ChatView {
         task_section
     }
 
-    pub(crate) fn composer_card(&self, window: &Window, cx: &mut Context<Self>, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, tokens: &SemanticThemeTokens) -> Div {
+    /// Window dock task STEP 2: the composer's three rows as separate
+    /// elements — the step line, the text box and the controls row (folder,
+    /// effort, model name, Send/Stop). The empty session's card stacks them
+    /// with the card's skin; the bottom dock stacks the same rows without
+    /// it. Every row keeps its own padding, so both hosts place them as
+    /// before.
+    pub(crate) fn composer_rows(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        weak: WeakEntity<ChatView>,
+        probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+        tokens: &SemanticThemeTokens,
+        dock: bool,
+    ) -> (Option<AnyElement>, AnyElement, AnyElement) {
+        // Window dock task STEP 3: `dock` picks the dock's colours — the
+        // sunken text box, the chips and the solid Send/Stop buttons. The
+        // empty session's card keeps the rows as they are.
         let send_disabled = !self.send_enabled();
         let send_button = if self.active_running() {
-            Button::new("send")
-                .label("Stop")
-                .danger()
+            let mut button = Button::new("send").label("Stop");
+            if dock {
+                // Window dock task STEP 3: Stop is a solid `#FF2E88` chip
+                // with `#2B0014` text, radius 6.
+                button = button
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(theme::dock_stop_bg())
+                            .foreground(theme::dock_stop_text())
+                            .hover(theme::dock_stop_bg())
+                            .active(theme::dock_stop_bg()),
+                    )
+                    .bg(theme::dock_stop_bg())
+                    .text_color(theme::dock_stop_text())
+                    .rounded(px(6.))
+                    .when(send_disabled, |this| this.opacity(0.5));
+            } else {
+                button = button.danger();
+            }
+            button
         } else {
-            Button::new("send")
-                .label("Send")
-                .primary()
+            let mut button = Button::new("send").label("Send");
+            if dock {
+                // Send: solid cyan with `#04141B` text, radius 6.
+                button = button
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(theme::nn_cyan())
+                            .foreground(theme::dock_send_text())
+                            .hover(theme::nn_cyan())
+                            .active(theme::nn_cyan()),
+                    )
+                    .bg(theme::nn_cyan())
+                    .text_color(theme::dock_send_text())
+                    .rounded(px(6.))
+                    .when(send_disabled, |this| this.opacity(0.5));
+            } else {
+                button = button.primary();
+            }
+            button
         };
         let send_button = send_button.on_prepaint({
             let probe = probe.clone();
@@ -262,17 +419,120 @@ impl ChatView {
         });
 
         let (folder_control, effort_control) =
-            self.folder_and_effort_controls(weak.clone(), tokens);
+            self.folder_and_effort_controls(weak.clone(), tokens, cx, dock);
+        let task_line = self.task_section(weak.clone(), probe.clone(), dock);
+        // Status strip task STEP 3: the model name moves next to the effort
+        // control ("High"), muted — the context figure lives in the status
+        // strip now, and the strip's SPEED cell carries the rates. Window
+        // dock task STEP 3: in the dock it is a chip — `#1A1838` with
+        // `#B9A8FF` text, radius 6.
+        let model_name = if dock {
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_sm()
+                .rounded(px(6.))
+                .px(px(8.))
+                .py(px(3.))
+                .bg(theme::dock_chip_model_bg())
+                .text_color(theme::dock_chip_model_text())
+                .child(MODEL)
+        } else {
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_sm()
+                .text_color(tokens.colors.muted_foreground)
+                .child(MODEL)
+        };
+        let text_box = Textarea::new(&self.textarea)
+            .appearance(false)
+            .px_3()
+            .pt_3()
+            .into_any_element();
+        // Window dock task STEP 3: the dock's text box is sunken —
+        // `#040C13` background, 1 px `#1D5561` border that turns cyan with
+        // focus, radius 8 and a soft inset shadow. The empty card's text
+        // box keeps the card's own look.
+        let text_box = if dock {
+            let composer_focused = self
+                .textarea
+                .read(cx)
+                .presentation()
+                .focus_handle()
+                .is_focused(window);
+            let border = if composer_focused {
+                theme::dock_textbox_focus()
+            } else {
+                theme::dock_textbox_border()
+            };
+            div()
+                .w_full()
+                .bg(theme::dock_textbox_bg())
+                .border_1()
+                .border_color(border)
+                .rounded(px(8.))
+                .overflow_hidden()
+                .shadow(vec![BoxShadow::new(
+                    px(0.),
+                    px(2.),
+                    Hsla::from(rgb(0x000000)).alpha(0.45),
+                )
+                .inset()
+                .blur_radius(px(6.))])
+                .child(text_box)
+                .into_any_element()
+        } else {
+            text_box
+        };
+        let controls_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .pb_2()
+            .flex_wrap()
+            .child(folder_control)
+            .child(effort_control)
+            .child(model_name)
+            .child(div().flex_1())
+            .child(
+                send_button
+                    .disabled(send_disabled)
+                    .flex_shrink_0()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                            let Some(view) = weak.upgrade() else {
+                                return;
+                            };
+                            view.update(cx, |view, cx| {
+                                if view.active_running() {
+                                    view.stop(window, cx);
+                                } else {
+                                    let text = view.textarea.read(cx).value().to_string();
+                                    view.send(&text, window, cx);
+                                }
+                            });
+                        }
+                    }),
+            )
+            .into_any_element();
+        (task_line, text_box, controls_row)
+    }
+
+    pub(crate) fn composer_card(&self, window: &Window, cx: &mut Context<Self>, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, tokens: &SemanticThemeTokens) -> Div {
         // Piece 10 step 6b: one composer card used in both states. The
         // card carries the skin's surfaces — `#081820E0` over the
         // wallpaper, a 10 px rounding, the `--nn-line` edge and the drop
         // shadow (`0 8px 30px #00000066`) — and the edge turns
         // `--nn-cyan` while the textarea has focus (the kit paints no
-        // focus band of its own once the appearance is off). Two parts:
-        // the textarea on top — the kit turns its own border, background
-        // and focus ring off with `appearance(false)` — and a bottom row
-        // with the folder and effort controls, a flexible spacer, and
-        // Send/Stop.
+        // focus band of its own once the appearance is off). Window dock
+        // task STEP 2: the empty session keeps this card as it is; the
+        // session with messages draws the same rows in the bottom dock.
+        let (task_line, text_box, controls_row) =
+            self.composer_rows(window, cx, weak.clone(), probe.clone(), tokens, false);
         let composer_focused = self
             .textarea
             .read(cx)
@@ -284,16 +544,6 @@ impl ChatView {
         } else {
             theme::nn_line()
         };
-        let task_section = self.task_section(weak.clone(), probe.clone());
-        // Status strip task STEP 3: the model name moves next to the effort
-        // control ("High"), muted — the context figure lives in the status
-        // strip now, and the strip's SPEED cell carries the rates.
-        let model_name = div()
-            .flex_shrink_0()
-            .whitespace_nowrap()
-            .text_sm()
-            .text_color(tokens.colors.muted_foreground)
-            .child(MODEL);
         let composer_card = div()
             .flex()
             .flex_col()
@@ -314,50 +564,9 @@ impl ChatView {
                     probe.borrow_mut().insert("composer".into(), bounds);
                 }
             })
-            .when_some(task_section, |this, section| this.child(section))
-            .child(
-                Textarea::new(&self.textarea)
-                    .appearance(false)
-                    .px_3()
-                    .pt_3(),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .pb_2()
-                    .flex_wrap()
-                    .child(folder_control)
-                    .child(effort_control)
-                    // Status strip task STEP 3: the model name sits next to
-                    // the effort label, muted.
-                    .child(model_name)
-                    .child(div().flex_1())
-                    .child(
-                        send_button
-                            .disabled(send_disabled)
-                            .flex_shrink_0()
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                    let Some(view) = weak.upgrade() else {
-                                        return;
-                                    };
-                                    view.update(cx, |view, cx| {
-                                        if view.active_running() {
-                                            view.stop(window, cx);
-                                        } else {
-                                            let text = view.textarea.read(cx).value().to_string();
-                                            view.send(&text, window, cx);
-                                        }
-                                    });
-                                }
-                            }),
-                    ),
-            )
+            .when_some(task_line, |this, section| this.child(section))
+            .child(text_box)
+            .child(controls_row)
             // Design task step 5: square corners — the cyan HUD corners sit
             // over the 1 px border instead of a rounded radius.
             .child(theme::hud_corners());

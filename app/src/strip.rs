@@ -24,17 +24,40 @@ impl Render for StripTooltip {
     }
 }
 
-/// Status strip task STEP 3: one cell of the strip — the small HUD label,
-/// the main value (larger than the label), the optional thin bar and the
-/// one muted line. The cells are equal width (`flex_1`), so a number
-/// changing inside one never moves the layout; value and muted line never
-/// wrap, so their height never changes either.
+/// Window dock task STEP 3: what a cell draws where the old 3 px bar sat.
+/// The cells are equal width (`flex_1`), so every bar is a relative length
+/// and follows the cell's width (four cells, or two rows of two when
+/// narrow).
+enum StripBar {
+    /// A single fill at `fill` of the track — solid `color`, or a left-to-
+    /// right `from` → `to` gradient when `gradient` is `Some` (CONTEXT).
+    Fill(f64, Hsla, Option<(Hsla, Hsla)>),
+    /// Two shares of the track (TOKENS): `read` and `written` token counts
+    /// drawn as their share of the total, in `read_color` and
+    /// `written_color`.
+    Shares(u64, u64, Hsla, Hsla),
+    /// A column chart (SPEED) of the session's last 30 step rates, oldest
+    /// first, each column scaled to their maximum; the newest column is
+    /// brighter. A session with none shows the empty track.
+    Columns(Vec<u32>),
+}
+
+/// Status strip task STEP 3, window dock task STEP 3: one cell of the dock
+/// — the small HUD label in the cell's colour, the main value (20 px,
+/// `nn_ink` unless the caller passes amber), the optional bar and the one
+/// muted line (12 px `#9DBDC4`). The cell's surface is a vertical gradient
+/// from its tint to `#07131C`. The cells are equal width (`flex_1`), so a
+/// number changing inside one never moves the layout; value and muted line
+/// never wrap, so their height never changes either.
+#[allow(clippy::too_many_arguments)]
 fn strip_cell(
     label: &str,
     value: String,
     value_color: Hsla,
-    bar: Option<(f64, Hsla)>,
+    bar: Option<StripBar>,
     muted: String,
+    tint: Hsla,
+    label_color: Hsla,
 ) -> Div {
     let mut cell = div()
         .flex_1()
@@ -42,50 +65,137 @@ fn strip_cell(
         .flex()
         .flex_col()
         .gap_1()
-        .child(theme::hud_label(label))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(tint, 0.),
+            linear_color_stop(theme::dock_bg_bottom(), 1.),
+        ))
+        .px(px(8.))
+        .py(px(6.))
+        .child(theme::hud_label_in(label, label_color))
         .child(
             div()
-                .text_size(theme::TEXT_SMALL)
+                .text_size(px(20.))
                 .text_color(value_color)
                 .whitespace_nowrap()
                 .overflow_hidden()
+                .text_ellipsis()
                 .child(value),
         );
-    if let Some((fill, color)) = bar {
-        cell = cell.child(strip_bar(fill, color));
+    if let Some(bar) = bar {
+        cell = cell.child(match bar {
+            StripBar::Fill(fill, color, gradient) => strip_bar(fill, color, gradient),
+            StripBar::Shares(read, written, read_color, written_color) => {
+                strip_shares_bar(read, written, read_color, written_color)
+            }
+            StripBar::Columns(rates) => strip_columns_chart(&rates),
+        });
     }
     cell.child(
         div()
             .text_size(theme::TEXT_LABEL)
-            .text_color(theme::nn_dim_ink())
+            .text_color(theme::dock_cell_muted())
             .whitespace_nowrap()
             .overflow_hidden()
+            .text_ellipsis()
             .child(muted),
     )
 }
 
-/// Status strip task STEP 3: the thin bar — a 3 px track with the fill at
-/// `fill` of the track's width. The fill is a relative length, so the bar
-/// follows the cell's width (four cells, or two rows of two when narrow).
-fn strip_bar(fill: f64, color: Hsla) -> Div {
+/// Window dock task STEP 3: the bar — a 6 px track (`#12303A`, radius 3)
+/// with the fill at `fill` of the track's width, in `color` or in the
+/// `from` → `to` gradient (CONTEXT).
+fn strip_bar(fill: f64, color: Hsla, gradient: Option<(Hsla, Hsla)>) -> Div {
     let fill = fill.clamp(0.0, 1.0) as f32;
+    let fill_bg: Background = match gradient {
+        Some((from, to)) => linear_gradient(
+            90.,
+            linear_color_stop(from, 0.),
+            linear_color_stop(to, 1.),
+        ),
+        None => color.into(),
+    };
     div()
         .w_full()
-        .h(px(3.))
-        .rounded(px(1.5))
-        .bg(theme::nn_segment_empty())
-        .child(
-            div()
-                .w(relative(fill))
-                .h(px(3.))
-                .rounded(px(1.5))
-                .bg(color),
-        )
+        .h(px(6.))
+        .rounded(px(3.))
+        .bg(theme::dock_bar_track())
+        .overflow_hidden()
+        .child(div().w(relative(fill)).h(px(6.)).bg(fill_bg))
 }
 
-/// The thin separator between two cells (STEP 3).
+/// Window dock task STEP 3: the TOKENS bar — the read share (`read_color`)
+/// and the written share (`written_color`) of the track, each at its share
+/// of the two counts.
+fn strip_shares_bar(read: u64, written: u64, read_color: Hsla, written_color: Hsla) -> Div {
+    let total = read as f64 + written as f64;
+    let read_share = if total > 0. { read as f64 / total } else { 0. };
+    let written_share = if total > 0. { written as f64 / total } else { 0. };
+    div()
+        .w_full()
+        .h(px(6.))
+        .rounded(px(3.))
+        .bg(theme::dock_bar_track())
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .when(read_share > 0., |this| {
+            this.child(
+                div()
+                    .w(relative(read_share as f32))
+                    .h(px(6.))
+                    .bg(read_color),
+            )
+        })
+        .when(written_share > 0., |this| {
+            this.child(
+                div()
+                    .w(relative(written_share as f32))
+                    .h(px(6.))
+                    .bg(written_color),
+            )
+        })
+}
+
+/// Window dock task STEP 3: the SPEED cell's column chart — 16 px high, the
+/// session's last 30 step rates, oldest first, each column at its share of
+/// the maximum rate and the newest column in the cell's colour; the older
+/// columns `#7D63E0`. A session with none (or a maximum of zero) shows the
+/// empty track.
+fn strip_columns_chart(rates: &[u32]) -> Div {
+    let track = div()
+        .w_full()
+        .h(px(16.))
+        .rounded(px(3.))
+        .bg(theme::dock_bar_track())
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap(px(1.))
+        .overflow_hidden();
+    let max = rates.iter().copied().max().unwrap_or(0);
+    if max == 0 {
+        return track;
+    }
+    let last = rates.len() - 1;
+    let mut chart = track;
+    for (i, rate) in rates.iter().enumerate() {
+        // Scaled to their maximum; a small floor keeps a slow step visible.
+        let height = (*rate as f32 / max as f32).max(0.06) * 16.;
+        let color = if i == last {
+            theme::dock_cell_speed_color()
+        } else {
+            theme::dock_speed_column()
+        };
+        chart = chart.child(div().flex_1().h(px(height)).bg(color));
+    }
+    chart
+}
+
+/// The 1 px separator between two cells: `#123039`, full height (window
+/// dock task STEP 3).
 fn strip_separator() -> Div {
-    div().w_px().bg(theme::nn_line()).my_1()
+    div().w_px().bg(theme::dock_cell_sep())
 }
 
 impl ChatView {
@@ -243,7 +353,8 @@ impl ChatView {
 
         // The session's data for the four cells. Everything the cells read
         // is cloned out here, so the borrow ends before the ETA freeze is
-        // written.
+        // written. Window dock task STEP 3: the SPEED cell also draws the
+        // session's last 30 step rates (`step_rates`) as a column chart.
         let (
             running,
             waiting,
@@ -258,6 +369,7 @@ impl ChatView {
             tokens_written,
             tokens_cached,
             progress,
+            step_rates,
         ) = self
             .active_chat()
             .map(|chat| {
@@ -278,10 +390,24 @@ impl ChatView {
                         .as_deref()
                         .and_then(|todos| step_count(todos, chat.state.todos_stale))
                         .map(|count| count.progress),
+                    chat.state.step_rates.clone(),
                 )
             })
             .unwrap_or((
-                false, false, false, 0, 0, None, None, None, None, 0, 0, 0, None,
+                false,
+                false,
+                false,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+                0,
+                0,
+                0,
+                None,
+                Vec::new(),
             ));
         // Correction 1b: the strip's estimate is the active session's own.
         let eta = self
@@ -315,22 +441,17 @@ impl ChatView {
             })
             .unwrap_or((None, None));
 
-        // TIME: running "38m · 20–40m left" with the progress bar and the
-        // step count under it; idle the session's worked time and the
-        // finish clock. Compacting and waiting for approval replace the
-        // main value, in amber.
+        // TIME: running — the elapsed label as the value ("24m") with the
+        // progress bar and the estimate plus the step count under it
+        // ("15–35m left · step 142", window dock task STEP 3); idle the
+        // session's worked time and the finish clock. Compacting and waiting
+        // for approval replace the main value, in amber.
         let time_value = if waiting {
             "WAITING FOR YOU".to_string()
         } else if compacting {
             "COMPACTING".to_string()
         } else if running {
-            match &elapsed {
-                Some(elapsed) => match &eta {
-                    Some(eta) => format!("{elapsed} · {eta}"),
-                    None => elapsed.clone(),
-                },
-                None => "—".to_string(),
-            }
+            elapsed.clone().unwrap_or_else(|| "—".to_string())
         } else {
             worked.unwrap_or_else(|| "—".to_string())
         };
@@ -341,9 +462,17 @@ impl ChatView {
         };
         // The bar row is always present — an empty track when idle — so the
         // cell's height never changes between states.
-        let time_bar = Some((progress.unwrap_or(0.0), theme::nn_cyan()));
+        let time_bar = Some(StripBar::Fill(
+            progress.unwrap_or(0.0),
+            theme::dock_cell_time_color(),
+            None,
+        ));
         let time_muted = if running {
-            state::time_running_muted(step, jobs)
+            let step_part = state::time_running_muted(step, jobs);
+            match &eta {
+                Some(eta) => format!("{eta} · {step_part}"),
+                None => step_part,
+            }
         } else {
             match &finished {
                 Some(finished) => format!("finished {finished}"),
@@ -351,8 +480,9 @@ impl ChatView {
             }
         };
 
-        // CONTEXT: the context window's use, "69%" over the thin bar and
-        // "90K of 131K"; amber from 80 %.
+        // CONTEXT: the context window's use, "69%" over the bar and
+        // "90K of 131K"; value and bar amber from 80 %, the bar a cyan →
+        // magenta gradient below it (window dock task STEP 3).
         let (context_percent, context_amber) =
             match state::context_percent(context_tokens, CONTEXT_WINDOW) {
                 Some((percent, amber)) => (Some(percent), amber),
@@ -373,11 +503,23 @@ impl ChatView {
         let context_color = if context_amber {
             theme::nn_amber()
         } else {
-            theme::nn_cyan()
+            theme::nn_ink()
         };
-        let context_bar = Some((
+        let context_bar = Some(StripBar::Fill(
             context_percent.map_or(0.0, |percent| percent as f64 / 100.0),
-            context_color,
+            if context_amber {
+                theme::nn_amber()
+            } else {
+                theme::dock_context_bar_from()
+            },
+            if context_amber {
+                None
+            } else {
+                Some((
+                    theme::dock_context_bar_from(),
+                    theme::dock_context_bar_to(),
+                ))
+            },
         ));
 
         // SESSION TOKENS: read + written, with the split under it. The
@@ -408,20 +550,45 @@ impl ChatView {
             .join(" · "),
         );
 
-        let time_cell = strip_cell("TIME", time_value, time_color, time_bar, time_muted);
+        // Window dock task STEP 3: the four cells — TIME, CONTEXT, TOKENS,
+        // SPEED — each with its tint, its HUD label in the cell's colour and
+        // its own bar: TIME a progress bar, CONTEXT a cyan → magenta gradient
+        // (amber from 80 %), TOKENS the read/written shares, SPEED a column
+        // chart of the session's last 30 step rates.
+        let time_cell = strip_cell(
+            "TIME",
+            time_value,
+            time_color,
+            time_bar,
+            time_muted,
+            theme::dock_cell_time_tint(),
+            theme::dock_cell_time_color(),
+        );
         let context_cell = strip_cell(
             "CONTEXT",
             context_value,
             context_color,
             context_bar,
             context_muted,
+            theme::dock_cell_context_tint(),
+            theme::dock_cell_context_color(),
         );
+        // The TOKENS bar shows the share read (#FF7DB8) and written
+        // (#B0205F) of the session's tokens; the cached total lives only in
+        // the tooltip.
         let tokens_cell = strip_cell(
-            "SESSION TOKENS",
+            "TOKENS",
             tokens_value,
             theme::nn_ink(),
-            None,
+            Some(StripBar::Shares(
+                tokens_read,
+                tokens_written,
+                theme::dock_cell_tokens_color(),
+                theme::dock_tokens_written(),
+            )),
             tokens_muted_line,
+            theme::dock_cell_tokens_tint(),
+            theme::dock_cell_tokens_color(),
         )
         // The cached total goes only in the tooltip. The `id` wraps the
         // cell in a Stateful, which is where the fluent tooltip lives (the
@@ -435,16 +602,21 @@ impl ChatView {
             "SPEED",
             speed_value,
             theme::nn_ink(),
-            None,
+            Some(StripBar::Columns(step_rates)),
             speed_muted_line,
+            theme::dock_cell_speed_tint(),
+            theme::dock_cell_speed_color(),
         );
 
         let mut strip = div()
             .flex()
             .flex_shrink_0()
             .w_full()
-            .px_4()
-            .pb_2()
+            // Window dock task STEP 2: the cell strip lives in the bottom
+            // dock now, and the dock carries the side padding (18 px) and the
+            // bottom spacing; the strip keeps no padding of its own. Window
+            // dock task STEP 3: the cells touch the 1 px separators — no
+            // gaps between them.
             .flex_col()
             .gap_2()
             .on_prepaint({
@@ -461,7 +633,6 @@ impl ChatView {
                         .flex()
                         .flex_row()
                         .w_full()
-                        .gap_2()
                         .child(time_cell)
                         .child(strip_separator())
                         .child(context_cell),
@@ -471,7 +642,6 @@ impl ChatView {
                         .flex()
                         .flex_row()
                         .w_full()
-                        .gap_2()
                         .child(tokens_cell)
                         .child(strip_separator())
                         .child(speed_cell),
@@ -482,7 +652,6 @@ impl ChatView {
                     .flex()
                     .flex_row()
                     .w_full()
-                    .gap_2()
                     .child(time_cell)
                     .child(strip_separator())
                     .child(context_cell)

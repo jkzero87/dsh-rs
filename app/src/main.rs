@@ -55,15 +55,15 @@ mod layout_test;
 use client::{next_batch, Client, ClientOpts, ServerMsg};
 use notify::NotifyEvent;
 use state::{
-    defer_sentence, parse_turn_changes, step_count, todo_shown_status,
-    AppMsg, ApprovalChoice, ApprovalStatus, ChatState, Changes, DeltaEffect, Item, ItemKind,
-    Status, TodoStatus,
+    agent_step_runs, defer_sentence, parse_turn_changes, step_count, strip_step_prefix,
+    todo_shown_status, AppMsg, ApprovalChoice, ApprovalStatus, ChatState, Changes, DeltaEffect,
+    Item, ItemKind, Status, StepRun, TodoStatus,
 };
 use cli::{parse_args, resolve_server, send_test_notification};
 use clock::{clock_label, elapsed_label, local_day_number, local_utc_offset_secs, worked_label};
 use commands::{classify_send, repo_warning, SendKind};
 use widths::{WidthDrag, WidthHandle};
-use transcript::{first_line_preview, row_gap};
+use transcript::{first_line_preview, row_gap, RowMark};
 
 actions!(chat, [Stop]);
 
@@ -904,7 +904,13 @@ impl Render for ChatView {
                     entity.read_with(cx, |view, cx| {
                         // One place for row spacing: the wrapper carries the
                         // top margin so render_item stays about content.
-                        let gap = row_gap(view.active_items(), index);
+                        // Window dock task STEP 4: the hidden members of a
+                        // grouped run draw nothing and take no gap.
+                        let gap = if matches!(view.row_mark(index), RowMark::Hidden) {
+                            px(0.)
+                        } else {
+                            row_gap(view.active_items(), index)
+                        };
                         // Design task step 1: transcript rows carry a 1.4 line
                         // height (in rems, gpui's relative unit); the assistant
                         // prose overrides it to 1.55 on its own text view.
@@ -1078,9 +1084,9 @@ impl Render for ChatView {
             )
         });
 
-        let composer_card =
-            self.composer_card(window, cx, weak.clone(), probe.clone(), &tokens);
-
+        // Window dock task STEP 2: the composer card is built per branch —
+        // the empty session draws the card, the session with messages draws
+        // its rows in the bottom dock (below).
         let queue_slot = self.queue_card(weak.clone(), probe.clone(), &tokens);
 
         // The turn grant's amber line (piece: allow for this task): above
@@ -1164,17 +1170,16 @@ impl Render for ChatView {
         // standalone card that used to sit above the composer is gone.
 
         let empty_session = self.active_items().is_empty();
-        // Status strip task STEP 3: the narrow rule — under 700 px of width
-        // the strip's four cells become two rows of two. The width the
-        // strip really has is the reading column clipped by the chat area
-        // (the window minus the sidebar when it shows).
+        // Window dock task STEP 2: the narrow rule — under 700 px of dock
+        // width the dock's four cells become two rows of two. The dock
+        // spans the chat area (the window minus the sidebar when it shows);
+        // the dragged reading width no longer feeds it.
         let chat_area_width = f32::from(window.bounds().size.width)
             - if self.sidebar { sidebar_width } else { 0. };
-        let strip_narrow = reading_width.min(chat_area_width) < 700.;
-        // Status strip task STEP 3: the strip replaces the footer line. The
-        // session with messages carries it in the bottom stack, directly
-        // under the composer card; the empty session carries its status
-        // text under the centred block, as the footer did.
+        let strip_narrow = chat_area_width < 700.;
+        // Status strip task STEP 3: the empty session carries its status
+        // text under the centred block, as the footer did; the session
+        // with messages carries the cells in the bottom dock (below).
         let mut strip = self.status_strip(
             empty_session,
             &tokens,
@@ -1182,89 +1187,22 @@ impl Render for ChatView {
             self.text_probe.clone(),
             strip_narrow,
         );
-        let (conversation, composer_bottom): (AnyElement, Option<AnyElement>) = if empty_session {
-            (
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .items_center()
-                    .justify_center()
-                    .px_4()
-                    .on_prepaint({
-                        let probe = probe.clone();
-                        move |bounds, _, _| {
-                            probe.borrow_mut().insert("conversation".into(), bounds);
-                        }
-                    })
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(640.))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_center()
-                                    .text_size(px(22.))
-                                    .text_color(theme::nn_ink())
-                                    .child("What do you want to do?"),
-                            )
-                            .child(queue_slot)
-                            .child(div().mt(px(20.)).child(composer_card)),
-                    )
-                    .into_any_element(),
-                None,
-            )
-        } else {
-            (
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .on_prepaint({
-                        let probe = probe.clone();
-                        move |bounds, _, _| {
-                            probe.borrow_mut().insert("conversation".into(), bounds);
-                        }
-                    })
-                    .child(conversation_scroller)
-                    .into_any_element(),
-                Some({
-                    // Design task step 5: the task list lives in the composer
-                    // card's first line, so the bottom stack is the queue and
-                    // the composer card only. The queue keeps working above the
-                    // composer, as do the warnings.
-                    // Status strip task STEP 3: the strip is the stack's last
-                    // child, directly under the composer card — same width,
-                    // same edges, inside the same padding.
-                    div()
-                        .flex_shrink_0()
-                        .w_full()
-                        .px_4()
-                        .pt_1()
-                        .pb_2()
-                        .child(queue_slot)
-                        // The turn grant's amber line sits above the
-                        // composer card while a grant is active.
-                        .when_some(grant_line, |this, line| this.child(line))
-                        .child(composer_card)
-                        .when_some(strip.take(), |this, strip| this.child(strip))
-                        .into_any_element()
-                }),
-            )
-        };
+
+        // Window dock task STEP 2: the conversation area and the bottom
+        // dock are built inside the chat column assembly below — the empty
+        // session keeps its centred composer card as it is, without the
+        // dock; the session with messages gets the transcript and the dock.
+        // The same TextareaState backs both placements, so the draft, the
+        // focus and the cursor survive the move.
 
         let sidebar =
             self.sidebar_block(window, cx, weak.clone(), probe.clone(), sidebar_width);
 
-        // The chat column: transcript, then the optional notice and error
-        // banner, then the composer card (session with messages) and the
-        // footer. min_w_0 lets it shrink beside the sidebar without pushing
-        // the card outside the window.
+        // The chat column: the empty session keeps its centred block and
+        // composer card; the session with messages gets the chat area that
+        // ends at the dock's top edge and the bottom dock (window dock task
+        // STEP 2). min_w_0 lets it shrink beside the sidebar without pushing
+        // the dock outside the window.
         let mut chat_column = div()
             .flex()
             .flex_col()
@@ -1308,13 +1246,90 @@ impl Render for ChatView {
                     }
                 }),
         );
-        // Design task step 3: the reading panel — full height, #050E14 at
-        // ~90%, the dragged text width plus a 24 px gutter each side
-        // (sidebar task step 3), centred; it fills the chat area when the
-        // window is too narrow. The empty session keeps today's look, so it
-        // gets no panel.
-        if !empty_session {
-            chat_column = chat_column.child(
+        // Window dock task STEP 2: the empty session keeps its assembly as
+        // it is — centred block, notices, strip below. The session with
+        // messages gets the chat area that ends exactly at the dock's top
+        // edge — transcript, reading panel and the two drag handles — with
+        // the bottom dock below it.
+        if empty_session {
+            // Window dock task STEP 2: the empty session keeps its centred
+            // composer card as it is, without the dock.
+            let composer_card =
+                self.composer_card(window, cx, weak.clone(), probe.clone(), &tokens);
+            let conversation = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .px_4()
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("conversation".into(), bounds);
+                    }
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(640.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .text_center()
+                                .text_size(px(22.))
+                                .text_color(theme::nn_ink())
+                                .child("What do you want to do?"),
+                        )
+                        .child(queue_slot)
+                        .child(div().mt(px(20.)).child(composer_card)),
+                )
+                .into_any_element();
+            chat_column = chat_column.child(conversation);
+            if let Some(notice) = notice {
+                chat_column = chat_column.child(notice);
+            }
+            // The 2026-12-21 audit: the wrong-folder warning sits above the
+            // composer, with the other muted lines.
+            if let Some(warning) = repo_warning {
+                chat_column = chat_column.child(warning);
+            }
+            if let Some(banner) = error_banner {
+                chat_column = chat_column.child(banner);
+            }
+            // Status strip task STEP 3: the empty session's strip keeps the
+            // footer's place — the status text under the centred block.
+            if let Some(strip) = strip {
+                chat_column = chat_column.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(reading_width))
+                                .child(strip),
+                        ),
+                );
+            }
+        } else {
+            // Window dock task STEP 2: the chat area — everything above
+            // the dock ends exactly at its top edge.
+            let mut chat_area = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .relative();
+            // Design task step 3: the reading panel — #050E14 at ~90%, the
+            // dragged text width plus a 24 px gutter each side (sidebar
+            // task step 3), centred; it fills the chat area when the window
+            // is too narrow. It ends at the dock's top edge now.
+            chat_area = chat_area.child(
                 div()
                     .absolute()
                     .top_0()
@@ -1332,44 +1347,17 @@ impl Render for ChatView {
                         }
                     }),
             );
-        }
-        let mut chat_column = chat_column.child(conversation);
-        if let Some(notice) = notice {
-            chat_column = chat_column.child(notice);
-        }
-        // The 2026-12-21 audit: the wrong-folder warning sits above the
-        // composer, with the other muted lines.
-        if let Some(warning) = repo_warning {
-            chat_column = chat_column.child(warning);
-        }
-        if let Some(banner) = error_banner {
-            chat_column = chat_column.child(banner);
-        }
-        if let Some(bottom) = composer_bottom {
-            // Design task step 3: the task list and the composer share the
-            // same centred reading column as the transcript — the dragged
-            // width (sidebar task step 3), not a constant — so the bottom
-            // stack sits in the same column (and the same panel).
-            chat_column = chat_column.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(reading_width))
-                            .child(bottom),
-                    ),
-            );
-        }
-        // Status strip task STEP 3: the empty session's strip keeps the
-        // footer's place — the status text under the centred block. The
-        // session with messages carries the strip in the bottom stack
-        // above, directly under the composer card.
-        if empty_session {
-            if let Some(strip) = strip {
-                chat_column = chat_column.child(
+            // Window dock task STEP 2: the stack above the dock — the
+            // queue card, the grant line, the notices and the warnings, all
+            // in the centred reading column. It sits between the scroller
+            // and the dock: the transcript never covers it and the dock
+            // never covers the last message.
+            let above_dock = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .flex_shrink_0()
+                .child(
                     div()
                         .w_full()
                         .flex()
@@ -1378,20 +1366,55 @@ impl Render for ChatView {
                             div()
                                 .w_full()
                                 .max_w(px(reading_width))
-                                .child(strip),
+                                .when_some(notice, |this, notice| this.child(notice))
+                                .when_some(repo_warning, |this, warning| this.child(warning))
+                                .when_some(error_banner, |this, banner| this.child(banner))
+                                .child(queue_slot)
+                                .when_some(grant_line, |this, line| this.child(line)),
                         ),
-                );
-            }
-        }
-        // Sidebar task step 3: the reading column's two drag handles, on a
-        // layer added last, so topmost: a plain wrapper the same width as
-        // the panel (text width plus the 48 px gutter) with the two ~10 px
-        // strips on its edges. The wrapper itself carries no listeners, so
-        // it has no hitbox and mouse events pass through it to the
-        // transcript; only the strips claim the pointer. Double click on a
-        // strip restores the default 760.
-        if !empty_session {
-            chat_column = chat_column.child(
+                )
+                .into_any_element();
+            let conversation = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("conversation".into(), bounds);
+                    }
+                })
+                // Window dock task STEP 2: the transcript wrapper — the
+                // area the dock does not cover. Its probe lets the layout
+                // tests see the transcript give height to the stack above
+                // the dock (the grant line) without moving the dock.
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .on_prepaint({
+                            let probe = probe.clone();
+                            move |bounds, _, _| {
+                                probe.borrow_mut().insert("transcript".into(), bounds);
+                            }
+                        })
+                        .child(conversation_scroller),
+                )
+                .child(above_dock)
+                .into_any_element();
+            chat_area = chat_area.child(conversation);
+            // Sidebar task step 3: the reading column's two drag handles,
+            // on a layer added last, so topmost: a plain wrapper the same
+            // width as the panel (text width plus the 48 px gutter) with
+            // the two ~10 px strips on its edges. The wrapper itself
+            // carries no listeners, so it has no hitbox and mouse events
+            // pass through it to the transcript; only the strips claim the
+            // pointer. Double click on a strip restores the default 760.
+            // The handles end at the dock's top edge now.
+            chat_area = chat_area.child(
                 div()
                     .absolute()
                     .top_0()
@@ -1404,6 +1427,85 @@ impl Render for ChatView {
                     .child(self.width_handle(WidthHandle::ReadingLeft, &weak))
                     .child(self.width_handle(WidthHandle::ReadingRight, &weak)),
             );
+            chat_column = chat_column.child(chat_area.into_any_element());
+            // Window dock task STEP 2/3: the bottom dock — one element fixed
+            // at the bottom of the chat area, from the sidebar's right edge
+            // (or the window's left edge when the sidebar is hidden) to the
+            // window's right edge: the 2 px top edge, the step line, the text
+            // box, the row with folder, High, model and Send/Stop, then the
+            // four cells TIME, CONTEXT, TOKENS, SPEED sharing the full width
+            // in equal parts. Side padding 18 px; no outer margin, no rounded
+            // outer corners, no gap to the edges. The dock grows upwards when
+            // the text box or the step list grows, and the cells never move:
+            // the dock's bottom edge is the window's bottom edge. Dragging
+            // the reading width moves nothing here — the dock's width is the
+            // chat area's width. It is the chat column's last child.
+            let (task_line, text_box, controls_row) =
+                self.composer_rows(window, cx, weak.clone(), probe.clone(), &tokens, true);
+            let dock = div()
+                .id("bottom-dock")
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_col()
+                // Window dock task STEP 3: the dock's surface — an opaque
+                // vertical gradient, #0E2431 at the top to #07131C at the
+                // bottom.
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(theme::dock_bg_top(), 0.),
+                    linear_color_stop(theme::dock_bg_bottom(), 1.),
+                ))
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("dock".into(), bounds);
+                    }
+                })
+                // Window dock task STEP 3: the top edge — a 2 px line,
+                // cyan to magenta from left to right, with a soft cyan glow.
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(2.))
+                        .bg(linear_gradient(
+                            90.,
+                            linear_color_stop(theme::dock_edge_from(), 0.),
+                            linear_color_stop(theme::dock_edge_to(), 1.),
+                        ))
+                        .shadow(vec![BoxShadow::new(
+                            px(0.),
+                            px(0.),
+                            theme::dock_edge_glow(),
+                        )
+                        .blur_radius(px(10.))]),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .px(px(18.))
+                        .py(px(6.))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .on_prepaint({
+                                    let probe = probe.clone();
+                                    move |bounds, _, _| {
+                                        probe.borrow_mut().insert("composer".into(), bounds);
+                                    }
+                                })
+                                .when_some(task_line, |this, line| this.child(line))
+                                .child(text_box)
+                                .child(controls_row),
+                        )
+                        .when_some(strip.take(), |this, strip| this.child(strip)),
+                )
+                .into_any_element();
+            chat_column = chat_column.child(dock);
         }
 
         let mut body = div().flex().flex_row().flex_1().min_h_0();

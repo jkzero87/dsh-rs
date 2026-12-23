@@ -486,6 +486,247 @@ pub fn segment_bar_step(filled: usize, half: Option<usize>, total: usize) -> imp
 }
 
 // ---------------------------------------------------------------------------
+// The bottom dock (window dock task STEP 3)
+//
+// Every colour the dock draws lives here, named. Where a value repeats a
+// skin colour the comment says so — the dock keeps its own name so the two
+// can drift apart without touching the other's use sites.
+// ---------------------------------------------------------------------------
+
+/// The dock's top edge: a 2 px line, left to right. The first stop repeats
+/// [`nn_cyan`] `#22E4F2`, the second [`nn_magenta`] `#FF2E88`; named here so
+/// the edge keeps one gradient.
+pub fn dock_edge_from() -> Hsla {
+    Hsla::from(rgb(0x22E4F2))
+}
+
+/// The edge's right stop — `#FF2E88`, the same value as [`nn_magenta`].
+pub fn dock_edge_to() -> Hsla {
+    Hsla::from(rgb(0xFF2E88))
+}
+
+/// The soft cyan glow under the edge: `#22E4F2` at alpha `0x59`, blurred.
+pub fn dock_edge_glow() -> Hsla {
+    nn_hex(0x22E4F2, 0x59)
+}
+
+/// The dock background's top stop: `#0E2431`. The gradient runs down to
+/// [`dock_bg_bottom`], opaque.
+pub fn dock_bg_top() -> Hsla {
+    Hsla::from(rgb(0x0E2431))
+}
+
+/// The dock background's bottom stop: `#07131C`. The cells' gradients also
+/// end here.
+pub fn dock_bg_bottom() -> Hsla {
+    Hsla::from(rgb(0x07131C))
+}
+
+/// The step counter's tag: a small solid cyan fill — `#22E4F2`, the same
+/// value as [`nn_cyan`] — with near-black `#04141B` text.
+pub fn dock_tag_bg() -> Hsla {
+    Hsla::from(rgb(0x22E4F2))
+}
+
+/// The step counter's tag text: `#04141B`.
+pub fn dock_tag_text() -> Hsla {
+    Hsla::from(rgb(0x04141B))
+}
+
+/// The step segments, 22 x 6 px: done cyan (`#22E4F2`, [`nn_cyan`]),
+/// current magenta (`#FF2E88`, [`nn_magenta`]), pending the dark teal
+/// `#17404A`.
+pub fn dock_seg_done() -> Hsla {
+    Hsla::from(rgb(0x22E4F2))
+}
+
+/// The current step's segment: magenta `#FF2E88`.
+pub fn dock_seg_current() -> Hsla {
+    Hsla::from(rgb(0xFF2E88))
+}
+
+/// A pending step's segment: `#17404A`.
+pub fn dock_seg_pending() -> Hsla {
+    Hsla::from(rgb(0x17404A))
+}
+
+/// The text box: sunken, `#040C13`, with a 1 px `#1D5561` border and
+/// radius 8; [`dock_textbox_focus`] — `#22E4F2`, [`nn_cyan`] — while the
+/// textarea has focus.
+pub fn dock_textbox_bg() -> Hsla {
+    Hsla::from(rgb(0x040C13))
+}
+
+/// The text box's resting border: `#1D5561`.
+pub fn dock_textbox_border() -> Hsla {
+    Hsla::from(rgb(0x1D5561))
+}
+
+/// The text box's focused border: `#22E4F2`, the same value as
+/// [`nn_cyan`].
+pub fn dock_textbox_focus() -> Hsla {
+    Hsla::from(rgb(0x22E4F2))
+}
+
+/// The chips, radius 6. The folder chip: `#0F2F3A` with `#9FEFF6` text.
+pub fn dock_chip_folder_bg() -> Hsla {
+    Hsla::from(rgb(0x0F2F3A))
+}
+
+/// The folder chip's text: `#9FEFF6`.
+pub fn dock_chip_folder_text() -> Hsla {
+    Hsla::from(rgb(0x9FEFF6))
+}
+
+/// The High chip: `#2B1230` with `#FF9CCB` text.
+pub fn dock_chip_high_bg() -> Hsla {
+    Hsla::from(rgb(0x2B1230))
+}
+
+/// The High chip's text: `#FF9CCB`.
+pub fn dock_chip_high_text() -> Hsla {
+    Hsla::from(rgb(0xFF9CCB))
+}
+
+/// The model chip: `#1A1838` with `#B9A8FF` text.
+pub fn dock_chip_model_bg() -> Hsla {
+    Hsla::from(rgb(0x1A1838))
+}
+
+/// The model chip's text: `#B9A8FF`.
+pub fn dock_chip_model_text() -> Hsla {
+    Hsla::from(rgb(0xB9A8FF))
+}
+
+/// Stop: solid `#FF2E88` — the same value as [`nn_magenta`] — with
+/// `#2B0014` text.
+pub fn dock_stop_bg() -> Hsla {
+    Hsla::from(rgb(0xFF2E88))
+}
+
+/// Stop's text: `#2B0014`.
+pub fn dock_stop_text() -> Hsla {
+    Hsla::from(rgb(0x2B0014))
+}
+
+/// Send: solid cyan — [`nn_cyan`], `#22E4F2` — with `#04141B` text.
+pub fn dock_send_text() -> Hsla {
+    Hsla::from(rgb(0x04141B))
+}
+
+/// The cells' 1 px separators: `#123039`.
+pub fn dock_cell_sep() -> Hsla {
+    Hsla::from(rgb(0x123039))
+}
+
+/// The cells' muted line: 12 px `#9DBDC4`.
+pub fn dock_cell_muted() -> Hsla {
+    Hsla::from(rgb(0x9DBDC4))
+}
+
+/// The cells' bar track: 6 px high, radius 3, `#12303A`. The SPEED cell's
+/// empty track is the same colour.
+pub fn dock_bar_track() -> Hsla {
+    Hsla::from(rgb(0x12303A))
+}
+
+/// TIME: tint `#0C2C37` at the top of the cell's gradient, the HUD label
+/// and the progress bar in `#22E4F2` (the same value as [`nn_cyan`]).
+pub fn dock_cell_time_tint() -> Hsla {
+    Hsla::from(rgb(0x0C2C37))
+}
+
+/// TIME's label colour: `#22E4F2`.
+pub fn dock_cell_time_color() -> Hsla {
+    Hsla::from(rgb(0x22E4F2))
+}
+
+/// CONTEXT: tint `#1C1C3A`, label `#8FA8FF`.
+pub fn dock_cell_context_tint() -> Hsla {
+    Hsla::from(rgb(0x1C1C3A))
+}
+
+/// CONTEXT's label colour: `#8FA8FF`.
+pub fn dock_cell_context_color() -> Hsla {
+    Hsla::from(rgb(0x8FA8FF))
+}
+
+/// The CONTEXT bar's gradient, left to right: cyan to magenta — the same
+/// stops as the dock's top edge.
+pub fn dock_context_bar_from() -> Hsla {
+    Hsla::from(rgb(0x22E4F2))
+}
+
+/// The CONTEXT bar's gradient, right stop: `#FF2E88`.
+pub fn dock_context_bar_to() -> Hsla {
+    Hsla::from(rgb(0xFF2E88))
+}
+
+/// TOKENS: tint `#321328`, label and read share `#FF7DB8`, written share
+/// `#B0205F`.
+pub fn dock_cell_tokens_tint() -> Hsla {
+    Hsla::from(rgb(0x321328))
+}
+
+/// TOKENS's label colour and read share: `#FF7DB8`.
+pub fn dock_cell_tokens_color() -> Hsla {
+    Hsla::from(rgb(0xFF7DB8))
+}
+
+/// TOKENS's written share: `#B0205F`.
+pub fn dock_tokens_written() -> Hsla {
+    Hsla::from(rgb(0xB0205F))
+}
+
+/// SPEED: tint `#241A3E`, label and newest column `#B9A8FF`; the older
+/// columns are `#7D63E0`.
+pub fn dock_cell_speed_tint() -> Hsla {
+    Hsla::from(rgb(0x241A3E))
+}
+
+/// SPEED's label colour and newest column: `#B9A8FF`.
+pub fn dock_cell_speed_color() -> Hsla {
+    Hsla::from(rgb(0xB9A8FF))
+}
+
+/// SPEED's older columns: `#7D63E0`.
+pub fn dock_speed_column() -> Hsla {
+    Hsla::from(rgb(0x7D63E0))
+}
+
+/// A HUD label in a colour the caller picks — the dock cells draw theirs in
+/// the cell's colour instead of the muted HUD cyan ([`hud_label`]).
+pub fn hud_label_in(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
+    div()
+        .font_family(MONO)
+        .text_size(TEXT_LABEL)
+        .text_color(color)
+        .child(text.into())
+}
+
+/// The dock's step segments at 22 x 6 px (window dock task STEP 3): the
+/// first `filled` blocks cyan, the `current`-th magenta, the rest the dark
+/// teal pending fill. `current` is `None` when the list is stale or done —
+/// then no segment is magenta.
+pub fn dock_segment_bar(filled: usize, current: Option<usize>, total: usize) -> impl IntoElement {
+    let filled = filled.min(total);
+    div()
+        .flex()
+        .flex_row()
+        .gap(px(2.))
+        .children((0..total).map(|i| {
+            let color = if i < filled {
+                dock_seg_done()
+            } else if Some(i) == current {
+                dock_seg_current()
+            } else {
+                dock_seg_pending()
+            };
+            div().w(px(22.)).h(px(6.)).bg(color)
+        }))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -495,9 +736,14 @@ mod tests {
     // `use gpui::*;`, whose `test` macro shadows the built-in `#[test]`
     // inside its own expansion (see the note at the top of layout_test.rs).
     use super::{
-        nn_accent, nn_accent_foreground, nn_bg, nn_card_solid, nn_diff_add_bg, nn_diff_add_fg,
-        nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink, nn_hud_label, nn_ink, nn_table_head,
-        register_embedded_fonts, DOSSIS_FAMILY, MONO,
+        nn_accent, nn_accent_foreground, nn_amber, nn_bg, nn_card_solid, nn_cyan, nn_diff_add_bg,
+        nn_diff_add_fg, nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink, nn_hud_label, nn_ink,
+        nn_table_head, register_embedded_fonts, dock_bg_top, dock_cell_context_color,
+        dock_cell_context_tint, dock_cell_muted, dock_cell_speed_color, dock_cell_speed_tint,
+        dock_cell_time_color, dock_cell_time_tint, dock_cell_tokens_color, dock_cell_tokens_tint,
+        dock_chip_folder_bg, dock_chip_folder_text, dock_chip_high_bg, dock_chip_high_text,
+        dock_chip_model_bg, dock_chip_model_text, dock_send_text, dock_stop_bg, dock_stop_text,
+        dock_tag_bg, dock_tag_text, dock_textbox_bg, DOSSIS_FAMILY, MONO,
     };
     use gpui::{font, px, FontWeight, Hsla, TextSystem};
     use std::sync::OnceLock;
@@ -714,6 +960,7 @@ mod tests {
 
     #[test]
     fn table_text_reads_on_both_table_surfaces() {
+        // The body sits on the card colour and the header is one step lighter.
         let on_body = contrast(nn_ink(), nn_card_solid());
         let on_head = contrast(nn_ink(), nn_table_head());
         assert!(
@@ -722,5 +969,113 @@ mod tests {
             on_body
         );
         assert!(on_head >= 4.5, "table text on head is {:.2}:1", on_head);
+    }
+
+    // Window dock task STEP 3: every text colour the dock draws must read at
+    // the 4.5:1 floor on the surface it sits on. The cells' surfaces are the
+    // tint at the top of each cell's gradient (the gradient only darkens
+    // towards #07131C, so the tint is the worst case); the amber TIME values
+    // sit on the TIME tint like any other value.
+    #[test]
+    fn dock_text_reads_at_the_contrast_floor() {
+        let pairs: &[(&str, Hsla, Hsla)] = &[
+            ("step tag text on tag", dock_tag_text(), dock_tag_bg()),
+            ("Send text on Send", dock_send_text(), nn_cyan()),
+            ("Stop text on Stop", dock_stop_text(), dock_stop_bg()),
+            (
+                "folder chip text",
+                dock_chip_folder_text(),
+                dock_chip_folder_bg(),
+            ),
+            ("High chip text", dock_chip_high_text(), dock_chip_high_bg()),
+            (
+                "model chip text",
+                dock_chip_model_text(),
+                dock_chip_model_bg(),
+            ),
+            (
+                "text box text",
+                nn_ink(),
+                dock_textbox_bg(),
+            ),
+            (
+                "TIME label",
+                dock_cell_time_color(),
+                dock_cell_time_tint(),
+            ),
+            (
+                "CONTEXT label",
+                dock_cell_context_color(),
+                dock_cell_context_tint(),
+            ),
+            (
+                "TOKENS label",
+                dock_cell_tokens_color(),
+                dock_cell_tokens_tint(),
+            ),
+            (
+                "SPEED label",
+                dock_cell_speed_color(),
+                dock_cell_speed_tint(),
+            ),
+            (
+                "TIME value",
+                nn_ink(),
+                dock_cell_time_tint(),
+            ),
+            (
+                "CONTEXT value",
+                nn_ink(),
+                dock_cell_context_tint(),
+            ),
+            (
+                "TOKENS value",
+                nn_ink(),
+                dock_cell_tokens_tint(),
+            ),
+            (
+                "SPEED value",
+                nn_ink(),
+                dock_cell_speed_tint(),
+            ),
+            (
+                "WAITING/COMPACTING amber on TIME tint",
+                nn_amber(),
+                dock_cell_time_tint(),
+            ),
+            (
+                "amber on the dock background",
+                nn_amber(),
+                dock_bg_top(),
+            ),
+            (
+                "TIME muted",
+                dock_cell_muted(),
+                dock_cell_time_tint(),
+            ),
+            (
+                "CONTEXT muted",
+                dock_cell_muted(),
+                dock_cell_context_tint(),
+            ),
+            (
+                "TOKENS muted",
+                dock_cell_muted(),
+                dock_cell_tokens_tint(),
+            ),
+            (
+                "SPEED muted",
+                dock_cell_muted(),
+                dock_cell_speed_tint(),
+            ),
+        ];
+        for (name, fg, bg) in pairs {
+            let ratio = contrast(*fg, *bg);
+            assert!(
+                ratio >= 4.5,
+                "{name} is {:.2}:1, below the 4.5:1 floor",
+                ratio
+            );
+        }
     }
 }

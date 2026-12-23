@@ -10,7 +10,7 @@
 //! when no partial existed). Tests below check both paths converge.
 
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// What one conversation row is.
@@ -372,6 +372,11 @@ pub struct Item {
     /// Set on [`ItemKind::FileChanges`] rows (piece 11); `None` everywhere
     /// else. The card renders the list and the diffs from it.
     pub changes: Option<TurnChanges>,
+    /// Window dock task STEP 4: the event time that created (or last
+    /// updated) the row, in epoch milliseconds — the wire's `time` field.
+    /// `None` when no event time is known. The grouped agent steps read it
+    /// to time a run from its first item to its last result.
+    pub time: Option<u64>,
 }
 
 /// What [`ChatState::apply`] / [`ChatState::apply_delta`] changed, so the UI
@@ -535,6 +540,19 @@ pub struct ChatState {
     /// average's denominator. Both fold through `record_usage`, so a session
     /// opened from the sidebar rebuilds them from its log's events.
     rate_ms: u64,
+    /// Window dock task STEP 3: the last 30 finished steps' rates, oldest
+    /// first — the SPEED cell's column chart. `note_rate` is the only writer,
+    /// so a session opened from the sidebar rebuilds the chart from its log's
+    /// events like the average. A session with none shows an empty track.
+    pub step_rates: Vec<u32>,
+    /// Window dock task STEP 4: the start index of every agent-step run the
+    /// user has opened (unfolded). Keyed by the run's first item's index —
+    /// the item list only grows, so the mark survives new messages.
+    pub open_step_runs: HashSet<usize>,
+    /// Window dock task STEP 4: the event time (epoch milliseconds) of the
+    /// last event `apply_event` saw. Rows created by a delta take it as
+    /// their time — a delta carries no envelope of its own.
+    last_event_millis: Option<u64>,
 }
 
 impl ChatState {
@@ -568,6 +586,9 @@ impl ChatState {
             delta_start: None,
             rate_tokens: 0,
             rate_ms: 0,
+            step_rates: Vec::new(),
+            open_step_runs: HashSet::new(),
+            last_event_millis: None,
         }
     }
 
@@ -605,6 +626,7 @@ impl ChatState {
                 open: false,
                 approval: None,
                 changes: None,
+                time: None,
             },
             &mut ch,
         );
@@ -696,14 +718,19 @@ impl ChatState {
                     Some(idx) => idx,
                     None => {
                         let idx = self.items.len();
-                        self.items.push(Item {
+                        let mut item = Item {
                             kind: ItemKind::AssistantText,
                             text: String::new(),
                             tool: None,
                             open: false,
                             approval: None,
                             changes: None,
-                        });
+                            time: None,
+                        };
+                        // Window dock task STEP 4: a delta carries no
+                        // envelope; the row takes the last event's time.
+                        item.time = self.last_event_millis;
+                        self.items.push(item);
                         ch.appended += 1;
                         self.partial_text = Some(idx);
                         idx
@@ -724,14 +751,19 @@ impl ChatState {
                     Some(idx) => idx,
                     None => {
                         let idx = self.items.len();
-                        self.items.push(Item {
+                        let mut item = Item {
                             kind: ItemKind::Reasoning,
                             text: String::new(),
                             tool: None,
                             open: false,
                             approval: None,
                             changes: None,
-                        });
+                            time: None,
+                        };
+                        // Window dock task STEP 4: a delta carries no
+                        // envelope; the row takes the last event's time.
+                        item.time = self.last_event_millis;
+                        self.items.push(item);
                         ch.appended += 1;
                         self.partial_reasoning = Some(idx);
                         idx
@@ -755,6 +787,31 @@ impl ChatState {
                 item.open = !item.open;
             }
         }
+    }
+
+    /// Window dock task STEP 4: fold or unfold the agent-step run that
+    /// starts at `index`. Returns whether the run is open after the click.
+    /// The set lives on the session, keyed by the run's first item's index
+    /// — the item list only grows, so an open run survives new messages.
+    pub fn toggle_step_run(&mut self, index: usize) -> bool {
+        if self.open_step_runs.remove(&index) {
+            false
+        } else {
+            self.open_step_runs.insert(index);
+            true
+        }
+    }
+
+    /// Window dock task STEP 4: whether the agent-step run starting at
+    /// `index` is open.
+    pub fn step_run_open(&self, index: usize) -> bool {
+        self.open_step_runs.contains(&index)
+    }
+
+    /// Window dock task STEP 4: whether a turn is still running — the run
+    /// at the end of a running turn is not grouped yet.
+    pub fn turn_running(&self) -> bool {
+        self.turn_active
     }
 
     /// Piece 11: fold or unfold a file-changes card. The card starts folded;
@@ -790,6 +847,10 @@ impl ChatState {
         let Some(ty) = env.get("type").and_then(Value::as_str) else {
             return;
         };
+        // Window dock task STEP 4: remember the event's time — rows created
+        // by this event, and by the deltas that follow it, take it.
+        self.last_event_millis =
+            event_time_millis(env.get("time").unwrap_or(&Value::Null));
         let data = env.get("data").cloned().unwrap_or(Value::Null);
         match ty {
             "turn/start" => {
@@ -873,6 +934,7 @@ impl ChatState {
                             open: false,
                             approval: None,
                             changes: None,
+                            time: None,
                         },
                         ch,
                     );
@@ -919,6 +981,7 @@ impl ChatState {
                             open: false,
                             approval: None,
                             changes: None,
+                            time: None,
                         },
                         ch,
                     );
@@ -931,6 +994,7 @@ impl ChatState {
                             open: false,
                             approval: None,
                             changes: None,
+                            time: None,
                         },
                         ch,
                     );
@@ -986,7 +1050,7 @@ impl ChatState {
                     }
                 }
                 let idx = self.items.len();
-                self.items.push(Item {
+                let mut item = Item {
                     kind: ItemKind::ToolCall,
                     text: String::new(),
                     tool: Some(ToolInfo {
@@ -1000,7 +1064,11 @@ impl ChatState {
                     open: false,
                     approval: None,
                     changes: None,
-                });
+                    time: None,
+                };
+                // Window dock task STEP 4: the call's event time.
+                item.time = self.last_event_millis;
+                self.items.push(item);
                 if !call_id.is_empty() {
                     self.tool_index.insert(call_id, idx);
                 }
@@ -1024,6 +1092,9 @@ impl ChatState {
                     .unwrap_or(false)
                     || data.get("error").is_some();
                 if let Some(&idx) = self.tool_index.get(call_id) {
+                    // Window dock task STEP 4: the result's event time —
+                    // a grouped run ends its clock at its last result.
+                    self.items[idx].time = self.last_event_millis;
                     // Piece: background commands — a background job row whose
                     // job registered is owned by the job's lifecycle: its
                     // result ("started background job …") never flips it,
@@ -1229,7 +1300,9 @@ impl ChatState {
     /// Fold one finished step's output sample. The step's rate becomes the
     /// footer's tok/s; its output tokens and its time — first delta to step
     /// end — join the session average. A step under the sample floor (a
-    /// short blip) joins neither, so neither number goes noisy.
+    /// short blip) joins neither, so neither number goes noisy. The rate also
+    /// joins the SPEED cell's column chart (window dock task STEP 3), which
+    /// keeps the last [`ChatState::step_rates`] — at most 30.
     fn note_rate(&mut self, output: u64, elapsed: Duration) {
         let Some(rate) = tok_rate(output, elapsed) else {
             return;
@@ -1237,6 +1310,11 @@ impl ChatState {
         self.tok_per_s = Some(rate);
         self.rate_tokens = self.rate_tokens.saturating_add(output);
         self.rate_ms = self.rate_ms.saturating_add(elapsed.as_millis() as u64);
+        self.step_rates.push(rate);
+        if self.step_rates.len() > 30 {
+            let excess = self.step_rates.len() - 30;
+            self.step_rates.drain(..excess);
+        }
     }
 
     /// The session average: total output tokens over total time from first
@@ -1278,6 +1356,7 @@ impl ChatState {
                                 open: false,
                                 approval: None,
                                 changes: None,
+                                time: None,
                             },
                             ch,
                         );
@@ -1296,6 +1375,7 @@ impl ChatState {
                                 open: false,
                                 approval: None,
                                 changes: None,
+                                time: None,
                             },
                             ch,
                         );
@@ -1307,7 +1387,12 @@ impl ChatState {
         }
     }
 
-    fn push_item(&mut self, item: Item, ch: &mut Changes) {
+    fn push_item(&mut self, mut item: Item, ch: &mut Changes) {
+        // Window dock task STEP 4: a row created without a time of its own
+        // takes the last event's time.
+        if item.time.is_none() {
+            item.time = self.last_event_millis;
+        }
         self.items.push(item);
         ch.appended += 1;
     }
@@ -1361,6 +1446,7 @@ impl ChatState {
                 status: ApprovalStatus::Pending,
             }),
             changes: None,
+            time: None,
         });
         self.approvals.insert(id, idx);
         ch.appended += 1;
@@ -1383,6 +1469,7 @@ impl ChatState {
             open: false,
             approval: None,
             changes: Some(changes),
+            time: None,
         });
         ch.appended += 1;
         ch.changes_shown = true;
@@ -1716,6 +1803,48 @@ pub fn item_starts_with_step_number(content: &str) -> bool {
     matches!(chars.next(), Some(c) if c.is_ascii_digit())
 }
 
+/// The display strip of a counted item's step prefix (window dock task
+/// STEP 2): the counter beside the item already says "STEP 3/4", so the
+/// item text repeating "STEP 3/4" is noise. When the text starts with the
+/// counted "STEP <number>[/<number>]" token, the token comes back removed
+/// together with the separator that follows it (whitespace, colon or a
+/// dash); the rest stands as it is. Anything else — including text that is
+/// not a counted item of a numbered list — comes back unchanged. Display
+/// only: the stored item text keeps its prefix.
+pub fn strip_step_prefix(content: &str) -> String {
+    let Some(rest) = content.strip_prefix("STEP") else {
+        return content.to_string();
+    };
+    // Whitespace, then the number.
+    let after_space = rest.trim_start();
+    if after_space.len() == rest.len() {
+        return content.to_string();
+    }
+    let digits_end = after_space
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(after_space.len());
+    if digits_end == 0 {
+        return content.to_string();
+    }
+    let mut after = &after_space[digits_end..];
+    // The optional "/<number>".
+    if let Some(rest) = after.strip_prefix('/') {
+        let total_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if total_end == 0 {
+            return content.to_string();
+        }
+        after = &rest[total_end..];
+    }
+    // The separator that follows — whitespace, colon or dash — then
+    // whitespace; what is left is the item's text.
+    after
+        .trim_start_matches([' ', '\t', ':', '—', '-'])
+        .trim_start()
+        .to_string()
+}
+
 /// The task list's step count (STEP 1 of the status strip task), one pure
 /// result the composer's task line, the sidebar's running row and the time
 /// estimate read, so all three show the same numbers.
@@ -1969,6 +2098,288 @@ pub fn tokens_muted(read: u64, written: u64) -> String {
 /// cache".
 pub fn tokens_tooltip(cached: u64) -> String {
     format!("{} more came from the cache", short_number(cached))
+}
+
+/// Window dock task STEP 4: the event time of an envelope's `time` field,
+/// in epoch milliseconds. The wire carries it as a number of milliseconds
+/// since the epoch (session_log.rs's `now_ms`); the app's fixtures carry
+/// RFC 3339 strings. Both are accepted; anything else is `None`.
+pub fn event_time_millis(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => {
+            if let Ok(millis) = text.parse::<u64>() {
+                return Some(millis);
+            }
+            iso8601_to_millis(text)
+        }
+        _ => None,
+    }
+}
+
+/// Window dock task STEP 4: an RFC 3339 / ISO 8601 timestamp to epoch
+/// milliseconds — "YYYY-MM-DDTHH:MM:SS", an optional `.fraction` and an
+/// optional zone (`Z`, `+HH:MM`, `-HHMM`, `+HH`). A naive timestamp (no
+/// zone) reads as UTC. The app has no date crate, so the conversion is
+/// done here (the same way [`crate::clock`] does it in reverse).
+pub fn iso8601_to_millis(text: &str) -> Option<u64> {
+    // The date part.
+    let mut sections = text.split(['T', 't', ' ']);
+    let mut date = sections.next()?.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: i64 = date.next()?.parse().ok()?;
+    let day: i64 = date.next()?.parse().ok()?;
+    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // The time part, split from the zone suffix.
+    let rest = sections.next()?;
+    if sections.next().is_some() {
+        return None;
+    }
+    let (time, zone) = match rest.find(['Z', 'z', '+', '-']) {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    let mut clock = time.split(':');
+    let hour: i64 = clock.next()?.parse().ok()?;
+    let minute: i64 = clock.next()?.parse().ok()?;
+    let second = clock.next()?;
+    if clock.next().is_some() || hour > 23 || minute > 59 {
+        return None;
+    }
+    let (second, fraction) = match second.split_once('.') {
+        Some((second, fraction)) => (second, Some(fraction)),
+        None => (second, None),
+    };
+    let second: i64 = second.parse().ok()?;
+    if second > 59 {
+        return None;
+    }
+    // The fraction, scaled to milliseconds (at most three digits count).
+    let mut fraction_millis: u64 = 0;
+    if let Some(fraction) = fraction {
+        let take = fraction.len().min(3);
+        let mut value: u64 = 0;
+        for byte in fraction.as_bytes()[..take].iter() {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            value = value * 10 + u64::from(byte - b'0');
+        }
+        for _ in take..3 {
+            value *= 10;
+        }
+        fraction_millis = value;
+    }
+    // The zone's offset from UTC.
+    let offset_millis: i64 = if zone.is_empty() || zone == "Z" || zone == "z" {
+        0
+    } else {
+        let sign = if zone.starts_with('-') { -1 } else { 1 };
+        let body = &zone[1..];
+        let (oh, om) = match body.split_once(':') {
+            Some((hour, minute)) => (hour, minute),
+            None if body.len() == 4 => (&body[..2], &body[2..]),
+            None if body.len() == 2 => (body, "00"),
+            _ => return None,
+        };
+        let oh: i64 = oh.parse().ok()?;
+        let om: i64 = om.parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3_600_000 + om * 60_000)
+    };
+    // Days from the epoch to the civil date (Howard Hinnant's
+    // `days_from_civil`), then the whole instant.
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year =
+        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let millis = days * 86_400_000
+        + hour * 3_600_000
+        + minute * 60_000
+        + second * 1_000
+        + fraction_millis as i64
+        - offset_millis;
+    if millis < 0 {
+        return None;
+    }
+    Some(millis as u64)
+}
+
+/// Window dock task STEP 4: one closed run of agent steps — 3 or more
+/// consecutive Reasoning and ToolCall rows that no breaker splits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepRun {
+    /// The index of the run's first item.
+    pub start: usize,
+    /// How many items the run holds.
+    pub len: usize,
+    /// `read` calls in the run.
+    pub reads: usize,
+    /// `grep`/`glob` calls in the run.
+    pub searches: usize,
+    /// `bash` calls in the run.
+    pub commands: usize,
+    /// The worked time — "4m 12s": from the first item's event time to the
+    /// last result's. `None` under 5 seconds, or when no event time is
+    /// known.
+    pub worked: Option<String>,
+    /// The fold line's text: "Worked 4m 12s · read 9 files, 6 searches,
+    /// 5 commands", zero parts left out.
+    pub text: String,
+}
+
+/// Window dock task STEP 4: the tools that change files — their calls
+/// break a run and stay visible.
+const EDIT_TOOLS: [&str; 3] = ["edit", "write", "apply_patch"];
+
+/// Window dock task STEP 4: whether one item may sit inside a grouped run.
+/// Reasoning always may; a ToolCall may unless it failed or changes files
+/// (`edit`, `write`, `apply_patch`). Every other kind — user messages,
+/// assistant text, notices, approvals, file-change cards — breaks the run
+/// and stays visible.
+fn run_member(item: &Item) -> bool {
+    match item.kind {
+        ItemKind::Reasoning => true,
+        ItemKind::ToolCall => match &item.tool {
+            None => true,
+            Some(tool) => {
+                tool.status != ToolStatus::Error && !EDIT_TOOLS.contains(&tool.name.as_str())
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Window dock task STEP 4: the session's grouped agent steps — runs of 3
+/// or more consecutive Reasoning and ToolCall items. A run at the end of a
+/// turn that is still running is not grouped: it may still grow.
+pub fn agent_step_runs(items: &[Item], turn_active: bool) -> Vec<StepRun> {
+    let mut runs = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        if !run_member(&items[index]) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let mut end = index + 1;
+        while end < items.len() && run_member(&items[end]) {
+            end += 1;
+        }
+        let len = end - start;
+        if len >= 3 && !(turn_active && end == items.len()) {
+            runs.push(build_step_run(items, start, len));
+        }
+        index = end;
+    }
+    runs
+}
+
+/// Window dock task STEP 4: one run's counts, worked time and fold text,
+/// from the items at `start..start + len`. The time runs from the first
+/// item's event time to the last one's — for a run ending in a tool result
+/// that is the last result — and is left out under 5 seconds.
+fn build_step_run(items: &[Item], start: usize, len: usize) -> StepRun {
+    let mut reads = 0;
+    let mut searches = 0;
+    let mut commands = 0;
+    let mut first: Option<u64> = None;
+    let mut last: Option<u64> = None;
+    for item in &items[start..start + len] {
+        if let Some(tool) = &item.tool {
+            match tool.name.as_str() {
+                "read" => reads += 1,
+                "grep" | "glob" => searches += 1,
+                "bash" => commands += 1,
+                _ => {}
+            }
+        }
+        if let Some(time) = item.time {
+            if first.is_none() {
+                first = Some(time);
+            }
+            last = Some(time);
+        }
+    }
+    let worked = match (first, last) {
+        (Some(first), Some(last)) if last >= first && last - first >= 5_000 => {
+            Some(run_duration_label(last - first))
+        }
+        _ => None,
+    };
+    let text = step_run_text(len, worked.as_deref(), reads, searches, commands);
+    StepRun {
+        start,
+        len,
+        reads,
+        searches,
+        commands,
+        worked,
+        text,
+    }
+}
+
+/// Window dock task STEP 4: a run's worked time — "4m 12s" below an hour
+/// (the seconds go out at whole minutes), "1h 5m" above, "12s" under a
+/// minute.
+fn run_duration_label(ms: u64) -> String {
+    let total_seconds = ms / 1_000;
+    let hours = total_seconds / 3_600;
+    let minutes = (total_seconds % 3_600) / 60;
+    let seconds = total_seconds % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else if minutes > 0 && seconds == 0 {
+        format!("{minutes}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// Window dock task STEP 4: the fold line's text — "Worked 4m 12s · read 9
+/// files, 6 searches, 5 commands". Zero parts go out; the "Worked" prefix
+/// only carries a time; a run with neither says its length.
+pub fn step_run_text(
+    len: usize,
+    worked: Option<&str>,
+    reads: usize,
+    searches: usize,
+    commands: usize,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if reads > 0 {
+        parts.push(format!(
+            "read {reads} {}",
+            if reads == 1 { "file" } else { "files" }
+        ));
+    }
+    if searches > 0 {
+        parts.push(format!(
+            "{searches} {}",
+            if searches == 1 { "search" } else { "searches" }
+        ));
+    }
+    if commands > 0 {
+        parts.push(format!(
+            "{commands} {}",
+            if commands == 1 { "command" } else { "commands" }
+        ));
+    }
+    match (worked, parts.is_empty()) {
+        (Some(worked), false) => format!("Worked {worked} · {}", parts.join(", ")),
+        (Some(worked), true) => format!("Worked {worked}"),
+        (None, false) => parts.join(", "),
+        (None, true) => format!("{len} steps"),
+    }
 }
 
 #[cfg(test)]
@@ -4002,6 +4413,21 @@ mod tests {
     }
 
     #[test]
+    fn strip_step_prefix_removes_only_the_counted_prefix() {
+        // The counted prefix and its separator go; the text stays.
+        assert_eq!(strip_step_prefix("STEP 3/4 wire the reminder"), "wire the reminder");
+        assert_eq!(strip_step_prefix("STEP 1/4: close the holes"), "close the holes");
+        assert_eq!(strip_step_prefix("STEP 1/4 — read the repo"), "read the repo");
+        assert_eq!(strip_step_prefix("STEP 12 done"), "done");
+        assert_eq!(strip_step_prefix("STEP 3/4"), "");
+        // Anything else comes back unchanged.
+        assert_eq!(strip_step_prefix("read the repo"), "read the repo");
+        assert_eq!(strip_step_prefix("STEP without a number"), "STEP without a number");
+        assert_eq!(strip_step_prefix("step 1 lowercase"), "step 1 lowercase");
+        assert_eq!(strip_step_prefix("STEP1 no space"), "STEP1 no space");
+    }
+
+    #[test]
     fn a_list_without_step_prefix_counts_every_item_and_says_task() {
         let todos = vec![
             entry("read the sources", TodoStatus::Completed),
@@ -4287,5 +4713,290 @@ mod tests {
             st.items.last().and_then(|i| i.changes.as_ref()),
             Some(&live)
         );
+    }
+
+    // ---- Window dock task STEP 4: grouped agent steps ----------------
+
+    fn step_tool(name: &str, status: ToolStatus, time: Option<u64>) -> Item {
+        Item {
+            kind: ItemKind::ToolCall,
+            text: String::new(),
+            tool: Some(ToolInfo {
+                name: name.to_string(),
+                args: String::new(),
+                status,
+                result_note: None,
+                background: false,
+                job: None,
+            }),
+            open: false,
+            approval: None,
+            changes: None,
+            time,
+        }
+    }
+
+    fn step_item(kind: ItemKind) -> Item {
+        Item {
+            kind,
+            text: String::new(),
+            tool: None,
+            open: false,
+            approval: None,
+            changes: None,
+            time: None,
+        }
+    }
+
+    /// Window dock task STEP 4: an event's `time` — the wire's millisecond
+    /// number and the fixtures' RFC 3339 string — becomes epoch millis;
+    /// anything else is `None`.
+    #[test]
+    fn event_time_reads_millis_and_rfc3339() {
+        assert_eq!(
+            event_time_millis(&json!(1_704_067_200_123u64)),
+            Some(1_704_067_200_123),
+            "the wire's number passes through"
+        );
+        assert_eq!(
+            event_time_millis(&json!("2024-01-01T00:00:00Z")),
+            Some(1_704_067_200_000)
+        );
+        assert_eq!(
+            event_time_millis(&json!("2026-12-18T00:00:00Z")),
+            Some(1_797_552_000_000),
+            "the fixtures' time string"
+        );
+        // A zone offset moves the instant, not the wall clock.
+        assert_eq!(
+            event_time_millis(&json!("2024-01-01T05:00:00+05:00")),
+            Some(1_704_067_200_000)
+        );
+        // Fractions count toward the millisecond.
+        assert_eq!(
+            event_time_millis(&json!("2024-01-01T00:00:00.250Z")),
+            Some(1_704_067_200_250)
+        );
+        assert_eq!(event_time_millis(&json!("not a time")), None);
+        assert_eq!(event_time_millis(&Value::Null), None);
+    }
+
+    /// Window dock task STEP 4: three in a row group; every breaker —
+    /// assistant text, user, notice, approval, file changes, an edit /
+    /// write / apply_patch call and a failed call — splits the run and
+    /// stays visible.
+    #[test]
+    fn what_breaks_a_run() {
+        let read = || step_tool("read", ToolStatus::Ok, None);
+        let three = || vec![step_item(ItemKind::Reasoning), read(), read()];
+        // Three in a row: one run.
+        assert_eq!(agent_step_runs(&three(), false).len(), 1);
+        // A run of two does not group.
+        let two = vec![step_item(ItemKind::Reasoning), read()];
+        assert!(agent_step_runs(&two, false).is_empty());
+        // Every breaker splits the run: two members on each side stay under
+        // three unless the breaker is ignored, which would make one run of
+        // five.
+        let pair = || vec![step_item(ItemKind::Reasoning), read()];
+        for breaker in [
+            step_item(ItemKind::AssistantText),
+            step_item(ItemKind::User),
+            step_item(ItemKind::Notice),
+            step_item(ItemKind::Approval),
+            step_item(ItemKind::FileChanges),
+            step_tool("edit", ToolStatus::Ok, None),
+            step_tool("write", ToolStatus::Ok, None),
+            step_tool("apply_patch", ToolStatus::Ok, None),
+            step_tool("bash", ToolStatus::Error, None),
+        ] {
+            let mut items = pair();
+            items.push(breaker.clone());
+            let mut after = pair();
+            items.append(&mut after);
+            assert!(
+                agent_step_runs(&items, false).is_empty(),
+                "{:?} did not break the run",
+                breaker.kind
+            );
+        }
+        // The breakers themselves stay visible: a notice in the middle of
+        // six members leaves one run after it.
+        let items = vec![
+            read(),
+            read(),
+            step_item(ItemKind::Notice),
+            read(),
+            read(),
+            read(),
+        ];
+        let runs = agent_step_runs(&items, false);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].start, 3, "the run starts after the notice");
+        assert_eq!(runs[0].len, 3);
+    }
+
+    /// Window dock task STEP 4: the fold line's text — the task's example,
+    /// zero parts out, singulars, and the worked time left out under 5
+    /// seconds.
+    #[test]
+    fn the_fold_line_text() {
+        assert_eq!(
+            step_run_text(9, Some("4m 12s"), 9, 6, 5),
+            "Worked 4m 12s · read 9 files, 6 searches, 5 commands"
+        );
+        // Zero parts go out.
+        assert_eq!(
+            step_run_text(1, Some("12s"), 1, 0, 0),
+            "Worked 12s · read 1 file"
+        );
+        assert_eq!(step_run_text(2, None, 0, 2, 0), "2 searches");
+        // No time and no counts: the length.
+        assert_eq!(step_run_text(3, None, 0, 0, 0), "3 steps");
+        // The duration label's shapes.
+        assert_eq!(run_duration_label(4 * 60_000 + 12_000), "4m 12s");
+        assert_eq!(run_duration_label(4 * 60_000), "4m");
+        assert_eq!(run_duration_label(12_000), "12s");
+        assert_eq!(run_duration_label(3_600_000 + 5 * 60_000), "1h 5m");
+    }
+
+    /// Window dock task STEP 4: a run counts its tools and times itself
+    /// from the first item to the last result; under 5 seconds the worked
+    /// time goes out.
+    #[test]
+    fn a_run_counts_its_tools_and_times_itself() {
+        let items = vec![
+            step_tool("read", ToolStatus::Ok, Some(100_000)),
+            step_tool("grep", ToolStatus::Ok, Some(101_000)),
+            step_tool("bash", ToolStatus::Ok, Some(102_000)),
+            step_tool("glob", ToolStatus::Ok, Some(252_000)), // 152 s later
+        ];
+        let runs = agent_step_runs(&items, false);
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        assert_eq!((run.reads, run.searches, run.commands), (1, 2, 1));
+        assert_eq!(run.worked.as_deref(), Some("2m 32s"));
+        assert_eq!(
+            run.text,
+            "Worked 2m 32s · read 1 file, 2 searches, 1 command"
+        );
+        // Under 5 s: no worked time.
+        let items = vec![
+            step_tool("read", ToolStatus::Ok, Some(100_000)),
+            step_tool("grep", ToolStatus::Ok, Some(101_000)),
+            step_tool("bash", ToolStatus::Ok, Some(102_000)),
+        ];
+        let run = &agent_step_runs(&items, false)[0];
+        assert_eq!(run.worked, None);
+        assert_eq!(run.text, "read 1 file, 1 search, 1 command");
+    }
+
+    /// Window dock task STEP 4: a run at the end of a turn that is still
+    /// running is not grouped; the same run groups once the turn ends. A
+    /// run that ended earlier still groups while the turn runs.
+    #[test]
+    fn a_running_turn_does_not_group_its_end_run() {
+        let items = vec![
+            step_item(ItemKind::Reasoning),
+            step_tool("read", ToolStatus::Ok, None),
+            step_tool("read", ToolStatus::Ok, None),
+        ];
+        assert!(
+            agent_step_runs(&items, true).is_empty(),
+            "the running turn's end run is not grouped"
+        );
+        assert_eq!(agent_step_runs(&items, false).len(), 1);
+        // A run that ended before the turn's end still groups while running.
+        let mut items = items;
+        items.push(step_item(ItemKind::AssistantText));
+        assert_eq!(agent_step_runs(&items, true).len(), 1);
+    }
+
+    /// Window dock task STEP 4: a saved session folds — events carry their
+    /// times, the rows take them, and the run groups with its worked time
+    /// from the first item to the last result.
+    #[test]
+    fn a_saved_session_folds_grouped_steps() {
+        let mut st = ChatState::new("");
+        let event = |millis: u64, ty: &str, data: Value| {
+            json!({ "type": ty, "seq": 1, "time": millis, "data": data })
+        };
+        st.apply(AppMsg::Event(event(
+            0,
+            "user/message",
+            json!({ "turn": 1, "step": 1, "source": { "kind": "user" },
+                    "content": [ { "type": "text", "text": "work" } ] }),
+        )));
+        st.apply(AppMsg::Event(event(
+            1_000,
+            "assistant/message",
+            json!({ "turn": 1, "step": 1, "message": { "role": "assistant",
+                    "content": [ { "type": "reasoning", "text": "Let me look." } ] } }),
+        )));
+        // Three calls, the last one's result 4m 12s after the first item.
+        for (call_ms, result_ms, call_id, name) in [
+            (2_000, 2_500, "c1", "read"),
+            (100_000, 100_500, "c2", "grep"),
+            (252_500, 253_000, "c3", "bash"),
+        ] {
+            st.apply(AppMsg::Event(event(
+                call_ms,
+                "tool/call",
+                json!({ "turn": 1, "step": 1, "callId": call_id, "name": name,
+                        "arguments": {} }),
+            )));
+            st.apply(AppMsg::Event(event(
+                result_ms,
+                "tool/result",
+                json!({ "turn": 1, "step": 1, "message": { "role": "tool",
+                        "toolCallId": call_id, "isError": false,
+                        "content": [ { "type": "text", "text": "ok" } ] } }),
+            )));
+        }
+        // The rows took their event times; the tool rows the last result's.
+        assert_eq!(st.items[1].time, Some(1_000), "the reasoning row");
+        assert_eq!(st.items[2].time, Some(2_500), "the first result");
+        assert_eq!(st.items[4].time, Some(253_000), "the last result");
+        let runs = agent_step_runs(&st.items, st.turn_running());
+        assert_eq!(runs.len(), 1, "the three calls group: {:?}", runs);
+        let run = &runs[0];
+        assert_eq!(run.start, 1, "the run starts at the reasoning row");
+        assert_eq!(run.len, 4);
+        assert_eq!(run.worked.as_deref(), Some("4m 12s"));
+        assert_eq!(
+            run.text,
+            "Worked 4m 12s · read 1 file, 1 search, 1 command"
+        );
+    }
+
+    /// Window dock task STEP 4: the open state lives on the session, keyed
+    /// by the run's start — a click opens, another closes, and new messages
+    /// leave the mark where it is.
+    #[test]
+    fn open_and_close_survive_new_messages() {
+        let mut st = ChatState::new("");
+        st.items.push(step_item(ItemKind::Reasoning));
+        st.items.push(step_tool("read", ToolStatus::Ok, None));
+        st.items.push(step_tool("read", ToolStatus::Ok, None));
+        let runs = agent_step_runs(&st.items, false);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].start, 0);
+        assert!(!st.step_run_open(0), "a run starts closed");
+        assert!(st.toggle_step_run(0), "a click opens it");
+        assert!(st.step_run_open(0));
+        // New messages leave the mark where it is.
+        st.items.push(step_item(ItemKind::AssistantText));
+        st.items.push(step_tool("grep", ToolStatus::Ok, None));
+        st.items.push(step_tool("grep", ToolStatus::Ok, None));
+        st.items.push(step_tool("grep", ToolStatus::Ok, None));
+        assert!(
+            st.step_run_open(0),
+            "the open run survived the new messages"
+        );
+        let runs = agent_step_runs(&st.items, false);
+        assert_eq!(runs.len(), 2);
+        assert!(!st.step_run_open(runs[1].start), "the new run starts closed");
+        // A second click closes it.
+        assert!(!st.toggle_step_run(0));
+        assert!(!st.step_run_open(0));
     }
 }
