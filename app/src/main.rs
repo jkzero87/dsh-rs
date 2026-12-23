@@ -1194,24 +1194,6 @@ impl Render for ChatView {
             self.scroller.update(cx, |s, cx| s.remeasure(cx));
         }
 
-        // The title bar and the footer follow the session on screen: the
-        // session's own folder (piece 10 step 6 — picked, inherited, or
-        // from its sidebar row), else the row's cwd when the list knows it,
-        // else the app's own cwd.
-        let folder_cwd = {
-            let chat_folder = self
-                .active_chat()
-                .and_then(|chat| chat.folder.clone());
-            let row_cwd = self
-                .active
-                .as_deref()
-                .and_then(|id| self.rows.iter().find(|row| row.id == id))
-                .map(|row| row.cwd.clone())
-                .filter(|cwd| !cwd.is_empty());
-            chat_folder.or(row_cwd).unwrap_or_else(|| self.cwd.clone())
-        };
-        let folder = folder_name(&folder_cwd);
-
         let conversation_scroller = MessageScroller::new(
             "conversation",
             self.scroller.clone(),
@@ -1288,8 +1270,9 @@ impl Render for ChatView {
         // inside one centred block, the session with messages shows the
         // scroller here and the card at the bottom of the column.
 
-        // The kit title bar (Juan 2026-12-18): the sidebar toggle, the folder
-        // name as the label, and working minimize/maximize/close on Linux.
+        // The kit title bar (Juan 2026-12-18): the sidebar toggle, the
+        // session's name as the label, and working minimize/maximize/close
+        // on Linux.
         // Closing removes the window, which drops this ChatView and its
         // Client; the client's Drop closes the server's stdin pipe, so the
         // server exits. The wrapper carries the layout probe so the test can
@@ -1315,6 +1298,90 @@ impl Render for ChatView {
             })
             .text_sm()
             .child("☰");
+        // The title bar's session name and status badges (Juan 2026-12-23):
+        // the active session's row label — "New session" while it has no row
+        // — then the two badges at the right. Each badge hides at zero, and
+        // a click opens the first row of its kind that is not the active
+        // session.
+        let session_label = self
+            .active
+            .as_deref()
+            .and_then(|id| self.rows.iter().find(|row| row.id == id))
+            .map(|row| row.label.clone())
+            .unwrap_or_else(|| "New session".to_string());
+        let working_count = self
+            .rows
+            .iter()
+            .filter(|row| row.running && !row.waiting_approval)
+            .count();
+        let needs_you_count = self.rows.iter().filter(|row| row.waiting_approval).count();
+        let working_badge = div()
+            .id("title-working-badge")
+            .mx_1()
+            .cursor_pointer()
+            .bg(theme::nn_badge_working_bg())
+            .text_color(theme::nn_badge_working_text())
+            .font_family(theme::MONO)
+            .text_size(px(11.))
+            .px(px(9.))
+            .py(px(3.))
+            .rounded(px(4.))
+            .child(format!("{working_count} WORKING"))
+            .on_click({
+                let weak = weak.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |view, cx| {
+                            let target = view
+                                .rows
+                                .iter()
+                                .find(|row| {
+                                    row.running
+                                        && !row.waiting_approval
+                                        && view.active.as_deref() != Some(row.id.as_str())
+                                })
+                                .map(|row| row.id.clone());
+                            if let Some(id) = target {
+                                view.open_session(&id, cx);
+                            }
+                        });
+                    }
+                }
+            });
+        let needs_you_badge = div()
+            .id("title-needs-you-badge")
+            .mx_1()
+            .cursor_pointer()
+            .bg(theme::nn_badge_needs_you_bg())
+            .border_1()
+            .border_color(theme::nn_badge_needs_you_border())
+            .text_color(theme::nn_badge_needs_you_text())
+            .font_family(theme::MONO)
+            .text_size(px(11.))
+            .px(px(9.))
+            .py(px(3.))
+            .rounded(px(4.))
+            .child(format!("{needs_you_count} NEEDS YOU"))
+            .on_click({
+                let weak = weak.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |view, cx| {
+                            let target = view
+                                .rows
+                                .iter()
+                                .find(|row| {
+                                    row.waiting_approval
+                                        && view.active.as_deref() != Some(row.id.as_str())
+                                })
+                                .map(|row| row.id.clone());
+                            if let Some(id) = target {
+                                view.open_session(&id, cx);
+                            }
+                        });
+                    }
+                }
+            });
         let title_bar = div()
             .flex_shrink_0()
             .on_prepaint({
@@ -1332,10 +1399,18 @@ impl Render for ChatView {
                     .child(sidebar_toggle)
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(tokens.colors.muted_foreground)
-                            .child(folder.clone()),
-                    ),
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::nn_new_session_text())
+                            .child(session_label),
+                    )
+                    .child(div().flex_1())
+                    .when(working_count > 0, |this| this.child(working_badge))
+                    .when(needs_you_count > 0, |this| this.child(needs_you_badge)),
             );
 
         // The notice and the error banner follow the session on screen

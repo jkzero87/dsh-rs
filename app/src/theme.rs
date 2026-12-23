@@ -141,6 +141,29 @@ pub fn nn_title_bar() -> Hsla {
     nn_hex(0x040E14, 0xB3)
 }
 
+/// The title bar's status badges (Juan 2026-12-23): "n WORKING" is a
+/// `#0E3A42` fill with `#3FA3AD` text; "n NEEDS YOU" is a `#3A1A2B` fill
+/// with a 1 px `#8A3D62` border and `#F0B8CE` text.
+pub fn nn_badge_working_bg() -> Hsla {
+    Hsla::from(rgb(0x0E3A42))
+}
+
+pub fn nn_badge_working_text() -> Hsla {
+    Hsla::from(rgb(0x3FA3AD))
+}
+
+pub fn nn_badge_needs_you_bg() -> Hsla {
+    Hsla::from(rgb(0x3A1A2B))
+}
+
+pub fn nn_badge_needs_you_border() -> Hsla {
+    Hsla::from(rgb(0x8A3D62))
+}
+
+pub fn nn_badge_needs_you_text() -> Hsla {
+    Hsla::from(rgb(0xF0B8CE))
+}
+
 /// New-session button: fill `#FF2E8812`, border `#FF2E8899`, text `#FFD6E8`,
 /// glow `0 0 10px #FF2E8833` (skin.css).
 pub fn nn_new_session_bg() -> Hsla {
