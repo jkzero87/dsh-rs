@@ -4149,3 +4149,16 @@ step 7: n 16246 16246  resumed 14124 14124  tok_s 93.8 165.2  accepted/offered/w
 ```
 
 Five of the seven steps are the same in full, with 264 rejected drafts in them; steps 1 and 7 split at tokens 122 and 36, most likely rounding (a wide window plans its experts another way), not proven.
+
+## E5g: sampling (2026-12-23)
+
+```
+step 1: n 8761 8761  resumed 0 0  tok_s 167.5 143.3  accepted/offered/windows 83/126/46 72/132/56  seeded equal 128 128/128  free equal 0
+step 2: n 9021 9021  resumed 8757 8757  tok_s 130.4 131.8  accepted/offered/windows 66/144/65 63/111/65  seeded equal 128 128/128  free equal 0
+step 3: n 9964 9964  resumed 9017 9017  tok_s 146.7 146.6  accepted/offered/windows 70/115/60 69/132/59  seeded equal 128 128/128  free equal 0
+step 4: n 11143 11143  resumed 9960 9960  tok_s 147.3 151.1  accepted/offered/windows 70/126/58 74/137/54  seeded equal 128 128/128  free equal 0
+step 5: n 11839 11839  resumed 11139 11139  tok_s 129.8 166.5  accepted/offered/windows 73/124/55 81/113/47  seeded equal 128 128/128  free equal 4
+step 6: n 14128 14128  resumed 11835 11835  tok_s 155.5 167.7  accepted/offered/windows 75/114/54 73/103/55  seeded equal 128 128/128  free equal 0
+step 7: n 16246 16246  resumed 14124 14124  tok_s 127.7 147.2  accepted/offered/windows 69/120/60 67/108/61  seeded equal 128 128/128  free equal 0
+SAMPLED OK
+```

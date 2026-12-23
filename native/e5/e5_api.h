@@ -76,6 +76,25 @@ typedef struct E5Api {
                                                                  ///< *len the bytes it holds; error when buf is too small
     int32_t (*state_restore)(void*, int32_t slot, int64_t pos, const uint8_t* buf, int64_t len);
                                                                  ///< the running state at pos back from buf (len bytes)
+    int32_t (*grammar_begin)(void*, const char* json, int64_t len, const int32_t* prompt, int32_t n, int32_t* on);
+                                                                 ///< starts one request's Guard over the grammar json
+                                                                 ///< (len bytes) with the prompt's n ids ending where
+                                                                 ///< generation starts; 1 with its text when begin
+                                                                 ///< refuses the grammar; *on the guard on, 0 without
+                                                                 ///< a vocabulary
+    int32_t (*grammar_end)(void*);                    ///< drops the Guard
+    int32_t (*grammar_scan)(void*, const int32_t* picks, int32_t rows, int32_t first, int32_t count_window,
+                             int32_t* miss);          ///< scans the rows' picks from `first`; *miss the first refused
+                                                    ///< row, -1 when all are allowed
+    int32_t (*grammar_redraw)(void*, int32_t slot, int32_t row, int32_t* token, int32_t* verdict);
+                                                                 ///< redraws `row` under the grammar's mask with an
+                                                                 ///< empty bias (resample_row(row, allow_mask, nullptr,
+                                                                 ///< t) and copy_logits(row)); *token the drawn one,
+                                                                 ///< *verdict 0 drawn, 1 fallback, 2 dead; a failed
+                                                                 ///< callback is an error with its text
+    int32_t (*grammar_refine)(void*, int32_t* drafts, int32_t n, int32_t* kept);
+                                                                 ///< prunes the n drafts in place (refine_drafts
+                                                                 ///< pruning only); *kept the drafts left
     const char* (*last_error)(void*);               ///< the text of the last error, or null when none
 } E5Api;
 

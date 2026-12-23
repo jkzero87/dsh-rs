@@ -86,6 +86,22 @@ pub struct E5Api {
         Option<unsafe extern "C" fn(*mut c_void, i32, i64, *mut u8, i64, *mut i64) -> i32>,
     /// The running state at pos back from buf (len bytes).
     pub state_restore: Option<unsafe extern "C" fn(*mut c_void, i32, i64, *const u8, i64) -> i32>,
+    /// Starts one request's Guard over the grammar json (len bytes) with the prompt's n ids ending where generation
+    /// starts; 1 with its text when begin refuses the grammar; `on` gets the guard on, 0 without a vocabulary.
+    pub grammar_begin: Option<
+        unsafe extern "C" fn(*mut c_void, *const c_char, i64, *const i32, i32, *mut i32) -> i32,
+    >,
+    /// Drops the Guard.
+    pub grammar_end: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+    /// Scans the rows' picks from `first`; `miss` gets the first refused row, -1 when all are allowed.
+    pub grammar_scan: Option<
+        unsafe extern "C" fn(*mut c_void, *const i32, i32, i32, i32, *mut i32) -> i32,
+    >,
+    /// Redraws `row` under the grammar's mask with an empty bias; `token` the drawn one, `verdict` 0 drawn, 1
+    /// fallback, 2 dead; a failed callback is an error with its text.
+    pub grammar_redraw: Option<unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32, *mut i32) -> i32>,
+    /// Prunes the n drafts in place; `kept` the drafts left.
+    pub grammar_refine: Option<unsafe extern "C" fn(*mut c_void, *mut i32, i32, *mut i32) -> i32>,
     /// The text of the last error, or null when none.
     pub last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
 }
@@ -495,6 +511,117 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// Starts the request's Guard over the grammar json: `json` the grammar object's bytes, `prompt` the ids that
+    /// end where generation starts. Returns whether the Guard is on (a start without a vocabulary answers off);
+    /// a grammar `begin` refuses is an error with its text.
+    pub fn grammar_begin(&self, json: &[u8], prompt: &[i32]) -> Result<bool, String> {
+        if json.len() > i64::MAX as usize {
+            return Err("grammar_begin: more bytes than i64::MAX".to_string());
+        }
+        if prompt.len() > i32::MAX as usize {
+            return Err("grammar_begin: more prompt ids than i32::MAX".to_string());
+        }
+        let grammar_begin = self
+            .api
+            .grammar_begin
+            .ok_or_else(|| "the engine carries no grammar_begin call".to_string())?;
+        let mut on: i32 = 0;
+        // SAFETY: json and prompt are plain buffers the engine only reads over this call, on is this frame's own,
+        // and the call catches every C++ exception.
+        let code = unsafe {
+            grammar_begin(
+                self.api.ctx,
+                json.as_ptr() as *const c_char,
+                json.len() as i64,
+                prompt.as_ptr(),
+                prompt.len() as i32,
+                &mut on,
+            )
+        };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(on != 0)
+    }
+
+    /// Drops the Guard.
+    pub fn grammar_end(&self) -> Result<(), String> {
+        let grammar_end = self
+            .api
+            .grammar_end
+            .ok_or_else(|| "the engine carries no grammar_end call".to_string())?;
+        // SAFETY: the call catches every C++ exception; ctx stays alive for the call.
+        let code = unsafe { grammar_end(self.api.ctx) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
+    }
+
+    /// Scans the window's `rows` picks from `first` (`count_window` counts the window): the first refused pick,
+    /// -1 when all are allowed.
+    pub fn grammar_scan(&self, picks: &[i32], rows: i32, first: i32, count_window: bool) -> Result<i32, String> {
+        if rows < 0 || first < 0 || first > rows || picks.len() < rows as usize {
+            return Err("grammar_scan: a bad row count or buffer".to_string());
+        }
+        let grammar_scan = self
+            .api
+            .grammar_scan
+            .ok_or_else(|| "the engine carries no grammar_scan call".to_string())?;
+        let mut miss: i32 = 0;
+        // SAFETY: picks is a plain i32 slice the engine only reads over this call and miss is this frame's own.
+        let code =
+            unsafe { grammar_scan(self.api.ctx, picks.as_ptr(), rows, first, i32::from(count_window), &mut miss) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(miss)
+    }
+
+    /// Redraws `row` under the grammar's mask with an empty bias: the drawn token and the verdict, 0 drawn, 1
+    /// fallback, 2 dead.
+    pub fn grammar_redraw(&self, slot: i32, row: i32) -> Result<(i32, i32), String> {
+        let grammar_redraw = self
+            .api
+            .grammar_redraw
+            .ok_or_else(|| "the engine carries no grammar_redraw call".to_string())?;
+        let mut token: i32 = 0;
+        let mut verdict: i32 = 0;
+        // SAFETY: token and verdict are this frame's own; the call checks the slot and catches every C++ exception.
+        let code = unsafe { grammar_redraw(self.api.ctx, slot, row, &mut token, &mut verdict) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok((token, verdict))
+    }
+
+    /// Prunes `drafts` in place: the drafts the grammar keeps.
+    pub fn grammar_refine(&self, drafts: &mut [i32]) -> Result<i32, String> {
+        if drafts.len() > i32::MAX as usize {
+            return Err("grammar_refine: more drafts than i32::MAX".to_string());
+        }
+        let grammar_refine = self
+            .api
+            .grammar_refine
+            .ok_or_else(|| "the engine carries no grammar_refine call".to_string())?;
+        let mut kept: i32 = 0;
+        // SAFETY: drafts is the caller's own buffer, which the engine prunes in place over this call only, and kept
+        // is this frame's own.
+        let code =
+            unsafe { grammar_refine(self.api.ctx, drafts.as_mut_ptr(), drafts.len() as i32, &mut kept) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        if kept < 0 || kept as usize > drafts.len() {
+            return Err(format!(
+                "grammar_refine: the engine kept {} drafts, the buffer holds {}",
+                kept,
+                drafts.len()
+            ));
+        }
+        Ok(kept)
+    }
 }
 
 /// What one generation produced: the tokens, the top 20 ids of the first pick, and the two phase times in ms.
@@ -530,6 +657,7 @@ pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Re
         cancel: None,
         top20: true,
         drafts: true,
+        grammar: false,
         sampling: None,
     };
     let run = conversation.run(engine, input, options, &mut |_event: crate::conversation::Event| {})?;

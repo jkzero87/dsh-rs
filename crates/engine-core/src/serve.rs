@@ -141,6 +141,19 @@ where
                         continue;
                     }
                 };
+                // The grammar key, passed to grammar_begin unchanged with the prompt's ids, before the run. A
+                // refusal answers ERR grammar and no run happens; the conversation is not touched.
+                let grammar_json = grammar_of(&keys);
+                let grammar_on = match grammar_json {
+                    Some(json) => match engine.grammar_begin(json.as_bytes(), input) {
+                        Ok(on) => on,
+                        Err(why) => {
+                            send(&mut writer, &mut write_ok, &format!("ERR grammar: {}", oneline(&why)));
+                            continue;
+                        }
+                    },
+                    None => false,
+                };
                 let n = input.len();
                 let cap = max.min(context - n as i64).max(0) as usize;
                 let stops = match &stop_ids {
@@ -160,6 +173,7 @@ where
                         cancel: Some(&cancel),
                         top20: false,
                         drafts,
+                        grammar: grammar_on,
                         sampling,
                     },
                     &mut |event| match event {
@@ -192,6 +206,7 @@ where
                                 Finish::Stop => "stop",
                                 Finish::Length => "length",
                                 Finish::Cancel => "cancel",
+                                Finish::Error => "error",
                             };
                             let tokens = run.tokens.len();
                             send(
@@ -205,6 +220,12 @@ where
                         }
                     }
                     Err(text) => send(&mut writer, &mut write_ok, &format!("ERR {}", oneline(&text))),
+                }
+                // The Guard goes after every run, also after an error or a cancel.
+                if grammar_json.is_some() {
+                    if let Err(why) = engine.grammar_end() {
+                        send(&mut writer, &mut write_ok, &format!("ERR grammar: {}", oneline(&why)));
+                    }
                 }
             }
             Command::Unknown(text) => send(&mut writer, &mut write_ok, &format!("ERR {}", oneline(&text))),
@@ -542,11 +563,18 @@ pub fn im_start_stops(input: &[i32], ids: &StopIds, min_tokens: usize) -> Vec<i6
     stops
 }
 
+/// The value of the `grammar=` key as it came: the compact grammar json the BGEN carries, passed on to
+/// grammar_begin unchanged. None when the keys carry no grammar.
+fn grammar_of(keys: &str) -> Option<&str> {
+    keys.split_whitespace().find_map(|word| word.strip_prefix("grammar="))
+}
+
 /// The sampling the BGEN keys ask for, or the `<key>: <why>` of the first bad key. The five keys are
 /// temperature, top_p, top_k, min_p and seed; absent ones keep today's defaults: temperature 0 (greedy),
-/// top_p 1, top_k 0, min_p 0 and no seed. `clip` is accepted silently; any other key that would change the
-/// text is ignored, with one notice per key on stderr (`noticed` is the process's set of noticed keys). A
-/// temperature of 0 or less leaves the run greedy: `None`, the calls it always made.
+/// top_p 1, top_k 0, min_p 0 and no seed. `clip` is accepted silently and `grammar` is read by the BGEN
+/// branch; any other key that would change the text is ignored, with one notice per key on stderr (`noticed`
+/// is the process's set of noticed keys). A temperature of 0 or less leaves the run greedy: `None`, the calls
+/// it always made.
 fn sampling_of(keys: &str, noticed: &mut HashSet<String>) -> Result<Option<Sampling>, String> {
     let mut temperature: Option<f32> = None;
     let mut top_p: Option<f32> = None;
@@ -562,6 +590,7 @@ fn sampling_of(keys: &str, noticed: &mut HashSet<String>) -> Result<Option<Sampl
             "min_p" => min_p = Some(value.parse().map_err(|_| "min_p: not a number".to_string())?),
             "seed" => seed = Some(value.parse().map_err(|_| "seed: not a number".to_string())?),
             "clip" => {}
+            "grammar" => {} // the BGEN branch reads the value and passes it to grammar_begin
             _ => {
                 if noticed.insert(name.to_string()) {
                     eprintln!(

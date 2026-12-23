@@ -397,6 +397,11 @@ fn fake_api(fake: &mut Strict) -> (E5Api, *mut Strict) {
         state_bytes: Some(strict_state_bytes),
         state_save: Some(strict_state_save),
         state_restore: Some(strict_state_restore),
+        grammar_begin: None,
+        grammar_end: None,
+        grammar_scan: None,
+        grammar_redraw: None,
+        grammar_refine: None,
         last_error: Some(strict_last_error),
     };
     (api, ptr)
@@ -427,6 +432,7 @@ fn serve(
                 cancel: None,
                 top20: true,
                 drafts,
+                grammar: false,
                 sampling,
             },
             &mut |event| {

@@ -5,22 +5,30 @@
 #include "e5_api.h"
 
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/program/grammar/guard.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
-/// What the api's ctx points at: the started model with its sessions, and the text of the last error.
+/// What the api's ctx points at: the started model with its sessions, the text of the last error, the vocabulary the
+/// grammar walks (built once at start when --grammar is on) and the request's Guard (grammar_begin makes one).
 struct ShimCtx {
     basalt::model::Started* started = nullptr;
     std::string error;
+    std::optional<basalt::program::grammar::PackVocab> vocab;
+    std::unique_ptr<basalt::program::grammar::Guard> guard;
 };
 
 /// The session of `slot`, or null with the error text set when the slot is out of range.
@@ -299,6 +307,151 @@ int32_t shim_state_restore(void* vctx, int32_t slot, int64_t pos, const uint8_t*
     });
 }
 
+int32_t shim_grammar_begin(void* vctx, const char* json, int64_t len, const int32_t* prompt, int32_t n,
+                           int32_t* on) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    if (on == nullptr || len < 0 || (len > 0 && json == nullptr) || n < 0 || (n > 0 && prompt == nullptr)) {
+        ctx.error = "grammar_begin: null buffer";
+        return 1;
+    }
+    try {
+        if (!ctx.vocab.has_value()) {
+            *on = 0;  // without a vocabulary the run goes without the guard
+            return 0;
+        }
+        ctx.guard = std::make_unique<basalt::program::grammar::Guard>(*ctx.vocab);
+        std::vector<int64_t> ids(static_cast<size_t>(n));
+        for (int32_t i = 0; i < n; ++i) ids[static_cast<size_t>(i)] = prompt[i];
+        std::string gerr;
+        if (!ctx.guard->begin(std::string(json, static_cast<size_t>(len)), ids.data(), ids.size(), gerr)) {
+            ctx.error = gerr.empty() ? "the grammar was refused" : gerr;
+            ctx.guard.reset();
+            return 1;
+        }
+        *on = ctx.guard->on() ? 1 : 0;
+        return 0;
+    } catch (const std::exception& e) {
+        ctx.error = e.what();
+    } catch (...) {
+        ctx.error = "an unknown C++ exception";
+    }
+    ctx.guard.reset();
+    return 1;
+}
+
+int32_t shim_grammar_end(void* vctx) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    ctx.guard.reset();
+    return 0;
+}
+
+int32_t shim_grammar_scan(void* vctx, const int32_t* picks, int32_t rows, int32_t first, int32_t count_window,
+                          int32_t* miss) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    if (miss == nullptr || rows < 0 || first < 0 || first > rows || (rows > 0 && picks == nullptr)) {
+        ctx.error = "grammar_scan: null buffer or a bad row count";
+        return 1;
+    }
+    try {
+        if (ctx.guard) {
+            *miss = static_cast<int32_t>(ctx.guard->scan(picks, rows, first, count_window != 0));
+        } else {
+            *miss = -1;  // no guard: every pick is allowed
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        ctx.error = e.what();
+    } catch (...) {
+        ctx.error = "an unknown C++ exception";
+    }
+    return 1;
+}
+
+int32_t shim_grammar_redraw(void* vctx, int32_t slot, int32_t row, int32_t* token, int32_t* verdict) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    if (token == nullptr || verdict == nullptr || row < 0) {
+        ctx.error = "grammar_redraw: null buffer or a negative row";
+        return 1;
+    }
+    try {
+        if (!ctx.guard) {
+            ctx.error = "grammar_redraw: no guard";
+            return 1;
+        }
+        basalt::model::ModelSession* s = session_at(ctx, slot);
+        if (s == nullptr) return 1;
+        const int32_t r = row;
+        const int32_t n_vocab = static_cast<int32_t>(ctx.started->model->desc().n_vocab);
+        // An empty bias, as the task asks: the draw resamples the row under the grammar's mask and the fallback
+        // reads the row's logits; a failed callback is an error with its text.
+        std::vector<float> bias;
+        std::string why;
+        const basalt::program::grammar::Redraw result = ctx.guard->redraw(
+            bias,
+            [&s, r, &why](const uint32_t* allow_mask, size_t, int32_t& t) {
+                const basalt::model::Result dr = s->resample_row(r, allow_mask, nullptr, t);
+                if (!dr.ok()) why = dr.message;
+                return dr.ok();
+            },
+            [&s, r, n_vocab, &why](std::vector<float>& logits) {
+                logits.resize(static_cast<size_t>(n_vocab));
+                const basalt::model::Result lr = s->copy_logits(r, logits.data());
+                if (!lr.ok()) why = lr.message;
+                return lr.ok();
+            },
+            *token);
+        switch (result) {
+        case basalt::program::grammar::Redraw::drawn:
+            *verdict = 0;
+            return 0;
+        case basalt::program::grammar::Redraw::fallback:
+            *verdict = 1;
+            return 0;
+        case basalt::program::grammar::Redraw::dead:
+            *verdict = 2;
+            return 0;
+        case basalt::program::grammar::Redraw::failed:
+            ctx.error = why.empty() ? "the masked draw failed" : why;
+            return 1;
+        }
+        ctx.error = "an unknown redraw verdict";
+        return 1;
+    } catch (const std::exception& e) {
+        ctx.error = e.what();
+    } catch (...) {
+        ctx.error = "an unknown C++ exception";
+    }
+    return 1;
+}
+
+int32_t shim_grammar_refine(void* vctx, int32_t* drafts, int32_t n, int32_t* kept) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    if (kept == nullptr || n < 0 || (n > 0 && drafts == nullptr)) {
+        ctx.error = "grammar_refine: null buffer or a negative count";
+        return 1;
+    }
+    try {
+        if (ctx.guard) {
+            // Pruning only: no append, no extend, stats kept, no extend room.
+            const auto res = ctx.guard->refine_drafts(drafts, n, n, false, false, true, 0);
+            *kept = res.n;
+        } else {
+            *kept = n;  // no guard: the drafts stay
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        ctx.error = e.what();
+    } catch (...) {
+        ctx.error = "an unknown C++ exception";
+    }
+    return 1;
+}
+
 const char* shim_last_error(void* vctx) {
     if (vctx == nullptr) return nullptr;
     ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
@@ -314,7 +467,6 @@ namespace basalt::program::serve {
 // its max_context for the api.
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
                 basalt::model::Started& started) {
-    (void) file;
     (void) adapter;
     // e5_main runs to the end before run_session returns, so a local ctx outlives every call the api makes.
     ShimCtx ctx;
@@ -323,6 +475,23 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
         return 1;
     }
     ctx.started = &started;
+    if (o.grammar) {   // the token texts the grammar walks, read from the pack's tokenizer files, as session_engine does
+        std::vector<uint8_t> vocab_json;
+        std::vector<uint8_t> types_json;
+        std::string gerr;
+        basalt::program::grammar::PackVocab pv;
+        std::vector<int32_t> ends(o.eos_ids.begin(), o.eos_ids.end());
+        if (!basalt::core::read_range(file.range("tokenizer/vocab.json"), vocab_json, gerr) ||
+            !basalt::core::read_range(file.range("tokenizer/token_type.json"), types_json, gerr) ||
+            !basalt::program::grammar::vocab_from_pack(
+                std::string_view(reinterpret_cast<const char*>(vocab_json.data()), vocab_json.size()),
+                std::string_view(reinterpret_cast<const char*>(types_json.data()), types_json.size()),
+                static_cast<size_t>(started.model->desc().n_vocab), ends, pv, gerr)) {
+            std::fprintf(stderr, "e5: --grammar on: %s\n", gerr.c_str());
+            return 1;
+        }
+        ctx.vocab.emplace(std::move(pv));
+    }
     E5Api api = {};
     api.ctx = &ctx;
     api.n_sessions = static_cast<int32_t>(started.sessions.size());
@@ -343,6 +512,11 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     api.state_bytes = &shim_state_bytes;
     api.state_save = &shim_state_save;
     api.state_restore = &shim_state_restore;
+    api.grammar_begin = &shim_grammar_begin;
+    api.grammar_end = &shim_grammar_end;
+    api.grammar_scan = &shim_grammar_scan;
+    api.grammar_redraw = &shim_grammar_redraw;
+    api.grammar_refine = &shim_grammar_refine;
     api.last_error = &shim_last_error;
     return e5_main(&api);
 }

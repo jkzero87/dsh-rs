@@ -240,6 +240,11 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         state_bytes: Some(fake_state_bytes),
         state_save: Some(fake_state_save),
         state_restore: Some(fake_state_restore),
+        grammar_begin: None,
+        grammar_end: None,
+        grammar_scan: None,
+        grammar_redraw: None,
+        grammar_refine: None,
         last_error: Some(fake_last_error),
     };
     (api, ptr)

@@ -222,6 +222,28 @@ extern "C" fn fake_kv_room_take(_ctx: *mut c_void, _slot: i32) -> i32 {
     0
 }
 
+/// The fake grammar: begin answers the guard off, like a start without a vocabulary, so the run goes without
+/// grammar calls; the ends it took are counted for the keys the engine reads.
+static GRAMMAR_ENDS: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn fake_grammar_begin(
+    _ctx: *mut c_void,
+    _json: *const c_char,
+    _len: i64,
+    _prompt: *const i32,
+    _n: i32,
+    on: *mut i32,
+) -> i32 {
+    // SAFETY: on is the caller's own output pointer.
+    unsafe { *on = 0 };
+    0
+}
+
+extern "C" fn fake_grammar_end(_ctx: *mut c_void) -> i32 {
+    GRAMMAR_ENDS.fetch_add(1, Ordering::SeqCst);
+    0
+}
+
 extern "C" fn fake_last_error(ctx: *mut c_void) -> *const c_char {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
@@ -266,6 +288,11 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         state_bytes: Some(fake_state_bytes),
         state_save: Some(fake_state_save),
         state_restore: Some(fake_state_restore),
+        grammar_begin: Some(fake_grammar_begin),
+        grammar_end: Some(fake_grammar_end),
+        grammar_scan: None,
+        grammar_redraw: None,
+        grammar_refine: None,
         last_error: Some(fake_last_error),
     };
     (api, ptr)
@@ -557,8 +584,9 @@ fn bgen_sampling_keys_are_checked_and_reach_the_windows() {
         assert_eq!(lines.next(), format!("ERR BGEN 1: {why}"), "the keys {keys:?}");
     }
 
-    // The good run: temperature, top_p, top_k, min_p and seed parse, clip passes in silence and grammar is
-    // ignored: the run goes and every window carries the sampling.
+    // The good run: temperature, top_p, top_k, min_p and seed parse, clip passes in silence and grammar is read
+    // (the fake answers the guard off, like a start without a vocabulary): the run goes and every window carries
+    // the sampling.
     cmd_tx
         .send(b"BGEN 0 10 temperature=1.0 top_p=0.95 top_k=20 min_p=0.0 seed=7 clip=1 grammar=x #1\n".to_vec())
         .expect("the command goes through");
@@ -590,6 +618,8 @@ fn bgen_sampling_keys_are_checked_and_reach_the_windows() {
     for (got, want) in fake.samplings.iter().zip(want) {
         assert_eq!(got.as_ref(), Some(&want), "the window sampling");
     }
+    // The grammar key went to grammar_begin and the Guard went after the run.
+    assert_eq!(GRAMMAR_ENDS.load(Ordering::SeqCst), 1, "the guard goes after the run");
 }
 
 /// The stop rule as a pure function, over small id lists: IM_START=1, SYSTEM=2, ASSISTANT=3, USER=4 and a

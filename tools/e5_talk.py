@@ -34,12 +34,24 @@ same, the two seeded runs are the same in full, rust ended every run with BDONE 
 the seeded one in at least 5 of the 7 steps, else SAMPLED DIFFER. It also writes texts.md with the text of
 the seven free rust runs, decoded with the byte-level BPE vocabulary of scratch/e2/tok.
 
+With --tools it runs two starts with --spec 8 --suffix-draft 0 --grammar on, basalt then basalt-e5, one run
+per step, each with the recorded BGEN line of the step (all its keys, the grammar included, only the handle
+changed) at max_new 3000. Every reply is decoded with the special tokens too (the added tokens of
+token_type.json) and its tool calls counted: a call is <tool_call> ... </tool_call>, good when closed, with
+one <function=NAME> whose NAME is one of the grammar's tools, every <parameter=P> a parameter of that tool
+and every required one present. Per step it prints n, the resumed of both, the tokens, the finish word and
+the tok/s of both and the calls good/total of both; the last line is TOOLS OK when n and resumed are the
+same in the two, rust ended every step with BDONE and no "error" and every call of rust in a reply that
+ended with "stop" is good, else TOOLS DIFFER. It writes the replies of both to texts.md. --tools --dry-run
+prints the number of tools of each step instead of running.
+
 The engine is driven through tools/e5_ref.py's Engine class (it reads lines, watches for silence and always
 ends the engine); its send is for lines, so the prompt bodies go as raw bytes.
 
   e5_talk.py                run the real conversation (it needs the GPU)
   e5_talk.py --drafts-only  run the fair drafts check, rust8off vs rust8on (it needs the GPU)
   e5_talk.py --sampled      run the sampling check, basalt against three rust passes (it needs the GPU)
+  e5_talk.py --tools        run the tool-grammar check, basalt against basalt-e5 (it needs the GPU)
   e5_talk.py --dry-run      parse the recording only and print the steps with their token counts and sizes
 
 The output (talk.jsonl and each engine's stderr) goes to $GPU_CHECK_DIR when set, else scratch/e5/talk.
@@ -47,6 +59,7 @@ The output (talk.jsonl and each engine's stderr) goes to $GPU_CHECK_DIR when set
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -65,6 +78,7 @@ TOK_DIR = os.path.join(REPO, "scratch/e2/tok")
 LO, HI = 12, 18                       # the handles to replay, in order
 EXPECT_START, EXPECT_END = 8761, 16246  # the recorded token counts of handles LO and HI
 MAX_NEW = 128                         # the greedy BGEN length
+TOOLS_MAX_NEW = 3000                  # the BGEN length of the --tools check
 SAMPLED_KEYS = "temperature=1.0 top_p=0.95 top_k=20"  # the BGEN keys of the --sampled check
 
 
@@ -156,6 +170,125 @@ def load_prompts():
     return steps
 
 
+def parse_tools_bgens(handles):
+    """The recorded BGEN line of each given handle, keyed by the handle of its own #<h> suffix.
+
+    stdin.log is walked with the byte count of parse_recording: a PROMPT body is skipped by its length, so
+    its bytes never look like commands. The first BGEN line of a handle is the one of its step.
+    """
+    path = os.path.join(REC, "stdin.log")
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        raise Fail(f"cannot read {path}: {e}")
+    wanted = set(handles)
+    found, pos, total = {}, 0, len(data)
+    while pos < total:
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            break
+        line = data[pos:nl]
+        if line.startswith(b"PROMPTI"):
+            pos = nl + 1
+            continue
+        if line.startswith(b"PROMPT "):
+            length = _prompt_length(line)
+            if length is None:
+                raise Fail(f"stdin.log: no length in {line[:40]!r}")
+            pos = nl + 1 + length                 # the body is skipped by its length
+            continue
+        if line.startswith(b"BGEN "):
+            m = re.search(rb"#(\d+)\s*$", line)
+            if m:
+                h = int(m.group(1))
+                if h in wanted and h not in found:
+                    found[h] = line
+        pos = nl + 1
+    return found
+
+
+def tools_of_bgen(line):
+    """Every tool of a recorded tools BGEN line as (name, properties, required), in order."""
+    gtok = next((w for w in line.split() if w.startswith(b"grammar=")), None)
+    if gtok is None:
+        raise Fail("the recorded BGEN of the step carries no grammar")
+    try:
+        g = json.loads(gtok[len(b"grammar="):].decode("utf-8", errors="replace"))
+    except ValueError as e:
+        raise Fail(f"the recorded BGEN grammar is not JSON: {e}")
+    out = []
+    for t in g.get("tools") or []:
+        fn = t.get("function", t) if isinstance(t, dict) else {}
+        params = fn.get("parameters") or {}
+        out.append((fn.get("name"), frozenset(params.get("properties") or {}),
+                    list(params.get("required") or [])))
+    return out
+
+
+def make_decoder():
+    """A token-ids to text decoder: the byte-level BPE of vocab.json, and the added tokens of token_type.json
+    (type 3) decoded as the text they carry, so the special tokens come out too."""
+    try:
+        with open(os.path.join(TOK_DIR, "vocab.json")) as f:
+            vocab = json.load(f)
+        with open(os.path.join(TOK_DIR, "token_type.json")) as f:
+            types = json.load(f)
+    except (OSError, ValueError) as e:
+        raise Fail(f"cannot read the tokenizer of {TOK_DIR}: {e}")
+    id_to_text = {i: s for s, i in vocab.items()}
+    u2b = {ch: b for b, ch in _bytes_to_unicode().items()}
+
+    def decode(tokens):
+        raw = bytearray()
+        for tid in tokens:
+            s = id_to_text.get(tid, "")
+            if tid < len(types) and types[tid] == 3:
+                raw += s.encode("utf-8", errors="replace")
+            else:
+                for ch in s:
+                    b = u2b.get(ch)
+                    if b is not None:
+                        raw.append(b)
+        return raw.decode("utf-8", errors="replace")
+
+    return decode
+
+
+def count_calls(text, tools):
+    """The tool calls of one reply text as (good, total): every <tool_call> block, closed or not, is a call;
+    one is good when it is closed, carries one <function=NAME> with NAME among the tools, every <parameter=P>
+    is a parameter of that tool and every required parameter of the tool is present."""
+    tool_map = {name: (props, required) for name, props, required in tools}
+    good = total = 0
+    pos = 0
+    while True:
+        start = text.find("<tool_call>", pos)
+        if start < 0:
+            break
+        total += 1
+        end = text.find("</tool_call>", start)
+        if end < 0:
+            pos = start + len("<tool_call>")      # not closed: counted, never good
+            continue
+        block = text[start + len("<tool_call>"):end]
+        pos = end + len("</tool_call>")
+        funcs = re.findall(r"<function=([^>\s]+)>", block)
+        if len(funcs) != 1:
+            continue
+        info = tool_map.get(funcs[0])
+        if info is None:
+            continue
+        props, required = info
+        given = re.findall(r"<parameter=([^>\s]+)>", block)
+        if any(p not in props for p in given):
+            continue
+        if any(r not in given for r in required):
+            continue
+        good += 1
+    return good, total
+
+
 def model_path():
     """The MODEL path of ~/bin/manifiestate_qwen4, the model the production server starts."""
     path = os.path.expanduser("~/bin/manifiestate_qwen4")
@@ -209,9 +342,11 @@ def send_raw(eng, data, name):
                    else f"{name}: cannot write to the engine")
 
 
-def drive_prompt(eng, name, i, p, keys="", seed=None):
+def drive_prompt(eng, name, i, p, keys="", seed=None, recorded_bgen=None):
     """One prompt through the engine; returns its step record. With keys the BGEN carries them, and with a
-    seed it carries seed=<seed> after them; without keys it is the greedy BGEN of the other modes."""
+    seed it carries seed=<seed> after them; without keys it is the greedy BGEN of the other modes. With a
+    recorded_bgen line the BGEN is that line with its max_new replaced by TOOLS_MAX_NEW and its #<h> suffix
+    replaced by the live handle."""
     send_raw(eng, p["header"] + p["body"], name)      # the recorded header line, then the body, as raw bytes
     handle = n = None
     while True:                                       # the PROMPT reply: "PROMPT <handle> <n>"
@@ -226,13 +361,20 @@ def drive_prompt(eng, name, i, p, keys="", seed=None):
     while True:                                       # its reply
         if eng.read_line().startswith(f"PMATCH {handle}"):
             break
-    bgen = f"BGEN 0 {MAX_NEW}"
-    if keys:
-        bgen += f" {keys}"
-    if seed is not None:
-        bgen += f" seed={seed}"
-    eng.send(f"{bgen} #{handle}")
+    if recorded_bgen is not None:
+        w = recorded_bgen.split()                     # only the handle changes, and the max_new
+        w[2] = str(TOOLS_MAX_NEW).encode()
+        w[-1] = f"#{handle}".encode()
+        send_raw(eng, b" ".join(w) + b"\n", name)
+    else:
+        bgen = f"BGEN 0 {MAX_NEW}"
+        if keys:
+            bgen += f" {keys}"
+        if seed is not None:
+            bgen += f" seed={seed}"
+        eng.send(f"{bgen} #{handle}")
     resumed, read_ms, tokens, tok_s, bdone = 0, None, [], None, False
+    finish = None
     acc = off = win = None
     while True:
         line = eng.read_line()
@@ -253,6 +395,8 @@ def drive_prompt(eng, name, i, p, keys="", seed=None):
                 pass
         elif line.startswith("BDONE 0"):
             bdone = True
+            if len(w) > 3:
+                finish = w[3]                         # the finish word: length, stop or error
             if len(w) > 4:
                 try:
                     out_n, decode_ms = int(w[2]), float(w[4])
@@ -272,7 +416,7 @@ def drive_prompt(eng, name, i, p, keys="", seed=None):
     eng.send("BSTOP 0")
     eng.send(f"PFREE {handle}")
     return {"step": i, "handle": handle, "recorded_n": p["n"], "n": n, "resumed": resumed,
-            "read_ms": read_ms, "tokens": tokens, "tok_s": tok_s, "bdone": bdone,
+            "read_ms": read_ms, "tokens": tokens, "tok_s": tok_s, "bdone": bdone, "finish": finish,
             "acc": acc, "off": off, "win": win, "body": len(p["body"])}
 
 
@@ -458,6 +602,98 @@ def run_sampled(steps):
     return sampled_verdict(runs)
 
 
+def write_tool_texts(outdir, runs, texts):
+    """texts.md under outdir: the replies of both engines of every step, decoded with the special tokens."""
+    lines = ["# The replies of e5_talk.py --tools", ""]
+    for i in range(len(runs["basalt"])):
+        lines += [f"## step {i + 1}", "", "### basalt", "", texts["basalt"][i], "",
+                  "### basalt-e5", "", texts["rust"][i], ""]
+    with open(os.path.join(outdir, "texts.md"), "w") as w:
+        w.write("\n".join(lines))
+
+
+def tools_verdict(runs):
+    """The per-step lines and the verdict of the --tools mode: basalt against basalt-e5 on the tool grammar."""
+    base, rust = runs["basalt"], runs["rust"]
+    ok = True
+    for i in range(len(base)):
+        b, r = base[i], rust[i]
+        print(f"step {i + 1}: n {b['n']} {r['n']}  resumed {b['resumed']} {r['resumed']}  "
+              f"tokens {len(b['tokens'])} {len(r['tokens'])}  finish {fmt(b['finish'])} {fmt(r['finish'])}  "
+              f"tok_s {fmt(b['tok_s'])} {fmt(r['tok_s'])}  "
+              f"calls {b['calls'][0]}/{b['calls'][1]} {r['calls'][0]}/{r['calls'][1]}")
+        if b["n"] != r["n"] or b["resumed"] != r["resumed"]:
+            ok = False                               # the prompt token counts and the resumes agree
+        if not r["bdone"] or r["finish"] == "error":
+            ok = False                               # rust ended every step with BDONE and no error
+        if r["finish"] == "stop" and r["calls"][0] != r["calls"][1]:
+            ok = False                               # every call of a reply that ended with stop is good
+    print("TOOLS OK" if ok else "TOOLS DIFFER")
+    return 0
+
+
+def run_tools(steps, bgens):
+    """The --tools mode: two starts with --spec 8 --suffix-draft 0 --grammar on, basalt then basalt-e5, one
+    run per step with the recorded BGEN line of the step at max_new 3000, then the verdict and texts.md."""
+    outdir = os.environ.get("GPU_CHECK_DIR") or os.path.join(REPO, "scratch/e5/talk")
+    os.makedirs(outdir, exist_ok=True)
+    model = model_path()
+    flags = common_flags(model, 8, 0) + ["--grammar", "on"]
+    engines = [
+        ("basalt", os.path.join(BIN, "basalt"), {}),
+        ("rust", os.path.join(BIN, "basalt-e5"),
+         {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR}),
+    ]
+    runs = {}
+    try:
+        for i, (name, binary, env) in enumerate(engines):
+            if i > 0:
+                wait_card_free(60)                   # the free card between two engines
+            for key in ("E5_MODE", "DSH_TOKENIZER_DIR", "E5_DRAFTS"):
+                os.environ.pop(key, None)
+            for key, value in env.items():
+                os.environ[key] = value
+            eng = Engine(binary, flags, outdir)
+            out = []
+            try:
+                eng.wait_ready()
+                for j, p in enumerate(steps, 1):
+                    out.append(drive_prompt(eng, name, j, p, recorded_bgen=bgens[p["handle"]]))
+            finally:
+                eng.shutdown()
+                ref, dst = os.path.join(outdir, "ref.err"), os.path.join(outdir, f"{name}.err")
+                try:
+                    os.replace(ref, dst)
+                except OSError:
+                    pass
+            runs[name] = out
+    except Fail as e:
+        print(f"e5_talk: {e.reason}", file=sys.stderr)
+        return 1
+    decode = make_decoder()
+    step_tools = [tools_of_bgen(bgens[p["handle"]]) for p in steps]
+    texts = {name: [decode(s["tokens"]) for s in runs[name]] for name in ("basalt", "rust")}
+    for name in ("basalt", "rust"):
+        for s, text in zip(runs[name], texts[name]):
+            s["calls"] = count_calls(text, step_tools[s["step"] - 1])
+    write_tool_texts(outdir, runs, texts)
+    return tools_verdict(runs)
+
+
+def run_tools_mode(steps, dry_run):
+    """The --tools mode: with --dry-run it prints the number of tools of each step, else it runs the check."""
+    bgens = parse_tools_bgens([s["handle"] for s in steps])
+    missing = [s["handle"] for s in steps if s["handle"] not in bgens]
+    if missing:
+        raise Fail(f"stdin.log carries no BGEN line for handles {missing}")
+    if dry_run:
+        for i, s in enumerate(steps, 1):
+            print(f"step {i}: handle {s['handle']}  n={s['n']}  "
+                  f"tools={len(tools_of_bgen(bgens[s['handle']]))}")
+        return 0
+    return run_tools(steps, bgens)
+
+
 def run_conversation(steps, drafts_only):
     outdir = os.environ.get("GPU_CHECK_DIR") or os.path.join(REPO, "scratch/e5/talk")
     os.makedirs(outdir, exist_ok=True)
@@ -531,6 +767,8 @@ def main(argv):
                     help="run the fair drafts check: two basalt-e5 starts, E5_DRAFTS=0 then without it")
     ap.add_argument("--sampled", action="store_true",
                     help="run the sampling check: basalt once per step, rust three times (no seed, seed 7 twice)")
+    ap.add_argument("--tools", action="store_true",
+                    help="run the tool-grammar check: basalt against basalt-e5, both with --grammar on")
     args = ap.parse_args(argv)
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
@@ -539,6 +777,12 @@ def main(argv):
     except Fail as e:
         print(f"e5_talk: {e.reason}", file=sys.stderr)
         return 1
+    if args.tools:
+        try:
+            return run_tools_mode(steps, args.dry_run)
+        except Fail as e:
+            print(f"e5_talk: {e.reason}", file=sys.stderr)
+            return 1
     if args.dry_run:
         for i, s in enumerate(steps, 1):
             print(f"step {i}: handle {s['handle']}  n={s['n']}  body={len(s['body'])} bytes")

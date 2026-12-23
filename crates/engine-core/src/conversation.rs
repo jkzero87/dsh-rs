@@ -29,6 +29,9 @@ pub enum Finish {
     Length,
     /// The cancel flag was set while the run read or wrote.
     Cancel,
+    /// The grammar met a dead end: the picks before the dead row were sent and the conversation was emptied,
+    /// because its state no longer matches live.
+    Error,
 }
 
 /// What one run tells its caller along the way: where the read resumed, when the read is over, and every window
@@ -78,6 +81,9 @@ pub struct RunOptions<'a> {
     /// Whether the decode loop drafts. When false the loop makes no draft and no own_window call, whatever
     /// `max_window` is; everything else, kv_back sizes included, stays the same.
     pub drafts: bool,
+    /// The caller has a guard on: the grammar prunes the drafts before the window is built, scans the picks the
+    /// window would send and redraws a miss under the grammar's mask. When false the loop makes no grammar call.
+    pub grammar: bool,
     /// How the run samples. `None`, or a temperature of 0 or less, makes every window the greedy call it
     /// always was; otherwise every window carries the run's seed and a counter over the tokens made before it.
     pub sampling: Option<Sampling>,
@@ -117,6 +123,8 @@ pub struct Run {
     pub drafts_accepted: usize,
     /// The decode windows the run made.
     pub windows: usize,
+    /// The picks the grammar redrawn (drawn or fallback) replaced, across the windows.
+    pub grammar_redraws: usize,
 }
 
 /// The most snapshots one conversation keeps.
@@ -218,6 +226,7 @@ impl Conversation {
             cancel,
             top20: want_top20,
             drafts: want_drafts,
+            grammar,
             sampling,
         } = options;
         if input.is_empty() {
@@ -242,6 +251,7 @@ impl Conversation {
                 drafts_offered: 0,
                 drafts_accepted: 0,
                 windows: 0,
+                grammar_redraws: 0,
             });
         }
 
@@ -358,6 +368,7 @@ impl Conversation {
         let mut windows = 0usize;
         let mut drafts_offered = 0usize;
         let mut drafts_accepted = 0usize;
+        let mut grammar_redraws = 0usize;
         let mut finish = Finish::Length;
         while made < max_new {
             if cancelled(cancel) {
@@ -375,6 +386,12 @@ impl Conversation {
                     .max(1);
                 let own = engine.own_window(slot, &chances, drafts.len() as i32)? as usize;
                 t = own.clamp(1, room);
+            }
+            // The grammar prunes the drafter's proposals before the window is built: T shortens to the kept
+            // drafts plus the carried token; the drafts stay the drafter's own.
+            if grammar && t > 1 {
+                let kept = engine.grammar_refine(&mut drafts[..t - 1])?;
+                t = kept as usize + 1;
             }
             // The window: the carried token plus the first T - 1 drafts, verified in one window; own_drafts tells
             // the engine those rows are the drafter's own proposal.
@@ -408,6 +425,42 @@ impl Conversation {
             let mut a = 0usize;
             while a + 1 < t && window[a + 1] == picks[a] {
                 a += 1;
+            }
+            // The grammar scan over the rows the window would send, cut after an end token or at max_new: a miss
+            // is redrawn under the grammar's mask with an empty bias. Drawn or fallback, the new token replaces
+            // the pick and the window ends there; a dead end sends the picks before the miss, ends the run with
+            // Error and empties the conversation below.
+            if grammar {
+                let mut rows = 0usize;
+                while rows <= a && made + rows < max_new {
+                    rows += 1;
+                    if eos.contains(&picks[rows - 1]) {
+                        break;
+                    }
+                }
+                let miss = engine.grammar_scan(&picks[..rows], rows as i32, 0, true)?;
+                if miss >= 0 {
+                    let miss = miss as usize;
+                    let (token, verdict) = engine.grammar_redraw(slot, miss as i32)?;
+                    grammar_redraws += 1;
+                    match verdict {
+                        0 | 1 => {
+                            picks[miss] = token;
+                            a = miss;
+                        }
+                        _ => {
+                            let sent = picks[..miss].to_vec();
+                            engine.decode_kept(slot, miss.max(1) as i32)?;
+                            tokens.extend_from_slice(&sent);
+                            on_event(Event::Tokens(sent));
+                            drafts_offered += t - 1;
+                            drafts_accepted += miss.saturating_sub(1).min(t - 1);
+                            windows += 1;
+                            finish = Finish::Error;
+                            break;
+                        }
+                    }
+                }
             }
             // How many the window sends: picks[0..=a] in order, stopping after an end token or at max_new.
             let mut keep = 0usize;
@@ -456,13 +509,19 @@ impl Conversation {
 
         // 5. live is what the engine consumed: every input token but the prefill's stop, plus every generated
         // token but the last one, which was never fed; with nothing generated, the last input token never went
-        // through a window either.
-        let mut live = input.to_vec();
-        live.extend_from_slice(&tokens[..tokens.len().saturating_sub(1)]);
-        if tokens.is_empty() {
-            live.pop();
+        // through a window either. A dead end leaves the conversation empty instead: its state no longer
+        // matches live.
+        if finish == Finish::Error {
+            self.live.clear();
+            self.snapshots.clear();
+        } else {
+            let mut live = input.to_vec();
+            live.extend_from_slice(&tokens[..tokens.len().saturating_sub(1)]);
+            if tokens.is_empty() {
+                live.pop();
+            }
+            self.live = live;
         }
-        self.live = live;
         let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok(Run {
             tokens,
@@ -474,6 +533,7 @@ impl Conversation {
             drafts_offered,
             drafts_accepted,
             windows,
+            grammar_redraws,
         })
     }
 
@@ -511,6 +571,7 @@ impl Conversation {
             drafts_offered: 0,
             drafts_accepted: 0,
             windows: 0,
+            grammar_redraws: 0,
         })
     }
 
