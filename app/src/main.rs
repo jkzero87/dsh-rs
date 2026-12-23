@@ -1416,12 +1416,25 @@ impl Render for ChatView {
             .and_then(|id| self.rows.iter().find(|row| row.id == id))
             .map(|row| row.label.clone())
             .unwrap_or_else(|| "New session".to_string());
+        // The badges count only the other sessions: the active one is on
+        // screen, so the sidebar's own view of it is the one that matters.
         let working_count = self
             .rows
             .iter()
-            .filter(|row| row.running && !row.waiting_approval)
+            .filter(|row| {
+                row.running
+                    && !row.waiting_approval
+                    && self.active.as_deref() != Some(row.id.as_str())
+            })
             .count();
-        let needs_you_count = self.rows.iter().filter(|row| row.waiting_approval).count();
+        let needs_you_count = self
+            .rows
+            .iter()
+            .filter(|row| {
+                row.waiting_approval
+                    && self.active.as_deref() != Some(row.id.as_str())
+            })
+            .count();
         let working_badge = div()
             .id("title-working-badge")
             .mx_1()
@@ -1597,35 +1610,48 @@ impl Render for ChatView {
                     // bottom hairline is `--nn-line` via the theme token.
                     .bg(theme::nn_title_bar())
                     .child(sidebar_toggle)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::nn_new_session_text())
-                            .ml(px(8.))
-                            .child(session_label),
-                    )
-                    // A 1 px hairline separates the name from the git text,
-                    // with 12 px of space on each side; only when git text
-                    // exists.
-                    .when_some(git_element, |this, element| {
+                    // With the sidebar open, the name and the WORKING badge
+                    // repeat what the sidebar already shows: the name, the
+                    // vertical line and the badge drop out, and the git text
+                    // sits right after the toggle with 8 px of space.
+                    .when(!self.sidebar, |this| {
                         this.child(
                             div()
-                                .flex_shrink_0()
-                                .w(px(1.))
-                                .h(px(14.))
-                                .bg(rgb(0x1F4A54))
-                                .ml(px(12.))
-                                .mr(px(12.)),
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::nn_new_session_text())
+                                .ml(px(8.))
+                                .child(session_label),
                         )
-                        .child(element)
+                    })
+                    // A 1 px hairline separates the name from the git text,
+                    // with 12 px of space on each side; only when git text
+                    // exists. With the sidebar open there is no name, so the
+                    // hairline drops and the git text keeps 8 px of space.
+                    .when_some(git_element, |this, element| {
+                        if self.sidebar {
+                            this.child(element.ml(px(8.)))
+                        } else {
+                            this.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(1.))
+                                    .h(px(14.))
+                                    .bg(rgb(0x1F4A54))
+                                    .ml(px(12.))
+                                    .mr(px(12.)),
+                            )
+                            .child(element)
+                        }
                     })
                     .child(div().flex_1())
-                    .when(working_count > 0, |this| this.child(working_badge))
+                    .when(!self.sidebar && working_count > 0, |this| {
+                        this.child(working_badge)
+                    })
                     .when(needs_you_count > 0, |this| this.child(needs_you_badge))
                     .when_some(gpu_group, |this, element| this.child(element)),
             );

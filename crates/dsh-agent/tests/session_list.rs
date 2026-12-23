@@ -580,7 +580,7 @@ fn task_minutes_from_completed_turns_of_ten_minutes_or_more() {
     let dir = workspace("task-minutes-basic");
     let root = dir.join("sessions");
     let t0 = 1_600_000_000_000u64;
-    // Turn 1: 5 minutes, completed — under 10, out.
+    // Turn 1: 5 minutes, completed — in (the floor is 1 minute).
     // Turn 2: exactly 10 minutes, completed — in.
     // Turn 3: 20 minutes, completed — in.
     // Turn 4: 30 minutes, aborted — out.
@@ -590,7 +590,7 @@ fn task_minutes_from_completed_turns_of_ten_minutes_or_more() {
         &[
             header_line("s-one"),
             user_msg(1, t0, "GOAL: the sample", Some("user")),
-            turn_start(2, t0 + 1, 1),
+            turn_start(2, t0, 1),
             turn_end(3, t0 + 5 * 60_000, 1, "completed"),
             turn_start(4, t0 + 5 * 60_000, 2),
             turn_end(5, t0 + 15 * 60_000, 2, "completed"),
@@ -601,8 +601,9 @@ fn task_minutes_from_completed_turns_of_ten_minutes_or_more() {
         ],
     );
     let list = list_sessions(&root, None);
-    // Oldest first by turn end: the 10-minute turn, then the 20-minute one.
-    assert_eq!(list.task_minutes, vec![10.0, 20.0]);
+    // Oldest first by turn end: the 5-minute turn, then the 10-minute one,
+    // then the 20-minute one.
+    assert_eq!(list.task_minutes, vec![5.0, 10.0, 20.0]);
 }
 
 #[test]
@@ -629,12 +630,12 @@ fn task_minutes_span_sessions_and_cap_at_the_newest_60() {
     }
     write_log(&root, "many", &lines);
     let list = list_sessions(&root, None);
-    // The sample keeps the newest 60: the cap drops the oldest five turns
-    // (11..15 minutes), keeping 16..75, oldest first.
-    assert_eq!(list.task_minutes.len(), 60, "the cap holds at 60 values");
+    // The sample keeps the newest 12: the cap drops the oldest 53 turns
+    // (11..63 minutes), keeping 64..75, oldest first.
+    assert_eq!(list.task_minutes.len(), 12, "the cap holds at 12 values");
     assert_eq!(
-        list.task_minutes[0], 16.0,
-        "the oldest five turns are dropped"
+        list.task_minutes[0], 64.0,
+        "the oldest 53 turns are dropped"
     );
     assert_eq!(
         *list.task_minutes.last().expect("the last"),

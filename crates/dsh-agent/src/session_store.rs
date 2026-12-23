@@ -38,8 +38,8 @@
 //!   an unchanged session is not read again.
 //! - The same pass collects the time-estimate sample (STEP 2 of the status
 //!   strip task): `list_sessions` returns the durations in minutes of every
-//!   completed turn of 10 minutes or more in all sessions, oldest first,
-//!   newest 60, as `taskMinutes`. The cwd filter does not affect it; the
+//!   completed turn of 1 minute or more in all sessions, oldest first,
+//!   newest 12, as `taskMinutes`. The cwd filter does not affect it; the
 //!   sample rides the cached summaries, so the logs are never read again
 //!   for it.
 //! - `read_events`: every event line of one session as parsed JSON, header
@@ -200,8 +200,8 @@ pub struct SessionList {
 /// skipped, never fatal. Unchanged logs come from the in-memory cache.
 ///
 /// STEP 2 of the status strip task: the result also carries `taskMinutes` —
-/// the completed turns of 10 minutes or more of every session (the cwd
-/// filter does not touch it), oldest first, newest 60 — collected in the
+/// the completed turns of 1 minute or more of every session (the cwd
+/// filter does not touch it), oldest first, newest 12 — collected in the
 /// same scan pass as the entries, so no log is read twice.
 pub fn list_sessions(root: &Path, cwd_filter: Option<&str>) -> SessionList {
     let mut logs = Vec::new();
@@ -274,7 +274,7 @@ pub fn list_sessions(root: &Path, cwd_filter: Option<&str>) -> SessionList {
             .cmp(&a.updated_at)
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
-    // Oldest first, newest 60.
+    // Oldest first, newest 12.
     all_minutes.sort_by_key(|(end, _)| *end);
     let from = all_minutes.len().saturating_sub(TASK_MINUTES_MAX);
     let task_minutes = all_minutes[from..].iter().map(|(_, minutes)| *minutes).collect();
@@ -322,11 +322,11 @@ struct LogScan {
 
 /// The time-estimate sample floor (STEP 2 of the status strip task): only
 /// completed turns of this duration or more join `taskMinutes`.
-const TASK_MIN_TURN_MS: u64 = 10 * 60 * 1000;
+const TASK_MIN_TURN_MS: u64 = 60 * 1000;
 
 /// The time-estimate sample cap (STEP 2 of the status strip task): the
 /// newest this many minutes of completed turns reach the app.
-const TASK_MINUTES_MAX: usize = 60;
+const TASK_MINUTES_MAX: usize = 12;
 
 /// The event lines the list needs, as the compact `"type":"..."` the writer's
 /// `to_line` produces. A line without one of them is skipped unparsed: the
@@ -379,7 +379,7 @@ fn scan_log(path: &Path) -> Option<LogScan> {
                     let duration = event.time.saturating_sub(*start);
                     worked_ms = worked_ms.saturating_add(duration);
                     // STEP 2 of the status strip task: a completed turn of
-                    // 10 minutes or more joins the time estimate's sample,
+                    // 1 minute or more joins the time estimate's sample,
                     // keyed by its end time so the list can order it.
                     if data.reason.kind == "completed" && duration >= TASK_MIN_TURN_MS {
                         task_minutes.push((event.time, duration as f64 / 60_000.0));

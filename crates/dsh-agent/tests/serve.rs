@@ -4313,9 +4313,9 @@ fn session_list_carries_the_sidebar_fields() {
 #[test]
 fn session_list_carries_task_minutes() {
     // STEP 2 of the status strip task: the top-level `taskMinutes` — the
-    // durations in minutes of every completed turn of 10 minutes or more in
-    // all sessions, oldest first, newest 60. The cwd filter does not affect
-    // it, and a turn under 10 minutes or not completed never joins.
+    // durations in minutes of every completed turn of 1 minute or more in
+    // all sessions, oldest first, newest 12. The cwd filter does not affect
+    // it, and a turn under 1 minute or not completed never joins.
     let dir = workspace("serve-list-task-minutes");
     let root = dir.join("sessions");
     let w1 = dir.join("w1");
@@ -4336,9 +4336,9 @@ fn session_list_carries_task_minutes() {
     let start = |time: u64, turn_no: u64, seq: u64| {
         json!({"type": "turn/start", "seq": seq, "time": time, "data": {"turn": turn_no}})
     };
-    // Session A (w1): a 5-minute completed turn (under 10, out), an exactly
-    // 10-minute completed turn (in), a 20-minute completed turn (in) and a
-    // 30-minute turn that did not complete (out).
+    // Session A (w1): a 5-minute completed turn (in), an exactly 10-minute
+    // completed turn (in), a 20-minute completed turn (in) and a 30-minute
+    // turn that did not complete (out).
     write_log(
         &root,
         "proj-key",
@@ -4377,11 +4377,11 @@ fn session_list_carries_task_minutes() {
     }));
     let frame = server.recv();
     assert_eq!(frame["id"], json!(1), "the list answer: {frame}");
-    // Oldest first by turn end: B's 12m, A's 10m, A's 20m.
+    // Oldest first by turn end: A's 5m, B's 12m, A's 10m, A's 20m.
     assert_eq!(
         frame["result"]["taskMinutes"],
-        json!([12.0, 10.0, 20.0]),
-        "the sample orders by turn end, 10 minutes or more, completed only"
+        json!([5.0, 12.0, 10.0, 20.0]),
+        "the sample orders by turn end, 1 minute or more, completed only"
     );
 
     // The cwd filter narrows the items but never the sample.
@@ -4400,7 +4400,7 @@ fn session_list_carries_task_minutes() {
     assert_eq!(ids, vec!["s-b"], "the cwd filter keeps one session");
     assert_eq!(
         frame["result"]["taskMinutes"],
-        json!([12.0, 10.0, 20.0]),
+        json!([5.0, 12.0, 10.0, 20.0]),
         "the cwd filter does not affect taskMinutes"
     );
     server.close_stdin();

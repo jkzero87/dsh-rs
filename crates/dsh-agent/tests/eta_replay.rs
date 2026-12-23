@@ -34,10 +34,10 @@ use serde_json::Value;
 
 /// The sample floor: only completed turns of this duration or more join it
 /// (the session store's `TASK_MIN_TURN_MS`).
-const TASK_MIN_TURN_MS: u64 = 10 * 60 * 1000;
+const TASK_MIN_TURN_MS: u64 = 60 * 1000;
 /// The sample cap: the newest this many minutes of completed turns (the
 /// session store's `TASK_MINUTES_MAX`).
-const TASK_MINUTES_MAX: usize = 60;
+const TASK_MINUTES_MAX: usize = 12;
 /// The moments sampled across each turn's duration.
 const MOMENTS: u64 = 40;
 
