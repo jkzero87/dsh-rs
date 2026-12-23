@@ -12,7 +12,8 @@
 # OUT is $GPU_CHECK_DIR when set (gpu_check.sh gives it), else scratch/e5/check of the repo.
 # With one first argument "resume" it runs the E5d resume check instead: no reference and no wait, basalt-e5
 # with E5_MODE=resume over p4k and p32k of the reference inputs (E5_REQUESTS=$REF), one line per name, and a
-# last line of RESUME OK when every count is 128 and the resumed positions are 0, K, L, L, else RESUME DIFFERS.
+# last line of RESUME OK when every count is 128, the resumed positions are 0, K, L, L, the cancel finished with
+# cancel, e_resumed_at equals cancel_live and e_eq_a is 128 (and, for p32k, cancel_live is K), else RESUME DIFFERS.
 set -u
 MODE=${1:-}
 
@@ -38,8 +39,9 @@ COMMON=(--model "$MODEL" --kv int8 --max-context 40960 --gpu 0 --spec 0 --adapt-
 
 # The resume check of E5d: the reference is skipped (nothing to record, nothing to wait for) and basalt-e5
 # alone runs with E5_MODE=resume over p4k and p32k of the reference inputs; then one line per name and the
-# verdict on the last line: RESUME OK when every count is 128 and the resumed positions are 0, K, L, L, else
-# RESUME DIFFERS.
+# verdict on the last line: RESUME OK when every count is 128, the resumed positions are 0, K, L, L, the cancel
+# finished with cancel, e_resumed_at equals cancel_live and e_eq_a is 128 (and, for p32k, cancel_live is K),
+# else RESUME DIFFERS.
 if [ "$MODE" = "resume" ]; then
   e5out=$OUT/e5.jsonl
   e5err=$OUT/e5.err
@@ -77,11 +79,18 @@ for name in names:
     k = lengths.get(name, 0) // 2
     print(
         f"{name} b_eq_a={value['b_eq_a']} d_eq_c={value['d_eq_c']} resumed_at={value['resumed_at']} "
-        f"prompt_ms={value['prompt_ms']} snapshot_at={value['snapshot_at']} snapshot_bytes={value['snapshot_bytes']}"
+        f"prompt_ms={value['prompt_ms']} snapshot_at={value['snapshot_at']} snapshot_bytes={value['snapshot_bytes']} "
+        f"cancel_finish={value['cancel_finish']} cancel_ms={value['cancel_ms']} cancel_live={value['cancel_live']} "
+        f"e_resumed_at={value['e_resumed_at']} e_eq_a={value['e_eq_a']}"
     )
     resumed = value["resumed_at"]
     if (value["b_eq_a"] != 128 or value["d_eq_c"] != 128
-            or resumed != [0, k, value["snapshot_at"], value["snapshot_at"]]):
+            or resumed != [0, k, value["snapshot_at"], value["snapshot_at"]]
+            or value["cancel_finish"] != "cancel"
+            or value["e_resumed_at"] != value["cancel_live"]
+            or value["e_eq_a"] != 128):
+        ok = False
+    if name == "p32k" and value["cancel_live"] != k:
         ok = False
 print("RESUME OK" if ok else "RESUME DIFFERS")
 EOF

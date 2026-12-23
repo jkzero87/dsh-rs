@@ -4087,3 +4087,13 @@ CEILING prune+summary % 2.75
 ```
 
 Notes: "read again" is an upper bound, since text after a cut must be read again on any engine; the first step of a session counts all its input; most sessions are older than today's summary fix. Rule fixed before the run: CEILING >= 5% builds snapshots where the agent will cut; under 5% E5d copies Basalt's policy.
+
+## E5d: conversation memory (2026-12-23)
+
+```
+p4k b_eq_a=128 d_eq_c=128 resumed_at=[0, 2033, 4194, 4194] prompt_ms=[1807.771, 886.025, 314.0, 319.969] snapshot_at=4194 snapshot_bytes=66244660
+p32k b_eq_a=128 d_eq_c=128 resumed_at=[0, 15509, 31145, 31145] prompt_ms=[4544.501, 2126.571, 328.149, 328.951] snapshot_at=31145 snapshot_bytes=66244660
+RESUME OK
+```
+
+A snapshot is 66,244,660 bytes whatever the length of the conversation.

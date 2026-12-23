@@ -64,6 +64,7 @@ extern "C" fn fake_prefill(
     rows_after: i64,
     total: i32,
     more: i32,
+    _stop: *const i32,
 ) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };

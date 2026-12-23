@@ -10,5 +10,5 @@ mod conversation;
 mod entry;
 
 pub use api::{generate, Engine, E5Api, Generated};
-pub use conversation::{resume_at, Conversation, Run, Snapshot};
+pub use conversation::{resume_at, Conversation, Finish, Run, RunOptions, Snapshot};
 pub use entry::e5_main;

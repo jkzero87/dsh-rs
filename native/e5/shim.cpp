@@ -77,14 +77,14 @@ int32_t shim_kv_back(void* vctx, int32_t slot, int64_t positions) {
 }
 
 int32_t shim_prefill(void* vctx, int32_t slot, const int32_t* tokens, int32_t n, int64_t pos, int64_t rows_after,
-                     int32_t total, int32_t more) {
+                     int32_t total, int32_t more, const int32_t* stop) {
     ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
     if (n < 0 || (n > 0 && tokens == nullptr)) {
         ctx.error.clear();
         ctx.error = "prefill: null tokens";
         return 1;
     }
-    return on_session(ctx, slot, [tokens, n, pos, rows_after, total, more](basalt::model::ModelSession& s) {
+    return on_session(ctx, slot, [tokens, n, pos, rows_after, total, more, stop](basalt::model::ModelSession& s) {
         basalt::model::PrefillRequest pr;
         pr.tokens = tokens;
         pr.n_tokens = n;
@@ -92,6 +92,12 @@ int32_t shim_prefill(void* vctx, int32_t slot, const int32_t* tokens, int32_t n,
         pr.rows_after = rows_after;
         pr.total_tokens = total;
         pr.more = more != 0;  // another part follows: the workspaces stay until end_prompt()
+        if (stop != nullptr) {
+            // The read checks this at a chunk's end and ends it when it is not 0. Basalt may call it from another
+            // thread, so the load is atomic; a stopped read still returns ok, so this cannot tell a stopped read
+            // from a complete one.
+            pr.stop = [stop]() -> bool { return __atomic_load_n(stop, __ATOMIC_ACQUIRE) != 0; };
+        }
         return s.prefill_chunk(pr);
     });
 }

@@ -3,8 +3,9 @@
 //! stop, the same input again, a snapshot here and two runs over live plus two tokens, the limit of three
 //! snapshots keeping the first, and an engine error emptying the conversation.
 
-use engine_core::{resume_at, Conversation, Engine, Snapshot};
+use engine_core::{resume_at, Conversation, Engine, Finish, RunOptions, Snapshot};
 use std::ffi::{c_char, c_void, CString};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 /// The fake model's vocabulary: the logits ramp of the fake decode runs over it.
 const VOCAB: i32 = 300;
@@ -39,6 +40,14 @@ struct Fake {
     emit: Vec<i32>,
     emit_next: usize,
     states: Vec<(i64, Vec<u8>)>,
+    /// The cancel flag the fake sets itself at a chosen call, or null when the test does not cancel.
+    cancel_flag: *mut AtomicI32,
+    /// Set the flag during the prefill with this 1-based number, when the flag is not null.
+    cancel_on_prefill: Option<usize>,
+    /// Set the flag during the decode with this 1-based number, when the flag is not null.
+    cancel_on_decode: Option<usize>,
+    prefill_count: usize,
+    decode_count: usize,
 }
 
 extern "C" fn fake_max_window(ctx: *mut c_void, slot: i32) -> i32 {
@@ -64,6 +73,7 @@ extern "C" fn fake_prefill(
     rows_after: i64,
     total: i32,
     more: i32,
+    _stop: *const i32,
 ) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
@@ -77,6 +87,13 @@ extern "C" fn fake_prefill(
         total,
         more: more != 0,
     });
+    fake.prefill_count += 1;
+    if !fake.cancel_flag.is_null() && fake.cancel_on_prefill == Some(fake.prefill_count) {
+        // SAFETY: the test owns the flag and keeps it alive for the call; the write is from this thread.
+        unsafe {
+            (*fake.cancel_flag).store(1, Ordering::SeqCst);
+        }
+    }
     0
 }
 
@@ -158,6 +175,13 @@ extern "C" fn fake_decode(
     if fake.fail_decode {
         fake.error = "fake decode blew up".to_string();
         return 1;
+    }
+    fake.decode_count += 1;
+    if !fake.cancel_flag.is_null() && fake.cancel_on_decode == Some(fake.decode_count) {
+        // SAFETY: the test owns the flag and keeps it alive for the call; the write is from this thread.
+        unsafe {
+            (*fake.cancel_flag).store(1, Ordering::SeqCst);
+        }
     }
     // SAFETY: the caller gives n row_tokens slots and, when logits is not null, the vocabulary's floats.
     unsafe {
@@ -256,6 +280,11 @@ fn fake_with(emit: Vec<i32>, fail_decode: bool) -> Fake {
         emit,
         emit_next: 0,
         states: Vec::new(),
+        cancel_flag: std::ptr::null_mut(),
+        cancel_on_prefill: None,
+        cancel_on_decode: None,
+        prefill_count: 0,
+        decode_count: 0,
     }
 }
 
@@ -268,6 +297,27 @@ fn snapshot_at(pos: i64) -> Snapshot {
 
 fn positions(snapshots: &[Snapshot]) -> Vec<i64> {
     snapshots.iter().map(|s| s.pos).collect()
+}
+
+/// Runs `input` on `conv` with these stops, no eos and no cancel: the shape the plain checks use.
+fn run_plain(
+    conv: &mut Conversation,
+    engine: &Engine,
+    input: &[i32],
+    stops: &[i64],
+    max_new: usize,
+) -> Result<engine_core::Run, String> {
+    conv.run(
+        engine,
+        input,
+        RunOptions {
+            stops,
+            max_new,
+            eos: &[],
+            cancel: None,
+        },
+        &mut |_token: i32| {},
+    )
 }
 
 #[test]
@@ -302,7 +352,7 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
     let mut conv = Conversation::new(0);
 
     // A: a new conversation over the eight tokens with one stop at K = n / 2 = 4.
-    let a = conv.run(&engine, &input, &[4], 2).expect("the fake engine serves");
+    let a = run_plain(&mut conv, &engine, &input, &[4], 2).expect("the fake engine serves");
     assert_eq!(a.resumed_at, 0);
     assert_eq!(a.tokens, vec![100, 101]);
     // live is exactly what the engine consumed: the input plus every generated token but the last.
@@ -310,7 +360,7 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
     assert_eq!(positions(conv.snapshots()), vec![4]);
 
     // B: the same input again, with no stops: it resumes at the snapshot at 4.
-    let b = conv.run(&engine, &input, &[], 2).expect("the fake engine serves");
+    let b = run_plain(&mut conv, &engine, &input, &[], 2).expect("the fake engine serves");
     assert_eq!(b.resumed_at, 4);
     assert_eq!(b.tokens, vec![102, 103]);
 
@@ -323,12 +373,12 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
     // so no state_restore comes even though a snapshot sits at 9.
     let mut input2 = conv.live().to_vec();
     input2.extend_from_slice(&[201, 202]);
-    let c = conv.run(&engine, &input2, &[], 2).expect("the fake engine serves");
+    let c = run_plain(&mut conv, &engine, &input2, &[], 2).expect("the fake engine serves");
     assert_eq!(c.resumed_at, 9);
     assert_eq!(c.tokens, vec![104, 105]);
 
     // D: the same input again: live is longer now, so it resumes at the snapshot at 9 and restores it once.
-    let d = conv.run(&engine, &input2, &[], 2).expect("the fake engine serves");
+    let d = run_plain(&mut conv, &engine, &input2, &[], 2).expect("the fake engine serves");
     assert_eq!(d.resumed_at, 9);
     assert_eq!(d.tokens, vec![106, 107]);
 
@@ -456,13 +506,13 @@ fn the_limit_of_three_keeps_the_first_snapshot() {
     // One run per stop set, each resuming at the largest snapshot of the last: 0, then 4, then 6. The third run
     // takes its fourth snapshot (at 7, the end of the read): the limit of three lets the oldest of the others
     // (4) leave, and the first (2) always stays.
-    let first = conv.run(&engine, &input, &[2, 4], 1).expect("the fake engine serves");
+    let first = run_plain(&mut conv, &engine, &input, &[2, 4], 1).expect("the fake engine serves");
     assert_eq!(first.resumed_at, 0);
     assert_eq!(positions(conv.snapshots()), vec![2, 4]);
-    let second = conv.run(&engine, &input, &[6], 1).expect("the fake engine serves");
+    let second = run_plain(&mut conv, &engine, &input, &[6], 1).expect("the fake engine serves");
     assert_eq!(second.resumed_at, 4);
     assert_eq!(positions(conv.snapshots()), vec![2, 4, 6]);
-    let third = conv.run(&engine, &input, &[7], 1).expect("the fake engine serves");
+    let third = run_plain(&mut conv, &engine, &input, &[7], 1).expect("the fake engine serves");
     assert_eq!(third.resumed_at, 6);
     assert_eq!(positions(conv.snapshots()), vec![2, 6, 7]);
 }
@@ -475,15 +525,167 @@ fn an_engine_error_empties_the_conversation() {
     let input: Vec<i32> = (1..=8).collect();
     let mut conv = Conversation::new(0);
 
-    conv.run(&engine, &input, &[4], 1).expect("the first run serves");
+    run_plain(&mut conv, &engine, &input, &[4], 1).expect("the first run serves");
     assert!(!conv.live().is_empty());
     assert_eq!(positions(conv.snapshots()), vec![4]);
 
     // The second run reads its part and then its decode fails: the error comes back and the conversation empties
     // out, half-read never to be reused.
     fake.fail_decode = true;
-    let error = conv.run(&engine, &input, &[], 1).expect_err("the decode fails");
+    let error = run_plain(&mut conv, &engine, &input, &[], 1).expect_err("the decode fails");
     assert_eq!(error, "fake decode blew up");
     assert!(conv.live().is_empty());
     assert!(conv.snapshots().is_empty());
+}
+
+#[test]
+fn an_end_token_ends_the_run_and_live_is_right() {
+    let mut fake = fake_with(vec![100, 101, 102, 103], false);
+    let (api, _ptr) = fake_api(&mut fake);
+    let engine = Engine::new(api);
+    let input: Vec<i32> = (1..=8).collect();
+    let mut conv = Conversation::new(0);
+
+    // The fake emits 100 then 101; 101 is in eos, so the run stops after it. on_token sees both, in order.
+    let mut seen: Vec<i32> = Vec::new();
+    let run = conv
+        .run(
+            &engine,
+            &input,
+            RunOptions {
+                stops: &[],
+                max_new: 4,
+                eos: &[101],
+                cancel: None,
+            },
+            &mut |token| seen.push(token),
+        )
+        .expect("the fake engine serves");
+    assert_eq!(run.finish, Finish::Stop);
+    assert_eq!(run.tokens, vec![100, 101]);
+    assert_eq!(seen, vec![100, 101]);
+    // live is what the engine consumed: the input plus every generated token but the last (101 was never fed).
+    assert_eq!(conv.live(), &[1, 2, 3, 4, 5, 6, 7, 8, 100]);
+}
+
+#[test]
+fn a_cancel_during_the_second_part_of_a_read_restores_the_snapshot() {
+    let mut fake = fake_with(vec![100, 101, 102, 103], false);
+    let (api, ptr) = fake_api(&mut fake);
+    let engine = Engine::new(api);
+    let input: Vec<i32> = (1..=8).collect();
+    let mut conv = Conversation::new(0);
+    let flag = AtomicI32::new(0);
+    // SAFETY: the test owns flag and keeps it alive across the run; the fake writes it from this thread during
+    // one call, and the read is single-threaded.
+    fake.cancel_flag = &flag as *const AtomicI32 as *mut AtomicI32;
+    // The read has two parts (the stop at 4); the fake sets the flag during the second one.
+    fake.cancel_on_prefill = Some(2);
+
+    let a = conv
+        .run(
+            &engine,
+            &input,
+            RunOptions {
+                stops: &[4],
+                max_new: 2,
+                eos: &[],
+                cancel: Some(&flag),
+            },
+            &mut |_token| {},
+        )
+        .expect("the fake engine serves");
+    assert_eq!(a.finish, Finish::Cancel);
+    assert!(a.tokens.is_empty());
+    // The newest snapshot (at 4) is restored and live is the input up to it.
+    assert_eq!(conv.live(), &[1, 2, 3, 4]);
+    // SAFETY: ptr is the pointer to the Fake this test owns and keeps alive.
+    let calls = unsafe { &(*ptr).calls };
+    assert!(calls
+        .iter()
+        .any(|call| matches!(call, Call::StateRestore { pos: 4, .. })));
+    unsafe {
+        (*ptr).calls.clear();
+    }
+
+    // The same input again resumes at the snapshot at 4, with no cancel.
+    fake.cancel_on_prefill = None;
+    let b = conv
+        .run(
+            &engine,
+            &input,
+            RunOptions {
+                stops: &[],
+                max_new: 2,
+                eos: &[],
+                cancel: None,
+            },
+            &mut |_token| {},
+        )
+        .expect("the fake engine serves");
+    assert_eq!(b.resumed_at, 4);
+    assert_eq!(b.tokens, vec![100, 101]);
+}
+
+#[test]
+fn a_cancel_while_writing_then_live_plus_two_tokens_continues_with_no_restore() {
+    let mut fake = fake_with(vec![100, 101, 102, 103], false);
+    let (api, ptr) = fake_api(&mut fake);
+    let engine = Engine::new(api);
+    let input: Vec<i32> = (1..=8).collect();
+    let mut conv = Conversation::new(0);
+    let flag = AtomicI32::new(0);
+    // SAFETY: the test owns flag and keeps it alive across the run; the fake writes it from this thread during
+    // one call, and the run is single-threaded.
+    fake.cancel_flag = &flag as *const AtomicI32 as *mut AtomicI32;
+    // The fake sets the flag during the second decode, so the check before the third one stops the run.
+    fake.cancel_on_decode = Some(2);
+
+    let a = conv
+        .run(
+            &engine,
+            &input,
+            RunOptions {
+                stops: &[],
+                max_new: 4,
+                eos: &[],
+                cancel: Some(&flag),
+            },
+            &mut |_token| {},
+        )
+        .expect("the fake engine serves");
+    assert_eq!(a.finish, Finish::Cancel);
+    // Two tokens were made before the cancel; live is the input plus the first generated token (the last was
+    // never fed).
+    assert_eq!(a.tokens, vec![100, 101]);
+    assert_eq!(conv.live(), &[1, 2, 3, 4, 5, 6, 7, 8, 100]);
+
+    // live plus two tokens: it resumes at live.len() (9), where the engine already holds the state, so no
+    // state_restore comes.
+    let mut input2 = conv.live().to_vec();
+    input2.extend_from_slice(&[201, 202]);
+    unsafe {
+        (*ptr).calls.clear();
+    }
+    fake.cancel_on_decode = None;
+    let b = conv
+        .run(
+            &engine,
+            &input2,
+            RunOptions {
+                stops: &[],
+                max_new: 2,
+                eos: &[],
+                cancel: None,
+            },
+            &mut |_token| {},
+        )
+        .expect("the fake engine serves");
+    assert_eq!(b.resumed_at, 9);
+    assert_eq!(b.tokens, vec![102, 103]);
+    // SAFETY: ptr is the pointer to the Fake this test owns and keeps alive.
+    let calls = unsafe { &(*ptr).calls };
+    assert!(!calls
+        .iter()
+        .any(|call| matches!(call, Call::StateRestore { .. })));
 }

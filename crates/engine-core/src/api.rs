@@ -22,8 +22,10 @@ pub struct E5Api {
     /// Backs `positions` positions of KV.
     pub kv_back: Option<unsafe extern "C" fn(*mut c_void, i32, i64) -> i32>,
     /// Reads n tokens at pos; rows_after positions of the read follow; more: another part follows, the workspaces
-    /// stay.
-    pub prefill: Option<unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, i64, i64, i32, i32) -> i32>,
+    /// stay; stop (may be null) the read checks atomically at a chunk's end and ends it when it is not 0, which
+    /// still returns 0.
+    pub prefill:
+        Option<unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, i64, i64, i32, i32, *const i32) -> i32>,
     /// The prompt is read: workspaces a part kept go back.
     pub end_prompt: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
     /// Greedy window of n tokens at pos; row_tokens[i] the pick after row i, logits (may be null) the n_vocab
@@ -130,8 +132,20 @@ impl Engine {
     }
 
     /// Reads `tokens` at `pos` on `slot`; the read still holds rows_after positions past them, of `total` the
-    /// whole prompt still has to read this part included; `more`: another part follows, the workspaces stay.
-    pub fn prefill(&self, slot: i32, tokens: &[i32], pos: i64, rows_after: i64, total: i32, more: bool) -> Result<(), String> {
+    /// whole prompt still has to read this part included; `more`: another part follows, the workspaces stay;
+    /// `stop` (may be null) the read checks atomically at a chunk's end and ends it when it is not 0, which still
+    /// returns ok.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill(
+        &self,
+        slot: i32,
+        tokens: &[i32],
+        pos: i64,
+        rows_after: i64,
+        total: i32,
+        more: bool,
+        stop: Option<&i32>,
+    ) -> Result<(), String> {
         if tokens.len() > i32::MAX as usize {
             return Err("prefill: more tokens than i32::MAX".to_string());
         }
@@ -139,8 +153,10 @@ impl Engine {
             .api
             .prefill
             .ok_or_else(|| "the engine carries no prefill call".to_string())?;
+        let stop_ptr = stop.map_or(std::ptr::null(), |stop| stop as *const i32);
         // SAFETY: tokens is a plain &[i32] the engine only reads over this call; the slice's own pointer and
-        // length outlive it, and the call checks the slot and catches every C++ exception.
+        // length outlive it, stop is the caller's own int32 the engine reads atomically over this call (or null),
+        // and the call checks the slot and catches every C++ exception.
         let code = unsafe {
             prefill(
                 self.api.ctx,
@@ -151,6 +167,7 @@ impl Engine {
                 rows_after,
                 total,
                 i32::from(more),
+                stop_ptr,
             )
         };
         if code != 0 {
@@ -376,7 +393,13 @@ pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Re
         return Err("generate: more new tokens than i32::MAX".to_string());
     }
     let mut conversation = crate::conversation::Conversation::new(slot);
-    let run = conversation.run(engine, input, &[], max_new)?;
+    let options = crate::conversation::RunOptions {
+        stops: &[],
+        max_new,
+        eos: &[],
+        cancel: None,
+    };
+    let run = conversation.run(engine, input, options, &mut |_token: i32| {})?;
     conversation.close(engine)?;
     Ok(Generated {
         tokens: run.tokens,

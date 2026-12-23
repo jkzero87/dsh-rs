@@ -7,9 +7,12 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::api::{generate, Engine, E5Api};
-use crate::conversation::Conversation;
+use crate::conversation::{Conversation, Finish, RunOptions};
 
 /// The C entry point of native/e5/e5_api.h: 0 when ok; on an error its text goes to stderr and the return is 1.
 /// Reads E5_REQUESTS (jsonl: name, input, output), E5_NAMES (comma separated) and E5_OUT.
@@ -30,9 +33,12 @@ pub unsafe extern "C" fn e5_main(api: *const E5Api) -> i32 {
 /// The resume check of E5_MODE=resume: one conversation per name on slot 0. With the input I of n tokens and
 /// K = n / 2: A runs I with the one stop [K] over 128 tokens; B runs I again with no stops and must resume at K;
 /// snapshot_here takes L from live. C runs I2 = I + B's tokens + the first 200 tokens of I with no stops and must
-/// resume at L from live; D runs I2 again with no stops and must resume at the snapshot L; close ends it. One
-/// stdout line and one E5_OUT line per name: B equals A and D equals C (each a count of 128 when they are the
-/// same), the four resumed_at, the four prompt_ms, the snapshot position and its bytes.
+/// resume at L from live; D runs I2 again with no stops and must resume at the snapshot L; the first conversation
+/// closes. E then runs on a second new conversation on slot 0: E1 runs I with the stop [K] and the cancel flag a
+/// thread sets after 75% of A's prompt_ms, E2 runs I again with no cancel. One stdout line and one E5_OUT line
+/// per name: B equals A and D equals C (each a count of 128 when they are the same), the four resumed_at, the
+/// four prompt_ms, the snapshot position and its bytes, and the cancel's finish, ms and live, E2's resumed_at and
+/// E2 against A.
 fn run_resume(
     engine: &Engine,
     requests: &HashMap<String, Request>,
@@ -53,9 +59,29 @@ fn run_resume(
         let k = input.len() / 2;
         let mut conversation = Conversation::new(0);
         // A: a new conversation, the one stop at K.
-        let a = conversation.run(engine, input, &[k as i64], MAX_NEW)?;
+        let a = conversation.run(
+            engine,
+            input,
+            RunOptions {
+                stops: &[k as i64],
+                max_new: MAX_NEW,
+                eos: &[],
+                cancel: None,
+            },
+            &mut |_token: i32| {},
+        )?;
         // B: the same input again, no stops: it resumes at the snapshot at K.
-        let b = conversation.run(engine, input, &[], MAX_NEW)?;
+        let b = conversation.run(
+            engine,
+            input,
+            RunOptions {
+                stops: &[],
+                max_new: MAX_NEW,
+                eos: &[],
+                cancel: None,
+            },
+            &mut |_token: i32| {},
+        )?;
         // The snapshot of where B left live: the position L and the bytes it holds.
         let l = conversation.snapshot_here(engine)?;
         let snapshot_bytes = conversation
@@ -67,10 +93,82 @@ fn run_resume(
         let mut i2 = input.clone();
         i2.extend_from_slice(&b.tokens);
         i2.extend_from_slice(&input[..TAIL.min(input.len())]);
-        let c = conversation.run(engine, &i2, &[], MAX_NEW)?;
+        let c = conversation.run(
+            engine,
+            &i2,
+            RunOptions {
+                stops: &[],
+                max_new: MAX_NEW,
+                eos: &[],
+                cancel: None,
+            },
+            &mut |_token: i32| {},
+        )?;
         // D: I2 again, no stops: it resumes at the snapshot L.
-        let d = conversation.run(engine, &i2, &[], MAX_NEW)?;
+        let d = conversation.run(
+            engine,
+            &i2,
+            RunOptions {
+                stops: &[],
+                max_new: MAX_NEW,
+                eos: &[],
+                cancel: None,
+            },
+            &mut |_token: i32| {},
+        )?;
+        // The first conversation closes before E's second one opens on the same slot.
         conversation.close(engine)?;
+        // E: a second new conversation on slot 0. E1 runs I with the stop [K] and the cancel flag; a thread sets
+        // the flag after 75% of A's prompt_ms. E2 runs I again with no cancel and resumes where E1 left live.
+        let mut e_conversation = Conversation::new(0);
+        let flag = Arc::new(AtomicI32::new(0));
+        let set_at = Arc::new(AtomicU64::new(0));
+        let t0 = Instant::now();
+        let delay = Duration::from_secs_f64(a.prompt_ms * 0.75 / 1000.0);
+        let flag_bg = Arc::clone(&flag);
+        let set_at_bg = Arc::clone(&set_at);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            flag_bg.store(1, Ordering::SeqCst);
+            set_at_bg.store(t0.elapsed().as_micros() as u64, Ordering::SeqCst);
+        });
+        let e1 = e_conversation.run(
+            engine,
+            input,
+            RunOptions {
+                stops: &[k as i64],
+                max_new: MAX_NEW,
+                eos: &[],
+                cancel: Some(&*flag),
+            },
+            &mut |_token: i32| {},
+        );
+        let e1_return = Instant::now();
+        handle
+            .join()
+            .map_err(|_| "e5_main: the cancel thread panicked".to_string())?;
+        let e1 = e1?;
+        let cancel_live = e_conversation.live().len();
+        let cancel_ms =
+            (e1_return.duration_since(t0).as_micros() as f64 - set_at.load(Ordering::SeqCst) as f64) / 1000.0;
+        let cancel_finish = match e1.finish {
+            Finish::Cancel => "cancel",
+            Finish::Length => "length",
+            Finish::Stop => "stop",
+        };
+        // E2: the same input and stop, no cancel: it resumes where E1's cancel left live.
+        let e2 = e_conversation.run(
+            engine,
+            input,
+            RunOptions {
+                stops: &[k as i64],
+                max_new: MAX_NEW,
+                eos: &[],
+                cancel: None,
+            },
+            &mut |_token: i32| {},
+        )?;
+        e_conversation.close(engine)?;
         let line = resume_line(
             name,
             equal_count(&b.tokens, &a.tokens),
@@ -79,6 +177,11 @@ fn run_resume(
             &[a.prompt_ms, b.prompt_ms, c.prompt_ms, d.prompt_ms],
             l,
             snapshot_bytes,
+            cancel_finish,
+            cancel_ms,
+            cancel_live,
+            e2.resumed_at,
+            equal_count(&e2.tokens, &a.tokens),
         )?;
         writeln!(out, "{line}").map_err(|e| format!("e5_main: cannot write the output line: {e}"))?;
         writeln!(std::io::stdout(), "{line}")
@@ -102,6 +205,11 @@ fn resume_line(
     prompt_ms: &[f64],
     snapshot_at: i64,
     snapshot_bytes: usize,
+    cancel_finish: &str,
+    cancel_ms: f64,
+    cancel_live: usize,
+    e_resumed_at: usize,
+    e_eq_a: usize,
 ) -> Result<String, String> {
     let mut line = String::new();
     line.push_str("{\"name\": ");
@@ -120,6 +228,16 @@ fn resume_line(
     line.push_str(&snapshot_at.to_string());
     line.push_str(", \"snapshot_bytes\": ");
     line.push_str(&snapshot_bytes.to_string());
+    line.push_str(", \"cancel_finish\": ");
+    line.push_str(&json_string(cancel_finish)?);
+    line.push_str(", \"cancel_ms\": ");
+    line.push_str(&json_number(cancel_ms)?);
+    line.push_str(", \"cancel_live\": ");
+    line.push_str(&cancel_live.to_string());
+    line.push_str(", \"e_resumed_at\": ");
+    line.push_str(&e_resumed_at.to_string());
+    line.push_str(", \"e_eq_a\": ");
+    line.push_str(&e_eq_a.to_string());
     line.push('}');
     Ok(line)
 }

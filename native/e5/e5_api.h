@@ -25,8 +25,12 @@ typedef struct E5Api {
     int32_t (*prepare)(void*, int32_t slot);        ///< takes the memory the session will hold
     int32_t (*kv_back)(void*, int32_t slot, int64_t positions);   ///< backs `positions` positions of KV
     int32_t (*prefill)(void*, int32_t slot, const int32_t* tokens, int32_t n, int64_t pos, int64_t rows_after,
-                       int32_t total, int32_t more); ///< reads n tokens at pos; rows_after positions of the read
-                                                     ///< follow; more: another part follows, the workspaces stay
+                       int32_t total, int32_t more, const int32_t* stop); ///< reads n tokens at pos; rows_after
+                                                     ///< positions of the read follow; more: another part follows,
+                                                     ///< the workspaces stay; stop (may be null) the read checks
+                                                     ///< atomically at a chunk's end and ends the read when it is
+                                                     ///< not 0, which still returns 0: a stopped read cannot be told
+                                                     ///< from a complete one
     int32_t (*end_prompt)(void*, int32_t slot);     ///< the prompt is read: workspaces a part kept go back
     int32_t (*decode)(void*, int32_t slot, const int32_t* tokens, int32_t n, int64_t pos, int32_t* row_tokens,
                       float* logits);               ///< greedy window of n tokens at pos; row_tokens[i] the pick after
