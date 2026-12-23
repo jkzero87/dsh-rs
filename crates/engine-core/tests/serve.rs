@@ -607,8 +607,9 @@ fn the_live_prompts_encode_to_the_recorded_counts() {
     pairs.sort();
     let mut total = 0usize;
     let mut matched = 0usize;
+    let mut mismatches: Vec<String> = Vec::new();
     for pair in &pairs {
-        let (pair_matched, pair_total) = one_pair(pair, &tok_dir);
+        let (pair_matched, pair_total) = one_pair(pair, &tok_dir, &mut mismatches);
         println!(
             "{}: {} of {} match",
             pair.file_name().unwrap().to_string_lossy(),
@@ -619,12 +620,18 @@ fn the_live_prompts_encode_to_the_recorded_counts() {
         total += pair_total;
     }
     println!("live prompts: {matched} of {total} match");
+    for first in mismatches.iter().take(5) {
+        println!("{first}");
+    }
+    assert_eq!(matched, total, "every live prompt must match its recorded token count");
 }
 
 /// Sends every PROMPT of one pair's stdin.log through serve and compares each reply's token count with the
-/// "PROMPT <h> <n>" line of stdout.log under the handle Basalt gave that command. A PROMPTI line consumes a
+/// "PROMPT <h> <n>" line of stdout.log under the handle Basalt gave that command. The recorded header line goes
+/// through unchanged, so the plain and cut words reach serve as Basalt sent them. A PROMPTI line consumes a
 /// Basalt handle too, so the handles line up; serve does not implement PROMPTI and the test does not send it.
-fn one_pair(pair: &std::path::Path, tok_dir: &str) -> (usize, usize) {
+/// Every mismatch, with its header, goes into `mismatches` for the caller to print.
+fn one_pair(pair: &std::path::Path, tok_dir: &str, mismatches: &mut Vec<String>) -> (usize, usize) {
     // The recorded replies: the token count of every "PROMPT <h> <n>" line of stdout.log, in order.
     let stdout_text = std::fs::read_to_string(pair.join("stdout.log")).expect("stdout.log is UTF-8");
     let recorded: Vec<usize> = stdout_text
@@ -693,7 +700,8 @@ fn one_pair(pair: &std::path::Path, tok_dir: &str) -> (usize, usize) {
         file.read_exact(&mut body).expect("the body is whole");
         basalt_handle += 1;
         let handle = basalt_handle;
-        let mut command = format!("PROMPT {len}\n").into_bytes();
+        // The recorded header line, unchanged (the newline included), then exactly <len> bytes of body.
+        let mut command = line.clone();
         command.extend_from_slice(&body);
         cmd_tx.send(command).expect("the command goes through");
         let reply = lines.next();
@@ -708,7 +716,9 @@ fn one_pair(pair: &std::path::Path, tok_dir: &str) -> (usize, usize) {
         let mine: usize = words[2].parse().expect("the reply carries the token count");
         match recorded.get(handle - 1) {
             Some(&theirs) if theirs == mine => matched += 1,
-            other => println!("  handle {handle}: serve says {mine}, stdout.log says {other:?}"),
+            other => mismatches.push(format!(
+                "  handle {handle}: serve says {mine}, stdout.log says {other:?}, header: {text}"
+            )),
         }
         total += 1;
         // Free the handle so the held prompts stay small; the handle counter goes on, as Basalt's does.

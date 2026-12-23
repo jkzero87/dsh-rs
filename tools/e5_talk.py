@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""e5_talk.py - one real conversation through Basalt and basalt-e5 over the line protocol.
+
+It reads the recorded prompts of handles LO..HI of a live Basalt recording (stdin.log by byte count, never
+by line), then drives each engine once through the same prompts in order: the recorded header line plus the
+body, read the "PROMPT <h> <n>" reply, "PMATCH <h>" and its reply, a greedy "BGEN 0 128 #<h>" (no keys),
+read until "BDONE 0" or "BADM 0 0", "BSTOP 0", "PFREE <h>". INFO, PP and other lines are ignored; an ERR
+line is a failure.
+
+Per step it records n, resumed (the RESUME line), read ms (the third figure of the DONE line), the tokens
+(all ids of the BT lines, several per line are possible) and tokens per second (from the BDONE line). It
+runs B/bin/basalt first, waits for the card to hold under 500 MiB, then B/bin/basalt-e5 with E5_MODE=serve
+and DSH_TOKENIZER_DIR. On stdout it prints one line per step (n, resumed basalt/rust, read ms basalt/rust,
+tok/s basalt/rust, equal tokens from the start of 128 or fewer) and ends with TALK OK when every n and every
+resumed are the same in both engines and Rust ended every step with BDONE, else TALK DIFFERS. The equal
+tokens are only information: Basalt reads the last few tokens of a prompt in another way when its cache is
+on, so rounding can differ.
+
+The engine is driven through tools/e5_ref.py's Engine class (it reads lines, watches for silence and always
+ends the engine); its send is for lines, so the prompt bodies go as raw bytes.
+
+  e5_talk.py            run the real conversation (it needs the GPU)
+  e5_talk.py --dry-run  parse the recording only and print the steps with their token counts and sizes
+
+The output (talk.jsonl and each engine's stderr) goes to $GPU_CHECK_DIR when set, else scratch/e5/talk.
+"""
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import e5_ref
+from e5_ref import Engine, Fail, _on_signal
+
+REPO = os.path.dirname(HERE)
+REC = os.path.join(REPO, "scratch/e4/live/20261220-221927-644408")
+BIN = os.path.join(REPO, "scratch/e5/basalt-011-src/bin")
+TOK_DIR = os.path.join(REPO, "scratch/e2/tok")
+LO, HI = 12, 18                       # the handles to replay, in order
+EXPECT_START, EXPECT_END = 8761, 16246  # the recorded token counts of handles LO and HI
+MAX_NEW = 128                         # the greedy BGEN length
+
+
+def _prompt_length(line):
+    """The <len> of a 'PROMPT <len> ...' header: the first word without '=' that is a number."""
+    for word in line.split()[1:]:
+        if b"=" in word:
+            continue
+        try:
+            return int(word)
+        except ValueError:
+            continue
+    return None
+
+
+def parse_recording():
+    """The recorded header line and body of each PROMPT handle LO..HI, in order.
+
+    stdin.log is read by byte count: a 'PROMPT <len> ...' header line is followed by exactly <len> body
+    bytes and the next command may start right after them. PROMPT and PROMPTI both take a handle, in order
+    from 1.
+    """
+    path = os.path.join(REC, "stdin.log")
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        raise Fail(f"cannot read {path}: {e}")
+    steps, handle, pos, total = [], 0, 0, len(data)
+    while pos < total:
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            break
+        line = data[pos:nl + 1]                    # the header line, its trailing \n included
+        if line.startswith(b"PROMPTI"):
+            handle += 1
+            if LO <= handle <= HI:
+                raise Fail(f"stdin.log handle {handle} is a PROMPTI, which this check does not drive")
+            pos = nl + 1
+            continue
+        if line.startswith(b"PROMPT "):
+            handle += 1
+            length = _prompt_length(line)
+            if length is None:
+                raise Fail(f"stdin.log handle {handle}: no length in {line[:40]!r}")
+            body_at = nl + 1
+            body = data[body_at:body_at + length]
+            if len(body) != length:
+                raise Fail(f"stdin.log handle {handle}: the body is cut short")
+            if LO <= handle <= HI:
+                steps.append({"handle": handle, "header": line, "body": body})
+            pos = body_at + length                 # the next command starts right after the body
+            continue
+        pos = nl + 1
+    return steps
+
+
+def prompt_token_counts(handles):
+    """The 'PROMPT <handle> <n>' token counts of stdout.log for the given handles."""
+    path = os.path.join(REC, "stdout.log")
+    counts = {}
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                w = line.split()
+                if len(w) == 3 and w[0] == "PROMPT" and w[1].isdigit() and w[2].isdigit():
+                    h = int(w[1])
+                    if h in handles:
+                        counts[h] = int(w[2])
+    except OSError as e:
+        raise Fail(f"cannot read {path}: {e}")
+    return counts
+
+
+def load_prompts():
+    """The prompts to replay, each with its recorded token count; the recorded counts must frame as told."""
+    steps = parse_recording()
+    counts = prompt_token_counts(set(range(LO, HI + 1)))
+    missing = [h for h in range(LO, HI + 1) if h not in counts]
+    if missing:
+        raise Fail(f"stdout.log carries no PROMPT reply for handles {missing}")
+    if counts[LO] != EXPECT_START or counts[HI] != EXPECT_END:
+        raise Fail(f"the recorded token counts do not start at {EXPECT_START} and end at {EXPECT_END}: "
+                   f"h={LO} is {counts[LO]}, h={HI} is {counts[HI]}")
+    if len(steps) != HI - LO + 1:
+        raise Fail(f"expected {HI - LO + 1} prompts (handles {LO}..{HI}), found {len(steps)}")
+    for s in steps:
+        s["n"] = counts[s["handle"]]
+    return steps
+
+
+def model_path():
+    """The MODEL path of ~/bin/manifiestate_qwen4, the model the production server starts."""
+    path = os.path.expanduser("~/bin/manifiestate_qwen4")
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                if line.startswith("MODEL="):
+                    model = line[len("MODEL="):].strip()
+                    if model:
+                        return model
+    except OSError:
+        pass
+    raise Fail(f"{path} carries no MODEL line")
+
+
+def common_flags(model):
+    """The COMMON flags of tools/e5_check.sh, with --prompt-cache 6 instead of 0."""
+    return ["--model", model, "--kv", "int8", "--max-context", "40960", "--gpu", "0", "--spec", "0",
+            "--adapt-swaps", "0", "--reproducible", "--prompt-cache", "6", "--max-running", "1", "--serve"]
+
+
+def wait_card_free(max_s=60):
+    """Wait until the card holds under 500 MiB, at most max_s seconds (as tools/e5_check.sh does)."""
+    end = time.time() + max_s
+    while True:
+        used = ""
+        try:
+            done = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits",
+                                   "-i", "0"], capture_output=True, text=True, timeout=10)
+            used = done.stdout.strip().splitlines()[0].strip() if done.stdout else ""
+        except (OSError, subprocess.SubprocessError):
+            used = ""
+        if used.isdigit() and int(used) < 500:
+            return
+        if time.time() >= end:
+            raise Fail(f"the card still holds {used or 'unknown'} MiB after {max_s}s; not starting the next engine")
+        time.sleep(1)
+
+
+def send_raw(eng, data, name):
+    """Write raw bytes to the engine's stdin (Engine.send is for lines, and a prompt body is not a line)."""
+    try:
+        eng.proc.stdin.write(data)
+        eng.proc.stdin.flush()
+    except (BrokenPipeError, OSError):
+        code = eng.proc.poll()
+        raise Fail(f"{name}: the engine exited early (exit {code})" if code is not None
+                   else f"{name}: cannot write to the engine")
+
+
+def drive_prompt(eng, name, i, p):
+    """One prompt through the engine; returns its step record."""
+    send_raw(eng, p["header"] + p["body"], name)      # the recorded header line, then the body, as raw bytes
+    handle = n = None
+    while True:                                       # the PROMPT reply: "PROMPT <handle> <n>"
+        line = eng.read_line()
+        if line.startswith("PROMPT ERR"):
+            raise Fail(f"{name} step {i}: {line}")
+        w = line.split()
+        if len(w) >= 3 and w[0] == "PROMPT" and w[1].isdigit() and w[2].isdigit():
+            handle, n = int(w[1]), int(w[2])
+            break
+    eng.send(f"PMATCH {handle}")
+    while True:                                       # its reply
+        if eng.read_line().startswith(f"PMATCH {handle}"):
+            break
+    eng.send(f"BGEN 0 {MAX_NEW} #{handle}")           # greedy, no keys
+    resumed, read_ms, tokens, tok_s, bdone = 0, None, [], None, False
+    while True:
+        line = eng.read_line()
+        if not line:
+            continue
+        w = line.split()
+        tag = w[0]
+        if tag == "BT" and len(w) > 2:
+            tokens.extend(int(x) for x in w[2:] if x.isdigit())
+        elif tag == "RESUME" and len(w) > 1 and w[1].lstrip("-").isdigit():
+            resumed = int(w[1])
+        elif tag == "DONE" and len(w) > 3:
+            try:
+                read_ms = float(w[3])
+            except ValueError:
+                pass
+        elif line.startswith("BDONE 0"):
+            bdone = True
+            if len(w) > 4:
+                try:
+                    out_n, decode_ms = int(w[2]), float(w[4])
+                    if decode_ms > 0:
+                        tok_s = out_n / decode_ms * 1000.0
+                except ValueError:
+                    pass
+            break
+        elif line == "BADM 0 0":
+            break
+        # BADM 0 2, PP, INFO, REUSED, X* and other lines are ignored; read_line already raised on an ERR.
+    eng.send("BSTOP 0")
+    eng.send(f"PFREE {handle}")
+    return {"step": i, "handle": handle, "recorded_n": p["n"], "n": n, "resumed": resumed,
+            "read_ms": read_ms, "tokens": tokens, "tok_s": tok_s, "bdone": bdone, "body": len(p["body"])}
+
+
+def run_engine(name, binary, flags, env, prompts, outdir):
+    """Drive one engine through every prompt; always ends it and keeps its stderr under its own name."""
+    for key, value in env.items():
+        os.environ[key] = value
+    eng = Engine(binary, flags, outdir)
+    steps = []
+    try:
+        eng.wait_ready()
+        for i, p in enumerate(prompts, 1):
+            steps.append(drive_prompt(eng, name, i, p))
+    finally:
+        eng.shutdown()
+        ref, dst = os.path.join(outdir, "ref.err"), os.path.join(outdir, f"{name}.err")
+        try:
+            os.replace(ref, dst)
+        except OSError:
+            pass
+    return steps
+
+
+def fmt(x):
+    if x is None:
+        return "none"
+    return f"{x:.1f}" if isinstance(x, float) else str(x)
+
+
+def common_prefix(a, b, limit):
+    """How many tokens the two runs share from the start, capped at limit; only information."""
+    k = min(len(a), len(b), limit)
+    eq = 0
+    while eq < k and a[eq] == b[eq]:
+        eq += 1
+    return eq
+
+
+def run_conversation(steps):
+    outdir = os.environ.get("GPU_CHECK_DIR") or os.path.join(REPO, "scratch/e5/talk")
+    os.makedirs(outdir, exist_ok=True)
+    flags = common_flags(model_path())
+    for key in ("E5_MODE", "DSH_TOKENIZER_DIR"):     # Basalt runs first, in the ambient environment.
+        os.environ.pop(key, None)
+    try:
+        basalt = run_engine("basalt", os.path.join(BIN, "basalt"), flags, {}, steps, outdir)
+        wait_card_free(60)
+        rust = run_engine("rust", os.path.join(BIN, "basalt-e5"), flags,
+                          {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR}, steps, outdir)
+    except Fail as e:
+        print(f"e5_talk: {e.reason}", file=sys.stderr)
+        return 1
+    with open(os.path.join(outdir, "talk.jsonl"), "w") as w:
+        for name, run in (("basalt", basalt), ("rust", rust)):
+            for s in run:
+                w.write(json.dumps({"engine": name, **s}) + "\n")
+    ok = True
+    for b, r in zip(basalt, rust):
+        eq = common_prefix(b["tokens"], r["tokens"], MAX_NEW)
+        print(f"step {b['step']}: n {b['n']}  resumed {b['resumed']}/{r['resumed']}  "
+              f"read_ms {fmt(b['read_ms'])}/{fmt(r['read_ms'])}  tok_s {fmt(b['tok_s'])}/{fmt(r['tok_s'])}  "
+              f"equal {eq}")
+        if b["n"] != r["n"] or b["resumed"] != r["resumed"]:
+            ok = False
+    if not all(r["bdone"] for r in rust):
+        ok = False
+    print("TALK OK" if ok else "TALK DIFFERS")
+    return 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="e5_talk.py",
+                                 description="One real conversation through Basalt and basalt-e5.")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="parse the recording only and print the steps with their token counts and sizes")
+    args = ap.parse_args(argv)
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+    try:
+        steps = load_prompts()
+    except Fail as e:
+        print(f"e5_talk: {e.reason}", file=sys.stderr)
+        return 1
+    if args.dry_run:
+        for i, s in enumerate(steps, 1):
+            print(f"step {i}: handle {s['handle']}  n={s['n']}  body={len(s['body'])} bytes")
+        return 0
+    return run_conversation(steps)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
