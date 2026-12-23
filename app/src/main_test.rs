@@ -76,7 +76,9 @@ fn idle_worked_label_shows_seconds_under_a_minute() {
 fn elapsed_label_needs_a_start() {
     assert_eq!(elapsed_label(None), None);
     let started = Instant::now();
-    assert_eq!(elapsed_label(Some(started)).as_deref(), Some("0m"));
+    // Dock cells task STEP 2: a running turn under one minute counts in
+    // seconds, so a turn that just started shows "0s", never "0m".
+    assert_eq!(elapsed_label(Some(started)).as_deref(), Some("0s"));
 }
 
 #[test]
@@ -367,6 +369,41 @@ fn the_unknown_command_guard() {
     assert!(!is_unknown_command("hello world"));
     assert!(!is_unknown_command("/compact keep this"));
     assert!(!is_unknown_command("a /xyz"));
+}
+
+/// The local commands the popup offers: `/new`, `/stop`, `/folder` and `/help`
+/// stand alone; `/effort` carries a level (an unrecognised level is still an
+/// Effort so the command can report its usage). A command glued to other text
+/// is an ordinary message; a single unknown word is an unknown command.
+#[test]
+fn the_local_commands_are_recognised() {
+    assert_eq!(classify_send("/new"), SendKind::New);
+    assert_eq!(classify_send("/stop"), SendKind::Stop);
+    assert_eq!(classify_send("/folder"), SendKind::Folder);
+    assert_eq!(classify_send("/help"), SendKind::Help);
+    assert_eq!(classify_send("/effort"), SendKind::Effort(String::new()));
+    assert_eq!(
+        classify_send("/effort low"),
+        SendKind::Effort("low".to_string())
+    );
+    assert_eq!(
+        classify_send("/effort high"),
+        SendKind::Effort("high".to_string())
+    );
+    assert_eq!(
+        classify_send("/effort xhigh"),
+        SendKind::Effort("xhigh".to_string())
+    );
+    assert_eq!(
+        classify_send("/effort bogus"),
+        SendKind::Effort("bogus".to_string())
+    );
+    // A command glued to other text is an ordinary message.
+    assert_eq!(classify_send("/new now"), SendKind::Message);
+    assert_eq!(classify_send("/stop it"), SendKind::Message);
+    // A single unknown word is an unknown command, as before.
+    assert_eq!(classify_send("/newsession"), SendKind::UnknownCommand);
+    assert_eq!(classify_send("/effortlow"), SendKind::UnknownCommand);
 }
 
 /// The token counts in the compact line carry thousands separators.

@@ -238,6 +238,10 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     cv: Condvar,
+    /// STEP 3 (`@` file mentions): the per-cwd workspace file index cache.
+    /// Shared by every `files/list` thread; behind its own mutex so a walk or
+    /// a git listing never holds the session state.
+    file_indexes: Arc<FileIndexCache>,
 }
 
 impl Shared {
@@ -256,6 +260,7 @@ impl Shared {
                 stdin_closed: false,
             }),
             cv: Condvar::new(),
+            file_indexes: Arc::new(FileIndexCache::new()),
         }
     }
 }
@@ -727,6 +732,10 @@ fn handle_request(
         "session/compact" => handle_compact(id, params, output, shared, prompt_tx),
         "session/list" => handle_list(id, params, output, sessions_root),
         "session/events" => handle_events(id, params, output, sessions_root),
+        // The `@` file mentions (STEP 3): the workspace file index. Answered
+        // on its own thread so the reader never blocks on the walk or the
+        // git listing.
+        "files/list" => handle_files_list(id, params, output, shared),
         // Everything else: dsh's unsupported-method code, never a silent
         // success. `shutdown` is among them: dsh-rs serve exits on stdin
         // close instead.
@@ -1543,6 +1552,473 @@ fn handle_list(
         id,
         json!({"items": items, "taskMinutes": list.task_minutes}),
     ));
+}
+
+// ---- STEP 3: the `@` file mentions — the `files/list` workspace index ----
+//
+// dsh's file-reference search, ported: a workspace is indexed once (a git
+// listing in a repo, a walk otherwise), the index is cached per cwd and
+// rebuilt in the background past a 10-second age while the old one keeps
+// answering, and a query ranks the candidates exactly as dsh's
+// `file-reference-local` does. The whole answer runs on its own thread, so
+// the reader never blocks on a walk and approval answers keep arriving.
+
+/// A workspace index stops here: a workspace with more entries is truncated
+/// at build time, so the index never grows without bound.
+const FILE_INDEX_MAX_ENTRIES: usize = 50_000;
+/// The results one `files/list` query returns (dsh's `maxResults`).
+const FILE_LIST_MAX_RESULTS: usize = 20;
+/// An index older than this is rebuilt in the background; the old one keeps
+/// answering until the replacement lands.
+const FILE_INDEX_FRESH: Duration = Duration::from_secs(10);
+/// The directories dsh's file search skips, and the walk skips too: build
+/// artifacts, dependency caches and virtual environments.
+const FILE_SEARCH_EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    "coverage",
+    "target",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".gradle",
+];
+
+/// One workspace-index candidate: a path relative to the cwd (no trailing
+/// slash) and whether it is a directory.
+#[derive(Clone)]
+struct FileEntry {
+    path: String,
+    is_dir: bool,
+}
+
+/// A cached workspace index. `entries` sits behind an `Arc` so query threads
+/// read it without holding the cache lock; `built_at` drives the freshness
+/// rule and `rebuilding` keeps one background rebuild per cwd at most.
+struct CachedIndex {
+    entries: Arc<Vec<FileEntry>>,
+    built_at: Instant,
+    rebuilding: bool,
+}
+
+/// The per-cwd file index cache every `files/list` thread shares.
+struct FileIndexCache {
+    inner: Mutex<HashMap<PathBuf, CachedIndex>>,
+}
+
+impl FileIndexCache {
+    fn new() -> Self {
+        FileIndexCache {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+/// `files/list { cwd, query }`: answers with at most
+/// [`FILE_LIST_MAX_RESULTS`] candidates ranked by `query`. The answer is
+/// computed on its own thread — index build and ranking alike — so the reader
+/// never blocks. No `initialize` needed: it only reads the workspace.
+fn handle_files_list(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    shared: &Arc<Shared>,
+) {
+    let (cwd, query) = match parse_files_list_params(params) {
+        Ok(value) => value,
+        Err(message) => {
+            output.send(&error_frame(id, INTERNAL_ERROR, message));
+            return;
+        }
+    };
+    let output = Arc::clone(output);
+    let cache = Arc::clone(&shared.file_indexes);
+    thread::spawn(move || {
+        let candidates = list_files(&cache, Path::new(&cwd), &query);
+        let items: Vec<Value> = candidates
+            .iter()
+            .map(|entry| {
+                json!({
+                    "path": entry.path,
+                    "kind": if entry.is_dir { "directory" } else { "file" },
+                })
+            })
+            .collect();
+        output.send(&response_frame(id, json!({ "candidates": items })));
+    });
+}
+
+/// The `files/list` params: `cwd` and `query` are both required strings and
+/// no other key is allowed.
+fn parse_files_list_params(params: Option<Value>) -> Result<(String, String), String> {
+    let Some(object) = params.as_ref().and_then(Value::as_object) else {
+        return Err("files/list: params must be an object".to_string());
+    };
+    if let Some(key) = object.keys().find(|key| key.as_str() != "cwd" && key.as_str() != "query") {
+        return Err(format!(
+            "files/list: unknown parameter {key:?}; expected cwd and query"
+        ));
+    }
+    let cwd = match object.get("cwd") {
+        Some(Value::String(value)) => value.clone(),
+        _ => return Err("files/list: cwd must be a string".to_string()),
+    };
+    let query = match object.get("query") {
+        Some(Value::String(value)) => value.clone(),
+        _ => return Err("files/list: query must be a string".to_string()),
+    };
+    if cwd.is_empty() {
+        return Err("files/list: cwd must not be empty".to_string());
+    }
+    Ok((cwd, query))
+}
+
+/// One `files/list` query. dsh's rule: backslashes become slashes, and an
+/// empty query or one carrying a slash is directory-scoped (the part before
+/// the last slash is the directory, the rest the fragment); anything else is
+/// a global search over the whole index.
+fn list_files(cache: &Arc<FileIndexCache>, cwd: &Path, query: &str) -> Vec<FileEntry> {
+    let normalized = query.replace('\\', "/");
+    if normalized.is_empty() || normalized.contains('/') {
+        let split = normalized.rfind('/');
+        let (directory, fragment) = match split {
+            None => ("", normalized.as_str()),
+            Some(index) => (&normalized[..index + 1], &normalized[index + 1..]),
+        };
+        list_directory(cache, cwd, directory, fragment)
+    } else {
+        global_search(cache, cwd, &normalized)
+    }
+}
+
+/// The directory-scoped answer: the direct children of `directory` whose
+/// names match `fragment`, ranked by it.
+fn list_directory(
+    cache: &Arc<FileIndexCache>,
+    cwd: &Path,
+    directory: &str,
+    fragment: &str,
+) -> Vec<FileEntry> {
+    // A directory whose path crosses an excluded directory lists nothing.
+    if directory
+        .split('/')
+        .any(|segment| FILE_SEARCH_EXCLUDED_DIRS.contains(&segment))
+    {
+        return Vec::new();
+    }
+    let entries = index_for(cache, cwd);
+    let mut candidates: Vec<FileEntry> = Vec::new();
+    for entry in entries.iter() {
+        // Direct children only: the path starts with `directory` and the
+        // remainder carries no further slash.
+        let Some(rest) = entry.path.strip_prefix(directory) else {
+            continue;
+        };
+        if rest.is_empty() || rest.contains('/') {
+            continue;
+        }
+        // Dotfiles stay hidden unless the fragment asks for them.
+        if rest.starts_with('.') && !fragment.starts_with('.') {
+            continue;
+        }
+        if entry.is_dir && FILE_SEARCH_EXCLUDED_DIRS.contains(&rest) {
+            continue;
+        }
+        candidates.push(entry.clone());
+    }
+    rank_candidates(&candidates, fragment)
+}
+
+/// The global answer: every indexed entry visible to the query, ranked.
+fn global_search(cache: &Arc<FileIndexCache>, cwd: &Path, query: &str) -> Vec<FileEntry> {
+    let entries = index_for(cache, cwd);
+    let candidates: Vec<FileEntry> = entries
+        .iter()
+        .filter(|entry| visible_for_global_query(&entry.path, query))
+        .cloned()
+        .collect();
+    rank_candidates(&candidates, query)
+}
+
+/// dsh's `visibleForGlobalQuery`: a query that opens with a dot or a `/.`
+/// sees dotfiles; otherwise any path with a dot segment stays hidden.
+fn visible_for_global_query(path: &str, query: &str) -> bool {
+    if query.starts_with('.') || query.contains("/.") {
+        return true;
+    }
+    !path.split('/').any(|segment| segment.starts_with('.'))
+}
+
+/// The index for `cwd`, building it on this thread the first time and
+/// scheduling a background rebuild once it is past [`FILE_INDEX_FRESH`]. The
+/// old entries keep answering while a rebuild runs.
+fn index_for(cache: &Arc<FileIndexCache>, cwd: &Path) -> Arc<Vec<FileEntry>> {
+    let (entries, start_rebuild) = {
+        let mut map = cache.inner.lock().unwrap_or_else(|p| p.into_inner());
+        match map.get_mut(cwd) {
+            Some(index) => {
+                let stale = index.built_at.elapsed() > FILE_INDEX_FRESH;
+                let mut start = false;
+                if stale && !index.rebuilding {
+                    index.rebuilding = true;
+                    start = true;
+                }
+                (Some(Arc::clone(&index.entries)), start)
+            }
+            None => (None, false),
+        }
+    };
+    if start_rebuild {
+        let cwd = cwd.to_path_buf();
+        let cache = Arc::clone(cache);
+        thread::spawn(move || {
+            let built = Arc::new(build_index(&cwd));
+            let mut map = cache.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(index) = map.get_mut(&cwd) {
+                index.entries = built;
+                index.built_at = Instant::now();
+                index.rebuilding = false;
+            }
+        });
+    }
+    match entries {
+        Some(entries) => entries,
+        None => {
+            // The first query for this cwd builds on this thread — the
+            // reader is already unblocked; this is the query's own thread.
+            let built = Arc::new(build_index(cwd));
+            let mut map = cache.inner.lock().unwrap_or_else(|p| p.into_inner());
+            map.entry(cwd.to_path_buf()).or_insert_with(|| CachedIndex {
+                entries: Arc::clone(&built),
+                built_at: Instant::now(),
+                rebuilding: false,
+            });
+            Arc::clone(&map.get(cwd).expect("the index was just inserted").entries)
+        }
+    }
+}
+
+/// Builds one workspace index: a git repo's candidates come from
+/// `git ls-files -co --exclude-standard`; anything else gets a walk that
+/// skips dsh's excluded directories and never follows a link.
+fn build_index(cwd: &Path) -> Vec<FileEntry> {
+    match git_ls_files(cwd) {
+        Some(files) => entries_from_git_files(&files),
+        None => walk_index(cwd),
+    }
+}
+
+/// `true` with the listed files when `cwd` is inside a git work tree, else
+/// `None`. Uses `-z` so a non-ASCII or unusual path is never quoted.
+fn git_ls_files(cwd: &Path) -> Option<Vec<String>> {
+    let inside = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        return None;
+    }
+    let listing = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["ls-files", "-co", "--exclude-standard", "-z"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !listing.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&listing.stdout);
+    Some(
+        text.split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// The files from `git ls-files`, plus every parent directory of each file
+/// as a directory candidate, deduplicated and capped.
+fn entries_from_git_files(files: &[String]) -> Vec<FileEntry> {
+    let mut entries: Vec<FileEntry> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for file in files {
+        if entries.len() >= FILE_INDEX_MAX_ENTRIES {
+            break;
+        }
+        if seen.insert(file.clone()) {
+            entries.push(FileEntry {
+                path: file.clone(),
+                is_dir: false,
+            });
+        }
+        let Some(parent) = Path::new(file).parent() else {
+            continue;
+        };
+        let mut ancestor = PathBuf::new();
+        for component in parent.components() {
+            ancestor.push(component);
+            let key = ancestor.to_string_lossy().to_string();
+            if seen.insert(key.clone()) {
+                entries.push(FileEntry { path: key, is_dir: true });
+            }
+            if entries.len() >= FILE_INDEX_MAX_ENTRIES {
+                return entries;
+            }
+        }
+    }
+    entries
+}
+
+/// The walk for a non-git workspace: files and directories, skipping dsh's
+/// excluded directories. A symlink is never followed and never listed, so a
+/// link out of the cwd can never enter the index.
+fn walk_index(cwd: &Path) -> Vec<FileEntry> {
+    let mut entries: Vec<FileEntry> = Vec::new();
+    let mut queue: Vec<String> = vec![String::new()];
+    while let Some(rel_dir) = queue.pop() {
+        let absolute = if rel_dir.is_empty() {
+            cwd.to_path_buf()
+        } else {
+            cwd.join(&rel_dir)
+        };
+        let Ok(read) = std::fs::read_dir(&absolute) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if FILE_SEARCH_EXCLUDED_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                entries.push(FileEntry {
+                    path: rel.clone(),
+                    is_dir: true,
+                });
+                if entries.len() >= FILE_INDEX_MAX_ENTRIES {
+                    return entries;
+                }
+                queue.push(rel);
+            } else {
+                entries.push(FileEntry { path: rel, is_dir: false });
+                if entries.len() >= FILE_INDEX_MAX_ENTRIES {
+                    return entries;
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// dsh's `rankCandidates`: score every candidate, drop the unscored ones,
+/// then sort by score (high first), directory before file, shorter path first
+/// (only when there is a query), and finally alphabetically. Takes the top
+/// [`FILE_LIST_MAX_RESULTS`].
+fn rank_candidates(entries: &[FileEntry], query: &str) -> Vec<FileEntry> {
+    let needle = query.to_lowercase();
+    let mut scored: Vec<(i64, FileEntry)> = Vec::new();
+    for entry in entries {
+        if let Some(score) = score_candidate(entry, &needle) {
+            scored.push((score, entry.clone()));
+        }
+    }
+    scored.sort_by(|left, right| {
+        let (score_left, entry_left) = left;
+        let (score_right, entry_right) = right;
+        score_right
+            .cmp(score_left)
+            .then_with(|| directory_rank(entry_left).cmp(&directory_rank(entry_right)))
+            .then_with(|| {
+                if query.is_empty() {
+                    std::cmp::Ordering::Equal
+                } else {
+                    entry_left.path.len().cmp(&entry_right.path.len())
+                }
+            })
+            .then_with(|| entry_left.path.cmp(&entry_right.path))
+    });
+    scored
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .take(FILE_LIST_MAX_RESULTS)
+        .collect()
+}
+
+/// dsh's `kindRank`: a directory sorts before a file.
+fn directory_rank(entry: &FileEntry) -> u8 {
+    if entry.is_dir {
+        0
+    } else {
+        1
+    }
+}
+
+/// dsh's `scoreCandidate`, with the query already lowercased: exact name,
+/// then name prefix, then name contains, then path contains, then the query
+/// as a subsequence of the path; a directory earns a 25-point bonus.
+fn score_candidate(entry: &FileEntry, needle: &str) -> Option<i64> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let path = entry.path.to_lowercase();
+    let name = &path[path.rfind('/').map(|index| index + 1).unwrap_or(0)..];
+    let bonus: i64 = if entry.is_dir { 25 } else { 0 };
+    if name == needle {
+        return Some(1000 + bonus);
+    }
+    if name.starts_with(needle) {
+        return Some(900 + bonus);
+    }
+    if name.contains(needle) {
+        return Some(700 + bonus);
+    }
+    if path.contains(needle) {
+        return Some(500 + bonus);
+    }
+    subsequence_score(&path, needle).map(|score| 300 + score + bonus)
+}
+
+/// dsh's `subsequenceScore`: the query's characters in order inside the
+/// target; the score is `max(0, 100 - gap)`, the gap being the characters
+/// skipped between matched ones. `None` when a character is missing.
+fn subsequence_score(target: &str, query: &str) -> Option<i64> {
+    let target_chars: Vec<char> = target.chars().collect();
+    let mut target_index = 0usize;
+    let mut gap = 0i64;
+    for character in query.chars() {
+        let found = target_chars[target_index..]
+            .iter()
+            .position(|candidate| *candidate == character)
+            .map(|offset| target_index + offset)?;
+        gap += found as i64 - target_index as i64;
+        target_index = found + 1;
+    }
+    Some((100 - gap).max(0))
 }
 
 /// Piece 10 step 4a: `session/events`, a dsh-rs extension dsh does not have.

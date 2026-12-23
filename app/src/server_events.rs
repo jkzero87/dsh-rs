@@ -2,6 +2,51 @@ use super::*;
 
 impl ChatView {
 
+    /// The answer to a `files/list` for the `@` popup. A late answer for an
+    /// older query — the popup has moved on, closed, or switched to the command
+    /// list — is dropped; otherwise the candidates become rows: the file name in
+    /// ink, the folder muted, the matched letters marked for cyan.
+    pub(crate) fn on_file_list_response(
+        &mut self,
+        query: String,
+        result: Option<Value>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // Drop a stale answer: the popup no longer shows this query.
+        if self.popup.kind != Some(popup::PopupKind::Files) || self.popup.query != query {
+            return;
+        }
+        // An error or a missing result leaves the current rows in place — the
+        // old index keeps answering until a newer query supersedes it.
+        let Some(result) = result.filter(|_| error.is_none()) else {
+            return;
+        };
+        let Some(candidates) = result.get("candidates").and_then(Value::as_array) else {
+            return;
+        };
+        let items = candidates
+            .iter()
+            .filter_map(|c| {
+                let path = c.get("path").and_then(Value::as_str)?;
+                let is_dir = c.get("kind").and_then(Value::as_str) == Some("directory");
+                let label = crate::mentions::file_name_of(path);
+                Some(popup::PopupItem {
+                    detail: crate::mentions::folder_of(path, is_dir),
+                    candidate: Some(crate::mentions::FileCandidate {
+                        path: path.to_string(),
+                        is_dir,
+                    }),
+                    matched: crate::mentions::matched_ranges(&label, &query),
+                    label,
+                    command: None,
+                })
+            })
+            .collect();
+        self.popup.set_items(items);
+        cx.notify();
+    }
+
     /// The answer to `session/compact`: one muted line in the transcript and
     /// the context figure follows the compacted size.
     pub(crate) fn on_compact_response(
@@ -105,6 +150,9 @@ impl ChatView {
                         PendingRequest::Revoke => {}
                         PendingRequest::Compact { session } => {
                             self.on_compact_response(&session, result, error, cx)
+                        }
+                        PendingRequest::FileList { query } => {
+                            self.on_file_list_response(query, result, error, cx)
                         }
                     }
                 }

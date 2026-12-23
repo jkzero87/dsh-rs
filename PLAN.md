@@ -88,7 +88,7 @@ All done, each with its commit:
 
 ## Order of work
 
-1. Files with @ and commands with /
+1. [x] Files with @ and commands with /
 2. Search, rename, archive and export sessions
 3. Model and permission choice
 4. Images and attachments

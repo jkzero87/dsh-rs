@@ -168,12 +168,9 @@ impl ChatView {
                                 .rounded_bl(px(8.))
                                 .bg(theme::nn_magenta()),
                         )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme::nn_ink())
-                                .child(item.text.clone()),
-                        ),
+                        // "@" file mentions are drawn in cyan inside the sent
+                        // message (the prompt still receives the plain text).
+                        .child(user_message_text(&item.text)),
                 ),
             // Reasoning row: left-aligned with the same left edge, size and
             // muted colour as the tool rows (Juan 2026-12-18); a plain div,
@@ -948,4 +945,57 @@ pub(crate) fn diff_block(file: &state::FileChange) -> impl IntoElement {
                 .child(line.to_string())
                 .into_any_element()
         }))
+}
+
+/// The user bubble's text with every `@` mention painted cyan. With no mention
+/// it is one ink run, laid out exactly as before mentions existed.
+fn user_message_text(text: &str) -> AnyElement {
+    let ranges = crate::mentions::mention_ranges(text);
+    if ranges.is_empty() {
+        return div()
+            .text_sm()
+            .text_color(theme::nn_ink())
+            .child(text.to_string())
+            .into_any_element();
+    }
+    let mut spans: Vec<AnyElement> = Vec::new();
+    let mut last = 0usize;
+    for range in &ranges {
+        if let Some(plain) = text.get(last..range.start) {
+            if !plain.is_empty() {
+                spans.push(mention_span(plain, false));
+            }
+        }
+        if let Some(mention) = text.get(range.clone()) {
+            spans.push(mention_span(mention, true));
+        }
+        last = range.end;
+    }
+    if let Some(plain) = text.get(last..) {
+        if !plain.is_empty() {
+            spans.push(mention_span(plain, false));
+        }
+    }
+    div()
+        .text_sm()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .children(spans)
+        .into_any_element()
+}
+
+/// One span of the user bubble's text: a mention in cyan, everything else in
+/// ink. Segments keep their surrounding whitespace so the words do not run
+/// together (the transcript's tool rows space themselves the same way).
+fn mention_span(text: &str, cyan: bool) -> AnyElement {
+    let color = if cyan {
+        theme::nn_cyan()
+    } else {
+        theme::nn_ink()
+    };
+    div()
+        .text_color(color)
+        .child(text.to_string())
+        .into_any_element()
 }

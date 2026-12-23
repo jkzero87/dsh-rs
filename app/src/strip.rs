@@ -67,14 +67,50 @@ fn probe_hook(
     }
 }
 
+/// Dock cells task STEP 2: the label and the value of a cell's first row sit
+/// on one baseline. GPUI's flex layout never reports a text baseline to
+/// taffy (its measure returns a size only), so `items_baseline()` degenerates
+/// to start alignment; the baselines are met by hand instead. Both texts draw
+/// at the shared line height [`theme::DOCK_CELL_ROW1_L`]: the value (the
+/// larger text) sits at the row's top and the label is pushed down by the
+/// difference of the two fonts' baseline offsets at that line height. Returns
+/// `(label drop, row height)` — the row height fits the lower of the two line
+/// boxes, the same in every cell because the fonts and sizes are fixed.
+fn row1_baseline(window: &Window) -> (Pixels, Pixels) {
+    let ts = window.text_system();
+    let mut label_font = font(theme::MONO);
+    label_font.weight = FontWeight::NORMAL;
+    let mut value_font = font(theme::DOSSIS_FAMILY);
+    value_font.weight = FontWeight::MEDIUM;
+    let baseline_label =
+        f32::from(ts.baseline_offset(
+            ts.resolve_font(&label_font),
+            theme::DOCK_LABEL_SIZE,
+            theme::DOCK_CELL_ROW1_L,
+        ));
+    let baseline_value = f32::from(ts.baseline_offset(
+        ts.resolve_font(&value_font),
+        theme::DOCK_VALUE_SIZE,
+        theme::DOCK_CELL_ROW1_L,
+    ));
+    let drop = (baseline_value - baseline_label).max(0.0);
+    let row_h = f32::from(theme::DOCK_CELL_ROW1_H)
+        .max(drop + f32::from(theme::DOCK_CELL_ROW1_L))
+        .ceil();
+    (px(drop), px(row_h))
+}
+
 /// Status strip task STEP 3, window dock task STEP 3, dock-polish task
-/// STEP 1: one cell of the dock — the small HUD label in the cell's colour
-/// (13 px), the main value (24 px, `nn_ink` unless the caller passes amber),
-/// the bar in its fixed-height row (16 px; the thin bars centred in it) and
-/// the detail line (15 px `#A8C6CC`, 7:1 or better on the tint). The cell
-/// keeps 18 px of padding inside; the four cells fill the dock edge to edge
-/// and down to the window's bottom edge. Every cell draws the same rows at
-/// the same sizes, so the four cells' rows sit at the same height.
+/// STEP 1, dock cells task STEP 2: one cell of the dock — three rows at fixed
+/// heights, the same in the four cells. Row 1: the small HUD label in the
+/// cell's colour (13 px) at the left edge and the main value (24 px, `nn_ink`
+/// unless the caller passes amber) ending at the right padding, on one
+/// baseline. Row 2: the bar in its fixed-height row (16 px; the thin bars
+/// centred in it). Row 3: the detail in two parts, one at the left edge and
+/// one at the right (15 px `#A8C6CC`). The cell keeps 18 px of padding inside;
+/// the four cells fill the dock edge to edge and down to the window's bottom
+/// edge. Every row is a fixed height, so the four cells keep the same height
+/// whatever they show.
 #[allow(clippy::too_many_arguments)]
 fn strip_cell(
     cell: &str,
@@ -82,11 +118,14 @@ fn strip_cell(
     value: String,
     value_color: Hsla,
     bar: StripBar,
-    detail: String,
+    detail_left: String,
+    detail_right: String,
     tint: Hsla,
     label_color: Hsla,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    window: &Window,
 ) -> Div {
+    let (label_drop, row1_h) = row1_baseline(window);
     div()
         .on_prepaint(probe_hook(probe, format!("cell-{cell}")))
         .flex_1()
@@ -101,32 +140,83 @@ fn strip_cell(
         ))
         .px(theme::DOCK_CELL_PADDING)
         .py(theme::DOCK_CELL_PADDING)
+        // Row 1: the label at the left edge, the value ending at the right
+        // padding, on one baseline (the label pushed down by `label_drop`).
+        // The label shrinks first (ellipsis); the value keeps its width.
         .child(
             div()
-                .on_prepaint(probe_hook(probe, format!("cell-{cell}-label")))
-                .child(theme::hud_label_in(label, label_color)),
-        )
-        .child(
-            div()
-                .on_prepaint(probe_hook(probe, format!("cell-{cell}-value")))
-                .text_size(theme::DOCK_VALUE_SIZE)
-                .text_color(value_color)
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(value),
+                .on_prepaint(probe_hook(probe, format!("cell-{cell}-row1")))
+                .flex()
+                .flex_row()
+                .w_full()
+                .h(row1_h)
+                .items_start()
+                .justify_between()
+                .child(
+                    div()
+                        .on_prepaint(probe_hook(probe, format!("cell-{cell}-label")))
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .mt(label_drop)
+                        .font_family(theme::MONO)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(theme::DOCK_LABEL_SIZE)
+                        .line_height(theme::DOCK_CELL_ROW1_L)
+                        .text_color(label_color)
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .on_prepaint(probe_hook(probe, format!("cell-{cell}-value")))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_VALUE_SIZE)
+                        .line_height(theme::DOCK_CELL_ROW1_L)
+                        .text_color(value_color)
+                        .child(value),
+                ),
         )
         .child(strip_bar_row(&bar, cell, probe))
+        // Row 3: the detail in two parts — one at the left edge, one at the
+        // right. The left part shrinks first (ellipsis); the right keeps its
+        // width. A fixed height keeps the four cells equal.
         .child(
-            // Dock-polish task STEP 1: the detail line wraps instead of
-            // clipping — no text is ever cut, at any dock width. The rows
-            // above it keep their fixed heights, so the four cells' rows
-            // sit at the same height whatever the detail.
             div()
                 .on_prepaint(probe_hook(probe, format!("cell-{cell}-detail")))
-                .text_size(theme::DOCK_DETAIL_SIZE)
-                .text_color(theme::dock_cell_muted())
-                .child(detail),
+                .flex()
+                .flex_row()
+                .w_full()
+                .h(theme::DOCK_CELL_ROW3_H)
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .on_prepaint(probe_hook(probe, format!("cell-{cell}-detail-left")))
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child(detail_left),
+                )
+                .child(
+                    div()
+                        .on_prepaint(probe_hook(probe, format!("cell-{cell}-detail-right")))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child(detail_right),
+                ),
         )
 }
 
@@ -392,6 +482,7 @@ impl ChatView {
     /// where they measured the footer.
     pub(crate) fn status_strip(
         &mut self,
+        window: &Window,
         empty_session: bool,
         tokens: &SemanticThemeTokens,
         probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
@@ -553,17 +644,23 @@ impl ChatView {
         } else {
             theme::nn_ink()
         };
-        let time_muted = if running {
-            let step_part = state::time_running_muted(step, jobs);
-            match &eta {
-                Some(eta) => format!("{eta} · {step_part}"),
-                None => step_part,
-            }
+        // TIME, dock cells task STEP 2: the detail in two parts. Running —
+        // the step count (and the background jobs) at the left edge, the
+        // estimate at the right ("step 142" | "15–35m left"). Idle — the
+        // left part empty, the finish clock at the right ("finished 14:24").
+        let (time_detail_left, time_detail_right) = if running {
+            (
+                state::time_running_muted(step, jobs),
+                eta.clone().unwrap_or_default(),
+            )
         } else {
-            match &finished {
-                Some(finished) => format!("finished {finished}"),
-                None => "—".to_string(),
-            }
+            (
+                String::new(),
+                match &finished {
+                    Some(finished) => format!("finished {finished}"),
+                    None => "—".to_string(),
+                },
+            )
         };
 
         // CONTEXT: the context window's use, "69%" over the bar and
@@ -578,34 +675,33 @@ impl ChatView {
             Some(percent) => format!("{percent}%"),
             None => "—".to_string(),
         };
-        let context_muted = format!(
-            "{} of {}",
-            match context_tokens {
-                Some(tokens) => state::short_number(tokens),
-                None => "—".to_string(),
-            },
-            state::short_number(CONTEXT_WINDOW),
-        );
+        // CONTEXT, dock cells task STEP 2: the detail in two parts — the
+        // empty left part and the context use at the right edge ("8K / 131K").
+        let (context_detail_left, context_detail_right) =
+            state::context_detail(context_tokens, CONTEXT_WINDOW);
         let context_color = if context_amber {
             theme::nn_amber()
         } else {
             theme::nn_ink()
         };
 
-        // SESSION TOKENS: read + written, with the split under it. The
+        // SESSION TOKENS, dock cells task STEP 2: the detail in two parts —
+        // what was read at the left edge, what was written at the right. The
         // cached total lives only in the tooltip.
         let tokens_value =
             state::short_number(tokens_read.saturating_add(tokens_written));
-        let tokens_muted_line = state::tokens_muted(tokens_read, tokens_written);
+        let (tokens_detail_left, tokens_detail_right) =
+            state::tokens_muted(tokens_read, tokens_written);
         let tooltip_text = state::tokens_tooltip(tokens_cached);
 
-        // SPEED: the last step's rate, the session average and the cache
-        // share under it.
+        // SPEED, dock cells task STEP 2: the detail in two parts — the cache
+        // share at the left edge, the session average at the right.
         let speed_value = match tok_per_s {
             Some(rate) => format!("{rate} tok/s"),
             None => "—".to_string(),
         };
-        let speed_muted_line = state::speed_muted(avg_tok_per_s, cache_percent);
+        let (speed_detail_left, speed_detail_right) =
+            state::speed_muted(avg_tok_per_s, cache_percent);
 
         // The whole line, for the text probe: the four main values joined,
         // as the footer joined its parts.
@@ -620,12 +716,13 @@ impl ChatView {
             .join(" · "),
         );
 
-        // Window dock task STEP 3, dock-polish task STEP 1: the four cells —
-        // TIME, CONTEXT, TOKENS, SPEED — each with its tint, its HUD label in
-        // the cell's colour and its own bar: TIME a progress bar, CONTEXT a
-        // cyan → magenta gradient (amber from 80 %), TOKENS the read/written
-        // shares, SPEED a column chart of the session's last 30 step rates,
-        // filled from the right. The cells fill the dock edge to edge.
+        // Window dock task STEP 3, dock-polish task STEP 1, dock cells task
+        // STEP 2: the four cells — TIME, CONTEXT, TOKENS, SPEED — each with
+        // its tint, its HUD label in the cell's colour and its own bar: TIME
+        // a progress bar, CONTEXT a cyan → magenta gradient (amber from 80 %),
+        // TOKENS the read/written shares, SPEED a column chart of the
+        // session's last 30 step rates, filled from the right. The cells fill
+        // the dock edge to edge.
         let time_cell = strip_cell(
             "time",
             "TIME",
@@ -636,10 +733,12 @@ impl ChatView {
                 theme::dock_cell_time_color(),
                 None,
             ),
-            time_muted,
+            time_detail_left,
+            time_detail_right,
             theme::dock_cell_time_tint(),
             theme::dock_cell_time_color(),
             &probe,
+            window,
         );
         let context_cell = strip_cell(
             "context",
@@ -662,10 +761,12 @@ impl ChatView {
                     ))
                 },
             ),
-            context_muted,
+            context_detail_left,
+            context_detail_right,
             theme::dock_cell_context_tint(),
             theme::dock_cell_context_color(),
             &probe,
+            window,
         );
         // The TOKENS bar shows the share read (#FF7DB8) and written
         // (#B0205F) of the session's tokens; the cached total lives only in
@@ -681,10 +782,12 @@ impl ChatView {
                 theme::dock_cell_tokens_color(),
                 theme::dock_tokens_written(),
             ),
-            tokens_muted_line,
+            tokens_detail_left,
+            tokens_detail_right,
             theme::dock_cell_tokens_tint(),
             theme::dock_cell_tokens_color(),
             &probe,
+            window,
         )
         // The cached total goes only in the tooltip. The `id` wraps the
         // cell in a Stateful, which is where the fluent tooltip lives (the
@@ -700,10 +803,12 @@ impl ChatView {
             speed_value,
             theme::nn_ink(),
             StripBar::Columns(step_rates),
-            speed_muted_line,
+            speed_detail_left,
+            speed_detail_right,
             theme::dock_cell_speed_tint(),
             theme::dock_cell_speed_color(),
             &probe,
+            window,
         );
 
         let mut strip = div()

@@ -22,7 +22,10 @@ use gpui::*;
 use gpui_kit::assets::Assets;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
-use gpui_kit::component::input::{Escape as InputEscape, InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Escape as InputEscape, IndentInline, InputEvent, MoveDown, MoveUp,
+    Textarea, TextareaState,
+};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -41,6 +44,8 @@ mod theme;
 mod cli;
 mod clock;
 mod commands;
+mod mentions;
+mod popup;
 mod widths;
 mod sending;
 mod server_events;
@@ -315,6 +320,10 @@ enum PendingRequest {
     /// A `session/compact` (the `/compact` command): the response is one
     /// muted line in the transcript and updates the context figure.
     Compact { session: String },
+    /// A `files/list` for the `@` popup. `query` is the text the popup still
+    /// shows, so an answer for an older query is dropped instead of replacing
+    /// the newer rows.
+    FileList { query: String },
 }
 
 /// Dock-polish task STEP 2: at most this many list requests per turn when
@@ -368,6 +377,9 @@ struct ChatView {
     default_effort: String,
     scroller: Entity<MessageScrollerState>,
     textarea: Entity<TextareaState>,
+    /// The `@`/`/` popup floating above the composer's text box (mentions and
+    /// commands share it). `None` kind means closed.
+    popup: popup::PopupState,
     initialized: bool,
     init_id: i64,
     /// This view's window. The event pump asks the window for attention
@@ -470,6 +482,7 @@ impl ChatView {
             default_effort: DEFAULT_NEW_SESSION_EFFORT.to_string(),
             scroller,
             textarea: textarea.clone(),
+            popup: popup::PopupState::new(),
             initialized: false,
             init_id,
             window_handle: window.window_handle(),
@@ -495,8 +508,17 @@ impl ChatView {
             let textarea = textarea.clone();
             move |this: &mut ChatView, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { shift, .. } if !shift => {
-                    let text = textarea.read(cx).value().to_string();
-                    this.send(&text, window, cx);
+                    // Window task STEP 3/4: while the `@`/`/` popup is open,
+                    // Enter accepts the selected row — its text lands in the
+                    // box — instead of sending. With the popup closed, Enter
+                    // sends as before. (Shift+Enter never reaches here: the
+                    // guard above lets it insert a newline.)
+                    if this.popup.is_open() && !this.popup.items.is_empty() {
+                        this.accept_popup(window, cx);
+                    } else {
+                        let text = textarea.read(cx).value().to_string();
+                        this.send(&text, window, cx);
+                    }
                 }
                 InputEvent::Change => {
                     // The 2026-12-21 audit: editing the text clears the
@@ -504,6 +526,9 @@ impl ChatView {
                     if let Some(chat) = this.active_chat_mut() {
                         chat.repo_warning = None;
                     }
+                    // The `@`/`/` popup follows the caret: open it on a token,
+                    // close it otherwise.
+                    this.on_text_changed(window, cx);
                     cx.notify()
                 }
                 // Piece 10 step 6b: the composer card's edge turns cyan
@@ -686,6 +711,135 @@ impl ChatView {
         if let Some(chat) = self.active_chat_mut() {
             chat.effort = effort.to_string();
         }
+        cx.notify();
+    }
+
+    /// The folder `files/list` searches: the session on screen's cwd, falling
+    /// back to the window's.
+    fn files_cwd(&self) -> String {
+        self.active_chat()
+            .map(|chat| chat.state.cwd.clone())
+            .unwrap_or_else(|| self.cwd.clone())
+    }
+
+    /// The text box changed: work out which popup (if any) the caret sits in
+    /// and open it. A `@` token opens the file list — a query the engine has
+    /// not answered yet goes out as `files/list`; the same query keeps the rows
+    /// already on screen. A leading `/` with no space opens the command list,
+    /// filtered locally. Anything else closes the popup.
+    fn on_text_changed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.textarea.read(cx).value().to_string();
+        let cursor = self.textarea.read(cx).cursor();
+        match popup::detect_popup(&text, cursor) {
+            None => {
+                if self.popup.is_open() {
+                    self.popup.close();
+                }
+            }
+            Some(detect) if detect.kind == popup::PopupKind::Files => {
+                let same_query = self.popup.kind == Some(popup::PopupKind::Files)
+                    && self.popup.query == detect.query;
+                if same_query {
+                    // Keep the rows and any answer in flight; only the token
+                    // bounds may have moved.
+                    self.popup.detect = Some(detect);
+                } else {
+                    self.popup.open_files(detect.clone());
+                    self.request_file_list(&detect.query);
+                }
+            }
+            Some(detect) => {
+                self.popup.open_commands(detect.clone());
+                let items = popup::command_items(&detect.query);
+                self.popup.set_items(items);
+            }
+        }
+    }
+
+    /// Ask the engine for the `@` candidates. The answer is routed by its id
+    /// back to `on_file_list_response`, which drops it if the query has moved
+    /// on. Without a client (the layout test's window) there is nothing to ask.
+    fn request_file_list(&mut self, query: &str) {
+        let Some(client) = &self.client else {
+            return;
+        };
+        let params = json!({ "cwd": self.files_cwd(), "query": query });
+        let id = client.request("files/list", params);
+        self.popup.request_id = Some(id);
+        self.pending_requests
+            .insert(id, PendingRequest::FileList { query: query.to_string() });
+    }
+
+    /// Accept the selected row: a file mention goes into the text as plain
+    /// `@path` (a directory keeps the list open inside it — no trailing space —
+    /// a file closes it), a command inserts `/name ` for the user to send.
+    fn accept_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detect) = self.popup.detect.clone() else {
+            self.popup.close();
+            return;
+        };
+        match self.popup.kind {
+            Some(popup::PopupKind::Files) => {
+                let Some(candidate) = self.popup.selected_candidate().cloned() else {
+                    return;
+                };
+                let Some(mention) =
+                    crate::mentions::format_file_mention(&candidate, detect.quoted)
+                else {
+                    // A path with a quote or a control char cannot be a mention;
+                    // leave the popup as it is.
+                    return;
+                };
+                let insert = if candidate.is_dir {
+                    mention
+                } else {
+                    format!("{mention} ")
+                };
+                self.replace_token(&detect, &insert, window, cx);
+            }
+            Some(popup::PopupKind::Commands) => {
+                let Some(command) = self.popup.selected_command().map(str::to_string)
+                else {
+                    return;
+                };
+                self.replace_token(&detect, &format!("/{command} "), window, cx);
+            }
+            None => {}
+        }
+    }
+
+    /// Replace the token slice with `insert` and re-evaluate the popup. The
+    /// textarea's `replace` is silent — it emits no Change — so the popup is
+    /// refreshed by hand: a directory mention reopens the list inside it, a
+    /// file mention (now followed by a space) closes it.
+    fn replace_token(
+        &mut self,
+        detect: &popup::PopupDetect,
+        insert: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = detect.token_start.min(detect.token_end);
+        let end = detect.token_end.max(start);
+        self.textarea.update(cx, |s, cx| {
+            s.set_selected_range(start..end, cx);
+            s.replace(insert.to_string(), window, cx);
+        });
+        self.on_text_changed(window, cx);
+        cx.notify();
+    }
+
+    /// Close the popup (Escape, or a click elsewhere).
+    fn popup_close(&mut self, cx: &mut Context<Self>) {
+        if self.popup.is_open() {
+            self.popup.close();
+            cx.notify();
+        }
+    }
+
+    /// Move the popup's selection (Up/Down).
+    fn popup_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.popup.move_selection(delta);
         cx.notify();
     }
 
@@ -1269,6 +1423,7 @@ impl Render for ChatView {
         // text under the centred block, as the footer did; the session
         // with messages carries the cells in the bottom dock (below).
         let mut strip = self.status_strip(
+            window,
             empty_session,
             &tokens,
             probe.clone(),

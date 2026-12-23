@@ -36,13 +36,15 @@ pub(crate) fn idle_worked_label(ms: u64) -> String {
     worked_label(ms).unwrap_or_default()
 }
 
-/// The elapsed time of a running turn (sidebar task step 2): whole minutes
-/// since the turn started, "0m" at the first second. `None` when no start is
+/// The elapsed time of a running turn (sidebar task step 2, dock cells task
+/// STEP 2): a turn under one minute counts in seconds — "25s" — the
+/// [`idle_worked_label`] shapes from a minute on. `None` when no start is
 /// known.
 pub(crate) fn elapsed_label(started: Option<Instant>) -> Option<String> {
     let started = started?;
-    let secs = started.elapsed().as_secs();
-    worked_label(secs.saturating_mul(1_000)).or_else(|| Some("0m".to_string()))
+    Some(idle_worked_label(
+        started.elapsed().as_millis() as u64,
+    ))
 }
 
 /// Days since the Unix epoch to a civil date (Howard Hinnant's

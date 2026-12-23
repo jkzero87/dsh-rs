@@ -521,6 +521,24 @@ pub const DOCK_CONTROL_H: Pixels = px(28.);
 /// The dock controls row's space above and below the controls: 10 px.
 pub const DOCK_CONTROL_GAP: Pixels = px(10.);
 
+// Dock cells task STEP 2: the cell is three rows instead of four, each at a
+// fixed height, so the four cells keep the same height whatever they show.
+// Row 1 holds the HUD label and the main value on one baseline (the label at
+// the left edge, the value ending at the right padding), row 2 the bar, row
+// 3 the detail in two parts — one at the left edge, one at the right.
+/// The label + value row's fixed height: 34 px.
+pub const DOCK_CELL_ROW1_H: Pixels = px(34.);
+/// The two-part detail row's fixed height: 19 px.
+pub const DOCK_CELL_ROW3_H: Pixels = px(19.);
+/// The line height the label and the value draw at inside row 1: 30 px. The
+/// label is pushed down by the difference of the two fonts' baseline offsets
+/// at this line height, so their baselines meet.
+pub const DOCK_CELL_ROW1_L: Pixels = px(30.);
+/// The dock controls' inner horizontal padding: 10 px each side — the folder
+/// chip, the effort control and Send/Stop all keep it (dock cells task
+/// STEP 2).
+pub const DOCK_CHIP_PAD_X: Pixels = px(10.);
+
 /// The dock's top edge: a 2 px line, left to right. The first stop repeats
 /// [`nn_cyan`] `#22E4F2`, the second [`nn_magenta`] `#FF2E88`; named here so
 /// the edge keeps one gradient.
@@ -721,17 +739,6 @@ pub fn dock_cell_speed_color() -> Hsla {
 /// SPEED's older columns: `#7D63E0`.
 pub fn dock_speed_column() -> Hsla {
     Hsla::from(rgb(0x7D63E0))
-}
-
-/// A HUD label in a colour the caller picks — the dock cells draw theirs in
-/// the cell's colour instead of the muted HUD cyan ([`hud_label`]). Dock
-/// cells draw it at [`DOCK_LABEL_SIZE`], 13 px (dock-polish task STEP 1).
-pub fn hud_label_in(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
-    div()
-        .font_family(MONO)
-        .text_size(DOCK_LABEL_SIZE)
-        .text_color(color)
-        .child(text.into())
 }
 
 /// The dock's step segments at 22 x 6 px (window dock task STEP 3): the

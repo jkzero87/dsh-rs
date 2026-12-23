@@ -3887,3 +3887,30 @@ covered, 17 not — 10 of the 17 are the new first-folder rule (`cd ~/biblioteca
 asks now), the other 7 pre-existing rules. cargo clippy --all-targets: app
 workspace 0 warnings; root workspace only pre-existing warnings in untouched
 files. Both release builds succeed.
+
+## Window: file mentions, commands and compact dock cells (2026-12-22)
+
+Four steps. The dock cells are now three rows at one fixed height: the HUD label
+and value on a single baseline, the bar row, and the detail split to the left and
+right edges (TIME "step 142" | "15–35m left", CONTEXT "" | "8K / 131K", TOKENS
+"2K read" | "2K written", SPEED "cache 99%" | "avg 248"), with a running turn
+under a minute shown in seconds. Typing "@" opens a file list above the text box,
+backed by a new files/list engine method that answers on its own thread from
+`git ls-files -co --exclude-standard` (or a walk skipping dsh's excluded
+directories), capped at 50,000 entries and 20 results, cached per cwd and rebuilt
+in the background after 10 s, ranked by exact name, then prefix, then contains,
+then path, then letters in order, shorter path first; the popup lists 8 rows with
+the matched letters in cyan, accepts with Enter/Tab or mouse, closes with Esc,
+drops stale answers, and the sent message draws the mention in cyan. "/" opens
+the same list for /compact /new /stop /folder /effort /help, which call the
+existing functions and run mid-turn without queueing; one that cannot run says
+why in a muted notice. The system prompt already carries dsh's "@" sentence, so
+it was left alone, and the kit popups need a kit InputState/EditorState, so the
+list is drawn with the dock's colours. files/list on this repo (262 entries):
+first call 4.82 ms, second 0.23 ms from cache. The README result rows and the 4b
+links are restored to their 4ad6b1d wording.
+
+Tests: cargo test --release -p dsh-agent 308 passed / 0 failed (14 ignored); app
+suite 283 passed / 0 failed. cargo clippy --all-targets: app workspace 0
+warnings; root workspace only pre-existing warnings in untouched files. Both
+release builds succeed.

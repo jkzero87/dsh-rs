@@ -12,7 +12,9 @@ impl ChatView {
         };
         // The `/compact` command and the unknown-command guard run before the
         // repo warning: a compaction is not a task, and an unknown command is
-        // never sent.
+        // never sent. The local commands (`/new`, `/stop`, `/folder`,
+        // `/effort`, `/help`) run here too — before the queue check — so they
+        // work while a turn runs and never enter the queue.
         match classify_send(&text) {
             SendKind::UnknownCommand => {
                 self.reject_unknown_command(&session_id, &text, cx);
@@ -20,6 +22,28 @@ impl ChatView {
             }
             SendKind::Compact(instructions) => {
                 self.send_compact(&session_id, instructions, window, cx);
+                return;
+            }
+            SendKind::New => {
+                self.clear_composer(window, cx);
+                self.new_session(cx);
+                return;
+            }
+            SendKind::Stop => {
+                self.clear_composer(window, cx);
+                self.stop(window, cx);
+                return;
+            }
+            SendKind::Folder => {
+                self.run_folder_command(&session_id, window, cx);
+                return;
+            }
+            SendKind::Effort(level) => {
+                self.run_effort_command(&level, &session_id, window, cx);
+                return;
+            }
+            SendKind::Help => {
+                self.run_help_command(&session_id, window, cx);
                 return;
             }
             SendKind::Message => {}
@@ -331,6 +355,104 @@ impl ChatView {
         };
         let ch = chat.state.push_notice(format!("Unknown command: {text}"));
         self.sync(session_id, ch, cx);
+    }
+
+    /// One muted notice in the transcript — the shape a command that cannot
+    /// run now (or `/help`) speaks with. The composer text is left alone, so a
+    /// rejected command keeps its text for the user to edit or resend.
+    fn push_muted_notice(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.sessions.get_mut(session_id) else {
+            return;
+        };
+        let ch = chat.state.push_notice(text.to_string());
+        self.sync(session_id, ch, cx);
+    }
+
+    /// Empty the composer and close the popup — what a command that ran
+    /// leaves behind (the input cleans with it, like a sent message).
+    fn clear_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.textarea.update(cx, |s, cx| {
+            s.clean(window, cx);
+            s.focus(window, cx);
+        });
+        if let Some(chat) = self.active_chat_mut() {
+            chat.draft = String::new();
+        }
+        self.popup.close();
+        cx.notify();
+    }
+
+    /// `/folder`: the picker opens only while the session on screen still has
+    /// no messages — the server records the folder on the first prompt, so a
+    /// later choice would never land. After the first message the command says
+    /// why in the muted line and keeps the text.
+    fn run_folder_command(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let can_run = self
+            .sessions
+            .get(session_id)
+            .is_some_and(|chat| chat.state.items.is_empty());
+        if can_run {
+            self.pick_folder(cx);
+            self.clear_composer(window, cx);
+        } else {
+            self.push_muted_notice(
+                session_id,
+                "/folder works only before a session's first message",
+                cx,
+            );
+        }
+    }
+
+    /// `/effort <level>`: low, high or xhigh set the effort; anything else —
+    /// including a missing level — says the usage in the muted line and keeps
+    /// the text.
+    fn run_effort_command(
+        &mut self,
+        level: &str,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match level {
+            "low" | "high" | "xhigh" => {
+                self.set_effort(level, cx);
+                self.clear_composer(window, cx);
+            }
+            _ => {
+                self.push_muted_notice(
+                    session_id,
+                    "/effort usage: /effort low | high | xhigh",
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// `/help`: one muted notice listing the commands with their short
+    /// descriptions; the composer clears with it.
+    fn run_help_command(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = crate::popup::COMMANDS
+            .iter()
+            .map(|(name, desc)| format!("{name} — {desc}"))
+            .collect::<Vec<_>>()
+            .join("   ·   ");
+        self.push_muted_notice(session_id, &format!("Commands:   {list}"), cx);
+        self.clear_composer(window, cx);
     }
 
     /// Piece 10 step 7: return a session's queue to the composer — the

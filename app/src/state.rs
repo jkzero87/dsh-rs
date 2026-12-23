@@ -2065,32 +2065,42 @@ pub fn time_running_muted(step: u64, running_jobs: u64) -> String {
     line
 }
 
-/// Status strip (STEP 3): the SPEED cell's muted line — the session average
-/// beside the cache share: "avg 180 · cache 97%". A part with no value is
-/// left out; with neither the dash.
-pub fn speed_muted(avg_tok_per_s: Option<u32>, cache_percent: Option<u8>) -> String {
-    let mut parts = Vec::new();
-    if let Some(avg) = avg_tok_per_s {
-        parts.push(format!("avg {avg}"));
-    }
-    if let Some(cache) = cache_percent {
-        parts.push(format!("cache {cache}%"));
-    }
-    if parts.is_empty() {
-        "—".to_string()
-    } else {
-        parts.join(" · ")
-    }
+/// Status strip (STEP 3), dock cells task STEP 2: the SPEED cell's detail in
+/// two parts — the cache share at the left edge and the session average at
+/// the right: ("cache 97%", "avg 180"). A part with no value is the empty
+/// string.
+pub fn speed_muted(avg_tok_per_s: Option<u32>, cache_percent: Option<u8>) -> (String, String) {
+    let left = match cache_percent {
+        Some(cache) => format!("cache {cache}%"),
+        None => String::new(),
+    };
+    let right = match avg_tok_per_s {
+        Some(avg) => format!("avg {avg}"),
+        None => String::new(),
+    };
+    (left, right)
 }
 
-/// Status strip (STEP 3): the SESSION TOKENS cell's muted line — read and
-/// written in [`short_number`]: "1.5M read · 1.1M written".
-pub fn tokens_muted(read: u64, written: u64) -> String {
-    format!(
-        "{} read · {} written",
-        short_number(read),
-        short_number(written)
+/// Status strip (STEP 3), dock cells task STEP 2: the SESSION TOKENS cell's
+/// detail in two parts — what was read at the left edge and what was
+/// written at the right, in [`short_number`]: ("1.5M read", "1.1M written").
+pub fn tokens_muted(read: u64, written: u64) -> (String, String) {
+    (
+        format!("{} read", short_number(read)),
+        format!("{} written", short_number(written)),
     )
+}
+
+/// Status strip (STEP 3), dock cells task STEP 2: the CONTEXT cell's detail
+/// — the empty left part and the context use at the right edge: ("",
+/// "8K / 131K"). Without a usage sample the right part's first figure is
+/// the dash.
+pub fn context_detail(context_tokens: Option<u64>, context_window: u64) -> (String, String) {
+    let used = match context_tokens {
+        Some(tokens) => short_number(tokens),
+        None => "—".to_string(),
+    };
+    (String::new(), format!("{used} / {}", short_number(context_window)))
 }
 
 /// Status strip (STEP 3): the SESSION TOKENS cell's tooltip line — the
@@ -3649,9 +3659,10 @@ mod tests {
         let avg = st.avg_tok_per_s().expect("an average after real samples");
         assert!((100..100_000).contains(&last), "last rate {last}");
         assert!((100..100_000).contains(&avg), "average {avg}");
-        // The muted line carries both, in the strip's format.
-        let muted = speed_muted(st.tok_per_s, st.cache_percent);
-        assert!(muted.contains("avg "), "muted line: {muted}");
+        // The two detail parts carry the cache share and the average, in the
+        // strip's format (dock cells task STEP 2).
+        let (_cache, avg_part) = speed_muted(st.tok_per_s, st.cache_percent);
+        assert!(avg_part.contains("avg "), "detail right: {avg_part}");
     }
 
     /// Status strip (STEP 3): the compact number format at every edge —
@@ -3693,23 +3704,50 @@ mod tests {
         assert_eq!(time_running_muted(3, 2), "step 3 · 2 jobs running");
     }
 
-    /// Status strip (STEP 3): the SPEED cell's muted line — average and
-    /// cache share, each part left out without a value, the dash with
-    /// neither.
+    /// Status strip (STEP 3), dock cells task STEP 2: the SPEED cell's
+    /// detail in two parts — the cache share at the left and the session
+    /// average at the right, each part empty without a value.
     #[test]
-    fn speed_muted_drops_the_parts_without_values() {
-        assert_eq!(speed_muted(Some(180), Some(97)), "avg 180 · cache 97%");
-        assert_eq!(speed_muted(Some(180), None), "avg 180");
-        assert_eq!(speed_muted(None, Some(97)), "cache 97%");
-        assert_eq!(speed_muted(None, None), "—");
+    fn speed_muted_splits_cache_and_average() {
+        assert_eq!(
+            speed_muted(Some(180), Some(97)),
+            ("cache 97%".to_string(), "avg 180".to_string())
+        );
+        assert_eq!(
+            speed_muted(Some(180), None),
+            (String::new(), "avg 180".to_string())
+        );
+        assert_eq!(
+            speed_muted(None, Some(97)),
+            ("cache 97%".to_string(), String::new())
+        );
+        assert_eq!(speed_muted(None, None), (String::new(), String::new()));
     }
 
-    /// Status strip (STEP 3): the SESSION TOKENS cell's muted line and
-    /// tooltip.
+    /// Status strip (STEP 3), dock cells task STEP 2: the SESSION TOKENS
+    /// cell's detail in two parts and its tooltip.
     #[test]
     fn tokens_lines_format_read_written_and_cache() {
-        assert_eq!(tokens_muted(1_500_000, 1_100_000), "1.5M read · 1.1M written");
+        assert_eq!(
+            tokens_muted(1_500_000, 1_100_000),
+            ("1.5M read".to_string(), "1.1M written".to_string())
+        );
         assert_eq!(tokens_tooltip(38_500_000), "38.5M more came from the cache");
+    }
+
+    /// Status strip (STEP 3), dock cells task STEP 2: the CONTEXT cell's
+    /// detail — the empty left part and the tokens over the window at the
+    /// right edge.
+    #[test]
+    fn context_detail_puts_the_window_share_at_the_right() {
+        assert_eq!(
+            context_detail(Some(8_000), 131_072),
+            (String::new(), "8K / 131K".to_string())
+        );
+        assert_eq!(
+            context_detail(None, 131_072),
+            (String::new(), "— / 131K".to_string())
+        );
     }
 
     /// Status strip (STEP 3): the token totals fold through the real event

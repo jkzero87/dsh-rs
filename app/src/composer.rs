@@ -70,7 +70,10 @@ impl ChatView {
                     )
                     .bg(theme::dock_chip_folder_bg())
                     .text_color(theme::dock_chip_folder_text())
-                    .rounded(px(6.));
+                    .rounded(px(6.))
+                    // Dock cells task STEP 2: the same 10 px inner padding as
+                    // the folder chip, High and Send/Stop.
+                    .px(theme::DOCK_CHIP_PAD_X);
             } else {
                 button = button.ghost();
             }
@@ -86,7 +89,9 @@ impl ChatView {
                 .h(theme::DOCK_CONTROL_H)
                 .text_size(px(15.))
                 .rounded(px(6.))
-                .px(px(8.))
+                // Dock cells task STEP 2: 10 px inner padding each side, the
+                // same as High and Send/Stop.
+                .px(theme::DOCK_CHIP_PAD_X)
                 .bg(theme::dock_chip_folder_bg())
                 .text_color(theme::dock_chip_folder_text())
                 .on_prepaint({
@@ -139,7 +144,10 @@ impl ChatView {
                 )
                 .bg(theme::dock_chip_high_bg())
                 .text_color(theme::dock_chip_high_text())
-                .rounded(px(6.));
+                .rounded(px(6.))
+                // Dock cells task STEP 2: the same 10 px inner padding as the
+                // folder chip and Send/Stop.
+                .px(theme::DOCK_CHIP_PAD_X);
         } else {
             effort = effort.ghost();
         }
@@ -219,7 +227,11 @@ impl ChatView {
                     .items_center()
                     .gap_2()
                     .w_full()
-                    .px_3()
+                    // Dock cells task STEP 2: in the dock the step line starts
+                    // on the same vertical line as the text box's left border,
+                    // so the header carries no horizontal padding of its own;
+                    // the empty card keeps its 12 px.
+                    .when(!dock, |this| this.px_3())
                     .py_2()
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::nn_row_hover()))
@@ -400,6 +412,9 @@ impl ChatView {
                     .bg(theme::dock_stop_bg())
                     .text_color(theme::dock_stop_text())
                     .rounded(px(6.))
+                    // Dock cells task STEP 2: the same 10 px inner padding as
+                    // the folder chip and High.
+                    .px(theme::DOCK_CHIP_PAD_X)
                     .when(send_disabled, |this| this.opacity(0.5));
             } else {
                 button = button.danger();
@@ -423,6 +438,9 @@ impl ChatView {
                     .bg(theme::nn_cyan())
                     .text_color(theme::dock_send_text())
                     .rounded(px(6.))
+                    // Dock cells task STEP 2: the same 10 px inner padding as
+                    // the folder chip and High.
+                    .px(theme::DOCK_CHIP_PAD_X)
                     .when(send_disabled, |this| this.opacity(0.5));
             } else {
                 button = button.primary();
@@ -455,7 +473,10 @@ impl ChatView {
                 .h(theme::DOCK_CONTROL_H)
                 .text_size(px(15.))
                 .rounded(px(6.))
-                .px(px(8.))
+                // Dock cells task STEP 2: 10 px inner padding each side, the
+                // same as the folder chip, High and Send/Stop, so the row's
+                // chips all match.
+                .px(theme::DOCK_CHIP_PAD_X)
                 .bg(theme::dock_chip_model_bg())
                 .text_color(theme::dock_chip_model_text())
                 .child(MODEL)
@@ -467,7 +488,7 @@ impl ChatView {
                 .text_color(tokens.colors.muted_foreground)
                 .child(MODEL)
         };
-        let text_box = Textarea::new(&self.textarea)
+        let inner_text_box = Textarea::new(&self.textarea)
             .appearance(false)
             .px_3()
             .pt_3()
@@ -502,17 +523,88 @@ impl ChatView {
                 )
                 .inset()
                 .blur_radius(px(6.))])
-                .child(text_box)
+                .child(inner_text_box)
                 .into_any_element()
         } else {
-            text_box
+            inner_text_box
         };
+        // "@" file mentions and "/" commands (window task STEP 3/4): a
+        // relative wrapper around the text box. The popup is drawn above it.
+        // Tab and Up/Down/Escape are captured on the wrapper, so while the
+        // popup is open they move the selection, accept a row and close it —
+        // none of them reach the text box. Enter is not captured here: the
+        // text box emits PressEnter, and the view's subscription accepts the
+        // selected row while the popup is open (main.rs) instead of sending.
+        // With the popup closed these handlers do nothing and the keys behave
+        // as before.
+        let text_box = div()
+            .relative()
+            .w_full()
+            .capture_action({
+                let weak = weak.clone();
+                move |_: &MoveDown, _window: &mut Window, cx: &mut App| {
+                    let Some(view) = weak.upgrade() else {
+                        return;
+                    };
+                    let open = view.read(cx).popup.is_open();
+                    if open {
+                        view.update(cx, |view, cx| view.popup_move(1, cx));
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .capture_action({
+                let weak = weak.clone();
+                move |_: &MoveUp, _window: &mut Window, cx: &mut App| {
+                    let Some(view) = weak.upgrade() else {
+                        return;
+                    };
+                    let open = view.read(cx).popup.is_open();
+                    if open {
+                        view.update(cx, |view, cx| view.popup_move(-1, cx));
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .capture_action({
+                let weak = weak.clone();
+                move |_: &InputEscape, _window: &mut Window, cx: &mut App| {
+                    let Some(view) = weak.upgrade() else {
+                        return;
+                    };
+                    let open = view.read(cx).popup.is_open();
+                    if open {
+                        view.update(cx, |view, cx| view.popup_close(cx));
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .capture_action({
+                let weak = weak.clone();
+                move |_: &IndentInline, window: &mut Window, cx: &mut App| {
+                    let Some(view) = weak.upgrade() else {
+                        return;
+                    };
+                    let show = view.read(cx).popup.is_open()
+                        && !view.read(cx).popup.items.is_empty();
+                    if show {
+                        view.update(cx, |view, cx| view.accept_popup(window, cx));
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .child(text_box)
+            .children(self.popup_element(weak.clone()))
+            .into_any_element();
         let controls_row = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .px_3()
+            // Dock cells task STEP 2: in the dock the chips start on the same
+            // vertical line as the text box's left border, so the row carries
+            // no horizontal padding of its own; the empty card keeps its 12 px.
+            .when(!dock, |this| this.px_3())
             // Dock-polish task STEP 1: 10 px of space above and below the
             // row; every control sits at the same height, vertically
             // centred by the row's `items_center`.
@@ -545,6 +637,121 @@ impl ChatView {
             )
             .into_any_element();
         (task_line, text_box, controls_row)
+    }
+
+    /// The `@`/`/` popup drawn above the text box, or `None` when it is closed
+    /// or has no rows. Each row: the file name (or the command word) in ink —
+    /// the matched letters in cyan — with the folder (or the description) in
+    /// muted type at the right edge. The selected row carries the cyan wash and
+    /// a click accepts that row.
+    fn popup_element(&self, weak: WeakEntity<ChatView>) -> Option<AnyElement> {
+        if !self.popup.is_open() || self.popup.items.is_empty() {
+            return None;
+        }
+        let selected = self.popup.selected;
+        let mut popup = div()
+            .absolute()
+            .bottom_full()
+            .left_0()
+            .right_0()
+            .mb(px(6.))
+            .bg(theme::nn_card_solid())
+            .border_1()
+            .border_color(theme::nn_line())
+            .rounded(px(8.))
+            .overflow_hidden()
+            .shadow(vec![BoxShadow::new(
+                px(0.),
+                px(4.),
+                Hsla::from(rgb(0x000000)).alpha(0.5),
+            )
+            .blur_radius(px(14.))]);
+        for (index, item) in self.popup.items.iter().enumerate() {
+            let row_weak = weak.clone();
+            let row_bg = if index == selected {
+                theme::nn_accent()
+            } else {
+                Hsla::transparent_black()
+            };
+            let row = div()
+                .id(format!("popup-row-{index}"))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px(theme::DOCK_CHIP_PAD_X)
+                .py(px(5.))
+                .cursor_pointer()
+                .bg(row_bg)
+                .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    let Some(view) = row_weak.upgrade() else {
+                        return;
+                    };
+                    view.update(cx, |view, cx| {
+                        view.popup.selected = index;
+                        view.accept_popup(window, cx);
+                    });
+                })
+                .child(self.popup_label(item))
+                .when(!item.detail.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .text_color(theme::nn_dim_ink())
+                            .child(item.detail.clone()),
+                    )
+                });
+            popup = popup.child(row);
+        }
+        Some(popup.into_any_element())
+    }
+
+    /// One popup row's label: the matched byte ranges of the file name (or the
+    /// whole command word) in cyan, the rest in ink. Slicing goes through
+    /// `str::get` so a range that is not on a char boundary can never panic.
+    fn popup_label(&self, item: &popup::PopupItem) -> AnyElement {
+        let len = item.label.len();
+        let mut spans: Vec<AnyElement> = Vec::new();
+        let mut last = 0usize;
+        for range in &item.matched {
+            let start = range.start.min(len);
+            let end = range.end.clamp(start, len);
+            if let Some(text) = item.label.get(last..start) {
+                if !text.is_empty() {
+                    spans.push(self.popup_span(text, false));
+                }
+            }
+            if let Some(text) = item.label.get(start..end) {
+                if !text.is_empty() {
+                    spans.push(self.popup_span(text, true));
+                }
+            }
+            last = end;
+        }
+        if let Some(text) = item.label.get(last..len) {
+            if !text.is_empty() {
+                spans.push(self.popup_span(text, false));
+            }
+        }
+        if spans.is_empty() {
+            spans.push(self.popup_span("", false));
+        }
+        div().flex().flex_row().min_w_0().children(spans).into_any_element()
+    }
+
+    fn popup_span(&self, text: &str, cyan: bool) -> AnyElement {
+        let color = if cyan {
+            theme::nn_cyan()
+        } else {
+            theme::nn_ink()
+        };
+        div()
+            .text_sm()
+            .text_color(color)
+            .child(text.to_string())
+            .into_any_element()
     }
 
     pub(crate) fn composer_card(&self, window: &Window, cx: &mut Context<Self>, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, tokens: &SemanticThemeTokens) -> Div {

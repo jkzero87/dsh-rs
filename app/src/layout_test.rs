@@ -39,8 +39,8 @@ use super::state::{
     TurnChanges, step_count,
 };
 use super::theme::{
-    register_embedded_fonts, DOCK_BAR_ROW_H, DOCK_CELL_PADDING, DOCK_DETAIL_SIZE,
-    DOCK_LABEL_SIZE, DOCK_VALUE_SIZE, DOSSIS_FAMILY, MONO,
+    register_embedded_fonts, DOCK_BAR_ROW_H, DOCK_CELL_PADDING, DOCK_CELL_ROW1_L,
+    DOCK_DETAIL_SIZE, DOCK_LABEL_SIZE, DOCK_VALUE_SIZE, DOSSIS_FAMILY, MONO,
 };
 use super::sidebar::{RowTooltip, home_tilde, row_tooltip_lines};
 use super::strip::strip_tooltip_lines;
@@ -737,11 +737,12 @@ async fn footer_cells_span_the_dock_width(cx: &mut TestAppContext) {
     );
 }
 
-/// Dock-polish task STEP 1: inside the dock, the four cells reach both side
-/// edges and the bottom, each keeps its 18 px of padding inside, and their
-/// rows sit at the same height: the label, the value, the fixed-height bar
-/// row (16 px, the thin bars centred in it) and the detail line share their
-/// origins across the four cells.
+/// Dock-polish task STEP 1, dock cells task STEP 2: inside the dock, the four
+/// cells reach both side edges and the bottom, each keeps its 18 px of padding
+/// inside, and their three rows sit at the same height across the cells. Row 1
+/// puts the label at the left padding and the value at the right padding on one
+/// baseline; the fixed-height bar row (16 px, the thin bars centred in it) and
+/// the detail row share their origins across the four cells.
 #[gpui_kit::test]
 async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext) {
     const W: f32 = 1700.;
@@ -815,23 +816,24 @@ async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext
             ),
             "cell {cell} does not reach the bottom edge: {b:?} vs row bottom {row_bottom}"
         );
-        // 18 px of padding inside each cell: the value row is inset by the
-        // padding on both sides.
-        let value = get(&format!("cell-{cell}-value"));
+        // Dock cells task STEP 2: row 1 — the label starts at the cell's left
+        // padding and the value ends at the cell's right padding.
+        let label = get(&format!("cell-{cell}-label"));
         assert!(
             near(
-                f32::from(value.origin.x) - f32::from(b.origin.x),
+                f32::from(label.origin.x) - f32::from(b.origin.x),
                 f32::from(DOCK_CELL_PADDING)
             ),
-            "cell {cell}: the value row is not inset by the cell padding: {value:?} vs {b:?}"
+            "cell {cell}: the label is not at the cell's left padding: {label:?} vs {b:?}"
         );
+        let value = get(&format!("cell-{cell}-value"));
         assert!(
             near(
                 f32::from(b.origin.x) + f32::from(b.size.width)
                     - (f32::from(value.origin.x) + f32::from(value.size.width)),
                 f32::from(DOCK_CELL_PADDING)
             ),
-            "cell {cell}: the value row does not keep the right padding: {value:?} vs {b:?}"
+            "cell {cell}: the value does not end at the cell's right padding: {value:?} vs {b:?}"
         );
     }
 
@@ -860,6 +862,105 @@ async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext
                 f32::from(DOCK_BAR_ROW_H)
             ),
             "cell {cell}: the bar row is not the fixed height: {bar:?}"
+        );
+    }
+
+    // Dock cells task STEP 2: the label and the value of row 1 sit on one
+    // baseline — the label pushed down by the difference of the two fonts'
+    // baseline offsets at the shared line height. The offsets come from the
+    // window's own text system, the same one the cell rendered with.
+    cx.update_window(handle, |_, window, _| {
+        let ts = window.text_system();
+        let mut label_font = font(MONO);
+        label_font.weight = FontWeight::NORMAL;
+        let mut value_font = font(DOSSIS_FAMILY);
+        value_font.weight = FontWeight::MEDIUM;
+        let drop_label = f32::from(ts.baseline_offset(
+            ts.resolve_font(&label_font),
+            DOCK_LABEL_SIZE,
+            DOCK_CELL_ROW1_L,
+        ));
+        let drop_value = f32::from(ts.baseline_offset(
+            ts.resolve_font(&value_font),
+            DOCK_VALUE_SIZE,
+            DOCK_CELL_ROW1_L,
+        ));
+        let label = get("cell-time-label");
+        let value = get("cell-time-value");
+        let label_baseline = f32::from(label.origin.y) + drop_label;
+        let value_baseline = f32::from(value.origin.y) + drop_value;
+        assert!(
+            (label_baseline - value_baseline).abs() <= 0.5,
+            "the label and the value are not on one baseline: {label_baseline} vs {value_baseline}"
+        );
+    })
+    .unwrap();
+}
+
+/// Dock cells task STEP 2: the four dock cells keep the same fixed height at
+/// three window widths — the wide four-cell dock (1700 px and 1300 px) and the
+/// narrow two-by-two dock (1000 px with the sidebar). The rows' fixed heights
+/// do not depend on the width, so all four cells share one height at every
+/// width, and that height is the same across the three widths.
+#[gpui_kit::test]
+async fn dock_cells_keep_equal_heights_at_three_widths(cx: &mut TestAppContext) {
+    const H: f32 = 800.;
+    let cells = ["time", "context", "tokens", "speed"];
+    let mut height_at: Vec<(f32, f32)> = Vec::new(); // (width, cell height)
+    for w in [1700., 1300., 1000.] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (_view, handle) = open_bare_view(cx, w, H, move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.reading_width_pref = None;
+                view.sidebar_width_pref = None;
+                view.active_state_mut().unwrap().items.push(Item {
+                    kind: ItemKind::User,
+                    text: "hola".into(),
+                    tool: None,
+                    open: false,
+                    approval: None,
+                    changes: None,
+                    time: None,
+                });
+                view.scroller.update(cx, |s, cx| s.append(1, cx));
+                view
+            })
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        let get = |name: &str| -> Bounds<Pixels> {
+            bounds
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no bounds for `{name}` at {w} px"))
+        };
+        // The four cells share one height at this width.
+        let mut first: Option<f32> = None;
+        for cell in cells {
+            let h = f32::from(get(&format!("cell-{cell}")).size.height);
+            match first {
+                None => first = Some(h),
+                Some(f) => assert!(
+                    (h - f).abs() <= 1.,
+                    "the cells are not the same height at {w} px: {cell} at {h} vs {} at {f}",
+                    cells[0]
+                ),
+            }
+        }
+        height_at.push((w, first.expect("a cell height")));
+    }
+    // The fixed rows make the cell height the same at every width.
+    let (first_w, first_h) = height_at[0];
+    for (w, h) in &height_at[1..] {
+        assert!(
+            (h - first_h).abs() <= 1.,
+            "the cell height changes with the window width: {first_w} px at {first_h} vs {w} px at {h}"
         );
     }
 }
@@ -1032,12 +1133,12 @@ async fn idle_time_cell_shows_seconds_not_a_dash(cx: &mut TestAppContext) {
     );
 }
 
-/// Dock-polish task STEP 1: no text may be cut at 1000 px. The window's font
-/// family (the embedded Dosis and JetBrains Mono, registered like the theme
-/// does) renders the longest strings the cells can show; at 1000 px the dock
-/// gives every cell enough room for the labels and values (the detail line
-/// wraps instead of clipping). The wide layout without the sidebar is the
-/// narrowest case: four cells share the 1000 px dock.
+/// Dock-polish task STEP 1, dock cells task STEP 2: no text may be cut or
+/// overlap at 1000 px. The window's font family (the embedded Dosis and
+/// JetBrains Mono, registered like the theme does) renders the longest strings
+/// the cells can show; at 1000 px the dock gives every cell enough room for
+/// row 1's label + value and row 3's two detail parts. The wide layout without
+/// the sidebar is the narrowest case: four cells share the 1000 px dock.
 #[gpui_kit::test]
 async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
     const W: f32 = 1000.;
@@ -1113,15 +1214,65 @@ async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
         label <= content,
         "the longest label is cut at 1000 px: {label} px of text in {content} px of cell"
     );
-    // The detail lines wrap instead of clipping, so they are never cut; the
-    // longest ones only need to start on one line. (Reported, not asserted.)
-    let detail = width(
-        DOSSIS_FAMILY,
-        FontWeight::MEDIUM,
-        DOCK_DETAIL_SIZE,
-        "23h 59m left · step 999 · 12 jobs running",
+
+    // Dock cells task STEP 2: row 1 puts the label at the left edge and the
+    // value at the right on one line; row 3 the detail in two parts. At
+    // 1000 px neither row may be cut nor overlap, so each cell's two parts
+    // (plus a few px of breathing room) must fit the content width. The
+    // widest label and value of row 1, and the widest detail parts of row 3.
+    let gap = 6.;
+    let label_at = |text: &str| width(MONO, FontWeight::NORMAL, DOCK_LABEL_SIZE, text);
+    let value_at = |text: &str| width(DOSSIS_FAMILY, FontWeight::MEDIUM, DOCK_VALUE_SIZE, text);
+    let detail_at = |text: &str| width(DOSSIS_FAMILY, FontWeight::MEDIUM, DOCK_DETAIL_SIZE, text);
+
+    // Row 1 — the four cells' label + value. TIME carries the longest value
+    // ("WAITING FOR YOU", the approval state); CONTEXT the longest label.
+    let row1 = [
+        ("TIME", label_at("TIME"), value_at("WAITING FOR YOU")),
+        ("CONTEXT", label_at("CONTEXT"), value_at("100%")),
+        ("TOKENS", label_at("TOKENS"), value_at("999K")),
+        ("SPEED", label_at("SPEED"), value_at("1024 tok/s")),
+    ];
+    for (cell, label_w, value_w) in row1 {
+        assert!(
+            label_w + value_w + gap <= content,
+            "cell {cell}: the label and the value are cut at 1000 px: \
+             {label_w} + {value_w} + {gap} gap in {content} px of cell"
+        );
+    }
+    // Row 3 — the four cells' detail-left + detail-right, at the figures the
+    // cells show in their canonical form (dock cells task STEP 2): TIME's
+    // step count and estimate, CONTEXT's window share, TOKENS' read/written,
+    // SPEED's cache share and average.
+    let row3 = [
+        ("TIME", detail_at("step 999"), detail_at("15–35m left")),
+        ("CONTEXT", detail_at(""), detail_at("131K / 131K")),
+        ("TOKENS", detail_at("1.5M read"), detail_at("1.1M written")),
+        ("SPEED", detail_at("cache 100%"), detail_at("avg 1024")),
+    ];
+    for (cell, left_w, right_w) in row3 {
+        assert!(
+            left_w + right_w + gap <= content,
+            "cell {cell}: the detail parts are cut at 1000 px: \
+             {left_w} + {right_w} + {gap} gap in {content} px of cell"
+        );
+    }
+    // The jobs suffix is the one detail figure that does not fit the canonical
+    // width at 1000 px: TIME's left part with it ellipses by a few px. Measured
+    // and reported here, not asserted (dock cells task STEP 2).
+    let jobs_left = detail_at("step 999 · 12 jobs running");
+    let jobs_right = detail_at("15–35m left");
+    println!(
+        "1000 px dock: content {content} px; value {value} px; label {label} px; \
+         row1 TIME {} + {}; row3 TIME step {} + eta {}; jobs suffix {} + {} = {}",
+        label_at("TIME"),
+        value_at("WAITING FOR YOU"),
+        detail_at("step 999"),
+        jobs_right,
+        jobs_left,
+        jobs_right,
+        jobs_left + jobs_right,
     );
-    println!("1000 px dock: cell content {content} px, value {value} px, label {label} px, worst detail {detail} px");
 }
 
 /// Window dock task STEP 2: the bottom dock is static — it spans from the

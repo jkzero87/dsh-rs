@@ -1,21 +1,33 @@
-/// What a Send resolves to: an on-demand compaction, an unknown slash
-/// command (rejected with a muted line, the text kept), or an ordinary
-/// message.
+/// What a Send resolves to: an on-demand compaction, the local commands
+/// (`/new`, `/stop`, `/folder`, `/effort`, `/help`), an unknown slash command
+/// (rejected with a muted line, the text kept), or an ordinary message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SendKind {
     /// An ordinary message.
     Message,
     /// `/compact`, optionally with the text to preserve.
     Compact(Option<String>),
+    /// `/new`: start a new session.
+    New,
+    /// `/stop`: stop the running turn.
+    Stop,
+    /// `/folder`: choose the session folder (only before the first message).
+    Folder,
+    /// `/effort <level>`: the level typed after the command; empty or invalid
+    /// when the argument is missing or not one of low/high/xhigh.
+    Effort(String),
+    /// `/help`: show the command list as one muted notice.
+    Help,
     /// A one-word `/…` that is not a known command and not a path.
     UnknownCommand,
 }
 
 /// Classify a trimmed Send. `/compact` and `/compact <text>` (also across a
-/// line break) compact on demand; a single word starting with `/` that is
-/// neither a known command nor a path is an unknown command; everything else
-/// is a message. `/compactar` and a `/compact` inside a sentence stay
-/// ordinary messages.
+/// line break) compact on demand; `/new`, `/stop`, `/folder` and `/help` are
+/// commands with no argument; `/effort` and `/effort <level>` carry the effort;
+/// a single word starting with `/` that is none of these and not a path is an
+/// unknown command; everything else is a message. `/compactar` and a `/compact`
+/// inside a sentence stay ordinary messages.
 pub(crate) fn classify_send(text: &str) -> SendKind {
     if text == "/compact" {
         return SendKind::Compact(None);
@@ -26,20 +38,42 @@ pub(crate) fn classify_send(text: &str) -> SendKind {
     if let Some(rest) = text.strip_prefix("/compact\n") {
         return SendKind::Compact(Some(rest.trim().to_string()));
     }
+    if text == "/new" {
+        return SendKind::New;
+    }
+    if text == "/stop" {
+        return SendKind::Stop;
+    }
+    if text == "/folder" {
+        return SendKind::Folder;
+    }
+    if text == "/help" {
+        return SendKind::Help;
+    }
+    if let Some(rest) = text.strip_prefix("/effort") {
+        // `/effort` alone, or `/effort` followed by whitespace and the level.
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return SendKind::Effort(rest.trim().to_string());
+        }
+    }
     if is_unknown_command(text) {
         return SendKind::UnknownCommand;
     }
     SendKind::Message
 }
 
-/// True for a single word that starts with `/`, is not a known command (it
-/// does not begin with `/compact`) and is not a path (no `/` after the first
-/// character, as in `/home/x`).
+/// True for a single word that starts with `/`, is not a known command (it does
+/// not begin with `/compact`, and is not one of the no-argument commands or
+/// `/effort`) and is not a path (no `/` after the first character, as in
+/// `/home/x`).
 pub(crate) fn is_unknown_command(text: &str) -> bool {
     if !text.starts_with('/') || text.chars().any(char::is_whitespace) {
         return false;
     }
     if text.starts_with("/compact") {
+        return false;
+    }
+    if matches!(text, "/new" | "/stop" | "/folder" | "/help" | "/effort") {
         return false;
     }
     !text[1..].contains('/')

@@ -8322,3 +8322,260 @@ fn an_ondemand_compact_without_a_basis_flags_the_figures_as_estimated() {
     drop(summary_b);
 }
 
+// ---- STEP 3: `files/list` — the `@` file mentions workspace index ----
+
+/// A private directory under /tmp for a `files/list` test. /tmp sits outside
+/// any git work tree, so a walk test really walks; the name carries the
+/// process id and the nanosecond clock so parallel tests never collide.
+fn files_list_dir(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "dsh-files-list-{name}-{}-{nanos}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("the files/list workspace is created");
+    dir
+}
+
+/// One `files/list` request and its answer, sent and received in order so the
+/// assertions stay deterministic even though every answer runs on its thread.
+fn files_list(server: &Server, id: i64, cwd: &Path, query: &str) -> Value {
+    server.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "files/list",
+        "params": {"cwd": cwd.to_string_lossy(), "query": query},
+    }));
+    let frame = server.recv();
+    assert_eq!(frame["id"], json!(id), "the files/list answer: {frame}");
+    frame
+}
+
+/// The candidates of a `files/list` answer as (path, is_dir) pairs.
+fn candidates_of(frame: &Value) -> Vec<(String, bool)> {
+    frame["result"]["candidates"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the candidates: {frame}"))
+        .iter()
+        .map(|item| {
+            (
+                item["path"].as_str().expect("the path").to_string(),
+                item["kind"].as_str().expect("the kind") == "directory",
+            )
+        })
+        .collect()
+}
+
+fn paths_of(frame: &Value) -> Vec<String> {
+    candidates_of(frame)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
+}
+
+#[test]
+fn files_list_ranks_and_scopes_a_walked_workspace() {
+    let root = files_list_dir("walk");
+    fs::write(root.join("cat.rs"), "fn cat() {}").expect("cat.rs");
+    fs::write(root.join("catalog.rs"), "fn catalog() {}").expect("catalog.rs");
+    fs::write(root.join("dog.rs"), "fn dog() {}").expect("dog.rs");
+    fs::write(root.join(".secret"), "hidden").expect(".secret");
+    fs::create_dir_all(root.join("src")).expect("src");
+    fs::write(root.join("src/lib.rs"), "pub fn lib() {}").expect("lib.rs");
+    // An excluded directory: the walk never enters it.
+    fs::create_dir_all(root.join("node_modules")).expect("node_modules");
+    fs::write(root.join("node_modules/foo.js"), "x").expect("foo.js");
+
+    let sessions = files_list_dir("walk-sessions");
+    let mut server = spawn_server(vec![], sessions.clone());
+
+    // A prefix match: the shorter path leads between equal scores.
+    let frame = files_list(&server, 1, &root, "cat");
+    assert_eq!(
+        paths_of(&frame),
+        vec!["cat.rs", "catalog.rs"],
+        "prefix ranking puts the shorter path first"
+    );
+
+    // An exact file name.
+    let frame = files_list(&server, 2, &root, "lib.rs");
+    assert_eq!(paths_of(&frame), vec!["src/lib.rs"], "the exact name");
+
+    // A directory ranks before the file under it, and is flagged.
+    let frame = files_list(&server, 3, &root, "src");
+    assert_eq!(
+        candidates_of(&frame),
+        vec![
+            ("src".to_string(), true),
+            ("src/lib.rs".to_string(), false)
+        ],
+        "the directory leads and carries kind=directory"
+    );
+
+    // A dotfile answers only a query that opens with a dot.
+    let frame = files_list(&server, 4, &root, ".sec");
+    assert_eq!(paths_of(&frame), vec![".secret"], "a dot query sees dotfiles");
+    let frame = files_list(&server, 5, &root, "sec");
+    assert_eq!(
+        paths_of(&frame),
+        Vec::<String>::new(),
+        "a plain query hides dotfiles"
+    );
+
+    // An excluded directory is never indexed.
+    let frame = files_list(&server, 6, &root, "foo");
+    assert_eq!(
+        paths_of(&frame),
+        Vec::<String>::new(),
+        "node_modules is excluded from the walk"
+    );
+
+    // A trailing slash scopes to the directory's children.
+    let frame = files_list(&server, 7, &root, "src/");
+    assert_eq!(paths_of(&frame), vec!["src/lib.rs"], "the directory scope");
+    let frame = files_list(&server, 8, &root, "src/li");
+    assert_eq!(
+        paths_of(&frame),
+        vec!["src/lib.rs"],
+        "the scoped fragment still ranks"
+    );
+
+    // An empty query lists the workspace root: directories first, then files.
+    let frame = files_list(&server, 9, &root, "");
+    assert_eq!(
+        candidates_of(&frame),
+        vec![
+            ("src".to_string(), true),
+            ("cat.rs".to_string(), false),
+            ("catalog.rs".to_string(), false),
+            ("dog.rs".to_string(), false),
+        ],
+        "the root listing"
+    );
+
+    server.close_stdin();
+    server.join();
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&sessions);
+}
+
+#[test]
+fn files_list_uses_git_ls_files_in_a_repository() {
+    let root = files_list_dir("git");
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        assert!(
+            status.map(|s| s.success()).unwrap_or(false),
+            "git {args:?} succeeds"
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    fs::write(root.join(".gitignore"), "gamma.rs\n").expect(".gitignore");
+    fs::write(root.join("alpha.rs"), "fn alpha() {}").expect("alpha.rs");
+    fs::write(root.join("beta.rs"), "fn beta() {}").expect("beta.rs");
+    fs::write(root.join("gamma.rs"), "fn gamma() {}").expect("gamma.rs");
+    git(&["add", "alpha.rs", ".gitignore"]);
+    git(&["commit", "-qm", "init"]);
+
+    let sessions = files_list_dir("git-sessions");
+    let mut server = spawn_server(vec![], sessions.clone());
+
+    // A tracked file comes from the cached list.
+    let frame = files_list(&server, 1, &root, "alpha");
+    assert_eq!(paths_of(&frame), vec!["alpha.rs"], "the tracked file");
+
+    // An untracked file comes from the others list (`-co`).
+    let frame = files_list(&server, 2, &root, "beta");
+    assert_eq!(paths_of(&frame), vec!["beta.rs"], "the untracked file");
+
+    // An ignored file is dropped by `--exclude-standard`.
+    let frame = files_list(&server, 3, &root, "gamma");
+    assert_eq!(
+        paths_of(&frame),
+        Vec::<String>::new(),
+        "the ignored file is excluded"
+    );
+
+    // The root listing shows the tracked and untracked files together.
+    let frame = files_list(&server, 4, &root, "");
+    assert_eq!(
+        paths_of(&frame),
+        vec!["alpha.rs", "beta.rs"],
+        "tracked and untracked share the root listing"
+    );
+
+    server.close_stdin();
+    server.join();
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&sessions);
+}
+
+#[test]
+fn files_list_rejects_bad_params() {
+    let root = files_list_dir("params");
+    let sessions = files_list_dir("params-sessions");
+    let mut server = spawn_server(vec![], sessions.clone());
+
+    // A missing cwd.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "files/list",
+        "params": {"query": "x"},
+    }));
+    let frame = server.recv();
+    assert_eq!(
+        frame["error"]["message"],
+        json!("files/list: cwd must be a string"),
+        "the missing cwd: {frame}"
+    );
+
+    // A missing query.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "files/list",
+        "params": {"cwd": root.to_string_lossy()},
+    }));
+    let frame = server.recv();
+    assert_eq!(
+        frame["error"]["message"],
+        json!("files/list: query must be a string"),
+        "the missing query: {frame}"
+    );
+
+    // An unknown parameter.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "files/list",
+        "params": {"cwd": root.to_string_lossy(), "query": "", "limit": 5},
+    }));
+    let frame = server.recv();
+    assert_eq!(
+        frame["error"]["message"],
+        json!("files/list: unknown parameter \"limit\"; expected cwd and query"),
+        "the unknown parameter: {frame}"
+    );
+
+    // Params that are not an object.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "files/list",
+    }));
+    let frame = server.recv();
+    assert_eq!(
+        frame["error"]["message"],
+        json!("files/list: params must be an object"),
+        "the missing params: {frame}"
+    );
+
+    server.close_stdin();
+    server.join();
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&sessions);
+}
+
