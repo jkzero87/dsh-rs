@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # tools/e5_check.sh - the GPU check of the E5b bridge. Juan runs it under tools/gpu_check.sh:
 #   tools/gpu_check.sh --max-minutes 15 e5b -- bash tools/e5_check.sh
-# What it does: for p500, p4k and p32k of scratch/e5/c1/reference/requests.jsonl it records what Basalt alone
-# generates (--max-new 128; its "T <id>" lines are the output) into OUT/requests.jsonl; then it runs
-# basalt-e5 once (--serve, stdin from /dev/null, E5_REQUESTS/E5_NAMES/E5_OUT in the environment) so Rust's
+# What it does: tools/e5_ref.py starts Basalt's own server once (--serve; one-shot refuses this model with
+# --spec 0) and records what it generates for p500, p4k and p32k of scratch/e5/c1/reference/requests.jsonl
+# (--max-new 128; greedy GEN requests, their "T <id>" lines are the output) into OUT/requests.jsonl, its
+# stderr going to OUT/ref.err; then, once that engine is gone and the card holds under 500 MiB, it runs
+# basalt-e5 once (stdin from /dev/null, E5_REQUESTS/E5_NAMES/E5_OUT in the environment) so Rust's
 # e5_main drives the same three requests through the bridge into OUT/e5.jsonl; then it prints one line per
 # name with equal/total, first_diff, prompt_ms and decode_ms. The last line is BRIDGE OK when every request
 # has equal = total, else BRIDGE DIFFERS. A program that fails prints its stderr tail and the script ends 1.
@@ -25,73 +27,48 @@ fi
 
 mkdir -p "$OUT"
 
-# The flags both programs take.
-COMMON=(--model "$MODEL" --kv int8 --max-context 40960 --gpu 0 --spec 0 --adapt-swaps 0)
+# The flags both programs take. One-shot basalt refuses this model with --spec 0; only --serve takes it,
+# so the reference comes from basalt --serve (tools/e5_ref.py) and basalt-e5 runs with the same set.
+COMMON=(--model "$MODEL" --kv int8 --max-context 40960 --gpu 0 --spec 0 --adapt-swaps 0
+        --reproducible --prompt-cache 0 --max-running 1 --serve)
 
-# a. One name: the reference's input ids to OUT/NAME.ids, then Basalt alone generates up to 128 tokens; the
-# "T <id>" lines are the output; requests.jsonl carries name, input and that output.
+# a. The reference: one call to tools/e5_ref.py loads the engine once and records what Basalt --serve
+# generates for every name (greedy GEN, --max-new 128) into OUT/requests.jsonl; its stderr goes to
+# OUT/ref.err. On failure e5_ref.py prints the reason and the ref.err tail and exits 1.
 REQ=$OUT/requests.jsonl
-: >"$REQ"
-for name in $NAMES; do
-  ids=$OUT/$name.ids
-  python3 -c '
-import json, sys
-ref, name, out = sys.argv[1:4]
-with open(ref) as f:
-    for line in f:
-        line = line.strip()
-        if line and json.loads(line).get("name") == name:
-            with open(out, "w") as w:
-                w.write("\n".join(str(t) for t in json.loads(line)["input"]) + "\n")
-            break
-    else:
-        sys.exit(1)
-' "$REF" "$name" "$ids"
-  if [ $? -ne 0 ]; then
-    echo "e5_check: $REF carries no request $name" >&2
+python3 "$REPO/tools/e5_ref.py" --bin "$BIN/basalt" --ref "$REF" --names "$NAMES" --out "$OUT" \
+  --max-new 128 -- "${COMMON[@]}"
+code=$?
+if [ $code -ne 0 ]; then
+  echo "e5_check: the reference run failed (exit $code)" >&2
+  exit 1
+fi
+
+# a2. Before basalt-e5 loads: the reference engine is gone and the card holds under 500 MiB; at most 60s.
+end=$((SECONDS + 60))
+while :; do
+  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 0 2>/dev/null | head -n1 | tr -d ' ')
+  free=no
+  case "$used" in
+    ''|*[!0-9]*) ;;
+    *) [ "$used" -lt 500 ] && free=yes ;;
+  esac
+  if [ "$free" = yes ] && ! pgrep -f "$BIN/basalt " >/dev/null 2>&1; then
+    break
+  fi
+  if [ "$SECONDS" -ge "$end" ]; then
+    echo "e5_check: 60s after the reference engine the card still holds ${used:-unknown} MiB; basalt-e5 not started" >&2
     exit 1
   fi
-  gen=$OUT/$name.gen
-  generr=$OUT/$name.gen.err
-  "$BIN/basalt" "${COMMON[@]}" --tokens-file "$ids" --max-new 128 >"$gen" 2>"$generr"
-  code=$?
-  if [ $code -ne 0 ]; then
-    echo "e5_check: basalt failed on $name (exit $code); its stderr tail:" >&2
-    tail -n 20 "$generr" >&2
-    exit 1
-  fi
-  python3 -c '
-import json, sys
-ref, name, gen, req = sys.argv[1:5]
-with open(ref) as f:
-    for line in f:
-        line = line.strip()
-        if line and json.loads(line).get("name") == name:
-            inp = json.loads(line)["input"]
-            break
-    else:
-        sys.exit(1)
-out = []
-with open(gen) as f:
-    for line in f:
-        parts = line.split()
-        if len(parts) == 2 and parts[0] == "T":
-            out.append(int(parts[1]))
-with open(req, "a") as w:
-    w.write(json.dumps({"name": name, "input": inp, "output": out}) + "\n")
-sys.exit(0 if out else 1)
-' "$REF" "$name" "$gen" "$REQ"
-  if [ $? -ne 0 ]; then
-    echo "e5_check: basalt carried no T line for $name" >&2
-    exit 1
-  fi
+  sleep 1
 done
 
-# b. basalt-e5 once: --serve drives the three requests through the bridge; e5_main writes OUT/e5.jsonl.
+# b. basalt-e5 once: the COMMON --serve drives the three requests through the bridge; e5_main writes
+# OUT/e5.jsonl.
 e5out=$OUT/e5.jsonl
 e5err=$OUT/e5.err
 E5_REQUESTS="$REQ" E5_NAMES="p500,p4k,p32k" E5_OUT="$e5out" \
-  "$BIN/basalt-e5" "${COMMON[@]}" --serve </dev/null >"$OUT/e5.stdout" 2>"$e5err"
+  "$BIN/basalt-e5" "${COMMON[@]}" </dev/null >"$OUT/e5.stdout" 2>"$e5err"
 code=$?
 if [ $code -ne 0 ]; then
   echo "e5_check: basalt-e5 failed (exit $code); its stderr tail:" >&2
