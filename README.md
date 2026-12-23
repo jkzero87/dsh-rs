@@ -1,6 +1,6 @@
 # dsh-rs
 
-A coding agent for local models, written in Rust: an agent engine, a desktop window, and an inference server in progress. It started as a rewrite of [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh), piece by piece, measured against the original.
+A coding agent for local models, written in Rust: an agent engine, a desktop window called Rustia, and an inference server in progress. It started as a rewrite of [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh), piece by piece, measured against the original.
 
 ## What it does today
 
@@ -9,10 +9,13 @@ A coding agent for local models, written in Rust: an agent engine, a desktop win
 - Web search and fetch: the `dsh-web` command; the agent uses it when the binary sits beside the engine.
 - Task list: the model keeps a `todo_write` list; the window shows progress and steps.
 - Approvals: a safety judge decides every escalation; a covered ask can be granted with "Allow for this task" for the rest of the turn.
+- Permission per session: Ask or Auto.
+- Pasted images the model can see: Ctrl+V a screenshot into the message.
+- Session search, rename, archive and export.
 - Sandboxed commands: every bash call runs inside a systemd-run scope under bwrap.
 - Compaction that keeps the user's messages word for word and the workspace rules (AGENTS.md) out of the summary range.
 - Session resume: a killed session reopens from its log.
-- A GPUI window with parallel sessions, a message queue while a turn runs, file changes per turn in colour, desktop notifications, and a time-left estimate.
+- The Rustia window: a GPUI window with parallel sessions, a message queue while a turn runs, file changes per turn in colour, desktop notifications, a time-left estimate, and a title bar with steps, time, git state and graphics card.
 
 ## How it fits together
 

@@ -86,16 +86,26 @@ All done, each with its commit:
 - Grouped steps — `e703a07`.
 - Bottom dock — `e703a07`, `4ad6b1d` (readable dock, tooltips, running session listed).
 
+## What 2026-12-23 closed
+
+All done, each with its commit:
+
+- Permission selector, Ask or Auto — `63fbc37`.
+- Pasted images — `bb65fec` (Ctrl+V of a clipboard image); thumbnails in the message and the text box — `e12e9bc`.
+- Title bar: session name, waiting badges, git state, graphics card, time and steps — `76dc258`, `8bdce8b`, `7d6add0`, `adcc3ea`, `b8e35e1`, `215b15c`, `4c756b5`, `97db44e`.
+- Small visual fixes: export and rename results shown, full-width chat, one card for the text box, controls in both cards, cursors, burning seals for the steps — `791c031`, `31f4a01`, `c6e290d`, `b0495c4`, `2f04dc7`, `e639a41`.
+
 ## Order of work
 
 1. [x] Files with @ and commands with /
 2. [x] Search, rename, archive and export sessions
-3. Model and permission choice
-4. Images and attachments
-5. Questions with options
-6. Go back to an earlier message
-7. Root terminal, repeated-call reminder, verified sources
-8. E5 engine core
+3. [x] Permission choice (Ask or Auto)
+4. [ ] Model choice
+5. [x] Images: pasted images done (Ctrl+V); other attachments not done
+6. Questions with options
+7. Go back to an earlier message
+8. Root terminal, repeated-call reminder, verified sources
+9. E5 engine core
 
 Second GPU (when it is mounted): measure one card against two, then choose the mode.
 
