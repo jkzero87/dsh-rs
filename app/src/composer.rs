@@ -524,12 +524,18 @@ impl ChatView {
         // the window's text system in the font and size the textarea
         // draws. The dock keeps today's padding.
         let textarea_value = self.textarea.read(cx).value().to_string();
+        let composer_focused = self
+            .textarea
+            .read(cx)
+            .presentation()
+            .focus_handle()
+            .is_focused(window);
         let box_width = probe
             .borrow()
             .get("text-box")
             .map(|bounds| bounds.size.width)
             .unwrap_or(px(12.));
-        let left_padding = if dock || textarea_value.contains('\n') {
+        let left_padding = if textarea_value.contains('\n') {
             px(12.)
         } else {
             let text_width = if textarea_value.is_empty() {
@@ -562,7 +568,7 @@ impl ChatView {
             .appearance(false)
             .px_3()
             .py_3()
-            .when(!dock, |this| this.pl(left_padding))
+            .pl(left_padding)
             .into_any_element();
         // Images task (Juan 2026-12-23): when the text box holds valid
         // `[image: <file>]` markers, a row of thumbnails draws above the box,
@@ -713,10 +719,10 @@ impl ChatView {
             // draws over it — absolute, filling the box, centred both ways,
             // dim ink at 0.6, 15 px. No mouse listeners, so a click still
             // focuses the text box; the first character makes it go away.
-            // Window task (Juan 2026-12-23): only in the dock now — in the
-            // empty card the centred cursor sits where the hint was, and
-            // the controls row carries the Enter reminder instead.
-            .when(textarea_value.is_empty() && dock, |this| {
+            // Window task (Juan 2026-12-23): the hint draws in both cards
+            // while the box is empty and unfocused; with focus only the
+            // centred cursor shows.
+            .when(textarea_value.is_empty() && !composer_focused, |this| {
                 this.child(
                     div()
                         .absolute()
@@ -748,28 +754,23 @@ impl ChatView {
             // row; every control sits at the same height, vertically
             // centred by the row's `items_center`.
             .py(theme::DOCK_CONTROL_GAP)
-            .flex_wrap()
-            .child(folder_control)
-            .child(effort_control)
-            .child(permission_control)
-            .child(model_name)
-            .child(div().flex_1())
-            // Window task (Juan 2026-12-23): in the empty card the centred
-            // hint is gone (the cursor sits there now); the row carries the
-            // Enter reminder just before the Send button — 13 px, dim ink
-            // at 0.6, one line, the first thing to shrink. The dock keeps
-            // no reminder.
-            .when(!dock, |this| {
-                this.child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(px(13.))
-                        .text_color(theme::nn_dim_ink().alpha(0.6))
-                        .child("Enter sends · Shift+Enter newline"),
-                )
-            })
+            // Window task (Juan 2026-12-23): the chips live in one inner div
+            // that wraps on its own; the Send/Stop button is the row's second
+            // child, fixed at the right end of the same line.
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(14.))
+                    .flex_wrap()
+                    .flex_1()
+                    .min_w_0()
+                    .child(folder_control)
+                    .child(effort_control)
+                    .child(permission_control)
+                    .child(model_name),
+            )
             .child(
                 send_button
                     .disabled(send_disabled)

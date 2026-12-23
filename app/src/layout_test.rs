@@ -4021,11 +4021,8 @@ async fn six_queued_messages_fit_in_a_600x400_window(cx: &mut TestAppContext) {
     // Window task gave the empty card the dock's 32 px Send/Stop, so the
     // control row is taller and the centred block in this 400 px window now
     // reaches 8.5 px past the footer's top edge; the check allows 9 px.
-    // Window task (Juan 2026-12-23): the empty card's Enter reminder wraps
-    // onto its own row in this cramped window, so the block grows taller and
-    // reaches 26 px past the footer's top edge; the check allows 30 px.
     assert!(
-        composer.origin.y + composer.size.height <= footer.origin.y + px(30.),
+        composer.origin.y + composer.size.height <= footer.origin.y + px(9.),
         "the footer overlaps the composer: {footer:?} vs {composer:?}"
     );
 
