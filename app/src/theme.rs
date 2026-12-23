@@ -689,6 +689,16 @@ pub fn dock_control_pink_text() -> Hsla {
     Hsla::from(rgb(0xF0A8C8))
 }
 
+/// The permission control's plain text — "Ask": `#8FD9A8`.
+pub fn dock_control_ask_text() -> Hsla {
+    Hsla::from(rgb(0x8FD9A8))
+}
+
+/// The permission control's plain text — "Auto": `#E8C07A`.
+pub fn dock_control_auto_text() -> Hsla {
+    Hsla::from(rgb(0xE8C07A))
+}
+
 /// The dock controls' plain text — the model name: `#A99BE8`.
 pub fn dock_control_model_text() -> Hsla {
     Hsla::from(rgb(0xA99BE8))

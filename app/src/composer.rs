@@ -7,9 +7,7 @@ impl ChatView {
     pub(crate) fn folder_and_effort_controls(
         &self,
         weak: WeakEntity<ChatView>,
-        tokens: &SemanticThemeTokens,
         cx: &mut Context<Self>,
-        dock: bool,
     ) -> (AnyElement, impl IntoElement, AnyElement) {
         // Piece 10 step 6b: the folder and effort controls move into the
         // composer card's bottom row. The folder always shows the folder
@@ -17,10 +15,10 @@ impl ChatView {
         // a click while the session has no messages — the first prompt
         // records the folder server-side — and becomes a plain label
         // after; the effort dropdown rides every prompt, so a change
-        // applies from the next message on. Window dock card task: in the
-        // dock both controls are plain text — folder `#7FD6DE`, effort and
-        // permission `#F0A8C8` — with a `#12303A` hover wash at radius 6;
-        // the empty card keeps the ghost buttons.
+        // applies from the next message on. Window task: both cards draw
+        // the same controls — folder `#7FD6DE`, effort `#F0A8C8`,
+        // permission `#8FD9A8` ("Ask") or `#E8C07A` ("Auto") — with a
+        // `#12303A` hover wash at radius 6.
         let folder_editable = self
             .active_chat()
             .is_some_and(|chat| chat.state.items.is_empty());
@@ -64,25 +62,21 @@ impl ChatView {
                         view.update(cx, |view, cx| view.pick_folder(cx));
                     }
                 });
-            if dock {
-                // Window dock card task: plain text, no background of its
-                // own — the folder colour as text, `#12303A` on hover.
-                button = button
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .foreground(theme::dock_control_folder_text())
-                            .hover(theme::dock_control_hover_bg()),
-                    )
-                    .text_color(theme::dock_control_folder_text())
-                    .rounded(px(6.))
-                    // Dock cells task STEP 2: the same 10 px inner padding as
-                    // the folder chip, High and Send/Stop.
-                    .px(theme::DOCK_CHIP_PAD_X);
-            } else {
-                button = button.ghost();
-            }
+            // Window task: plain text, no background of its own — the
+            // folder colour as text, `#12303A` on hover.
+            button = button
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .foreground(theme::dock_control_folder_text())
+                        .hover(theme::dock_control_hover_bg()),
+                )
+                .text_color(theme::dock_control_folder_text())
+                .rounded(px(6.))
+                // Dock cells task STEP 2: the same 10 px inner padding as
+                // the folder chip, High and Send/Stop.
+                .px(theme::DOCK_CHIP_PAD_X);
             button.into_any_element()
-        } else if dock {
+        } else {
             div()
                 .id("folder-control")
                 .min_w_0()
@@ -96,27 +90,9 @@ impl ChatView {
                 // Dock cells task STEP 2: 10 px inner padding each side, the
                 // same as High and Send/Stop.
                 .px(theme::DOCK_CHIP_PAD_X)
-                // Window dock card task: plain text, `#12303A` on hover.
+                // Window task: plain text, `#12303A` on hover.
                 .text_color(theme::dock_control_folder_text())
                 .hover(|style| style.bg(theme::dock_control_hover_bg()))
-                .on_prepaint({
-                    let text_probe = text_probe.clone();
-                    move |_, _, _| {
-                        text_probe
-                            .borrow_mut()
-                            .insert("folder-label".into(), label_probe.to_string());
-                    }
-                })
-                .child(folder_label.clone())
-                .into_any_element()
-        } else {
-            div()
-                .id("folder-control")
-                .min_w_0()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_sm()
-                .text_color(tokens.colors.muted_foreground)
                 .on_prepaint({
                     let text_probe = text_probe.clone();
                     move |_, _, _| {
@@ -138,23 +114,19 @@ impl ChatView {
             .dropdown_caret(true)
             .flex_shrink_0();
         // The variant goes on the button before the dropdown wraps it.
-        if dock {
-            // Window dock card task: plain text, no background of its own —
-            // `#F0A8C8` as text, `#12303A` on hover.
-            effort = effort
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .foreground(theme::dock_control_pink_text())
-                        .hover(theme::dock_control_hover_bg()),
-                )
-                .text_color(theme::dock_control_pink_text())
-                .rounded(px(6.))
-                // Dock cells task STEP 2: the same 10 px inner padding as the
-                // folder chip and Send/Stop.
-                .px(theme::DOCK_CHIP_PAD_X);
-        } else {
-            effort = effort.ghost();
-        }
+        // Window task: plain text, no background of its own — `#F0A8C8` as
+        // text, `#12303A` on hover.
+        effort = effort
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(theme::dock_control_pink_text())
+                    .hover(theme::dock_control_hover_bg()),
+            )
+            .text_color(theme::dock_control_pink_text())
+            .rounded(px(6.))
+            // Dock cells task STEP 2: the same 10 px inner padding as the
+            // folder chip and Send/Stop.
+            .px(theme::DOCK_CHIP_PAD_X);
         let effort = effort.dropdown_menu(move |menu, _, _| {
             let mut menu = menu;
             for (label, value) in EFFORT_CHOICES {
@@ -186,21 +158,22 @@ impl ChatView {
             .h(theme::DOCK_CONTROL_H)
             .dropdown_caret(true)
             .flex_shrink_0();
-        if dock {
-            // Window dock card task: plain text like effort — `#F0A8C8`,
-            // `#12303A` on hover.
-            permission = permission
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .foreground(theme::dock_control_pink_text())
-                        .hover(theme::dock_control_hover_bg()),
-                )
-                .text_color(theme::dock_control_pink_text())
-                .rounded(px(6.))
-                .px(theme::DOCK_CHIP_PAD_X);
+        // Window task: plain text like effort, but its own colour — "Ask"
+        // `#8FD9A8`, "Auto" `#E8C07A` — with `#12303A` on hover.
+        let perm_text = if auto_approve {
+            theme::dock_control_auto_text()
         } else {
-            permission = permission.ghost();
-        }
+            theme::dock_control_ask_text()
+        };
+        permission = permission
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(perm_text)
+                    .hover(theme::dock_control_hover_bg()),
+            )
+            .text_color(perm_text)
+            .rounded(px(6.))
+            .px(theme::DOCK_CHIP_PAD_X);
         let permission = permission.dropdown_menu(move |menu, _, _| {
             let mut menu = menu;
             for (label, auto) in [("Ask", false), ("Auto", true)] {
@@ -443,77 +416,52 @@ impl ChatView {
         cx: &mut Context<Self>,
         weak: WeakEntity<ChatView>,
         probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-        tokens: &SemanticThemeTokens,
+        _tokens: &SemanticThemeTokens,
         dock: bool,
     ) -> (Option<AnyElement>, AnyElement, AnyElement) {
-        // Window dock task STEP 3: `dock` picks the dock's colours — the
-        // sunken text box, the chips and the solid Send/Stop buttons. The
-        // empty session's card keeps the rows as they are.
+        // Window task: both cards draw the same rows — the sunken text box,
+        // the chips and the solid Send/Stop buttons.
         let send_disabled = !self.send_enabled();
-        // Window dock card task: in the dock Send/Stop are 32 x 32 px buttons
-        // with radius 8 — Send cyan with the kit's up arrow, Stop magenta
-        // with a filled 11 px square. The empty card keeps the labelled
-        // chips at the row's control height.
+        // Window task: Send/Stop are 32 x 32 px buttons with radius 8 —
+        // Send cyan with the kit's up arrow, Stop magenta with a filled
+        // 11 px square — in both cards.
         let send_button = if self.active_running() {
             let mut button = Button::new("send");
-            if dock {
-                // Stop: solid `#FF2E88` with a filled 11 px `#2B0014` square.
-                button = button
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .color(theme::dock_stop_bg())
-                            .foreground(theme::dock_stop_text())
-                            .hover(theme::dock_stop_bg())
-                            .active(theme::dock_stop_bg()),
-                    )
-                    .bg(theme::dock_stop_bg())
-                    .text_color(theme::dock_stop_text())
-                    .rounded(px(8.))
-                    .w(px(32.))
-                    .h(px(32.))
-                    .child(div().w(px(11.)).h(px(11.)).bg(theme::dock_stop_text()))
-                    .when(send_disabled, |this| this.opacity(0.5));
-            } else {
-                // Sessions task STEP 1: the empty card's buttons carry the
-                // dock's 10 px inner padding on each side, Send and Stop
-                // alike — the two card states of the same button.
-                button = button
-                    .label("Stop")
-                    .with_size(px(15. / 0.875))
-                    .h(theme::DOCK_CONTROL_H)
-                    .danger()
-                    .px(theme::DOCK_CHIP_PAD_X);
-            }
+            // Stop: solid `#FF2E88` with a filled 11 px `#2B0014` square.
+            button = button
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(theme::dock_stop_bg())
+                        .foreground(theme::dock_stop_text())
+                        .hover(theme::dock_stop_bg())
+                        .active(theme::dock_stop_bg()),
+                )
+                .bg(theme::dock_stop_bg())
+                .text_color(theme::dock_stop_text())
+                .rounded(px(8.))
+                .w(px(32.))
+                .h(px(32.))
+                .child(div().w(px(11.)).h(px(11.)).bg(theme::dock_stop_text()))
+                .when(send_disabled, |this| this.opacity(0.5));
             button
         } else {
             let mut button = Button::new("send");
-            if dock {
-                // Send: solid cyan with the kit's up arrow in `#04141B`.
-                button = button
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .color(theme::nn_cyan())
-                            .foreground(theme::dock_send_text())
-                            .hover(theme::nn_cyan())
-                            .active(theme::nn_cyan()),
-                    )
-                    .bg(theme::nn_cyan())
-                    .text_color(theme::dock_send_text())
-                    .rounded(px(8.))
-                    .icon(IconName::ArrowUp)
-                    .w(px(32.))
-                    .h(px(32.))
-                    .when(send_disabled, |this| this.opacity(0.5));
-            } else {
-                // Sessions task STEP 1: the empty card's Send carries the
-                // dock's 10 px inner padding on each side.
-                button = button
-                    .label("Send")
-                    .with_size(px(15. / 0.875))
-                    .h(theme::DOCK_CONTROL_H)
-                    .primary()
-                    .px(theme::DOCK_CHIP_PAD_X);
-            }
+            // Send: solid cyan with the kit's up arrow in `#04141B`.
+            button = button
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(theme::nn_cyan())
+                        .foreground(theme::dock_send_text())
+                        .hover(theme::nn_cyan())
+                        .active(theme::nn_cyan()),
+                )
+                .bg(theme::nn_cyan())
+                .text_color(theme::dock_send_text())
+                .rounded(px(8.))
+                .icon(IconName::ArrowUp)
+                .w(px(32.))
+                .h(px(32.))
+                .when(send_disabled, |this| this.opacity(0.5));
             button
         };
         let send_button = send_button.on_prepaint({
@@ -524,39 +472,30 @@ impl ChatView {
         });
 
         let (folder_control, effort_control, permission_control) =
-            self.folder_and_effort_controls(weak.clone(), tokens, cx, dock);
+            self.folder_and_effort_controls(weak.clone(), cx);
         let task_line = self.task_section(weak.clone(), probe.clone(), dock);
         // Status strip task STEP 3: the model name moves next to the effort
         // control ("High"), muted — the context figure lives in the status
         // strip now, and the strip's SPEED cell carries the rates. Window
-        // dock card task: in the dock it is plain text — `#A99BE8`, `#12303A`
+        // task: in both cards it is plain text — `#A99BE8`, `#12303A`
         // on hover, radius 6.
-        let model_name = if dock {
-            div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                // Dock-polish task STEP 1: chip text 15 px, the row's one
-                // control height.
-                .flex()
-                .items_center()
-                .h(theme::DOCK_CONTROL_H)
-                .text_size(px(15.))
-                .rounded(px(6.))
-                // Dock cells task STEP 2: 10 px inner padding each side, the
-                // same as the folder chip, High and Send/Stop, so the row's
-                // chips all match.
-                .px(theme::DOCK_CHIP_PAD_X)
-                .text_color(theme::dock_control_model_text())
-                .hover(|style| style.bg(theme::dock_control_hover_bg()))
-                .child(MODEL)
-        } else {
-            div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .text_sm()
-                .text_color(tokens.colors.muted_foreground)
-                .child(MODEL)
-        };
+        let model_name = div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            // Dock-polish task STEP 1: chip text 15 px, the row's one
+            // control height.
+            .flex()
+            .items_center()
+            .h(theme::DOCK_CONTROL_H)
+            .text_size(px(15.))
+            .rounded(px(6.))
+            // Dock cells task STEP 2: 10 px inner padding each side, the
+            // same as the folder chip, High and Send/Stop, so the row's
+            // chips all match.
+            .px(theme::DOCK_CHIP_PAD_X)
+            .text_color(theme::dock_control_model_text())
+            .hover(|style| style.bg(theme::dock_control_hover_bg()))
+            .child(MODEL);
         // Window dock card task: the text box loses its own background,
         // border, radius and shadow — the dock's card (main.rs) draws them
         // around the text box and its controls. Point 2 of the same task:
@@ -731,10 +670,8 @@ impl ChatView {
             .flex()
             .flex_row()
             .items_center()
-            // Window dock card task: in the dock the controls sit 14 px
-            // apart; the empty card keeps the row's 8 px gap.
-            .when(dock, |this| this.gap(px(14.)))
-            .when(!dock, |this| this.gap_2())
+            // Window task: the controls sit 14 px apart in both cards.
+            .gap(px(14.))
             // Dock cells task STEP 2: in the dock the chips start on the same
             // vertical line as the text box's left border, so the row carries
             // no horizontal padding of its own; the empty card keeps its 12 px.
@@ -889,7 +826,7 @@ impl ChatView {
             .into_any_element()
     }
 
-    pub(crate) fn composer_card(&self, window: &Window, cx: &mut Context<Self>, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, tokens: &SemanticThemeTokens) -> Div {
+    pub(crate) fn composer_card(&self, window: &Window, cx: &mut Context<Self>, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, _tokens: &SemanticThemeTokens) -> Div {
         // Piece 10 step 6b: one composer card used in both states. The
         // card carries the skin's surfaces — `#081820E0` over the
         // wallpaper, a 10 px rounding, the `--nn-line` edge and the drop
@@ -899,7 +836,7 @@ impl ChatView {
         // task STEP 2: the empty session keeps this card as it is; the
         // session with messages draws the same rows in the bottom dock.
         let (task_line, text_box, controls_row) =
-            self.composer_rows(window, cx, weak.clone(), probe.clone(), tokens, false);
+            self.composer_rows(window, cx, weak.clone(), probe.clone(), _tokens, false);
         let composer_focused = self
             .textarea
             .read(cx)
