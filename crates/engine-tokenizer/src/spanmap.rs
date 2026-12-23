@@ -5,14 +5,14 @@
 pub(crate) fn fx_hash(bytes: &[u8]) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     let mut h = bytes.len() as u64;
-    let mut chunks = bytes.chunks_exact(8);
-    for c in chunks.by_ref() {
-        h = (h ^ u64::from_le_bytes(c.try_into().unwrap()))
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        h = (h ^ u64::from_le_bytes(c))
             .wrapping_mul(K)
             .rotate_left(5);
     }
     let mut tail = 0u64;
-    for &b in chunks.remainder() {
+    for &b in rest {
         tail = (tail << 8) | b as u64;
     }
     (h ^ tail).wrapping_mul(K)

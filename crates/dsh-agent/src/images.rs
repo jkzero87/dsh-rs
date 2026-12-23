@@ -110,8 +110,8 @@ const B64_ALPHABET: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrst
 /// the image bytes need no crate of their own.
 fn base64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    let mut chunks = data.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, rest) = data.as_chunks::<3>();
+    for &chunk in chunks {
         let n =
             u32::from(chunk[0]) << 16 | u32::from(chunk[1]) << 8 | u32::from(chunk[2]);
         out.push(B64_ALPHABET[(n >> 18) as usize & 0x3f] as char);
@@ -119,7 +119,7 @@ fn base64_encode(data: &[u8]) -> String {
         out.push(B64_ALPHABET[(n >> 6) as usize & 0x3f] as char);
         out.push(B64_ALPHABET[n as usize & 0x3f] as char);
     }
-    match chunks.remainder() {
+    match rest {
         [] => {}
         [b0] => {
             let n = u32::from(*b0) << 16;
