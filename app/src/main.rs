@@ -374,6 +374,10 @@ struct ChatView {
     sessions: HashMap<String, SessionChat>,
     /// The session on screen. Always `Some` after `new`.
     active: Option<String>,
+    /// The focus handle tracked by the root div: a click that no child took
+    /// focuses it by itself, which releases the focus held by the text box
+    /// or the search field — the cursor goes away and the hints come back.
+    root_focus: FocusHandle,
     /// The sidebar rows from the last `session/list` response, plus the live
     /// dots (piece 10 step 4b).
     rows: Vec<SessionRow>,
@@ -550,6 +554,7 @@ impl ChatView {
         let mut view = Self {
             sessions,
             active: Some(first_id),
+            root_focus: cx.focus_handle(),
             rows: Vec::new(),
             // Dock-polish task STEP 3: no row hovered, no card shown.
             row_hover: None,
@@ -2422,6 +2427,7 @@ impl Render for ChatView {
         let wallpaper = self.theme_dir.join("wallpaper.jpg");
         div()
             .key_context(CHAT_CONTEXT)
+            .track_focus(&self.root_focus)
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::on_input_escape))
             // Sessions task STEP 3: Ctrl+K focuses the sidebar's search
