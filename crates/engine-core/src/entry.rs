@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::api::{generate, Engine, E5Api};
-use crate::conversation::{Conversation, Finish, RunOptions};
+use crate::conversation::{Conversation, Event, Finish, RunOptions};
+use crate::serve::serve;
+use engine_tokenizer::Tokenizer;
 
 /// The C entry point of native/e5/e5_api.h: 0 when ok; on an error its text goes to stderr and the return is 1.
 /// Reads E5_REQUESTS (jsonl: name, input, output), E5_NAMES (comma separated) and E5_OUT.
@@ -68,7 +70,7 @@ fn run_resume(
                 eos: &[],
                 cancel: None,
             },
-            &mut |_token: i32| {},
+            &mut |_event: Event| {},
         )?;
         // B: the same input again, no stops: it resumes at the snapshot at K.
         let b = conversation.run(
@@ -80,7 +82,7 @@ fn run_resume(
                 eos: &[],
                 cancel: None,
             },
-            &mut |_token: i32| {},
+            &mut |_event: Event| {},
         )?;
         // The snapshot of where B left live: the position L and the bytes it holds.
         let l = conversation.snapshot_here(engine)?;
@@ -102,7 +104,7 @@ fn run_resume(
                 eos: &[],
                 cancel: None,
             },
-            &mut |_token: i32| {},
+            &mut |_event: Event| {},
         )?;
         // D: I2 again, no stops: it resumes at the snapshot L.
         let d = conversation.run(
@@ -114,7 +116,7 @@ fn run_resume(
                 eos: &[],
                 cancel: None,
             },
-            &mut |_token: i32| {},
+            &mut |_event: Event| {},
         )?;
         // The first conversation closes before E's second one opens on the same slot.
         conversation.close(engine)?;
@@ -141,7 +143,7 @@ fn run_resume(
                 eos: &[],
                 cancel: Some(&*flag),
             },
-            &mut |_token: i32| {},
+            &mut |_event: Event| {},
         );
         let e1_return = Instant::now();
         handle
@@ -166,7 +168,7 @@ fn run_resume(
                 eos: &[],
                 cancel: None,
             },
-            &mut |_token: i32| {},
+            &mut |_event: Event| {},
         )?;
         e_conversation.close(engine)?;
         let line = resume_line(
@@ -252,6 +254,28 @@ fn env_or_err(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("e5_main: {name} is not set"))
 }
 
+/// E5_MODE=serve: the tokenizer of DSH_TOKENIZER_DIR and the end tokens of E5_EOS (default 248044,248046), then
+/// `serve` over stdin and stdout.
+fn run_serve(engine: &Engine) -> Result<(), String> {
+    let dir = env_or_err("DSH_TOKENIZER_DIR")?;
+    let mut tokenizer = Tokenizer::load(&dir)?;
+    let eos_raw = std::env::var("E5_EOS").unwrap_or_else(|_| "248044,248046".to_string());
+    let mut eos: Vec<i32> = Vec::new();
+    for word in eos_raw.split(',').map(str::trim).filter(|word| !word.is_empty()) {
+        let id: i32 = word
+            .parse()
+            .map_err(|_| format!("e5_main: E5_EOS word '{word}' is not a token id"))?;
+        eos.push(id);
+    }
+    if eos.is_empty() {
+        return Err("e5_main: E5_EOS carries no token id".to_string());
+    }
+    let stdin = std::io::stdin();
+    let reader = std::io::BufReader::new(stdin);
+    let stdout = std::io::stdout();
+    serve(engine, &mut tokenizer, reader, stdout.lock(), engine.max_context(), &eos)
+}
+
 fn run(api: *const E5Api) -> Result<(), String> {
     if api.is_null() {
         return Err("e5_main: null api".to_string());
@@ -261,6 +285,12 @@ fn run(api: *const E5Api) -> Result<(), String> {
     let engine = Engine::new(unsafe { *api });
     if engine.n_sessions() < 1 {
         return Err(format!("e5_main: the engine holds {} sessions", engine.n_sessions()));
+    }
+
+    // E5_MODE=serve answers Basalt's line protocol on stdin/stdout, one request at a time; the other modes do
+    // not change and nothing else writes stdout in this mode.
+    if std::env::var("E5_MODE").map(|mode| mode == "serve").unwrap_or(false) {
+        return run_serve(&engine);
     }
 
     let requests_path = env_or_err("E5_REQUESTS")?;

@@ -3,7 +3,7 @@
 //! stop, the same input again, a snapshot here and two runs over live plus two tokens, the limit of three
 //! snapshots keeping the first, and an engine error emptying the conversation.
 
-use engine_core::{resume_at, Conversation, Engine, Finish, RunOptions, Snapshot};
+use engine_core::{resume_at, Conversation, Engine, Event, Finish, RunOptions, Snapshot};
 use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -253,6 +253,7 @@ fn fake_api(fake: &mut Fake) -> (engine_core::E5Api, *mut Fake) {
         ctx: ptr as *mut c_void,
         n_sessions: 4,
         n_vocab: VOCAB,
+        max_context: 4096,
         max_window: Some(fake_max_window),
         prepare: None,
         kv_back: Some(fake_kv_back),
@@ -316,7 +317,7 @@ fn run_plain(
             eos: &[],
             cancel: None,
         },
-        &mut |_token: i32| {},
+        &mut |_event: Event| {},
     )
 }
 
@@ -546,7 +547,7 @@ fn an_end_token_ends_the_run_and_live_is_right() {
     let input: Vec<i32> = (1..=8).collect();
     let mut conv = Conversation::new(0);
 
-    // The fake emits 100 then 101; 101 is in eos, so the run stops after it. on_token sees both, in order.
+    // The fake emits 100 then 101; 101 is in eos, so the run stops after it. on_event sees both tokens, in order.
     let mut seen: Vec<i32> = Vec::new();
     let run = conv
         .run(
@@ -558,7 +559,11 @@ fn an_end_token_ends_the_run_and_live_is_right() {
                 eos: &[101],
                 cancel: None,
             },
-            &mut |token| seen.push(token),
+            &mut |event| {
+                if let Event::Token(token) = event {
+                    seen.push(token);
+                }
+            },
         )
         .expect("the fake engine serves");
     assert_eq!(run.finish, Finish::Stop);
@@ -592,7 +597,7 @@ fn a_cancel_during_the_second_part_of_a_read_restores_the_snapshot() {
                 eos: &[],
                 cancel: Some(&flag),
             },
-            &mut |_token| {},
+            &mut |_event: Event| {},
         )
         .expect("the fake engine serves");
     assert_eq!(a.finish, Finish::Cancel);
@@ -620,7 +625,7 @@ fn a_cancel_during_the_second_part_of_a_read_restores_the_snapshot() {
                 eos: &[],
                 cancel: None,
             },
-            &mut |_token| {},
+            &mut |_event: Event| {},
         )
         .expect("the fake engine serves");
     assert_eq!(b.resumed_at, 4);
@@ -651,7 +656,7 @@ fn a_cancel_while_writing_then_live_plus_two_tokens_continues_with_no_restore() 
                 eos: &[],
                 cancel: Some(&flag),
             },
-            &mut |_token| {},
+            &mut |_event: Event| {},
         )
         .expect("the fake engine serves");
     assert_eq!(a.finish, Finish::Cancel);
@@ -678,7 +683,7 @@ fn a_cancel_while_writing_then_live_plus_two_tokens_continues_with_no_restore() 
                 eos: &[],
                 cancel: None,
             },
-            &mut |_token| {},
+            &mut |_event: Event| {},
         )
         .expect("the fake engine serves");
     assert_eq!(b.resumed_at, 9);

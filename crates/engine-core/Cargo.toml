@@ -9,3 +9,4 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 serde_json = "1.0.157"
+engine-tokenizer = { path = "../engine-tokenizer" }

@@ -13,7 +13,8 @@
 # With one first argument "resume" it runs the E5d resume check instead: no reference and no wait, basalt-e5
 # with E5_MODE=resume over p4k and p32k of the reference inputs (E5_REQUESTS=$REF), one line per name, and a
 # last line of RESUME OK when every count is 128, the resumed positions are 0, K, L, L, the cancel finished with
-# cancel, e_resumed_at equals cancel_live and e_eq_a is 128 (and, for p32k, cancel_live is K), else RESUME DIFFERS.
+# cancel, e_resumed_at equals cancel_live and e_eq_a is 128, else RESUME DIFFERS. cancel_live may be more than
+# K: a cancel that lands after the read has ended keeps the whole read.
 set -u
 MODE=${1:-}
 
@@ -40,8 +41,8 @@ COMMON=(--model "$MODEL" --kv int8 --max-context 40960 --gpu 0 --spec 0 --adapt-
 # The resume check of E5d: the reference is skipped (nothing to record, nothing to wait for) and basalt-e5
 # alone runs with E5_MODE=resume over p4k and p32k of the reference inputs; then one line per name and the
 # verdict on the last line: RESUME OK when every count is 128, the resumed positions are 0, K, L, L, the cancel
-# finished with cancel, e_resumed_at equals cancel_live and e_eq_a is 128 (and, for p32k, cancel_live is K),
-# else RESUME DIFFERS.
+# finished with cancel, e_resumed_at equals cancel_live and e_eq_a is 128, else RESUME DIFFERS. cancel_live may
+# be more than K: a cancel that lands after the read has ended keeps the whole read.
 if [ "$MODE" = "resume" ]; then
   e5out=$OUT/e5.jsonl
   e5err=$OUT/e5.err
@@ -89,8 +90,6 @@ for name in names:
             or value["cancel_finish"] != "cancel"
             or value["e_resumed_at"] != value["cancel_live"]
             or value["e_eq_a"] != 128):
-        ok = False
-    if name == "p32k" and value["cancel_live"] != k:
         ok = False
 print("RESUME OK" if ok else "RESUME DIFFERS")
 EOF

@@ -8,7 +8,9 @@
 mod api;
 mod conversation;
 mod entry;
+mod serve;
 
 pub use api::{generate, Engine, E5Api, Generated};
-pub use conversation::{resume_at, Conversation, Finish, Run, RunOptions, Snapshot};
+pub use conversation::{resume_at, Conversation, Event, Finish, Run, RunOptions, Snapshot};
 pub use entry::e5_main;
+pub use serve::serve;

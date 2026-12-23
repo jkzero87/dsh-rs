@@ -21,6 +21,7 @@ typedef struct E5Api {
     void* ctx;                                      ///< the C++ side's context; every call takes it as its first argument
     int32_t n_sessions;                             ///< the sessions the engine holds (valid slots: 0 .. n_sessions - 1)
     int32_t n_vocab;                                ///< the model's vocabulary size (the logits buffer's size)
+    int64_t max_context;                             ///< the context the engine holds: the positions one conversation may read up to
     int32_t (*max_window)(void*, int32_t slot);     ///< rows one decode window holds; negative: error (last_error)
     int32_t (*prepare)(void*, int32_t slot);        ///< takes the memory the session will hold
     int32_t (*kv_back)(void*, int32_t slot, int64_t positions);   ///< backs `positions` positions of KV

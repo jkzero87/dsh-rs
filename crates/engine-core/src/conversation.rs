@@ -31,6 +31,19 @@ pub enum Finish {
     Cancel,
 }
 
+/// What one run tells its caller along the way: where the read resumed, when the read is over, and every
+/// generated token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// The position the run resumes at, before the read starts.
+    Resumed(usize),
+    /// The prompt is read: after `end_prompt` and before the first decode. A read that was cancelled sends no
+    /// `ReadDone`.
+    ReadDone,
+    /// One generated token, after its `decode_kept`.
+    Token(i32),
+}
+
 /// What one run does over its input: where the read stops, how many tokens it makes, which generated tokens end
 /// it, and the cancel flag another thread may set.
 pub struct RunOptions<'a> {
@@ -47,14 +60,6 @@ pub struct RunOptions<'a> {
 /// Whether the cancel flag is set (`None` never cancels).
 fn cancelled(cancel: Option<&AtomicI32>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Acquire) != 0)
-}
-
-/// The pointer Basalt's read checks to decide whether to stop, or null when there is no cancel. `AtomicI32` has
-/// the same size, alignment and bit validity as `i32`, so the reference is a valid `&i32`.
-fn stop_ref(cancel: Option<&AtomicI32>) -> Option<&i32> {
-    // SAFETY: AtomicI32 is repr(C) over the i32 storage, so its layout is i32's; the reference stays valid for
-    // the prefill call the pointer goes to, and Basalt only reads it atomically.
-    cancel.map(|flag| unsafe { &*(flag as *const AtomicI32 as *const i32) })
 }
 
 /// What one run produced: the fields of `Generated` plus the position the run resumed at and why it ended.
@@ -136,19 +141,20 @@ impl Conversation {
 
     /// Runs `input` on the conversation, reading only what the resume point leaves, taking a snapshot at every
     /// stop between the resume point and the end of the read, generating `max_new` tokens and leaving the
-    /// conversation at the tokens the engine consumed. `on_token` sees every generated token, in order, after
-    /// `decode_kept`. A generated token in `eos` ends the run with `Finish::Stop`; the cancel flag ending the run
-    /// early gives `Finish::Cancel` (a read cancel restores the newest kept snapshot, a write cancel keeps the
-    /// tokens so far). On any engine error the conversation empties out (live and snapshots) before the error
-    /// comes back: a half-read conversation is never reused.
+    /// conversation at the tokens the engine consumed. `on_event` sees the resume point before the read,
+    /// `Event::ReadDone` after `end_prompt` and before the first decode, and every generated token after its
+    /// `decode_kept`; a read that was cancelled sends no `ReadDone`. A generated token in `eos` ends the run with
+    /// `Finish::Stop`; the cancel flag ending the run early gives `Finish::Cancel` (a read cancel restores the
+    /// newest kept snapshot, a write cancel keeps the tokens so far). On any engine error the conversation
+    /// empties out (live and snapshots) before the error comes back: a half-read conversation is never reused.
     pub fn run(
         &mut self,
         engine: &Engine,
         input: &[i32],
         options: RunOptions<'_>,
-        on_token: &mut dyn FnMut(i32),
+        on_event: &mut dyn FnMut(Event),
     ) -> Result<Run, String> {
-        match self.run_inner(engine, input, options, on_token) {
+        match self.run_inner(engine, input, options, on_event) {
             Ok(run) => Ok(run),
             Err(text) => {
                 self.live.clear();
@@ -163,7 +169,7 @@ impl Conversation {
         engine: &Engine,
         input: &[i32],
         options: RunOptions<'_>,
-        on_token: &mut dyn FnMut(i32),
+        on_event: &mut dyn FnMut(Event),
     ) -> Result<Run, String> {
         let RunOptions {
             stops,
@@ -196,7 +202,6 @@ impl Conversation {
         let start = Instant::now();
         let n = input.len();
         let slot = self.slot;
-        let stop = stop_ref(cancel);
 
         // 1. The resume point: the room first, then the recurrent state when the point is below live and a snapshot
         // holds it.
@@ -227,6 +232,7 @@ impl Conversation {
         // a part that ends at a stop, the snapshot goes there. The cancel flag goes to every prefill and is
         // checked after every prefill and before every snapshot: when it is set the read is unknown, so the run
         // restores the newest kept snapshot instead.
+        on_event(Event::Resumed(resume));
         let end_all = n - 1;
         let mut stops_ordered: Vec<usize> = Vec::new();
         {
@@ -250,7 +256,7 @@ impl Conversation {
                 0,
                 (end_all - at) as i32,
                 end < end_all,
-                stop,
+                cancel,
             )?;
             at = end;
             if cancelled(cancel) {
@@ -259,17 +265,18 @@ impl Conversation {
             self.take_snapshot(engine, end as i64)?;
         }
         if at < end_all {
-            engine.prefill(slot, &input[at..end_all], at as i64, 0, (end_all - at) as i32, false, stop)?;
+            engine.prefill(slot, &input[at..end_all], at as i64, 0, (end_all - at) as i32, false, cancel)?;
             if cancelled(cancel) {
                 return self.cancelled_read(engine, input, resume, start);
             }
         }
 
         // 4. end_prompt, then the decode loop: the cancel flag is checked before every decode, a generated token
-        // in eos ends the run with Stop, and on_token sees every generated token after decode_kept.
+        // in eos ends the run with Stop, and on_event sees every generated token after decode_kept. ReadDone
+        // comes after end_prompt and before the first decode; the cancelled read above never comes here.
         engine.end_prompt(slot)?;
+        on_event(Event::ReadDone);
         let prompt_ms = start.elapsed().as_secs_f64() * 1000.0;
-
         let start = Instant::now();
         let want_logits = max_new > 0 && engine.n_vocab() > 0;
         let mut row_tokens = [0i32; 1];
@@ -302,7 +309,7 @@ impl Conversation {
             if tokens.is_empty() && want_logits {
                 top20 = top_k(&logits, 20);
             }
-            on_token(last);
+            on_event(Event::Token(last));
             tokens.push(last);
             if eos.contains(&last) {
                 finish = Finish::Stop;

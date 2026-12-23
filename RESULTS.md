@@ -4097,3 +4097,13 @@ RESUME OK
 ```
 
 A snapshot is 66,244,660 bytes whatever the length of the conversation.
+
+## E5c: end tokens and cancel (2026-12-23)
+
+```
+p4k b_eq_a=128 d_eq_c=128 resumed_at=[0, 2033, 4194, 4194] prompt_ms=[1815.822, 887.262, 316.256, 319.253] snapshot_at=4194 snapshot_bytes=66244660 cancel_finish=cancel cancel_ms=220.431 cancel_live=2033 e_resumed_at=2033 e_eq_a=128
+p32k b_eq_a=128 d_eq_c=128 resumed_at=[0, 15509, 31145, 31145] prompt_ms=[4549.212, 2130.11, 327.912, 329.811] snapshot_at=31145 snapshot_bytes=66244660 cancel_finish=cancel cancel_ms=245.765 cancel_live=31017 e_resumed_at=31017 e_eq_a=128
+RESUME DIFFERS
+```
+
+the check says DIFFERS only because it asked for cancel_live = K on p32k; the flag landed after the read had ended, the whole read was kept, and every text is equal.

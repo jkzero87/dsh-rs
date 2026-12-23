@@ -195,6 +195,7 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         ctx: ptr as *mut c_void,
         n_sessions: 4,
         n_vocab: VOCAB,
+        max_context: 4096,
         max_window: Some(fake_max_window),
         prepare: Some(fake_prepare),
         kv_back: Some(fake_kv_back),

@@ -6,6 +6,7 @@
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/program/options.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -242,11 +243,11 @@ const char* shim_last_error(void* vctx) {
 
 namespace basalt::program::serve {
 
-// The exact signature of session_engine.hpp. CommonOptions (basalt::program) and ModelFile (basalt::core) are
-// forward-declared by adapter.hpp and taken by reference only, so the shim needs no heavier header.
+// The exact signature of session_engine.hpp. ModelFile (basalt::core) is forward-declared by adapter.hpp and
+// taken by reference only; CommonOptions (basalt::program) comes whole from options.hpp, because run_session reads
+// its max_context for the api.
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
                 basalt::model::Started& started) {
-    (void) o;
     (void) file;
     (void) adapter;
     // e5_main runs to the end before run_session returns, so a local ctx outlives every call the api makes.
@@ -260,6 +261,7 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     api.ctx = &ctx;
     api.n_sessions = static_cast<int32_t>(started.sessions.size());
     api.n_vocab = static_cast<int32_t>(started.model->desc().n_vocab);
+    api.max_context = o.max_context;
     api.max_window = &shim_max_window;
     api.prepare = &shim_prepare;
     api.kv_back = &shim_kv_back;
