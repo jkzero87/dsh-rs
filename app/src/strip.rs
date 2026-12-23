@@ -378,7 +378,180 @@ fn strip_separator() -> Div {
     div().w_px().bg(theme::dock_cell_sep())
 }
 
+/// Window task: the title bar's time and step data — the old TIME cell's
+/// values moved out of the bottom dock, plus the step counter.
+pub(crate) struct TitleTask {
+    /// The step counter: the todo list's count, or the running turn's
+    /// "STEP n/m" line; `None` when neither exists.
+    pub counter: Option<state::StepCount>,
+    /// The counter's item text, with the "STEP n/m" prefix removed.
+    pub item_text: Option<String>,
+    /// The time's main value: the elapsed label running, the worked time
+    /// idle, or "WAITING FOR YOU" / "COMPACTING" in amber.
+    pub time_value: String,
+    /// The time's detail: the estimate running, "finished 14:24" idle.
+    pub time_detail: String,
+    /// The value's colour: amber when waiting or compacting, else the ink.
+    pub time_color: Hsla,
+    /// The background jobs ("2 jobs running") while there are any.
+    pub jobs_text: Option<String>,
+}
+
+/// The running turn's "STEP <n>/<m>" counter, from the first line of an
+/// assistant text: 1 <= n <= m <= 20. `None` when the line does not carry
+/// one.
+fn step_line_counter(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("STEP")?.trim_start();
+    let digits_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits_end == 0 {
+        return None;
+    }
+    let n: usize = rest[..digits_end].parse().ok()?;
+    let after = &rest[digits_end..];
+    let after_slash = after.strip_prefix('/')?;
+    let total_end = after_slash
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(after_slash.len());
+    if total_end == 0 {
+        return None;
+    }
+    let m: usize = after_slash[..total_end].parse().ok()?;
+    if !(1..=20).contains(&n) || !(1..=20).contains(&m) || n > m {
+        return None;
+    }
+    Some((n, m))
+}
+
 impl ChatView {
+
+    /// Window task: the title bar's time and step data. `None` when the
+    /// session has no messages. The step counter is the todo list's
+    /// `step_count` when there is one; otherwise, while the turn runs, the
+    /// last assistant text after the last user message whose first line
+    /// starts with "STEP <n>/<m>" (1 <= n <= m <= 20) — the same progress
+    /// (n - 0.5) / m feeds the time estimate. The model step number is
+    /// gone; the background jobs count stays while it is above 0.
+    pub(crate) fn title_task(&mut self) -> Option<TitleTask> {
+        if self.active_items().is_empty() {
+            return None;
+        }
+        let (running, waiting, compacting, jobs, todo_count, step_line) = {
+            let chat = self.active_chat();
+            let todo_count = chat.and_then(|chat| {
+                let todos = chat.state.todos.as_deref()?;
+                step_count(todos, chat.state.todos_stale)
+            });
+            let step_line = if todo_count.is_none()
+                && chat.is_some_and(|chat| chat.running)
+            {
+                chat.and_then(|chat| {
+                    let items = &chat.state.items;
+                    let last_user =
+                        items.iter().rposition(|item| item.kind == ItemKind::User)?;
+                    items[last_user + 1..]
+                        .iter()
+                        .rev()
+                        .filter(|item| item.kind == ItemKind::AssistantText)
+                        .find_map(|item| {
+                            let line = item.text.lines().next()?;
+                            step_line_counter(line).map(|(n, m)| (n, m, line.to_string()))
+                        })
+                })
+            } else {
+                None
+            };
+            (
+                chat.is_some_and(|chat| chat.running),
+                chat.is_some_and(|chat| chat.state.waiting_for_approval()),
+                chat.is_some_and(|chat| matches!(chat.state.status, Status::Compacting)),
+                chat.map(|chat| chat.state.running_jobs).unwrap_or(0),
+                todo_count,
+                step_line,
+            )
+        };
+        let counter = match todo_count {
+            Some(count) => Some(count),
+            None => step_line.map(|(n, m, line)| state::StepCount {
+                word: "STEP",
+                completed: n - 1,
+                total: m,
+                current: n,
+                current_content: Some(line),
+                progress: (n as f64 - 0.5) / m as f64,
+                half: Some(n - 1),
+            }),
+        };
+        let item_text = counter.as_ref().and_then(|count| {
+            count
+                .current_content
+                .as_deref()
+                .map(strip_step_prefix)
+        });
+        // The estimate carries the same progress as the counter.
+        let eta = self.active.clone().and_then(|id| {
+            let progress = counter.as_ref().map_or(0.0, |count| count.progress);
+            self.session_eta_text_with(&id, progress, counter.is_some())
+        });
+        let elapsed = if running {
+            elapsed_label(self.active_started())
+        } else {
+            None
+        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let tz_offset = local_utc_offset_secs();
+        let today = local_day_number(now_ms, tz_offset);
+        let (worked, finished) = self
+            .active
+            .as_deref()
+            .and_then(|id| self.rows.iter().find(|row| row.id == id))
+            .map(|row| {
+                let worked = (row.turns > 0).then(|| idle_worked_label(row.worked_ms));
+                (worked, Some(clock_label(row.updated, tz_offset, today)))
+            })
+            .unwrap_or((None, None));
+        let (time_value, time_detail) = if waiting {
+            ("WAITING FOR YOU".to_string(), String::new())
+        } else if compacting {
+            ("COMPACTING".to_string(), String::new())
+        } else if running {
+            (
+                elapsed.unwrap_or_else(|| "—".to_string()),
+                eta.unwrap_or_default(),
+            )
+        } else {
+            (
+                worked.unwrap_or_else(|| "—".to_string()),
+                finished
+                    .map(|finished| format!("finished {finished}"))
+                    .unwrap_or_default(),
+            )
+        };
+        let time_color = if waiting || compacting {
+            theme::nn_amber()
+        } else {
+            theme::nn_ink()
+        };
+        let jobs_text = (jobs > 0).then(|| {
+            if jobs == 1 {
+                "1 job running".to_string()
+            } else {
+                format!("{jobs} jobs running")
+            }
+        });
+        Some(TitleTask {
+            counter,
+            item_text,
+            time_value,
+            time_detail,
+            time_color,
+            jobs_text,
+        })
+    }
 
     pub(crate) fn status_text(&self) -> String {
         // The strip follows the session on screen (piece 10 step 4b): its
@@ -469,17 +642,55 @@ impl ChatView {
         text
     }
 
+    /// Window task: the same estimate as [`Self::session_eta_text`], but
+    /// the progress and the task-list flag come from the caller — the title
+    /// bar's counter may be a "STEP n/m" line rather than a todo list.
+    fn session_eta_text_with(
+        &mut self,
+        session_id: &str,
+        progress: f64,
+        has_task_list: bool,
+    ) -> Option<String> {
+        let chat = self.sessions.get_mut(session_id)?;
+        let waiting = chat.state.waiting_for_approval();
+        let elapsed_min = chat
+            .started
+            .map(|started| started.elapsed().as_secs_f64() / 60.0)
+            .unwrap_or(0.0);
+        let prompt_chars = chat
+            .state
+            .items
+            .iter()
+            .rev()
+            .find(|item| item.kind == ItemKind::User)
+            .map_or(0, |item| item.text.chars().count());
+        if waiting {
+            return chat.eta_frozen.clone();
+        }
+        let text = eta::estimate_text(
+            &self.task_minutes,
+            elapsed_min,
+            progress,
+            has_task_list,
+            prompt_chars,
+        );
+        if text.is_some() {
+            chat.eta_frozen = text.clone();
+        }
+        text
+    }
+
     /// Status strip task STEP 3: the status strip that replaces the footer
     /// line. It sits directly under the composer rows — the caller adds it
     /// to the bottom dock, edge to edge and down to the window's bottom edge —
-    /// in four cells with thin separators: TIME, CONTEXT, SESSION TOKENS and
-    /// SPEED. Each cell carries a small HUD label, a main value, the bar and
-    /// one detail line; a missing value is a dash. Under 900 px of dock
-    /// width the four cells become two rows of two (`narrow`, dock-polish
-    /// task STEP 1). The empty session, connecting and server-stopped states
-    /// keep the footer's text: one muted line. The probe keeps the footer's
-    /// keys — "footer" in both maps — so the layout tests measure the strip
-    /// where they measured the footer.
+    /// in three cells with thin separators: CONTEXT, SESSION TOKENS and
+    /// SPEED, one row at every width (the TIME cell moved to the title bar).
+    /// Each cell carries a small HUD label, a main value, the bar and
+    /// one detail line; a missing value is a dash. The empty session,
+    /// connecting and server-stopped states keep the footer's text: one
+    /// muted line. The probe keeps the footer's keys — "footer" in both
+    /// maps — so the layout tests measure the strip where they measured the
+    /// footer.
     pub(crate) fn status_strip(
         &mut self,
         window: &Window,
@@ -487,7 +698,6 @@ impl ChatView {
         tokens: &SemanticThemeTokens,
         probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
         text_probe: Rc<RefCell<HashMap<String, String>>>,
-        narrow: bool,
     ) -> Option<Div> {
         let status_text = self.status_text();
         let strip_idle_and_empty = empty_session
@@ -533,16 +743,11 @@ impl ChatView {
             );
         }
 
-        // The session's data for the four cells. Everything the cells read
-        // is cloned out here, so the borrow ends before the ETA freeze is
-        // written. Window dock task STEP 3: the SPEED cell also draws the
-        // session's last 30 step rates (`step_rates`) as a column chart.
+        // The session's data for the three cells. Everything the cells read
+        // is cloned out here. Window dock task STEP 3: the SPEED cell also
+        // draws the session's last 30 step rates (`step_rates`) as a column
+        // chart.
         let (
-            running,
-            waiting,
-            compacting,
-            step,
-            jobs,
             context_tokens,
             cache_percent,
             tok_per_s,
@@ -550,17 +755,11 @@ impl ChatView {
             tokens_read,
             tokens_written,
             tokens_cached,
-            progress,
             step_rates,
         ) = self
             .active_chat()
             .map(|chat| {
                 (
-                    chat.running,
-                    chat.state.waiting_for_approval(),
-                    matches!(chat.state.status, Status::Compacting),
-                    chat.state.step,
-                    chat.state.running_jobs,
                     chat.state.context_tokens,
                     chat.state.cache_percent,
                     chat.state.tok_per_s,
@@ -568,19 +767,10 @@ impl ChatView {
                     chat.state.tokens_read,
                     chat.state.tokens_written,
                     chat.state.tokens_cached,
-                    chat.state.todos
-                        .as_deref()
-                        .and_then(|todos| step_count(todos, chat.state.todos_stale))
-                        .map(|count| count.progress),
                     chat.state.step_rates.clone(),
                 )
             })
             .unwrap_or((
-                false,
-                false,
-                false,
-                0,
-                0,
                 None,
                 None,
                 None,
@@ -588,80 +778,8 @@ impl ChatView {
                 0,
                 0,
                 0,
-                None,
                 Vec::new(),
             ));
-        // Correction 1b: the strip's estimate is the active session's own.
-        let eta = self
-            .active
-            .clone()
-            .and_then(|id| self.session_eta_text(&id));
-        // The TIME cell's elapsed label while the turn runs, and the idle
-        // figures from the session's row: the worked time and the finish
-        // clock. The row may not exist yet (a brand-new session); those
-        // cells show their dash.
-        let elapsed = if running {
-            elapsed_label(self.active_started())
-        } else {
-            None
-        };
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let tz_offset = local_utc_offset_secs();
-        let today = local_day_number(now_ms, tz_offset);
-        let (worked, finished) = self
-            .active
-            .as_deref()
-            .and_then(|id| self.rows.iter().find(|row| row.id == id))
-            .map(|row| {
-                // Dock-polish task STEP 1: the idle TIME value shows whole
-                // seconds under a minute ("8s"); a session with a finished
-                // turn never shows a dash. A row without turns has none
-                // yet, so it keeps its dash.
-                let worked = (row.turns > 0).then(|| idle_worked_label(row.worked_ms));
-                (worked, Some(clock_label(row.updated, tz_offset, today)))
-            })
-            .unwrap_or((None, None));
-
-        // TIME: running — the elapsed label as the value ("24m") with the
-        // progress bar and the estimate plus the step count under it
-        // ("15–35m left · step 142", window dock task STEP 3); idle the
-        // session's worked time and the finish clock. Compacting and waiting
-        // for approval replace the main value, in amber.
-        let time_value = if waiting {
-            "WAITING FOR YOU".to_string()
-        } else if compacting {
-            "COMPACTING".to_string()
-        } else if running {
-            elapsed.clone().unwrap_or_else(|| "—".to_string())
-        } else {
-            worked.unwrap_or_else(|| "—".to_string())
-        };
-        let time_color = if waiting || compacting {
-            theme::nn_amber()
-        } else {
-            theme::nn_ink()
-        };
-        // TIME, dock cells task STEP 2: the detail in two parts. Running —
-        // the step count (and the background jobs) at the left edge, the
-        // estimate at the right ("step 142" | "15–35m left"). Idle — the
-        // left part empty, the finish clock at the right ("finished 14:24").
-        let (time_detail_left, time_detail_right) = if running {
-            (
-                state::time_running_muted(step, jobs),
-                eta.clone().unwrap_or_default(),
-            )
-        } else {
-            (
-                String::new(),
-                match &finished {
-                    Some(finished) => format!("finished {finished}"),
-                    None => "—".to_string(),
-                },
-            )
-        };
 
         // CONTEXT: the context window's use, "69%" over the bar and
         // "90K of 131K"; value and bar amber from 80 %, the bar a cyan →
@@ -703,12 +821,11 @@ impl ChatView {
         let (speed_detail_left, speed_detail_right) =
             state::speed_muted(avg_tok_per_s, cache_percent);
 
-        // The whole line, for the text probe: the four main values joined,
+        // The whole line, for the text probe: the three main values joined,
         // as the footer joined its parts.
         text_probe.borrow_mut().insert(
             "footer".into(),
             [
-                time_value.clone(),
                 context_value.clone(),
                 tokens_value.clone(),
                 speed_value.clone(),
@@ -717,29 +834,12 @@ impl ChatView {
         );
 
         // Window dock task STEP 3, dock-polish task STEP 1, dock cells task
-        // STEP 2: the four cells — TIME, CONTEXT, TOKENS, SPEED — each with
-        // its tint, its HUD label in the cell's colour and its own bar: TIME
-        // a progress bar, CONTEXT a cyan → magenta gradient (amber from 80 %),
-        // TOKENS the read/written shares, SPEED a column chart of the
-        // session's last 30 step rates, filled from the right. The cells fill
-        // the dock edge to edge.
-        let time_cell = strip_cell(
-            "time",
-            "TIME",
-            time_value,
-            time_color,
-            StripBar::Fill(
-                progress.unwrap_or(0.0),
-                theme::dock_cell_time_color(),
-                None,
-            ),
-            time_detail_left,
-            time_detail_right,
-            theme::dock_cell_time_tint(),
-            theme::dock_cell_time_color(),
-            &probe,
-            window,
-        );
+        // STEP 2: the three cells — CONTEXT, TOKENS, SPEED — each with
+        // its tint, its HUD label in the cell's colour and its own bar:
+        // CONTEXT a cyan → magenta gradient (amber from 80 %), TOKENS the
+        // read/written shares, SPEED a column chart of the session's last 30
+        // step rates, filled from the right. The cells fill the dock edge to
+        // edge, in one row at every width.
         let context_cell = strip_cell(
             "context",
             "CONTEXT",
@@ -828,43 +928,17 @@ impl ChatView {
                     probe.borrow_mut().insert("footer".into(), bounds);
                 }
             });
-        if narrow {
-            // Under 900 px of dock width the four cells become two rows of
-            // two (dock-polish task STEP 1).
-            strip = strip
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .w_full()
-                        .child(time_cell)
-                        .child(strip_separator())
-                        .child(context_cell),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .w_full()
-                        .child(tokens_cell)
-                        .child(strip_separator())
-                        .child(speed_cell),
-                );
-        } else {
-            strip = strip.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .child(time_cell)
-                    .child(strip_separator())
-                    .child(context_cell)
-                    .child(strip_separator())
-                    .child(tokens_cell)
-                    .child(strip_separator())
-                    .child(speed_cell),
-            );
-        }
+        strip = strip.child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .child(context_cell)
+                .child(strip_separator())
+                .child(tokens_cell)
+                .child(strip_separator())
+                .child(speed_cell),
+        );
         Some(strip)
     }
 

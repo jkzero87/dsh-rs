@@ -399,17 +399,18 @@ impl ChatView {
                             // task": answer it by itself instead of waiting
                             // for the user.
                             self.auto_grant(&session_id, id, cx);
-                        } else {
-                            // One notification per new card: a repeated
-                            // request id does not set `approval_shown`, so
-                            // the same ask never notifies twice.
-                            self.notify(NotifyEvent::ApprovalNeeded { command }, cx);
+                            // Window task: the grant answered the card, so
+                            // no attention hint rises for it.
+                            return false;
                         }
+                        // One notification per new card: a repeated
+                        // request id does not set `approval_shown`, so
+                        // the same ask never notifies twice.
+                        self.notify(NotifyEvent::ApprovalNeeded { command }, cx);
                     }
-                    // Images: the card landed, but the desktop is not asked
-                    // for attention for it — the request is answered here,
-                    // auto-granted or waiting on the card.
-                    return false;
+                    // Window task: the card waits for Juan — the pump raises
+                    // the window's attention hint for it.
+                    return approval_shown;
                 }
                 false
             }

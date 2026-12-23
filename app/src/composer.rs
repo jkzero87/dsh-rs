@@ -250,6 +250,12 @@ impl ChatView {
                 if todos.is_empty() {
                     return None;
                 }
+                // Window task: in the dock the folded card is gone — the
+                // title bar's counter carries the fold — and the unfolded
+                // one is only the list, without the header line.
+                if dock && folded {
+                    return None;
+                }
                 // STEP 1 of the status strip task: one pure count behind the
                 // line — the word (TASK/STEP/DONE), the current position
                 // ("STEP 3/4", not the finished count) and the bar's half
@@ -370,7 +376,11 @@ impl ChatView {
                             ),
                     )
                     .child(marker_box(if folded { "▸" } else { "▾" }));
-                section = section.child(task_line);
+                // Window task: the dock draws no header line — folded, the
+                // card is gone; unfolded, only the list shows.
+                if !dock {
+                    section = section.child(task_line);
+                }
                 if !folded {
                     for entry in &todos {
                         // The 2026-12-21 task: while the list is stale the

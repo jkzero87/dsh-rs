@@ -1595,6 +1595,98 @@ impl Render for ChatView {
             }
             group
         });
+        // Window task: the time and the steps leave the bottom dock for the
+        // title bar — the counter tag and the segment bar as the dock's task
+        // line draws them, the item text as the only part that shrinks, and
+        // the time in MONO 14 px.
+        let title_task = self.title_task();
+        let title_section = title_task.map(|task| {
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .whitespace_nowrap();
+            if let Some(count) = &task.counter {
+                let weak_counter = weak.clone();
+                row = row
+                    .child(
+                        div()
+                            .id("title-counter")
+                            .flex_shrink_0()
+                            .bg(theme::dock_tag_bg())
+                            .text_color(theme::dock_tag_text())
+                            .rounded(px(3.))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .font_family(theme::MONO)
+                            .text_size(theme::TEXT_LABEL)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                if let Some(view) = weak_counter.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        if let Some(chat) = view.active_chat_mut() {
+                                            chat.todo_folded = !chat.todo_folded;
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .child(format!(
+                                "{} {}/{}",
+                                count.word, count.current, count.total
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(theme::dock_segment_bar(
+                                count.completed,
+                                count.half,
+                                count.total,
+                            )),
+                    );
+            }
+            if let Some(jobs) = &task.jobs_text {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(theme::TEXT_SMALL)
+                        .text_color(theme::nn_dim_ink())
+                        .child(jobs.clone()),
+                );
+            }
+            if let Some(text) = &task.item_text {
+                row = row.child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(320.))
+                        .text_size(theme::TEXT_SMALL)
+                        .text_color(theme::nn_dim_ink())
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(text.clone()),
+                );
+            }
+            let mut time = div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .font_family(theme::MONO)
+                .text_size(px(14.))
+                .text_color(task.time_color)
+                .child(task.time_value.clone());
+            if !task.time_detail.is_empty() {
+                time = time.child(
+                    div()
+                        .text_color(theme::nn_dim_ink())
+                        .child(format!(" · {}", task.time_detail)),
+                );
+            }
+            row.child(time)
+        });
         let title_bar = div()
             .flex_shrink_0()
             .on_prepaint({
@@ -1648,6 +1740,8 @@ impl Render for ChatView {
                             .child(element)
                         }
                     })
+                    .child(div().flex_1())
+                    .when_some(title_section, |this, element| this.child(element))
                     .child(div().flex_1())
                     .when(!self.sidebar && working_count > 0, |this| {
                         this.child(working_badge)
@@ -1814,14 +1908,6 @@ impl Render for ChatView {
         // standalone card that used to sit above the composer is gone.
 
         let empty_session = self.active_items().is_empty();
-        // Window dock task STEP 2, dock-polish task STEP 1: the narrow rule
-        // — under 900 px of dock width the dock's four cells become two
-        // rows of two (the bigger cells need the room at the new sizes).
-        // The dock spans the chat area (the window minus the sidebar when it
-        // shows); the dragged reading width no longer feeds it.
-        let chat_area_width = f32::from(window.bounds().size.width)
-            - if self.sidebar { sidebar_width } else { 0. };
-        let strip_narrow = chat_area_width < 900.;
         // Status strip task STEP 3: the empty session carries its status
         // text under the centred block, as the footer did; the session
         // with messages carries the cells in the bottom dock (below).
@@ -1831,7 +1917,6 @@ impl Render for ChatView {
             &tokens,
             probe.clone(),
             self.text_probe.clone(),
-            strip_narrow,
         );
 
         // Window dock task STEP 2: the conversation area and the bottom

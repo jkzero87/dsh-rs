@@ -731,12 +731,12 @@ async fn footer_cells_span_the_dock_width(cx: &mut TestAppContext) {
     );
 }
 
-/// Dock-polish task STEP 1, dock cells task STEP 2: inside the dock, the four
+/// Dock-polish task STEP 1, dock cells task STEP 2: inside the dock, the three
 /// cells reach both side edges and the bottom, each keeps its 18 px of padding
 /// inside, and their three rows sit at the same height across the cells. Row 1
 /// puts the label at the left padding and the value at the right padding on one
 /// baseline; the fixed-height bar row (16 px, the thin bars centred in it) and
-/// the detail row share their origins across the four cells.
+/// the detail row share their origins across the three cells.
 #[gpui_kit::test]
 async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext) {
     const W: f32 = 1700.;
@@ -773,13 +773,13 @@ async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext
             .cloned()
             .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
     };
-    let cells = ["time", "context", "tokens", "speed"];
+    let cells = ["context", "tokens", "speed"];
     let near = |a: f32, b: f32| (a - b).abs() <= 1.;
 
     // The first cell reaches the dock's left edge and the last one its right
-    // edge: the four cells plus the 1 px separators fill the dock.
+    // edge: the three cells plus the 1 px separators fill the dock.
     let dock = get("dock");
-    let first = get("cell-time");
+    let first = get("cell-context");
     let last = get("cell-speed");
     assert!(
         near(
@@ -831,7 +831,7 @@ async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext
         );
     }
 
-    // The rows sit at the same height in the four cells: same origin for
+    // The rows sit at the same height in the three cells: same origin for
     // every row type across the cells, and the bar row's fixed height.
     for suffix in ["label", "value", "bar", "detail"] {
         let origin_y = |cell: &str| {
@@ -879,8 +879,8 @@ async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext
             DOCK_VALUE_SIZE,
             DOCK_CELL_ROW1_L,
         ));
-        let label = get("cell-time-label");
-        let value = get("cell-time-value");
+        let label = get("cell-context-label");
+        let value = get("cell-context-value");
         let label_baseline = f32::from(label.origin.y) + drop_label;
         let value_baseline = f32::from(value.origin.y) + drop_value;
         assert!(
@@ -891,15 +891,14 @@ async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext
     .unwrap();
 }
 
-/// Dock cells task STEP 2: the four dock cells keep the same fixed height at
-/// three window widths — the wide four-cell dock (1700 px and 1300 px) and the
-/// narrow two-by-two dock (1000 px with the sidebar). The rows' fixed heights
-/// do not depend on the width, so all four cells share one height at every
+/// Dock cells task STEP 2: the three dock cells keep the same fixed height at
+/// three window widths (1700 px, 1300 px and 1000 px). The rows' fixed heights
+/// do not depend on the width, so all three cells share one height at every
 /// width, and that height is the same across the three widths.
 #[gpui_kit::test]
 async fn dock_cells_keep_equal_heights_at_three_widths(cx: &mut TestAppContext) {
     const H: f32 = 800.;
-    let cells = ["time", "context", "tokens", "speed"];
+    let cells = ["context", "tokens", "speed"];
     let mut height_at: Vec<(f32, f32)> = Vec::new(); // (width, cell height)
     for w in [1700., 1300., 1000.] {
         let capture = probe();
@@ -934,7 +933,7 @@ async fn dock_cells_keep_equal_heights_at_three_widths(cx: &mut TestAppContext) 
                 .cloned()
                 .unwrap_or_else(|| panic!("no bounds for `{name}` at {w} px"))
         };
-        // The four cells share one height at this width.
+        // The three cells share one height at this width.
         let mut first: Option<f32> = None;
         for cell in cells {
             let h = f32::from(get(&format!("cell-{cell}")).size.height);
@@ -1066,8 +1065,9 @@ async fn speed_chart_slots_fill_from_the_right(cx: &mut TestAppContext) {
     }
 }
 
-/// Dock-polish task STEP 1: the idle TIME cell — under one minute it shows
-/// whole seconds ("8s"), never a dash when the session has a finished turn.
+/// Dock-polish task STEP 1: the idle title-bar time — under one minute it
+/// shows whole seconds ("8s"), never a dash when the session has a finished
+/// turn. The TIME data left the strip for the title bar (`title_task`).
 #[gpui_kit::test]
 async fn idle_time_cell_shows_seconds_not_a_dash(cx: &mut TestAppContext) {
     let capture = probe();
@@ -1112,19 +1112,14 @@ async fn idle_time_cell_shows_seconds_not_a_dash(cx: &mut TestAppContext) {
         window.render_frame(cx);
     })
     .unwrap();
-    let text = cx.update(|app| {
+    let time_value = cx.update(|app| {
         let view = view.clone();
-        view.update(app, |v, _| {
-            v.text_probe
-                .borrow()
-                .get("footer")
-                .cloned()
-                .unwrap_or_default()
-        })
+        view.update(app, |v, _| v.title_task().map(|task| task.time_value))
     });
-    assert!(
-        text.starts_with("8s · "),
-        "the idle TIME cell does not show seconds: {text:?}"
+    assert_eq!(
+        time_value.as_deref(),
+        Some("8s"),
+        "the idle title-bar time does not show seconds: {time_value:?}"
     );
 }
 
@@ -1133,7 +1128,7 @@ async fn idle_time_cell_shows_seconds_not_a_dash(cx: &mut TestAppContext) {
 /// JetBrains Mono, registered like the theme does) renders the longest strings
 /// the cells can show; at 1000 px the dock gives every cell enough room for
 /// row 1's label + value and row 3's two detail parts. The wide layout without
-/// the sidebar is the narrowest case: four cells share the 1000 px dock.
+/// the sidebar is the narrowest case: three cells share the 1000 px dock.
 #[gpui_kit::test]
 async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
     const W: f32 = 1000.;
@@ -1195,14 +1190,6 @@ async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
         }
         w
     };
-    // The longest value the TIME cell shows, in the window's font family at
-    // the value size. Weight 400 snaps to the embedded 500 face, so MEDIUM
-    // is the face the value renders in.
-    let value = width(DOSSIS_FAMILY, FontWeight::MEDIUM, DOCK_VALUE_SIZE, "WAITING FOR YOU");
-    assert!(
-        value <= content,
-        "the longest value is cut at 1000 px: {value} px of text in {content} px of cell"
-    );
     // The longest label, in the monospace family at the label size.
     let label = width(MONO, FontWeight::NORMAL, DOCK_LABEL_SIZE, "SESSION TOKENS");
     assert!(
@@ -1220,10 +1207,8 @@ async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
     let value_at = |text: &str| width(DOSSIS_FAMILY, FontWeight::MEDIUM, DOCK_VALUE_SIZE, text);
     let detail_at = |text: &str| width(DOSSIS_FAMILY, FontWeight::MEDIUM, DOCK_DETAIL_SIZE, text);
 
-    // Row 1 — the four cells' label + value. TIME carries the longest value
-    // ("WAITING FOR YOU", the approval state); CONTEXT the longest label.
+    // Row 1 — the three cells' label + value. CONTEXT the longest label.
     let row1 = [
-        ("TIME", label_at("TIME"), value_at("WAITING FOR YOU")),
         ("CONTEXT", label_at("CONTEXT"), value_at("100%")),
         ("TOKENS", label_at("TOKENS"), value_at("999K")),
         ("SPEED", label_at("SPEED"), value_at("1024 tok/s")),
@@ -1235,12 +1220,10 @@ async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
              {label_w} + {value_w} + {gap} gap in {content} px of cell"
         );
     }
-    // Row 3 — the four cells' detail-left + detail-right, at the figures the
-    // cells show in their canonical form (dock cells task STEP 2): TIME's
-    // step count and estimate, CONTEXT's window share, TOKENS' read/written,
-    // SPEED's cache share and average.
+    // Row 3 — the three cells' detail-left + detail-right, at the figures the
+    // cells show in their canonical form (dock cells task STEP 2): CONTEXT's
+    // window share, TOKENS' read/written, SPEED's cache share and average.
     let row3 = [
-        ("TIME", detail_at("step 999"), detail_at("15–35m left")),
         ("CONTEXT", detail_at(""), detail_at("131K / 131K")),
         ("TOKENS", detail_at("1.5M read"), detail_at("1.1M written")),
         ("SPEED", detail_at("cache 100%"), detail_at("avg 1024")),
@@ -1252,21 +1235,8 @@ async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
              {left_w} + {right_w} + {gap} gap in {content} px of cell"
         );
     }
-    // The jobs suffix is the one detail figure that does not fit the canonical
-    // width at 1000 px: TIME's left part with it ellipses by a few px. Measured
-    // and reported here, not asserted (dock cells task STEP 2).
-    let jobs_left = detail_at("step 999 · 12 jobs running");
-    let jobs_right = detail_at("15–35m left");
     println!(
-        "1000 px dock: content {content} px; value {value} px; label {label} px; \
-         row1 TIME {} + {}; row3 TIME step {} + eta {}; jobs suffix {} + {} = {}",
-        label_at("TIME"),
-        value_at("WAITING FOR YOU"),
-        detail_at("step 999"),
-        jobs_right,
-        jobs_left,
-        jobs_right,
-        jobs_left + jobs_right,
+        "1000 px dock: content {content} px; label {label} px",
     );
 }
 
@@ -4389,6 +4359,10 @@ async fn task_line_is_the_first_row_of_the_composer_card_below_the_transcript(
                             status: TodoStatus::Pending,
                         },
                     ]);
+                    // Window task: the dock no longer draws the folded header
+                    // line (the title bar's counter carries it), so the list
+                    // is unfolded here to be the composer's first row.
+                    chat.todo_folded = false;
                 }
             }
             view

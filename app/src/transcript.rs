@@ -84,7 +84,7 @@ impl ChatView {
             .items_center()
             .gap_1()
             .px_4()
-            .text_sm()
+            .text_base()
             // The line is muted, like the reasoning rows it replaces.
             .text_color(theme::nn_dim_ink())
             .cursor_pointer()
@@ -193,10 +193,10 @@ impl ChatView {
                     })
                     .w_full()
                     .px_4()
-                    .text_sm()
+                    .text_base()
                     // Design task step 3: reasoning rows are the most muted
                     // tone in the transcript.
-                    .text_color(theme::nn_dim_ink().alpha(0.65))
+                    .text_color(theme::nn_dim_ink().alpha(0.85))
                     .cursor_pointer()
                     .on_click({
                         let weak = weak.clone();
@@ -236,8 +236,8 @@ impl ChatView {
                             div()
                                 .px_6()
                                 .pb_2()
-                                .text_sm()
-                                .text_color(theme::nn_dim_ink().alpha(0.65))
+                                .text_base()
+                                .text_color(theme::nn_dim_ink().alpha(0.85))
                                 .child(item.text.clone()),
                         )
                 } else {
@@ -321,7 +321,7 @@ impl ChatView {
                 div()
                     .w_full()
                     .px_4()
-                    .text_sm()
+                    .text_base()
                     // Layout probe (layout_test): see the reasoning row.
                     .on_prepaint({
                         let probe = self.bounds_probe.clone();
@@ -343,7 +343,7 @@ impl ChatView {
                             )
                             .child(
                                 div()
-                                    .text_color(theme::nn_dim_ink())
+                                    .text_color(theme::nn_ink())
                                     .flex_shrink_0()
                                     .child(format!("{} ", tool.name)),
                             )
@@ -351,7 +351,7 @@ impl ChatView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_color(theme::nn_dim_ink().alpha(0.8))
+                                    .text_color(theme::nn_dim_ink())
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .child(argument),
