@@ -3971,3 +3971,41 @@ This is a deliberate difference from dsh, which refuses before looking at the
 content. The reason, from the session corpus: in 112 sessions, 112 of 2,028
 edits were refused only by the version check — 60 not read, 52 changed since
 read — and each such refusal cost about 3 more calls.
+
+## Draft model A/B (2026-12-23)
+
+The agent-tuned draft model (omkardamame/Qwen4-35B-A3B-DFlash2-v1) was A/B
+tested against the stock pack on 10 requests, same server, same flags, one
+group each; full output in scratch/gpu/drafter-test/stdout, run script
+scratch/drafter/run.sh:
+
+```
+request      group     stock     agent   ratio stock tok/win agent tok/win
+req-01.json      T     181.2     199.4   1.100          2.7          3.1
+req-02.json      T     142.6     155.7   1.092          2.0          2.1
+req-03.json      T     152.1     162.2   1.066          2.3          2.3
+req-04.json      T     150.4     173.8   1.156          2.2          2.4
+req-05.json      T     166.6     168.6   1.012          2.5          2.3
+req-06.json      T     162.9     192.8   1.184          2.5          3.1
+req-07.json      T     178.5     196.7   1.102          2.9          2.8
+req-08.json      E     185.2     170.0   0.918          3.0          2.3
+req-09.json      E     271.0     334.1   1.233          5.5          6.2
+req-10.json      E     160.9     230.8   1.434          2.7          4.2
+median ratio  T: 1.100   E: 1.233   all: 1.101
+requests faster with agent: 9 of 10 measured
+VERDICT: ADOPT
+```
+
+The rule was: adopt when the median ratio is 1.05 or more and at least 7 of
+the 10 requests are faster. Both hold (median ratio 1.101, 9 of 10 faster),
+so the test gave ADOPT and the pack became the production one on
+2026-12-23: ~/bin/manifiestate_qwen4 now points MODEL at
+Qwen4-35B-A3B-NVFP4-agentdraft.basalt (backup:
+manifiestate_qwen4.pre-agentdraft); the stock pack stays in place.
+
+Two facts to keep in mind with these numbers:
+
+- Over requests 1 to 6 (reasoning) tokens per window went from 2.35 to 2.44
+  and ms per window from 14.9 to 14.1.
+- The new pack is 380 MB smaller, so part of the gain may come from the draft
+  model's rounding and not from its training.

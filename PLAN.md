@@ -110,7 +110,7 @@ All done, each with its commit:
 Second GPU (when it is mounted): measure one card against two, then choose the mode.
 
 ## Own engine
-Base: Basalt at 4 bits, plus 16-token copy windows after qwen4_fast. See local-llm-lab notes/2026-12-20-engine-ab.md.
+Base: Basalt at 4 bits with an agent-tuned draft model (RESULTS.md, 2026-12-23). Wide copy windows dropped: edits are 4% of the time and Basalt 0.11.0 has them. Order: fix the summary re-read in dsh-rs, own draft model, bridge (E5b) and conversation memory (E5d) on Basalt 0.11.0. Engine A/B: local-llm-lab notes/2026-12-20-engine-ab.md.
 - [x] E1 prompt segments
 - [x] E2 tokenizer
 - [x] E3a reply parser (thinking, text, tool calls)
