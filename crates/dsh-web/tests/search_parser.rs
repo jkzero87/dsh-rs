@@ -264,7 +264,7 @@ fn exa_result_mentioning_unavailable_is_not_a_block() {
     let text = "Title: Contexts reference - GitHub Docs\nURL: https://docs.github.com/en/actions/reference/workflows-and-actions/contexts\nPublished: N/A\nAuthor: N/A\nHighlights:\n* **Contexts:** You can use most contexts at any point in your workflow, including when *default variables* would be unavailable. For example, you can use contexts with expressions to perform initial processing before the job is routed to a runner for execution.\n";
     let body = format!(
         "event: message\ndata: {}",
-        serde_json::json!({"result":{"content":[{"type":"text","text":text}]}}).to_string()
+        serde_json::json!({"result":{"content":[{"type":"text","text":text}]}})
     );
     let items = parse_exa(&body).expect("exa result with 'unavailable' must parse");
     assert!(!items.is_empty());
@@ -277,7 +277,7 @@ fn exa_result_mentioning_unavailable_still_parses_second() {
     let text = "Title: Contexts reference - GitHub Docs\nURL: https://docs.github.com/en/actions/reference/workflows-and-actions/contexts\nPublished: N/A\nAuthor: N/A\nHighlights:\n* **Contexts:** You can use most contexts at any point in your workflow, including when *default variables* would be unavailable. For example, you can use contexts with expressions to perform initial processing before the job is routed to a runner for execution.\n";
     let body = format!(
         "event: message\ndata: {}",
-        serde_json::json!({"result":{"content":[{"type":"text","text":text}]}}).to_string()
+        serde_json::json!({"result":{"content":[{"type":"text","text":text}]}})
     );
     let items = parse_exa(&body).expect("exa result with 'unavailable' must parse");
     assert!(!items.is_empty());

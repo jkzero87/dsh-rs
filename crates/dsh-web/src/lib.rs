@@ -586,13 +586,13 @@ fn scan_tag(html: &str, i: usize) -> Option<TagMatch<'_>> {
                     self_closing,
                 });
             }
-            b'"' => match html[j + 1..].find('"') {
-                Some(k) => j = j + 1 + k + 1,
-                None => return None,
+            b'"' => {
+                let k = html[j + 1..].find('"')?;
+                j = j + 1 + k + 1
             },
-            b'\'' => match html[j + 1..].find('\'') {
-                Some(k) => j = j + 1 + k + 1,
-                None => return None,
+            b'\'' => {
+                let k = html[j + 1..].find('\'')?;
+                j = j + 1 + k + 1
             },
             _ => j += 1,
         }

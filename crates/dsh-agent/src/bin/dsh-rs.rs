@@ -86,9 +86,9 @@ fn run() -> Result<(), String> {
 /// refreshed in the background by `serve`.
 fn library_folder() -> Option<PathBuf> {
     let folder = match std::env::var_os("DSH_RS_LIBRARY") {
-        None => match std::env::var_os("HOME") {
-            Some(home) => PathBuf::from(home).join("biblioteca"),
-            None => return None,
+        None => {
+            let home = std::env::var_os("HOME")?;
+            PathBuf::from(home).join("biblioteca")
         },
         Some(value) => {
             if value.is_empty() {
