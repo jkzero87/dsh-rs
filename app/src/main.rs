@@ -1927,10 +1927,9 @@ impl Render for ChatView {
                 .flex_1()
                 .min_h_0()
                 .relative();
-            // Design task step 3: the reading panel — #050E14 at ~90%, the
-            // dragged text width plus a 24 px gutter each side (sidebar
-            // task step 3), centred; it fills the chat area when the window
-            // is too narrow. It ends at the dock's top edge now.
+            // Window task: the reading panel — #050E14 at ~90% — covers the
+            // whole chat area; the text keeps its own width. It ends at the
+            // dock's top edge.
             chat_area = chat_area.child(
                 div()
                     .absolute()
@@ -1938,9 +1937,7 @@ impl Render for ChatView {
                     .bottom_0()
                     .left_0()
                     .right_0()
-                    .mx_auto()
                     .w_full()
-                    .max_w(px(reading_panel_width))
                     .bg(theme::nn_bg().alpha(0.9))
                     .on_prepaint({
                         let probe = probe.clone();

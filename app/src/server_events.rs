@@ -167,10 +167,10 @@ impl ChatView {
                             self.on_session_search_response(&query, generation, result, cx)
                         }
                         PendingRequest::SessionUpdate { session } => {
-                            self.on_session_update_response(&session, result)
+                            self.on_session_update_response(&session, result, error, cx)
                         }
                         PendingRequest::SessionExport { session } => {
-                            self.on_export_response(&session, result, cx)
+                            self.on_export_response(&session, result, error, cx)
                         }
                     }
                 }

@@ -325,8 +325,22 @@ impl ChatView {
     }
 
     /// Fold a `session/update` answer: on OK, refresh the list so the row
-    /// carries the new title or the archive flag.
-    pub(crate) fn on_session_update_response(&mut self, _session: &str, result: Option<Value>) {
+    /// carries the new title or the archive flag; on error, one muted line
+    /// above the input of the session on screen.
+    pub(crate) fn on_session_update_response(
+        &mut self,
+        _session: &str,
+        result: Option<Value>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(error) = error {
+            if let Some(chat) = self.active_chat_mut() {
+                chat.notice = Some(format!("Could not save the change: {error}"));
+            }
+            cx.notify();
+            return;
+        }
         if result.is_some() {
             self.request_list(None);
         }
@@ -379,24 +393,30 @@ impl ChatView {
         .detach();
     }
 
-    /// Fold the `session/export` answer: the final path as one muted notice
-    /// in the session's transcript.
+    /// Fold the `session/export` answer: one muted line above the input of
+    /// the session on screen — the final path on OK, the reason on error.
     pub(crate) fn on_export_response(
         &mut self,
-        session: &str,
+        _session: &str,
         result: Option<Value>,
+        error: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = result
-            .and_then(|r| r.get("path").and_then(Value::as_str).map(str::to_string))
-        else {
-            return;
+        let notice = match error {
+            Some(error) => format!("Could not export the session: {error}"),
+            None => {
+                let Some(path) = result
+                    .and_then(|r| r.get("path").and_then(Value::as_str).map(str::to_string))
+                else {
+                    return;
+                };
+                format!("Exported to {path}")
+            }
         };
-        let Some(chat) = self.sessions.get_mut(session) else {
-            return;
-        };
-        let ch = chat.state.push_notice(format!("Exported to {path}"));
-        self.sync(session, ch, cx);
+        if let Some(chat) = self.active_chat_mut() {
+            chat.notice = Some(notice);
+        }
+        cx.notify();
     }
 
     // ------------------------------------------------------------------

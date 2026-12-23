@@ -356,13 +356,11 @@ async fn reading_panel_is_centred_and_capped(cx: &mut TestAppContext) {
         .cloned()
         .expect("no chat-column bounds");
 
-    // The column at 1700 px is ~1460 px wide, so the panel must be capped at
-    // the default text width plus the gutter (sidebar task step 3), not
-    // stretched to the column.
-    let cap_width = super::theme::READING_WIDTH_DEFAULT + super::theme::READING_PANEL_GUTTER;
+    // The panel covers the whole chat area: as wide as the chat column.
     assert!(
-        panel.size.width <= px(cap_width + 1.),
-        "the reading panel is wider than the default + gutter ({cap_width}): {panel:?}"
+        (panel.size.width - column.size.width).abs() <= px(1.),
+        "the reading panel is not as wide as the chat column: column {column:?}, \
+         panel {panel:?}"
     );
     // And it must sit centred inside the chat column.
     let column_centre = column.origin.x + column.size.width / 2.;
@@ -471,15 +469,13 @@ async fn reading_layout_holds_at_width(cx: &mut TestAppContext, width: f32) {
         "the reading column is not centred at {width}px: \
          column {column:?}, panel {panel:?}"
     );
-    if width >= 1700. {
-        // Sidebar task step 3: capped at the default text width plus the
-        // gutter, the dragged width's ceiling when no preference is saved.
-        let cap_width = super::theme::READING_WIDTH_DEFAULT + super::theme::READING_PANEL_GUTTER;
-        assert!(
-            panel.size.width <= px(cap_width + 1.),
-            "the panel is wider than the default + gutter at {width}px: {panel:?}"
-        );
-    }
+    // The panel covers the whole chat area: as wide as the chat column at
+    // every width.
+    assert!(
+        (panel.size.width - column.size.width).abs() <= px(1.),
+        "the panel is not as wide as the chat column at {width}px: \
+         column {column:?}, panel {panel:?}"
+    );
 
     // The sidebar, when shown, stays inside the window and clear of the chat
     // column.
@@ -593,15 +589,13 @@ async fn widths_from_preferences_line_up_panel_rows_and_composer(cx: &mut TestAp
             );
         }
 
-        // The panel is the text width plus the gutter, centred in the
-        // chat column: at 1700 px the column is ~1400 px, roomy for every
-        // preference checked, so the panel draws at its full width.
+        // The panel covers the whole chat area: as wide as the chat column,
+        // whatever the reading preference is.
         let column = get("chat-column");
         let panel = get("chat-panel");
-        let want_panel = expect_text + super::theme::READING_PANEL_GUTTER;
         assert!(
-            (f32::from(panel.size.width) - want_panel).abs() <= 1.,
-            "the panel is {panel:?}, expected ~{want_panel}px at {pref:?}"
+            (f32::from(panel.size.width) - f32::from(column.size.width)).abs() <= 1.,
+            "the panel is {panel:?}, not as wide as the column {column:?} at {pref:?}"
         );
         let column_centre = column.origin.x + column.size.width / 2.;
         let panel_centre = panel.origin.x + panel.size.width / 2.;
