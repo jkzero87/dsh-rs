@@ -311,6 +311,9 @@ pub const TEXT_LABEL: Pixels = px(12.);
 /// Body text size, the rem base (design task step 1).
 pub const BODY_FONT_SIZE: Pixels = TEXT_BODY;
 
+/// The title bar's height (window task): the bar and its three sections.
+pub const TITLE_H: Pixels = px(48.);
+
 // The embedded static faces. Dosis ships upstream as a variable font; these
 // are its wght=500/600/700 instances (fonttools varLib.instancer, see
 // RESULTS.md). JetBrains Mono Regular is the only weight embedded. The TTFs

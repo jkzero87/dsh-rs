@@ -722,6 +722,24 @@ impl ChatView {
             if let Some(chat) = self.sessions.get_mut(session) {
                 chat.draft = String::new();
             }
+            // ASK-resume bug fix: the draft an `answer_ask` stored for this
+            // session goes back — to the text box when the session is on
+            // screen, to that chat's draft otherwise.
+            if self.ask_draft.as_ref().is_some_and(|(id, _)| id == session) {
+                if let Some((_, draft)) = self.ask_draft.take() {
+                    if self.active.as_deref() == Some(session) {
+                        let textarea = self.textarea.clone();
+                        let window_handle = self.window_handle;
+                        let _ = cx.update_window(window_handle, |_, window, cx| {
+                            textarea.update(cx, |s, cx| {
+                                s.set_value(&draft, window, cx);
+                            });
+                        });
+                    } else if let Some(chat) = self.sessions.get_mut(session) {
+                        chat.draft = draft;
+                    }
+                }
+            }
             // Piece 10 step 7: the carried text goes out through the shared
             // dispatch. A loaded session never carries a folder (it runs
             // where its log says), and the prompt carries the session's
@@ -732,6 +750,10 @@ impl ChatView {
             self.refresh_row(session);
             return;
         };
+        // ASK-resume bug fix: a failed resume drops the stored draft.
+        if self.ask_draft.as_ref().is_some_and(|(id, _)| id == session) {
+            self.ask_draft = None;
+        }
         // Resume failed: the draft stays in the textarea and the session
         // stays idle, so the user can fix and retry (piece 10 step 4b).
         if let Some(chat) = self.sessions.get_mut(session) {

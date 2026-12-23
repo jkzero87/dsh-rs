@@ -195,8 +195,20 @@ impl ChatView {
             return;
         }
         let draft = self.textarea.read(cx).value().to_string();
+        // ASK-resume bug fix: a session that needs a resume carries the
+        // answer until the resume answers OK, and the OK branch cleans the
+        // text box — so a non-empty draft waits in `ask_draft` and
+        // `on_resume_response` puts it back. The normal path restores the
+        // draft right here, as before.
+        let needs_resume = self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|chat| chat.kind == SessionKind::Loaded && !chat.resumed);
+        if !draft.is_empty() && needs_resume {
+            self.ask_draft = Some((session_id.clone(), draft.clone()));
+        }
         self.send(option, window, cx);
-        if !draft.is_empty() {
+        if !draft.is_empty() && !needs_resume {
             let textarea = self.textarea.clone();
             textarea.update(cx, |s, cx| s.set_value(&draft, window, cx));
         }

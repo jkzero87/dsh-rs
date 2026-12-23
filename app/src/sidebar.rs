@@ -446,7 +446,7 @@ impl ChatView {
                         .child(
                             div()
                                 .absolute()
-                                .top(TITLE_BAR_HEIGHT * -1.)
+                                .top(theme::TITLE_H * -1.)
                                 .left_0()
                                 .w(window.bounds().size.width)
                                 .h(window.bounds().size.height)

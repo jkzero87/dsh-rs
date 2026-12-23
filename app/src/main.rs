@@ -33,7 +33,7 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
-use gpui_kit::component::{ActiveTheme, IconName, Theme, ThemeMode, TitleBar, TITLE_BAR_HEIGHT};
+use gpui_kit::component::{ActiveTheme, IconName, Theme, ThemeMode, TitleBar};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -461,6 +461,12 @@ struct ChatView {
     /// until the first background read answers;
     /// [`ChatView::start_title_status`] is the only writer.
     title_status: Option<title_status::TitleStatus>,
+    /// ASK-resume bug fix (Juan 2026-12-23): the draft an [`answer_ask`]
+    /// stored while its session's resume was in flight — `(session id,
+    /// draft)`. `on_resume_response` takes it when the session matches: on
+    /// success the draft goes back to the text box (session on screen) or
+    /// to that chat's draft; on error it drops.
+    ask_draft: Option<(String, String)>,
     /// Bounds captured during paint by the `on_prepaint` probes in `render`
     /// (composer card, Send/Stop button, footer). The layout tests read this
     /// after a draw; in normal use it is written but never read.
@@ -592,6 +598,8 @@ impl ChatView {
             // tests never start the reads (only `main` calls
             // `start_title_status`).
             title_status: None,
+            // ASK-resume bug fix: no draft stored for a resume yet.
+            ask_draft: None,
             bounds_probe,
             text_probe: Rc::new(RefCell::new(HashMap::new())),
             theme_dir: theme::default_theme_dir(),
@@ -1521,13 +1529,46 @@ impl Render for ChatView {
             .as_ref()
             .and_then(|status| status.git.clone())
             .map(|text| {
-                div()
+                // Window task: two lines in a column — the branch in MAIN,
+                // the state below in SMALL, coloured by the state. Without
+                // " · " there is only the branch.
+                let (branch, rest) = match text.split_once(" · ") {
+                    Some((branch, rest)) => (Some(branch.to_string()), Some(rest.to_string())),
+                    None => (Some(text.clone()), None),
+                };
+                let mut block = div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .font_family(theme::MONO)
-                    .text_size(px(14.))
-                    .text_color(theme::nn_dim_ink())
-                    .child(text)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(17.))
+                            .line_height(px(19.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::nn_ink())
+                            .child(branch.unwrap_or_default()),
+                    );
+                if let Some(rest) = rest {
+                    let detail_color = if rest.ends_with("up to date") {
+                        Hsla::from(rgb(0x7FD6DE))
+                    } else if rest.ends_with("changed") {
+                        theme::nn_amber()
+                    } else if rest.ends_with("to push") {
+                        Hsla::from(rgb(0xFF6FAE))
+                    } else {
+                        Hsla::from(rgb(0x9DBDC2))
+                    };
+                    block = block.child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(detail_color)
+                            .child(rest),
+                    );
+                }
+                block
             });
         let gpu_cards: Vec<title_status::GpuCard> = self
             .title_status
@@ -1539,74 +1580,118 @@ impl Render for ChatView {
                 .whitespace_nowrap()
                 .flex()
                 .flex_row()
-                .items_center()
-                .gap(px(8.));
+                .items_center();
             for (index, card) in gpu_cards.iter().enumerate() {
-                // Every bar gets a label: "GPU" alone, "GPU 1", "GPU 2" ...
-                // with two or more cards. The second label and later sit
+                // Every card gets a label: "GPU" alone, "GPU 1", "GPU 2" ...
+                // with two or more cards. The second card and later sit
                 // 16 px away from the card before it.
                 let label = if gpu_cards.len() >= 2 {
                     format!("GPU {}", index + 1)
                 } else {
                     "GPU".to_string()
                 };
-                group = group.child(
-                    div()
-                        .when(index > 0, |this| this.ml(px(16.)))
-                        .font_family(theme::MONO)
-                        .text_size(px(14.))
-                        .text_color(theme::nn_dim_ink())
-                        .child(label),
-                );
-                let fill_width = if card.total_mb > 0 {
-                    card.used_mb as f32 / card.total_mb as f32 * 80.
-                } else {
-                    0.
-                };
                 let used_gb = f64::from(card.used_mb) / 1024.;
                 let total_gb = f64::from(card.total_mb) / 1024.;
-                // A card at or above 80 degrees paints its temperature amber.
+                // A card at or above 80 degrees paints its temperature hot.
                 let temp_color = if card.temp_c >= 80 {
                     theme::nn_gpu_hot()
                 } else {
-                    theme::nn_dim_ink()
+                    theme::nn_ink()
                 };
-                group = group
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(80.))
-                            .h(px(8.))
-                            .rounded(px(4.))
-                            .bg(theme::nn_gpu_track())
-                            .child(
-                                div()
-                                    .w(px(fill_width))
-                                    .h(px(8.))
-                                    .rounded(px(4.))
-                                    .bg(theme::nn_gpu_fill()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .font_family(theme::MONO)
-                            .text_size(px(14.))
-                            .text_color(theme::nn_dim_ink())
-                            .child(format!("{:.1}/{:.0} GB", used_gb, total_gb))
-                            .child(div().text_color(temp_color).child(format!("{}°", card.temp_c))),
-                    );
+                // Window task: the 80 px bar is gone; the card is a block of
+                // three — the label over "memory", the memory figure, the
+                // temperature — with 14 px between them and 16 px of side
+                // padding. The bottom edge carries the used/total line.
+                let fill_fraction = if card.total_mb > 0 {
+                    card.used_mb as f32 / card.total_mb as f32
+                } else {
+                    0.
+                };
+                group = group.child(
+                    div()
+                        .flex_shrink_0()
+                        .relative()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(14.))
+                        .px(px(16.))
+                        .h(theme::TITLE_H)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .line_height(px(16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Hsla::from(rgb(0xF0B8CE)))
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .line_height(px(16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Hsla::from(rgb(0x9DBDC2)))
+                                        .child("memory"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .child(
+                                    div()
+                                        .text_size(px(24.))
+                                        .line_height(px(24.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::nn_ink())
+                                        .child(format!("{:.1}", used_gb)),
+                                )
+                                .child(
+                                    div()
+                                        .ml(px(5.))
+                                        .text_size(px(15.))
+                                        .text_color(Hsla::from(rgb(0x9DBDC2)))
+                                        .child(format!("/ {:.0} GB", total_gb)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(24.))
+                                .line_height(px(24.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(temp_color)
+                                .child(format!("{}°", card.temp_c)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .bottom_0()
+                                .h(px(3.))
+                                .w(relative(fill_fraction))
+                                .bg(Hsla::from(rgb(0xFF6FAE))),
+                        ),
+                );
             }
             group
         });
         // Window task: the time and the steps leave the bottom dock for the
-        // title bar — the counter and the burning seals, the item text as
-        // the only part that shrinks, and the time in MONO 14 px.
+        // title bar — the steps column and the burning seals, and the time
+        // in VALUE. The middle section's bottom edge carries the counter's
+        // progress while the steps show.
         let title_task = self.title_task();
+        let steps_progress = title_task.as_ref().and_then(|task| {
+            if task.end_sign.is_some() {
+                None
+            } else {
+                task.counter.as_ref().map(|count| count.progress as f32)
+            }
+        });
         let title_section = title_task.map(|task| {
             let mut row = div()
                 .flex()
@@ -1625,7 +1710,7 @@ impl Render for ChatView {
                     img(file)
                         .flex_shrink_0()
                         .w(px(w))
-                        .h(TITLE_BAR_HEIGHT)
+                        .h(px(34.))
                         .object_fit(ObjectFit::Contain)
                         .with_fallback(|| div().into_any_element()),
                 );
@@ -1686,39 +1771,62 @@ impl Render for ChatView {
                             .with_fallback(|| div().into_any_element()),
                     );
                 }
-                row = row
+                // Window task: the steps are a column — "Step n" + "/m" in
+                // MAIN over the item text in SMALL — and the seals sit to
+                // its right. Clicking the column still folds the todo card.
+                let mut column = div()
+                    .id("title-counter")
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .cursor_pointer()
+                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        if let Some(view) = weak_counter.upgrade() {
+                            view.update(cx, |view, cx| {
+                                if let Some(chat) = view.active_chat_mut() {
+                                    chat.todo_folded = !chat.todo_folded;
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
                     .child(
                         div()
-                            .id("title-counter")
-                            .flex_shrink_0()
                             .flex()
                             .flex_row()
-                            .font_family(theme::MONO)
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::BOLD)
-                            .cursor_pointer()
-                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                if let Some(view) = weak_counter.upgrade() {
-                                    view.update(cx, |view, cx| {
-                                        if let Some(chat) = view.active_chat_mut() {
-                                            chat.todo_folded = !chat.todo_folded;
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                            })
+                            .items_baseline()
+                            .whitespace_nowrap()
                             .child(
                                 div()
-                                    .text_color(theme::seal_counter_step())
-                                    .child(format!("{} {}", count.word, count.current)),
+                                    .text_size(px(17.))
+                                    .line_height(px(19.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(Hsla::from(rgb(0xFFB52E)))
+                                    .child(format!("Step {}", count.current)),
                             )
                             .child(
                                 div()
-                                    .text_color(theme::seal_counter_total())
+                                    .text_size(px(17.))
+                                    .line_height(px(19.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(Hsla::from(rgb(0x9DA6C8)))
                                     .child(format!("/{}", count.total)),
                             ),
-                    )
-                    .child(seals);
+                    );
+                if let Some(text) = &task.item_text {
+                    column = column.child(
+                        div()
+                            .max_w(px(260.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(14.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Hsla::from(rgb(0x9DBDC2)))
+                            .child(text.clone()),
+                    );
+                }
+                row = row.child(column).child(seals);
             }
             if let Some(jobs) = &task.jobs_text {
                 row = row.child(
@@ -1729,37 +1837,51 @@ impl Render for ChatView {
                         .child(jobs.clone()),
                 );
             }
-            let item_text = if task.end_sign.is_some() {
-                None
-            } else {
-                task.item_text
-            };
-            if let Some(text) = &item_text {
-                row = row.child(
-                    div()
-                        .min_w_0()
-                        .max_w(px(320.))
-                        .text_size(theme::TEXT_SMALL)
-                        .text_color(theme::nn_dim_ink())
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(text.clone()),
-                );
-            }
+            // Window task: the time in VALUE; a non-empty detail becomes a
+            // column to its right — a SMALL label above the value.
             let mut time = div()
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
-                .font_family(theme::MONO)
-                .text_size(px(14.))
+                .gap(px(10.))
+                .text_size(px(24.))
+                .line_height(px(24.))
+                .font_weight(FontWeight::BOLD)
                 .text_color(task.time_color)
                 .child(task.time_value.clone());
             if !task.time_detail.is_empty() {
+                let detail = task.time_detail.as_str();
+                let (label, value) = if let Some(x) = detail.strip_suffix(" left") {
+                    ("left", x.to_string())
+                } else if let Some(x) = detail.strip_prefix("usually ") {
+                    ("usually", x.to_string())
+                } else if let Some(x) = detail.strip_prefix("finished ") {
+                    ("finished", x.to_string())
+                } else {
+                    ("at", detail.to_string())
+                };
                 time = time.child(
                     div()
-                        .text_color(theme::nn_dim_ink())
-                        .child(format!(" · {}", task.time_detail)),
+                        .flex()
+                        .flex_col()
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Hsla::from(rgb(0x9DBDC2)))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::nn_ink())
+                                .child(value),
+                        ),
                 );
             }
             row.child(time)
@@ -1778,7 +1900,7 @@ impl Render for ChatView {
                 // (the name div ellipsises) instead of pushing the rest out.
                 .min_w_0()
                 .px(px(14.))
-                .h(TITLE_BAR_HEIGHT)
+                .h(theme::TITLE_H)
                 .bg(theme::nn_title_left());
             if !self.sidebar {
                 left = left.child(
@@ -1822,6 +1944,8 @@ impl Render for ChatView {
             })
             .child(
                 TitleBar::new()
+                    // Window task: the taller bar (48 px) in Dosis.
+                    .h(theme::TITLE_H)
                     // Piece 10 step 5: smoked glass `#040E14B3` over the
                     // wallpaper instead of the kit's mix gradient; the
                     // bottom hairline is `--nn-line` via the theme token.
@@ -1836,14 +1960,27 @@ impl Render for ChatView {
                     // background between the middle and the right section.
                     .when_some(left_section, |this, element| this.child(element))
                     .when_some(title_section, |this, element| {
-                        this.child(
-                            element
-                                .flex_1()
-                                .justify_center()
-                                .px(px(14.))
-                                .h(TITLE_BAR_HEIGHT)
-                                .bg(theme::nn_title_middle()),
-                        )
+                        // Window task: the section is the positioning block
+                        // for the progress line at its bottom edge.
+                        let mut element = element
+                            .flex_1()
+                            .justify_center()
+                            .px(px(14.))
+                            .h(theme::TITLE_H)
+                            .bg(theme::nn_title_middle())
+                            .relative();
+                        if let Some(fraction) = steps_progress {
+                            element = element.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .bottom_0()
+                                    .h(px(3.))
+                                    .w(relative(fraction))
+                                    .bg(Hsla::from(rgb(0xFFB52E))),
+                            );
+                        }
+                        this.child(element)
                     })
                     .when(!has_title_section, |this| this.child(div().flex_1()))
                     .when(!self.sidebar && working_count > 0, |this| {
@@ -1853,8 +1990,7 @@ impl Render for ChatView {
                     .when_some(gpu_group, |this, element| {
                         this.child(
                             element
-                                .px(px(14.))
-                                .h(TITLE_BAR_HEIGHT)
+                                .h(theme::TITLE_H)
                                 .bg(theme::nn_title_right()),
                         )
                     }),
@@ -2117,14 +2253,17 @@ impl Render for ChatView {
                         .max_w(px(640.))
                         .flex()
                         .flex_col()
-                        .child(
-                            div()
-                                .w_full()
-                                .text_center()
-                                .text_size(px(22.))
-                                .text_color(theme::nn_ink())
-                                .child("What do you want to do?"),
-                        )
+                        // 48 px title bar: skip the heading on short windows so the centred block clears the footer.
+                        .when(window.viewport_size().height >= px(480.), |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .text_center()
+                                    .text_size(px(22.))
+                                    .text_color(theme::nn_ink())
+                                    .child("What do you want to do?"),
+                            )
+                        })
                         .child(queue_slot)
                         .child(div().mt(px(20.)).child(composer_card)),
                 )
