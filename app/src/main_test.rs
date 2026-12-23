@@ -6,7 +6,7 @@ use std::time::Instant;
 use super::{format_count, WidthDrag, WidthHandle};
 use crate::cli::find_server_above;
 use crate::clock::{
-    civil_from_days, clock_label, elapsed_label, local_day_number,
+    civil_from_days, clock_label, elapsed_label, idle_worked_label, local_day_number,
     local_utc_offset_secs, worked_label,
 };
 use crate::commands::{classify_send, is_unknown_command,
@@ -57,6 +57,19 @@ fn worked_label_formats_minutes_and_hours() {
     assert_eq!(worked_label(45 * 60_000).as_deref(), Some("45m"));
     assert_eq!(worked_label(5_100_000).as_deref(), Some("1h 25m"));
     assert_eq!(worked_label(7_200_000).as_deref(), Some("2h"));
+}
+
+#[test]
+fn idle_worked_label_shows_seconds_under_a_minute() {
+    // Dock-polish task STEP 1: under a minute the idle TIME shows whole
+    // seconds — "8s" — so a session with a finished turn never shows a dash.
+    assert_eq!(idle_worked_label(0), "0s");
+    assert_eq!(idle_worked_label(8_000), "8s");
+    assert_eq!(idle_worked_label(59_999), "59s");
+    // From a minute on it shapes like the row's worked label.
+    assert_eq!(idle_worked_label(60_000), "1m");
+    assert_eq!(idle_worked_label(45 * 60_000), "45m");
+    assert_eq!(idle_worked_label(5_100_000), "1h 25m");
 }
 
 #[test]

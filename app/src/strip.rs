@@ -3,9 +3,17 @@ use gpui_kit::component::SemanticThemeTokens;
 
 /// Status strip task STEP 3: the tooltip entity of the SESSION TOKENS
 /// cell. The cached total is the one number the cells do not show: it lives
-/// here, "38.5M more came from the cache".
-struct StripTooltip {
+/// here, "38.5M more came from the cache". Dock-polish task STEP 3: the
+/// card carries the window's font family set on itself, and every text its
+/// explicit colour — [`strip_tooltip_lines`] is the single source the
+/// contrast test in layout_test.rs walks.
+pub(crate) struct StripTooltip {
     text: String,
+}
+
+/// The tooltip's text as it draws: one line with its explicit colour.
+pub(crate) fn strip_tooltip_lines(text: &str) -> Vec<(String, Hsla)> {
+    vec![(text.to_string(), theme::nn_dim_ink())]
 }
 
 impl Render for StripTooltip {
@@ -19,8 +27,12 @@ impl Render for StripTooltip {
             .border_color(theme::nn_line())
             .rounded(px(6.))
             .text_sm()
-            .text_color(theme::nn_dim_ink())
-            .child(self.text.clone())
+            .font_family(theme::DOSSIS_FAMILY)
+            .children(
+                strip_tooltip_lines(&self.text)
+                    .into_iter()
+                    .map(|(text, color)| div().text_color(color).child(text)),
+            )
     }
 }
 
@@ -42,24 +54,41 @@ enum StripBar {
     Columns(Vec<u32>),
 }
 
-/// Status strip task STEP 3, window dock task STEP 3: one cell of the dock
-/// — the small HUD label in the cell's colour, the main value (20 px,
-/// `nn_ink` unless the caller passes amber), the optional bar and the one
-/// muted line (12 px `#9DBDC4`). The cell's surface is a vertical gradient
-/// from its tint to `#07131C`. The cells are equal width (`flex_1`), so a
-/// number changing inside one never moves the layout; value and muted line
-/// never wrap, so their height never changes either.
+/// A bounds probe callback for [`strip_cell`] and the SPEED chart: the
+/// layout tests read the captured bounds after a draw (dock-polish task
+/// STEP 1). The key is baked in so every row of every cell has its own.
+fn probe_hook(
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    key: String,
+) -> impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static {
+    let probe = probe.clone();
+    move |bounds, _, _| {
+        probe.borrow_mut().insert(key.clone(), bounds);
+    }
+}
+
+/// Status strip task STEP 3, window dock task STEP 3, dock-polish task
+/// STEP 1: one cell of the dock — the small HUD label in the cell's colour
+/// (13 px), the main value (24 px, `nn_ink` unless the caller passes amber),
+/// the bar in its fixed-height row (16 px; the thin bars centred in it) and
+/// the detail line (15 px `#A8C6CC`, 7:1 or better on the tint). The cell
+/// keeps 18 px of padding inside; the four cells fill the dock edge to edge
+/// and down to the window's bottom edge. Every cell draws the same rows at
+/// the same sizes, so the four cells' rows sit at the same height.
 #[allow(clippy::too_many_arguments)]
 fn strip_cell(
+    cell: &str,
     label: &str,
     value: String,
     value_color: Hsla,
-    bar: Option<StripBar>,
-    muted: String,
+    bar: StripBar,
+    detail: String,
     tint: Hsla,
     label_color: Hsla,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Div {
-    let mut cell = div()
+    div()
+        .on_prepaint(probe_hook(probe, format!("cell-{cell}")))
         .flex_1()
         .min_w_0()
         .flex()
@@ -70,36 +99,59 @@ fn strip_cell(
             linear_color_stop(tint, 0.),
             linear_color_stop(theme::dock_bg_bottom(), 1.),
         ))
-        .px(px(8.))
-        .py(px(6.))
-        .child(theme::hud_label_in(label, label_color))
+        .px(theme::DOCK_CELL_PADDING)
+        .py(theme::DOCK_CELL_PADDING)
         .child(
             div()
-                .text_size(px(20.))
+                .on_prepaint(probe_hook(probe, format!("cell-{cell}-label")))
+                .child(theme::hud_label_in(label, label_color)),
+        )
+        .child(
+            div()
+                .on_prepaint(probe_hook(probe, format!("cell-{cell}-value")))
+                .text_size(theme::DOCK_VALUE_SIZE)
                 .text_color(value_color)
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .text_ellipsis()
                 .child(value),
-        );
-    if let Some(bar) = bar {
-        cell = cell.child(match bar {
-            StripBar::Fill(fill, color, gradient) => strip_bar(fill, color, gradient),
+        )
+        .child(strip_bar_row(&bar, cell, probe))
+        .child(
+            // Dock-polish task STEP 1: the detail line wraps instead of
+            // clipping — no text is ever cut, at any dock width. The rows
+            // above it keep their fixed heights, so the four cells' rows
+            // sit at the same height whatever the detail.
+            div()
+                .on_prepaint(probe_hook(probe, format!("cell-{cell}-detail")))
+                .text_size(theme::DOCK_DETAIL_SIZE)
+                .text_color(theme::dock_cell_muted())
+                .child(detail),
+        )
+}
+
+/// The cell's bar row: one fixed height (16 px, dock-polish task STEP 1) so
+/// the four cells' bar rows sit at the same height, whatever the bar. The
+/// thin bars (6 px) are centred in it; the SPEED chart fills the row.
+fn strip_bar_row(
+    bar: &StripBar,
+    cell: &str,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    div()
+        .on_prepaint(probe_hook(probe, format!("cell-{cell}-bar")))
+        .w_full()
+        .h(theme::DOCK_BAR_ROW_H)
+        .flex()
+        .flex_row()
+        .items_center()
+        .child(match bar {
+            StripBar::Fill(fill, color, gradient) => strip_bar(*fill, *color, *gradient),
             StripBar::Shares(read, written, read_color, written_color) => {
-                strip_shares_bar(read, written, read_color, written_color)
+                strip_shares_bar(*read, *written, *read_color, *written_color)
             }
-            StripBar::Columns(rates) => strip_columns_chart(&rates),
-        });
-    }
-    cell.child(
-        div()
-            .text_size(theme::TEXT_LABEL)
-            .text_color(theme::dock_cell_muted())
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .text_ellipsis()
-            .child(muted),
-    )
+            StripBar::Columns(rates) => strip_columns_chart(rates, cell, probe),
+        })
 }
 
 /// Window dock task STEP 3: the bar — a 6 px track (`#12303A`, radius 3)
@@ -157,37 +209,75 @@ fn strip_shares_bar(read: u64, written: u64, read_color: Hsla, written_color: Hs
         })
 }
 
-/// Window dock task STEP 3: the SPEED cell's column chart — 16 px high, the
-/// session's last 30 step rates, oldest first, each column at its share of
-/// the maximum rate and the newest column in the cell's colour; the older
-/// columns `#7D63E0`. A session with none (or a maximum of zero) shows the
-/// empty track.
-fn strip_columns_chart(rates: &[u32]) -> Div {
+/// The SPEED cell's column chart (window dock task STEP 3, dock-polish task
+/// STEP 1): the session's step rates as columns on a dark track — always 30
+/// slots of equal width, filled from the right: the newest rate sits at the
+/// right edge, empty slots stay empty. Each column is scaled to the maximum
+/// rate (a rate above zero always shows at least a sliver); the newest column
+/// is the cell's colour (`#C95EFF`), the older ones `#7D63E0`. A session with
+/// none shows the empty track. `cell` is the SPEED cell's key; every filled
+/// column gets its bounds probed as `cell-{cell}-col-{slot}` for the layout
+/// tests (dock-polish task STEP 1).
+fn strip_columns_chart(
+    rates: &[u32],
+    cell: &str,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    const SLOTS: usize = 30;
     let track = div()
         .w_full()
-        .h(px(16.))
+        .h(theme::DOCK_BAR_ROW_H)
         .rounded(px(3.))
         .bg(theme::dock_bar_track())
         .flex()
         .flex_row()
         .items_end()
-        .gap(px(1.))
         .overflow_hidden();
+    // The chart shows the last 30 rates; the newest sits at the right edge.
+    let shown = &rates[rates.len().saturating_sub(SLOTS)..];
     let max = rates.iter().copied().max().unwrap_or(0);
-    if max == 0 {
-        return track;
-    }
-    let last = rates.len() - 1;
     let mut chart = track;
-    for (i, rate) in rates.iter().enumerate() {
-        // Scaled to their maximum; a small floor keeps a slow step visible.
-        let height = (*rate as f32 / max as f32).max(0.06) * 16.;
-        let color = if i == last {
-            theme::dock_cell_speed_color()
+    for slot in 0..SLOTS {
+        // Counting from the right, slot `SLOTS - 1` is the newest sample:
+        // the sample for this slot sits `SLOTS - 1 - slot` slots from the
+        // right edge, when the chart holds that many samples.
+        let offset = (SLOTS - 1 - slot) as isize;
+        let child = if offset < shown.len() as isize {
+            let rate = shown[shown.len() - 1 - offset as usize];
+            // Scaled to their maximum; a small floor keeps a slow step
+            // visible.
+            let height = if max == 0 {
+                0.
+            } else {
+                ((rate as f32 / max as f32).max(0.06)) * f32::from(theme::DOCK_BAR_ROW_H)
+            };
+            let color = if offset == 0 {
+                theme::dock_cell_speed_color()
+            } else {
+                theme::dock_speed_column()
+            };
+            let key = format!("cell-{cell}-col-{slot}");
+            Some(
+                div()
+                    .on_prepaint(probe_hook(probe, key))
+                    .w_full()
+                    .h(px(height))
+                    .bg(color),
+            )
         } else {
-            theme::dock_speed_column()
+            None
         };
-        chart = chart.child(div().flex_1().h(px(height)).bg(color));
+        // One of the 30 slots: equal width, the column (when the slot holds
+        // a sample) filling it from the bottom. Empty slots stay empty.
+        chart = chart.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .children(child),
+        );
     }
     chart
 }
@@ -290,15 +380,16 @@ impl ChatView {
     }
 
     /// Status strip task STEP 3: the status strip that replaces the footer
-    /// line. It sits directly under the composer card — the caller adds it
-    /// to the bottom stack, so it has the card's width and edges — in four
-    /// cells with thin separators: TIME, CONTEXT, SESSION TOKENS and SPEED.
-    /// Each cell carries a small HUD label, a main value and one muted
-    /// line; a missing value is a dash. Under 700 px the four cells become
-    /// two rows of two (`narrow`). The empty session, connecting and
-    /// server-stopped states keep the footer's text: one muted line. The
-    /// probe keeps the footer's keys — "footer" in both maps — so the
-    /// layout tests measure the strip where they measured the footer.
+    /// line. It sits directly under the composer rows — the caller adds it
+    /// to the bottom dock, edge to edge and down to the window's bottom edge —
+    /// in four cells with thin separators: TIME, CONTEXT, SESSION TOKENS and
+    /// SPEED. Each cell carries a small HUD label, a main value, the bar and
+    /// one detail line; a missing value is a dash. Under 900 px of dock
+    /// width the four cells become two rows of two (`narrow`, dock-polish
+    /// task STEP 1). The empty session, connecting and server-stopped states
+    /// keep the footer's text: one muted line. The probe keeps the footer's
+    /// keys — "footer" in both maps — so the layout tests measure the strip
+    /// where they measured the footer.
     pub(crate) fn status_strip(
         &mut self,
         empty_session: bool,
@@ -434,10 +525,12 @@ impl ChatView {
             .as_deref()
             .and_then(|id| self.rows.iter().find(|row| row.id == id))
             .map(|row| {
-                (
-                    worked_label(row.worked_ms),
-                    Some(clock_label(row.updated, tz_offset, today)),
-                )
+                // Dock-polish task STEP 1: the idle TIME value shows whole
+                // seconds under a minute ("8s"); a session with a finished
+                // turn never shows a dash. A row without turns has none
+                // yet, so it keeps its dash.
+                let worked = (row.turns > 0).then(|| idle_worked_label(row.worked_ms));
+                (worked, Some(clock_label(row.updated, tz_offset, today)))
             })
             .unwrap_or((None, None));
 
@@ -460,13 +553,6 @@ impl ChatView {
         } else {
             theme::nn_ink()
         };
-        // The bar row is always present — an empty track when idle — so the
-        // cell's height never changes between states.
-        let time_bar = Some(StripBar::Fill(
-            progress.unwrap_or(0.0),
-            theme::dock_cell_time_color(),
-            None,
-        ));
         let time_muted = if running {
             let step_part = state::time_running_muted(step, jobs);
             match &eta {
@@ -505,22 +591,6 @@ impl ChatView {
         } else {
             theme::nn_ink()
         };
-        let context_bar = Some(StripBar::Fill(
-            context_percent.map_or(0.0, |percent| percent as f64 / 100.0),
-            if context_amber {
-                theme::nn_amber()
-            } else {
-                theme::dock_context_bar_from()
-            },
-            if context_amber {
-                None
-            } else {
-                Some((
-                    theme::dock_context_bar_from(),
-                    theme::dock_context_bar_to(),
-                ))
-            },
-        ));
 
         // SESSION TOKENS: read + written, with the split under it. The
         // cached total lives only in the tooltip.
@@ -550,45 +620,71 @@ impl ChatView {
             .join(" · "),
         );
 
-        // Window dock task STEP 3: the four cells — TIME, CONTEXT, TOKENS,
-        // SPEED — each with its tint, its HUD label in the cell's colour and
-        // its own bar: TIME a progress bar, CONTEXT a cyan → magenta gradient
-        // (amber from 80 %), TOKENS the read/written shares, SPEED a column
-        // chart of the session's last 30 step rates.
+        // Window dock task STEP 3, dock-polish task STEP 1: the four cells —
+        // TIME, CONTEXT, TOKENS, SPEED — each with its tint, its HUD label in
+        // the cell's colour and its own bar: TIME a progress bar, CONTEXT a
+        // cyan → magenta gradient (amber from 80 %), TOKENS the read/written
+        // shares, SPEED a column chart of the session's last 30 step rates,
+        // filled from the right. The cells fill the dock edge to edge.
         let time_cell = strip_cell(
+            "time",
             "TIME",
             time_value,
             time_color,
-            time_bar,
+            StripBar::Fill(
+                progress.unwrap_or(0.0),
+                theme::dock_cell_time_color(),
+                None,
+            ),
             time_muted,
             theme::dock_cell_time_tint(),
             theme::dock_cell_time_color(),
+            &probe,
         );
         let context_cell = strip_cell(
+            "context",
             "CONTEXT",
             context_value,
             context_color,
-            context_bar,
+            StripBar::Fill(
+                context_percent.map_or(0.0, |percent| percent as f64 / 100.0),
+                if context_amber {
+                    theme::nn_amber()
+                } else {
+                    theme::dock_context_bar_from()
+                },
+                if context_amber {
+                    None
+                } else {
+                    Some((
+                        theme::dock_context_bar_from(),
+                        theme::dock_context_bar_to(),
+                    ))
+                },
+            ),
             context_muted,
             theme::dock_cell_context_tint(),
             theme::dock_cell_context_color(),
+            &probe,
         );
         // The TOKENS bar shows the share read (#FF7DB8) and written
         // (#B0205F) of the session's tokens; the cached total lives only in
         // the tooltip.
         let tokens_cell = strip_cell(
+            "tokens",
             "TOKENS",
             tokens_value,
             theme::nn_ink(),
-            Some(StripBar::Shares(
+            StripBar::Shares(
                 tokens_read,
                 tokens_written,
                 theme::dock_cell_tokens_color(),
                 theme::dock_tokens_written(),
-            )),
+            ),
             tokens_muted_line,
             theme::dock_cell_tokens_tint(),
             theme::dock_cell_tokens_color(),
+            &probe,
         )
         // The cached total goes only in the tooltip. The `id` wraps the
         // cell in a Stateful, which is where the fluent tooltip lives (the
@@ -599,24 +695,26 @@ impl ChatView {
             cx.new(|_| StripTooltip { text }).into()
         });
         let speed_cell = strip_cell(
+            "speed",
             "SPEED",
             speed_value,
             theme::nn_ink(),
-            Some(StripBar::Columns(step_rates)),
+            StripBar::Columns(step_rates),
             speed_muted_line,
             theme::dock_cell_speed_tint(),
             theme::dock_cell_speed_color(),
+            &probe,
         );
 
         let mut strip = div()
             .flex()
             .flex_shrink_0()
             .w_full()
-            // Window dock task STEP 2: the cell strip lives in the bottom
-            // dock now, and the dock carries the side padding (18 px) and the
-            // bottom spacing; the strip keeps no padding of its own. Window
-            // dock task STEP 3: the cells touch the 1 px separators — no
-            // gaps between them.
+            // Window dock task STEP 2, dock-polish task STEP 1: the cell
+            // strip lives in the bottom dock and fills it edge to edge and
+            // down to the window's bottom edge — no side margin, no gap
+            // below; each cell carries its own 18 px of padding inside. The
+            // cells touch the 1 px separators — no gaps between them.
             .flex_col()
             .gap_2()
             .on_prepaint({
@@ -626,7 +724,8 @@ impl ChatView {
                 }
             });
         if narrow {
-            // Under 700 px the four cells become two rows of two.
+            // Under 900 px of dock width the four cells become two rows of
+            // two (dock-polish task STEP 1).
             strip = strip
                 .child(
                     div()

@@ -81,6 +81,13 @@ pub fn nn_cyan() -> Hsla {
     Hsla::from(rgb(0x22E4F2))
 }
 
+/// The tooltip's border (dock-polish task STEP 3): `--nn-cyan` at a depth
+/// that reads as a cyan-tinted hairline over the solid card — the tooltip
+/// opens beside the sidebar, and the tint ties it to the row's hover edge.
+pub fn nn_tooltip_border() -> Hsla {
+    nn_cyan().alpha(0.35)
+}
+
 /// The `accent` token: `--nn-cyan` at alpha 0.14. gpui-base paints inline
 /// code's background from `colors.accent`, and full `nn_cyan` behind `code`
 /// read as a solid neon bar (Juan 2026-12-21). The parts that must stay
@@ -486,12 +493,33 @@ pub fn segment_bar_step(filled: usize, half: Option<usize>, total: usize) -> imp
 }
 
 // ---------------------------------------------------------------------------
-// The bottom dock (window dock task STEP 3)
+// The bottom dock (window dock task STEP 3, dock-polish task STEP 1)
 //
 // Every colour the dock draws lives here, named. Where a value repeats a
 // skin colour the comment says so — the dock keeps its own name so the two
 // can drift apart without touching the other's use sites.
 // ---------------------------------------------------------------------------
+
+// Dock-polish task STEP 1: the dock cell's sizes, named in one place. The
+// cells fill the dock edge to edge and down to the window's bottom edge;
+// each keeps 18 px of padding inside. Label 13 px, main value 24 px, detail
+// line 15 px; the bar row is one fixed height (16 px) so the four cells'
+// rows sit at the same height.
+/// A dock cell's HUD label: 13 px.
+pub const DOCK_LABEL_SIZE: Pixels = px(13.);
+/// A dock cell's main value: 24 px.
+pub const DOCK_VALUE_SIZE: Pixels = px(24.);
+/// A dock cell's detail line: 15 px.
+pub const DOCK_DETAIL_SIZE: Pixels = px(15.);
+/// The bar row's fixed height: 16 px, the thin bars centred in it.
+pub const DOCK_BAR_ROW_H: Pixels = px(16.);
+/// The padding inside a dock cell: 18 px.
+pub const DOCK_CELL_PADDING: Pixels = px(18.);
+/// The dock controls row's controls — folder, High, model, Send/Stop — all
+/// at one height, vertically centred, with 10 px of space above and below.
+pub const DOCK_CONTROL_H: Pixels = px(28.);
+/// The dock controls row's space above and below the controls: 10 px.
+pub const DOCK_CONTROL_GAP: Pixels = px(10.);
 
 /// The dock's top edge: a 2 px line, left to right. The first stop repeats
 /// [`nn_cyan`] `#22E4F2`, the second [`nn_magenta`] `#FF2E88`; named here so
@@ -619,9 +647,10 @@ pub fn dock_cell_sep() -> Hsla {
     Hsla::from(rgb(0x123039))
 }
 
-/// The cells' muted line: 12 px `#9DBDC4`.
+/// The cells' detail line: 15 px `#A8C6CC`, a lighter colour on every cell
+/// tint — at least 7:1 on all four (dock-polish task STEP 1).
 pub fn dock_cell_muted() -> Hsla {
-    Hsla::from(rgb(0x9DBDC4))
+    Hsla::from(rgb(0xA8C6CC))
 }
 
 /// The cells' bar track: 6 px high, radius 3, `#12303A`. The SPEED cell's
@@ -695,11 +724,12 @@ pub fn dock_speed_column() -> Hsla {
 }
 
 /// A HUD label in a colour the caller picks — the dock cells draw theirs in
-/// the cell's colour instead of the muted HUD cyan ([`hud_label`]).
+/// the cell's colour instead of the muted HUD cyan ([`hud_label`]). Dock
+/// cells draw it at [`DOCK_LABEL_SIZE`], 13 px (dock-polish task STEP 1).
 pub fn hud_label_in(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
     div()
         .font_family(MONO)
-        .text_size(TEXT_LABEL)
+        .text_size(DOCK_LABEL_SIZE)
         .text_color(color)
         .child(text.into())
 }
@@ -1074,6 +1104,27 @@ mod tests {
             assert!(
                 ratio >= 4.5,
                 "{name} is {:.2}:1, below the 4.5:1 floor",
+                ratio
+            );
+        }
+    }
+
+    /// dock-polish task STEP 1: the dock cells' detail line reads at 7:1 or
+    /// better on every cell tint. The tint is the worst case — the cell's
+    /// gradient only darkens towards `#07131C` below it.
+    #[test]
+    fn dock_detail_line_clears_seven_to_one() {
+        let pairs = [
+            ("TIME detail", dock_cell_muted(), dock_cell_time_tint()),
+            ("CONTEXT detail", dock_cell_muted(), dock_cell_context_tint()),
+            ("TOKENS detail", dock_cell_muted(), dock_cell_tokens_tint()),
+            ("SPEED detail", dock_cell_muted(), dock_cell_speed_tint()),
+        ];
+        for (name, fg, bg) in pairs {
+            let ratio = contrast(fg, bg);
+            assert!(
+                ratio >= 7.0,
+                "{name} is {:.2}:1 on its tint, below the 7:1 floor",
                 ratio
             );
         }

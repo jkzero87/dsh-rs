@@ -96,7 +96,9 @@ impl ChatView {
                         PendingRequest::Events { session } => {
                             self.on_events_response(&session, result, error, cx)
                         }
-                        PendingRequest::List => self.on_list_response(result, cx),
+                        PendingRequest::List { session } => {
+                            self.on_list_response(result, cx, session.as_deref())
+                        }
                         PendingRequest::Interrupt => {}
                         // The Revoke ack needs no handling: the window drops
                         // its grant state when the button is clicked.
@@ -178,7 +180,7 @@ impl ChatView {
                             }
                             // Turn end (piece 10 step 4b): the sidebar list
                             // refreshes, no polling.
-                            self.request_list();
+                            self.request_list(None);
                         }
                         _ => {}
                     }
@@ -198,28 +200,51 @@ impl ChatView {
                             // on the wire (serve.rs `mark_idle`).
                             (ch, chat.started)
                         };
-                        // Correction 1a: the sidebar list refreshes at the
-                        // first `step/start` of every turn, once per turn.
-                        // By the first step the worker has the session's
-                        // user message in the log, so the list holds the
-                        // running session with its label while the turn is
-                        // still open. `turn/end` arms the next turn.
+                        // Correction 1a, dock-polish task STEP 2: the
+                        // sidebar list refreshes at the first
+                        // `request/header` of every turn, once per turn.
+                        // The log's order is turn/start, step/start,
+                        // user/message, ..., request/header: at the first
+                        // step the worker has not written the user message
+                        // yet, so a list answer asked for then misses the
+                        // running session. `request/header` is logged right
+                        // after the user messages, so the answer asked for
+                        // then holds the session while the turn runs. If
+                        // the answer still misses it, the next `step/start`
+                        // asks again — at most `MAX_TURN_LIST_ASKS` times
+                        // per turn. `turn/end` arms the next turn.
                         match env
                             .get("type")
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                         {
-                            "step/start" => {
+                            "request/header" => {
                                 if let Some(chat) = self.sessions.get_mut(&session_id) {
                                     if !chat.turn_list_refreshed {
                                         chat.turn_list_refreshed = true;
-                                        self.request_list();
+                                        chat.turn_list_attempts = 1;
+                                        chat.turn_list_missing = false;
+                                        self.request_list(Some(&session_id));
+                                    }
+                                }
+                            }
+                            "step/start" => {
+                                if let Some(chat) = self.sessions.get_mut(&session_id) {
+                                    if chat.turn_list_refreshed
+                                        && chat.turn_list_missing
+                                        && chat.turn_list_attempts < MAX_TURN_LIST_ASKS
+                                    {
+                                        chat.turn_list_attempts += 1;
+                                        chat.turn_list_missing = false;
+                                        self.request_list(Some(&session_id));
                                     }
                                 }
                             }
                             "turn/end" => {
                                 if let Some(chat) = self.sessions.get_mut(&session_id) {
                                     chat.turn_list_refreshed = false;
+                                    chat.turn_list_missing = false;
+                                    chat.turn_list_attempts = 0;
                                 }
                             }
                             _ => {}
@@ -749,7 +774,12 @@ impl ChatView {
 
     /// The session list arrived (piece 10 step 4b): replace the rows, then
     /// re-apply the live dots from the sessions this view knows about.
-    pub(crate) fn on_list_response(&mut self, result: Option<Value>, cx: &mut Context<Self>) {
+    pub(crate) fn on_list_response(
+        &mut self,
+        result: Option<Value>,
+        cx: &mut Context<Self>,
+        for_session: Option<&str>,
+    ) {
         let items = result
             .as_ref()
             .and_then(|r| r.get("items"))
@@ -809,6 +839,26 @@ impl ChatView {
             }
         }
         self.rows = rows;
+        // Dock-polish task STEP 2: the turn refresh's answer must hold the
+        // running session. When it does not — an older server, a log the
+        // reader cannot summarise yet — the session is marked missing and
+        // the next `step/start` asks again, at most `MAX_TURN_LIST_ASKS`
+        // times per turn.
+        if let Some(session) = for_session {
+            if !self.rows.iter().any(|row| row.id == session) {
+                if let Some(chat) = self.sessions.get_mut(session) {
+                    chat.turn_list_missing = true;
+                }
+            }
+        }
+        // Dock-polish task STEP 3: a row that left the list takes its
+        // tooltip card and hover state with it.
+        if let Some(tooltip) = self.row_tooltip.clone() {
+            if !self.rows.iter().any(|row| row.id == tooltip.id) {
+                self.row_tooltip = None;
+                self.row_hover = None;
+            }
+        }
         // STEP 2 of the status strip task: the top-level `taskMinutes` — the
         // time-estimate sample. An older server that does not send it leaves
         // the sample as it was (empty until one answers).

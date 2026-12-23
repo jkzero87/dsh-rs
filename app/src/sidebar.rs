@@ -106,16 +106,24 @@ impl ChatView {
                 } else {
                     Hsla::transparent_black()
                 };
-                // Sidebar task step 2: the hover tooltip — full label, full
-                // path, turn count and change reports.
+                // Sidebar task step 2, dock-polish task STEP 3: the hover
+                // tooltip — full label, full path, turns, worked time,
+                // finish clock and change reports. The hover opens the card
+                // beside the sidebar after 500 ms (the show task in
+                // ChatView); the row's bounds feed its placement.
                 let tooltip_data = RowTooltip {
+                    id: row.id.clone(),
                     label: row.label.clone(),
                     path: row.cwd.clone(),
                     turns: row.turns,
+                    worked_ms: row.worked_ms,
+                    clock: clock.clone(),
                     files_changed: row.files_changed,
                     added: row.added,
                     removed: row.removed,
                 };
+                let weak_hover = weak.clone();
+                let hover_id = row.id.clone();
                 let mut row_el = div()
                     .id(format!("session-row-{}", row.id))
                     .relative()
@@ -124,9 +132,27 @@ impl ChatView {
                     .px_3()
                     .cursor_pointer()
                     .bg(row_bg)
-                    .tooltip(move |_: &mut Window, cx: &mut App| {
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        let key = format!("session-row-{}", row.id);
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert(key.clone(), bounds);
+                        }
+                    })
+                    .on_hover(move |hovered: &bool, _: &mut Window, cx: &mut App| {
+                        let Some(view) = weak_hover.upgrade() else {
+                            return;
+                        };
                         let data = tooltip_data.clone();
-                        cx.new(|_| data).into()
+                        let id = hover_id.clone();
+                        view.update(cx, move |v, cx| {
+                            if *hovered {
+                                v.row_hover = Some(id.clone());
+                                v.show_row_tooltip_after_delay(data, cx);
+                            } else {
+                                v.row_hover_leave(&id, cx);
+                            }
+                        });
                     });
                 if row.running || is_task {
                     row_el = row_el.py_2();
@@ -364,59 +390,118 @@ struct RunningLive {
     eta: Option<String>,
 }
 
-/// The hover tooltip of a sidebar row (sidebar task step 2): the full label,
-/// the full path, the turn count and the change reports.
+/// The hover tooltip of a sidebar row (sidebar task step 2, dock-polish
+/// task STEP 3): the full label without its prefix as the title, the full
+/// path with "~" for $HOME, the turn/worked/finished line and the change
+/// report. Every text carries its colour explicitly —
+/// [`row_tooltip_lines`] is the single source, and the contrast test in
+/// layout_test.rs walks it, so no tooltip text can lose its colour.
 #[derive(Clone)]
-struct RowTooltip {
-    label: String,
-    path: String,
-    turns: u64,
-    files_changed: Option<u64>,
-    added: Option<u64>,
-    removed: Option<u64>,
+pub(crate) struct RowTooltip {
+    /// The row the tooltip belongs to: the hover state matches on it, and
+    /// the placement reads its bounds from it.
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) path: String,
+    pub(crate) turns: u64,
+    /// The session's worked time in milliseconds; [`worked_label`] shapes
+    /// it, and zero worked time leaves the stat line without that part.
+    pub(crate) worked_ms: u64,
+    /// The row's clock label ("17:47"), computed with the row.
+    pub(crate) clock: String,
+    pub(crate) files_changed: Option<u64>,
+    pub(crate) added: Option<u64>,
+    pub(crate) removed: Option<u64>,
 }
 
-impl Render for RowTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let mut col = div()
-            .max_w(px(420.))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_3()
-            .py_2()
-            .bg(theme::nn_card_solid())
-            .border_1()
-            .border_color(theme::nn_line())
-            .rounded(px(6.))
-            .text_sm()
-            .child(self.label.clone())
-            .child(
-                div()
-                    .text_color(theme::nn_dim_ink())
-                    .child(self.path.clone()),
-            )
-            .child(
-                div()
-                    .text_color(theme::nn_dim_ink())
-                    .child(if self.turns == 1 {
-                        "1 turn".to_string()
-                    } else {
-                        format!("{} turns", self.turns)
-                    }),
-            );
-        if let Some(files) = self.files_changed {
-            let mut line = format!("{files} files changed");
-            if let Some(added) = self.added {
-                line.push_str(&format!("  +{added}"));
+/// The path with "~" standing in for $HOME (dock-polish task STEP 3).
+pub(crate) fn home_tilde(path: &str) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        let home = home.trim_end_matches('/');
+        if !home.is_empty() {
+            if path == home {
+                return "~".to_string();
             }
-            if let Some(removed) = self.removed {
-                line.push_str(&format!("  −{removed}"));
+            if let Some(rest) = path.strip_prefix(&format!("{home}/")) {
+                return format!("~/{rest}");
             }
-            col = col.child(div().text_color(theme::nn_dim_ink()).child(line));
         }
-        col
     }
+    path.to_string()
+}
+
+/// Dock-polish task STEP 3: the row tooltip's text as it draws — lines of
+/// `(text, explicit colour)` spans. Line 1 is the title, the label without
+/// its short prefix: pale pink, weight 700, 16 px, up to 3 lines (the
+/// card clamps it). Then three 14 px lines: the path with "~" for $HOME;
+/// "1 turn · 36m · finished 17:47" — turns, worked time and the row's
+/// clock; and "19 files · +2328 −662" with the changes card's green and
+/// red.
+pub(crate) fn row_tooltip_lines(data: &RowTooltip) -> Vec<Vec<(String, Hsla)>> {
+    let mut lines = Vec::new();
+    // The title: the label without its prefix.
+    let (_prefix, title) = split_label_prefix(&data.label);
+    lines.push(vec![(title, theme::nn_new_session_text())]);
+    // The path, with "~" for the home directory.
+    lines.push(vec![(home_tilde(&data.path), theme::nn_dim_ink())]);
+    // Turns, worked time and the finish clock.
+    let mut stats = if data.turns == 1 {
+        vec!["1 turn".to_string()]
+    } else {
+        vec![format!("{} turns", data.turns)]
+    };
+    if let Some(worked) = worked_label(data.worked_ms) {
+        stats.push(worked);
+    }
+    stats.push(format!("finished {}", data.clock));
+    lines.push(vec![(stats.join(" · "), theme::nn_dim_ink())]);
+    // The change report, in the changes card's green and red.
+    if let Some(files) = data.files_changed {
+        let mut spans = vec![(format!("{files} files · "), theme::nn_dim_ink())];
+        if let Some(added) = data.added {
+            spans.push((format!("+{added} "), theme::nn_diff_add_fg()));
+        }
+        if let Some(removed) = data.removed {
+            spans.push((format!("−{removed}"), theme::nn_diff_del_fg()));
+        }
+        lines.push(spans);
+    }
+    lines
+}
+
+/// Dock-polish task STEP 3: the row tooltip's card — the window's font
+/// family set on the card itself (the rows' tooltip text was rendering in
+/// the system font), a solid card background, a 1 px cyan-tinted border,
+/// radius 6 and 12 px of padding. The title is pale pink, weight 700, 16 px,
+/// up to 3 lines; the detail lines are 14 px.
+pub(crate) fn row_tooltip_card(data: &RowTooltip) -> Div {
+    let mut card = div()
+        .max_w(px(420.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p(px(12.))
+        .bg(theme::nn_card_solid())
+        .border_1()
+        .border_color(theme::nn_tooltip_border())
+        .rounded(px(6.))
+        .font_family(theme::DOSSIS_FAMILY);
+    for (index, line) in row_tooltip_lines(data).into_iter().enumerate() {
+        let spans = line.into_iter().map(|(text, color)| {
+            let span = div().text_color(color);
+            if index == 0 {
+                span
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::BOLD)
+                    .line_clamp(3)
+                    .child(text)
+            } else {
+                span.text_size(px(14.)).child(text)
+            }
+        });
+        card = card.children(spans);
+    }
+    card
 }
 
 /// A muted span for the row's info line (sidebar task step 2).

@@ -24,6 +24,18 @@ pub(crate) fn worked_label(ms: u64) -> Option<String> {
     })
 }
 
+/// The TIME cell's idle label (dock-polish task STEP 1): whole seconds under
+/// a minute — "8s" — the [`worked_label`] shapes from a minute on. The caller
+/// asks only for sessions that have a finished turn, so a session with one
+/// never shows a dash.
+pub(crate) fn idle_worked_label(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    if total_secs < 60 {
+        return format!("{total_secs}s");
+    }
+    worked_label(ms).unwrap_or_default()
+}
+
 /// The elapsed time of a running turn (sidebar task step 2): whole minutes
 /// since the turn started, "0m" at the first second. `None` when no start is
 /// known.

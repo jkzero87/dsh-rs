@@ -38,7 +38,12 @@ impl ChatView {
             let weak_pick = weak.clone();
             let mut button = Button::new("folder-control")
                 .label(folder_label.clone())
-                .xsmall()
+                // Dock-polish task STEP 1: the row's controls all sit at one
+                // height (`DOCK_CONTROL_H`) with 15 px chip text. The button
+                // size mechanism scales its text by 0.875: 17.14 px of size
+                // gives 15 px of text.
+                .with_size(px(15. / 0.875))
+                .h(theme::DOCK_CONTROL_H)
                 .dropdown_caret(true)
                 .min_w_0()
                 .on_prepaint({
@@ -76,10 +81,12 @@ impl ChatView {
                 .min_w_0()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_sm()
+                .flex()
+                .items_center()
+                .h(theme::DOCK_CONTROL_H)
+                .text_size(px(15.))
                 .rounded(px(6.))
                 .px(px(8.))
-                .py(px(3.))
                 .bg(theme::dock_chip_folder_bg())
                 .text_color(theme::dock_chip_folder_text())
                 .on_prepaint({
@@ -114,7 +121,10 @@ impl ChatView {
         let weak_effort = weak.clone();
         let mut effort = Button::new("effort-control")
             .label(effort_label(&effort_value))
-            .xsmall()
+            // Dock-polish task STEP 1: one height and 15 px chip text like
+            // the folder control.
+            .with_size(px(15. / 0.875))
+            .h(theme::DOCK_CONTROL_H)
             .dropdown_caret(true)
             .flex_shrink_0();
         // The variant goes on the button before the dropdown wraps it.
@@ -369,8 +379,13 @@ impl ChatView {
         // sunken text box, the chips and the solid Send/Stop buttons. The
         // empty session's card keeps the rows as they are.
         let send_disabled = !self.send_enabled();
+        // Dock-polish task STEP 1: Send/Stop sit at the row's one control
+        // height with 15 px text like the chips.
         let send_button = if self.active_running() {
-            let mut button = Button::new("send").label("Stop");
+            let mut button = Button::new("send")
+                .label("Stop")
+                .with_size(px(15. / 0.875))
+                .h(theme::DOCK_CONTROL_H);
             if dock {
                 // Window dock task STEP 3: Stop is a solid `#FF2E88` chip
                 // with `#2B0014` text, radius 6.
@@ -391,7 +406,10 @@ impl ChatView {
             }
             button
         } else {
-            let mut button = Button::new("send").label("Send");
+            let mut button = Button::new("send")
+                .label("Send")
+                .with_size(px(15. / 0.875))
+                .h(theme::DOCK_CONTROL_H);
             if dock {
                 // Send: solid cyan with `#04141B` text, radius 6.
                 button = button
@@ -430,10 +448,14 @@ impl ChatView {
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .text_sm()
+                // Dock-polish task STEP 1: chip text 15 px, the row's one
+                // control height.
+                .flex()
+                .items_center()
+                .h(theme::DOCK_CONTROL_H)
+                .text_size(px(15.))
                 .rounded(px(6.))
                 .px(px(8.))
-                .py(px(3.))
                 .bg(theme::dock_chip_model_bg())
                 .text_color(theme::dock_chip_model_text())
                 .child(MODEL)
@@ -491,7 +513,10 @@ impl ChatView {
             .items_center()
             .gap_2()
             .px_3()
-            .pb_2()
+            // Dock-polish task STEP 1: 10 px of space above and below the
+            // row; every control sits at the same height, vertically
+            // centred by the row's `items_center`.
+            .py(theme::DOCK_CONTROL_GAP)
             .flex_wrap()
             .child(folder_control)
             .child(effort_control)

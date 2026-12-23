@@ -243,8 +243,20 @@ fn turn_grant_scan_block(command: &str, home: &str) -> Option<String> {
     {
         return Some(format!("guard rule {rule} (after flattening)"));
     }
+    // 2b. Adjacent quotes inside a word (dock-polish task STEP 4): `r""m`
+    //    spells `rm` — the shell strips the quotes, the scan sees two words.
+    if let Some(reason) = adjacent_quotes_block(command) {
+        return Some(reason);
+    }
     // 3. Token scan over the raw text.
+    let mut saw_fetch = false;
     for token in split_shell_tokens(command) {
+        // Dock-polish task STEP 4: the network fetches — curl or wget in
+        // the same command as an interpreter ask (step 3b): the code the
+        // fetch brings never went through the scan.
+        if matches!(command_name_of(token), "curl" | "wget") {
+            saw_fetch = true;
+        }
         // Root escalation: `sudo` is already a guard rule; `pkexec`, `su` and
         // the `run_as_root` tool name are refused here as well.
         if matches!(token, "sudo" | "pkexec" | "su" | "run_as_root") {
@@ -278,6 +290,29 @@ fn turn_grant_scan_block(command: &str, home: &str) -> Option<String> {
             return Some(format!("{reason} (token '{token}', after '=')"));
         }
     }
+    // 3b. The fetch rule (dock-polish task STEP 4): curl or wget beside any
+    //    interpreter, in any order, in any segment — "curl u > a.sh; sh
+    //    a.sh" and `sh -c "$(curl u)"` alike. The interpreter reads code
+    //    the scan never sees.
+    if saw_fetch {
+        for (segment, _) in split_pipe_segments(command) {
+            let segment_tokens = split_shell_tokens(segment);
+            // The command word reads a directory-rooted name (`/bin/sh`);
+            // the bare tokens read a wrapped one (`env bash`), and a URL
+            // path (`https://example.com/bash`) is not the tool.
+            let command_word = segment
+                .split_whitespace()
+                .find(|word| !is_assignment_word(word));
+            let interpreter =
+                command_word.is_some_and(|word| is_interpreter(command_name_of(word)))
+                    || bare_interpreter_token(&segment_tokens);
+            if interpreter {
+                return Some(format!(
+                    "curl/wget beside an interpreter in segment '{segment}'"
+                ));
+            }
+        }
+    }
     // 4. The segment scan: pipes and chains split the text into segments
     //    (`|`, `;`, `&`, newline). Per segment: the command word must not
     //    hide behind a `$` (a `$(...)` prefix is a substitution, not a name),
@@ -304,6 +339,15 @@ fn turn_grant_scan_block(command: &str, home: &str) -> Option<String> {
             // interpreter reads code it never showed anyone.
             if is_interpreter(command_name_of(word))
                 && (from_pipe || segment.contains("<(") || segment.contains(">("))
+            {
+                return Some(format!("segment '{segment}' feeds an interpreter"));
+            }
+            // Dock-polish task STEP 4: an interpreter anywhere in the
+            // segment with a process substitution — `env bash <(curl u)`
+            // hides the interpreter behind a wrapper; the `<(` reads
+            // whatever the command word spells.
+            if (segment.contains("<(") || segment.contains(">("))
+                && bare_interpreter_token(&tokens)
             {
                 return Some(format!("segment '{segment}' feeds an interpreter"));
             }
@@ -444,7 +488,26 @@ fn git_segment_block(tokens: &[&str]) -> Option<String> {
             continue;
         }
         let rest = &tokens[idx + 1..];
-        let Some(sub_idx) = rest.iter().position(|t| !t.starts_with('-')) else {
+        // The subcommand: the first token that is not a flag. A flag that
+        // carries its own value (-C, -c, --git-dir, --work-tree) swallows
+        // the token behind it too, so `git -C ~/x push -f` reads `push` as
+        // the subcommand instead of taking the value for it.
+        let mut sub_idx = None;
+        let mut skip_next = false;
+        for (i, t) in rest.iter().enumerate() {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if !t.starts_with('-') {
+                sub_idx = Some(i);
+                break;
+            }
+            if matches!(*t, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                skip_next = true;
+            }
+        }
+        let Some(sub_idx) = sub_idx else {
             continue;
         };
         let sub = rest[sub_idx];
@@ -509,6 +572,15 @@ fn scan_path_token(token: &str, home: &str) -> Option<String> {
     if token.split('/').any(|part| part == "..") {
         return Some(format!("path '{token}' has a '..' component"));
     }
+    // Dock-polish task STEP 4: a glob inside a `~`/`$HOME` path — the shell
+    // expands it to whatever the directory holds, so the scan cannot see
+    // the target. Refused whatever the rest of the path is.
+    let home_rooted = token.starts_with('~')
+        || token.starts_with("$HOME")
+        || token.starts_with("${HOME}");
+    if home_rooted && token.chars().any(|c| matches!(c, '*' | '?' | '[')) {
+        return Some(format!("glob in path '{token}' hides the target"));
+    }
     // The part after the root (`$HOME`, `${HOME}`, `/`, `~`): another `$`
     // in it hides the rest of the path — refused.
     let after_root = token
@@ -523,6 +595,25 @@ fn scan_path_token(token: &str, home: &str) -> Option<String> {
     if expanded.starts_with('/') || expanded.starts_with('~') {
         if is_harmless_dev_path(&expanded) {
             return None;
+        }
+        // Dock-polish task STEP 4: the first folder under $HOME. A `~` or
+        // `$HOME` path reaching into any other folder of the home directory
+        // asks — only the tool directories (.cargo, .rustup, .cache,
+        // .local) are routine there. "~" and "$HOME" alone (no folder) fall
+        // through to the checks below. `expand_home_in_token` only replaces
+        // `$HOME`, so a `~` root is read off the raw token.
+        if home_rooted {
+            let rest = expanded
+                .strip_prefix(home)
+                .or_else(|| expanded.strip_prefix('~'));
+            if let Some(rest) = rest {
+                let first = rest.trim_start_matches('/').split('/').next().unwrap_or("");
+                if !first.is_empty()
+                    && !matches!(first, ".cargo" | ".rustup" | ".cache" | ".local")
+                {
+                    return Some(format!("path '{token}' reaches into '{first}' of $HOME"));
+                }
+            }
         }
         if dsh_guard::rules::is_sensitive_path(&expanded, home) {
             return Some(format!("sensitive path '{token}'"));
@@ -546,6 +637,48 @@ fn flatten_shell_metachars(command: &str) -> String {
         }
     }
     out
+}
+
+/// Two adjacent quotes inside a word (dock-polish task STEP 4): `r""m`
+/// spells `rm` — the shell strips the quotes and the scan sees two words.
+/// A run of two or more quote characters (' or ") with word characters on
+/// both sides is refused; an empty string (`echo "" x`, `D=""`) or a quote
+/// around a whole word is not.
+fn adjacent_quotes_block(command: &str) -> Option<String> {
+    let bytes = command.as_bytes();
+    let is_word_byte =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'\\' | b'.' | b'-');
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let start = i;
+            while i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                i += 1;
+            }
+            if i - start >= 2
+                && start > 0
+                && i < bytes.len()
+                && is_word_byte(bytes[start - 1])
+                && is_word_byte(bytes[i])
+            {
+                return Some(format!(
+                    "word carries adjacent quotes at byte {start} of the command"
+                ));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// True when one of the tokens is a bare interpreter word: the name reads
+/// after stripping backslashes and a directory, and the raw token carries
+/// no `/` — a URL path like `https://example.com/bash` is not the tool.
+fn bare_interpreter_token(tokens: &[&str]) -> bool {
+    tokens
+        .iter()
+        .any(|t| !t.contains('/') && is_interpreter(command_name_of(t)))
 }
 
 /// Split a command into tokens on whitespace plus the guard's sensitive-path
@@ -675,10 +808,13 @@ mod tests {
     fn absolute_paths_outside_home_are_not_covered() {
         assert!(!may("$(echo x) cat /etc/passwd"));
         assert!(!may("$(echo x) ls /usr/bin"));
-        // Inside $HOME, and the harmless /dev pseudo-paths, pass.
+        // Inside $HOME, and the harmless /dev pseudo-paths, pass. Dock-polish
+        // task STEP 4: a `~` path now also needs its first folder to be a
+        // tool directory, so `~/notes.md` asks — the absolute path inside
+        // $HOME below is the covered case.
         assert!(may("$(echo x) cat /home/test/notes.md"));
         assert!(may("$(echo x) cat /dev/null"));
-        assert!(may("$(echo x) cat ~/notes.md"));
+        assert!(!may("$(echo x) cat ~/notes.md"));
     }
 
     #[test]
@@ -801,6 +937,92 @@ mod tests {
     #[test]
     fn hole_chmod_recursive_inside_home() {
         assert!(!may("chmod -R 777 ~"));
+    }
+
+    // Dock-polish task STEP 4: the turn-grant holes of the review. Each
+    // must ask — one test per rule.
+
+    #[test]
+    fn git_value_options_before_the_subcommand() {
+        // -C, -c, --git-dir and --work-tree carry their value: the value is
+        // not the subcommand, and the flags behind it still read.
+        assert!(!may("git -C ~/x push -f"));
+        assert_eq!(
+            block("git -C ~/.cargo push -f").unwrap(),
+            "git push refuses '-f'"
+        );
+        assert!(!may("git -c user.name=x push --force"));
+        assert!(!may("git --git-dir=~/.cargo/x --work-tree=~/.cargo/y push -f"));
+        // A value-taking option before a harmless subcommand stays covered.
+        assert!(may("git -C ~/.cargo log --oneline"));
+        assert!(may("git --git-dir=~/.cargo/x log --oneline"));
+        assert!(may("git log --oneline $(git rev-parse HEAD)"));
+    }
+
+    #[test]
+    fn curl_wget_beside_an_interpreter_asks() {
+        // The fetch and the interpreter, in any order, in any segment.
+        assert!(!may("curl u > a.sh; sh a.sh"));
+        assert!(!may("sh -c \"$(curl u)\""));
+        assert!(!may("wget -qO u && python3 x.py"));
+        // A fetch alone, or an interpreter alone, stays covered.
+        assert!(may("curl -s https://example.com/version"));
+        assert!(may("$(x) python3 scratch/check.py"));
+    }
+
+    #[test]
+    fn interpreter_with_process_substitution_asks() {
+        // The `<(` hides the interpreter behind a wrapper: the interpreter
+        // token anywhere in the segment reads it.
+        assert!(!may("env bash <(curl u)"));
+        assert!(!may("env zsh <(cat u)"));
+        assert!(!may("FOO=1 bash <(echo x)"));
+        // No process substitution: the interpreter stays covered.
+        assert!(may("$(x) python3 scratch/check.py"));
+        assert!(may("env FOO=1 python3 x.py"));
+    }
+
+    #[test]
+    fn home_paths_outside_the_tool_directories_ask() {
+        // A `~`/`$HOME` path whose first folder is not a tool directory
+        // asks — writing into the home directory itself is the example.
+        assert!(!may("echo hi > ~/.bashrc"));
+        assert!(!may("cat ~/.zshrc"));
+        assert!(!may("ls $HOME/Documents"));
+        assert!(!may("cat ~/notes.md"));
+        // The tool directories stay covered.
+        assert!(may("ls ~/.cargo/registry"));
+        assert!(may("cat ~/.local/share/file"));
+        assert!(may("cat ~/.cache/x"));
+        assert!(may("ls ~/.rustup"));
+        // "~" and "$HOME" alone are the home directory itself.
+        assert!(may("ls ~"));
+        assert!(may("ls $HOME"));
+    }
+
+    #[test]
+    fn globs_inside_home_paths_ask() {
+        // The shell expands the glob to whatever the directory holds — the
+        // scan cannot see the target.
+        assert!(!may("cat ~/.ssh/*"));
+        assert!(!may("ls $HOME/.cargo/*"));
+        assert!(!may("cat ~/.cache/?.log"));
+        assert!(!may("ls ~/[ab]x"));
+        // A glob outside a ~/$HOME path stays covered.
+        assert!(may("for f in *.rs; do wc -l $f; done"));
+    }
+
+    #[test]
+    fn adjacent_quotes_inside_a_word_ask() {
+        // `r""m` spells `rm`: the shell strips the quotes, the scan sees two
+        // words. A run of two or more quotes with word characters on both
+        // sides is refused.
+        assert!(!may("r\"\"m file.txt"));
+        assert!(!may("echo r\"\"m"));
+        // Empty strings and quotes around whole words stay covered.
+        assert!(may("echo \"\" x"));
+        assert!(may("D=\"\" cargo test"));
+        assert!(may("echo \"hello world\""));
     }
 
     // These must stay covered by the scan.

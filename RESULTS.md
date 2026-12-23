@@ -3846,3 +3846,44 @@ Tests: cargo test --release -p dsh-agent 298 passed / 0 failed (14 ignored,
 including the replay); app suite 230 passed / 0 failed. cargo clippy
 --all-targets: app workspace 0 warnings; root workspace only pre-existing
 warnings in untouched files. Both release builds succeed.
+
+## Window: readable dock, tooltips, running session listed (2026-12-22)
+
+Dock-polish task, four steps. STEP 1: the dock cells draw at the sizes the
+review asked — 13 px HUD labels, 24 px values, 15 px detail lines in
+`#A8C6CC` (worst cell 8.12:1 on its tint, measured), 6 px bars — filling the dock
+edge to edge and down to the window's bottom, 18 px of padding inside each
+cell, label/value/bar/detail rows on the same heights (the bar row fixed at
+16 px). The SPEED chart is always 30 equal slots filled from the right, so
+two samples draw two thin columns. TIME shows seconds under a minute ("8s"),
+never a dash once the session has a finished turn. The folder/effort/model
+row and Send/Stop share one 28 px height with 10 px above and below; chips
+are 15 px. The two-row layout threshold moved from 700 to 900 px of dock
+width; no text is cut at 1000 px (measured). STEP 2: the sidebar list refresh
+went out at the first `step/start` — before the user message is written — so
+a running session was missing from the list. The window now asks at the
+first `request/header` event of the turn (the engine writes the user message
+before it), and asks again at the next `step/start` while the answer still
+lacks the session, at most 3 times per turn. Pinned with a serve test over
+the real server code and a scripted model, stress-run 50/50. STEP 3: the
+sidebar row tooltip was black system font. It now draws the window's font on
+the card itself: pale pink title (weight 700, 16 px, up to 3 lines, without
+the prefix), then 14 px lines — the path with "~" for $HOME, "1 turn · 36m ·
+finished 17:47", "19 files · +2328 −662" in the changes card's green and
+red — on a solid card with a 1 px cyan-tinted border, radius 6, 12 px
+padding. It opens to the right of the sidebar (never over the rows) after
+500 ms. The STATUS TOKENS tooltip carries the same font and explicit colours.
+STEP 4: the turn-grant scan asks on `git -C ~/x push -f` and friends (the
+value-taking options -C, -c, --git-dir, --work-tree no longer shift the
+subcommand), on curl/wget beside any interpreter in any order, on an
+interpreter with `<(` anywhere in its segment, on a `~/` or `$HOME` path
+whose first folder is not .cargo/.rustup/.cache/.local, on a glob inside a
+`~` path, and on adjacent quotes inside a word (`r""m`). The four review
+commands stay covered.
+
+Tests: cargo test --release -p dsh-agent 305 passed / 0 failed; app suite 239
+passed / 0 failed; grant_replay over the machine's real asks: 25 asks, 8
+covered, 17 not — 10 of the 17 are the new first-folder rule (`cd ~/biblioteca`
+asks now), the other 7 pre-existing rules. cargo clippy --all-targets: app
+workspace 0 warnings; root workspace only pre-existing warnings in untouched
+files. Both release builds succeed.

@@ -49,6 +49,8 @@ mod composer;
 mod eta;
 mod sidebar;
 mod strip;
+// Dock-polish task STEP 3: the row tooltip's card and data.
+use sidebar::{RowTooltip, row_tooltip_card};
 #[cfg(test)]
 mod layout_test;
 
@@ -60,7 +62,10 @@ use state::{
     Item, ItemKind, Status, StepRun, TodoStatus,
 };
 use cli::{parse_args, resolve_server, send_test_notification};
-use clock::{clock_label, elapsed_label, local_day_number, local_utc_offset_secs, worked_label};
+use clock::{
+    clock_label, elapsed_label, idle_worked_label, local_day_number, local_utc_offset_secs,
+    worked_label,
+};
 use commands::{classify_send, repo_warning, SendKind};
 use widths::{WidthDrag, WidthHandle};
 use transcript::{first_line_preview, row_gap, RowMark};
@@ -196,13 +201,22 @@ struct SessionChat {
     /// is collapsed by default and expands on a click; the state is kept per
     /// session, so folding one session does not fold another.
     todo_folded: bool,
-    /// Correction 1a: the sidebar list refreshes at the first `step/start`
-    /// of every turn, once per turn. By the first step the worker has the
-    /// session's user message in the log, so the running row is there while
-    /// the turn runs — the dispatch-time refresh answered before that. The
-    /// flag says the refresh already went out for the current turn;
-    /// `turn/end` clears it for the next one.
+    /// Correction 1a, dock-polish task STEP 2: the sidebar list refreshes
+    /// at the first `request/header` of every turn, once per turn. At the
+    /// first `step/start` the worker has not written the session's user
+    /// message to the log yet, so the list answer missed the running
+    /// session; `request/header` is logged right after the user messages,
+    /// so the answer holds the session while the turn runs. The flag says
+    /// the refresh already went out for the current turn; `turn/end`
+    /// clears it.
     turn_list_refreshed: bool,
+    /// Dock-polish task STEP 2: the last turn refresh's answer lacked the
+    /// running session. The next `step/start` asks again — at most
+    /// `MAX_TURN_LIST_ASKS` times per turn.
+    turn_list_missing: bool,
+    /// Dock-polish task STEP 2: the turn refreshes asked so far this turn —
+    /// the `request/header` one plus the `step/start` retries.
+    turn_list_attempts: u8,
     /// STEP 2/3 of the status strip task, correction 1b: the time-estimate
     /// text the last frame computed while THIS session's turn ran. While the
     /// turn waits for approval the text freezes: the wait is not work, so
@@ -237,9 +251,12 @@ impl SessionChat {
             // Design task step 5: the task list starts collapsed; a click in
             // the composer card's first line expands it for this session.
             todo_folded: true,
-            // Correction 1a: the list refresh goes out at the first
-            // `step/start` of the turn; no turn has run yet.
+            // Correction 1a, dock-polish task STEP 2: the list refresh goes
+            // out at the first `request/header` of the turn; no turn has run
+            // yet.
             turn_list_refreshed: false,
+            turn_list_missing: false,
+            turn_list_attempts: 0,
             // Correction 1b: no estimate computed yet.
             eta_frozen: None,
         }
@@ -289,11 +306,21 @@ enum PendingRequest {
     /// The turn grant's Revoke: the window drops its grant state when the
     /// button is clicked, so the ack needs no handling — like Interrupt.
     Revoke,
-    List,
+    /// `session/list`. `session` names the session the answer must hold —
+    /// the turn refresh at `request/header` (dock-polish task STEP 2); the
+    /// startup, new-session and turn-end refreshes carry `None`. When the
+    /// answer lacks it, the session is marked missing and the next
+    /// `step/start` asks again.
+    List { session: Option<String> },
     /// A `session/compact` (the `/compact` command): the response is one
     /// muted line in the transcript and updates the context figure.
     Compact { session: String },
 }
+
+/// Dock-polish task STEP 2: at most this many list requests per turn when
+/// the answer keeps missing the running session — the `request/header`
+/// refresh plus the `step/start` retries.
+const MAX_TURN_LIST_ASKS: u8 = 3;
 
 struct ChatView {
     /// Every session the view knows about, keyed by session id. The first
@@ -305,6 +332,19 @@ struct ChatView {
     /// The sidebar rows from the last `session/list` response, plus the live
     /// dots (piece 10 step 4b).
     rows: Vec<SessionRow>,
+    /// Dock-polish task STEP 3: the row tooltip's hover state. `row_hover`
+    /// is the row under the pointer; hovering it schedules the show task,
+    /// which draws the card 500 ms later — beside the sidebar, never over
+    /// the rows. A leave bumps [`row_tooltip_generation`], which cancels a
+    /// pending show; the shown card clears on leave or when its row leaves
+    /// the list.
+    row_hover: Option<String>,
+    /// Dock-polish task STEP 3: bumped on every hover change; a show task
+    /// whose generation went stale draws nothing.
+    row_tooltip_generation: u64,
+    /// Dock-polish task STEP 3: the row tooltip card on screen, `None`
+    /// when no row is hovered past the 500 ms delay.
+    row_tooltip: Option<RowTooltip>,
     /// STEP 2 of the status strip task: the engine's time-estimate sample —
     /// the top-level `taskMinutes` of the last `session/list`: the durations
     /// in minutes of every completed turn of 10 minutes or more in all
@@ -415,6 +455,10 @@ impl ChatView {
             sessions,
             active: Some(first_id),
             rows: Vec::new(),
+            // Dock-polish task STEP 3: no row hovered, no card shown.
+            row_hover: None,
+            row_tooltip_generation: 0,
+            row_tooltip: None,
             // STEP 2 of the status strip task: empty until the first
             // `session/list` answers.
             task_minutes: Vec::new(),
@@ -514,7 +558,7 @@ impl ChatView {
         // Startup list refresh (piece 10 step 4b): the sidebar fills from
         // the server's session list; the response routes through
         // pending_requests like every other answer.
-        view.request_list();
+        view.request_list(None);
 
         // Start with the keyboard in the input.
         view.textarea.update(cx, |s, cx| s.focus(window, cx));
@@ -588,7 +632,7 @@ impl ChatView {
         self.sessions.insert(id.clone(), chat);
         self.activate(&id, cx);
         // Refresh rule (piece 10 step 4b): a new session refreshes the list.
-        self.request_list();
+        self.request_list(None);
         cx.notify();
     }
 
@@ -731,13 +775,56 @@ impl ChatView {
 
     /// Refresh the sidebar's rows from the server's session list. Called at
     /// startup, after "New session", and at every turn end (idle) — the
-    /// three refresh points of piece 10 step 4b. No polling.
-    fn request_list(&mut self) {
+    /// three refresh points of piece 10 step 4b — and at the first
+    /// `request/header` of every turn (dock-polish task STEP 2). No
+    /// polling. `for_session` names the session the answer must hold — the
+    /// turn refresh; when the answer lacks it, the session is marked
+    /// missing and the next `step/start` asks again (at most
+    /// `MAX_TURN_LIST_ASKS` times per turn).
+    fn request_list(&mut self, for_session: Option<&str>) {
         if let Some(client) = &self.client {
             // Piece 10 step 6: the list spans every folder — no cwd filter,
             // the sidebar shows all of the server's sessions.
             let id = client.request("session/list", json!({}));
-            self.pending_requests.insert(id, PendingRequest::List);
+            self.pending_requests.insert(
+                id,
+                PendingRequest::List {
+                    session: for_session.map(str::to_string),
+                },
+            );
+        }
+    }
+
+    /// Dock-polish task STEP 3: a row got hovered — schedule its tooltip
+    /// card. The show task waits 500 ms, then draws the card only while
+    /// its generation is current (a leave bumps it) — the card opens to the
+    /// right of the sidebar, never over the other rows.
+    fn show_row_tooltip_after_delay(&mut self, data: RowTooltip, cx: &mut Context<Self>) {
+        self.row_tooltip_generation += 1;
+        let generation = self.row_tooltip_generation;
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.row_tooltip_generation != generation {
+                    return;
+                }
+                view.row_tooltip = Some(data);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Dock-polish task STEP 3: the hovered row left — a pending show is
+    /// cancelled (its generation goes stale) and the card clears.
+    fn row_hover_leave(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.row_hover.as_deref() != Some(id) {
+            return;
+        }
+        self.row_hover = None;
+        self.row_tooltip_generation += 1;
+        if self.row_tooltip.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -1170,13 +1257,14 @@ impl Render for ChatView {
         // standalone card that used to sit above the composer is gone.
 
         let empty_session = self.active_items().is_empty();
-        // Window dock task STEP 2: the narrow rule — under 700 px of dock
-        // width the dock's four cells become two rows of two. The dock
-        // spans the chat area (the window minus the sidebar when it shows);
-        // the dragged reading width no longer feeds it.
+        // Window dock task STEP 2, dock-polish task STEP 1: the narrow rule
+        // — under 900 px of dock width the dock's four cells become two
+        // rows of two (the bigger cells need the room at the new sizes).
+        // The dock spans the chat area (the window minus the sidebar when it
+        // shows); the dragged reading width no longer feeds it.
         let chat_area_width = f32::from(window.bounds().size.width)
             - if self.sidebar { sidebar_width } else { 0. };
-        let strip_narrow = chat_area_width < 700.;
+        let strip_narrow = chat_area_width < 900.;
         // Status strip task STEP 3: the empty session carries its status
         // text under the centred block, as the footer did; the session
         // with messages carries the cells in the bottom dock (below).
@@ -1433,10 +1521,12 @@ impl Render for ChatView {
             // (or the window's left edge when the sidebar is hidden) to the
             // window's right edge: the 2 px top edge, the step line, the text
             // box, the row with folder, High, model and Send/Stop, then the
-            // four cells TIME, CONTEXT, TOKENS, SPEED sharing the full width
-            // in equal parts. Side padding 18 px; no outer margin, no rounded
-            // outer corners, no gap to the edges. The dock grows upwards when
-            // the text box or the step list grows, and the cells never move:
+            // four cells TIME, CONTEXT, TOKENS, SPEED filling the dock edge
+            // to edge and down to the window's bottom edge — no side margin,
+            // no gap below; each cell keeps its 18 px of padding inside
+            // (dock-polish task STEP 1). No outer margin, no rounded outer
+            // corners, no gap to the edges. The dock grows upwards when the
+            // text box or the step list grows, and the cells never move:
             // the dock's bottom edge is the window's bottom edge. Dragging
             // the reading width moves nothing here — the dock's width is the
             // chat area's width. It is the chat column's last child.
@@ -1481,12 +1571,16 @@ impl Render for ChatView {
                         .blur_radius(px(10.))]),
                 )
                 .child(
+                    // Dock-polish task STEP 1: the composer rows keep the
+                    // dock's 18 px side padding and the 6 px above the first
+                    // row; below the controls row, the row's own 10 px of
+                    // space separates it from the cells.
                     div()
                         .w_full()
                         .flex()
                         .flex_col()
                         .px(px(18.))
-                        .py(px(6.))
+                        .pt(px(6.))
                         .child(
                             div()
                                 .w_full()
@@ -1501,11 +1595,41 @@ impl Render for ChatView {
                                 .when_some(task_line, |this, line| this.child(line))
                                 .child(text_box)
                                 .child(controls_row),
-                        )
-                        .when_some(strip.take(), |this, strip| this.child(strip)),
+                        ),
                 )
+                // Dock-polish task STEP 1: the cells fill the dock edge to
+                // edge and down to the window's bottom edge — no side margin,
+                // no gap below; each cell carries its own 18 px of padding
+                // inside.
+                .when_some(strip.take(), |this, strip| this.child(strip))
                 .into_any_element();
             chat_column = chat_column.child(dock);
+        }
+
+        // Dock-polish task STEP 3: the hovered row's tooltip card, absolute
+        // inside the chat column. The column starts at the sidebar's right
+        // edge, so the 10 px left inset opens the card to the right of the
+        // sidebar — never over the other rows. The row's probe bounds place
+        // it at the row's top; a rough clamp (the card is title plus three
+        // detail lines plus padding) keeps it inside the window.
+        if let Some(tooltip) = &self.row_tooltip {
+            let probe = self.bounds_probe.borrow();
+            let row_top = probe
+                .get(&format!("session-row-{}", tooltip.id))
+                .zip(probe.get("chat-column"))
+                .map(|(row, column)| f32::from(row.origin.y) - f32::from(column.origin.y));
+            drop(probe);
+            if let Some(row_top) = row_top {
+                let window_h = f32::from(window.bounds().size.height);
+                let top = row_top.clamp(0., (window_h - 130.).max(0.));
+                chat_column = chat_column.child(
+                    div()
+                        .absolute()
+                        .left(px(10.))
+                        .top(px(top))
+                        .child(row_tooltip_card(tooltip)),
+                );
+            }
         }
 
         let mut body = div().flex().flex_row().flex_1().min_h_0();

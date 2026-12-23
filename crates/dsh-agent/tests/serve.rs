@@ -4409,13 +4409,16 @@ fn session_list_carries_task_minutes() {
 
 #[test]
 fn session_list_holds_the_new_session_after_the_first_step_start() {
-    // Correction 1a: the window asks for the sidebar list at the first
-    // `step/start` of every turn, not at dispatch time. At dispatch time the
-    // engine answers `session/list` on its reader thread before the worker
-    // has written the user message to the log, so a new running session is
-    // still missing. Real serve code, scripted model: the first model call
-    // is gated, so the turn stays open. At the first `step/start` the list
-    // must hold the new session with its label while the turn runs.
+    // Correction 1a: the window asks for the sidebar list while a turn
+    // runs, not at dispatch time. At dispatch time the engine answers
+    // `session/list` on its reader thread before the worker has written the
+    // user message to the log, so a new running session is still missing.
+    // Dock-polish task STEP 2 moved the window's ask to the first
+    // `request/header` (see the next test); this one pins the server-side
+    // property behind it: from the first step on, the user message is in
+    // the log before the model call, so the list holds the new session with
+    // its label while the turn runs. Real serve code, scripted model: the
+    // first model call is gated, so the turn stays open.
     pin_empty_instructions_home();
     let dir = workspace("serve-list-at-step-start");
     let root = dir.join("sessions");
@@ -4460,6 +4463,96 @@ fn session_list_holds_the_new_session_after_the_first_step_start() {
 
     // The list request goes out at the first step/start, while the turn is
     // still open.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "session/list",
+    }));
+    let frame = loop {
+        let frame = server.recv();
+        if frame.get("method").is_none() && frame["id"] == json!(3) {
+            break frame;
+        }
+        assert!(
+            !(frame.get("method").and_then(Value::as_str) == Some("session.status")
+                && frame["params"]["status"] == "idle"),
+            "the turn ended while the list was requested"
+        );
+    };
+    let items = frame["result"]["items"]
+        .as_array()
+        .expect("the items");
+    let entry = items
+        .iter()
+        .find(|item| item["sessionId"] == json!(session))
+        .unwrap_or_else(|| panic!("the new session is missing from the list: {items:?}"));
+    assert_eq!(
+        entry["label"],
+        json!("the list holds the new session"),
+        "the entry carries the session's label"
+    );
+
+    // Teardown: release the gate, close stdin, let the process end.
+    let _ = go_tx.send(());
+    gate.closed.store(true, Ordering::SeqCst);
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn session_list_holds_the_new_session_at_the_first_request_header() {
+    // Dock-polish task STEP 2: the window asks for the sidebar list at the
+    // first `request/header` of every turn, not at the first `step/start`.
+    // The log's order is turn/start, step/start, user/message, ...,
+    // request/header: at the first step the worker has not written the
+    // user message to the log yet, so a list answer asked for then can
+    // miss the running session. `request/header` is logged right after the
+    // user messages, so the answer asked for then always holds the session.
+    // Real serve code, scripted model: the first model call is gated, so
+    // the turn stays open. At the first `request/header` the list must hold
+    // the new session with its label while the turn runs.
+    pin_empty_instructions_home();
+    let dir = workspace("serve-list-at-request-header");
+    let root = dir.join("sessions");
+    let (gate, _entry_rx, go_tx) = make_gate(&[1]);
+    let (mut server, _requests) = spawn_gated_server(
+        Arc::clone(&gate),
+        vec![text_turn("the reply")],
+        root.clone(),
+    );
+    initialize(&mut server, &dir, false);
+
+    // The client's own v4 id: the log keeps it, so the list entry matches.
+    let session = "session-12345678-1234-4123-8123-123456789abc";
+    prompt(
+        &server,
+        2,
+        session,
+        "GOAL: the list holds the new session",
+    );
+
+    // Drain until the first `request/header`, watching that no idle arrived:
+    // the gated model call keeps the turn open.
+    let mut saw_idle = false;
+    loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("session.status")
+            && frame["params"]["status"] == "idle"
+        {
+            saw_idle = true;
+            break;
+        }
+        if frame.get("method").and_then(Value::as_str) == Some("session.event")
+            && frame["params"]["event"]["type"] == "request/header"
+        {
+            break;
+        }
+    }
+    assert!(
+        !saw_idle,
+        "the turn ended before its first request/header"
+    );
+
+    // The list request goes out at the first request/header, while the turn
+    // is still open.
     server.send(json!({
         "jsonrpc": "2.0", "id": 3, "method": "session/list",
     }));

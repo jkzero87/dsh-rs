@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use gpui::{Hsla, font, FontWeight, TextSystem};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     App, AppContext, Bounds, Entity, Pixels, TestAppContext, Window, WindowBounds, WindowOptions,
@@ -37,6 +38,12 @@ use super::state::{
     FileChange, FileChangeStatus, Item, ItemKind, TodoEntry, TodoStatus, ToolInfo, ToolStatus,
     TurnChanges, step_count,
 };
+use super::theme::{
+    register_embedded_fonts, DOCK_BAR_ROW_H, DOCK_CELL_PADDING, DOCK_DETAIL_SIZE,
+    DOCK_LABEL_SIZE, DOCK_VALUE_SIZE, DOSSIS_FAMILY, MONO,
+};
+use super::sidebar::{RowTooltip, home_tilde, row_tooltip_lines};
+use super::strip::strip_tooltip_lines;
 use super::{ChatView, SessionRow};
 
 const CWD: &str = "/tmp/dsh-layout-test";
@@ -639,10 +646,10 @@ async fn widths_from_preferences_line_up_panel_rows_and_composer(cx: &mut TestAp
     }
 }
 
-/// Window dock task STEP 2: the four status cells live in the bottom dock
-/// and share its full width — the dock's 18 px side padding each side —
-/// instead of the centred reading column. The cells sit below the composer
-/// rows, inside the dock, and stay inside the window.
+/// Window dock task STEP 2, dock-polish task STEP 1: the four status cells
+/// live in the bottom dock and fill it edge to edge and down to the window's
+/// bottom edge — no side margin, no gap below; each cell keeps its 18 px of
+/// padding inside. The cells sit below the composer rows, inside the dock.
 #[gpui_kit::test]
 async fn footer_cells_span_the_dock_width(cx: &mut TestAppContext) {
     const W: f32 = 1700.;
@@ -683,16 +690,39 @@ async fn footer_cells_span_the_dock_width(cx: &mut TestAppContext) {
     let footer = get("footer");
     let dock = get("dock");
     let composer = get("composer");
-    // The cells share the dock's width: the dock minus its 18 px side
-    // padding, and no wider than the dock itself.
+    // The cells fill the dock edge to edge and down to its bottom edge: the
+    // same left edge, the same right edge and the same bottom edge as the
+    // dock — no side margin, no gap below (dock-polish task STEP 1).
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.;
     assert!(
-        (f32::from(footer.size.width) - (f32::from(dock.size.width) - 36.)).abs() <= 2.,
-        "the cells do not share the dock's width: {footer:?} vs dock {dock:?}"
+        near(
+            f32::from(footer.origin.x),
+            f32::from(dock.origin.x)
+        ),
+        "the cells do not reach the dock's left edge: {footer:?} vs dock {dock:?}"
     );
     assert!(
-        footer.origin.x >= dock.origin.x
-            && footer.origin.x + footer.size.width <= dock.origin.x + dock.size.width,
-        "the cells leave the dock: {footer:?} vs {dock:?}"
+        near(
+            f32::from(footer.origin.x) + f32::from(footer.size.width),
+            f32::from(dock.origin.x) + f32::from(dock.size.width)
+        ),
+        "the cells do not reach the dock's right edge: {footer:?} vs dock {dock:?}"
+    );
+    assert!(
+        near(
+            f32::from(footer.origin.y) + f32::from(footer.size.height),
+            f32::from(dock.origin.y) + f32::from(dock.size.height)
+        ),
+        "the cells do not reach the dock's bottom edge: {footer:?} vs dock {dock:?}"
+    );
+    // The dock is pinned to the window's bottom edge, so the cells reach the
+    // window's bottom edge too.
+    assert!(
+        near(
+            f32::from(dock.origin.y) + f32::from(dock.size.height),
+            H
+        ),
+        "the dock does not reach the window's bottom edge: {dock:?}"
     );
     // It stays inside the window and below the composer rows.
     assert!(
@@ -705,6 +735,393 @@ async fn footer_cells_span_the_dock_width(cx: &mut TestAppContext) {
         footer.origin.y >= composer.origin.y + composer.size.height,
         "the footer is not below the composer rows: {footer:?} vs {composer:?}"
     );
+}
+
+/// Dock-polish task STEP 1: inside the dock, the four cells reach both side
+/// edges and the bottom, each keeps its 18 px of padding inside, and their
+/// rows sit at the same height: the label, the value, the fixed-height bar
+/// row (16 px, the thin bars centred in it) and the detail line share their
+/// origins across the four cells.
+#[gpui_kit::test]
+async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+    let cells = ["time", "context", "tokens", "speed"];
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.;
+
+    // The first cell reaches the dock's left edge and the last one its right
+    // edge: the four cells plus the 1 px separators fill the dock.
+    let dock = get("dock");
+    let first = get("cell-time");
+    let last = get("cell-speed");
+    assert!(
+        near(
+            f32::from(first.origin.x),
+            f32::from(dock.origin.x)
+        ),
+        "the first cell does not reach the dock's left edge: {first:?} vs {dock:?}"
+    );
+    assert!(
+        near(
+            f32::from(last.origin.x) + f32::from(last.size.width),
+            f32::from(dock.origin.x) + f32::from(dock.size.width)
+        ),
+        "the last cell does not reach the dock's right edge: {last:?} vs {dock:?}"
+    );
+    // Every cell reaches the bottom of the row it sits in (the row's bottom
+    // is the dock's bottom, pinned to the window's bottom edge).
+    let row_bottom = {
+        let footer = get("footer");
+        f32::from(footer.origin.y) + f32::from(footer.size.height)
+    };
+    for cell in cells {
+        let b = get(&format!("cell-{cell}"));
+        assert!(
+            near(
+                f32::from(b.origin.y) + f32::from(b.size.height),
+                row_bottom
+            ),
+            "cell {cell} does not reach the bottom edge: {b:?} vs row bottom {row_bottom}"
+        );
+        // 18 px of padding inside each cell: the value row is inset by the
+        // padding on both sides.
+        let value = get(&format!("cell-{cell}-value"));
+        assert!(
+            near(
+                f32::from(value.origin.x) - f32::from(b.origin.x),
+                f32::from(DOCK_CELL_PADDING)
+            ),
+            "cell {cell}: the value row is not inset by the cell padding: {value:?} vs {b:?}"
+        );
+        assert!(
+            near(
+                f32::from(b.origin.x) + f32::from(b.size.width)
+                    - (f32::from(value.origin.x) + f32::from(value.size.width)),
+                f32::from(DOCK_CELL_PADDING)
+            ),
+            "cell {cell}: the value row does not keep the right padding: {value:?} vs {b:?}"
+        );
+    }
+
+    // The rows sit at the same height in the four cells: same origin for
+    // every row type across the cells, and the bar row's fixed height.
+    for suffix in ["label", "value", "bar", "detail"] {
+        let origin_y = |cell: &str| {
+            let b = get(&format!("cell-{cell}-{suffix}"));
+            f32::from(b.origin.y)
+        };
+        let first_y = origin_y(cells[0]);
+        for cell in &cells[1..] {
+            assert!(
+                near(origin_y(cell), first_y),
+                "the {suffix} row is not at the same height: {} at {first_y} vs {cell} at {}",
+                cells[0],
+                origin_y(cell)
+            );
+        }
+    }
+    for cell in cells {
+        let bar = get(&format!("cell-{cell}-bar"));
+        assert!(
+            near(
+                f32::from(bar.size.height),
+                f32::from(DOCK_BAR_ROW_H)
+            ),
+            "cell {cell}: the bar row is not the fixed height: {bar:?}"
+        );
+    }
+}
+
+/// Dock-polish task STEP 1: the SPEED chart — always 30 slots of equal
+/// width, filled from the right, newest at the right edge; empty slots stay
+/// empty. Zero samples draw no columns; two samples draw two thin columns at
+/// the right edge, not two blocks; forty samples fill all 30 slots.
+#[gpui_kit::test]
+async fn speed_chart_slots_fill_from_the_right(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let cases: [(&str, Vec<u32>, usize); 3] = [
+        ("none", Vec::new(), 0),
+        ("two", vec![5, 9], 2),
+        ("forty", (1..=40).collect(), 30),
+    ];
+    for (name, rates, expected) in cases {
+        let capture = probe();
+        let cap = capture.clone();
+        let rates_case = rates.clone();
+        let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.reading_width_pref = None;
+                view.sidebar_width_pref = None;
+                let state = view.active_state_mut().unwrap();
+                state.items.push(Item {
+                    kind: ItemKind::User,
+                    text: "hola".into(),
+                    tool: None,
+                    open: false,
+                    approval: None,
+                    changes: None,
+                    time: None,
+                });
+                state.step_rates = rates_case;
+                view.scroller.update(cx, |s, cx| s.append(1, cx));
+                view
+            })
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        // The columns: one probe per filled slot, `cell-speed-col-{slot}`.
+        let mut cols: Vec<(usize, Bounds<Pixels>)> = bounds
+            .iter()
+            .filter_map(|(key, b)| {
+                key.strip_prefix("cell-speed-col-")
+                    .and_then(|slot| slot.parse().ok())
+                    .map(|slot| (slot, *b))
+            })
+            .collect();
+        cols.sort_by_key(|(slot, _)| *slot);
+        assert_eq!(
+            cols.len(),
+            expected,
+            "case {name}: {} columns drawn, expected {expected}: {:?}",
+            cols.len(),
+            cols.iter().map(|(slot, _)| slot).collect::<Vec<_>>()
+        );
+        // The filled slots are the rightmost ones: with `expected` samples
+        // the chart holds the last `expected` rates, newest at slot 29.
+        let first_slot = 30 - expected;
+        for (i, (slot, _)) in cols.iter().enumerate() {
+            assert_eq!(
+                *slot,
+                first_slot + i,
+                "case {name}: the filled slots are not the rightmost ones: {cols:?}"
+            );
+        }
+        if expected == 0 {
+            continue;
+        }
+        // Geometry: the bar row is the chart area; 30 equal slots fill it.
+        let bar = bounds
+            .get("cell-speed-bar")
+            .cloned()
+            .expect("the SPEED bar row");
+        let slot_w = f32::from(bar.size.width) / 30.;
+        let near = |a: f32, b: f32| (a - b).abs() <= 2.;
+        for (slot, b) in &cols {
+            let x = f32::from(b.origin.x) - f32::from(bar.origin.x);
+            // The slot sits at its place among the 30, and the column fills
+            // its slot — a thin column, not a block: its width is one slot
+            // wide, never more.
+            assert!(
+                near(x, *slot as f32 * slot_w),
+                "case {name}: slot {slot} is not at its place: x {x}, slot width {slot_w}"
+            );
+            assert!(
+                f32::from(b.size.width) <= slot_w + 2.,
+                "case {name}: slot {slot} draws a block, not a thin column: width {}",
+                f32::from(b.size.width)
+            );
+        }
+        // The newest sample sits at the right edge.
+        let (_, newest) = cols.last().expect("the newest column");
+        assert!(
+            near(
+                f32::from(newest.origin.x) + f32::from(newest.size.width),
+                f32::from(bar.origin.x) + f32::from(bar.size.width)
+            ),
+            "case {name}: the newest column is not at the right edge: {newest:?} vs {bar:?}"
+        );
+    }
+}
+
+/// Dock-polish task STEP 1: the idle TIME cell — under one minute it shows
+/// whole seconds ("8s"), never a dash when the session has a finished turn.
+#[gpui_kit::test]
+async fn idle_time_cell_shows_seconds_not_a_dash(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            // The session's row: one finished turn, 8 s of worked time.
+            view.rows.push(SessionRow {
+                id: "sess-worked".into(),
+                label: "Session".into(),
+                cwd: CWD.into(),
+                updated: 0,
+                running: false,
+                waiting_approval: false,
+                last_end: "completed".into(),
+                worked_ms: 8_000,
+                turns: 1,
+                files_changed: None,
+                added: None,
+                removed: None,
+            });
+            view.open_session("sess-worked", cx);
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let text = cx.update(|app| {
+        let view = view.clone();
+        view.update(app, |v, _| {
+            v.text_probe
+                .borrow()
+                .get("footer")
+                .cloned()
+                .unwrap_or_default()
+        })
+    });
+    assert!(
+        text.starts_with("8s · "),
+        "the idle TIME cell does not show seconds: {text:?}"
+    );
+}
+
+/// Dock-polish task STEP 1: no text may be cut at 1000 px. The window's font
+/// family (the embedded Dosis and JetBrains Mono, registered like the theme
+/// does) renders the longest strings the cells can show; at 1000 px the dock
+/// gives every cell enough room for the labels and values (the detail line
+/// wraps instead of clipping). The wide layout without the sidebar is the
+/// narrowest case: four cells share the 1000 px dock.
+#[gpui_kit::test]
+async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
+    const W: f32 = 1000.;
+    const H: f32 = 700.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            // The narrowest dock: no sidebar, the whole 1000 px for the dock.
+            view.sidebar = false;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let cell = bounds
+        .get("cell-context")
+        .cloned()
+        .expect("a dock cell at 1000 px");
+    // The content width the cells give their text: the cell minus its 18 px
+    // of padding on both sides.
+    let content = f32::from(cell.size.width) - 2. * f32::from(DOCK_CELL_PADDING);
+    assert!(
+        content > 0.,
+        "the cell collapsed at 1000 px: {cell:?}"
+    );
+
+    // The platform text system with the embedded fonts, the same one the
+    // theme registers at startup (theme.rs tests).
+    let ts = TextSystem::new(gpui_kit::platform::current_platform(true).text_system());
+    register_embedded_fonts(&ts).expect("the embedded fonts must register");
+    let width = |family: &str, weight: FontWeight, size: Pixels, text: &str| -> f32 {
+        let mut f = font(family);
+        f.weight = weight;
+        let id = ts.resolve_font(&f);
+        let mut w = 0.;
+        for ch in text.chars() {
+            let adv = ts
+                .advance(id, size, ch)
+                .unwrap_or_else(|e| panic!("cannot measure {ch:?} in {family}: {e}"));
+            w += f32::from(adv.width);
+        }
+        w
+    };
+    // The longest value the TIME cell shows, in the window's font family at
+    // the value size. Weight 400 snaps to the embedded 500 face, so MEDIUM
+    // is the face the value renders in.
+    let value = width(DOSSIS_FAMILY, FontWeight::MEDIUM, DOCK_VALUE_SIZE, "WAITING FOR YOU");
+    assert!(
+        value <= content,
+        "the longest value is cut at 1000 px: {value} px of text in {content} px of cell"
+    );
+    // The longest label, in the monospace family at the label size.
+    let label = width(MONO, FontWeight::NORMAL, DOCK_LABEL_SIZE, "SESSION TOKENS");
+    assert!(
+        label <= content,
+        "the longest label is cut at 1000 px: {label} px of text in {content} px of cell"
+    );
+    // The detail lines wrap instead of clipping, so they are never cut; the
+    // longest ones only need to start on one line. (Reported, not asserted.)
+    let detail = width(
+        DOSSIS_FAMILY,
+        FontWeight::MEDIUM,
+        DOCK_DETAIL_SIZE,
+        "23h 59m left · step 999 · 12 jobs running",
+    );
+    println!("1000 px dock: cell content {content} px, value {value} px, label {label} px, worst detail {detail} px");
 }
 
 /// Window dock task STEP 2: the bottom dock is static — it spans from the
@@ -1451,8 +1868,9 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
 /// with token figures) and `session/prompt`, and after every prompt or
 /// compact sends a `session.status` idle notification for that session — the
 /// turn end that refreshes the sidebar list. Every prompt also sends the
-/// turn's first `step/start` event right after its receipt (correction 1a):
-/// that is what refreshes the list while a turn runs. With `resume_error`,
+/// turn's first `step/start` and `request/header` events right after its
+/// receipt (correction 1a, dock-polish task STEP 2): the `request/header`
+/// is what refreshes the list while a turn runs. With `resume_error`,
 /// `session/resume` answers with that error instead of OK. With
 /// `idle_after_prompt` false, a prompt answers OK but sends no idle: the
 /// turn stays open, so a test can watch the session while it runs.
@@ -1512,10 +1930,12 @@ while read -r line; do
     *session/prompt*)
       resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"; printf '%s\n' "$resp"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      # Correction 1a: the turn's first step/start goes out right after the
-      # receipt, like the real engine — it is what refreshes the sidebar
-      # list while the turn runs.
+      # Correction 1a, dock-polish task STEP 2: the turn's events go out in
+      # the real engine's order — step/start, then request/header, right
+      # after the receipt. The list refreshes at the request/header: it is
+      # what refreshes the sidebar list while the turn runs.
       resp="{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"$sid\",\"event\":{\"type\":\"step/start\",\"seq\":1,\"time\":0,\"data\":{\"turn\":1,\"step\":1}}}}"; printf '%s\n' "$resp"
+      resp="{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"$sid\",\"event\":{\"type\":\"request/header\",\"seq\":2,\"time\":0,\"data\":{\"turn\":1,\"step\":1}}}}"; printf '%s\n' "$resp"
       __PROMPT_IDLE__
       ;;
     *)
@@ -1947,8 +2367,8 @@ async fn a_new_session_appears_once_in_the_list_after_its_first_message(cx: &mut
     })
     .unwrap();
     // The prompt's turn end sends a session.status idle notification, which
-    // refreshes the list (the first `step/start` refreshes it while the turn
-    // runs): the server has now seen the session and lists it.
+    // refreshes the list (the first `request/header` refreshes it while the
+    // turn runs): the server has now seen the session and lists it.
     pump_view_until(cx, &view, "the refreshed list", |v| {
         v.rows.iter().any(|r| r.id == c_id)
     });
@@ -1966,10 +2386,175 @@ async fn a_new_session_appears_once_in_the_list_after_its_first_message(cx: &mut
     leak_client(cx, &view);
 }
 
+/// Dock-polish task STEP 2: the turn refresh goes out at the first
+/// `request/header` of the turn, not at `step/start`; and when the list
+/// answer keeps missing the running session, the window asks again at the
+/// next `step/start` — at most 3 times per turn. The fake server answers
+/// the prompt with OK and sends `step/start` only (the test injects
+/// `request/header`), and every list answer leaves out the excluded
+/// session, so the turn stays open and each answer misses it.
+#[gpui_kit::test]
+async fn the_list_refresh_goes_out_at_request_header_and_retries_at_step_start(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.executor().allow_parking();
+    let rec = std::env::temp_dir().join(format!(
+        "dsh-rs-sidebar-{}-refresh-retry.txt",
+        std::process::id()
+    ));
+    let excl = rec.clone().with_extension("excl");
+    let _ = std::fs::remove_file(&rec);
+    let _ = std::fs::remove_file(&excl);
+    // The fake server: prompts answer OK and send `step/start` only; every
+    // list answer leaves out the session named in the exclusion file.
+    let script = r#"REC='__REC__'
+EXCL='__EXCL__'
+while read -r line; do
+  printf '%s\n' "$line" >> "$REC"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"
+      ;;
+    *session/list*)
+      excl=$(cat "$EXCL" 2>/dev/null)
+      items=''
+      for sid in $(grep -o '"sessionId":"[^"]*"' "$REC" | cut -d'"' -f4 | sort -u) sess-loaded; do
+        if [ "$sid" = "$excl" ]; then continue; fi
+        if [ -n "$items" ]; then items="$items,"; fi
+        items="$items{\"sessionId\":\"$sid\",\"title\":\"Session\",\"cwd\":\"/tmp/dsh-layout-test\",\"updatedAt\":0}"
+      done
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"items\":[$items]}}"
+      ;;
+    *session/prompt*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"$sid\",\"event\":{\"type\":\"step/start\",\"seq\":1,\"time\":0,\"data\":{\"turn\":1,\"step\":1}}}}"
+      ;;
+    *)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"
+      ;;
+  esac
+done"#
+        .replace("__REC__", rec.display().to_string().as_str())
+        .replace("__EXCL__", excl.display().to_string().as_str());
+    let opts = ClientOpts {
+        // The fake server never touches the directory; /tmp always exists.
+        cwd: "/tmp".into(),
+        provider: "test".into(),
+        model: "test-model".into(),
+        reasoning_effort: "xhigh".into(),
+        max_tokens: 8192,
+    };
+    let client = Client::spawn_with("/bin/sh", &["-c", &script], &opts)
+        .expect("spawn the fake sidebar server");
+    let asks = || {
+        std::fs::read_to_string(&rec)
+            .map(|s| s.lines().filter(|l| l.contains("\"session/list\"")).count())
+            .unwrap_or(0)
+    };
+
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, Some(client), CWD.into(), probe()))
+    })
+    .await;
+
+    // The startup list and the new session's list: the two asks before the
+    // turn. From the prompt on, every answer leaves the session out.
+    pump_view_until(cx, &view, "the startup session/list answer", |v| {
+        v.rows.iter().any(|r| r.id == "sess-loaded")
+    });
+    let c_id = cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.new_session(cx);
+            v.active.clone().expect("the new session is active")
+        })
+    });
+    std::fs::write(&excl, &c_id).expect("write the exclusion file");
+
+    // Inject a `session.event` notification for the new session, like the
+    // client's reader thread does.
+    let inject = |cx: &mut TestAppContext, event_type: &str| {
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.on_server_msg(
+                    ServerMsg::Notification {
+                        method: "session.event".into(),
+                        params: serde_json::json!({ "sessionId": c_id, "event": {
+                            "type": event_type,
+                            "seq": 1,
+                            "time": "2026-12-22T00:00:00Z",
+                            "data": { "turn": 1, "step": 1 }
+                        } }),
+                    },
+                    cx,
+                );
+            })
+        });
+    };
+
+    // The prompt goes out; the fake server answers OK and sends
+    // `step/start` only. The state's step counter proves the event landed.
+    cx.update_window(handle, |_, window, cx| {
+        let view = view.clone();
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("hola", window, cx));
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            v.send(&text, window, cx);
+        });
+    })
+    .unwrap();
+    pump_view_until(cx, &view, "the prompt's step/start", |v| {
+        v.sessions.get(&c_id).map(|c| c.state.step) == Some(1)
+    });
+    assert_eq!(
+        asks(),
+        2,
+        "`step/start` alone must not refresh the list — asks so far: {}",
+        asks()
+    );
+
+    // The `request/header` is what asks: ask #3. The answer misses the
+    // session, so the session is marked missing.
+    inject(cx, "request/header");
+    pump_view_until(cx, &view, "the request/header refresh", |v| {
+        v.sessions.get(&c_id).map(|c| c.turn_list_missing) == Some(true)
+    });
+    assert_eq!(asks(), 3, "the request/header refresh must ask once");
+
+    // Two `step/start` retries (asks #4 and #5): the answer still misses
+    // the session after each.
+    inject(cx, "step/start");
+    pump_view_until(cx, &view, "the first step/start retry", |v| {
+        v.sessions.get(&c_id).map(|c| c.turn_list_missing) == Some(true)
+    });
+    assert_eq!(asks(), 4, "the first step/start retry must ask");
+    inject(cx, "step/start");
+    pump_view_until(cx, &view, "the second step/start retry", |v| {
+        v.sessions.get(&c_id).map(|c| c.turn_list_missing) == Some(true)
+    });
+    assert_eq!(asks(), 5, "the second step/start retry must ask");
+
+    // A third `step/start`: the turn's three asks are spent — no more.
+    inject(cx, "step/start");
+    for _ in 0..5 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        asks(),
+        5,
+        "the turn must not ask more than {} times",
+        super::MAX_TURN_LIST_ASKS
+    );
+    leak_client(cx, &view);
+}
+
 /// Status strip task STEP 4: a running new session is a running row before
-/// its turn ends. The list refreshes at the first `step/start` of every turn
-/// too (correction 1a), so the row appears while the turn runs — exactly
-/// once — with its live step count and time. The fake server keeps the turn
+/// its turn ends. The list refreshes at the first `request/header` of every
+/// turn too (correction 1a, dock-polish task STEP 2), so the row appears
+/// while the turn runs — exactly once — with its live step count and time. The fake server keeps the turn
 /// open: the prompt answers OK but sends no idle, so no turn-end refresh can
 /// be what brings the row.
 #[gpui_kit::test]
@@ -2157,6 +2742,7 @@ async fn an_approval_in_a_hidden_session_sets_its_dot(cx: &mut TestAppContext) {
                     }
                 ] })),
                 cx,
+                None,
             );
         })
     });
@@ -4511,4 +5097,187 @@ async fn a_bare_compact_in_a_loaded_session_resumes_first(cx: &mut TestAppContex
     );
 
     leak_client(cx, &view);
+}
+
+/// Dock-polish task STEP 3: every text of both tooltips carries an explicit
+/// colour that reads on the card — at least 4.5:1 against `nn_card_solid`,
+/// the surface both cards draw on. [`row_tooltip_lines`] and
+/// [`strip_tooltip_lines`] are the single sources the cards draw from, so
+/// walking them checks every rendered span. The row's lines also pin the
+/// shape: the title without its prefix, "~" for $HOME, the turn/worked/
+/// finished line and the change report in the changes card's colours.
+#[test]
+fn tooltip_texts_carry_explicit_readable_colours() {
+    // WCAG 2.1 relative luminance and contrast, the measure the theme's own
+    // test guards with (theme.rs); the helpers are private there, so the
+    // test carries its own copy.
+    fn hsl_to_rgb(hsla: Hsla) -> (f32, f32, f32) {
+        let h = hsla.h;
+        let s = hsla.s;
+        let l = hsla.l;
+        let q = if l < 0.5 { l * (1. + s) } else { l + s - l * s };
+        let p = 2. * l - q;
+        let hue_to_rgb = |t: f32| -> f32 {
+            let mut t = t;
+            if t < 0. {
+                t += 1.;
+            }
+            if t > 1. {
+                t -= 1.;
+            }
+            if t < 1. / 6. {
+                p + (q - p) * 6. * t
+            } else if t < 1. / 2. {
+                q
+            } else if t < 2. / 3. {
+                p + (q - p) * (2. / 3. - t) * 6.
+            } else {
+                p
+            }
+        };
+        (hue_to_rgb(h + 1. / 3.), hue_to_rgb(h), hue_to_rgb(h - 1. / 3.))
+    }
+    fn luminance(c: Hsla) -> f32 {
+        let lin = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let (r, g, b) = hsl_to_rgb(c);
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+    fn contrast(fg: Hsla, bg: Hsla) -> f32 {
+        let (a, b) = (luminance(fg), luminance(bg));
+        let (light, dark) = if a > b { (a, b) } else { (b, a) };
+        (light + 0.05) / (dark + 0.05)
+    }
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let data = RowTooltip {
+        id: "s1".into(),
+        label: "Window: dock task".into(),
+        path: format!("{home}/dsh-rs"),
+        turns: 1,
+        worked_ms: 36 * 60_000,
+        clock: "17:47".into(),
+        files_changed: Some(19),
+        added: Some(2328),
+        removed: Some(662),
+    };
+    let lines = row_tooltip_lines(&data);
+    // Four lines: the title, the path, the stats, the change report.
+    assert_eq!(lines.len(), 4);
+    // Line 1: the label without its prefix, capitalised as the rows do.
+    assert_eq!(lines[0][0].0, "Dock task");
+    // Line 2: the path with "~" standing in for $HOME.
+    assert_eq!(lines[1][0].0, "~/dsh-rs");
+    assert_eq!(home_tilde(&home), "~");
+    // Line 3: turns, worked time and the finish clock.
+    assert_eq!(lines[2][0].0, "1 turn · 36m · finished 17:47");
+    // Line 4: the change report, in the changes card's green and red.
+    let files = &lines[3];
+    assert_eq!(files[0].0, "19 files · ");
+    assert_eq!(files[1].0, "+2328 ");
+    assert_eq!(files[2].0, "−662");
+    assert_eq!(files[1].1, super::theme::nn_diff_add_fg());
+    assert_eq!(files[2].1, super::theme::nn_diff_del_fg());
+    // Every span of both tooltips: explicit, non-empty, readable on the card.
+    for (index, line) in lines.iter().enumerate() {
+        for (text, color) in line {
+            assert!(!text.is_empty(), "row tooltip line {index} has an empty text");
+            let ratio = contrast(*color, super::theme::nn_card_solid());
+            assert!(
+                ratio >= 4.5,
+                "row tooltip line {index} ({text:?}) reads at {ratio:.2}:1 on the card"
+            );
+        }
+    }
+    for (text, color) in strip_tooltip_lines("38.5M more came from the cache") {
+        assert!(!text.is_empty(), "the status tokens tooltip has an empty text");
+        let ratio = contrast(color, super::theme::nn_card_solid());
+        assert!(
+            ratio >= 4.5,
+            "the status tokens tooltip ({text:?}) reads at {ratio:.2}:1 on the card"
+        );
+    }
+}
+
+/// Dock-polish task STEP 3: the row hover state machine. A leave on a row
+/// that is not hovered does nothing — moving the pointer across rows fires
+/// leave-then-enter, and the leave of the old row must not clear the enter
+/// of the new one. A leave on the hovered row bumps the generation, so the
+/// scheduled 500 ms show finds its generation stale and draws nothing. The
+/// test never waits for the timer: the generation guard is the behaviour.
+#[gpui_kit::test]
+async fn row_hover_leave_cancels_a_pending_tooltip(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let cap = probe();
+    let slot_build = slot.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(WIDTH), px(HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view =
+                        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()));
+                    *slot_build.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    let view = slot.borrow().clone().expect("the view was built");
+    let data = RowTooltip {
+        id: "s1".into(),
+        label: "Window: dock task".into(),
+        path: "/tmp".into(),
+        turns: 1,
+        worked_ms: 0,
+        clock: "17:47".into(),
+        files_changed: None,
+        added: None,
+        removed: None,
+    };
+    // A row got hovered: the show task is scheduled (it fires after 500 ms;
+    // the test does not wait for it).
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            v.row_hover = Some("s1".into());
+            v.show_row_tooltip_after_delay(data, cx);
+        })
+    })
+    .unwrap();
+    // A leave on another row is ignored.
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| v.row_hover_leave("other", cx))
+    })
+    .unwrap();
+    let hovered: Option<String> =
+        cx.update(|app| view.update(app, |v, _| v.row_hover.clone()));
+    assert_eq!(hovered.as_deref(), Some("s1"));
+    // A leave on the hovered row clears it and bumps the generation.
+    let generation: u64 = cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.row_hover_leave("s1", cx);
+            v.row_tooltip_generation
+        })
+    });
+    assert!(generation >= 2, "the leave did not bump the generation");
+    let hovered: Option<String> =
+        cx.update(|app| view.update(app, |v, _| v.row_hover.clone()));
+    assert_eq!(hovered, None);
+    // No card on screen: the cancelled show draws nothing.
+    let shown: bool = cx.update(|app| view.update(app, |v, _| v.row_tooltip.is_some()));
+    assert!(!shown, "a cancelled show still drew its card");
 }
