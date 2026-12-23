@@ -4135,3 +4135,17 @@ step 7: n 16246 16246 16246 16246  resumed 14124 14124 14124 14124  tok_s 99.6 9
 ```
 
 the check says DIFFERS because it asked for the same text from two starts with a different number of experts on the card (7,099 slots with the drafter, 7,261 without). Basalt does not pass that rule either: basalt 8 vs basalt 0 agree for 10, 47, 3, 5, 22, 0 and 35 tokens, while two runs of basalt with the same flags agree in full. A fair check follows.
+
+The fair check ran the two starts with the same flags on the card; the seven step lines of scratch/gpu/e5fair/stdout follow.
+
+```
+step 1: n 8761 8761  resumed 0 0  tok_s 88.7 172.6  accepted/offered/windows rust8on 85/136/43  equal 122  lens 128/128
+step 2: n 9021 9021  resumed 8757 8757  tok_s 90.6 150.0  accepted/offered/windows rust8on 72/146/56  equal 128  lens 128/128
+step 3: n 9964 9964  resumed 9017 9017  tok_s 92.3 164.0  accepted/offered/windows rust8on 72/112/56  equal 128  lens 128/128
+step 4: n 11143 11143  resumed 9960 9960  tok_s 82.6 128.2  accepted/offered/windows rust8on 62/122/66  equal 128  lens 128/128
+step 5: n 11839 11839  resumed 11139 11139  tok_s 91.9 167.0  accepted/offered/windows rust8on 76/117/51  equal 127  lens 127/127
+step 6: n 14128 14128  resumed 11835 11835  tok_s 95.3 186.0  accepted/offered/windows rust8on 86/135/42  equal 128  lens 128/128
+step 7: n 16246 16246  resumed 14124 14124  tok_s 93.8 165.2  accepted/offered/windows rust8on 73/105/55  equal 36  lens 128/128
+```
+
+Five of the seven steps are the same in full, with 264 rejected drafts in them; steps 1 and 7 split at tokens 122 and 36, most likely rounding (a wide window plans its experts another way), not proven.

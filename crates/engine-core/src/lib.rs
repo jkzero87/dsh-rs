@@ -10,7 +10,7 @@ mod conversation;
 mod entry;
 mod serve;
 
-pub use api::{generate, Engine, E5Api, Generated};
-pub use conversation::{resume_at, Conversation, Event, Finish, Run, RunOptions, Snapshot};
+pub use api::{generate, Engine, E5Api, E5Sampling, Generated};
+pub use conversation::{resume_at, Conversation, Event, Finish, Run, RunOptions, Sampling, Snapshot};
 pub use entry::e5_main;
 pub use serve::{im_start_stops, serve, StopIds};

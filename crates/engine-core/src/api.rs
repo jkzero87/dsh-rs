@@ -5,6 +5,29 @@ use std::cmp::Ordering;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::AtomicI32;
 
+/// How one decode window samples, `repr(C)` and field for field the C struct of native/e5/e5_api.h. A null
+/// `sampling` on decode is greedy, as the calls were before sampling.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct E5Sampling {
+    /// The Philox seed of the run; a given seed fixes the reply at any window.
+    pub seed: u64,
+    /// The absolute draw index of row 0; row i draws counter + i.
+    pub counter: u64,
+    /// <= 0 means greedy.
+    pub temperature: f32,
+    /// 1.0 disables the filter.
+    pub top_p: f32,
+    /// 0 disables; keeps tokens with p >= min_p * p_max.
+    pub min_p: f32,
+    /// The sampled list's length; 0 (off) keeps every token.
+    pub top_k: i32,
+    /// 1: the drafts are drawn with rejection sampling (no seed given).
+    pub draw_drafts: i32,
+    /// 0.
+    pub reserved: i32,
+}
+
 /// The C api of native/e5/e5_api.h, `repr(C)` and field for field the same. The function pointers are nullable
 /// here so the wrapper can refuse a half-filled api; the layout is the C struct's.
 #[repr(C)]
@@ -31,11 +54,12 @@ pub struct E5Api {
         Option<unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, i64, i64, i32, i32, *const i32) -> i32>,
     /// The prompt is read: workspaces a part kept go back.
     pub end_prompt: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
-    /// Greedy window of n tokens at pos; row_tokens[i] the pick after row i, logits (may be null) the n_vocab
+    /// The window of n tokens at pos; row_tokens[i] the pick after row i, logits (may be null) the n_vocab
     /// logits after the window's last row. `own_drafts`: the rows after the first are the drafter's own proposal,
-    /// in order (the C side's `drawn_drafts`).
+    /// in order (the C side's `drawn_drafts`). `sampling` (may be null): how the picks are drawn, null the
+    /// greedy path.
     pub decode: Option<
-        unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, i64, *mut i32, *mut f32, i32) -> i32,
+        unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, i64, *mut i32, *mut f32, i32, *const E5Sampling) -> i32,
     >,
     /// Commits the last window's `rows` kept rows (decode_kept): a model that settles its recurrent state per
     /// window (Qwen4) updates it only here.
@@ -211,10 +235,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Runs one greedy window of `tokens` at `pos` on `slot`: row_tokens gets the pick after each row (its
+    /// Runs one window of `tokens` at `pos` on `slot`: row_tokens gets the pick after each row (its
     /// length must be the token count), the logits buffer (when given) the vocabulary's floats after the
-    /// window's last row, and `own_drafts` tells the engine the rows after the first are the drafter's own
-    /// proposal, in order.
+    /// window's last row, `own_drafts` tells the engine the rows after the first are the drafter's own
+    /// proposal, in order, and `sampling` (None: the greedy path) how the picks are drawn.
+    // The argument count follows the C bridge's decode signature, which e5_api.h fixes.
+    #[allow(clippy::too_many_arguments)]
     pub fn decode(
         &self,
         slot: i32,
@@ -223,6 +249,7 @@ impl Engine {
         row_tokens: &mut [i32],
         logits: Option<&mut [f32]>,
         own_drafts: bool,
+        sampling: Option<&E5Sampling>,
     ) -> Result<(), String> {
         if tokens.len() > i32::MAX as usize {
             return Err("decode: more tokens than i32::MAX".to_string());
@@ -254,7 +281,9 @@ impl Engine {
         };
         // SAFETY: tokens is a plain &[i32] the engine only reads over this call; row_tokens and logits are the
         // caller's own buffers, one row pick per token and the vocabulary's floats for the logits, and outlive
-        // the call. The call checks the slot and catches every C++ exception.
+        // the call; sampling is null or one E5Sampling the caller owns for the call. The call checks the slot
+        // and catches every C++ exception.
+        let sampling_ptr = sampling.map_or(std::ptr::null(), |s| s as *const E5Sampling);
         let code = unsafe {
             decode(
                 self.api.ctx,
@@ -265,6 +294,7 @@ impl Engine {
                 row_tokens.as_mut_ptr(),
                 logits_ptr,
                 i32::from(own_drafts),
+                sampling_ptr,
             )
         };
         if code != 0 {
@@ -500,6 +530,7 @@ pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Re
         cancel: None,
         top20: true,
         drafts: true,
+        sampling: None,
     };
     let run = conversation.run(engine, input, options, &mut |_event: crate::conversation::Event| {})?;
     conversation.close(engine)?;

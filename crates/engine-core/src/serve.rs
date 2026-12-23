@@ -8,16 +8,16 @@
 //! to the worker in arrival order. `QUIT` or end of input sets the current flag and closes the channel. A bad
 //! command or an engine error answers `ERR <text on one line>` and the loop goes on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 use engine_tokenizer::Tokenizer;
 
 use crate::api::Engine;
-use crate::conversation::{resume_at, Conversation, Event, Finish, RunOptions};
+use crate::conversation::{resume_at, Conversation, Event, Finish, RunOptions, Sampling};
 
 /// One command the listener sends to the worker, in arrival order.
 enum Command {
@@ -79,6 +79,8 @@ where
     let mut held: HashMap<u64, Vec<i32>> = HashMap::new();
     let mut next_handle: u64 = 1;
     let mut write_ok = true;
+    // The keys already noticed on stderr: one notice per key per process.
+    let mut noticed_keys: HashSet<String> = HashSet::new();
     // The stop ids are looked up once, when serve starts, not in every request.
     let stop_ids = StopIds::lookup(tokenizer);
 
@@ -121,7 +123,13 @@ where
                 handle,
                 cancel,
             } => {
-                notice_greedy(&keys);
+                let sampling = match sampling_of(&keys, &mut noticed_keys) {
+                    Ok(sampling) => sampling,
+                    Err(why) => {
+                        send(&mut writer, &mut write_ok, &format!("ERR BGEN {handle}: {why}"));
+                        continue;
+                    }
+                };
                 let input = match held.get(&handle) {
                     Some(input) => input,
                     None => {
@@ -152,6 +160,7 @@ where
                         cancel: Some(&cancel),
                         top20: false,
                         drafts,
+                        sampling,
                     },
                     &mut |event| match event {
                         Event::Resumed(position) => {
@@ -533,25 +542,70 @@ pub fn im_start_stops(input: &[i32], ids: &StopIds, min_tokens: usize) -> Vec<i6
     stops
 }
 
-/// The greedy notice: this version is greedy, so a temperature above 0 or a grammar in the keys prints one
-/// notice on stderr, once per process.
-static GREEDY_NOTICED: AtomicBool = AtomicBool::new(false);
-
-fn notice_greedy(keys: &str) {
-    let mut hot = false;
+/// The sampling the BGEN keys ask for, or the `<key>: <why>` of the first bad key. The five keys are
+/// temperature, top_p, top_k, min_p and seed; absent ones keep today's defaults: temperature 0 (greedy),
+/// top_p 1, top_k 0, min_p 0 and no seed. `clip` is accepted silently; any other key that would change the
+/// text is ignored, with one notice per key on stderr (`noticed` is the process's set of noticed keys). A
+/// temperature of 0 or less leaves the run greedy: `None`, the calls it always made.
+fn sampling_of(keys: &str, noticed: &mut HashSet<String>) -> Result<Option<Sampling>, String> {
+    let mut temperature: Option<f32> = None;
+    let mut top_p: Option<f32> = None;
+    let mut top_k: Option<i32> = None;
+    let mut min_p: Option<f32> = None;
+    let mut seed: Option<u64> = None;
     for word in keys.split_whitespace() {
-        if let Some(value) = word.strip_prefix("temperature=") {
-            if value.parse::<f64>().map(|temperature| temperature > 0.0).unwrap_or(false) {
-                hot = true;
+        let (name, value) = word.split_once('=').unwrap_or((word, ""));
+        match name {
+            "temperature" => temperature = Some(value.parse().map_err(|_| "temperature: not a number".to_string())?),
+            "top_p" => top_p = Some(value.parse().map_err(|_| "top_p: not a number".to_string())?),
+            "top_k" => top_k = Some(value.parse().map_err(|_| "top_k: not a number".to_string())?),
+            "min_p" => min_p = Some(value.parse().map_err(|_| "min_p: not a number".to_string())?),
+            "seed" => seed = Some(value.parse().map_err(|_| "seed: not a number".to_string())?),
+            "clip" => {}
+            _ => {
+                if noticed.insert(name.to_string()) {
+                    eprintln!(
+                        "e5 serve: key '{name}' is ignored: this engine changes its text with temperature, \
+                         top_p, top_k, min_p and seed only (once)"
+                    );
+                }
             }
         }
-        if word.starts_with("grammar=") {
-            hot = true;
+    }
+    if let Some(t) = temperature {
+        if !t.is_finite() {
+            return Err("temperature: not finite".to_string());
+        }
+        if t < 0.0 {
+            return Err("temperature: negative".to_string());
         }
     }
-    if hot && !GREEDY_NOTICED.swap(true, Ordering::Relaxed) {
-        eprintln!("e5 serve: this version is greedy, so a temperature above 0 or a grammar is ignored (once)");
+    if let Some(p) = top_p {
+        if !(p > 0.0 && p <= 1.0) {
+            return Err("top_p: outside (0, 1]".to_string());
+        }
     }
+    if let Some(k) = top_k {
+        if k < -1 {
+            return Err("top_k: below -1".to_string());
+        }
+    }
+    if let Some(m) = min_p {
+        if !(0.0..=1.0).contains(&m) {
+            return Err("min_p: outside [0, 1]".to_string());
+        }
+    }
+    let temperature = temperature.unwrap_or(0.0);
+    if temperature <= 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(Sampling {
+        temperature,
+        top_p: top_p.unwrap_or(1.0),
+        min_p: min_p.unwrap_or(0.0),
+        top_k: top_k.unwrap_or(0),
+        seed,
+    }))
 }
 
 /// The DONE line of the read: eighteen words in all, the finish word `length` or `cancel`, the tokens the read

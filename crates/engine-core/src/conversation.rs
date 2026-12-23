@@ -44,6 +44,23 @@ pub enum Event {
     Tokens(Vec<i32>),
 }
 
+/// How a run samples: the sampler's shape and the seed it draws with. `None` on `RunOptions::sampling`, or a
+/// temperature of 0 or less, leaves the calls the greedy ones they always were.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sampling {
+    /// <= 0 means greedy (the run then makes the greedy calls whatever the other fields say).
+    pub temperature: f32,
+    /// 1.0 disables the filter.
+    pub top_p: f32,
+    /// 0 disables; keeps tokens with p >= min_p * p_max.
+    pub min_p: f32,
+    /// The sampled list's length; 0 (off) keeps every token.
+    pub top_k: i32,
+    /// The seed the run draws with; `None` takes one from the clock in nanoseconds once per run, and the drafts
+    /// are then drawn with rejection sampling (a given seed fixes the reply at any window, so its drafts are not).
+    pub seed: Option<u64>,
+}
+
 /// What one run does over its input: where the read stops, how many tokens it makes, which generated tokens end
 /// it, the cancel flag another thread may set, and whether the first pick asks for its logits.
 pub struct RunOptions<'a> {
@@ -61,11 +78,22 @@ pub struct RunOptions<'a> {
     /// Whether the decode loop drafts. When false the loop makes no draft and no own_window call, whatever
     /// `max_window` is; everything else, kv_back sizes included, stays the same.
     pub drafts: bool,
+    /// How the run samples. `None`, or a temperature of 0 or less, makes every window the greedy call it
+    /// always was; otherwise every window carries the run's seed and a counter over the tokens made before it.
+    pub sampling: Option<Sampling>,
 }
 
 /// Whether the cancel flag is set (`None` never cancels).
 fn cancelled(cancel: Option<&AtomicI32>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Acquire) != 0)
+}
+
+/// The clock in nanoseconds: the seed a run takes when its request gives none.
+fn now_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
 }
 
 /// What one run produced: the fields of `Generated` plus the position the run resumed at and why it ended.
@@ -190,6 +218,7 @@ impl Conversation {
             cancel,
             top20: want_top20,
             drafts: want_drafts,
+            sampling,
         } = options;
         if input.is_empty() {
             return Err("conversation: empty input".to_string());
@@ -297,6 +326,16 @@ impl Conversation {
         on_event(Event::ReadDone);
         let prompt_ms = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
+        // Sampling: with None or a temperature of 0 or less every window is the greedy call it always was.
+        // Otherwise every window carries the run's seed - the given one, or one taken from the clock in
+        // nanoseconds once per run - and a counter over the tokens made before it (row i of a window draws
+        // number counter + i); the drafts are drawn with rejection sampling only when no seed was given, so a
+        // given seed fixes the reply at any window.
+        let sampled = sampling.filter(|s| s.temperature > 0.0);
+        let (run_seed, draw_drafts) = match sampling {
+            Some(s) if s.temperature > 0.0 => (s.seed.unwrap_or_else(now_nanos), i32::from(s.seed.is_none())),
+            _ => (0, 0),
+        };
         let want_logits = want_top20 && max_new > 0 && engine.n_vocab() > 0;
         // No logits buffer is allocated when the run does not ask for the top 20.
         let mut logits: Vec<f32> = if want_logits {
@@ -342,6 +381,16 @@ impl Conversation {
             window[0] = last;
             window[1..t].copy_from_slice(&drafts[..t - 1]);
             engine.kv_back(slot, pos + t as i64)?;
+            let window_sampling = sampled.map(|s| crate::api::E5Sampling {
+                seed: run_seed,
+                counter: tokens.len() as u64,
+                temperature: s.temperature,
+                top_p: s.top_p,
+                min_p: s.min_p,
+                top_k: s.top_k,
+                draw_drafts,
+                reserved: 0,
+            });
             engine.decode(
                 slot,
                 &window[..t],
@@ -353,6 +402,7 @@ impl Conversation {
                     None
                 },
                 t > 1,
+                window_sampling.as_ref(),
             )?;
             // The accepted prefix: while the next draft equals the pick before it, it is accepted.
             let mut a = 0usize;

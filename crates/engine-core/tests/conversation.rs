@@ -3,7 +3,7 @@
 //! stop, the same input again, a snapshot here and two runs over live plus two tokens, the limit of three
 //! snapshots keeping the first, and an engine error emptying the conversation.
 
-use engine_core::{resume_at, Conversation, Engine, Event, Finish, RunOptions, Snapshot};
+use engine_core::{resume_at, Conversation, Engine, Event, Finish, RunOptions, Snapshot, E5Sampling};
 use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -163,6 +163,7 @@ extern "C" fn fake_decode(
     row_tokens: *mut i32,
     logits: *mut f32,
     own_drafts: i32,
+    _sampling: *const E5Sampling,
 ) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
@@ -348,6 +349,7 @@ fn run_plain(
             cancel: None,
             top20: true,
             drafts: true,
+            sampling: None,
         },
         &mut |_event: Event| {},
     )
@@ -598,6 +600,7 @@ fn an_end_token_ends_the_run_and_live_is_right() {
                 cancel: None,
                 top20: true,
                 drafts: true,
+                sampling: None,
             },
             &mut |event| {
                 if let Event::Tokens(tokens) = event {
@@ -638,6 +641,7 @@ fn a_cancel_during_the_second_part_of_a_read_restores_the_snapshot() {
                 cancel: Some(&flag),
                 top20: true,
                 drafts: true,
+                sampling: None,
             },
             &mut |_event: Event| {},
         )
@@ -668,6 +672,7 @@ fn a_cancel_during_the_second_part_of_a_read_restores_the_snapshot() {
                 cancel: None,
                 top20: true,
                 drafts: true,
+                sampling: None,
             },
             &mut |_event: Event| {},
         )
@@ -701,6 +706,7 @@ fn a_cancel_while_writing_then_live_plus_two_tokens_continues_with_no_restore() 
                 cancel: Some(&flag),
                 top20: true,
                 drafts: true,
+                sampling: None,
             },
             &mut |_event: Event| {},
         )
@@ -730,6 +736,7 @@ fn a_cancel_while_writing_then_live_plus_two_tokens_continues_with_no_restore() 
                 cancel: None,
                 top20: true,
                 drafts: true,
+                sampling: None,
             },
             &mut |_event: Event| {},
         )

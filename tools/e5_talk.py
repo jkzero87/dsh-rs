@@ -24,11 +24,22 @@ other start. Per step it prints n, resumed and tok/s of both, the accepted/offer
 the equal tokens from the start with the length of both texts; the last line is DRAFTS OK when in every step n
 and resumed are the same, rust8off offered 0 drafts and the two texts are the same in full, else DRAFTS DIFFER.
 
+With --sampled it runs two starts instead, both with --spec 8 --suffix-draft 0: basalt, then basalt-e5, every
+step sampled with the keys "temperature=1.0 top_p=0.95 top_k=20". Basalt runs each step once; Rust runs each
+step three times, sending PROMPT, PMATCH and BGEN again each time: no seed, seed=7 and seed=7. Per step it
+prints n; the resumed of basalt and of the first rust run; the tok/s and the accepted/offered/windows of both;
+"seeded equal", the equal tokens of the two seeded runs with their lengths; and "free equal", the equal tokens
+of the free run and the first seeded one. The last line is SAMPLED OK when in every step n and resumed are the
+same, the two seeded runs are the same in full, rust ended every run with BDONE and the free run differs from
+the seeded one in at least 5 of the 7 steps, else SAMPLED DIFFER. It also writes texts.md with the text of
+the seven free rust runs, decoded with the byte-level BPE vocabulary of scratch/e2/tok.
+
 The engine is driven through tools/e5_ref.py's Engine class (it reads lines, watches for silence and always
 ends the engine); its send is for lines, so the prompt bodies go as raw bytes.
 
   e5_talk.py                run the real conversation (it needs the GPU)
   e5_talk.py --drafts-only  run the fair drafts check, rust8off vs rust8on (it needs the GPU)
+  e5_talk.py --sampled      run the sampling check, basalt against three rust passes (it needs the GPU)
   e5_talk.py --dry-run      parse the recording only and print the steps with their token counts and sizes
 
 The output (talk.jsonl and each engine's stderr) goes to $GPU_CHECK_DIR when set, else scratch/e5/talk.
@@ -54,6 +65,7 @@ TOK_DIR = os.path.join(REPO, "scratch/e2/tok")
 LO, HI = 12, 18                       # the handles to replay, in order
 EXPECT_START, EXPECT_END = 8761, 16246  # the recorded token counts of handles LO and HI
 MAX_NEW = 128                         # the greedy BGEN length
+SAMPLED_KEYS = "temperature=1.0 top_p=0.95 top_k=20"  # the BGEN keys of the --sampled check
 
 
 def _prompt_length(line):
@@ -197,8 +209,9 @@ def send_raw(eng, data, name):
                    else f"{name}: cannot write to the engine")
 
 
-def drive_prompt(eng, name, i, p):
-    """One prompt through the engine; returns its step record."""
+def drive_prompt(eng, name, i, p, keys="", seed=None):
+    """One prompt through the engine; returns its step record. With keys the BGEN carries them, and with a
+    seed it carries seed=<seed> after them; without keys it is the greedy BGEN of the other modes."""
     send_raw(eng, p["header"] + p["body"], name)      # the recorded header line, then the body, as raw bytes
     handle = n = None
     while True:                                       # the PROMPT reply: "PROMPT <handle> <n>"
@@ -213,7 +226,12 @@ def drive_prompt(eng, name, i, p):
     while True:                                       # its reply
         if eng.read_line().startswith(f"PMATCH {handle}"):
             break
-    eng.send(f"BGEN 0 {MAX_NEW} #{handle}")           # greedy, no keys
+    bgen = f"BGEN 0 {MAX_NEW}"
+    if keys:
+        bgen += f" {keys}"
+    if seed is not None:
+        bgen += f" seed={seed}"
+    eng.send(f"{bgen} #{handle}")
     resumed, read_ms, tokens, tok_s, bdone = 0, None, [], None, False
     acc = off = win = None
     while True:
@@ -316,6 +334,130 @@ def drafts_verdict(runs):
     return 0
 
 
+def _bytes_to_unicode():
+    """The byte-to-unicode map of the byte-level BPE: the printable bytes keep themselves, the rest map
+    above 255, as GPT-2's vocab does (the Ġ of a space among them)."""
+    bs = list(range(ord("!"), ord("~") + 1))
+    bs += list(range(ord("\u00a1"), ord("\u00ac") + 1))
+    bs += list(range(ord("\u00ae"), ord("\u00ff") + 1))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return dict(zip(bs, (chr(c) for c in cs)))
+
+
+def write_texts(outdir, free_steps):
+    """texts.md under outdir: the text of the free rust runs, each id's token string mapped back to bytes
+    (the inverse of the byte-to-unicode map), then UTF-8 with errors='replace'."""
+    path = os.path.join(TOK_DIR, "vocab.json")
+    try:
+        with open(path) as f:
+            vocab = json.load(f)
+    except (OSError, ValueError) as e:
+        raise Fail(f"cannot read {path}: {e}")
+    id_to_text = {i: s for s, i in vocab.items()}
+    u2b = {ch: b for b, ch in _bytes_to_unicode().items()}
+    lines = ["# The seven free rust runs of e5_talk.py --sampled", ""]
+    for i, s in enumerate(free_steps, 1):
+        raw = bytearray()
+        for tid in s["tokens"]:
+            for ch in id_to_text.get(tid, ""):
+                b = u2b.get(ch)
+                if b is not None:
+                    raw.append(b)
+        lines += [f"## step {i}", "", raw.decode("utf-8", errors="replace"), ""]
+    with open(os.path.join(outdir, "texts.md"), "w") as w:
+        w.write("\n".join(lines))
+
+
+def sampled_verdict(runs):
+    """The per-step lines and the verdict of the --sampled mode: basalt against the three rust passes."""
+    base = runs["basalt"]
+    free, seeded1, seeded2 = runs["rust"]
+    ok = True
+    differ = 0
+    for i in range(len(base)):
+        b, f, s1, s2 = base[i], free[i], seeded1[i], seeded2[i]
+        if not (b["n"] == f["n"] == s1["n"] == s2["n"]):
+            ok = False                               # the prompt token counts agree
+        if b["resumed"] != f["resumed"]:
+            ok = False                               # basalt and the first rust run resume the same
+        for r in (f, s1, s2):
+            if not r["bdone"]:
+                ok = False                           # rust ended every run with BDONE
+        if s1["tokens"] != s2["tokens"]:
+            ok = False                               # the two seeded runs are the same in full
+        if f["tokens"] != s1["tokens"]:
+            differ += 1                              # the free run differs from the seeded one
+        seeded_eq = common_prefix(s1["tokens"], s2["tokens"], MAX_NEW)
+        free_eq = common_prefix(f["tokens"], s1["tokens"], MAX_NEW)
+        print(f"step {i + 1}: n {b['n']} {f['n']}  resumed {b['resumed']} {f['resumed']}  "
+              f"tok_s {fmt(b['tok_s'])} {fmt(f['tok_s'])}  "
+              f"accepted/offered/windows {fmt(b['acc'])}/{fmt(b['off'])}/{fmt(b['win'])} "
+              f"{fmt(f['acc'])}/{fmt(f['off'])}/{fmt(f['win'])}  "
+              f"seeded equal {seeded_eq} {len(s1['tokens'])}/{len(s2['tokens'])}  "
+              f"free equal {free_eq}")
+    if differ < 5:
+        ok = False                                   # the free run differs in at least 5 of the 7 steps
+    print("SAMPLED OK" if ok else "SAMPLED DIFFER")
+    return 0
+
+
+def run_sampled(steps):
+    """The --sampled mode: two starts with --spec 8 --suffix-draft 0, basalt once per step and basalt-e5
+    three times per step (no seed, seed=7, seed=7), then the verdict and texts.md."""
+    outdir = os.environ.get("GPU_CHECK_DIR") or os.path.join(REPO, "scratch/e5/talk")
+    os.makedirs(outdir, exist_ok=True)
+    model = model_path()
+    engines = [
+        ("basalt", os.path.join(BIN, "basalt"), common_flags(model, 8, 0), {}),
+        ("rust", os.path.join(BIN, "basalt-e5"), common_flags(model, 8, 0),
+         {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR}),
+    ]
+    runs = {}
+    try:
+        for i, (name, binary, flags, env) in enumerate(engines):
+            if i > 0:
+                wait_card_free(60)                   # the free card between two engines
+            for key in ("E5_MODE", "DSH_TOKENIZER_DIR", "E5_DRAFTS"):
+                os.environ.pop(key, None)
+            for key, value in env.items():
+                os.environ[key] = value
+            eng = Engine(binary, flags, outdir)
+            out = []
+            try:
+                eng.wait_ready()
+                if name == "basalt":
+                    # Basalt runs each step once: the keys, no seed.
+                    for j, p in enumerate(steps, 1):
+                        out.append(drive_prompt(eng, name, j, p, keys=SAMPLED_KEYS))
+                else:
+                    # Rust runs each step three times, PROMPT, PMATCH and BGEN again each time: no seed,
+                    # then seed=7 twice.
+                    passes = ([], [], [])
+                    for j, p in enumerate(steps, 1):
+                        for k, seed in enumerate((None, 7, 7)):
+                            passes[k].append(drive_prompt(eng, name, j, p, keys=SAMPLED_KEYS, seed=seed))
+                    out = passes
+            finally:
+                eng.shutdown()
+                ref, dst = os.path.join(outdir, "ref.err"), os.path.join(outdir, f"{name}.err")
+                try:
+                    os.replace(ref, dst)
+                except OSError:
+                    pass
+            runs[name] = out
+    except Fail as e:
+        print(f"e5_talk: {e.reason}", file=sys.stderr)
+        return 1
+    write_texts(outdir, runs["rust"][0])
+    return sampled_verdict(runs)
+
+
 def run_conversation(steps, drafts_only):
     outdir = os.environ.get("GPU_CHECK_DIR") or os.path.join(REPO, "scratch/e5/talk")
     os.makedirs(outdir, exist_ok=True)
@@ -387,6 +529,8 @@ def main(argv):
                     help="parse the recording only and print the steps with their token counts and sizes")
     ap.add_argument("--drafts-only", action="store_true",
                     help="run the fair drafts check: two basalt-e5 starts, E5_DRAFTS=0 then without it")
+    ap.add_argument("--sampled", action="store_true",
+                    help="run the sampling check: basalt once per step, rust three times (no seed, seed 7 twice)")
     args = ap.parse_args(argv)
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
@@ -399,6 +543,8 @@ def main(argv):
         for i, s in enumerate(steps, 1):
             print(f"step {i}: handle {s['handle']}  n={s['n']}  body={len(s['body'])} bytes")
         return 0
+    if args.sampled:
+        return run_sampled(steps)
     return run_conversation(steps, args.drafts_only)
 
 

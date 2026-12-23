@@ -16,6 +16,20 @@
 extern "C" {
 #endif
 
+/// How one decode window samples: the seed and the absolute draw index of its first row, the sampler's shape and
+/// whether the drafts are drawn with rejection sampling. `reserved` stays 0. A null `sampling` on decode is
+/// greedy, as today.
+typedef struct E5Sampling {
+    uint64_t seed;                                      ///< the Philox seed of the run; a given seed fixes the reply
+    uint64_t counter;                                   ///< the absolute draw index of row 0; row i draws counter + i
+    float temperature;                                  ///< <= 0 means greedy
+    float top_p;                                        ///< 1.0 disables the filter
+    float min_p;                                        ///< 0 disables; keeps tokens with p >= min_p * p_max
+    int32_t top_k;                                      ///< the sampled list's length; 0 (off) keeps every token
+    int32_t draw_drafts;                                ///< 1: the drafts are drawn with rejection sampling (no seed)
+    int32_t reserved;                                   ///< 0
+} E5Sampling;
+
 /// One engine: the C++ context, the model's shape, and the calls Rust makes on Basalt's sessions.
 typedef struct E5Api {
     void* ctx;                                      ///< the C++ side's context; every call takes it as its first argument
@@ -34,10 +48,12 @@ typedef struct E5Api {
                                                      ///< from a complete one
     int32_t (*end_prompt)(void*, int32_t slot);     ///< the prompt is read: workspaces a part kept go back
     int32_t (*decode)(void*, int32_t slot, const int32_t* tokens, int32_t n, int64_t pos, int32_t* row_tokens,
-                      float* logits, int32_t own_drafts); ///< greedy window of n tokens at pos; row_tokens[i] the pick after
-                                                    ///< row i ([n]); logits (may be null) the n_vocab logits after the
-                                                    ///< window's last row; own_drafts: the rows after the first are
-                                                    ///< the drafter's own proposal, in order (drawn_drafts)
+                      float* logits, int32_t own_drafts, const E5Sampling* sampling); ///< window of n tokens at pos;
+                                                    ///< row_tokens[i] the pick after row i ([n]); logits (may be null)
+                                                    ///< the n_vocab logits after the window's last row; own_drafts:
+                                                    ///< the rows after the first are the drafter's own proposal, in
+                                                    ///< order (drawn_drafts); sampling (may be null) how the picks
+                                                    ///< are drawn, null the greedy path
     int32_t (*kept)(void*, int32_t slot, int32_t rows);  ///< commits the last window's `rows` kept rows (decode_kept):
                                                     ///< a model that settles its recurrent state per window (Qwen4)
                                                     ///< updates it only here

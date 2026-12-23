@@ -5,6 +5,7 @@
 #include "e5_api.h"
 
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/program/options.hpp"
 
@@ -117,14 +118,14 @@ int32_t shim_end_prompt(void* vctx, int32_t slot) {
 }
 
 int32_t shim_decode(void* vctx, int32_t slot, const int32_t* tokens, int32_t n, int64_t pos, int32_t* row_tokens,
-                    float* logits, int32_t own_drafts) {
+                    float* logits, int32_t own_drafts, const E5Sampling* sampling) {
     ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
     if (n < 0 || (n > 0 && (tokens == nullptr || row_tokens == nullptr))) {
         ctx.error.clear();
         ctx.error = "decode: null tokens or row_tokens";
         return 1;
     }
-    return on_session(ctx, slot, [tokens, n, pos, row_tokens, logits, own_drafts](basalt::model::ModelSession& s) {
+    return on_session(ctx, slot, [tokens, n, pos, row_tokens, logits, own_drafts, sampling](basalt::model::ModelSession& s) {
         basalt::model::DecodeRequest dr;
         dr.tokens = tokens;
         dr.n_tokens = n;
@@ -135,7 +136,21 @@ int32_t shim_decode(void* vctx, int32_t slot, const int32_t* tokens, int32_t n, 
             dr.row_tokens = row_tokens;  // the pick after every row
         }
         dr.logits = logits;     // null: the caller asks for no logits
-        dr.sampling = nullptr;  // greedy: no sampling
+        // The sampling params live on this frame: decode_window runs inside on_session, so they outlive it.
+        basalt::kernels::SamplerParams params;
+        if (sampling != nullptr) {
+            params.seed = sampling->seed;
+            params.counter = sampling->counter;
+            params.temperature = sampling->temperature;
+            params.top_p = sampling->top_p;
+            params.min_p = sampling->min_p;
+            params.top_k = sampling->top_k;
+            params.greedy = sampling->temperature <= 0.0f;
+            params.draw_drafts = sampling->draw_drafts != 0;
+            dr.sampling = &params;
+        } else {
+            dr.sampling = nullptr;  // greedy: no sampling
+        }
         dr.drawn_drafts = own_drafts != 0;  // the rows after the first are the drafter's own proposal
         return s.decode_window(dr);
     });

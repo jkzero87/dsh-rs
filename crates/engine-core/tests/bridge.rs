@@ -2,7 +2,7 @@
 //! makes for a twelve-token input, the text of a decode that fails, and the comparison line e5_main writes for a
 //! request whose third token differs.
 
-use engine_core::{e5_main, generate, Engine, E5Api};
+use engine_core::{e5_main, generate, Engine, E5Api, E5Sampling};
 use std::ffi::{c_char, c_void, CString};
 
 /// The fake model's vocabulary: the logits ramp of the fake decode runs over it.
@@ -98,6 +98,7 @@ extern "C" fn fake_decode(
     row_tokens: *mut i32,
     logits: *mut f32,
     own_drafts: i32,
+    _sampling: *const E5Sampling,
 ) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };

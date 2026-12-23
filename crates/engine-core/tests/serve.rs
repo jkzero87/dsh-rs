@@ -3,7 +3,7 @@
 //! from its own calls (never a sleep), the test reads every reply line, and the fourth check is `#[ignore]` and
 //! runs over the live data of scratch/e4/live.
 
-use engine_core::{serve, Engine, E5Api};
+use engine_core::{serve, Engine, E5Api, E5Sampling};
 use engine_tokenizer::Tokenizer;
 use std::ffi::{c_char, c_void, CString};
 use std::io::{BufRead as _, Read as _};
@@ -43,6 +43,8 @@ struct Fake {
     stop_sent: bool,
     prefill_count: usize,
     decode_count: usize,
+    /// The sampling of every decode call, in order: None the greedy calls, Some the sampled ones.
+    samplings: Vec<Option<E5Sampling>>,
 }
 
 extern "C" fn fake_prepare(ctx: *mut c_void, _slot: i32) -> i32 {
@@ -147,10 +149,17 @@ extern "C" fn fake_decode(
     row_tokens: *mut i32,
     logits: *mut f32,
     _own_drafts: i32,
+    sampling: *const E5Sampling,
 ) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
     fake.decode_count += 1;
+    // SAFETY: sampling is null or one E5Sampling the caller owns for the call.
+    fake.samplings.push(if sampling.is_null() {
+        None
+    } else {
+        Some(unsafe { *sampling })
+    });
     if !fake.stop_sent && fake.stop_on_decode == Some(fake.decode_count) && !fake.stop_ptr.is_null() {
         let ptr = fake.stop_ptr;
         // SAFETY: the pointer is the flag the caller owns for the call; the fake only reads it.
@@ -276,6 +285,7 @@ fn fake_with(emit: Vec<i32>) -> Fake {
         stop_sent: false,
         prefill_count: 0,
         decode_count: 0,
+        samplings: Vec::new(),
     }
 }
 
@@ -512,6 +522,74 @@ fn one_prompt_pmatch_bgen_pfree_and_a_second_prompt_reusing_the_first() {
         .join()
         .expect("the serve thread ends")
         .expect("serve ends well");
+}
+
+/// The BGEN sampling keys: the good ones reach every window, the out of range or not-a-number ones answer
+/// ERR BGEN and make no run, clip passes in silence and the other keys that would change the text never reach
+/// the run.
+#[test]
+fn bgen_sampling_keys_are_checked_and_reach_the_windows() {
+    let body = "a <|im_start|> b <|im_start|> c <|im_start|> d";
+    let n = encode_body(body).len();
+    let mut fake = fake_with(vec![100, 101, EOS, 100, 101, EOS]);
+    let (cmd_tx, mut lines, serve_handle) = spawn_serve(&mut fake);
+    check_start(&mut lines, "4096");
+    cmd_tx.send(prompt_cmd(body)).expect("the command goes through");
+    check_line(&lines.next(), &["PROMPT", "1", &n.to_string()]);
+
+    // The bad keys: each one answers ERR BGEN <h>: <key>: <why> and runs nothing (no decode call follows).
+    let bad: [(&str, &str); 10] = [
+        ("temperature=abc", "temperature: not a number"),
+        ("temperature=-1", "temperature: negative"),
+        ("temperature=inf", "temperature: not finite"),
+        ("temperature=nan", "temperature: not finite"),
+        ("top_p=0", "top_p: outside (0, 1]"),
+        ("top_p=1.5", "top_p: outside (0, 1]"),
+        ("top_k=-2", "top_k: below -1"),
+        ("min_p=-0.1", "min_p: outside [0, 1]"),
+        ("min_p=1.5", "min_p: outside [0, 1]"),
+        ("seed=x", "seed: not a number"),
+    ];
+    for (keys, why) in bad {
+        cmd_tx
+            .send(format!("BGEN 0 10 {keys} #1\n").into_bytes())
+            .expect("the command goes through");
+        assert_eq!(lines.next(), format!("ERR BGEN 1: {why}"), "the keys {keys:?}");
+    }
+
+    // The good run: temperature, top_p, top_k, min_p and seed parse, clip passes in silence and grammar is
+    // ignored: the run goes and every window carries the sampling.
+    cmd_tx
+        .send(b"BGEN 0 10 temperature=1.0 top_p=0.95 top_k=20 min_p=0.0 seed=7 clip=1 grammar=x #1\n".to_vec())
+        .expect("the command goes through");
+    check_line(&lines.next(), &["RESUME", "0", &n.to_string(), "10"]);
+    check_line(
+        &lines.next(),
+        &["DONE", "0", &n.to_string(), "<ms>", "0.0", "length", "0", "0", "0", "0", "0", "0", "0", "0.0", &n.to_string(), "0", "0", "<ms>"],
+    );
+    check_line(&lines.next(), &["BADM", "0", "2"]);
+    check_line(&lines.next(), &["BT", "0", "100"]);
+    check_line(&lines.next(), &["BT", "0", "101"]);
+    check_line(&lines.next(), &["BT", "0", &EOS.to_string()]);
+    check_line(&lines.next(), &["BDONE", "0", "3", "stop", "<ms>", "0", "0", "3", "0", "0", "0", "0"]);
+
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    serve_handle
+        .join()
+        .expect("the serve thread ends")
+        .expect("serve ends well");
+
+    // The three windows of the run carried the sampling; the bad BGENs made no decode call.
+    assert_eq!(fake.samplings.len(), 3, "the run decoded three windows");
+    let want = [
+        E5Sampling { seed: 7, counter: 0, temperature: 1.0, top_p: 0.95, min_p: 0.0, top_k: 20, draw_drafts: 0, reserved: 0 },
+        E5Sampling { seed: 7, counter: 1, temperature: 1.0, top_p: 0.95, min_p: 0.0, top_k: 20, draw_drafts: 0, reserved: 0 },
+        E5Sampling { seed: 7, counter: 2, temperature: 1.0, top_p: 0.95, min_p: 0.0, top_k: 20, draw_drafts: 0, reserved: 0 },
+    ];
+    for (got, want) in fake.samplings.iter().zip(want) {
+        assert_eq!(got.as_ref(), Some(&want), "the window sampling");
+    }
 }
 
 /// The stop rule as a pure function, over small id lists: IM_START=1, SYSTEM=2, ASSISTANT=3, USER=4 and a

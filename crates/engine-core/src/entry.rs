@@ -71,6 +71,7 @@ fn run_resume(
                 cancel: None,
                 top20: true,
                 drafts: true,
+                sampling: None,
             },
             &mut |_event: Event| {},
         )?;
@@ -85,6 +86,7 @@ fn run_resume(
                 cancel: None,
                 top20: true,
                 drafts: true,
+                sampling: None,
             },
             &mut |_event: Event| {},
         )?;
@@ -109,6 +111,7 @@ fn run_resume(
                 cancel: None,
                 top20: true,
                 drafts: true,
+                sampling: None,
             },
             &mut |_event: Event| {},
         )?;
@@ -123,6 +126,7 @@ fn run_resume(
                 cancel: None,
                 top20: true,
                 drafts: true,
+                sampling: None,
             },
             &mut |_event: Event| {},
         )?;
@@ -152,6 +156,7 @@ fn run_resume(
                 cancel: Some(&*flag),
                 top20: true,
                 drafts: true,
+                sampling: None,
             },
             &mut |_event: Event| {},
         );
@@ -179,6 +184,7 @@ fn run_resume(
                 cancel: None,
                 top20: true,
                 drafts: true,
+                sampling: None,
             },
             &mut |_event: Event| {},
         )?;
