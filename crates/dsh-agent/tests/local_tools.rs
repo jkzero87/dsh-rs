@@ -391,17 +391,21 @@ fn edit_requires_read_and_current_version() {
     let shown = at.to_string_lossy().into_owned();
     let mut tools = LocalTools::new(dir.clone());
 
+    // An unread file with an exact, unique match is edited (2026-12-23);
+    // the read record stays empty, so the fresh read below is what makes
+    // the rest of the session's record current.
     assert_eq!(
-        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "two", "new_string": "2" })),
-        format!("Error: cannot modify \"{shown}\": file has not been read — read the file, then retry")
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "three", "new_string": "3" })),
+        format!("The file {shown} has been updated successfully. It was not read in its current version: read it before you rely on the rest of it.")
     );
+    assert_eq!(fs::read_to_string(&at).expect("read"), "one\ntwo\n3\n");
 
     call(&mut tools, "read", json!({ "file_path": "f.txt" }));
     assert_eq!(
         call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "two", "new_string": "2" })),
         format!("The file {shown} has been updated successfully.")
     );
-    assert_eq!(fs::read_to_string(&at).expect("read"), "one\n2\nthree\n");
+    assert_eq!(fs::read_to_string(&at).expect("read"), "one\n2\n3\n");
 
     // An external change invalidates the recorded version.
     fs::write(&at, "elsewhere\n").expect("rewrite");
@@ -457,6 +461,52 @@ fn edit_requires_read_and_current_version() {
         format!("The file {crlf_shown} has been updated successfully.")
     );
     assert_eq!(fs::read(crlf_dir.join("c.txt")).expect("read"), b"A\r\nb\r\n");
+
+    // 2026-12-23: an exact, unique match needs no fresh read; every
+    // other stale edit keeps the refusal text of its case.
+    let stale_dir = workspace("edit-stale");
+    let mut stale_tools = LocalTools::new(stale_dir.clone());
+
+    // Not read with two matches: refused, and nothing applied.
+    fs::write(stale_dir.join("s.txt"), "cat cat\n").expect("write");
+    let s_at = stale_dir.join("s.txt");
+    let s_shown = s_at.to_string_lossy().into_owned();
+    assert_eq!(
+        call(&mut stale_tools, "edit", json!({ "file_path": "s.txt", "old_string": "cat", "new_string": "dog" })),
+        format!("Error: cannot modify \"{s_shown}\": file has not been read — read the file, then retry")
+    );
+    // Not read with replace_all: refused too.
+    assert_eq!(
+        call(&mut stale_tools, "edit", json!({ "file_path": "s.txt", "old_string": "cat", "new_string": "dog", "replace_all": true })),
+        format!("Error: cannot modify \"{s_shown}\": file has not been read — read the file, then retry")
+    );
+    assert_eq!(fs::read_to_string(&s_at).expect("read"), "cat cat\n");
+
+    // Changed since read with one exact match: applied.
+    fs::write(stale_dir.join("c.txt"), "alpha\n").expect("write");
+    let c_at = stale_dir.join("c.txt");
+    let c_shown = c_at.to_string_lossy().into_owned();
+    call(&mut stale_tools, "read", json!({ "file_path": "c.txt" }));
+    fs::write(&c_at, "beta\n").expect("rewrite");
+    assert_eq!(
+        call(&mut stale_tools, "edit", json!({ "file_path": "c.txt", "old_string": "beta", "new_string": "B" })),
+        format!("The file {c_shown} has been updated successfully. It was not read in its current version: read it before you rely on the rest of it.")
+    );
+    assert_eq!(fs::read_to_string(&c_at).expect("read"), "B\n");
+
+    // The stale edit left no read record: write still refuses the file.
+    fs::write(stale_dir.join("w.txt"), "keep\n").expect("write");
+    let w_at = stale_dir.join("w.txt");
+    let w_shown = w_at.to_string_lossy().into_owned();
+    assert_eq!(
+        call(&mut stale_tools, "edit", json!({ "file_path": "w.txt", "old_string": "keep", "new_string": "KEPT" })),
+        format!("The file {w_shown} has been updated successfully. It was not read in its current version: read it before you rely on the rest of it.")
+    );
+    assert_eq!(
+        call(&mut stale_tools, "write", json!({ "file_path": "w.txt", "content": "x\n" })),
+        format!("Error: cannot modify \"{w_shown}\": file has not been read — read the file, then retry")
+    );
+    assert_eq!(fs::read_to_string(&w_at).expect("read"), "KEPT\n");
 }
 
 #[test]

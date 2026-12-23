@@ -3949,3 +3949,25 @@ Tests: cargo test --release -p dsh-agent: the full suite passed; app suite 295
 passed / 0 failed. cargo clippy --all-targets: app workspace 0 warnings; root
 workspace only pre-existing warnings in untouched files. Both release builds
 succeed.
+
+## Edit: an exact, unique match needs no fresh read (2026-12-23)
+
+edit_apply no longer refuses at the version check alone. It now remembers
+which case the file is in — fresh (read, same version), not read, or changed
+since read — and decides after reading the file and counting old_string. A
+fresh file behaves exactly as before, messages included. For a file that was
+not read or changed since it was read, an old_string that occurs exactly once
+in the current file is proof enough and the edit is applied, with the note
+"It was not read in its current version: read it before you rely on the rest
+of it." Everything else keeps the refusal text of its case: no match, more
+than one match, replace_all and empty old_string all return the same
+"has not been read" or "changed since it was read" text as before. An edit
+applied from a stale state does not insert or update the file in observed, so
+write keeps refusing to replace a file that was never read in full. The
+working-directory, missing-file, non-regular-file, binary and invalid-UTF-8
+checks stay as they were, and write_apply does not change.
+
+This is a deliberate difference from dsh, which refuses before looking at the
+content. The reason, from the session corpus: in 112 sessions, 112 of 2,028
+edits were refused only by the version check — 60 not read, 52 changed since
+read — and each such refusal cost about 3 more calls.

@@ -146,6 +146,22 @@ struct EditPlan {
     replace_all: bool,
 }
 
+/// How the target file stands against this session's read record when
+/// `edit` starts (2026-12-23). `Fresh` keeps every rule and message of
+/// dsh; `NotRead` and `Changed` only go through when old_string occurs
+/// exactly once — an exact, unique match is proof enough — and the file
+/// is not added to `observed`, so `write` keeps refusing it until a full
+/// read.
+#[derive(Clone, Copy, PartialEq)]
+enum ReadCase {
+    /// Read in this session, version unchanged since.
+    Fresh,
+    /// Never read in this session.
+    NotRead,
+    /// Read, but the file changed since (or it no longer exists).
+    Changed,
+}
+
 /// A validated `write` call: the file and content arguments, with the
 /// display and real path resolved. As with `edit`, containment happens
 /// at apply time, not here: a granted escalation runs outside the
@@ -981,39 +997,63 @@ impl LocalTools {
                 true,
             );
         }
-        let expected = match self.observed.get(real) {
-            Some(version) => version.clone(),
+        // The version check no longer refuses on its own (2026-12-23):
+        // remember which case this is, and decide after counting
+        // matches. An old_string that occurs exactly once in the
+        // current file is proof enough, even when the file was not read
+        // or changed since it was read.
+        let read_case = match self.observed.get(real) {
+            Some(expected) => {
+                let metadata = match fs::metadata(real) {
+                    Ok(metadata) => metadata,
+                    Err(_) => {
+                        return (
+                            format!(
+                            "Error: cannot edit \"{shown}\": file changed since it was read — re-read the file, then retry"
+                            ),
+                            true,
+                        )
+                    }
+                };
+                if !metadata.is_file() {
+                    return (format!("Error: cannot edit \"{shown}\": not a regular file"), true);
+                }
+                if version_of(&metadata) != *expected {
+                    ReadCase::Changed
+                } else {
+                    ReadCase::Fresh
+                }
+            }
             None => {
-                return (
-                    format!(
-                    "Error: cannot modify \"{shown}\": file has not been read — read the file, then retry"
-                    ),
-                    true,
-                )
+                // A file this session never read: the checks that
+                // refused this state before the change keep their
+                // refusal text, and an exact unique match goes through
+                // below.
+                match fs::metadata(real) {
+                    Ok(metadata) if metadata.is_file() => ReadCase::NotRead,
+                    _ => {
+                        return (
+                            format!(
+                            "Error: cannot modify \"{shown}\": file has not been read — read the file, then retry"
+                            ),
+                            true,
+                        )
+                    }
+                }
             }
         };
-        let metadata = match fs::metadata(real) {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                return (
-                    format!(
-                    "Error: cannot edit \"{shown}\": file changed since it was read — re-read the file, then retry"
-                    ),
-                    true,
-                )
-            }
-        };
-        if !metadata.is_file() {
-            return (format!("Error: cannot edit \"{shown}\": not a regular file"), true);
-        }
-        if version_of(&metadata) != expected {
-            return (
-                format!(
+        // The refusal text today gives when the edit does not go
+        // through on its own; `None` for a fresh file, whose refusals
+        // are the content-level messages.
+        let stale_refusal = match read_case {
+            ReadCase::Fresh => None,
+            ReadCase::NotRead => Some(format!(
+                "Error: cannot modify \"{shown}\": file has not been read — read the file, then retry"
+            )),
+            ReadCase::Changed => Some(format!(
                 "Error: cannot edit \"{shown}\": file changed since it was read — re-read the file, then retry"
-                ),
-                true,
-            );
-        }
+            )),
+        };
         let raw = match fs::read(real) {
             Ok(raw) => raw,
             Err(error) => {
@@ -1039,6 +1079,9 @@ impl LocalTools {
         let old = plan.old_string.replace("\r\n", "\n");
         let new = plan.new_string.replace("\r\n", "\n");
         if old.is_empty() {
+            if let Some(message) = &stale_refusal {
+                return (message.clone(), true);
+            }
             return ("Error: old_string must be a non-empty string".to_string(), true);
         }
         let mut count = 0;
@@ -1048,15 +1091,27 @@ impl LocalTools {
             rest = &rest[position + old.len()..];
         }
         if count == 0 {
+            if let Some(message) = &stale_refusal {
+                return (message.clone(), true);
+            }
             return (format!("Error: old_string was not found in \"{shown}\""), true);
         }
         if count > 1 && !plan.replace_all {
+            if let Some(message) = &stale_refusal {
+                return (message.clone(), true);
+            }
             return (
                 format!(
                 "Error: old_string matched {count} times in \"{shown}\"; provide a more specific old_string or set replace_all to true"
                 ),
                 true,
             );
+        }
+        // replace_all only goes through on a file read in its current
+        // version: for a stale file, an exact unique match is the only
+        // edit that applies.
+        if plan.replace_all && let Some(message) = &stale_refusal {
+            return (message.clone(), true);
         }
         let updated = content.replace(&old, &new);
         let final_text = if crlf {
@@ -1067,7 +1122,10 @@ impl LocalTools {
         if let Err(error) = fs::write(real, final_text.as_bytes()) {
             return (format!("Error: cannot edit \"{shown}\": {}", io_why(&error)), true);
         }
-        if let Ok(metadata) = fs::metadata(real) {
+        // An edit of a file that was not read in its current version
+        // leaves no read record: `write` keeps refusing to replace a
+        // file that was never read in full.
+        if read_case == ReadCase::Fresh && let Ok(metadata) = fs::metadata(real) {
             self.observed.insert(real.clone(), version_of(&metadata));
         }
         if plan.replace_all {
@@ -1077,8 +1135,15 @@ impl LocalTools {
                 ),
                 false,
             )
-        } else {
+        } else if read_case == ReadCase::Fresh {
             (format!("The file {shown} has been updated successfully."), false)
+        } else {
+            (
+                format!(
+                "The file {shown} has been updated successfully. It was not read in its current version: read it before you rely on the rest of it."
+                ),
+                false,
+            )
         }
     }
 
