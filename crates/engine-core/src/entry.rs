@@ -63,6 +63,9 @@ fn run(api: *const E5Api) -> Result<(), String> {
         .open(&out_path)
         .map_err(|e| format!("e5_main: cannot open {out_path}: {e}"))?;
 
+    // Once before the first request, as Basalt prepares the session once: generate no longer prepares.
+    engine.prepare(0)?;
+
     // Every name of E5_NAMES runs on slot 0, one after another; each starts at pos 0.
     for name in &names {
         let request = requests.get(name).ok_or_else(|| {

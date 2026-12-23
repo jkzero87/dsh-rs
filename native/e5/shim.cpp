@@ -120,10 +120,46 @@ int32_t shim_decode(void* vctx, int32_t slot, const int32_t* tokens, int32_t n, 
         dr.tokens = tokens;
         dr.n_tokens = n;
         dr.pos = pos;
-        dr.row_tokens = row_tokens;
+        if (n == 1) {
+            dr.next_token = row_tokens;  // the greedy pick after the one row; row_tokens stays null
+        } else {
+            dr.row_tokens = row_tokens;  // the pick after every row
+        }
         dr.logits = logits;     // null: the caller asks for no logits
         dr.sampling = nullptr;  // greedy: no sampling
         return s.decode_window(dr);
+    });
+}
+
+int32_t shim_kept(void* vctx, int32_t slot, int32_t rows) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    return on_session(ctx, slot, [rows](basalt::model::ModelSession& s) {
+        basalt::model::ModelSession* session = &s;
+        return s.decode_kept(&session, &rows, 1);
+    });
+}
+
+int32_t shim_kv_trim(void* vctx, int32_t slot, int64_t positions) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    return on_session(ctx, slot, [positions](basalt::model::ModelSession& s) {
+        s.kv_trim(positions);
+        return basalt::model::Result{};
+    });
+}
+
+int32_t shim_trim_kv(void* vctx, int32_t slot, int64_t keep) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    return on_session(ctx, slot, [keep](basalt::model::ModelSession& s) {
+        (void) s.trim_kv(keep);  // the api drops the return value
+        return basalt::model::Result{};
+    });
+}
+
+int32_t shim_kv_room_take(void* vctx, int32_t slot) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    return on_session(ctx, slot, [](basalt::model::ModelSession& s) {
+        s.kv_room_take();
+        return basalt::model::Result{};
     });
 }
 
@@ -161,6 +197,10 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     api.prefill = &shim_prefill;
     api.end_prompt = &shim_end_prompt;
     api.decode = &shim_decode;
+    api.kept = &shim_kept;
+    api.kv_trim = &shim_kv_trim;
+    api.trim_kv = &shim_trim_kv;
+    api.kv_room_take = &shim_kv_room_take;
     api.last_error = &shim_last_error;
     return e5_main(&api);
 }

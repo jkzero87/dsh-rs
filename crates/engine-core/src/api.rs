@@ -29,6 +29,15 @@ pub struct E5Api {
     /// Greedy window of n tokens at pos; row_tokens[i] the pick after row i, logits (may be null) the n_vocab
     /// logits after the window's last row.
     pub decode: Option<unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, i64, *mut i32, *mut f32) -> i32>,
+    /// Commits the last window's `rows` kept rows (decode_kept): a model that settles its recurrent state per
+    /// window (Qwen4) updates it only here.
+    pub kept: Option<unsafe extern "C" fn(*mut c_void, i32, i32) -> i32>,
+    /// Gives the pool back the cells past `positions` (0: the conversation left the card).
+    pub kv_trim: Option<unsafe extern "C" fn(*mut c_void, i32, i64) -> i32>,
+    /// Trims the elastic KV to at least `keep` positions; the return value is dropped.
+    pub trim_kv: Option<unsafe extern "C" fn(*mut c_void, i32, i64) -> i32>,
+    /// The experts take the room the caches gave back.
+    pub kv_room_take: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
     /// The text of the last error, or null when none.
     pub last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
 }
@@ -213,6 +222,63 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// Commits the `rows` the last window on `slot` keeps: the session's recurrent state settles here on the
+    /// models that keep it per window (Qwen4), so every window needs this call.
+    pub fn decode_kept(&self, slot: i32, rows: i32) -> Result<(), String> {
+        let kept = self
+            .api
+            .kept
+            .ok_or_else(|| "the engine carries no kept call".to_string())?;
+        // SAFETY: the call checks the slot itself and catches every C++ exception; ctx stays alive for the call.
+        let code = unsafe { kept(self.api.ctx, slot, rows) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
+    }
+
+    /// Gives the pool back the cells past `positions` on `slot` (0: the conversation left the card).
+    pub fn kv_trim(&self, slot: i32, positions: i64) -> Result<(), String> {
+        let kv_trim = self
+            .api
+            .kv_trim
+            .ok_or_else(|| "the engine carries no kv_trim call".to_string())?;
+        // SAFETY: the call checks the slot itself and catches every C++ exception; ctx stays alive for the call.
+        let code = unsafe { kv_trim(self.api.ctx, slot, positions) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
+    }
+
+    /// Trims the elastic KV on `slot` to at least `keep` positions; the engine's return value is dropped.
+    pub fn trim_kv(&self, slot: i32, keep: i64) -> Result<(), String> {
+        let trim_kv = self
+            .api
+            .trim_kv
+            .ok_or_else(|| "the engine carries no trim_kv call".to_string())?;
+        // SAFETY: the call checks the slot itself and catches every C++ exception; ctx stays alive for the call.
+        let code = unsafe { trim_kv(self.api.ctx, slot, keep) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
+    }
+
+    /// The experts take the room the caches gave back on `slot`.
+    pub fn kv_room_take(&self, slot: i32) -> Result<(), String> {
+        let kv_room_take = self
+            .api
+            .kv_room_take
+            .ok_or_else(|| "the engine carries no kv_room_take call".to_string())?;
+        // SAFETY: the call checks the slot itself and catches every C++ exception; ctx stays alive for the call.
+        let code = unsafe { kv_room_take(self.api.ctx, slot) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
+    }
 }
 
 /// What one generation produced: the tokens, the top 20 ids of the first pick, and the two phase times in ms.
@@ -224,13 +290,13 @@ pub struct Generated {
     pub decode_ms: f64,
 }
 
-/// The slack kv_back takes over the input and the output: positions the generation can still reach.
-const KV_SLACK: i64 = 64;
-
-/// Greedy generation on `slot` over `input`, as adapter_prompt in Basalt does: prepare, kv_back of input +
-/// max_new + 64, prefill of all but the last token at pos 0 (rows_after 0, total input), one decode window of
-/// only the last token with the logits of the first pick, end_prompt, then one-token windows. The picks come
-/// from the windows' row_tokens; the top 20 ids come from the first window's logits.
+/// Greedy generation on `slot` over `input`, in the order Basalt's scheduler runs one request (its
+/// session_request.cpp, session_request_read.cpp and decode_loop.hpp): max_window, then kv_back of n + w,
+/// trim_kv of n + 4096, kv_trim of n + w and kv_room_take; prefill of all but the last token at pos 0 (rows_after
+/// 0, total n - 1); end_prompt; then one window per token to make, each preceded by kv_back of pos + 1 and
+/// followed by kept; and kv_trim(0) after the last token. `kept` follows every window because Basalt commits the
+/// window there: a model that keeps its recurrent state across windows (Qwen4) settles it in decode_kept, and
+/// without this call that state is never updated.
 pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Result<Generated, String> {
     if input.is_empty() {
         return Err("generate: empty input".to_string());
@@ -243,47 +309,50 @@ pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Re
     }
 
     let start = Instant::now();
-    engine.prepare(slot)?;
-    let need = input.len() as i64 + max_new as i64 + KV_SLACK;
-    engine.kv_back(slot, need)?;
-    let n_pre = input.len() - 1;
+    let n = input.len();
+    let w = engine.max_window(slot)?;
+    engine.kv_back(slot, n as i64 + w as i64)?;
+    engine.trim_kv(slot, n as i64 + 4096)?;
+    engine.kv_trim(slot, n as i64 + w as i64)?;
+    engine.kv_room_take(slot)?;
+    let n_pre = n - 1;
     if n_pre > 0 {
         // The read still holds no rows past the last one, which the window decodes: rows_after 0.
-        engine.prefill(slot, &input[..n_pre], 0, 0, input.len() as i32)?;
+        engine.prefill(slot, &input[..n_pre], 0, 0, n_pre as i32)?;
     }
-    let want_logits = max_new > 0 && engine.n_vocab() > 0;
-    let mut row_tokens = [0i32; 1];
-    let mut logits = vec![0f32; engine.n_vocab().max(0) as usize];
-    engine.decode(
-        slot,
-        &input[n_pre..],
-        n_pre as i64,
-        &mut row_tokens,
-        if want_logits { Some(&mut logits[..]) } else { None },
-    )?;
     engine.end_prompt(slot)?;
     let prompt_ms = start.elapsed().as_secs_f64() * 1000.0;
 
     let start = Instant::now();
+    let want_logits = max_new > 0 && engine.n_vocab() > 0;
+    let mut row_tokens = [0i32; 1];
+    let mut logits = vec![0f32; engine.n_vocab().max(0) as usize];
     let mut tokens: Vec<i32> = Vec::with_capacity(max_new);
     let mut top20: Vec<i32> = Vec::new();
-    if max_new > 0 {
-        // The pick after the window's one row (the last input token) is the first generated token.
-        let first = row_tokens[0];
-        tokens.push(first);
-        if want_logits {
+    let mut last = input[n - 1];  // the first window decodes the last input token
+    let mut pos = n as i64 - 1;
+    while tokens.len() < max_new {
+        engine.kv_back(slot, pos + 1)?;
+        engine.decode(
+            slot,
+            &[last],
+            pos,
+            &mut row_tokens,
+            if tokens.is_empty() && want_logits {
+                Some(&mut logits[..])
+            } else {
+                None
+            },
+        )?;
+        engine.decode_kept(slot, 1)?;
+        last = row_tokens[0];
+        pos += 1;
+        if tokens.is_empty() && want_logits {
             top20 = top_k(&logits, 20);
         }
-        let mut last = first;
-        let mut pos = input.len() as i64;
-        let mut one = [0i32; 1];
-        while tokens.len() < max_new {
-            engine.decode(slot, &[last], pos, &mut one, None)?;
-            last = one[0];
-            pos += 1;
-            tokens.push(last);
-        }
+        tokens.push(last);
     }
+    engine.kv_trim(slot, 0)?;
     let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok(Generated {
         tokens,

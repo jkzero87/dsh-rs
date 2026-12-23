@@ -17,6 +17,10 @@ enum Call {
     Prefill { slot: i32, tokens: Vec<i32>, pos: i64, rows_after: i64, total: i32 },
     EndPrompt { slot: i32 },
     Decode { slot: i32, tokens: Vec<i32>, pos: i64, logits: bool },
+    Kept { slot: i32, rows: i32 },
+    KvTrim { slot: i32, positions: i64 },
+    TrimKv { slot: i32, keep: i64 },
+    KvRoomTake { slot: i32 },
 }
 
 /// The fake engine: records every call, answers max_window with its own number, hands one token per row from
@@ -125,6 +129,34 @@ extern "C" fn fake_decode(
     0
 }
 
+extern "C" fn fake_kept(ctx: *mut c_void, slot: i32, rows: i32) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.calls.push(Call::Kept { slot, rows });
+    0
+}
+
+extern "C" fn fake_kv_trim(ctx: *mut c_void, slot: i32, positions: i64) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.calls.push(Call::KvTrim { slot, positions });
+    0
+}
+
+extern "C" fn fake_trim_kv(ctx: *mut c_void, slot: i32, keep: i64) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.calls.push(Call::TrimKv { slot, keep });
+    0
+}
+
+extern "C" fn fake_kv_room_take(ctx: *mut c_void, slot: i32) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.calls.push(Call::KvRoomTake { slot });
+    0
+}
+
 extern "C" fn fake_last_error(ctx: *mut c_void) -> *const c_char {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
@@ -152,6 +184,10 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         prefill: Some(fake_prefill),
         end_prompt: Some(fake_end_prompt),
         decode: Some(fake_decode),
+        kept: Some(fake_kept),
+        kv_trim: Some(fake_kv_trim),
+        trim_kv: Some(fake_trim_kv),
+        kv_room_take: Some(fake_kv_room_take),
         last_error: Some(fake_last_error),
     };
     (api, ptr)
@@ -179,40 +215,60 @@ fn generate_sends_the_right_calls_for_a_twelve_token_input() {
     let made = generate(&engine, 0, &input, 3).expect("the fake engine serves");
     // SAFETY: ptr is the pointer to the Fake this test owns and keeps alive.
     let calls = unsafe { &(*ptr).calls };
+    // The full list of calls, in the order Basalt's scheduler runs one request: max_window, then kv_back of
+    // n + w, trim_kv of n + 4096, kv_trim of n + w and kv_room_take; the prefill of the first eleven tokens;
+    // end_prompt; then the three windows, each one preceded by kv_back of pos + 1 and followed by kept; and
+    // kv_trim(0) after the last token.
     assert_eq!(
         calls,
         &vec![
-            Call::Prepare { slot: 0 },
+            Call::MaxWindow { slot: 0 },
             Call::KvBack {
                 slot: 0,
-                positions: 12 + 3 + 64
+                positions: 12 + 21
             },
+            Call::TrimKv {
+                slot: 0,
+                keep: 12 + 4096
+            },
+            Call::KvTrim {
+                slot: 0,
+                positions: 12 + 21
+            },
+            Call::KvRoomTake { slot: 0 },
             Call::Prefill {
                 slot: 0,
                 tokens: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
                 pos: 0,
                 rows_after: 0,
-                total: 12
+                total: 11
             },
+            Call::EndPrompt { slot: 0 },
+            Call::KvBack { slot: 0, positions: 12 },
             Call::Decode {
                 slot: 0,
                 tokens: vec![12],
                 pos: 11,
                 logits: true
             },
-            Call::EndPrompt { slot: 0 },
+            Call::Kept { slot: 0, rows: 1 },
+            Call::KvBack { slot: 0, positions: 13 },
             Call::Decode {
                 slot: 0,
                 tokens: vec![15],
                 pos: 12,
                 logits: false
             },
+            Call::Kept { slot: 0, rows: 1 },
+            Call::KvBack { slot: 0, positions: 14 },
             Call::Decode {
                 slot: 0,
                 tokens: vec![16],
                 pos: 13,
                 logits: false
             },
+            Call::Kept { slot: 0, rows: 1 },
+            Call::KvTrim { slot: 0, positions: 0 },
         ]
     );
     assert_eq!(made.tokens, vec![15, 16, 17]);

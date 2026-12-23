@@ -30,6 +30,14 @@ typedef struct E5Api {
                       float* logits);               ///< greedy window of n tokens at pos; row_tokens[i] the pick after
                                                     ///< row i ([n]); logits (may be null) the n_vocab logits after the
                                                     ///< window's last row
+    int32_t (*kept)(void*, int32_t slot, int32_t rows);  ///< commits the last window's `rows` kept rows (decode_kept):
+                                                    ///< a model that settles its recurrent state per window (Qwen4)
+                                                    ///< updates it only here
+    int32_t (*kv_trim)(void*, int32_t slot, int64_t positions);  ///< gives the pool back the cells past `positions`
+                                                    ///< (0: the conversation left the card)
+    int32_t (*trim_kv)(void*, int32_t slot, int64_t keep);       ///< trims the elastic KV to at least `keep`
+                                                    ///< positions; the return value is dropped
+    int32_t (*kv_room_take)(void*, int32_t slot);                ///< the experts take the room the caches gave back
     const char* (*last_error)(void*);               ///< the text of the last error, or null when none
 } E5Api;
 
