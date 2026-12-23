@@ -407,6 +407,7 @@ pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Re
         max_new,
         eos: &[],
         cancel: None,
+        top20: true,
     };
     let run = conversation.run(engine, input, options, &mut |_event: crate::conversation::Event| {})?;
     conversation.close(engine)?;

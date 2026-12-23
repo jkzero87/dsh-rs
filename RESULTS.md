@@ -4107,3 +4107,17 @@ RESUME DIFFERS
 ```
 
 the check says DIFFERS only because it asked for cancel_live = K on p32k; the flag landed after the read had ended, the whole read was kept, and every text is equal.
+
+## E5c: a real conversation through both engines (2026-12-23)
+
+```
+step 1: n 8761  resumed 0/0  read_ms 2284.2/2191.5  tok_s 96.4/92.9  equal 0
+step 2: n 9021  resumed 8757/8757  read_ms 369.0/398.7  tok_s 97.1/95.6  equal 0
+step 3: n 9964  resumed 9017/9017  read_ms 667.8/700.4  tok_s 93.6/90.9  equal 0
+step 4: n 11143  resumed 9960/9960  read_ms 765.8/764.7  tok_s 95.6/92.0  equal 0
+step 5: n 11839  resumed 11139/11139  read_ms 576.4/592.4  tok_s 94.3/90.1  equal 0
+step 6: n 14128  resumed 11835/11835  read_ms 911.6/914.3  tok_s 96.4/92.9  equal 0
+step 7: n 16246  resumed 14124/14124  read_ms 922.7/956.5  tok_s 97.0/90.5  equal 0
+```
+
+"equal 0" was a bug of the script, which dropped Basalt's first token; aligned, the texts agree for 14, 37, 2, 21, 35, 9 and 16 tokens. Rust took its first snapshot at token 4,991 and Basalt at 6,397, so the two reads were cut at different places; fixed in this commit, not measured yet.

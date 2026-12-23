@@ -69,6 +69,7 @@ fn run_resume(
                 max_new: MAX_NEW,
                 eos: &[],
                 cancel: None,
+                top20: true,
             },
             &mut |_event: Event| {},
         )?;
@@ -81,6 +82,7 @@ fn run_resume(
                 max_new: MAX_NEW,
                 eos: &[],
                 cancel: None,
+                top20: true,
             },
             &mut |_event: Event| {},
         )?;
@@ -103,6 +105,7 @@ fn run_resume(
                 max_new: MAX_NEW,
                 eos: &[],
                 cancel: None,
+                top20: true,
             },
             &mut |_event: Event| {},
         )?;
@@ -115,6 +118,7 @@ fn run_resume(
                 max_new: MAX_NEW,
                 eos: &[],
                 cancel: None,
+                top20: true,
             },
             &mut |_event: Event| {},
         )?;
@@ -142,6 +146,7 @@ fn run_resume(
                 max_new: MAX_NEW,
                 eos: &[],
                 cancel: Some(&*flag),
+                top20: true,
             },
             &mut |_event: Event| {},
         );
@@ -167,6 +172,7 @@ fn run_resume(
                 max_new: MAX_NEW,
                 eos: &[],
                 cancel: None,
+                top20: true,
             },
             &mut |_event: Event| {},
         )?;

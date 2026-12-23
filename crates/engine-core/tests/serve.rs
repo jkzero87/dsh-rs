@@ -430,7 +430,8 @@ fn encode_body(body: &str) -> Vec<i32> {
 #[test]
 fn one_prompt_pmatch_bgen_pfree_and_a_second_prompt_reusing_the_first() {
     // The expectations: the test encodes the body with its own tokenizer, the same call serve makes. The body
-    // carries three <|im_start|> tokens, so the run has the second and the last as stops.
+    // carries three <|im_start|> tokens; the second sits below 2048, so there is no first stop and the run has
+    // the last <|im_start|> as its only stop.
     let body = "a <|im_start|> b <|im_start|> c <|im_start|> d";
     let input = encode_body(body);
     let n = input.len();
@@ -494,6 +495,35 @@ fn one_prompt_pmatch_bgen_pfree_and_a_second_prompt_reusing_the_first() {
         .join()
         .expect("the serve thread ends")
         .expect("serve ends well");
+}
+
+/// The stop rule as a pure function, over small id lists: IM_START=1, SYSTEM=2, ASSISTANT=3, USER=4 and a
+/// filler 9. The scan walks the positions from index 1 up, skips the system turns, takes the first other one
+/// only at or past the minimum and when it does not open the reply, and keeps the last position above 0.
+#[test]
+fn the_stop_rule_walks_the_im_start_positions() {
+    let ids = engine_core::StopIds {
+        im_start: 1,
+        system: Some(2),
+        assistant: Some(3),
+    };
+    // Two system turns: the scan skips both, the root sits at the user turn that follows, and the last turn
+    // after it is the last stop.
+    let two_system_turns = [1, 2, 9, 1, 2, 9, 1, 4, 9, 1, 4, 9];
+    assert_eq!(engine_core::im_start_stops(&two_system_turns, &ids, 2), vec![6, 9]);
+    // The same, with no turn after the user one: the first and the last stop are the same position, once.
+    let two_system_turns_one_after = [1, 2, 9, 1, 2, 9, 1, 4, 9];
+    assert_eq!(engine_core::im_start_stops(&two_system_turns_one_after, &ids, 2), vec![6]);
+    // A short system prompt: the boundary sits below the minimum, so there is no first stop and the last one
+    // stays.
+    let short_system_prompt = [1, 2, 9, 1, 4, 9];
+    assert_eq!(engine_core::im_start_stops(&short_system_prompt, &ids, 4), vec![3]);
+    // An assistant turn right after the system: it opens the reply, so there is no first stop.
+    let assistant_after_system = [1, 2, 9, 1, 3, 9, 1, 4, 9];
+    assert_eq!(engine_core::im_start_stops(&assistant_after_system, &ids, 2), vec![6]);
+    // One single turn: no position above 0, so no stops.
+    let single_turn = [1, 2, 9];
+    assert_eq!(engine_core::im_start_stops(&single_turn, &ids, 2), Vec::<i64>::new());
 }
 
 #[test]

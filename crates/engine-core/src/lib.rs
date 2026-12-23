@@ -13,4 +13,4 @@ mod serve;
 pub use api::{generate, Engine, E5Api, Generated};
 pub use conversation::{resume_at, Conversation, Event, Finish, Run, RunOptions, Snapshot};
 pub use entry::e5_main;
-pub use serve::serve;
+pub use serve::{im_start_stops, serve, StopIds};

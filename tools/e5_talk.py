@@ -8,11 +8,12 @@ read until "BDONE 0" or "BADM 0 0", "BSTOP 0", "PFREE <h>". INFO, PP and other l
 line is a failure.
 
 Per step it records n, resumed (the RESUME line), read ms (the third figure of the DONE line), the tokens
-(all ids of the BT lines, several per line are possible) and tokens per second (from the BDONE line). It
-runs B/bin/basalt first, waits for the card to hold under 500 MiB, then B/bin/basalt-e5 with E5_MODE=serve
-and DSH_TOKENIZER_DIR. On stdout it prints one line per step (n, resumed basalt/rust, read ms basalt/rust,
-tok/s basalt/rust, equal tokens from the start of 128 or fewer) and ends with TALK OK when every n and every
-resumed are the same in both engines and Rust ended every step with BDONE, else TALK DIFFERS. The equal
+(all ids of the T and BT lines, in order; several per line are possible) and tokens per second (from the BDONE
+line). It runs B/bin/basalt first, waits for the card to hold under 500 MiB, then B/bin/basalt-e5 with
+E5_MODE=serve and DSH_TOKENIZER_DIR. On stdout it prints one line per step (n, resumed basalt/rust, read ms
+basalt/rust, tok/s basalt/rust, equal tokens from the start of 128 or fewer) and ends with TALK OK when every n
+and every resumed are the same in both engines, Rust ended every step with BDONE and every step shares at least
+one token from the start, else TALK DIFFERS. The equal
 tokens are only information: Basalt reads the last few tokens of a prompt in another way when its cache is
 on, so rounding can differ.
 
@@ -209,7 +210,9 @@ def drive_prompt(eng, name, i, p):
             continue
         w = line.split()
         tag = w[0]
-        if tag == "BT" and len(w) > 2:
+        if tag == "T" and len(w) > 1 and w[1].isdigit():
+            tokens.append(int(w[1]))                 # Basalt sends its first token as "T <id>" before the DONE line
+        elif tag == "BT" and len(w) > 2:
             tokens.extend(int(x) for x in w[2:] if x.isdigit())
         elif tag == "RESUME" and len(w) > 1 and w[1].lstrip("-").isdigit():
             resumed = int(w[1])
@@ -297,6 +300,8 @@ def run_conversation(steps):
               f"read_ms {fmt(b['read_ms'])}/{fmt(r['read_ms'])}  tok_s {fmt(b['tok_s'])}/{fmt(r['tok_s'])}  "
               f"equal {eq}")
         if b["n"] != r["n"] or b["resumed"] != r["resumed"]:
+            ok = False
+        if eq < 1:
             ok = False
     if not all(r["bdone"] for r in rust):
         ok = False

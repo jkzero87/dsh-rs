@@ -45,7 +45,7 @@ pub enum Event {
 }
 
 /// What one run does over its input: where the read stops, how many tokens it makes, which generated tokens end
-/// it, and the cancel flag another thread may set.
+/// it, the cancel flag another thread may set, and whether the first pick asks for its logits.
 pub struct RunOptions<'a> {
     /// Positions the read ends a part at (a snapshot goes there); sorted and deduped inside.
     pub stops: &'a [i64],
@@ -55,6 +55,9 @@ pub struct RunOptions<'a> {
     pub eos: &'a [i32],
     /// The flag the run checks while it reads and writes; `None` never cancels.
     pub cancel: Option<&'a AtomicI32>,
+    /// Whether the first window asks for the logits and the run sorts them into `Run::top20`. When false, no
+    /// logits buffer is allocated and `top20` stays empty.
+    pub top20: bool,
 }
 
 /// Whether the cancel flag is set (`None` never cancels).
@@ -176,6 +179,7 @@ impl Conversation {
             max_new,
             eos,
             cancel,
+            top20: want_top20,
         } = options;
         if input.is_empty() {
             return Err("conversation: empty input".to_string());
@@ -278,9 +282,14 @@ impl Conversation {
         on_event(Event::ReadDone);
         let prompt_ms = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
-        let want_logits = max_new > 0 && engine.n_vocab() > 0;
+        let want_logits = want_top20 && max_new > 0 && engine.n_vocab() > 0;
         let mut row_tokens = [0i32; 1];
-        let mut logits = vec![0f32; engine.n_vocab().max(0) as usize];
+        // No logits buffer is allocated when the run does not ask for the top 20.
+        let mut logits: Vec<f32> = if want_logits {
+            vec![0f32; engine.n_vocab() as usize]
+        } else {
+            Vec::new()
+        };
         let mut tokens: Vec<i32> = Vec::with_capacity(max_new);
         let mut top20: Vec<i32> = Vec::new();
         let mut last = input[n - 1]; // the first window decodes the last input token

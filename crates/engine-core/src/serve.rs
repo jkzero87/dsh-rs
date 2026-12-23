@@ -78,6 +78,8 @@ where
     let mut held: HashMap<u64, Vec<i32>> = HashMap::new();
     let mut next_handle: u64 = 1;
     let mut write_ok = true;
+    // The stop ids are looked up once, when serve starts, not in every request.
+    let stop_ids = StopIds::lookup(tokenizer);
 
     while write_ok {
         let command = match rx.recv() {
@@ -132,7 +134,10 @@ where
                 };
                 let n = input.len();
                 let cap = max.min(context - n as i64).max(0) as usize;
-                let stops = im_start_stops(tokenizer, input);
+                let stops = match &stop_ids {
+                    Some(ids) => im_start_stops(input, ids, FIRST_STOP_MIN),
+                    None => Vec::new(),
+                };
                 let run_start = Instant::now();
                 let mut read_done = false;
                 let mut resumed = 0usize;
@@ -144,6 +149,7 @@ where
                         max_new: cap,
                         eos,
                         cancel: Some(&cancel),
+                        top20: false,
                     },
                     &mut |event| match event {
                         Event::Resumed(position) => {
@@ -447,28 +453,81 @@ fn encode_prompt(
     Ok(ids)
 }
 
-/// The stops of a run over `input`: the position of the second and of the last `<|im_start|>` token in it (none
-/// when there are fewer than two). The id comes from the tokenizer: encoding the literal as a special segment
-/// gives exactly one id when the vocabulary holds it.
-fn im_start_stops(tokenizer: &mut Tokenizer, input: &[i32]) -> Vec<i64> {
-    let made = tokenizer.encode([("<|im_start|>", true)].into_iter());
-    let Some(&id) = made.first() else {
-        return Vec::new();
-    };
-    if made.len() != 1 {
-        return Vec::new();
+/// The ids the stop rule reads, looked up once when serve starts: the `<|im_start|>` token as a special segment
+/// and "system" and "assistant" as plain ones, each exactly one token. A token that is not one token gives
+/// `None` and that part of the rule is off: without a system id no turn is skipped, without an assistant id no
+/// turn is excluded.
+pub struct StopIds {
+    /// The `<|im_start|>` token id.
+    pub im_start: i32,
+    /// The "system" token id, None when it is not one token.
+    pub system: Option<i32>,
+    /// The "assistant" token id, None when it is not one token.
+    pub assistant: Option<i32>,
+}
+
+impl StopIds {
+    /// Looks the three ids up in the tokenizer: "<|im_start|>" as a special segment, "system" and "assistant" as
+    /// plain ones, each exactly one token. None when "<|im_start|>" is not one token: then there are no stops at
+    /// all.
+    fn lookup(tokenizer: &mut Tokenizer) -> Option<Self> {
+        fn one(tokenizer: &mut Tokenizer, text: &str, special: bool) -> Option<i32> {
+            let made = tokenizer.encode([(text, special)].into_iter());
+            if made.len() != 1 {
+                return None;
+            }
+            i32::try_from(made[0]).ok()
+        }
+        let im_start = one(tokenizer, "<|im_start|>", true)?;
+        Some(Self {
+            im_start,
+            system: one(tokenizer, "system", false),
+            assistant: one(tokenizer, "assistant", false),
+        })
     }
-    let id = id as i32;
+}
+
+/// The least tokens before the first stop: the end of the system prompt counts only at or past it.
+const FIRST_STOP_MIN: usize = 2048;
+
+/// The stops of a run over `input`, as `root_boundary` in Basalt's prompt_parts.hpp finds the first one: the scan
+/// walks the positions of the `<|im_start|>` token from index 1 up and skips one whose next token is
+/// `ids.system` (a run of leading system turns is one system prompt); at the first other one the stop is taken
+/// only when it sits at or past `min_tokens` tokens and does not open the reply (`ids.assistant`), else there is
+/// no first stop. The last stop is the last `<|im_start|>`, taken when its position is above 0, also when there
+/// is no first stop. No repeats.
+pub fn im_start_stops(input: &[i32], ids: &StopIds, min_tokens: usize) -> Vec<i64> {
     let positions: Vec<usize> = input
         .iter()
         .enumerate()
-        .filter(|(_, token)| **token == id)
+        .filter(|(_, token)| **token == ids.im_start)
         .map(|(position, _)| position)
         .collect();
-    if positions.len() < 2 {
-        return Vec::new();
+    let mut first: Option<i64> = None;
+    for &position in &positions {
+        if position == 0 {
+            continue; // the scan walks from index 1 up
+        }
+        let next = input.get(position + 1).copied();
+        if ids.system.is_some_and(|system| next == Some(system)) {
+            continue; // a system turn does not end the system prompt
+        }
+        let opens_reply = ids.assistant.is_some_and(|assistant| next == Some(assistant));
+        if position >= min_tokens && !opens_reply {
+            first = Some(position as i64);
+        }
+        break;
     }
-    vec![positions[1] as i64, positions[positions.len() - 1] as i64]
+    let mut stops: Vec<i64> = Vec::new();
+    if let Some(first) = first {
+        stops.push(first);
+    }
+    if let Some(&last) = positions.last() {
+        if last > 0 && stops.last() != Some(&(last as i64)) {
+            stops.push(last as i64);
+        }
+    }
+    stops
 }
 
 /// The greedy notice: this version is greedy, so a temperature above 0 or a grammar in the keys prints one
