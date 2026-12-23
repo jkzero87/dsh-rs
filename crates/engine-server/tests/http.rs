@@ -1365,3 +1365,196 @@ fn http_engine_death_exits() {
     drop(kept);
     drop(server);
 }
+
+// ---------------------------------------------------------------------------
+// E5h: daily use — the three guards around a request
+// ---------------------------------------------------------------------------
+
+/// E5h: an image request answers 400 with the render error's text before it
+/// is queued (the engine never sees it), and the next request is served.
+#[test]
+fn http_image_request_400() {
+    let _lock = port_lock();
+    let server = Server::start(None, "img");
+    let image = serde_json::json!({
+        "model": MODEL_NAME,
+        "stream": true,
+        "messages": [{ "role": "user", "content": [
+            { "type": "text", "text": "hola" },
+            { "type": "image_url",
+              "image_url": { "url": "data:image/png;base64,AAAA" } }
+        ] }]
+    });
+    let resp = post_dsh_style(&serde_json::to_vec(&image).unwrap());
+    assert_eq!(
+        resp.status_line,
+        "HTTP/1.1 400 Bad Request",
+        "an image request must answer 400: {}",
+        resp.status_line
+    );
+    let body: serde_json::Value = serde_json::from_slice(&resp.body)
+        .unwrap_or_else(|e| panic!("the 400 body is not JSON: {e}: {}", String::from_utf8_lossy(&resp.body)));
+    let message = body["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the 400 body carries no error message: {body}"));
+    assert!(
+        message.contains("image"),
+        "the 400 message must say the engine does not read images: {message}"
+    );
+    // The next request is served: the first recorded pair.
+    let pairs = load_pairs(&oracle_dir());
+    let p = &pairs[0];
+    let http_dir = oracle_dir().join("http").join(&p.request_dir);
+    let body = fs::read(http_dir.join("req.json"))
+        .unwrap_or_else(|e| panic!("{}: {e}", http_dir.display()));
+    let resp = post_dsh_style(&body);
+    assert_eq!(
+        resp.status_line,
+        "HTTP/1.1 200 OK",
+        "the request after the image one failed: {}",
+        resp.status_line
+    );
+    assert!(
+        resp.body.windows(12).any(|w| w == b"data: [DONE]"),
+        "the request after the image one did not end with [DONE]"
+    );
+    drop(server);
+}
+
+/// E5h: an ERR line in place of a BGEN reply ends that request only — the
+/// driver deactivates the run, frees the slot and returns the error — and the
+/// next request is served. The fake engine answers the 1st BGEN with ERR
+/// (--err-on-bgen 1).
+#[test]
+fn http_err_line_ends_request() {
+    let _lock = port_lock();
+    let server = Server::start_with(None, &["--err-on-bgen", "1"], "errbgen");
+    let pairs = load_pairs(&oracle_dir());
+    let p = &pairs[0];
+    let http_dir = oracle_dir().join("http").join(&p.request_dir);
+    let body = fs::read(http_dir.join("req.json"))
+        .unwrap_or_else(|e| panic!("{}: {e}", http_dir.display()));
+    // 1. The request whose BGEN the engine answered with ERR: the body ends
+    //    without [DONE] (no BDONE came for it).
+    let resp = post_dsh_style(&body);
+    assert_eq!(
+        resp.status_line,
+        "HTTP/1.1 200 OK",
+        "the ERR request failed at the status line: {}",
+        resp.status_line
+    );
+    assert!(
+        !resp.body.windows(12).any(|w| w == b"data: [DONE]"),
+        "the ERR request must not carry [DONE]: {:?}",
+        escape(&resp.body)
+    );
+    // 2. The driver freed the slot it answered ERR for (event, never sleep).
+    let stdin_log = server.stdin_log.clone();
+    wait_log_condition(&stdin_log, Duration::from_secs(10), |cmds| {
+        cmds.iter().filter(|c| c.kind == "PFREE").count() >= 1
+    });
+    // 3. The next request is served identically to the recording.
+    let resp = post_dsh_style(&body);
+    assert_eq!(
+        resp.status_line,
+        "HTTP/1.1 200 OK",
+        "the request after the ERR one failed: {}",
+        resp.status_line
+    );
+    assert!(
+        resp.body.windows(12).any(|w| w == b"data: [DONE]"),
+        "the request after the ERR one did not end with [DONE]"
+    );
+    let expected = {
+        let resp_raw = fs::read(http_dir.join("resp.raw"))
+            .unwrap_or_else(|e| panic!("{}: {e}", http_dir.display()));
+        normalize(&resp_raw)
+    };
+    assert_eq!(normalize(&resp.body), expected, "the second request's body differs from the recording");
+    drop(server);
+}
+
+/// GET /v1/models with or without the key; the body is read to EOF (the
+/// request carries Connection: close).
+fn get_models(with_key: bool) -> Resp {
+    let stream = TcpStream::connect(LISTEN)
+        .unwrap_or_else(|e| panic!("cannot connect to {LISTEN}: {e}"));
+    let auth = if with_key {
+        format!("Authorization: Bearer {TEST_KEY}\r\n")
+    } else {
+        String::new()
+    };
+    let head = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: {LISTEN}\r\n{auth}Connection: close\r\n\r\n"
+    );
+    let mut stream = stream;
+    stream
+        .write_all(head.as_bytes())
+        .unwrap_or_else(|e| panic!("sending the request: {e}"));
+    stream.flush().unwrap();
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .unwrap_or_else(|e| panic!("try_clone: {e}")),
+    );
+    let mut status_line = String::new();
+    let n = reader
+        .read_line(&mut status_line)
+        .unwrap_or_else(|e| panic!("reading the status line: {e}"));
+    assert!(n > 0, "the connection closed with no status line");
+    status_line.truncate(status_line.trim_end().len());
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .unwrap_or_else(|e| panic!("reading a header line: {e}"));
+        assert!(n > 0, "the connection closed inside the headers");
+        if line.trim_end_matches(['\r', '\n']).is_empty() {
+            break;
+        }
+    }
+    let mut body = Vec::new();
+    reader
+        .read_to_end(&mut body)
+        .unwrap_or_else(|e| panic!("reading the body: {e}"));
+    Resp {
+        status_line,
+        headers: Vec::new(),
+        body,
+        ttfb: Duration::ZERO,
+        first_data: None,
+    }
+}
+
+/// E5h: GET /v1/models answers the key with the model list and 401 without
+/// it.
+#[test]
+fn http_models_endpoint() {
+    let _lock = port_lock();
+    let server = Server::start(None, "models");
+    // Without the key: 401.
+    let resp = get_models(false);
+    assert_eq!(
+        resp.status_line,
+        "HTTP/1.1 401 Unauthorized",
+        "GET /v1/models without the key: {}",
+        resp.status_line
+    );
+    // With the key: the list.
+    let resp = get_models(true);
+    assert_eq!(
+        resp.status_line,
+        "HTTP/1.1 200 OK",
+        "GET /v1/models with the key: {}",
+        resp.status_line
+    );
+    let body: serde_json::Value = serde_json::from_slice(&resp.body)
+        .unwrap_or_else(|e| panic!("the models body is not JSON: {e}: {}", String::from_utf8_lossy(&resp.body)));
+    assert_eq!(body["object"], serde_json::json!("list"));
+    assert_eq!(
+        body["data"],
+        serde_json::json!([ { "id": MODEL_NAME, "object": "model" } ]),
+        "the model list differs: {body}"
+    );
+    drop(server);
+}

@@ -17,7 +17,7 @@ use std::time::Instant;
 use engine_tokenizer::Tokenizer;
 
 use crate::api::Engine;
-use crate::conversation::{resume_at, Conversation, Event, Finish, RunOptions, Sampling};
+use crate::conversation::{resume_at, Conversation, Event, Finish, Run, RunOptions, Sampling};
 
 /// One command the listener sends to the worker, in arrival order.
 enum Command {
@@ -218,8 +218,17 @@ where
                                 ),
                             );
                         }
+                        // E5h: one line on stderr after every run, a cancelled read included.
+                        eprintln!(
+                            "{}",
+                            run_line(&run, n, conversation.snapshots().len())
+                        );
                     }
-                    Err(text) => send(&mut writer, &mut write_ok, &format!("ERR {}", oneline(&text))),
+                    Err(text) => {
+                        send(&mut writer, &mut write_ok, &format!("ERR {}", oneline(&text)));
+                        // E5h: an engine error is one line on stderr.
+                        eprintln!("e5: error {}", oneline(&text));
+                    }
                 }
                 // The Guard goes after every run, also after an error or a cancel.
                 if grammar_json.is_some() {
@@ -641,6 +650,35 @@ fn sampling_of(keys: &str, noticed: &mut HashSet<String>) -> Result<Option<Sampl
 /// took and the read's milliseconds in the protocol's two read-time slots.
 fn done_line(n: usize, tokens_read: usize, ms: f64, finish: &str) -> String {
     format!("DONE 0 {n} {ms:.1} 0.0 {finish} 0 0 0 0 0 0 0 0.0 {tokens_read} 0 0 {ms:.1}")
+}
+
+/// E5h: the one stderr line after every run — a cancelled read included:
+/// "e5: <finish> prompt <n> = <reused> reused + <read> read in <ms> ms, <tokens> tokens in <ms> ms
+/// (<tok/s> tok/s), drafts <accepted>/<offered> in <windows> windows, grammar redraws <r>, snapshots <k>".
+fn run_line(run: &Run, n: usize, snapshots: usize) -> String {
+    let word = match run.finish {
+        Finish::Stop => "stop",
+        Finish::Length => "length",
+        Finish::Cancel => "cancel",
+        Finish::Error => "error",
+    };
+    let tokens = run.tokens.len();
+    let tok_s = if run.decode_ms > 0.0 {
+        tokens as f64 / (run.decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    format!(
+        "e5: {word} prompt {n} = {} reused + {} read in {:.1} ms, {tokens} tokens in {:.1} ms ({tok_s:.1} tok/s), drafts {}/{} in {} windows, grammar redraws {}, snapshots {snapshots}",
+        run.resumed_at,
+        n - run.resumed_at,
+        run.prompt_ms,
+        run.decode_ms,
+        run.drafts_accepted,
+        run.drafts_offered,
+        run.windows,
+        run.grammar_redraws
+    )
 }
 
 /// Writes one line and flushes: the driver reads line by line, so every line must reach it at once.

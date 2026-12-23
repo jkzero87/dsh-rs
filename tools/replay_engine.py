@@ -38,12 +38,16 @@ speaking the slot protocol (scratch/e4/notes-e4c1.md):
 
 With --die-after N the process exits with code 3 when the Nth BGEN arrives.
 
+With --err-on-bgen N the Nth BGEN is answered with an "ERR ..." line instead
+of a reply (the E5h test: the driver ends that request and the next works).
+
 Unknown PROMPT body: prints "PROMPT ERR unknown" on stdout and logs it on
 stderr. Never prints anything else.
 
 Usage:
   replay_engine.py --oracle scratch/e4/oracle-2 [--stdin-log PATH]
                    [--drip-ms FLOAT] [--prefill-ms FLOAT] [--die-after N]
+                   [--err-on-bgen N]
 """
 
 import argparse
@@ -174,12 +178,14 @@ class Pair:
 
 
 class Engine:
-    def __init__(self, pairs, stdin_log, drip_ms, prefill_ms=0.0, die_after=0):
+    def __init__(self, pairs, stdin_log, drip_ms, prefill_ms=0.0, die_after=0,
+                 err_on_bgen=0):
         self.pairs = pairs
         self.stdin_log = stdin_log
         self.drip_ms = drip_ms
         self.prefill_ms = prefill_ms
         self.die_after = die_after
+        self.err_on_bgen = err_on_bgen
         self.bgen_seen = 0
         self.next_handle = 1
         self.live = {}          # handle -> Pair
@@ -374,6 +380,15 @@ class Engine:
                         % self.die_after)
                     sys.stdout.flush()
                     sys.exit(3)
+                if self.err_on_bgen and self.bgen_seen == self.err_on_bgen:
+                    # E5h: the engine answers this BGEN with an ERR line
+                    # instead of a reply — the driver must end the request.
+                    handle = cmd_line.decode().split("#")[-1].strip() or "?"
+                    log("replay engine: err-on-bgen %d reached, answering ERR"
+                        % self.err_on_bgen)
+                    print("ERR BGEN %s: forced error for the test" % handle,
+                          flush=True)
+                    continue
                 self.on_bgen(cmd_line.decode())
             elif kind == b"BSTOP":
                 self.on_bstop()
@@ -410,17 +425,21 @@ def main():
     ap.add_argument("--die-after", type=int, default=0,
                     help="exit with code 3 when the Nth BGEN arrives "
                          "(0 = never)")
+    ap.add_argument("--err-on-bgen", type=int, default=0,
+                    help="answer the Nth BGEN with an 'ERR ...' line instead "
+                         "of a reply (0 = never): the E5h test of the driver "
+                         "ending a request on an engine error")
     args = ap.parse_args()
 
     oracle = args.oracle.rstrip("/")
     run = live_run(oracle)
     pairs = load_pairs(oracle, run)
-    log("replay engine: %d pairs loaded, drip_ms=%g prefill_ms=%g die_after=%d"
-        % (len(pairs), args.drip_ms, args.prefill_ms, args.die_after))
+    log("replay engine: %d pairs loaded, drip_ms=%g prefill_ms=%g die_after=%d err_on_bgen=%d"
+        % (len(pairs), args.drip_ms, args.prefill_ms, args.die_after, args.err_on_bgen))
 
     stdin_log = open(args.stdin_log, "wb") if args.stdin_log else None
     engine = Engine(pairs, stdin_log, args.drip_ms, args.prefill_ms,
-                    args.die_after)
+                    args.die_after, args.err_on_bgen)
     try:
         engine.run(run)
     finally:

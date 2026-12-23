@@ -4162,3 +4162,18 @@ step 6: n 14128 14128  resumed 11835 11835  tok_s 155.5 167.7  accepted/offered/
 step 7: n 16246 16246  resumed 14124 14124  tok_s 127.7 147.2  accepted/offered/windows 69/120/60 67/108/61  seeded equal 128 128/128  free equal 0
 SAMPLED OK
 ```
+
+## E5g: tool grammar (2026-12-23)
+
+```
+step 1: n 8761 8761  resumed 0 0  tokens 258 201  finish stop stop  tok_s 166.9 147.7  calls 2/2 2/2
+step 2: n 9021 9021  resumed 8757 8757  tokens 340 190  finish stop stop  tok_s 147.5 165.6  calls 1/1 1/1
+step 3: n 9964 9964  resumed 9017 9017  tokens 160 193  finish stop stop  tok_s 158.2 170.5  calls 1/1 1/1
+step 4: n 11143 11143  resumed 9960 9960  tokens 892 706  finish stop stop  tok_s 151.1 141.7  calls 0/0 0/0
+step 5: n 11839 11839  resumed 11139 11139  tokens 133 206  finish stop stop  tok_s 145.8 157.4  calls 1/1 1/1
+step 6: n 14128 14128  resumed 11835 11835  tokens 324 149  finish stop stop  tok_s 169.0 168.9  calls 2/2 1/1
+step 7: n 16246 16246  resumed 14124 14124  tokens 1052 1155  finish stop stop  tok_s 133.0 131.9  calls 0/0 0/0
+TOOLS OK
+```
+
+Basalt's guard redrew nothing in the seven steps, so the redraw path has only been tested with the fake model.

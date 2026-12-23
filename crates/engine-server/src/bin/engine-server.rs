@@ -20,11 +20,13 @@
 //! lines, and the server exits with code 3 once the connections in flight
 //! have finished.
 //!
-//! Routes: POST /v1/chat/completions with stream=true; a Bearer key check
-//! (401 on a wrong key, the key is never logged); anything else 404;
-//! stream=false answers 400 with a JSON error for now. The SSE headers are
-//! Basalt's `_sse` ones: Content-Type text/event-stream, Cache-Control
-//! no-cache, X-Accel-Buffering no.
+//! Routes: POST /v1/chat/completions with stream=true and GET /v1/models (E5h:
+//! the model list) with a Bearer key check (401 on a wrong key, the key is
+//! never logged); anything else 404; stream=false answers 400 with a JSON
+//! error for now. A request that does not render or fails the wire's checks
+//! answers 400 before it is queued (E5h). The SSE headers are Basalt's `_sse`
+//! ones: Content-Type text/event-stream, Cache-Control no-cache,
+//! X-Accel-Buffering no.
 //!
 //! Usage:
 //!   engine-server --listen HOST:PORT --api-key-file PATH --model-name NAME
@@ -321,22 +323,17 @@ fn driver_loop(
             eprintln!("engine-server: chat failed: {e}");
             if driver.engine_gone() {
                 // E4c-2b: the engine closed its stdout. End every queued
-                // job's body as it is met here (its sender drops), print the
-                // engine's last stderr lines, and tell the server to exit
-                // non-zero once the connections in flight have finished. The
-                // queue keeps being drained after the signal, so no body can
-                // be left hanging.
-                for line in driver.engine_stderr_tail(20) {
-                    eprintln!("engine: {line}");
-                }
+                // job's body as it is met here (its sender drops), and tell
+                // the server to exit non-zero once the connections in flight
+                // have finished. The queue keeps being drained after the
+                // signal, so no body can be left hanging.
+                // E5h: the engine's stderr lines were forwarded to the
+                // server's stderr as they arrived, so nothing is re-printed.
                 dead.send_replace(true);
                 while let Ok(job) = job_rx.recv() {
                     drop(job);
                 }
                 break;
-            }
-            for line in driver.engine_stderr() {
-                eprintln!("engine: {line}");
             }
         }
     }
@@ -399,8 +396,12 @@ async fn handle(
     req: Request<Incoming>,
     state: Arc<State>,
 ) -> Result<Response<RespBody>, Infallible> {
-    // Route: POST /v1/chat/completions, anything else is 404.
-    if req.method() != Method::POST || req.uri().path() != "/v1/chat/completions" {
+    // Routes: GET /v1/models (E5h: the model list) and POST
+    // /v1/chat/completions; anything else is 404.
+    let path = req.uri().path();
+    let is_models = req.method() == Method::GET && path == "/v1/models";
+    let is_chat = req.method() == Method::POST && path == "/v1/chat/completions";
+    if !is_models && !is_chat {
         return Ok(error_response(StatusCode::NOT_FOUND, "not found"));
     }
     // Bearer key: 401 on a wrong or missing one. The key is never logged.
@@ -413,6 +414,14 @@ async fn handle(
         .unwrap_or(false);
     if !authorized {
         return Ok(error_response(StatusCode::UNAUTHORIZED, "invalid bearer token"));
+    }
+    // E5h: GET /v1/models answers the key with the model list.
+    if is_models {
+        let body = serde_json::json!({
+            "object": "list",
+            "data": [{ "id": state.model_name.as_str(), "object": "model" }],
+        });
+        return Ok(json_response(StatusCode::OK, &body.to_string()));
     }
     // The body: collect it, then the stream check.
     let body = match collect_body(req.into_body()).await {
@@ -446,6 +455,18 @@ async fn handle(
     // The driver requires a model; the flag is the fallback.
     if value.get("model").and_then(Value::as_str).is_none() {
         value["model"] = Value::from(state.model_name.as_str());
+    }
+    // E5h: before the request is queued it must render and pass the wire's
+    // checks. The builders panic on a bad field (an image part, an unknown
+    // effort, ...) and the release profile aborts on a panic, which would
+    // kill the server for every client: the render error answers 400 with its
+    // text, and engine_wire::validate answers 400 with the same text the
+    // panic carried.
+    if let Err(e) = engine_prompt::render(&value) {
+        return Ok(error_response(StatusCode::BAD_REQUEST, &e));
+    }
+    if let Err(e) = engine_wire::validate(&value, &engine_wire::ORACLE_SERVER) {
+        return Ok(error_response(StatusCode::BAD_REQUEST, &e));
     }
     // Queue the job and return the streaming body: the driver's pieces flow
     // through the channel into this response as they are produced. The job
@@ -520,6 +541,11 @@ fn error_response(status: StatusCode, message: &str) -> Response<RespBody> {
             "code": status.as_u16(),
         }
     });
+    json_response(status, &body.to_string())
+}
+
+/// E5h: one JSON body (any status), framed with a known size.
+fn json_response(status: StatusCode, body: &str) -> Response<RespBody> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")

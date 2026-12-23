@@ -115,6 +115,10 @@ impl Default for CancelToken {
     }
 }
 
+/// E5h: how many engine stderr lines stay in memory (the rest are forwarded
+/// to the server's stderr as they arrive and are gone).
+const STDERR_KEEP: usize = 200;
+
 /// Diagnostic line prefixes the engine interleaves on stdout; the protocol
 /// lines never start with one (DIAG_PREFIXES in tools/pair_recordings.py).
 fn is_diag(line: &str) -> bool {
@@ -211,14 +215,22 @@ impl Driver {
             }
         });
 
-        // The stderr drain keeps the engine's error pipe from filling up and
-        // keeps the lines for debugging (engine_stderr).
+        // E5h: the stderr drain forwards the engine's lines to the server's
+        // stderr as they arrive (the server's log then carries them, in order,
+        // without waiting for a request to end) and keeps the last 200 in
+        // memory (engine_stderr); it also keeps the engine's error pipe from
+        // filling up.
         let stderr_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let slog = Arc::clone(&stderr_log);
         thread::spawn(move || {
             for line in io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("engine: {line}");
                 if let Ok(mut v) = slog.lock() {
                     v.push(line);
+                    if v.len() > STDERR_KEEP {
+                        let drop_n = v.len() - STDERR_KEEP;
+                        v.drain(0..drop_n);
+                    }
                 }
             }
         });
@@ -370,7 +382,12 @@ impl Driver {
         // 2. PMATCH — the driver asks once: the answer only says whether the
         //    slot holds this prompt already (the reused count the SSE carries
         //    comes from the RESUME/REUSED lines) — then BGEN.
-        self.pmatch(handle)?;
+        //    E5h: an ERR line here ends the request: the slot is held, so it
+        //    is freed; the run is not active yet, nothing to deactivate.
+        if let Err(e) = self.pmatch(handle) {
+            let _ = self.write(format!("PFREE {handle}\n").as_bytes());
+            return Err(e);
+        }
         // The wire command carries no line terminator; the driver frames it
         // (the engine reads stdin line by line and would block without one).
         let mut bgen = bgen_cmd(request, &self.inner.cfg, handle);
@@ -402,6 +419,16 @@ impl Driver {
         let mut first_bt = false;
         loop {
             let line = self.read_protocol_line()?;
+            // E5h: an ERR line ends the request where it lands: deactivate the
+            // run, free the slot and return the error with the line's text.
+            // The line is never fed to ChatStream.
+            if line.starts_with("ERR") {
+                if let Ok(mut active) = self.inner.active_run.lock() {
+                    *active = None;
+                }
+                let _ = self.write(format!("PFREE {handle}\n").as_bytes());
+                return Err(io::Error::other(line));
+            }
             let ev = stream.line(&line);
             if let Ok(mut last) = self.inner.last_engine_line.lock() {
                 *last = Some(line.clone());
@@ -524,13 +551,15 @@ impl Driver {
     }
 
     /// E4c-2b: true once the engine closed its stdout (or a write to its
-    /// stdin failed): the server prints the engine's last stderr lines and
-    /// exits non-zero once the bodies in flight have ended.
+    /// stdin failed): the server exits non-zero once the bodies in flight
+    /// have ended (the engine's stderr lines were forwarded as they arrived).
     pub fn engine_gone(&self) -> bool {
         self.inner.engine_gone.load(Ordering::SeqCst)
     }
 
     /// The engine's last stderr lines (at most `n`), for the death report.
+    /// Every line was forwarded to the server's stderr as it arrived; at most
+    /// the last 200 are kept.
     pub fn engine_stderr_tail(&self, n: usize) -> Vec<String> {
         let v = self
             .inner
@@ -557,8 +586,9 @@ impl Driver {
         self.inner.last_engine_line.lock().unwrap().clone()
     }
 
-    /// The engine's stderr lines so far (logs and diagnostics; they race with
-    /// chat() returning, so no test asserts on their exact arrival).
+    /// The engine's stderr lines kept in memory: the last 200 (every line was
+    /// forwarded to the server's stderr as it arrived; they race with chat()
+    /// returning, so no test asserts on their exact arrival).
     pub fn engine_stderr(&self) -> Vec<String> {
         self.inner
             .stderr
@@ -605,6 +635,11 @@ impl Driver {
     fn read_prompt_reply(&self) -> io::Result<(i64, usize)> {
         loop {
             let line = self.read_protocol_line()?;
+            // E5h: an ERR line ends the request where it lands. No slot
+            // exists yet in this phase, so there is nothing to free.
+            if line.starts_with("ERR") {
+                return Err(io::Error::other(line));
+            }
             if let Some(rest) = line.strip_prefix("PROMPT ERR ") {
                 return Err(io::Error::other(format!(
                     "the engine rejected the prompt body: {rest}"
@@ -646,6 +681,11 @@ impl Driver {
         let prefix = format!("PMATCH {handle} ");
         loop {
             let line = self.read_protocol_line()?;
+            // E5h: an ERR line ends the request where it lands (the caller
+            // frees the slot and returns the error with the line's text).
+            if line.starts_with("ERR") {
+                return Err(io::Error::other(line));
+            }
             if let Some(rest) = line.strip_prefix(prefix.as_str()) {
                 return Ok(rest.split_whitespace().next().unwrap_or("").to_string());
             }

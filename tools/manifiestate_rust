@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Start Qwen4-35B-A3B NVFP4 on Rustia (engine-server + basalt-e5, :8094), then follow the server log.
+#
+# Same structure as manifiestate_qwen4: setsid + nohup, stdin from /dev/null, output to its log,
+# PID recorded in $RUN; `chao` stops it (the listener on :8094 is engine-server, and basalt-e5
+# is its child, so stop_port's listener + descendants cover both processes). Refuses to start
+# if :8092, :8093 or :8094 is listening.
+#
+# The repo is found through the symlink this script may be reached by (readlink -f of $0), so
+# tools/manifiestate_rust works from ~/bin too. MODEL and KEYFILE are the lines of
+# ~/bin/manifiestate_qwen4 — the same model and the same key file.
+#
+# The stack: E5_MODE=serve engine-server (this repo) speaks the slot protocol to
+# scratch/e5/basalt-011-src/bin/basalt-e5 (--serve), the engine holds the model on GPU 0.
+# The tokenizer loads from scratch/e2/tok (DSH_TOKENIZER_DIR).
+# Ready = GET /v1/models answers with the key (through curl -H @-, never on the command line).
+# If the server exits during the load, the last 30 lines of the log are printed and the script
+# exits 1.
+set -u
+RUN=~/.local/state/llmstack
+STAMP=$(date +%Y%m%d_%H%M%S)
+MANIFEST=$HOME/bin/manifiestate_qwen4
+SELF=$(readlink -f "$0")
+REPO=$(dirname "$(dirname "$SELF")")
+MODEL=$(grep -m1 '^MODEL=' "$MANIFEST" | cut -d= -f2-)
+KEYFILE=$(grep -m1 '^KEYFILE=' "$MANIFEST" | cut -d= -f2-)
+PORT=8094
+MODEL_NAME=qwen4-35b-a3b-nvfp4
+if [[ -z $MODEL || -z $KEYFILE ]]; then
+  echo "$MANIFEST carries no MODEL= or KEYFILE= line" >&2
+  exit 1
+fi
+if [[ ! -x $REPO/target/release/engine-server ]]; then
+  echo "no $REPO/target/release/engine-server; build it first (cargo build --release -p engine-server)" >&2
+  exit 1
+fi
+if [[ ! -x $REPO/scratch/e5/basalt-011-src/bin/basalt-e5 ]]; then
+  echo "no $REPO/scratch/e5/basalt-011-src/bin/basalt-e5; build it first" >&2
+  exit 1
+fi
+mkdir -p "$RUN" ~/logs
+
+port_pid() { ss -Htlnp "sport = :$1" | grep -oP 'pid=\K[0-9]+' | head -1; }
+listening() { [[ -n $(port_pid "$1") ]]; }
+# The key goes to curl through a header file on stdin, never on argv or stdout.
+model_ready() {
+  printf 'Authorization: Bearer %s\n' "$(head -1 "$KEYFILE")" |
+    curl -sf -H @- http://127.0.0.1:$PORT/v1/models >/dev/null
+}
+
+for p in 8092 8093 8094; do
+  if listening "$p"; then
+    echo "port $p is already in use (pid $(port_pid "$p")); run chao first" >&2
+    exit 1
+  fi
+done
+
+# Wait for VRAM to be free (a stopping server releases it after closing its port).
+for ((i = 0; i < 240; i++)); do
+  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
+  (( used < 500 )) && break
+  sleep 1
+done
+if (( used >= 500 )); then
+  echo "VRAM still at ${used} MiB after 240s; run chao first" >&2
+  exit 1
+fi
+
+LOG=~/logs/qwen4_rust_$STAMP.log
+E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
+  setsid nohup "$REPO/target/release/engine-server" \
+  --listen 0.0.0.0:$PORT \
+  --api-key-file "$KEYFILE" \
+  --model-name "$MODEL_NAME" \
+  -- "$REPO/scratch/e5/basalt-011-src/bin/basalt-e5" \
+  --serve --model "$MODEL" \
+  --max-context 131072 --kv int8 --drafter dflash2 \
+  --max-running 1 --gpu 0 --grammar on --prompt-cache 0 \
+  > "$LOG" 2>&1 < /dev/null &
+echo "loading Qwen4 on Rustia (log: $LOG)..."
+
+for ((i = 0; i < 600; i++)); do
+  model_ready && break
+  if (( i > 5 )) && ! pgrep -f -- "engine-server.*--listen 0.0.0.0:$PORT" >/dev/null && ! listening $PORT; then
+    echo "engine-server (Qwen4 on Rustia) exited during load, see $LOG" >&2
+    tail -n 30 "$LOG" >&2
+    exit 1
+  fi
+  sleep 1
+done
+if ! model_ready; then
+  echo "engine-server (Qwen4 on Rustia) failed to come up in 600s, see $LOG" >&2
+  tail -n 30 "$LOG" >&2
+  exit 1
+fi
+port_pid $PORT > "$RUN/qwen4.pid"
+echo "Qwen4 ready on :$PORT (pid $(<"$RUN/qwen4.pid"))"
+echo "following server log (Ctrl+C or closing this terminal stops watching, not the server)"
+tail -f "$LOG"

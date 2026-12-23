@@ -317,6 +317,7 @@ name = "engine-server"
 version = "0.1.0"
 dependencies = [
  "dsh-llm",
+ "engine-prompt",
  "engine-tokenizer",
  "engine-wire",
  "hyper",

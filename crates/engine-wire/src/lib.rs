@@ -278,6 +278,219 @@ pub fn bgen_cmd(request: &Value, cfg: &WireConfig, handle: i64) -> Vec<u8> {
     format!("BGEN 0 {left}{keys} #{handle}").into_bytes()
 }
 
+/// E5h: validate a request before the builders run on it: the checks the
+/// request-time code makes as panics, with the same rules and the same texts
+/// as `Err` instead. The server calls it before queueing a request, so a bad
+/// field answers 400 instead of aborting the process. Render (the prompt body)
+/// is checked apart: see `engine_prompt::render`.
+pub fn validate(request: &Value, cfg: &WireConfig) -> Result<(), String> {
+    // The order bgen_cmd makes its checks: thinking_on first (its own fields),
+    // then checked_max_tokens, then the budget (only when thinking is on),
+    // then the grammar key (tool_choice, the schema, the tools).
+    if let Some(b) = request.get("reasoning_budget").filter(|v| !v.is_null()) {
+        if int_of(b).is_none() {
+            return Err(format!("reasoning_budget: expected a whole number, not {b}"));
+        }
+    }
+    let eff = request
+        .get("reasoning_effort")
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            request
+                .get("reasoning")
+                .and_then(|r| r.get("effort"))
+                .filter(|v| !v.is_null())
+        });
+    check_effort(eff)?;
+    if let Some(t) = request.get("chat_template_kwargs").and_then(|v| v.as_object()) {
+        check_effort(t.get("reasoning_effort"))?;
+    }
+    for key in ["max_completion_tokens", "max_tokens"] {
+        let v = match request.get(key) {
+            Some(v) if !v.is_null() => v,
+            _ => continue,
+        };
+        let n = match int_of(v) {
+            Some(n) => n,
+            None => return Err(format!("{key}: expected an integer, not {v}")),
+        };
+        if n < -1 {
+            return Err(format!("{key}: expected an integer >= -1, not {v}"));
+        }
+    }
+    if thinking_on(request, cfg) {
+        check_budget(request)?;
+    }
+    check_grammar(request, cfg)?;
+    Ok(())
+}
+
+/// `apply_effort` (serve/frontend.py:121-133) as a check: the same rules, the
+/// same text as its panic.
+fn check_effort(v: Option<&Value>) -> Result<(), String> {
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    if v.as_str() == Some("") {
+        return Ok(()); // frontend.py:123: None or "" names nothing
+    }
+    if v.is_boolean() {
+        // frontend.py:125-126: False turns thinking off; True is not a level.
+        if v.as_bool() == Some(false) {
+            return Ok(());
+        }
+        return Err(format!("unknown reasoning effort {v}"));
+    }
+    let key = if let Some(s) = v.as_str() {
+        s.trim().to_lowercase()
+    } else if let Some(i) = int_of(v) {
+        i.to_string()
+    } else {
+        return Err(format!("unknown reasoning effort {v}"));
+    };
+    if !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = key.parse::<i64>() {
+            if (1..=100).contains(&n) {
+                return Ok(());
+            }
+        }
+    }
+    match key.as_str() {
+        "none" | "off" | "disabled" | "false" | "no_think" | "minimal" | "low" | "medium"
+        | "high" | "xhigh" | "max" | "maximum" => Ok(()),
+        _ => Err(format!("unknown reasoning effort {v}")),
+    }
+}
+
+/// `budget_of` (service_core.py:448-469) as a check: the request's budget
+/// fields, the same whole-number rules and text as its panic. The server
+/// default is a number and needs no check.
+fn check_budget(request: &Value) -> Result<(), String> {
+    let mut value = None;
+    for key in [
+        "reasoning_budget_tokens",
+        "thinking_budget_tokens",
+        "reasoning_budget",
+    ] {
+        if let Some(v) = request.get(key).filter(|v| !v.is_null()) {
+            value = Some(v);
+            break;
+        }
+    }
+    if value.is_none() {
+        value = request
+            .get("thinking")
+            .and_then(|t| t.get("budget_tokens"))
+            .filter(|v| !v.is_null());
+    }
+    let Some(v) = value else {
+        return Ok(());
+    };
+    if v.is_boolean() {
+        return Err(format!("reasoning budget: expected a whole number, not {v}"));
+    }
+    if int_of(v).is_none() {
+        match v.as_f64() {
+            // service_core.py:465-466: a float is taken when it is whole.
+            Some(f) if f == f.trunc() => {}
+            _ => return Err(format!("reasoning budget: expected a whole number, not {v}")),
+        }
+    }
+    Ok(())
+}
+
+/// `tool_choice_of` (serve/tool_calls.py:161-185) as a check: the same rules,
+/// the same texts as its two panics; the choice kind on success.
+fn check_tool_choice(v: Option<&Value>) -> Result<&'static str, String> {
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok("auto");
+    };
+    if let Some(s) = v.as_str() {
+        match s {
+            "auto" => return Ok("auto"),
+            "none" => return Ok("none"),
+            "required" => return Ok("required"),
+            _ => {}
+        }
+    }
+    if let Some(obj) = v.as_object() {
+        let kind = obj.get("type").and_then(|t| t.as_str());
+        if kind == Some("auto") {
+            return Ok("auto");
+        }
+        if kind == Some("none") {
+            return Ok("none");
+        }
+        if matches!(kind, Some("any") | Some("required")) {
+            return Ok("required");
+        }
+        if matches!(kind, Some("function") | Some("tool") | Some("custom")) {
+            let name = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .or_else(|| obj.get("name").and_then(|n| n.as_str()))
+                .filter(|n| !n.is_empty());
+            if name.is_some() {
+                return Ok("named");
+            }
+            return Err("tool_choice: a named choice needs the tool's name".to_string());
+        }
+    }
+    Err("tool_choice: unsupported value".to_string())
+}
+
+/// `grammar_spec` (serve/api/grammar.py:54-79) as a check: the schema the
+/// json_schema answer needs, the tool_choice and the tool objects `as_function`
+/// reads — the same rules and texts as their panics.
+fn check_grammar(request: &Value, cfg: &WireConfig) -> Result<(), String> {
+    let response_format = request.get("response_format").filter(|v| v.is_object());
+    let mut answer = false;
+    let kind = response_format
+        .and_then(|rf| rf.get("type"))
+        .and_then(|t| t.as_str());
+    if kind == Some("json_schema") {
+        let spec = response_format
+            .and_then(|rf| rf.get("json_schema"))
+            .filter(|v| truthy(Some(v)) && v.is_object());
+        let fallback = Value::Object(serde_json::Map::new());
+        let spec = spec.unwrap_or(&fallback);
+        let strict = spec.get("strict") == Some(&Value::Bool(true));
+        if cfg.grammar || strict {
+            if spec.get("schema").is_none() {
+                return Err("response_format.json_schema: missing schema".to_string());
+            }
+            answer = true;
+        }
+    } else if kind == Some("json_object") && cfg.grammar {
+        answer = true;
+    }
+    let kind_tc = check_tool_choice(request.get("tool_choice"))?;
+    let tools: Option<&Vec<Value>> = match kind_tc {
+        "none" => None,
+        _ => request
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .filter(|a| !a.is_empty()),
+    };
+    let Some(tools) = tools else {
+        return Ok(());
+    };
+    // grammar.py:70-72: the tools are only read when the grammar keeps them.
+    let use_answer = answer && kind_tc == "auto";
+    if !use_answer && !cfg.grammar && !strict_tools(request.get("tools").unwrap_or(&Value::Null))
+    {
+        return Ok(());
+    }
+    // as_function reads every tool as an object (grammar.py:43).
+    for tool in tools {
+        if !tool.is_object() {
+            return Err(format!("tool: expected an object, not {tool}"));
+        }
+    }
+    Ok(())
+}
+
 /// `_checked_max_tokens` (serve/handler_body.py:26-38): the first key present
 /// with a truthy int value; int, not bool, >= -1. 0 when none.
 fn checked_max_tokens(request: &Value) -> i64 {
