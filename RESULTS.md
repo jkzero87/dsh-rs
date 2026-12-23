@@ -4021,3 +4021,38 @@ minimum room (SUMMARY_MIN_ROOM, 8,192 — summaries wrote a median of 6,228)
 fits the window, the summary continues the last routed request — the
 conversation's exact bytes, then the instruction, then the tail with the 16K
 cap — and the plan lands only if the summary fails. Checked on a real session with /compact: 186 tokens read, 48,554 reused, 6.9 s; the two summaries of the old build that day read 68,883 and 86,434 and took 24.1 and 33.1 s.
+
+## Basalt 0.11.0 and the published pack (2026-12-23)
+
+Three setups, one serve command each (the one of ~/bin/manifiestate_qwen4, port 8094), the same 10 picked requests (scratch/drafter/list.txt), each sent once warm then 3 times as it is (scratch/drafter/run3.sh, results in scratch/drafter/results3.jsonl, report by report3.py). The columns below are the median predicted_per_second of the 3 sends per label; tok/win is the median tokens per decode window. Raw output: scratch/gpu/basalt-011/stdout (run 718.5 s, exit 0, production restored).
+
+- old: engine ~/engines/basalt-0.9.0, pack Qwen4-35B-A3B-NVFP4-agentdraft.basalt
+- engine: engine ~/engines/basalt-0.11.0, the same pack (the agentdraft)
+- all: engine ~/engines/basalt-0.11.0, pack Qwen4-35B-A3B-NVFP4-v2-agentdraft.basalt (the published v2)
+
+Rules fixed before the run (report3.py header): ENGINE OK if the median ratio engine/old is 0.98 or more; PACK OK if all/engine is 0.97 or more — this pack is closer to the original model, so a tie is enough. Missing data prints NO DATA, never a verdict.
+
+```
+request            old    engine       all   old tok/win engine tok/win   all tok/win
+req-01.json      198.5     211.3     201.7           3.1           3.4           2.7
+req-02.json      144.8     161.3     171.5           1.9           2.2           2.0
+req-03.json      177.3     170.3     190.4           2.5           2.3           2.2
+req-04.json      167.4     160.7     192.1           2.3           2.1           2.3
+req-05.json      179.2     207.3     253.6           2.5           3.0           3.4
+req-06.json      163.6     191.4     191.5           2.4           2.9           2.4
+req-07.json      169.0     218.8     200.9           2.3           3.1           2.5
+req-08.json      179.7     190.9     180.6           2.6           2.7           2.1
+req-09.json      309.4     335.9     353.0           5.7           6.2           6.1
+req-10.json      206.6     203.9     223.6           3.8           3.1           3.3
+median ratio  engine/old: 1.075   all/engine: 1.057   all/old: 1.144
+median prompt_per_second of the warm sends:
+  old     4749.4
+  engine  4854.3
+  all     5176.8
+ENGINE: OK (1.075 >= 0.98)
+PACK: OK (1.057 >= 0.97)
+```
+
+Verdicts: both rules pass — the new engine is 7.5% faster per request than 0.9.0 on the median ratio (1.075 >= 0.98), and the published v2 pack keeps a further 5.7% over the same engine with the old pack (1.057 >= 0.97). Combined, all/old is 1.144.
+
+Note on sampling: the replies are sampled, so per-request wins are noisy. The combined result is firmer than each step alone: all beats old on 10 of 10 requests, while each step alone wins only 7 of 10 (engine beats old 7/10, all beats engine 7/10 — recount from results3.jsonl). The 10 of 10 of the combined setup is the robust number; the 7 of 10 of each step is what a single step shows under sampling noise.

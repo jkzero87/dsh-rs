@@ -102,6 +102,16 @@ def rel_site(root: Path, path: Path, line: int) -> str:
     return "%s:%d" % (path.relative_to(root), line)
 
 
+def basalt_version(root: Path) -> str:
+    """Version string from the tree's CMakeLists.txt `project(basalt VERSION x.y.z)`."""
+    try:
+        text = (root / "CMakeLists.txt").read_text(encoding="utf-8")
+    except OSError:
+        return "unknown version"
+    m = re.search(r"project\(\s*basalt\s+VERSION\s+([0-9][0-9.]*)", text)
+    return m.group(1) if m else "unknown version"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("basalt_src", type=Path, help="path of the Basalt source tree (read only)")
@@ -153,7 +163,7 @@ def main() -> None:
 
     w("# E5a: the seam between Basalt's scheduler and its model code")
     w("")
-    w("Built by `tools/e5_seam.py` from Basalt 0.9.0 (`%s`), read-only." % root)
+    w("Built by `tools/e5_seam.py` from Basalt %s (`%s`), read-only." % (basalt_version(root), root))
     w("")
 
     # ---- a. Methods -------------------------------------------------------

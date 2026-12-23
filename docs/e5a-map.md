@@ -352,3 +352,54 @@ compare against (== or rfind), with file:line.
 | VRAM | commands.cpp:270 |
 | WAKE | commands.cpp:298 |
 
+## Basalt 0.11.0
+
+Re-mapped 2026-12-23 from the v0.11.0 tag (shallow clone in scratch/e5/basalt-011-src,
+CMakeLists.txt:13 `project(basalt VERSION 0.11.0)`), with the same tool
+(`python3 tools/e5_seam.py scratch/e5/basalt-011-src` -> scratch/e5/seam-0110.md;
+the 0.9.0 map above is scratch/e5/seam-090.md). The tool no longer prints a hardcoded
+version: it reads it from the tree's CMakeLists.txt, so one tool works on both trees.
+
+Counts (0.9.0 -> 0.11.0):
+
+| | 0.9.0 | 0.11.0 |
+|---|---|---|
+| ModelSession virtual methods in adapter.hpp | 101 | 118 |
+| Used seam (call site in serve + override) | 87 | 93 |
+| ModelSession methods never called from serve | 2 | 3 |
+| Scheduler files (src/program/serve) | 10787 lines, 136 includes | 11852 lines, 143 includes |
+
+New ModelSession methods (17; one line each from the header comment in adapter.hpp):
+
+- prompt_checkpoint_rows: spacing of the checkpoints inside a long prompt part; the read is cut at multiples of it.
+- max_lookup_window: rows the session can verify from an exact history match (prompt lookup); neural draft storage still uses max_window().
+- solo_series_rows: rows a lone slot may borrow from otherwise idle capacity for a complete series proposal (0 keeps the usual lookup limit).
+- draft_on_admission: whether a solo slot may take drafts from the request that drew its first token in this session.
+- skip_draft_for_series: whether a fully verified greedy series of this width can save the next neural draft pass.
+- checkpoint_lag_rows: most rows a prompt read may run past a checkpoint position before the checkpoint is saved there (0: no lag).
+- document_checkpoints: whether a solo prompt may stop after a repeated document to save an ordinary checkpoint.
+- prompt_fold_rows: with prompt folding on, rows of one slot's forced prompt window inside a batch window (0: max_window()).
+- prompt_fold_with_company: with prompt folding on, whether a prompt folds only beside company (another request waiting or another slot still reading).
+- prompt_fold_read_limit: with prompt folding on, the most rows before a prompt's last token that fold (default: no limit).
+- prompt_fold_headless: with prompt folding on, whether a slot's forced prompt rows ask for no head (their picks are never used).
+- first_window_rows: rows the first decode window of a request may hold when it reads a prompt's tail past a turn checkpoint.
+- owns_side_table: no comment of its own; it is the default inside lookup_fill_cap (a model that owns a per-token side table).
+- lookup_fill_cap: the proposals a window's prompt lookup may carry to replace a drafter's launch (side-table models: the window's own room; others: LONG_ORDER).
+- kv_fits_after: whether this session could back `positions` from its shared KV pool once another session `freed` gave its backing back (1 yes, 0 no, -1 unknown/not pool-limited).
+- encode_video: for a model that reads video through its own processor: the video file sampled at `fps`, at most `max_frames`, encoded a two-frame group at a time via `group(rows, n)`.
+- reads_video: no comment of its own; it names the models encode_video is for (video through the model's own processor).
+
+Removed: none.
+
+Changed signature (2):
+
+- full_draft_windows() -> full_draft_windows(int slots): a model whose batch rounds of `slots` running slots always draft and give every slot its whole draft window within round_rows().
+- prefill_embeddings(rows, n_rows, pos, grid) -> prefill_embeddings(rows, n_rows, pos, grid, const PrefillCallbacks& = {}): the new trailing callbacks parameter (default {}), feeding embedding rows at positions pos.. instead of token embeddings.
+
+The engine-side contracts (from the code):
+
+- run_session (src/program/serve/session_engine.hpp): unchanged — same signature in both trees, `int run_session(CommonOptions&, basalt::core::ModelFile&, const basalt::model::ModelAdapter&, basalt::model::Started&)`.
+- PrefillRequest (adapter.hpp): its progress, live and stop callback fields moved to a new base struct PrefillCallbacks, and PrefillRequest now derives from it (`struct PrefillRequest : PrefillCallbacks`); the remaining fields are the same, none added or removed.
+- DecodeRequest: unchanged (same 11 fields, same order, in both trees).
+- Started: unchanged (same 2 fields: `model`, `sessions`).
+
