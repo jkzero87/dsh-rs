@@ -1483,7 +1483,6 @@ impl Render for ChatView {
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .mx_1()
                     .font_family(theme::MONO)
                     .text_size(px(11.))
                     .text_color(tokens.colors.muted_foreground)
@@ -1498,21 +1497,28 @@ impl Render for ChatView {
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .mx_1()
+                .mr(px(12.))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.));
+                .gap(px(8.));
             for (index, card) in gpu_cards.iter().enumerate() {
-                // Two or more cards name each bar ("GPU 1", "GPU 2").
-                if gpu_cards.len() >= 2 {
-                    group = group.child(
-                        div()
-                            .font_family(theme::MONO)
-                            .text_size(px(11.))
-                            .text_color(tokens.colors.muted_foreground)
-                            .child(format!("GPU {}", index + 1)),
-                    );
-                }
+                // Every bar gets a label: "GPU" alone, "GPU 1", "GPU 2" ...
+                // with two or more cards. The second label and later sit
+                // 16 px away from the card before it.
+                let label = if gpu_cards.len() >= 2 {
+                    format!("GPU {}", index + 1)
+                } else {
+                    "GPU".to_string()
+                };
+                group = group.child(
+                    div()
+                        .when(index > 0, |this| this.ml(px(16.)))
+                        .font_family(theme::MONO)
+                        .text_size(px(11.))
+                        .text_color(tokens.colors.muted_foreground)
+                        .child(label),
+                );
                 let fill_width = if card.total_mb > 0 {
                     card.used_mb as f32 / card.total_mb as f32 * 54.
                 } else {
@@ -1529,6 +1535,7 @@ impl Render for ChatView {
                 group = group
                     .child(
                         div()
+                            .flex_shrink_0()
                             .w(px(54.))
                             .h(px(6.))
                             .rounded(px(3.))
@@ -1543,10 +1550,15 @@ impl Render for ChatView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
                             .font_family(theme::MONO)
                             .text_size(px(11.))
                             .text_color(tokens.colors.muted_foreground)
-                            .child(format!("{:.1}/{:.0} GB · ", used_gb, total_gb))
+                            .child(format!("{:.1}/{:.0} GB", used_gb, total_gb))
                             .child(div().text_color(temp_color).child(format!("{}°", card.temp_c))),
                     );
             }
@@ -1576,9 +1588,24 @@ impl Render for ChatView {
                             .text_size(px(16.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::nn_new_session_text())
+                            .ml(px(8.))
                             .child(session_label),
                     )
-                    .when_some(git_element, |this, element| this.child(element))
+                    // A 1 px hairline separates the name from the git text,
+                    // with 12 px of space on each side; only when git text
+                    // exists.
+                    .when_some(git_element, |this, element| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(1.))
+                                .h(px(14.))
+                                .bg(rgb(0x1F4A54))
+                                .ml(px(12.))
+                                .mr(px(12.)),
+                        )
+                        .child(element)
+                    })
                     .child(div().flex_1())
                     .when(working_count > 0, |this| this.child(working_badge))
                     .when(needs_you_count > 0, |this| this.child(needs_you_badge))
