@@ -141,6 +141,22 @@ pub fn nn_title_bar() -> Hsla {
     nn_hex(0x040E14, 0xB3)
 }
 
+/// The title bar's three coloured sections (Juan 2026-12-23): the left
+/// section (name and git text) is `#0B2A33`, the middle section (the task
+/// line) is `#1C1A3A` and the right section (the graphics cards) is
+/// `#331428`.
+pub fn nn_title_left() -> Hsla {
+    Hsla::from(rgb(0x0B2A33))
+}
+
+pub fn nn_title_middle() -> Hsla {
+    Hsla::from(rgb(0x1C1A3A))
+}
+
+pub fn nn_title_right() -> Hsla {
+    Hsla::from(rgb(0x331428))
+}
+
 /// The title bar's status badges (Juan 2026-12-23): "n WORKING" is a
 /// `#0E3A42` fill with `#3FA3AD` text; "n NEEDS YOU" is a `#3A1A2B` fill
 /// with a 1 px `#8A3D62` border and `#F0B8CE` text.

@@ -1439,7 +1439,7 @@ impl Render for ChatView {
             .count();
         let working_badge = div()
             .id("title-working-badge")
-            .mx_1()
+            .mx(px(8.))
             .cursor_pointer()
             .bg(theme::nn_badge_working_bg())
             .text_color(theme::nn_badge_working_text())
@@ -1472,7 +1472,7 @@ impl Render for ChatView {
             });
         let needs_you_badge = div()
             .id("title-needs-you-badge")
-            .mx_1()
+            .mx(px(8.))
             .cursor_pointer()
             .bg(theme::nn_badge_needs_you_bg())
             .border_1()
@@ -1529,8 +1529,6 @@ impl Render for ChatView {
             let mut group = div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .mx_1()
-                .mr(px(12.))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1692,6 +1690,51 @@ impl Render for ChatView {
             }
             row.child(time)
         });
+        let has_title_section = title_section.is_some();
+        // Left section: the session name and the vertical line when the
+        // sidebar is hidden, and the git text — only as wide as its content,
+        // and not drawn when it has nothing to show. The 14 px padding
+        // replaces the old margins of the name and the git text.
+        let left_section = (!self.sidebar || git_element.is_some()).then(|| {
+            let mut left = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .px(px(14.))
+                .h(TITLE_BAR_HEIGHT)
+                .bg(theme::nn_title_left());
+            if !self.sidebar {
+                left = left.child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::nn_new_session_text())
+                        .ml(px(8.))
+                        .child(session_label),
+                );
+            }
+            if let Some(element) = git_element {
+                if !self.sidebar {
+                    // The 1 px hairline between the name and the git text,
+                    // with 12 px of space on each side.
+                    left = left.child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(1.))
+                            .h(px(14.))
+                            .bg(rgb(0x1F4A54))
+                            .ml(px(12.))
+                            .mr(px(12.)),
+                    );
+                }
+                left = left.child(element);
+            }
+            left
+        });
         let title_bar = div()
             .flex_shrink_0()
             .on_prepaint({
@@ -1707,52 +1750,37 @@ impl Render for ChatView {
                     // bottom hairline is `--nn-line` via the theme token.
                     .bg(theme::nn_title_bar())
                     .child(sidebar_toggle)
-                    // With the sidebar open, the name and the WORKING badge
-                    // repeat what the sidebar already shows: the name, the
-                    // vertical line and the badge drop out, and the git text
-                    // sits right after the toggle with 8 px of space.
-                    .when(!self.sidebar, |this| {
+                    // Left, middle and right sections: coloured, borderless
+                    // and gapless, each as high as the bar. The left section
+                    // is only as wide as its content; the middle takes all
+                    // the free width (flex_1 with min_w_0) and centres the
+                    // task line; the right section is only as wide as the
+                    // graphics cards. The badges keep the plain bar
+                    // background between the middle and the right section.
+                    .when_some(left_section, |this, element| this.child(element))
+                    .when_some(title_section, |this, element| {
                         this.child(
-                            div()
-                                .min_w_0()
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_size(px(18.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::nn_new_session_text())
-                                .ml(px(8.))
-                                .child(session_label),
+                            element
+                                .flex_1()
+                                .justify_center()
+                                .px(px(14.))
+                                .h(TITLE_BAR_HEIGHT)
+                                .bg(theme::nn_title_middle()),
                         )
                     })
-                    // A 1 px hairline separates the name from the git text,
-                    // with 12 px of space on each side; only when git text
-                    // exists. With the sidebar open there is no name, so the
-                    // hairline drops and the git text keeps 8 px of space.
-                    .when_some(git_element, |this, element| {
-                        if self.sidebar {
-                            this.child(element.ml(px(8.)))
-                        } else {
-                            this.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .w(px(1.))
-                                    .h(px(14.))
-                                    .bg(rgb(0x1F4A54))
-                                    .ml(px(12.))
-                                    .mr(px(12.)),
-                            )
-                            .child(element)
-                        }
-                    })
-                    .child(div().flex_1())
-                    .when_some(title_section, |this, element| this.child(element))
-                    .child(div().flex_1())
+                    .when(!has_title_section, |this| this.child(div().flex_1()))
                     .when(!self.sidebar && working_count > 0, |this| {
                         this.child(working_badge)
                     })
                     .when(needs_you_count > 0, |this| this.child(needs_you_badge))
-                    .when_some(gpu_group, |this, element| this.child(element)),
+                    .when_some(gpu_group, |this, element| {
+                        this.child(
+                            element
+                                .px(px(14.))
+                                .h(TITLE_BAR_HEIGHT)
+                                .bg(theme::nn_title_right()),
+                        )
+                    }),
             );
 
         // The notice and the error banner follow the session on screen
