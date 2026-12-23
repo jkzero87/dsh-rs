@@ -118,6 +118,7 @@ Base: Basalt at 4 bits with an agent-tuned draft model (RESULTS.md, 2026-12-23).
 - [x] E4 HTTP server in front of Basalt's engine process (STOP/BSTOP cancel per the E5 recording; B5 checked on the GPU 2026-12-21, scratch/gpu/b5-stop-out; see RESULTS.md)
 - [ ] E5 engine core (GPU recordings and CPU checks ready: docs/e5-recordings.md)
   - [x] E5a map of the scheduler/model seam: docs/e5a-map.md
+  - [ ] E5b bridge: Rust drives Basalt's loaded model (native/e5, crates/engine-core); both sides written, linking and GPU check pending
 
 ## Risks to watch
 

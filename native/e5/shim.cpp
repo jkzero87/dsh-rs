@@ -1,0 +1,168 @@
+// native/e5/shim.cpp - Basalt's run_session over the bridge: it fills one E5Api from the started model and its
+// sessions and hands it to Rust's e5_main. Every call checks the slot, maps onto one ModelSession call (the order
+// and the fields follow adapter_prompt in src/program/generate/adapter.cpp) and catches every C++ exception, so
+// nothing unwinds into Rust.
+#include "e5_api.h"
+
+#include "basalt/model/adapter.hpp"
+
+#include <cstdio>
+#include <exception>
+#include <string>
+#include <utility>
+
+namespace {
+
+/// What the api's ctx points at: the started model with its sessions, and the text of the last error.
+struct ShimCtx {
+    basalt::model::Started* started = nullptr;
+    std::string error;
+};
+
+/// The session of `slot`, or null with the error text set when the slot is out of range.
+basalt::model::ModelSession* session_at(ShimCtx& ctx, int32_t slot) {
+    const size_t n = ctx.started->sessions.size();
+    if (slot < 0 || static_cast<size_t>(slot) >= n) {
+        ctx.error = "slot " + std::to_string(slot) + " is out of range (" + std::to_string(n) + " sessions)";
+        return nullptr;
+    }
+    return ctx.started->sessions[static_cast<size_t>(slot)].get();
+}
+
+/// Runs `body` on the slot's session: the slot check, the call and every exception end in 0 or 1 with the text in
+/// ctx.error. A Refused or Error result is an error like any other; its message is the text.
+template <typename Body>
+int32_t on_session(ShimCtx& ctx, int32_t slot, Body body) {
+    ctx.error.clear();
+    try {
+        if (basalt::model::ModelSession* s = session_at(ctx, slot)) {
+            const basalt::model::Result r = body(*s);
+            if (!r.ok()) {
+                ctx.error = r.message.empty() ? "the session refused the call" : r.message;
+                return 1;
+            }
+            return 0;
+        }
+    } catch (const std::exception& e) {
+        ctx.error = e.what();
+    } catch (...) {
+        ctx.error = "an unknown C++ exception";
+    }
+    return 1;
+}
+
+int32_t shim_max_window(void* vctx, int32_t slot) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    try {
+        if (basalt::model::ModelSession* s = session_at(ctx, slot)) return s->max_window();
+    } catch (const std::exception& e) {
+        ctx.error = e.what();
+    } catch (...) {
+        ctx.error = "an unknown C++ exception";
+    }
+    return -1;  // a negative answer is the error; its text is in last_error
+}
+
+int32_t shim_prepare(void* vctx, int32_t slot) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    return on_session(ctx, slot, [](basalt::model::ModelSession& s) { return s.prepare(); });
+}
+
+int32_t shim_kv_back(void* vctx, int32_t slot, int64_t positions) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    return on_session(ctx, slot, [positions](basalt::model::ModelSession& s) { return s.kv_back(positions); });
+}
+
+int32_t shim_prefill(void* vctx, int32_t slot, const int32_t* tokens, int32_t n, int64_t pos, int64_t rows_after,
+                     int32_t total) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    if (n < 0 || (n > 0 && tokens == nullptr)) {
+        ctx.error.clear();
+        ctx.error = "prefill: null tokens";
+        return 1;
+    }
+    return on_session(ctx, slot, [tokens, n, pos, rows_after, total](basalt::model::ModelSession& s) {
+        basalt::model::PrefillRequest pr;
+        pr.tokens = tokens;
+        pr.n_tokens = n;
+        pr.pos = pos;
+        pr.rows_after = rows_after;
+        pr.total_tokens = total;
+        pr.more = false;  // one read at a time: the workspaces do not stay for another part
+        return s.prefill_chunk(pr);
+    });
+}
+
+int32_t shim_end_prompt(void* vctx, int32_t slot) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    try {
+        if (basalt::model::ModelSession* s = session_at(ctx, slot)) s->end_prompt();
+    } catch (const std::exception& e) {
+        ctx.error = e.what();
+    } catch (...) {
+        ctx.error = "an unknown C++ exception";
+    }
+    return ctx.error.empty() ? 0 : 1;
+}
+
+int32_t shim_decode(void* vctx, int32_t slot, const int32_t* tokens, int32_t n, int64_t pos, int32_t* row_tokens,
+                    float* logits) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    if (n < 0 || (n > 0 && (tokens == nullptr || row_tokens == nullptr))) {
+        ctx.error.clear();
+        ctx.error = "decode: null tokens or row_tokens";
+        return 1;
+    }
+    return on_session(ctx, slot, [tokens, n, pos, row_tokens, logits](basalt::model::ModelSession& s) {
+        basalt::model::DecodeRequest dr;
+        dr.tokens = tokens;
+        dr.n_tokens = n;
+        dr.pos = pos;
+        dr.row_tokens = row_tokens;
+        dr.logits = logits;     // null: the caller asks for no logits
+        dr.sampling = nullptr;  // greedy: no sampling
+        return s.decode_window(dr);
+    });
+}
+
+const char* shim_last_error(void* vctx) {
+    if (vctx == nullptr) return nullptr;
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    return ctx.error.empty() ? nullptr : ctx.error.c_str();
+}
+
+}  // namespace
+
+namespace basalt::program::serve {
+
+// The exact signature of session_engine.hpp. CommonOptions (basalt::program) and ModelFile (basalt::core) are
+// forward-declared by adapter.hpp and taken by reference only, so the shim needs no heavier header.
+int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
+                basalt::model::Started& started) {
+    (void) o;
+    (void) file;
+    (void) adapter;
+    // e5_main runs to the end before run_session returns, so a local ctx outlives every call the api makes.
+    ShimCtx ctx;
+    if (started.model == nullptr) {
+        std::fprintf(stderr, "e5: run_session got no loaded model\n");
+        return 1;
+    }
+    ctx.started = &started;
+    E5Api api = {};
+    api.ctx = &ctx;
+    api.n_sessions = static_cast<int32_t>(started.sessions.size());
+    api.n_vocab = static_cast<int32_t>(started.model->desc().n_vocab);
+    api.max_window = &shim_max_window;
+    api.prepare = &shim_prepare;
+    api.kv_back = &shim_kv_back;
+    api.prefill = &shim_prefill;
+    api.end_prompt = &shim_end_prompt;
+    api.decode = &shim_decode;
+    api.last_error = &shim_last_error;
+    return e5_main(&api);
+}
+
+}  // namespace basalt::program::serve

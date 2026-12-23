@@ -1,0 +1,11 @@
+//! Piece E5b, the bridge: Basalt loads the model and calls its run_session, which fills one E5Api from the
+//! started sessions and hands it to this crate's `e5_main` (native/e5/shim.cpp, native/e5/e5_api.h). This crate
+//! is the safe Rust side of that seam: the C struct as `repr(C)`, an `Engine` wrapper whose methods return
+//! `Result<_, String>`, the `generate` driver over it, and the C entry point that compares a run against the
+//! recorded requests. Linking the two sides is the next task; nothing here touches the GPU.
+
+mod api;
+mod entry;
+
+pub use api::{generate, Engine, E5Api, Generated};
+pub use entry::e5_main;

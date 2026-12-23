@@ -1,0 +1,11 @@
+[package]
+name = "engine-core"
+version = "0.1.0"
+edition = "2021"
+description = "Piece E5b: the bridge between Basalt's loaded model and Rust's generation driver."
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+serde_json = "1.0.157"
