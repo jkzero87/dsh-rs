@@ -104,7 +104,7 @@ All done, each with its commit:
 5. [x] Images: pasted images done (Ctrl+V); other attachments not done
 6. [x] Questions with options
 7. [x] Go back to an earlier message
-8. [x] repeated-call reminder, [x] root terminal, [ ] verified sources
+8. [x] repeated-call reminder, [x] root terminal, [ ] verified sources (on hold: 39 of 41 cited links had been seen, 2026-12-23)
 9. E5 engine core
 
 Second GPU (when it is mounted): measure one card against two, then choose the mode.
@@ -117,6 +117,7 @@ Base: Basalt at 4 bits, plus 16-token copy windows after qwen4_fast. See local-l
 - [x] E3c: stream tool arguments while they are written (tool_start / tool_args), identical to Basalt
 - [x] E4 HTTP server in front of Basalt's engine process (STOP/BSTOP cancel per the E5 recording; B5 checked on the GPU 2026-12-21, scratch/gpu/b5-stop-out; see RESULTS.md)
 - [ ] E5 engine core (GPU recordings and CPU checks ready: docs/e5-recordings.md)
+  - [x] E5a map of the scheduler/model seam: docs/e5a-map.md
 
 ## Risks to watch
 
