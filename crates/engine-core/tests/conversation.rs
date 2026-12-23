@@ -1,7 +1,7 @@
 //! The four checks of the conversation memory, all against one fake E5Api written in Rust, the same fake the
 //! bridge tests use plus the three state calls: the resume function's four cases, the calls of a run with one
-//! stop followed by the same input again, the limit of three snapshots keeping the first, and an engine error
-//! emptying the conversation.
+//! stop, the same input again, a snapshot here and two runs over live plus two tokens, the limit of three
+//! snapshots keeping the first, and an engine error emptying the conversation.
 
 use engine_core::{resume_at, Conversation, Engine, Snapshot};
 use std::ffi::{c_char, c_void, CString};
@@ -295,7 +295,7 @@ fn the_resume_function_picks_where_a_new_input_resumes() {
 
 #[test]
 fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
-    let mut fake = fake_with(vec![100, 101, 102, 103], false);
+    let mut fake = fake_with(vec![100, 101, 102, 103, 104, 105, 106, 107], false);
     let (api, ptr) = fake_api(&mut fake);
     let engine = Engine::new(api);
     let input: Vec<i32> = (1..=8).collect();
@@ -314,6 +314,24 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
     assert_eq!(b.resumed_at, 4);
     assert_eq!(b.tokens, vec![102, 103]);
 
+    // The snapshot here: live is [1..8, 102], so it sits at 9 next to the one at 4.
+    let here = conv.snapshot_here(&engine).expect("the fake engine serves");
+    assert_eq!(here, 9);
+    assert_eq!(positions(conv.snapshots()), vec![4, 9]);
+
+    // C: live plus two tokens: the resume point is live.len() (9), where the engine already holds the state,
+    // so no state_restore comes even though a snapshot sits at 9.
+    let mut input2 = conv.live().to_vec();
+    input2.extend_from_slice(&[201, 202]);
+    let c = conv.run(&engine, &input2, &[], 2).expect("the fake engine serves");
+    assert_eq!(c.resumed_at, 9);
+    assert_eq!(c.tokens, vec![104, 105]);
+
+    // D: the same input again: live is longer now, so it resumes at the snapshot at 9 and restores it once.
+    let d = conv.run(&engine, &input2, &[], 2).expect("the fake engine serves");
+    assert_eq!(d.resumed_at, 9);
+    assert_eq!(d.tokens, vec![106, 107]);
+
     // SAFETY: ptr is the pointer to the Fake this test owns and keeps alive.
     let calls = unsafe { &(*ptr).calls };
     // A: max_window, kv_back of 8 + 21, no state to restore at 0, trim_kv of 8 + 4096, kv_trim of 29,
@@ -322,6 +340,10 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
     // pos + 1 and followed by kept. No kv_trim(0): the conversation stays on the card.
     // B: max_window, kv_back of 29, the restore of the state at 4, trim_kv, kv_trim, kv_room_take; live cuts to
     // 4 and the snapshot stays; the one part [4, 7); end_prompt; the two windows again.
+    // The snapshot here: the state bytes and the save at 9.
+    // C: max_window, kv_back of 11 + 21, no restore at live.len() (9), trim_kv of 11 + 4096, kv_trim,
+    // kv_room_take; the one part [9, 10); end_prompt; the two windows.
+    // D: the same again with the restore of the state at 9, once; the one part [9, 10); the two windows.
     assert_eq!(
         calls,
         &vec![
@@ -375,6 +397,49 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
             Call::Kept { slot: 0, rows: 1 },
             Call::KvBack { slot: 0, positions: 9 },
             Call::Decode { slot: 0, tokens: vec![102], pos: 8, logits: false },
+            Call::Kept { slot: 0, rows: 1 },
+            Call::StateBytes { slot: 0 },
+            Call::StateSave { slot: 0, pos: 9, cap: STATE_BYTES as i64 },
+            Call::MaxWindow { slot: 0 },
+            Call::KvBack { slot: 0, positions: 32 },
+            Call::TrimKv { slot: 0, keep: 4107 },
+            Call::KvTrim { slot: 0, positions: 32 },
+            Call::KvRoomTake { slot: 0 },
+            Call::Prefill {
+                slot: 0,
+                tokens: vec![201],
+                pos: 9,
+                rows_after: 0,
+                total: 1,
+                more: false
+            },
+            Call::EndPrompt { slot: 0 },
+            Call::KvBack { slot: 0, positions: 11 },
+            Call::Decode { slot: 0, tokens: vec![202], pos: 10, logits: true },
+            Call::Kept { slot: 0, rows: 1 },
+            Call::KvBack { slot: 0, positions: 12 },
+            Call::Decode { slot: 0, tokens: vec![104], pos: 11, logits: false },
+            Call::Kept { slot: 0, rows: 1 },
+            Call::MaxWindow { slot: 0 },
+            Call::KvBack { slot: 0, positions: 32 },
+            Call::StateRestore { slot: 0, pos: 9, len: STATE_BYTES as i64 },
+            Call::TrimKv { slot: 0, keep: 4107 },
+            Call::KvTrim { slot: 0, positions: 32 },
+            Call::KvRoomTake { slot: 0 },
+            Call::Prefill {
+                slot: 0,
+                tokens: vec![201],
+                pos: 9,
+                rows_after: 0,
+                total: 1,
+                more: false
+            },
+            Call::EndPrompt { slot: 0 },
+            Call::KvBack { slot: 0, positions: 11 },
+            Call::Decode { slot: 0, tokens: vec![202], pos: 10, logits: true },
+            Call::Kept { slot: 0, rows: 1 },
+            Call::KvBack { slot: 0, positions: 12 },
+            Call::Decode { slot: 0, tokens: vec![106], pos: 11, logits: false },
             Call::Kept { slot: 0, rows: 1 },
         ]
     );

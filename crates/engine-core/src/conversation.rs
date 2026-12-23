@@ -136,16 +136,20 @@ impl Conversation {
         let n = input.len();
         let slot = self.slot;
 
-        // 1. The resume point: the room first, then the recurrent state when the point is a snapshot.
+        // 1. The resume point: the room first, then the recurrent state when the point is below live and a snapshot
+        // holds it.
         let resume = resume_at(&self.live, &self.snapshots, input);
         let w = engine.max_window(slot)?;
         engine.kv_back(slot, n as i64 + w as i64)?;
-        if let Some(snapshot) = self
-            .snapshots
-            .iter()
-            .find(|s| s.pos >= 0 && s.pos as usize == resume)
-        {
-            engine.state_restore(slot, snapshot.pos, &snapshot.bytes)?;
+        // At live.len() the engine already holds the state, so only a point below it restores (before the cut).
+        if resume < self.live.len() {
+            if let Some(snapshot) = self
+                .snapshots
+                .iter()
+                .find(|s| s.pos >= 0 && s.pos as usize == resume)
+            {
+                engine.state_restore(slot, snapshot.pos, &snapshot.bytes)?;
+            }
         }
         engine.trim_kv(slot, n as i64 + 4096)?;
         engine.kv_trim(slot, n as i64 + w as i64)?;
@@ -270,18 +274,35 @@ impl Conversation {
             return Err("state_bytes: a negative size".to_string());
         }
         let mut buf = vec![0u8; bytes as usize];
-        engine.state_save(self.slot, pos, &mut buf)?;
-        // Keep at most 3: the first one always stays, the oldest of the others leaves.
-        if self.snapshots.len() >= MAX_SNAPSHOTS {
-            self.snapshots.remove(1);
+        let written = engine.state_save(self.slot, pos, &mut buf)?;
+        // The save writes only part of the buffer: cut it to what came back, when that is a sane size.
+        if written < 0 || written as usize > buf.len() {
+            return Err(format!(
+                "state_save: wrote {} bytes into a buffer of {}",
+                written,
+                buf.len()
+            ));
         }
+        buf.truncate(written as usize);
         let snapshot = Snapshot { pos, bytes: buf };
         match self
             .snapshots
             .binary_search_by_key(&snapshot.pos, |s| s.pos)
         {
+            // The same position again: replace it in place, nothing leaves.
             Ok(at) => self.snapshots[at] = snapshot,
-            Err(at) => self.snapshots.insert(at, snapshot),
+            // A new position at the limit of 3: the oldest of the others leaves, the first one always stays.
+            Err(at) => {
+                let mut at = at;
+                if self.snapshots.len() >= MAX_SNAPSHOTS {
+                    self.snapshots.remove(1);
+                    at = self
+                        .snapshots
+                        .binary_search_by_key(&snapshot.pos, |s| s.pos)
+                        .unwrap_or_else(|at| at);
+                }
+                self.snapshots.insert(at, snapshot);
+            }
         }
         Ok(())
     }
