@@ -477,6 +477,29 @@ impl ChatView {
                 step_line,
             )
         };
+        // ASK task (Juan 2026-12-23): the session on screen waits for an
+        // answer when the last assistant text after the last user message
+        // ends with an ASK block and no turn runs.
+        let ask_waiting = self.active_chat().is_some_and(|chat| {
+            if chat.running {
+                return false;
+            }
+            let items = &chat.state.items;
+            let Some(last_user) = items
+                .iter()
+                .rposition(|item| item.kind == ItemKind::User)
+            else {
+                return false;
+            };
+            let Some(last_assistant) = items[last_user + 1..]
+                .iter()
+                .rev()
+                .find(|item| item.kind == ItemKind::AssistantText)
+            else {
+                return false;
+            };
+            ask::split_ask(&last_assistant.text).is_some()
+        });
         let counter = match todo_count {
             Some(count) => Some(count),
             None => step_line.map(|(n, m, line)| state::StepCount {
@@ -529,7 +552,7 @@ impl ChatView {
                     }
                     _ => None,
                 };
-                let end_sign = if running || waiting || compacting {
+                let end_sign = if running || waiting || compacting || ask_waiting {
                     None
                 } else {
                     end
@@ -537,7 +560,7 @@ impl ChatView {
                 (worked, Some(clock_label(row.updated, tz_offset, today)), end_sign)
             })
             .unwrap_or((None, None, None));
-        let (time_value, time_detail) = if waiting {
+        let (time_value, time_detail) = if waiting || ask_waiting {
             ("WAITING FOR YOU".to_string(), String::new())
         } else if compacting {
             ("COMPACTING".to_string(), String::new())
@@ -557,7 +580,7 @@ impl ChatView {
                 },
             )
         };
-        let time_color = if waiting || compacting {
+        let time_color = if waiting || compacting || ask_waiting {
             theme::nn_amber()
         } else {
             theme::nn_ink()

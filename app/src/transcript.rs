@@ -272,34 +272,98 @@ impl ChatView {
                     div().child(row)
                 }
             }
-            ItemKind::AssistantText => div()
-                .w_full()
-                .px_4()
-                .child(
-                    chat.text_states
-                        .get(&index)
-                        // Design task step 1: the MONO/13 px code style and a
-                        // 1.55 line height for the assistant prose. gpui's
-                        // line height is a rem/px length, not a pure font
-                        // multiplier, so 1.55 is expressed in rems.
-                        .map(|ts| {
-                            TextView::new(ts)
-                                .selectable(true)
-                                .stream_fade(true)
-                                .style(text_view_style())
-                                // Design task step 3: bullet/number markers get
-                                // the dim ink through the kit's list_style (a
-                                // kit refinement, not a patch), so lists read
-                                // as one calm surface.
-                                .list_style(
-                                    StyleRefinement::default()
-                                        .text_color(theme::nn_dim_ink()),
-                                )
-                                .line_height(rems(1.55))
-                                .into_any_element()
-                        })
-                        .unwrap_or_else(|| div().into_any_element()),
-                ),
+            ItemKind::AssistantText => {
+                let text_view: AnyElement = chat
+                    .text_states
+                    .get(&index)
+                    // Design task step 1: the MONO/13 px code style and a
+                    // 1.55 line height for the assistant prose. gpui's
+                    // line height is a rem/px length, not a pure font
+                    // multiplier, so 1.55 is expressed in rems.
+                    .map(|ts| {
+                        TextView::new(ts)
+                            .selectable(true)
+                            .stream_fade(true)
+                            .style(text_view_style())
+                            // Design task step 3: bullet/number markers get
+                            // the dim ink through the kit's list_style (a
+                            // kit refinement, not a patch), so lists read
+                            // as one calm surface.
+                            .list_style(
+                                StyleRefinement::default()
+                                    .text_color(theme::nn_dim_ink()),
+                            )
+                            .line_height(rems(1.55))
+                            .into_any_element()
+                    })
+                    .unwrap_or_else(|| div().into_any_element());
+                let mut col = div().w_full().px_4().child(text_view);
+                // ASK task (Juan 2026-12-23): an end-of-reply ASK block is
+                // drawn under the text as the question and its answer
+                // buttons — while the turn is not running. The buttons live
+                // only while no user message follows this item; after an
+                // answer, the question stays and the buttons go.
+                if let Some((_, question, options)) = ask::split_ask(&item.text) {
+                    if !chat.state.turn_running() {
+                        col = col.child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(16.))
+                                .text_color(theme::nn_ink())
+                                .child(question),
+                        );
+                        let answered = chat.state.items[index + 1..]
+                            .iter()
+                            .any(|item| item.kind == ItemKind::User);
+                        if !answered {
+                            col = col.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .children(options.into_iter().enumerate().map(
+                                        |(oi, option)| {
+                                            div()
+                                                .id(format!("ask-option-{index}-{oi}"))
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py_1()
+                                                .rounded(px(8.))
+                                                .border_1()
+                                                .border_color(Hsla::from(rgb(0x1D5561)))
+                                                .bg(Hsla::from(rgb(0x0E2F38)))
+                                                .text_color(Hsla::from(rgb(0x7FD6DE)))
+                                                .text_size(px(15.))
+                                                .hover(|style| {
+                                                    style.bg(Hsla::from(rgb(0x12303A)))
+                                                })
+                                                .on_click({
+                                                    let weak = weak.clone();
+                                                    let option = option.clone();
+                                                    move |_: &ClickEvent,
+                                                          window: &mut Window,
+                                                          cx: &mut App| {
+                                                        if let Some(view) =
+                                                            weak.upgrade()
+                                                        {
+                                                            view.update(cx, |view, cx| {
+                                                                view.answer_ask(
+                                                                    &option, window, cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    }
+                                                })
+                                                .child(option)
+                                        },
+                                    )),
+                            );
+                        }
+                    }
+                }
+                col
+            }
             ItemKind::ToolCall => {
                 let Some(tool) = &item.tool else {
                     return div();

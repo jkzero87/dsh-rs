@@ -43,6 +43,8 @@ mod layout;
 mod notify;
 mod state;
 mod theme;
+// ASK task (Juan 2026-12-23): the question/option block split.
+mod ask;
 mod cli;
 mod clock;
 mod commands;

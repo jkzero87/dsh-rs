@@ -174,6 +174,35 @@ impl ChatView {
         cx.notify();
     }
 
+    /// ASK task (Juan 2026-12-23): an answer button sends its option as a
+    /// normal message of the session on screen, through `send`. A draft in
+    /// the text box is put back afterwards — the button never eats it. It
+    /// does nothing while a turn runs.
+    pub(crate) fn answer_ask(
+        &mut self,
+        option: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_id) = self.active.clone() else {
+            return;
+        };
+        if self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|chat| chat.running)
+        {
+            return;
+        }
+        let draft = self.textarea.read(cx).value().to_string();
+        self.send(option, window, cx);
+        if !draft.is_empty() {
+            let textarea = self.textarea.clone();
+            textarea.update(cx, |s, cx| s.set_value(&draft, window, cx));
+        }
+        cx.notify();
+    }
+
     /// Send one prompt out (piece 10 step 7): the part of `send` that puts
     /// a message on the wire. No window, no textarea, no draft — it serves
     /// the first send, the resume's OK branch and the queue alike. The

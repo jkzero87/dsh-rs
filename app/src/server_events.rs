@@ -513,7 +513,14 @@ impl ChatView {
                 for idx in start..chat.state.items.len() {
                     match chat.state.items[idx].kind {
                         ItemKind::AssistantText if !chat.text_states.contains_key(&idx) => {
-                            let text = chat.state.items[idx].text.clone();
+                            // ASK task: the markdown state sees only the text
+                            // before an end-of-reply ASK block; item.text
+                            // itself never changes.
+                            let full = &chat.state.items[idx].text;
+                            let text = match ask::split_ask(full) {
+                                Some((before, _, _)) => before,
+                                None => full.clone(),
+                            };
                             let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
                             chat.text_states.insert(idx, ts);
                         }
@@ -535,7 +542,13 @@ impl ChatView {
         for idx in ch.finalized {
             if let Some(chat) = self.sessions.get_mut(session) {
                 if let Some(ts) = chat.text_states.get(&idx).cloned() {
-                    let text = chat.state.items[idx].text.clone();
+                    // ASK task: the finalized text loses an end-of-reply ASK
+                    // block in the markdown state only (item.text stays).
+                    let full = &chat.state.items[idx].text;
+                    let text = match ask::split_ask(full) {
+                        Some((before, _, _)) => before,
+                        None => full.clone(),
+                    };
                     ts.update(cx, |s, cx| s.set_text(&text, cx));
                 }
             }
@@ -838,7 +851,14 @@ impl ChatView {
         for idx in 0..count {
             match chat.state.items[idx].kind {
                 ItemKind::AssistantText if !chat.text_states.contains_key(&idx) => {
-                    let text = chat.state.items[idx].text.clone();
+                    // ASK task: the markdown state sees only the text before
+                    // an end-of-reply ASK block; item.text itself never
+                    // changes.
+                    let full = &chat.state.items[idx].text;
+                    let text = match ask::split_ask(full) {
+                        Some((before, _, _)) => before,
+                        None => full.clone(),
+                    };
                     let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
                     chat.text_states.insert(idx, ts);
                 }
