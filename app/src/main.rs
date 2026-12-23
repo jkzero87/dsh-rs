@@ -238,6 +238,11 @@ struct SessionChat {
     /// field for the whole view; the sidebar's running rows read their own
     /// session's estimate, so it lives per session.
     eta_frozen: Option<String>,
+    /// The per-session permission selector: "Ask" (false) or "Auto" (true).
+    /// With Auto on, a request whose card offers "Allow for this task"
+    /// (`canGrantTurn`) is answered with the turn grant by itself. New
+    /// sessions never inherit it and it is not saved to disk.
+    auto_approve: bool,
 }
 
 impl SessionChat {
@@ -273,6 +278,9 @@ impl SessionChat {
             turn_list_attempts: 0,
             // Correction 1b: no estimate computed yet.
             eta_frozen: None,
+            // The permission selector starts on "Ask"; a new session never
+            // inherits the previous session's choice.
+            auto_approve: false,
         }
     }
 }
@@ -884,6 +892,16 @@ impl ChatView {
     fn set_effort(&mut self, effort: &str, cx: &mut Context<Self>) {
         if let Some(chat) = self.active_chat_mut() {
             chat.effort = effort.to_string();
+        }
+        cx.notify();
+    }
+
+    /// The permission selector's choice: "Ask" (false) or "Auto" (true) on
+    /// the session on screen. With Auto on, a request whose card offers
+    /// "Allow for this task" is answered with the turn grant by itself.
+    fn set_auto_approve(&mut self, auto: bool, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            chat.auto_approve = auto;
         }
         cx.notify();
     }

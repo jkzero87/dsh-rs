@@ -1565,6 +1565,89 @@ async fn the_grant_card_shows_the_third_button_and_the_note_under_them(
     );
 }
 
+/// The per-session permission selector's "Auto": a request the engine offers
+/// "Allow for this task" on (`canGrantTurn` true) is answered with the turn
+/// grant by itself; a request without the offer stays waiting for the user.
+/// Setup copied from `the_grant_card_shows_the_third_button_and_the_note_under_them`.
+#[gpui_kit::test]
+async fn auto_approve_answers_grant_turn_requests_and_asks_on_the_rest(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    // The two outcomes the test checks: (the first card answered and the
+    // grant armed, the second card still pending).
+    let outcome: Rc<RefCell<Option<(bool, bool, bool)>>> = Rc::new(RefCell::new(None));
+    let out = outcome.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // The session on screen turns the permission selector to "Auto".
+            let session_id = view.active.clone().expect("the first session");
+            if let Some(chat) = view.sessions.get_mut(&session_id) {
+                chat.auto_approve = true;
+            }
+            // A request the engine offers "Allow for this task" on: Auto
+            // answers it by itself.
+            view.on_server_msg(
+                ServerMsg::Request {
+                    id: 7,
+                    method: "approval/request".into(),
+                    params: serde_json::json!({
+                        "sessionId": session_id,
+                        "toolName": "bash",
+                        "target": "ls $GRANT_VAR",
+                        "mode": "danger-full-access",
+                        "justification": "auto approve test",
+                        "rule": "defer.escalation-target-unknown",
+                        "canGrantTurn": true,
+                    }),
+                },
+                cx,
+            );
+            let chat = view.sessions.get(&session_id).expect("the session");
+            let answered = !chat.state.waiting_for_approval() && chat.state.turn_grant_active;
+            // A second request without the offer: the card waits for Juan.
+            view.on_server_msg(
+                ServerMsg::Request {
+                    id: 8,
+                    method: "approval/request".into(),
+                    params: serde_json::json!({
+                        "sessionId": session_id,
+                        "toolName": "write",
+                        "target": "/tmp/outside.txt",
+                        "mode": "danger-full-access",
+                        "justification": "auto approve test",
+                        "rule": "defer.escalation-outside-home",
+                    }),
+                },
+                cx,
+            );
+            let chat = view.sessions.get(&session_id).expect("the session");
+            let waiting = chat.state.waiting_for_approval();
+            let grant_still_armed = chat.state.turn_grant_active;
+            *out.borrow_mut() = Some((answered, waiting, grant_still_armed));
+            view
+        })
+    })
+    .await;
+
+    let (answered, waiting, grant_still_armed) =
+        outcome.borrow().expect("the build closure ran");
+    assert!(
+        answered,
+        "Auto left the canGrantTurn request waiting for the user"
+    );
+    assert!(
+        waiting,
+        "the request without canGrantTurn did not wait for the user"
+    );
+    assert!(
+        grant_still_armed,
+        "the turn grant died when the second ask arrived"
+    );
+}
+
 /// A card the rule does not cover keeps the card as it is: the two buttons
 /// and no grant button, no note.
 #[gpui_kit::test]

@@ -704,6 +704,36 @@ impl ChatView {
         cx.notify();
     }
 
+    /// The "Auto" permission selector's answer: on THAT session's chat —
+    /// not the active one — answer the pending request with the turn grant
+    /// ("Allow for this task"). If the state refuses (already answered or
+    /// cancelled), stop. The keyboard never moves: no focus change here.
+    pub(crate) fn auto_grant(
+        &mut self,
+        session_id: &str,
+        request_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let answered = self
+            .sessions
+            .get_mut(session_id)
+            .is_some_and(|chat| chat.state.answer_approval(request_id, true));
+        if !answered {
+            return;
+        }
+        // The turn grant is active from this answer, exactly as a manual
+        // "Allow for this task" click arms it.
+        if let Some(chat) = self.sessions.get_mut(session_id) {
+            chat.state.turn_grant_active = true;
+            chat.state.turn_grant_commands = 0;
+        }
+        if let Some(client) = &self.client {
+            client.answer(request_id, ApprovalChoice::Turn.outcome());
+        }
+        self.refresh_row(session_id);
+        cx.notify();
+    }
+
     /// The turn grant's Revoke (piece: allow for this task): drop the grant
     /// at once. The window's state goes first — the amber line disappears —
     /// and the engine's grant flag with `approval/revoke`, whose `{}` ack
@@ -720,6 +750,9 @@ impl ChatView {
         }
         chat.state.turn_grant_active = false;
         chat.state.turn_grant_commands = 0;
+        // The grant is gone: the session goes back to "Ask" — the next
+        // covered ask asks again, and Auto no longer answers it by itself.
+        chat.auto_approve = false;
         if let Some(client) = &self.client {
             let request_id =
                 client.request("approval/revoke", json!({ "sessionId": session_id }));

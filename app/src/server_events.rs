@@ -374,8 +374,14 @@ impl ChatView {
                     let session_id = raw.to_string();
                     // The command the notification would carry, read before
                     // `params` moves into the state: the request's target,
-                    // never the call's arguments.
+                    // never the call's arguments. The same goes for the
+                    // turn-grant offer flag: missing or not a boolean means
+                    // false.
                     let command = notify::approval_command(&params);
+                    let can_grant_turn = params
+                        .get("canGrantTurn")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let ch = {
                         let chat = self.ensure_session(&session_id);
                         chat.state.apply(AppMsg::ApprovalRequest { id, params })
@@ -383,10 +389,22 @@ impl ChatView {
                     let approval_shown = ch.approval_shown;
                     self.sync(&session_id, ch, cx);
                     if approval_shown {
-                        // One notification per new card: a repeated request
-                        // id does not set `approval_shown`, so the same ask
-                        // never notifies twice.
-                        self.notify(NotifyEvent::ApprovalNeeded { command }, cx);
+                        let auto_approve = self
+                            .sessions
+                            .get(&session_id)
+                            .is_some_and(|chat| chat.auto_approve);
+                        if auto_approve && can_grant_turn {
+                            // The session's permission selector is on
+                            // "Auto" and the engine offers "Allow for this
+                            // task": answer it by itself instead of waiting
+                            // for the user.
+                            self.auto_grant(&session_id, id, cx);
+                        } else {
+                            // One notification per new card: a repeated
+                            // request id does not set `approval_shown`, so
+                            // the same ask never notifies twice.
+                            self.notify(NotifyEvent::ApprovalNeeded { command }, cx);
+                        }
                     }
                     return approval_shown;
                 }

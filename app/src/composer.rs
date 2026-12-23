@@ -9,7 +9,7 @@ impl ChatView {
         tokens: &SemanticThemeTokens,
         cx: &mut Context<Self>,
         dock: bool,
-    ) -> (AnyElement, impl IntoElement) {
+    ) -> (AnyElement, impl IntoElement, AnyElement) {
         // Piece 10 step 6b: the folder and effort controls move into the
         // composer card's bottom row. The folder always shows the folder
         // name (also for the default folder) and keeps a down chevron and
@@ -31,6 +31,10 @@ impl ChatView {
             .active_chat()
             .map(|chat| chat.effort.clone())
             .unwrap_or_else(|| self.default_effort.clone());
+        let auto_approve = self
+            .active_chat()
+            .map(|chat| chat.auto_approve)
+            .unwrap_or(false);
         let folder_label: SharedString = folder_name(&folder_path).into();
         let text_probe = self.text_probe.clone();
         let label_probe = folder_label.clone();
@@ -171,7 +175,53 @@ impl ChatView {
             }
             menu
         });
-        (folder_control, effort)
+        // The per-session permission selector ("Ask" / "Auto"): built like
+        // the effort dropdown just above — same size, height, chip style
+        // and menu code. The label shows the session's current choice; the
+        // menu carries both, the current one checked.
+        let weak_perm = weak.clone();
+        let mut permission = Button::new("permission-control")
+            .label(if auto_approve { "Auto" } else { "Ask" })
+            .with_size(px(15. / 0.875))
+            .h(theme::DOCK_CONTROL_H)
+            .dropdown_caret(true)
+            .flex_shrink_0();
+        if dock {
+            permission = permission
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(theme::dock_chip_high_bg())
+                        .foreground(theme::dock_chip_high_text())
+                        .hover(theme::dock_chip_high_bg())
+                        .active(theme::dock_chip_high_bg()),
+                )
+                .bg(theme::dock_chip_high_bg())
+                .text_color(theme::dock_chip_high_text())
+                .rounded(px(6.))
+                .px(theme::DOCK_CHIP_PAD_X);
+        } else {
+            permission = permission.ghost();
+        }
+        let permission = permission.dropdown_menu(move |menu, _, _| {
+            let mut menu = menu;
+            for (label, auto) in [("Ask", false), ("Auto", true)] {
+                let weak_item = weak_perm.clone();
+                let checked = auto == auto_approve;
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(checked)
+                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak_item.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.set_auto_approve(auto, cx);
+                                });
+                            }
+                        }),
+                );
+            }
+            menu
+        });
+        (folder_control, effort, permission.into_any_element())
     }
 
     pub(crate) fn task_section(
@@ -459,7 +509,7 @@ impl ChatView {
             }
         });
 
-        let (folder_control, effort_control) =
+        let (folder_control, effort_control, permission_control) =
             self.folder_and_effort_controls(weak.clone(), tokens, cx, dock);
         let task_line = self.task_section(weak.clone(), probe.clone(), dock);
         // Status strip task STEP 3: the model name moves next to the effort
@@ -617,6 +667,7 @@ impl ChatView {
             .flex_wrap()
             .child(folder_control)
             .child(effort_control)
+            .child(permission_control)
             .child(model_name)
             .child(div().flex_1())
             .child(
