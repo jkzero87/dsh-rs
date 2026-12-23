@@ -1610,7 +1610,25 @@ impl Render for ChatView {
                 // A long step text shrinks instead of pushing the graphics
                 // card out of the title bar.
                 .min_w_0();
-            if let Some(count) = &task.counter {
+            // The fighting-game sign of how the last turn ended: the first
+            // element of the row, so the time reads "sign, 36s · 02:31".
+            // With a sign the steps hide: no counter, no seals, no item text.
+            if let Some((file, w)) = task.end_sign {
+                row = row.child(
+                    img(file)
+                        .flex_shrink_0()
+                        .w(px(w))
+                        .h(TITLE_BAR_HEIGHT)
+                        .object_fit(ObjectFit::Contain)
+                        .with_fallback(|| div().into_any_element()),
+                );
+            }
+            let counter = if task.end_sign.is_some() {
+                None
+            } else {
+                task.counter
+            };
+            if let Some(count) = &counter {
                 let weak_counter = weak.clone();
                 // The burning seals: one seal per step, joined by a line —
                 // solid before a done or current seal, dashed before a next
@@ -1704,7 +1722,12 @@ impl Render for ChatView {
                         .child(jobs.clone()),
                 );
             }
-            if let Some(text) = &task.item_text {
+            let item_text = if task.end_sign.is_some() {
+                None
+            } else {
+                task.item_text
+            };
+            if let Some(text) = &item_text {
                 row = row.child(
                     div()
                         .min_w_0()
@@ -2523,6 +2546,22 @@ impl AssetSource for AppAssets {
         if path == "seal_next.svg" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
                 "../assets/seal_next.svg"
+            ))));
+        }
+        // The title bar's end signs, embedded like the seals.
+        if path == "end_finished.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/end_finished.svg"
+            ))));
+        }
+        if path == "end_ko.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/end_ko.svg"
+            ))));
+        }
+        if path == "end_stopped.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/end_stopped.svg"
             ))));
         }
         Assets.load(path)

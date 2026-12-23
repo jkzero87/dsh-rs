@@ -395,6 +395,12 @@ pub(crate) struct TitleTask {
     pub time_color: Hsla,
     /// The background jobs ("2 jobs running") while there are any.
     pub jobs_text: Option<String>,
+    /// The fighting-game sign of how the last turn ended: the asset's file
+    /// name and its width in px (the sign's viewBox width, drawn at the
+    /// title bar's height). `Some` only when the turn is not running, not
+    /// waiting and not compacting, from the active row's `last_end` — the
+    /// same field the sidebar's `end_mark` reads.
+    pub end_sign: Option<(&'static str, f32)>,
 }
 
 /// The running turn's "STEP <n>/<m>" counter, from the first line of an
@@ -505,15 +511,32 @@ impl ChatView {
             .unwrap_or(0);
         let tz_offset = local_utc_offset_secs();
         let today = local_day_number(now_ms, tz_offset);
-        let (worked, finished) = self
+        // The end sign: the file name and width of the fighting-game sign
+        // for how the last turn ended, from the row's `last_end` — the same
+        // field the sidebar's `end_mark` reads. It is `Some` only when the
+        // turn is not running, not waiting and not compacting.
+        let (worked, finished, end_sign) = self
             .active
             .as_deref()
             .and_then(|id| self.rows.iter().find(|row| row.id == id))
             .map(|row| {
                 let worked = (row.turns > 0).then(|| idle_worked_label(row.worked_ms));
-                (worked, Some(clock_label(row.updated, tz_offset, today)))
+                let end = match row.last_end.as_str() {
+                    "completed" => Some(("end_finished.svg", 161.4)),
+                    "error" => Some(("end_ko.svg", 104.6)),
+                    "aborted" | "max-tokens" | "step-limit" | "open" => {
+                        Some(("end_stopped.svg", 103.2))
+                    }
+                    _ => None,
+                };
+                let end_sign = if running || waiting || compacting {
+                    None
+                } else {
+                    end
+                };
+                (worked, Some(clock_label(row.updated, tz_offset, today)), end_sign)
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, None));
         let (time_value, time_detail) = if waiting {
             ("WAITING FOR YOU".to_string(), String::new())
         } else if compacting {
@@ -526,9 +549,12 @@ impl ChatView {
         } else {
             (
                 worked.unwrap_or_else(|| "—".to_string()),
-                finished
-                    .map(|finished| format!("finished {finished}"))
-                    .unwrap_or_default(),
+                match finished {
+                    // The sign replaces the word "finished".
+                    Some(finished) if end_sign.is_some() => finished,
+                    Some(finished) => format!("finished {finished}"),
+                    None => String::new(),
+                },
             )
         };
         let time_color = if waiting || compacting {
@@ -550,6 +576,7 @@ impl ChatView {
             time_detail,
             time_color,
             jobs_text,
+            end_sign,
         })
     }
 
