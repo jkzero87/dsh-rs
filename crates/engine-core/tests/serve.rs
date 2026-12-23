@@ -146,6 +146,7 @@ extern "C" fn fake_decode(
     _pos: i64,
     row_tokens: *mut i32,
     logits: *mut f32,
+    _own_drafts: i32,
 ) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
@@ -184,6 +185,19 @@ extern "C" fn fake_decode(
 }
 
 extern "C" fn fake_kept(_ctx: *mut c_void, _slot: i32, _rows: i32) -> i32 {
+    0
+}
+
+// The fake model has no drafter: the draft call answers with no drafts, like the C side does when the session
+// answers Status::NotImplemented, and own_window is never reached (there are no drafts to weigh).
+extern "C" fn fake_draft(_ctx: *mut c_void, _slot: i32, _anchor: i32, _pos: i64, _want: i32, _ids: *mut i32,
+                         _chance: *mut f32, _cap: i32, n: *mut i32) -> i32 {
+    // SAFETY: n points at one live i32 the caller owns for the call.
+    unsafe { *n = 0 };
+    0
+}
+
+extern "C" fn fake_own_window(_ctx: *mut c_void, _slot: i32, _chance: *const f32, _n: i32) -> i32 {
     0
 }
 
@@ -235,6 +249,8 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         end_prompt: Some(fake_end_prompt),
         decode: Some(fake_decode),
         kept: Some(fake_kept),
+        draft: Some(fake_draft),
+        own_window: Some(fake_own_window),
         kv_trim: Some(fake_kv_trim),
         trim_kv: Some(fake_trim_kv),
         kv_room_take: Some(fake_kv_room_take),

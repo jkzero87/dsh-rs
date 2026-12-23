@@ -16,8 +16,9 @@ enum Call {
     KvBack { slot: i32, positions: i64 },
     Prefill { slot: i32, tokens: Vec<i32>, pos: i64, rows_after: i64, total: i32, more: bool },
     EndPrompt { slot: i32 },
-    Decode { slot: i32, tokens: Vec<i32>, pos: i64, logits: bool },
+    Decode { slot: i32, tokens: Vec<i32>, pos: i64, logits: bool, own_drafts: bool },
     Kept { slot: i32, rows: i32 },
+    Draft { slot: i32, anchor: i32, pos: i64, want: i32 },
     KvTrim { slot: i32, positions: i64 },
     TrimKv { slot: i32, keep: i64 },
     KvRoomTake { slot: i32 },
@@ -96,6 +97,7 @@ extern "C" fn fake_decode(
     pos: i64,
     row_tokens: *mut i32,
     logits: *mut f32,
+    own_drafts: i32,
 ) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
@@ -106,6 +108,7 @@ extern "C" fn fake_decode(
         tokens,
         pos,
         logits: !logits.is_null(),
+        own_drafts: own_drafts != 0,
     });
     if fake.fail_decode {
         fake.error = "fake decode blew up".to_string();
@@ -136,6 +139,31 @@ extern "C" fn fake_kept(ctx: *mut c_void, slot: i32, rows: i32) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
     fake.calls.push(Call::Kept { slot, rows });
+    0
+}
+
+// The fake model has no drafter: the draft call answers with no drafts, like the C side does when the session
+// answers Status::NotImplemented, and own_window is never reached (there are no drafts to weigh).
+extern "C" fn fake_draft(
+    ctx: *mut c_void,
+    slot: i32,
+    anchor: i32,
+    pos: i64,
+    want: i32,
+    _ids: *mut i32,
+    _chance: *mut f32,
+    _cap: i32,
+    n: *mut i32,
+) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.calls.push(Call::Draft { slot, anchor, pos, want });
+    // SAFETY: n points at one live i32 the caller owns for the call.
+    unsafe { *n = 0 };
+    0
+}
+
+extern "C" fn fake_own_window(_ctx: *mut c_void, _slot: i32, _chance: *const f32, _n: i32) -> i32 {
     0
 }
 
@@ -203,6 +231,8 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         end_prompt: Some(fake_end_prompt),
         decode: Some(fake_decode),
         kept: Some(fake_kept),
+        draft: Some(fake_draft),
+        own_window: Some(fake_own_window),
         kv_trim: Some(fake_kv_trim),
         trim_kv: Some(fake_trim_kv),
         kv_room_take: Some(fake_kv_room_take),
@@ -238,8 +268,9 @@ fn generate_sends_the_right_calls_for_a_twelve_token_input() {
     let calls = unsafe { &(*ptr).calls };
     // The full list of calls, in the order Basalt's scheduler runs one request: max_window, then kv_back of
     // n + w, trim_kv of n + 4096, kv_trim of n + w and kv_room_take; the prefill of the first eleven tokens;
-    // end_prompt; then the three windows, each one preceded by kv_back of pos + 1 and followed by kept; and
-    // kv_trim(0) after the last token.
+    // end_prompt; then the three windows, each one preceded by kv_back of pos + 1 and followed by kept, and the
+    // draft of the next window's rows after every kept but the last one (the fake model has no drafter, so it
+    // offers no drafts); and kv_trim(0) after the last token.
     assert_eq!(
         calls,
         &vec![
@@ -271,23 +302,38 @@ fn generate_sends_the_right_calls_for_a_twelve_token_input() {
                 slot: 0,
                 tokens: vec![12],
                 pos: 11,
-                logits: true
+                logits: true,
+                own_drafts: false
             },
             Call::Kept { slot: 0, rows: 1 },
+            Call::Draft {
+                slot: 0,
+                anchor: 15,
+                pos: 12,
+                want: 20
+            },
             Call::KvBack { slot: 0, positions: 13 },
             Call::Decode {
                 slot: 0,
                 tokens: vec![15],
                 pos: 12,
-                logits: false
+                logits: false,
+                own_drafts: false
             },
             Call::Kept { slot: 0, rows: 1 },
+            Call::Draft {
+                slot: 0,
+                anchor: 16,
+                pos: 13,
+                want: 20
+            },
             Call::KvBack { slot: 0, positions: 14 },
             Call::Decode {
                 slot: 0,
                 tokens: vec![16],
                 pos: 13,
-                logits: false
+                logits: false,
+                own_drafts: false
             },
             Call::Kept { slot: 0, rows: 1 },
             Call::KvTrim { slot: 0, positions: 0 },

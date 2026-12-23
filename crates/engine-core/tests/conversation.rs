@@ -23,8 +23,9 @@ enum Call {
     StateSave { slot: i32, pos: i64, cap: i64 },
     StateRestore { slot: i32, pos: i64, len: i64 },
     EndPrompt { slot: i32 },
-    Decode { slot: i32, tokens: Vec<i32>, pos: i64, logits: bool },
+    Decode { slot: i32, tokens: Vec<i32>, pos: i64, logits: bool, own_drafts: bool },
     Kept { slot: i32, rows: i32 },
+    Draft { slot: i32, anchor: i32, pos: i64, want: i32 },
     KvTrim { slot: i32, positions: i64 },
     TrimKv { slot: i32, keep: i64 },
     KvRoomTake { slot: i32 },
@@ -161,6 +162,7 @@ extern "C" fn fake_decode(
     pos: i64,
     row_tokens: *mut i32,
     logits: *mut f32,
+    own_drafts: i32,
 ) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
@@ -171,6 +173,7 @@ extern "C" fn fake_decode(
         tokens,
         pos,
         logits: !logits.is_null(),
+        own_drafts: own_drafts != 0,
     });
     if fake.fail_decode {
         fake.error = "fake decode blew up".to_string();
@@ -208,6 +211,31 @@ extern "C" fn fake_kept(ctx: *mut c_void, slot: i32, rows: i32) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
     fake.calls.push(Call::Kept { slot, rows });
+    0
+}
+
+// The fake model has no drafter: the draft call answers with no drafts, like the C side does when the session
+// answers Status::NotImplemented, and own_window is never reached (there are no drafts to weigh).
+extern "C" fn fake_draft(
+    ctx: *mut c_void,
+    slot: i32,
+    anchor: i32,
+    pos: i64,
+    want: i32,
+    _ids: *mut i32,
+    _chance: *mut f32,
+    _cap: i32,
+    n: *mut i32,
+) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.calls.push(Call::Draft { slot, anchor, pos, want });
+    // SAFETY: n points at one live i32 the caller owns for the call.
+    unsafe { *n = 0 };
+    0
+}
+
+extern "C" fn fake_own_window(_ctx: *mut c_void, _slot: i32, _chance: *const f32, _n: i32) -> i32 {
     0
 }
 
@@ -261,6 +289,8 @@ fn fake_api(fake: &mut Fake) -> (engine_core::E5Api, *mut Fake) {
         end_prompt: Some(fake_end_prompt),
         decode: Some(fake_decode),
         kept: Some(fake_kept),
+        draft: Some(fake_draft),
+        own_window: Some(fake_own_window),
         kv_trim: Some(fake_kv_trim),
         trim_kv: Some(fake_trim_kv),
         kv_room_take: Some(fake_kv_room_take),
@@ -396,6 +426,8 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
     // C: max_window, kv_back of 11 + 21, no restore at live.len() (9), trim_kv of 11 + 4096, kv_trim,
     // kv_room_take; the one part [9, 10); end_prompt; the two windows.
     // D: the same again with the restore of the state at 9, once; the one part [9, 10); the two windows.
+    // Every run's first kept is followed by the draft of the next window's rows (the fake model has no
+    // drafter, so it offers no drafts); the last kept of each run ends it, so no draft comes after it.
     assert_eq!(
         calls,
         &vec![
@@ -424,10 +456,11 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
             },
             Call::EndPrompt { slot: 0 },
             Call::KvBack { slot: 0, positions: 8 },
-            Call::Decode { slot: 0, tokens: vec![8], pos: 7, logits: true },
+            Call::Decode { slot: 0, tokens: vec![8], pos: 7, logits: true, own_drafts: false },
             Call::Kept { slot: 0, rows: 1 },
+            Call::Draft { slot: 0, anchor: 100, pos: 8, want: 20 },
             Call::KvBack { slot: 0, positions: 9 },
-            Call::Decode { slot: 0, tokens: vec![100], pos: 8, logits: false },
+            Call::Decode { slot: 0, tokens: vec![100], pos: 8, logits: false, own_drafts: false },
             Call::Kept { slot: 0, rows: 1 },
             Call::MaxWindow { slot: 0 },
             Call::KvBack { slot: 0, positions: 29 },
@@ -445,10 +478,11 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
             },
             Call::EndPrompt { slot: 0 },
             Call::KvBack { slot: 0, positions: 8 },
-            Call::Decode { slot: 0, tokens: vec![8], pos: 7, logits: true },
+            Call::Decode { slot: 0, tokens: vec![8], pos: 7, logits: true, own_drafts: false },
             Call::Kept { slot: 0, rows: 1 },
+            Call::Draft { slot: 0, anchor: 102, pos: 8, want: 20 },
             Call::KvBack { slot: 0, positions: 9 },
-            Call::Decode { slot: 0, tokens: vec![102], pos: 8, logits: false },
+            Call::Decode { slot: 0, tokens: vec![102], pos: 8, logits: false, own_drafts: false },
             Call::Kept { slot: 0, rows: 1 },
             Call::StateBytes { slot: 0 },
             Call::StateSave { slot: 0, pos: 9, cap: STATE_BYTES as i64 },
@@ -467,10 +501,11 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
             },
             Call::EndPrompt { slot: 0 },
             Call::KvBack { slot: 0, positions: 11 },
-            Call::Decode { slot: 0, tokens: vec![202], pos: 10, logits: true },
+            Call::Decode { slot: 0, tokens: vec![202], pos: 10, logits: true, own_drafts: false },
             Call::Kept { slot: 0, rows: 1 },
+            Call::Draft { slot: 0, anchor: 104, pos: 11, want: 20 },
             Call::KvBack { slot: 0, positions: 12 },
-            Call::Decode { slot: 0, tokens: vec![104], pos: 11, logits: false },
+            Call::Decode { slot: 0, tokens: vec![104], pos: 11, logits: false, own_drafts: false },
             Call::Kept { slot: 0, rows: 1 },
             Call::MaxWindow { slot: 0 },
             Call::KvBack { slot: 0, positions: 32 },
@@ -488,10 +523,11 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
             },
             Call::EndPrompt { slot: 0 },
             Call::KvBack { slot: 0, positions: 11 },
-            Call::Decode { slot: 0, tokens: vec![202], pos: 10, logits: true },
+            Call::Decode { slot: 0, tokens: vec![202], pos: 10, logits: true, own_drafts: false },
             Call::Kept { slot: 0, rows: 1 },
+            Call::Draft { slot: 0, anchor: 106, pos: 11, want: 20 },
             Call::KvBack { slot: 0, positions: 12 },
-            Call::Decode { slot: 0, tokens: vec![106], pos: 11, logits: false },
+            Call::Decode { slot: 0, tokens: vec![106], pos: 11, logits: false, own_drafts: false },
             Call::Kept { slot: 0, rows: 1 },
         ]
     );
@@ -562,8 +598,8 @@ fn an_end_token_ends_the_run_and_live_is_right() {
                 top20: true,
             },
             &mut |event| {
-                if let Event::Token(token) = event {
-                    seen.push(token);
+                if let Event::Tokens(tokens) = event {
+                    seen.extend(tokens);
                 }
             },
         )

@@ -32,11 +32,23 @@ pub struct E5Api {
     /// The prompt is read: workspaces a part kept go back.
     pub end_prompt: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
     /// Greedy window of n tokens at pos; row_tokens[i] the pick after row i, logits (may be null) the n_vocab
-    /// logits after the window's last row.
-    pub decode: Option<unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, i64, *mut i32, *mut f32) -> i32>,
+    /// logits after the window's last row. `own_drafts`: the rows after the first are the drafter's own proposal,
+    /// in order (the C side's `drawn_drafts`).
+    pub decode: Option<
+        unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, i64, *mut i32, *mut f32, i32) -> i32,
+    >,
     /// Commits the last window's `rows` kept rows (decode_kept): a model that settles its recurrent state per
     /// window (Qwen4) updates it only here.
     pub kept: Option<unsafe extern "C" fn(*mut c_void, i32, i32) -> i32>,
+    /// The drafts after `anchor` (the token at `pos`): `draft_begin(anchor, pos, want)` then
+    /// `draft_end(ids, chance, cap, n, {})`. A model with no drafter answers `Status::NotImplemented`, which is
+    /// not an error and leaves the count at 0.
+    pub draft: Option<
+        unsafe extern "C" fn(*mut c_void, i32, i32, i64, i32, *mut i32, *mut f32, i32, *mut i32) -> i32,
+    >,
+    /// The rows the drafter's own next window may hold over its `n` drafts (`own_window(chance, n)`); a negative
+    /// answer is an exception whose text is in `last_error`.
+    pub own_window: Option<unsafe extern "C" fn(*mut c_void, i32, *const f32, i32) -> i32>,
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     pub kv_trim: Option<unsafe extern "C" fn(*mut c_void, i32, i64) -> i32>,
     /// Trims the elastic KV to at least `keep` positions; the return value is dropped.
@@ -200,8 +212,9 @@ impl Engine {
     }
 
     /// Runs one greedy window of `tokens` at `pos` on `slot`: row_tokens gets the pick after each row (its
-    /// length must be the token count), and the logits buffer (when given) the vocabulary's floats after the
-    /// window's last row.
+    /// length must be the token count), the logits buffer (when given) the vocabulary's floats after the
+    /// window's last row, and `own_drafts` tells the engine the rows after the first are the drafter's own
+    /// proposal, in order.
     pub fn decode(
         &self,
         slot: i32,
@@ -209,6 +222,7 @@ impl Engine {
         pos: i64,
         row_tokens: &mut [i32],
         logits: Option<&mut [f32]>,
+        own_drafts: bool,
     ) -> Result<(), String> {
         if tokens.len() > i32::MAX as usize {
             return Err("decode: more tokens than i32::MAX".to_string());
@@ -250,6 +264,7 @@ impl Engine {
                 pos,
                 row_tokens.as_mut_ptr(),
                 logits_ptr,
+                i32::from(own_drafts),
             )
         };
         if code != 0 {
@@ -271,6 +286,81 @@ impl Engine {
             return Err(self.error_text());
         }
         Ok(())
+    }
+
+    /// The drafts on `slot` after `anchor`, the token at `pos`: `draft_begin(anchor, pos, want)` then
+    /// `draft_end(ids, chance, cap, n, {})`. At most `want` proposals, which `ids` and `chance` must hold room
+    /// for; returns how many the engine offers. A model with no drafter is not an error: it offers 0.
+    pub fn draft(
+        &self,
+        slot: i32,
+        anchor: i32,
+        pos: i64,
+        want: i32,
+        ids: &mut [i32],
+        chance: &mut [f32],
+    ) -> Result<i32, String> {
+        if want < 0 {
+            return Err("draft: a negative want".to_string());
+        }
+        if ids.len() < want as usize || chance.len() < want as usize {
+            return Err(format!(
+                "draft: {} drafts wanted, the buffers hold {} ids and {} chances",
+                want,
+                ids.len(),
+                chance.len()
+            ));
+        }
+        let draft = self
+            .api
+            .draft
+            .ok_or_else(|| "the engine carries no draft call".to_string())?;
+        let cap = ids.len().min(chance.len()) as i32;
+        let mut n: i32 = 0;
+        // SAFETY: ids and chance are the caller's own buffers, at least `want` long, and the engine writes at
+        // most `cap` of them over this call; n is this frame's own. The call checks the slot and catches every
+        // C++ exception.
+        let code = unsafe {
+            draft(
+                self.api.ctx,
+                slot,
+                anchor,
+                pos,
+                want,
+                ids.as_mut_ptr(),
+                chance.as_mut_ptr(),
+                cap,
+                &mut n,
+            )
+        };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        if n < 0 || n as usize > cap.max(0) as usize {
+            return Err(format!(
+                "draft: the engine offered {} drafts, the buffers hold {}",
+                n, cap
+            ));
+        }
+        Ok(n)
+    }
+
+    /// The rows the drafter's own next window on `slot` may hold over its `n` drafts (`own_window(chance, n)`);
+    /// the engine's answer, and a negative one is an exception whose text comes back as the error.
+    pub fn own_window(&self, slot: i32, chance: &[f32], n: i32) -> Result<i32, String> {
+        if n < 0 {
+            return Err("own_window: a negative n".to_string());
+        }
+        let own_window = self
+            .api
+            .own_window
+            .ok_or_else(|| "the engine carries no own_window call".to_string())?;
+        // SAFETY: chance is a plain &[f32] the engine only reads over this call; ctx stays alive for the call.
+        let rows = unsafe { own_window(self.api.ctx, slot, chance.as_ptr(), n) };
+        if rows < 0 {
+            return Err(self.error_text());
+        }
+        Ok(rows)
     }
 
     /// Gives the pool back the cells past `positions` on `slot` (0: the conversation left the card).
@@ -389,8 +479,9 @@ pub struct Generated {
 /// Greedy generation on `slot` over `input` in one go: a new conversation runs `input` with no stops and closes,
 /// so the calls are exactly the ones `Conversation::run` and `close` make (the same order Basalt's scheduler runs
 /// one request in: max_window, then kv_back of n + w, trim_kv of n + 4096, kv_trim of n + w and kv_room_take;
-/// prefill of all but the last token at pos 0 (rows_after 0, total n - 1, more 0); end_prompt; then one window
-/// per token to make, each preceded by kv_back of pos + 1 and followed by kept; and kv_trim(0) at close).
+/// prefill of all but the last token at pos 0 (rows_after 0, total n - 1, more 0); end_prompt; then the decode
+/// windows, each preceded by kv_back of pos + T and followed by kept, plus the next window's draft after every
+/// kept but the last one when the model's window holds more than one row; and kv_trim(0) at close).
 pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Result<Generated, String> {
     if input.is_empty() {
         return Err("generate: empty input".to_string());

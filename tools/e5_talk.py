@@ -8,14 +8,14 @@ read until "BDONE 0" or "BADM 0 0", "BSTOP 0", "PFREE <h>". INFO, PP and other l
 line is a failure.
 
 Per step it records n, resumed (the RESUME line), read ms (the third figure of the DONE line), the tokens
-(all ids of the T and BT lines, in order; several per line are possible) and tokens per second (from the BDONE
-line). It runs B/bin/basalt first, waits for the card to hold under 500 MiB, then B/bin/basalt-e5 with
-E5_MODE=serve and DSH_TOKENIZER_DIR. On stdout it prints one line per step (n, resumed basalt/rust, read ms
-basalt/rust, tok/s basalt/rust, equal tokens from the start of 128 or fewer) and ends with TALK OK when every n
-and every resumed are the same in both engines, Rust ended every step with BDONE and every step shares at least
-one token from the start, else TALK DIFFERS. The equal
-tokens are only information: Basalt reads the last few tokens of a prompt in another way when its cache is
-on, so rounding can differ.
+(all ids of the T and BT lines, in order; several per line are possible), tokens per second (from the BDONE
+line) and the draft figures of BDONE (accepted, offered, windows). It runs four engines in order: Basalt with
+--spec 0, basalt-e5 with --spec 0, Basalt with --spec 8 --suffix-draft 0 and basalt-e5 with --spec 8
+--suffix-draft 0 (E5_MODE=serve and DSH_TOKENIZER_DIR for the rust ones), waiting for the card to hold under
+500 MiB between them. On stdout it prints one line per step (n, resumed and tok/s of the four, accepted/
+offered/windows of the two with drafts, and three equal counts: rust 0 vs basalt 0, rust 8 vs rust 0, rust 8
+vs basalt 8) and ends with TALK OK when every n and every resumed are the same in the four, Rust ended every
+step with BDONE and rust 8 vs rust 0 is every token in every step, else TALK DIFFERS.
 
 The engine is driven through tools/e5_ref.py's Engine class (it reads lines, watches for silence and always
 ends the engine); its send is for lines, so the prompt bodies go as raw bytes.
@@ -151,10 +151,13 @@ def model_path():
     raise Fail(f"{path} carries no MODEL line")
 
 
-def common_flags(model):
-    """The COMMON flags of tools/e5_check.sh, with --prompt-cache 6 instead of 0."""
-    return ["--model", model, "--kv", "int8", "--max-context", "40960", "--gpu", "0", "--spec", "0",
-            "--adapt-swaps", "0", "--reproducible", "--prompt-cache", "6", "--max-running", "1", "--serve"]
+def common_flags(model, spec, suffix):
+    """The COMMON flags of tools/e5_check.sh, with --prompt-cache 6 instead of 0, this run's spec and suffix."""
+    flags = ["--model", model, "--kv", "int8", "--max-context", "40960", "--gpu", "0", "--spec", str(spec),
+             "--adapt-swaps", "0", "--reproducible", "--prompt-cache", "6", "--max-running", "1", "--serve"]
+    if suffix is not None:
+        flags += ["--suffix-draft", str(suffix)]
+    return flags
 
 
 def wait_card_free(max_s=60):
@@ -204,6 +207,7 @@ def drive_prompt(eng, name, i, p):
             break
     eng.send(f"BGEN 0 {MAX_NEW} #{handle}")           # greedy, no keys
     resumed, read_ms, tokens, tok_s, bdone = 0, None, [], None, False
+    acc = off = win = None
     while True:
         line = eng.read_line()
         if not line:
@@ -230,6 +234,11 @@ def drive_prompt(eng, name, i, p):
                         tok_s = out_n / decode_ms * 1000.0
                 except ValueError:
                     pass
+            if len(w) > 7:                           # the draft figures: accepted, offered, windows
+                try:
+                    acc, off, win = int(w[5]), int(w[6]), int(w[7])
+                except ValueError:
+                    acc = off = win = None
             break
         elif line == "BADM 0 0":
             break
@@ -237,7 +246,8 @@ def drive_prompt(eng, name, i, p):
     eng.send("BSTOP 0")
     eng.send(f"PFREE {handle}")
     return {"step": i, "handle": handle, "recorded_n": p["n"], "n": n, "resumed": resumed,
-            "read_ms": read_ms, "tokens": tokens, "tok_s": tok_s, "bdone": bdone, "body": len(p["body"])}
+            "read_ms": read_ms, "tokens": tokens, "tok_s": tok_s, "bdone": bdone,
+            "acc": acc, "off": off, "win": win, "body": len(p["body"])}
 
 
 def run_engine(name, binary, flags, env, prompts, outdir):
@@ -278,33 +288,52 @@ def common_prefix(a, b, limit):
 def run_conversation(steps):
     outdir = os.environ.get("GPU_CHECK_DIR") or os.path.join(REPO, "scratch/e5/talk")
     os.makedirs(outdir, exist_ok=True)
-    flags = common_flags(model_path())
-    for key in ("E5_MODE", "DSH_TOKENIZER_DIR"):     # Basalt runs first, in the ambient environment.
-        os.environ.pop(key, None)
+    model = model_path()
+    # The four starts, in order: Basalt and basalt-e5 without drafts, then both with the drafter only.
+    engines = [
+        ("basalt0", os.path.join(BIN, "basalt"), common_flags(model, 0, None), {}),
+        ("rust0", os.path.join(BIN, "basalt-e5"), common_flags(model, 0, None),
+         {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR}),
+        ("basalt8", os.path.join(BIN, "basalt"), common_flags(model, 8, 0), {}),
+        ("rust8", os.path.join(BIN, "basalt-e5"), common_flags(model, 8, 0),
+         {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR}),
+    ]
+    runs = {}
     try:
-        basalt = run_engine("basalt", os.path.join(BIN, "basalt"), flags, {}, steps, outdir)
-        wait_card_free(60)
-        rust = run_engine("rust", os.path.join(BIN, "basalt-e5"), flags,
-                          {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR}, steps, outdir)
+        for i, (name, binary, flags, env) in enumerate(engines):
+            if i > 0:
+                wait_card_free(60)                   # the free card between two engines
+            for key in ("E5_MODE", "DSH_TOKENIZER_DIR"):   # Basalt runs in the ambient environment.
+                os.environ.pop(key, None)
+            runs[name] = run_engine(name, binary, flags, env, steps, outdir)
     except Fail as e:
         print(f"e5_talk: {e.reason}", file=sys.stderr)
         return 1
     with open(os.path.join(outdir, "talk.jsonl"), "w") as w:
-        for name, run in (("basalt", basalt), ("rust", rust)):
-            for s in run:
+        for name, _, _, _ in engines:
+            for s in runs[name]:
                 w.write(json.dumps({"engine": name, **s}) + "\n")
+    names = ("basalt0", "rust0", "basalt8", "rust8")
     ok = True
-    for b, r in zip(basalt, rust):
-        eq = common_prefix(b["tokens"], r["tokens"], MAX_NEW)
-        print(f"step {b['step']}: n {b['n']}  resumed {b['resumed']}/{r['resumed']}  "
-              f"read_ms {fmt(b['read_ms'])}/{fmt(r['read_ms'])}  tok_s {fmt(b['tok_s'])}/{fmt(r['tok_s'])}  "
-              f"equal {eq}")
-        if b["n"] != r["n"] or b["resumed"] != r["resumed"]:
-            ok = False
-        if eq < 1:
-            ok = False
-    if not all(r["bdone"] for r in rust):
-        ok = False
+    for i in range(len(runs["basalt0"])):
+        n = " ".join(str(runs[k][i]["n"]) for k in names)
+        resumed = " ".join(str(runs[k][i]["resumed"]) for k in names)
+        tok_s = " ".join(fmt(runs[k][i]["tok_s"]) for k in names)
+        drafts = "  ".join(f"{k} {fmt(runs[k][i]['acc'])}/{fmt(runs[k][i]['off'])}/{fmt(runs[k][i]['win'])}"
+                           for k in ("basalt8", "rust8"))
+        eq00 = common_prefix(runs["rust0"][i]["tokens"], runs["basalt0"][i]["tokens"], MAX_NEW)
+        eq80 = common_prefix(runs["rust8"][i]["tokens"], runs["rust0"][i]["tokens"], MAX_NEW)
+        eq88 = common_prefix(runs["rust8"][i]["tokens"], runs["basalt8"][i]["tokens"], MAX_NEW)
+        print(f"step {i + 1}: n {n}  resumed {resumed}  tok_s {tok_s}  drafts {drafts}  "
+              f"equal rust0/basalt0 {eq00}  rust8/rust0 {eq80}  rust8/basalt8 {eq88}")
+        for k in names:
+            if runs[k][i]["n"] != runs["basalt0"][i]["n"] or runs[k][i]["resumed"] != runs["basalt0"][i]["resumed"]:
+                ok = False
+        for k in ("rust0", "rust8"):
+            if not runs[k][i]["bdone"]:
+                ok = False
+        if runs["rust8"][i]["tokens"] != runs["rust0"][i]["tokens"]:
+            ok = False                               # rust 8 vs rust 0 must be every token in every step
     print("TALK OK" if ok else "TALK DIFFERS")
     return 0
 

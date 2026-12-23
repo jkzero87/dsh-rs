@@ -162,8 +162,9 @@ where
                             send(&mut writer, &mut write_ok, &done_line(n, n - resumed, ms, "length"));
                             send(&mut writer, &mut write_ok, "BADM 0 2");
                         }
-                        Event::Token(id) => {
-                            send(&mut writer, &mut write_ok, &format!("BT 0 {id}"));
+                        Event::Tokens(ids) => {
+                            let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+                            send(&mut writer, &mut write_ok, &format!("BT 0 {}", ids.join(" ")));
                         }
                     },
                 );
@@ -186,8 +187,8 @@ where
                                 &mut writer,
                                 &mut write_ok,
                                 &format!(
-                                    "BDONE 0 {tokens} {word} {:.1} 0 0 {tokens} 0 0 0 0",
-                                    run.decode_ms
+                                    "BDONE 0 {tokens} {word} {:.1} {} {} {} 0 0 0 0",
+                                    run.decode_ms, run.drafts_accepted, run.drafts_offered, run.windows
                                 ),
                             );
                         }

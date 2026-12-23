@@ -31,17 +31,17 @@ pub enum Finish {
     Cancel,
 }
 
-/// What one run tells its caller along the way: where the read resumed, when the read is over, and every
-/// generated token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What one run tells its caller along the way: where the read resumed, when the read is over, and every window
+/// the decode made.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// The position the run resumes at, before the read starts.
     Resumed(usize),
     /// The prompt is read: after `end_prompt` and before the first decode. A read that was cancelled sends no
     /// `ReadDone`.
     ReadDone,
-    /// One generated token, after its `decode_kept`.
-    Token(i32),
+    /// One window's sent tokens in order, after its `decode_kept`.
+    Tokens(Vec<i32>),
 }
 
 /// What one run does over its input: where the read stops, how many tokens it makes, which generated tokens end
@@ -80,6 +80,12 @@ pub struct Run {
     pub resumed_at: usize,
     /// Why the run ended.
     pub finish: Finish,
+    /// The drafts the windows offered (the rows after the first, across the windows).
+    pub drafts_offered: usize,
+    /// The drafts the windows accepted, at most the ones each window sent.
+    pub drafts_accepted: usize,
+    /// The decode windows the run made.
+    pub windows: usize,
 }
 
 /// The most snapshots one conversation keeps.
@@ -145,8 +151,8 @@ impl Conversation {
     /// Runs `input` on the conversation, reading only what the resume point leaves, taking a snapshot at every
     /// stop between the resume point and the end of the read, generating `max_new` tokens and leaving the
     /// conversation at the tokens the engine consumed. `on_event` sees the resume point before the read,
-    /// `Event::ReadDone` after `end_prompt` and before the first decode, and every generated token after its
-    /// `decode_kept`; a read that was cancelled sends no `ReadDone`. A generated token in `eos` ends the run with
+    /// `Event::ReadDone` after `end_prompt` and before the first decode, and one `Event::Tokens` per window
+    /// after its `decode_kept`; a read that was cancelled sends no `ReadDone`. A generated token in `eos` ends the run with
     /// `Finish::Stop`; the cancel flag ending the run early gives `Finish::Cancel` (a read cancel restores the
     /// newest kept snapshot, a write cancel keeps the tokens so far). On any engine error the conversation
     /// empties out (live and snapshots) before the error comes back: a half-read conversation is never reused.
@@ -200,6 +206,9 @@ impl Conversation {
                 decode_ms: 0.0,
                 resumed_at: 0,
                 finish: Finish::Cancel,
+                drafts_offered: 0,
+                drafts_accepted: 0,
+                windows: 0,
             });
         }
 
@@ -275,54 +284,119 @@ impl Conversation {
             }
         }
 
-        // 4. end_prompt, then the decode loop: the cancel flag is checked before every decode, a generated token
-        // in eos ends the run with Stop, and on_event sees every generated token after decode_kept. ReadDone
-        // comes after end_prompt and before the first decode; the cancelled read above never comes here.
+        // 4. end_prompt, then the decode loop: the cancel flag is checked before every window, a generated token
+        // in eos ends the run with Stop, and on_event sees one Event::Tokens per window after its decode_kept.
+        // ReadDone comes after end_prompt and before the first window; the cancelled read above never comes here.
+        // With drafts the window holds the carried token plus the drafter's proposals, one window verifies them
+        // and keeps the accepted prefix; with w = 1 no draft or own_window call is made at all.
         engine.end_prompt(slot)?;
         on_event(Event::ReadDone);
         let prompt_ms = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
         let want_logits = want_top20 && max_new > 0 && engine.n_vocab() > 0;
-        let mut row_tokens = [0i32; 1];
         // No logits buffer is allocated when the run does not ask for the top 20.
         let mut logits: Vec<f32> = if want_logits {
             vec![0f32; engine.n_vocab() as usize]
         } else {
             Vec::new()
         };
+        let win = w.max(1) as usize;
+        let mut window: Vec<i32> = vec![0; win];
+        let mut picks: Vec<i32> = vec![0; win];
+        let mut draft_ids: Vec<i32> = vec![0; win];
+        let mut draft_chance: Vec<f32> = vec![0.0; win];
+        let mut drafts: Vec<i32> = Vec::new();
+        let mut chances: Vec<f32> = Vec::new();
         let mut tokens: Vec<i32> = Vec::with_capacity(max_new);
         let mut top20: Vec<i32> = Vec::new();
         let mut last = input[n - 1]; // the first window decodes the last input token
         let mut pos = n as i64 - 1;
+        let mut made = 0usize;
+        let mut windows = 0usize;
+        let mut drafts_offered = 0usize;
+        let mut drafts_accepted = 0usize;
         let mut finish = Finish::Length;
-        while tokens.len() < max_new {
+        while made < max_new {
             if cancelled(cancel) {
                 finish = Finish::Cancel;
                 break;
             }
-            engine.kv_back(slot, pos + 1)?;
+            // The window's rows: the carried token alone, or it plus the drafter's proposals when it sets the
+            // length over its own drafts.
+            let mut t = 1usize;
+            if !drafts.is_empty() {
+                let room = (drafts.len() + 1)
+                    .min(w as usize)
+                    .min(max_new - made)
+                    .min((engine.max_context() - pos).max(0) as usize)
+                    .max(1);
+                let own = engine.own_window(slot, &chances, drafts.len() as i32)? as usize;
+                t = own.clamp(1, room);
+            }
+            // The window: the carried token plus the first T - 1 drafts, verified in one window; own_drafts tells
+            // the engine those rows are the drafter's own proposal.
+            window[0] = last;
+            window[1..t].copy_from_slice(&drafts[..t - 1]);
+            engine.kv_back(slot, pos + t as i64)?;
             engine.decode(
                 slot,
-                &[last],
+                &window[..t],
                 pos,
-                &mut row_tokens,
+                &mut picks[..t],
                 if tokens.is_empty() && want_logits {
                     Some(&mut logits[..])
                 } else {
                     None
                 },
+                t > 1,
             )?;
-            engine.decode_kept(slot, 1)?;
-            last = row_tokens[0];
-            pos += 1;
+            // The accepted prefix: while the next draft equals the pick before it, it is accepted.
+            let mut a = 0usize;
+            while a + 1 < t && window[a + 1] == picks[a] {
+                a += 1;
+            }
+            // How many the window sends: picks[0..=a] in order, stopping after an end token or at max_new.
+            let mut keep = 0usize;
+            let mut ends = false;
+            while keep <= a && made + keep < max_new {
+                keep += 1;
+                if eos.contains(&picks[keep - 1]) {
+                    ends = true;
+                    break;
+                }
+            }
+            engine.decode_kept(slot, keep as i32)?;
             if tokens.is_empty() && want_logits {
                 top20 = top_k(&logits, 20);
             }
-            on_event(Event::Token(last));
-            tokens.push(last);
-            if eos.contains(&last) {
+            let sent = picks[..keep].to_vec();
+            tokens.extend_from_slice(&sent);
+            on_event(Event::Tokens(sent));
+            drafts_offered += t - 1;
+            drafts_accepted += a.min(keep - 1);
+            windows += 1;
+            made += keep;
+            last = picks[keep - 1];
+            pos += keep as i64;
+            if ends {
                 finish = Finish::Stop;
                 break;
+            }
+            // The next window's drafts, for the models that have a drafter and the room for one.
+            if made < max_new && w > 1 {
+                let want = (w - 1) as usize;
+                let n_drafts = engine.draft(
+                    slot,
+                    last,
+                    pos,
+                    want as i32,
+                    &mut draft_ids[..want],
+                    &mut draft_chance[..want],
+                )?;
+                drafts.clear();
+                chances.clear();
+                drafts.extend_from_slice(&draft_ids[..n_drafts as usize]);
+                chances.extend_from_slice(&draft_chance[..n_drafts as usize]);
             }
         }
 
@@ -343,6 +417,9 @@ impl Conversation {
             decode_ms,
             resumed_at: resume,
             finish,
+            drafts_offered,
+            drafts_accepted,
+            windows,
         })
     }
 
@@ -377,6 +454,9 @@ impl Conversation {
             decode_ms: 0.0,
             resumed_at: resume,
             finish: Finish::Cancel,
+            drafts_offered: 0,
+            drafts_accepted: 0,
+            windows: 0,
         })
     }
 

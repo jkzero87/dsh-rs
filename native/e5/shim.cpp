@@ -117,14 +117,14 @@ int32_t shim_end_prompt(void* vctx, int32_t slot) {
 }
 
 int32_t shim_decode(void* vctx, int32_t slot, const int32_t* tokens, int32_t n, int64_t pos, int32_t* row_tokens,
-                    float* logits) {
+                    float* logits, int32_t own_drafts) {
     ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
     if (n < 0 || (n > 0 && (tokens == nullptr || row_tokens == nullptr))) {
         ctx.error.clear();
         ctx.error = "decode: null tokens or row_tokens";
         return 1;
     }
-    return on_session(ctx, slot, [tokens, n, pos, row_tokens, logits](basalt::model::ModelSession& s) {
+    return on_session(ctx, slot, [tokens, n, pos, row_tokens, logits, own_drafts](basalt::model::ModelSession& s) {
         basalt::model::DecodeRequest dr;
         dr.tokens = tokens;
         dr.n_tokens = n;
@@ -136,8 +136,59 @@ int32_t shim_decode(void* vctx, int32_t slot, const int32_t* tokens, int32_t n, 
         }
         dr.logits = logits;     // null: the caller asks for no logits
         dr.sampling = nullptr;  // greedy: no sampling
+        dr.drawn_drafts = own_drafts != 0;  // the rows after the first are the drafter's own proposal
         return s.decode_window(dr);
     });
+}
+
+int32_t shim_draft(void* vctx, int32_t slot, int32_t anchor, int64_t pos, int32_t want, int32_t* ids, float* chance,
+                   int32_t cap, int32_t* n) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    if (n == nullptr || want < 0 || cap < 0 || (want > 0 && (ids == nullptr || chance == nullptr))) {
+        ctx.error = "draft: null buffer or a negative count";
+        return 1;
+    }
+    try {
+        if (basalt::model::ModelSession* s = session_at(ctx, slot)) {
+            *n = 0;
+            if (basalt::model::Result r = s->draft_begin(anchor, pos, want); !r.ok()) {
+                // A model with no drafter is not an error: it offers no drafts.
+                if (r.status == basalt::model::Status::NotImplemented) return 0;
+                ctx.error = r.message.empty() ? "the session refused the draft" : r.message;
+                return 1;
+            }
+            int made = 0;
+            if (basalt::model::Result r = s->draft_end(ids, chance, cap, made, {}); !r.ok()) {
+                if (r.status == basalt::model::Status::NotImplemented) {
+                    *n = 0;
+                    return 0;
+                }
+                ctx.error = r.message.empty() ? "the session refused the drafts" : r.message;
+                return 1;
+            }
+            *n = made;
+            return 0;
+        }
+    } catch (const std::exception& e) {
+        ctx.error = e.what();
+    } catch (...) {
+        ctx.error = "an unknown C++ exception";
+    }
+    return 1;
+}
+
+int32_t shim_own_window(void* vctx, int32_t slot, const float* chance, int32_t n) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    try {
+        if (basalt::model::ModelSession* s = session_at(ctx, slot)) return s->own_window(chance, n);
+    } catch (const std::exception& e) {
+        ctx.error = e.what();
+    } catch (...) {
+        ctx.error = "an unknown C++ exception";
+    }
+    return -1;  // an exception ends in -1; its text is in last_error
 }
 
 int32_t shim_kept(void* vctx, int32_t slot, int32_t rows) {
@@ -269,6 +320,8 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     api.end_prompt = &shim_end_prompt;
     api.decode = &shim_decode;
     api.kept = &shim_kept;
+    api.draft = &shim_draft;
+    api.own_window = &shim_own_window;
     api.kv_trim = &shim_kv_trim;
     api.trim_kv = &shim_trim_kv;
     api.kv_room_take = &shim_kv_room_take;

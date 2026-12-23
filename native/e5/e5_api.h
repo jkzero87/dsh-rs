@@ -34,12 +34,21 @@ typedef struct E5Api {
                                                      ///< from a complete one
     int32_t (*end_prompt)(void*, int32_t slot);     ///< the prompt is read: workspaces a part kept go back
     int32_t (*decode)(void*, int32_t slot, const int32_t* tokens, int32_t n, int64_t pos, int32_t* row_tokens,
-                      float* logits);               ///< greedy window of n tokens at pos; row_tokens[i] the pick after
+                      float* logits, int32_t own_drafts); ///< greedy window of n tokens at pos; row_tokens[i] the pick after
                                                     ///< row i ([n]); logits (may be null) the n_vocab logits after the
-                                                    ///< window's last row
+                                                    ///< window's last row; own_drafts: the rows after the first are
+                                                    ///< the drafter's own proposal, in order (drawn_drafts)
     int32_t (*kept)(void*, int32_t slot, int32_t rows);  ///< commits the last window's `rows` kept rows (decode_kept):
                                                     ///< a model that settles its recurrent state per window (Qwen4)
                                                     ///< updates it only here
+    int32_t (*draft)(void*, int32_t slot, int32_t anchor, int64_t pos, int32_t want, int32_t* ids, float* chance,
+                     int32_t cap, int32_t* n);        ///< draft_begin(anchor, pos, want) then draft_end(ids, chance,
+                                                    ///< cap, n, {}): at most cap drafts after the anchor (the token at
+                                                    ///< pos), *n the count; Status::NotImplemented from either is not
+                                                    ///< an error and leaves *n = 0
+    int32_t (*own_window)(void*, int32_t slot, const float* chance, int32_t n); ///< own_window(chance, n): the rows the
+                                                    ///< drafter's own next window may hold over its n drafts; -1 on
+                                                    ///< an exception
     int32_t (*kv_trim)(void*, int32_t slot, int64_t positions);  ///< gives the pool back the cells past `positions`
                                                     ///< (0: the conversation left the card)
     int32_t (*trim_kv)(void*, int32_t slot, int64_t keep);       ///< trims the elastic KV to at least `keep`
