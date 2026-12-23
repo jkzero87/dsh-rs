@@ -11,12 +11,16 @@
 //! preset's threshold); the retained tail is 17% of the trigger, rounded so
 //! an assistant message and all its tool results stay on the same side.
 //!
-//! The summarization request is a genuine prefix of the last routed request
-//! — the conversation's exact bytes up to the end of the range, then dsh's
-//! instruction as the final user message, then the same tail with the
-//! summary's token cap — so the provider's KV cache is reused. The effort is
-//! the session's: Qwen4's chat template renders it into the first system
-//! message, so a summary that thinks with a different effort shares no
+//! The summarization request continues the last routed request, so the
+//! provider's KV cache is reused (the 2026-12-23 audit: a summary that stops
+//! at the end of the range re-reads the conversation it never continued).
+//! When the whole conversation plus the summary's minimum room fits the window,
+//! the request is the conversation's exact bytes up to its messages end, then
+//! dsh's instruction as the final user message, then the same tail with the
+//! summary's token cap — a genuine continuation of the last request. When it
+//! does not fit, the request stops at the end of the range, as before. The
+//! effort is the session's: Qwen4's chat template renders it into the first
+//! system message, so a summary that thinks with a different effort shares no
 //! prefix at all. The cap is 16K, so thinking cannot eat the whole budget.
 //! A summary is rejected when it is empty, calls a tool, hits the token
 //! limit, or is not smaller than the range it replaces; up to
@@ -51,9 +55,14 @@
 //! [`MASK_HEAD_CHARS`] characters survive, with [`MASK_MARKER`] between;
 //! observation masking, arXiv 2508.21433 — masking old tool outputs matches
 //! LLM summarization at about half the cost). When the rewrite alone lands
-//! the estimate at or below 90% of the trigger, no summary is asked for;
-//! otherwise the rewrite applies anyway and the summary runs on what
-//! remains. Each rewritten message is logged as one `compaction/prune` event
+//! the estimate at or below 90% of the trigger, no summary is asked for.
+//! Otherwise the 2026-12-23 audit decides: when the whole conversation plus
+//! the summary's minimum room fits the window, the rewrite does NOT land
+//! before the
+//! summary (rewriting old results would break the cached prefix) — it lands
+//! only if the summary fails; when it does not fit, the rewrite applies and
+//! the summary runs on what remains, as before. Each rewritten message is
+//! logged as one `compaction/prune` event
 //! carrying its message index, the mode (`trim` or `mask`) and the character
 //! budgets; the log keeps the full original tool/result (dsh replaces the
 //! event, dsh-rs does not — a fourth divergence, documented), so a resumed
@@ -89,6 +98,10 @@ const FALLBACK_RATIO: f64 = 0.25;
 /// thinking cannot eat the whole budget (the 2026-12-21 audit: a summary
 /// that ran 2.5 minutes spent the old 8K cap on reasoning).
 pub const SUMMARY_MAX_TOKENS: u32 = 16_384;
+/// The room a whole-conversation summary needs: summaries wrote a median of
+/// 6,228 tokens over 136 real ones, and the server fits `max_completion_tokens`
+/// to the room left.
+pub const SUMMARY_MIN_ROOM: u64 = 8_192;
 /// Summary attempts after the first (the preset's `compactionRetries`).
 pub const COMPACTION_RETRIES: u32 = 2;
 /// After a failed summary the loop does not ask for another right away: the
@@ -483,10 +496,15 @@ impl Compactor {
         }
     }
 
-    /// The on-demand compaction (the window's `/compact`): whatever the
-    /// estimate, the rewrite plan applies and the summary runs on what
-    /// remains, with the same tail, user ledger and events as the automatic
-    /// path. Differences from [`Compactor::before_call`]:
+    /// The on-demand compaction (the window's `/compact`): the same
+    /// whole-conversation choice as [`Compactor::before_call`], priced by
+    /// this call's before figure — when the whole conversation plus the
+    /// summary's minimum room fits the window the summary continues the last routed
+    /// request and the rewrite plan does NOT land first (it lands only if the
+    /// summary fails); when it does not fit, the plan lands first and the
+    /// summary stops at the range end, as before. The tail, user ledger and
+    /// events are the automatic path's. Differences from
+    /// [`Compactor::before_call`]:
     ///
     /// - it ignores the failure mark — the user asked for it — but a failure
     ///   still sets it and a success clears it, so the automatic path's
@@ -524,22 +542,29 @@ impl Compactor {
             Some(value) => (value, false),
             None => (conversation.messages_end() as f64 * FALLBACK_RATIO, true),
         };
-        // The rewrite plan, priced by the same tail the automatic path uses:
-        // whatever the estimate, the plan applies and the summary runs on
-        // what remains. The tail's structure keeps the fallback density: the
-        // tail decides how much recent context stays out of the summary, and
-        // a scripted or degenerate basis must not stretch the tail over the
-        // whole conversation and turn every compact into "nothing". The
-        // figures — the estimate above, the range's token counts below —
-        // price by the basis's measured ratio when one exists.
+        // The rewrite plan, priced by the same tail the automatic path uses.
+        // The tail's structure keeps the fallback density: the tail decides
+        // how much recent context stays out of the summary, and a scripted or
+        // degenerate basis must not stretch the tail over the whole
+        // conversation and turn every compact into "nothing". The figures —
+        // the estimate above, the range's token counts below — price by the
+        // basis's measured ratio when one exists.
         let tail_start = self.tail_start_at(conversation, FALLBACK_RATIO);
         let ratio = self.ratio();
-        if let Some(tail_start) = tail_start {
-            let plan = self.rewrite_plan_at(conversation, tail_start);
-            if !plan.is_empty() {
-                self.apply_prune_plan(conversation, log, &plan, before);
-                self.changed = true;
-            }
+        // The plan is priced on the unchanged conversation, then the
+        // whole-conversation choice is made with this call's before figure
+        // (the 2026-12-23 audit): when it fits, the plan does NOT land first
+        // and the summary continues the last routed request; it lands only if
+        // the summary fails. When it does not fit, the plan lands first and
+        // the summary stops at the range end, as before.
+        let plan = match tail_start {
+            Some(tail_start) => self.rewrite_plan_at(conversation, tail_start),
+            None => Vec::new(),
+        };
+        let whole = fits_whole(before);
+        if !whole && !plan.is_empty() {
+            self.apply_prune_plan(conversation, log, &plan, before);
+            self.changed = true;
         }
         // Nothing before the tail to summarize: no model call, no events.
         let Some(range) = tail_start.and_then(|tail_start| self.range_at(conversation, tail_start, ratio))
@@ -565,6 +590,7 @@ impl Compactor {
             &range,
             instructions,
             true,
+            whole,
         ) {
             CompactOutcome::Done => {
                 // A success clears the failure mark, as the automatic path's
@@ -588,6 +614,13 @@ impl Compactor {
                 // A failure still sets the mark, as the automatic path's
                 // does — the user asked for this one, not for a retry.
                 self.failure_mark = Some(before);
+                // When the summary ran on the whole conversation the plan did
+                // not land first. The conversation has not changed, so the
+                // plan's offsets are still valid: land it now.
+                if whole && !plan.is_empty() {
+                    self.apply_prune_plan(conversation, log, &plan, before);
+                    self.changed = true;
+                }
                 CompactNow::Failed(rejection)
             }
         }
@@ -596,10 +629,16 @@ impl Compactor {
     /// The pre-call check (requirement 5): compact when the estimate crosses
     /// the trigger. Piece 9c: the model-free rewrite pass (trim, then mask)
     /// prices out first — when it alone lands the estimate at or below 90%
-    /// of the trigger, the plan applies and no summary is asked for;
-    /// otherwise the plan applies anyway and the summary runs on what
-    /// remains. Returns `Err` when the loop must stop — the next request
-    /// cannot fit the window and nothing could shrink it.
+    /// of the trigger, the plan applies and no summary is asked for. The
+    /// 2026-12-23 audit decides the summary request's shape from the estimate
+    /// ([`fits_whole`]): when the whole conversation plus the summary's
+    /// minimum room fits the window, the plan does NOT land first and the summary
+    /// continues the last routed request (the whole conversation, then the
+    /// instruction), so the provider's KV cache is reused; the plan lands
+    /// only if the summary fails. When it does not fit, the plan lands first
+    /// and the summary stops at the range end, as before. Returns `Err` when
+    /// the loop must stop — the next request cannot fit the window and
+    /// nothing could shrink it.
     ///
     /// `user_ledger` is the session's ledger of user-typed messages
     /// (piece 9b): `Some` to write the checkpoint's verbatim block, `None`
@@ -622,27 +661,30 @@ impl Compactor {
         if estimate <= self.compact_at as f64 {
             return Ok(());
         }
-        // Piece 9c: the model-free pass prices out first — trim the results
-        // over the prune threshold, mask the rest over the mask threshold.
-        // When the rewrite alone lands the estimate at or below 90% of the
-        // trigger, it applies and no summary is asked for; otherwise it
-        // applies anyway and the summary runs on what remains.
+        // Piece 9c: the model-free pass prices out — trim the results over
+        // the prune threshold, mask the rest over the mask threshold. When
+        // the rewrite alone lands the estimate at or below 90% of the
+        // trigger, it applies and no summary is asked for.
         let plan = self.rewrite_plan(conversation);
         let savings = self.prune_savings(&plan);
-        if !plan.is_empty() {
+        if !plan.is_empty() && estimate - savings <= 0.9 * self.compact_at as f64 {
             self.apply_prune_plan(conversation, log, &plan, estimate);
             self.changed = true;
-            if estimate - savings <= 0.9 * self.compact_at as f64 {
-                return Ok(());
-            }
+            return Ok(());
         }
         // The 2026-12-21 audit: after a failed summary the loop retried at
         // every step above the trigger, spending minutes on summaries that
         // kept failing. Wait for the conversation to grow before asking for
-        // another one, and say so when the wait holds a step.
+        // another one, and say so when the wait holds a step. While it waits
+        // no summary is asked for, so the cache prefix is not at stake and
+        // the plan still lands.
         if let Some(mark) = self.failure_mark
             && estimate - mark < SUMMARY_RETRY_GROWTH_TOKENS
         {
+            if !plan.is_empty() {
+                self.apply_prune_plan(conversation, log, &plan, estimate);
+                self.changed = true;
+            }
             let grown = estimate - mark;
             eprintln!(
                 "compaction: the last summary failed; not asking for another until the conversation grows by {:.0} more tokens (it grew {:.0} since the failure)",
@@ -660,7 +702,20 @@ impl Compactor {
             // request fits the window even if not the trigger.
             return Ok(());
         }
-        match self.compact(conversation, summarizer, log, turn, user_ledger) {
+        // The 2026-12-23 audit: when the whole conversation plus the
+        // summary's minimum room fits the window, the summary continues the last
+        // routed request (the whole conversation, then the instruction), so
+        // the provider's KV cache is reused. The plan does NOT land first —
+        // rewriting old results would break the prefix; it lands only if the
+        // summary fails, when the conversation's offsets are still valid.
+        // When it does not fit, the plan lands first and the summary stops at
+        // the range end, as before.
+        let whole = fits_whole(estimate);
+        if !whole && !plan.is_empty() {
+            self.apply_prune_plan(conversation, log, &plan, estimate);
+            self.changed = true;
+        }
+        match self.compact(conversation, summarizer, log, turn, user_ledger, whole) {
             CompactOutcome::Done => {
                 self.failure_mark = None;
                 let after = self.estimate(conversation).unwrap_or(estimate);
@@ -687,10 +742,16 @@ impl Compactor {
                 // failure so the next call above the trigger waits for growth
                 // before asking for another summary.
                 self.failure_mark = Some(estimate);
-                // Piece 9c: the summary failed. The plan already landed
-                // before the summary call, so the conversation is priced
-                // again as it stands and only then decided between
-                // continuing and the window error.
+                // When the summary ran on the whole conversation the plan did
+                // not land first. The conversation has not changed, so the
+                // plan's offsets are still valid: land it now, then price the
+                // conversation as it stands and decide between continuing and
+                // the window error. When the summary stopped at the range end
+                // the plan already landed before the call.
+                if whole && !plan.is_empty() {
+                    self.apply_prune_plan(conversation, log, &plan, estimate);
+                    self.changed = true;
+                }
                 let after = self.estimate(conversation).unwrap_or(estimate);
                 if after > CONTEXT_WINDOW as f64 {
                     Err(format!(
@@ -717,10 +778,13 @@ impl Compactor {
         user_ledger: Option<&mut UserLedger>,
     ) -> bool {
         // Per call: the flag reflects the last call of the two (the loop
-        // also reads the returned bool, which is the same outcome).
+        // also reads the returned bool, which is the same outcome). The
+        // summary stops at the range end (whole = false): the server just
+        // rejected a request for length, so the window is tight and the
+        // prune plan lands first, as before.
         self.changed = false;
         matches!(
-            self.compact(conversation, summarizer, log, turn, user_ledger),
+            self.compact(conversation, summarizer, log, turn, user_ledger, false),
             CompactOutcome::Done
         )
     }
@@ -863,6 +927,7 @@ impl Compactor {
     /// `compaction/start`, ask for the summary (up to `1 + COMPACTION_RETRIES`
     /// attempts, each checked), splice the checkpoint in place, and log
     /// `compaction/summary` + `compaction/end` — or close with the failure.
+    /// `whole` is the summary request's shape ([`Compactor::compact_range`]).
     fn compact(
         &mut self,
         conversation: &mut Conversation,
@@ -870,20 +935,39 @@ impl Compactor {
         log: &mut impl SessionLog,
         turn: u64,
         user_ledger: Option<&mut UserLedger>,
+        whole: bool,
     ) -> CompactOutcome {
         let Some(range) = self.select_range(conversation) else {
             return CompactOutcome::EmptyRange;
         };
-        self.compact_range(conversation, summarizer, log, turn, user_ledger, &range, None, false)
+        self.compact_range(
+            conversation,
+            summarizer,
+            log,
+            turn,
+            user_ledger,
+            &range,
+            None,
+            false,
+            whole,
+        )
     }
 
     /// One compaction transaction on a known range: log `compaction/start`,
     /// ask for the summary (up to `1 + COMPACTION_RETRIES` attempts, each
     /// checked), splice the checkpoint in place, and log `compaction/summary`
-    /// + `compaction/end` — or close with the failure. The automatic path
+    /// and `compaction/end` — or close with the failure. The automatic path
     /// ([`Compactor::compact`]) reaches it with dsh's instruction alone;
     /// [`Compactor::compact_now`] reaches it with the text the user asked to
     /// preserve in particular appended to the instruction.
+    ///
+    /// `whole` decides the summary request's shape (the 2026-12-23 audit).
+    /// When `false`, the request is the conversation's exact bytes up to the
+    /// end of the range, then the instruction — a prefix of the last routed
+    /// request up to the range end, as before. When `true`, the request is
+    /// the whole conversation up to its messages end, then the instruction:
+    /// the summary continues the last routed request, so the provider's KV
+    /// cache is reused. The splice, the checks and the retries do not change.
     #[allow(clippy::too_many_arguments)]
     fn compact_range(
         &mut self,
@@ -895,6 +979,7 @@ impl Compactor {
         range: &Range,
         instruction: Option<&str>,
         on_demand: bool,
+        whole: bool,
     ) -> CompactOutcome {
         let Some(compaction_id) = uuid_v4() else {
             return CompactOutcome::Failed("no uuid for the compaction id".to_string());
@@ -951,27 +1036,52 @@ impl Compactor {
             None => String::new(),
         };
 
-        // The summary request: the conversation's exact bytes up to the end
-        // of the range, the instruction as the final user message, and the
-        // same tail with the summary's token cap. The instruction is dsh's,
-        // byte-identical when the user gave no text; with text, the text the
-        // user asked to preserve in particular goes at the end of it — the
-        // constant ends with a line break, so the text starts on its own.
-        let owned_instruction;
-        let instruction_text = match instruction.map(str::trim) {
-            Some(text) if !text.is_empty() => {
-                owned_instruction = format!(
-                    "{COMPACTION_INSTRUCTION}The user asked to preserve in particular: {text}"
-                );
-                &owned_instruction
-            }
-            _ => COMPACTION_INSTRUCTION,
+        // The summary request, in the shape `whole` picked (the 2026-12-23
+        // audit). The instruction is dsh's, byte-identical when the user gave
+        // no text; with text, the text the user asked to preserve in
+        // particular goes at the end of it — the constant ends with a line
+        // break, so the text starts on its own.
+        //
+        // - whole = false: the conversation's exact bytes up to the end of
+        //   the range, then the instruction as the final user message, then
+        //   the same tail with the summary's token cap.
+        // - whole = true: the whole conversation up to its messages end, then
+        //   the instruction — the summary continues the last routed request,
+        //   so the provider's KV cache is reused instead of re-reading the
+        //   conversation. The instruction carries the tail line
+        //   ([`whole_tail_line`]) telling the model the last messages stay in
+        //   the conversation, so it summarizes what comes before them.
+        let request = if whole {
+            let n = conversation
+                .message_spans()
+                .len()
+                .saturating_sub(range.last + 1);
+            let owned_text = match instruction.map(str::trim) {
+                Some(text) if !text.is_empty() => format!(
+                    "{COMPACTION_INSTRUCTION}{}The user asked to preserve in particular: {text}",
+                    whole_tail_line(n)
+                ),
+                _ => format!("{COMPACTION_INSTRUCTION}{}", whole_tail_line(n)),
+            };
+            let messages_end = conversation.messages_end();
+            conversation.summary_request(messages_end, SUMMARY_MAX_TOKENS, &owned_text)
+        } else {
+            let owned_instruction;
+            let instruction_text = match instruction.map(str::trim) {
+                Some(text) if !text.is_empty() => {
+                    owned_instruction = format!(
+                        "{COMPACTION_INSTRUCTION}The user asked to preserve in particular: {text}"
+                    );
+                    &owned_instruction
+                }
+                _ => COMPACTION_INSTRUCTION,
+            };
+            conversation.summary_request(
+                range.end_offset,
+                SUMMARY_MAX_TOKENS,
+                instruction_text,
+            )
         };
-        let request = conversation.summary_request(
-            range.end_offset,
-            SUMMARY_MAX_TOKENS,
-            instruction_text,
-        );
 
         let mut rejection = String::new();
         for _attempt in 0..=COMPACTION_RETRIES {
@@ -1217,4 +1327,24 @@ fn tool_result_message_len(content: &str, tool_call_id: &str) -> usize {
     out.push_str(&json_string(tool_call_id));
     out.push('}');
     out.len()
+}
+
+/// Whether a whole-conversation summary fits the window (the 2026-12-23
+/// audit): the estimate plus the summary's minimum room ([`SUMMARY_MIN_ROOM`])
+/// must stay inside the context window, so the summary request — the whole
+/// conversation, then the instruction, then the tail with the cap — cannot
+/// overflow it. When it fits, the summary continues the last routed request and
+/// the provider's KV cache is reused; when it does not, the summary stops at the
+/// range end and the prune plan lands first, as before.
+fn fits_whole(estimate: f64) -> bool {
+    estimate + SUMMARY_MIN_ROOM as f64 <= CONTEXT_WINDOW as f64
+}
+
+/// The tail line of the whole-conversation summary instruction: the last `n`
+/// messages stay in the conversation word for word after the checkpoint, so
+/// the model summarizes what comes before them and does not repeat them.
+fn whole_tail_line(n: usize) -> String {
+    format!(
+        "- The last {n} messages before this one stay in the conversation word for word after your checkpoint. Summarize what comes before them and do not repeat them.\n"
+    )
 }

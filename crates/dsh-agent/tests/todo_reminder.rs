@@ -435,10 +435,14 @@ fn the_reminder_fires_once_after_a_compaction() {
         .position(|e| matches!(e, Ev::Prune | Ev::Summary(_)))
         .expect("the script's sizes compact");
 
-    // When the compaction opens with the summary, it carries the
-    // summarizer's scripted text.
-    if let Ev::Summary(text) = &timeline[first_compaction] {
-        assert_eq!(text, "the work so far.", "the summarizer's script runs");
+    // When the compaction opens with the summary, the event carries the
+    // summary request: the conversation fits, so the plan did not land first
+    // and the summarizer was asked with the checkpoint instruction.
+    if let Ev::Summary(request) = &timeline[first_compaction] {
+        assert!(
+            request.contains("CONTEXT CHECKPOINT COMPACTION"),
+            "the compaction opened with the summary request: the summarizer was asked"
+        );
     }
 
     // No request before the compaction carries a reminder; every reminder

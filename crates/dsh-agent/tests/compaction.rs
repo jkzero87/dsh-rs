@@ -16,11 +16,12 @@ use dsh_agent::agent_loop::{
     run_logged_compacting,
 };
 use dsh_agent::compaction::{
-    CHECKPOINT_PREAMBLE, COMPACTION_RETRIES, Compactor, CompactNow,
-    MASK_HEAD_CHARS, MASK_MARKER, PRUNE_HEAD_CHARS, PRUNE_MARKER, PRUNE_TAIL_CHARS,
-    PRUNE_THRESHOLD_CHARS, Summarizer, SUMMARY_CLOSE_TAG, SUMMARY_MAX_TOKENS, SUMMARY_OPEN_TAG,
-    SUMMARY_RETRY_GROWTH_TOKENS, USER_MESSAGES_HEADING, USER_MESSAGES_LIMIT, UserEntry, UserLedger,
-    mask_text, prune_text, user_messages_block,
+    CHECKPOINT_PREAMBLE, COMPACTION_RETRIES, Compactor, CompactNow, CONTEXT_WINDOW, MASK_HEAD_CHARS,
+    MASK_MARKER, PRUNE_HEAD_CHARS, PRUNE_MARKER, PRUNE_TAIL_CHARS, PRUNE_THRESHOLD_CHARS, Summarizer,
+    SUMMARY_CLOSE_TAG, SUMMARY_MAX_TOKENS, SUMMARY_MIN_ROOM, SUMMARY_OPEN_TAG,
+    SUMMARY_RETRY_GROWTH_TOKENS,
+    USER_MESSAGES_HEADING, USER_MESSAGES_LIMIT, UserEntry, UserLedger, mask_text, prune_text,
+    user_messages_block,
 };
 use dsh_agent::conversation::Conversation;
 use dsh_agent::live::OpeningMessage;
@@ -686,8 +687,9 @@ fn the_summary_request_is_the_previous_request_prefix_plus_the_instruction() {
         requests: Vec::new(),
     };
     // The results stay under the mask threshold (600 characters), so the
-    // pre-call plan is empty and the summary request keeps its cached
-    // prefix: the masking tests below carry the mask scenarios.
+    // pre-call plan is empty. The conversation fits the window, so the
+    // summary continues the last routed request: it starts with the previous
+    // request's exact bytes up to that request's messages end.
     let mut tools = EchoTools {
         calls: Vec::new(),
         filler: VecDeque::from(vec![500; 8]),
@@ -719,23 +721,18 @@ fn the_summary_request_is_the_previous_request_prefix_plus_the_instruction() {
 
     let (before, summary, _after) = around_first_compaction(&events.snapshot());
 
-    // dsh's instruction is the final user message of the summary request:
-    // everything before it must be the previous request's exact bytes, up to
-    // the end of the compacted range.
-    let marker =
-        ",{\"role\":\"user\",\"content\":\"You are performing a CONTEXT CHECKPOINT COMPACTION.";
-    let instruction_at = summary
-        .find(marker)
-        .expect("the instruction is the final user message");
-    assert!(instruction_at > 0, "the range end is after the opening");
-    assert!(
-        before.len() > instruction_at,
-        "the previous request continued past the range end"
-    );
+    // The conversation fits, so the summary continues the last routed
+    // request: it starts with that request's exact bytes up to the end of its
+    // messages array. The conversation only grew by appending between the two
+    // requests, so that prefix is byte-identical.
+    let before_msgs_end = before
+        .find("],\"stream\":true")
+        .expect("the previous request has a messages array");
+    assert!(before_msgs_end > 0, "the opening is before the messages end");
     assert_eq!(
-        &before[..instruction_at],
-        &summary[..instruction_at],
-        "the summary request starts with the previous request's exact bytes up to the range end"
+        &summary[..before_msgs_end],
+        &before[..before_msgs_end],
+        "the summary request starts with the previous request's exact bytes up to its messages end"
     );
 
     // The tail: the same tools and effort, the summary's token cap instead
@@ -762,10 +759,10 @@ fn the_summary_request_is_the_previous_request_prefix_plus_the_instruction() {
 /// (crates/engine-prompt/src/encoder.rs), so a summary request with a
 /// different effort shares no prefix with the session and the provider
 /// re-reads the whole conversation. The summary request keeps the session's
-/// effort: with the session on "high", it is a genuine prefix of the last
-/// session request up to the end of the range — the session's exact bytes,
-/// then the instruction as the final user message, then the session's own
-/// tail with the summary's token cap.
+/// effort: with the session on "high", the conversation fits, so the summary
+/// continues the last routed request — the session's exact bytes up to its
+/// messages end, then the instruction as the final user message, then the
+/// session's own tail with the summary's token cap.
 #[test]
 fn the_summary_request_keeps_the_session_effort_so_it_stays_a_prefix() {
     let events = Events::new();
@@ -826,21 +823,16 @@ fn the_summary_request_keeps_the_session_effort_so_it_stays_a_prefix() {
     assert!(!summarizer.requests.is_empty(), "the summarizer was asked");
 
     // With the session on "high", the summary request is a genuine prefix of
-    // the last session request: the session's exact bytes up to the end of
-    // the range, then the instruction.
+    // the last session request: the session's exact bytes up to the end of its
+    // messages array (the conversation only grew by appending), then the
+    // instruction.
     let (last_request, summary, _after) = around_first_compaction(&events.snapshot());
-    let marker =
-        ",{\"role\":\"user\",\"content\":\"You are performing a CONTEXT CHECKPOINT COMPACTION.";
-    let instruction_at = summary
-        .find(marker)
-        .expect("the instruction is the final user message");
+    let last_msgs_end = last_request
+        .find("],\"stream\":true")
+        .expect("the last session request has a messages array");
     assert!(
-        last_request.len() > instruction_at,
-        "the last session request continued past the range end"
-    );
-    assert!(
-        summary.starts_with(&last_request[..instruction_at]),
-        "the summary request starts with the last session request's exact bytes up to the end of the range"
+        summary.starts_with(&last_request[..last_msgs_end]),
+        "the summary request starts with the last session request's exact bytes up to its messages end"
     );
     // The effort lives in the request (Qwen4 renders it into the first
     // system message): the summary request must carry the session's, or it
@@ -1697,6 +1689,7 @@ const MASK_MARK: &str =
 fn prune_scenario(
     pick: impl Fn(f64, f64) -> f64,
     big_chars: usize,
+    prompt_tokens: i64,
 ) -> (Conversation, Compactor, f64, f64) {
     let mut conversation = opened_conversation();
     conversation.push(&Message::Assistant {
@@ -1745,14 +1738,14 @@ fn prune_scenario(
     let before_pruned = scratch.request().len();
     scratch.push(&pruned);
     let pruned_bytes = scratch.request().len() - before_pruned;
-    let ratio = 3000.0 / bytes as f64;
+    let ratio = prompt_tokens as f64 / bytes as f64;
     let savings = (r1_bytes - pruned_bytes) as f64 * ratio;
 
     // The estimate of the next call, from a provisional compactor with the
     // same basis, before the trigger is chosen.
     let provisional = {
         let mut c = Compactor::new(3, 1);
-        c.on_response(bytes, messages_end, &usage(3000, 5));
+        c.on_response(bytes, messages_end, &usage(prompt_tokens, 5));
         c
     };
     let estimate = provisional
@@ -1760,7 +1753,7 @@ fn prune_scenario(
         .expect("the basis prices the estimate");
     let compact_at = pick(estimate, savings) as u64;
     let mut compactor = Compactor::new(3, compact_at);
-    compactor.on_response(bytes, messages_end, &usage(3000, 5));
+    compactor.on_response(bytes, messages_end, &usage(prompt_tokens, 5));
     (conversation, compactor, estimate, savings)
 }
 
@@ -1782,6 +1775,7 @@ fn prune_scenario(
 fn mask_scenario(
     pick: impl Fn(f64, f64) -> f64,
     big_chars: usize,
+    prompt_tokens: i64,
 ) -> (Conversation, Compactor, f64, f64) {
     let mut conversation = opened_conversation();
     conversation.push(&Message::Assistant {
@@ -1830,14 +1824,14 @@ fn mask_scenario(
     let before_masked = scratch.request().len();
     scratch.push(&masked);
     let masked_bytes = scratch.request().len() - before_masked;
-    let ratio = 3000.0 / bytes as f64;
+    let ratio = prompt_tokens as f64 / bytes as f64;
     let savings = (r1_bytes - masked_bytes) as f64 * ratio;
 
     // The estimate of the next call, from a provisional compactor with the
     // same basis, before the trigger is chosen.
     let provisional = {
         let mut c = Compactor::new(3, 1);
-        c.on_response(bytes, messages_end, &usage(3000, 5));
+        c.on_response(bytes, messages_end, &usage(prompt_tokens, 5));
         c
     };
     let estimate = provisional
@@ -1845,7 +1839,7 @@ fn mask_scenario(
         .expect("the basis prices the estimate");
     let compact_at = pick(estimate, savings) as u64;
     let mut compactor = Compactor::new(3, compact_at);
-    compactor.on_response(bytes, messages_end, &usage(3000, 5));
+    compactor.on_response(bytes, messages_end, &usage(prompt_tokens, 5));
     (conversation, compactor, estimate, savings)
 }
 
@@ -1854,7 +1848,7 @@ fn mask_scenario(
 #[test]
 fn prune_alone_lands_under_ninety_percent_without_a_summary() {
     let (mut conversation, mut compactor, estimate, savings) =
-        prune_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 43_000);
+        prune_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 43_000, 3000);
     assert!(
         estimate > (estimate - savings) / 0.9,
         "the prune window must be non-empty (estimate {estimate}, savings {savings})"
@@ -1953,7 +1947,7 @@ fn prune_alone_lands_under_ninety_percent_without_a_summary() {
 #[test]
 fn prune_not_enough_falls_through_to_the_summary() {
     let (mut conversation, mut compactor, estimate, savings) =
-        prune_scenario(|est, sav| (est - sav) / 0.9 - 300.0, 43_000);
+        prune_scenario(|est, sav| (est - sav) / 0.9 - 300.0, 43_000, 126_000);
     assert!(
         estimate - savings > 0.9 * ((estimate - savings) / 0.9 - 300.0),
         "pruning alone must not land the trigger (estimate {estimate}, savings {savings})"
@@ -2006,12 +2000,115 @@ fn prune_not_enough_falls_through_to_the_summary() {
     );
 }
 
+/// A non-empty plan that is not enough and a conversation that fits the
+/// window: the plan does NOT land. The summary continues the last routed
+/// request — it starts with the conversation's exact bytes up to its messages
+/// end — and no prune or mask event is logged.
+#[test]
+fn a_plan_that_is_not_enough_but_fits_lets_the_summary_continue_the_conversation() {
+    let (mut conversation, mut compactor, estimate, savings) =
+        prune_scenario(|est, sav| (est - sav) / 0.9 - 300.0, 43_000, 60_000);
+    assert!(
+        estimate - savings > 0.9 * ((estimate - savings) / 0.9 - 300.0),
+        "pruning alone must not land the trigger (estimate {estimate}, savings {savings})"
+    );
+    assert!(
+        estimate <= CONTEXT_WINDOW as f64 - SUMMARY_MIN_ROOM as f64,
+        "the conversation must fit the window for the whole-conversation summary (estimate {estimate})"
+    );
+    let events = Events::new();
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::from([summary_turn("the summary")]),
+        events,
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog {
+        events: Vec::new(),
+    };
+    let before = conversation.request().to_string();
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
+        .expect("the summary lands the trigger");
+    assert_eq!(
+        log.count("compaction/prune"),
+        0,
+        "the conversation fits, so the plan did not land: {:?}",
+        log.events
+    );
+    assert_eq!(summarizer.requests.len(), 1, "one summary call");
+    // The summary request starts with the conversation's exact bytes up to its
+    // messages end: the plan did not rewrite anything, so the prefix is the
+    // conversation's own bytes.
+    let summary_request = &summarizer.requests[0];
+    let before_msgs_end = before
+        .find("],\"stream\":true")
+        .expect("the conversation request has a tail");
+    assert!(
+        summary_request.starts_with(&before[..before_msgs_end]),
+        "the summary request starts with the conversation's exact bytes up to its messages end"
+    );
+    // The instruction tells the model the last messages stay in the
+    // conversation, so it summarizes what comes before them.
+    assert!(
+        summary_request.contains("stay in the conversation word for word"),
+        "the instruction carries the tail line"
+    );
+}
+
+/// The same plan that is not enough, but the conversation does NOT fit the
+/// window: the plan lands first and the summary request ends at the range end
+/// — the recent tail after the range is not in it — as before the change.
+#[test]
+fn a_plan_that_is_not_enough_and_does_not_fit_lands_before_a_truncated_summary() {
+    let (mut conversation, mut compactor, estimate, savings) =
+        prune_scenario(|est, sav| (est - sav) / 0.9 - 300.0, 43_000, 126_000);
+    assert!(
+        estimate - savings > 0.9 * ((estimate - savings) / 0.9 - 300.0),
+        "pruning alone must not land the trigger (estimate {estimate}, savings {savings})"
+    );
+    assert!(
+        estimate + SUMMARY_MIN_ROOM as f64 > CONTEXT_WINDOW as f64,
+        "the conversation must not fit for the plan to land first (estimate {estimate})"
+    );
+    let events = Events::new();
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::from([summary_turn("the summary")]),
+        events,
+        requests: Vec::new(),
+    };
+    let mut log = CountingLog {
+        events: Vec::new(),
+    };
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
+        .expect("the summary lands the trigger");
+    assert_eq!(
+        log.count("compaction/prune"),
+        1,
+        "the conversation does not fit, so the plan landed before the summary: {:?}",
+        log.events
+    );
+    assert_eq!(summarizer.requests.len(), 1, "one summary call");
+    // The plan landed first: the summary ran on the pruned conversation.
+    let summary_request = &summarizer.requests[0];
+    assert!(
+        summary_request.contains(PRUNE_MARK),
+        "the summary saw the pruned result: the plan landed first"
+    );
+    // The request ends at the range end: the recent tail after the range is
+    // not in it (it does not continue the whole conversation).
+    assert!(
+        !summary_request.contains("\"content\":\"next\""),
+        "the summary request ends at the range end, not the messages end"
+    );
+}
+
 /// The summary fails: the plan lands after the failure, the run is
 /// re-estimated, and the pruned conversation fits the window, so it goes on.
 #[test]
 fn a_failed_summary_lands_the_plan_after_the_failure() {
     let (mut conversation, mut compactor, _estimate, _savings) =
-        prune_scenario(|est, sav| (est - sav) / 0.9 - 300.0, 43_000);
+        prune_scenario(|est, sav| (est - sav) / 0.9 - 300.0, 43_000, 3000);
     // An empty script: every attempt answers with an empty turn, which the
     // compactor rejects as a bad summary.
     let events = Events::new();
@@ -2060,7 +2157,7 @@ fn the_prune_threshold_separates_8192_from_8193_characters() {
     // threshold, so the result is masked — and the mask alone lands under
     // 90% of the trigger, with no summary.
     let (mut conversation, mut compactor, _estimate, _savings) =
-        mask_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, PRUNE_THRESHOLD_CHARS);
+        mask_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, PRUNE_THRESHOLD_CHARS, 3000);
     let events = Events::new();
     let mut summarizer = ScriptSummarizer {
         script: VecDeque::from([summary_turn("the summary")]),
@@ -2104,7 +2201,7 @@ fn the_prune_threshold_separates_8192_from_8193_characters() {
 
     // One over: the plan prunes it alone.
     let (mut conversation, mut compactor, estimate, savings) =
-        prune_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, PRUNE_THRESHOLD_CHARS + 1);
+        prune_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, PRUNE_THRESHOLD_CHARS + 1, 3000);
     assert!(
         estimate > (estimate - savings) / 0.9,
         "the prune window must be non-empty (estimate {estimate}, savings {savings})"
@@ -2183,7 +2280,7 @@ fn prune_text_keeps_character_boundaries_on_multibyte_text() {
 #[test]
 fn a_pruned_result_is_never_pruned_again() {
     let (mut conversation, mut compactor, _estimate, _savings) =
-        prune_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 43_000);
+        prune_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 43_000, 3000);
     // An empty script: if the second call's plan were not empty, the failed
     // summary would land it and log a second prune.
     let events = Events::new();
@@ -2242,7 +2339,7 @@ fn a_pruned_result_is_never_pruned_again() {
 #[test]
 fn masking_alone_lands_under_ninety_percent_without_a_summary() {
     let (mut conversation, mut compactor, estimate, savings) =
-        mask_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 8000);
+        mask_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 8000, 3000);
     assert!(
         estimate > (estimate - savings) / 0.9,
         "the mask window must be non-empty (estimate {estimate}, savings {savings})"
@@ -2351,7 +2448,7 @@ fn masking_alone_lands_under_ninety_percent_without_a_summary() {
 #[test]
 fn masking_not_enough_lands_the_plan_and_summarizes_what_remains() {
     let (mut conversation, mut compactor, estimate, savings) =
-        mask_scenario(|est, sav| (est - sav) / 0.9 - 300.0, 8000);
+        mask_scenario(|est, sav| (est - sav) / 0.9 - 300.0, 8000, 126_000);
     assert!(
         estimate - savings > 0.9 * ((estimate - savings) / 0.9 - 300.0),
         "masking alone must not land the trigger (estimate {estimate}, savings {savings})"
@@ -2541,7 +2638,7 @@ fn after_a_failed_summary_two_steps_in_a_row_make_no_second_summary() {
 #[test]
 fn a_masked_result_is_never_masked_again() {
     let (mut conversation, mut compactor, _estimate, _savings) =
-        mask_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 8000);
+        mask_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 8000, 3000);
     // An empty script: if the second call's plan were not empty, the failed
     // summary would land it and log a second mask.
     let events = Events::new();
@@ -2630,8 +2727,9 @@ fn price(compactor: &mut Compactor, conversation: &mut Conversation, prompt_toke
     compactor.on_response(bytes, messages_end, &usage(prompt_tokens, 0));
 }
 
-/// Below the trigger the on-demand compaction still runs: the plan applies,
-/// the summary splices the checkpoint, and the estimate drops.
+/// Below the trigger the on-demand compaction still runs: the conversation
+/// fits, so the summary continues it (the plan does not land first), splices
+/// the checkpoint, and the estimate drops.
 #[test]
 fn compact_now_compacts_below_the_trigger() {
     let events = Events::new();
@@ -2683,9 +2781,11 @@ fn compact_now_compacts_below_the_trigger() {
     assert_eq!(log.count("compaction/start"), 1);
     assert_eq!(log.count("compaction/summary"), 1);
     assert_eq!(log.count("compaction/end"), 1);
-    assert!(
-        log.count("compaction/prune") >= 1,
-        "the rewrite plan applied before the summary"
+    assert_eq!(
+        log.count("compaction/prune"),
+        0,
+        "the conversation fits, so the plan did not land before the summary: {:?}",
+        log.events
     );
     assert!(
         compactor.conversation_changed(),
@@ -2703,7 +2803,7 @@ fn compact_now_compacts_below_the_trigger() {
         !request.contains("RESULT-call-1-"),
         "the compacted range's result is gone"
     );
-    tool_results_keep_their_calls(&request);
+    tool_results_keep_their_calls(request);
 }
 
 /// With nothing before the tail to summarize — a bare opening, or an opening
@@ -2821,7 +2921,7 @@ fn compact_now_failure_leaves_the_conversation_usable() {
     // The conversation is usable: valid JSON, every tool result keeps its
     // call, the opening and the tail intact, the plan already landed.
     let request = conversation.request();
-    tool_results_keep_their_calls(&request);
+    tool_results_keep_their_calls(request);
     assert!(request.contains("TASK-1"), "the opening is untouched");
     assert!(request.contains("RESULT-call-6-"), "the tail is intact");
     assert!(
@@ -3036,7 +3136,7 @@ fn compact_now_works_without_an_estimate() {
     let request = conversation.request();
     assert!(request.contains(CHECKPOINT_PREAMBLE), "the checkpoint landed");
     assert!(request.contains("TASK-1"), "the opening is untouched");
-    tool_results_keep_their_calls(&request);
+    tool_results_keep_their_calls(request);
 }
 
 /// A message large enough on its own to fill the tail budget: it anchors the

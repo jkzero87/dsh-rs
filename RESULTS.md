@@ -4009,3 +4009,16 @@ Two facts to keep in mind with these numbers:
   and ms per window from 14.9 to 14.1.
 - The new pack is 380 MB smaller, so part of the gain may come from the draft
   model's rounding and not from its training.
+
+## Compaction: the summary continues the conversation (2026-12-23)
+
+The 2026-12-23 audit over 136 real summaries: each re-read a median of
+76,431 tokens and reused 3,132. Two causes: old tool results were rewritten
+first (the plan landed before the summary, breaking the cached prefix), and
+the request stopped before the recent tail, where the server has no
+checkpoint. The change: when the whole conversation plus the summary's
+minimum room (SUMMARY_MIN_ROOM, 8,192 — summaries wrote a median of 6,228)
+fits the window, the summary continues the last routed request — the
+conversation's exact bytes, then the instruction, then the tail with the 16K
+cap — and the plan lands only if the summary fails. Check on a real session:
+pending.

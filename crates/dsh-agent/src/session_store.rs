@@ -724,14 +724,13 @@ pub fn fork_session(root: &Path, session_id: &str, turn: u64) -> Result<String, 
             header_line = Some(line);
             continue;
         }
-        if line.contains("\"type\":\"turn/start\"") {
-            if let Ok(Record::Event(event)) = parse_line(&line)
-                && let EventData::TurnStart(data) = &event.data
-                && data.turn == turn
-            {
-                found = true;
-                break;
-            }
+        if line.contains("\"type\":\"turn/start\"")
+            && let Ok(Record::Event(event)) = parse_line(&line)
+            && let EventData::TurnStart(data) = &event.data
+            && data.turn == turn
+        {
+            found = true;
+            break;
         }
         copied.push(line);
     }
