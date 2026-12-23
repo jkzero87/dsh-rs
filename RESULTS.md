@@ -4056,3 +4056,34 @@ PACK: OK (1.057 >= 0.97)
 Verdicts: both rules pass — the new engine is 7.5% faster per request than 0.9.0 on the median ratio (1.075 >= 0.98), and the published v2 pack keeps a further 5.7% over the same engine with the old pack (1.057 >= 0.97). Combined, all/old is 1.144.
 
 Note on sampling: the replies are sampled, so per-request wins are noisy. The combined result is firmer than each step alone: all beats old on 10 of 10 requests, while each step alone wins only 7 of 10 (engine beats old 7/10, all beats engine 7/10 — recount from results3.jsonl). The 10 of 10 of the combined setup is the robust number; the 7 of 10 of each step is what a single step shows under sampling noise.
+
+## E5b: Rust drives Basalt's model (2026-12-23)
+
+The four lines of scratch/gpu/e5b/stdout:
+
+```
+p500 equal=128/128 first_diff=null prompt_ms=474.767 decode_ms=1414.116
+p4k equal=128/128 first_diff=null prompt_ms=1389.55 decode_ms=1539.659
+p32k equal=128/128 first_diff=null prompt_ms=5924.584 decode_ms=1511.796
+BRIDGE OK
+```
+
+The first check split at tokens 5, 27 and 26 because decode_kept was never called, so the recurrent state was not updated; commit 7027fc4 fixed that and also changed the order of the other calls.
+
+## What is read again (2026-12-23)
+
+Full output of scratch/reread/reread.py (86 sessions with 5 or more tool calls, 1481.6 turn minutes):
+
+```
+sessions 86 turn minutes 1481.6
+cause | steps | tokens read again | all tokens read | minutes read again | % of turn time
+after a prune | 120 | 8969453 | 8990910 | 28.9 | 1.95
+after a summary | 138 | 3715299 | 3715299 | 12.0 | 0.81
+first step of the session | 86 | 295434 | 295434 | 1.0 | 0.06
+first step of a turn | 14 | 103110 | 109671 | 0.3 | 0.02
+plain append | 11216 | 95198 | 8453127 | 0.3 | 0.02
+summary requests 141 tokens read 9720993
+CEILING prune+summary % 2.75
+```
+
+Notes: "read again" is an upper bound, since text after a cut must be read again on any engine; the first step of a session counts all its input; most sessions are older than today's summary fix. Rule fixed before the run: CEILING >= 5% builds snapshots where the agent will cut; under 5% E5d copies Basalt's policy.
