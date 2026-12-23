@@ -33,7 +33,7 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
-use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, TitleBar, TITLE_BAR_HEIGHT};
+use gpui_kit::component::{ActiveTheme, IconName, Theme, ThemeMode, TitleBar, TITLE_BAR_HEIGHT};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -517,7 +517,8 @@ impl ChatView {
             cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
         let textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Ask something…  (Enter sends, Shift+Enter newline)")
+                // Window dock card task point 2: no placeholder of its own —
+                // composer.rs draws the hint over the box while it is empty.
                 .submit_on_enter(true)
                 // Design task step 5: the composer is one line high and grows
                 // with the text up to 8, then scrolls inside.
@@ -1700,6 +1701,9 @@ impl Render for ChatView {
                 .flex()
                 .flex_row()
                 .items_center()
+                // Window dock card task point 5: a long session name shrinks
+                // (the name div ellipsises) instead of pushing the rest out.
+                .min_w_0()
                 .px(px(14.))
                 .h(TITLE_BAR_HEIGHT)
                 .bg(theme::nn_title_left());
@@ -2205,6 +2209,22 @@ impl Render for ChatView {
             // chat area's width. It is the chat column's last child.
             let (task_line, text_box, controls_row) =
                 self.composer_rows(window, cx, weak.clone(), probe.clone(), &tokens, true);
+            // Window dock card task point 1: the text box and its controls
+            // become one card — `#030B10`, a 1 px border (the text box's
+            // resting border, its focus colour while focused), radius 10,
+            // 12 px on the sides and 8 px at the bottom. The card clips
+            // nothing, so the "@" popup still opens above it.
+            let composer_focused = self
+                .textarea
+                .read(cx)
+                .presentation()
+                .focus_handle()
+                .is_focused(window);
+            let card_border = if composer_focused {
+                theme::dock_textbox_focus()
+            } else {
+                theme::dock_textbox_border()
+            };
             let dock = div()
                 .id("bottom-dock")
                 .flex_none()
@@ -2266,8 +2286,20 @@ impl Render for ChatView {
                                     }
                                 })
                                 .when_some(task_line, |this, line| this.child(line))
-                                .child(text_box)
-                                .child(controls_row),
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .bg(theme::dock_card_bg())
+                                        .border_1()
+                                        .border_color(card_border)
+                                        .rounded(px(10.))
+                                        .px(px(12.))
+                                        .pb(px(8.))
+                                        .child(text_box)
+                                        .child(controls_row),
+                                ),
                         ),
                 )
                 // Dock-polish task STEP 1: the cells fill the dock edge to

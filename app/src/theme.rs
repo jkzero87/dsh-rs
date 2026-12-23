@@ -669,34 +669,34 @@ pub fn dock_textbox_focus() -> Hsla {
     Hsla::from(rgb(0x22E4F2))
 }
 
-/// The chips, radius 6. The folder chip: `#0F2F3A` with `#9FEFF6` text.
-pub fn dock_chip_folder_bg() -> Hsla {
-    Hsla::from(rgb(0x0F2F3A))
+// Window dock card task: the text box and its controls share one card —
+// `#030B10` background, a 1 px border (the text box's resting or focused
+// border) and radius 10. The controls are plain 15 px text on it, each with
+// a `#12303A` hover background at radius 6.
+/// The dock card's background — the one surface behind the text box and the
+/// controls row: `#030B10`.
+pub fn dock_card_bg() -> Hsla {
+    Hsla::from(rgb(0x030B10))
 }
 
-/// The folder chip's text: `#9FEFF6`.
-pub fn dock_chip_folder_text() -> Hsla {
-    Hsla::from(rgb(0x9FEFF6))
+/// The dock controls' plain text — the folder: `#7FD6DE`.
+pub fn dock_control_folder_text() -> Hsla {
+    Hsla::from(rgb(0x7FD6DE))
 }
 
-/// The High chip: `#2B1230` with `#FF9CCB` text.
-pub fn dock_chip_high_bg() -> Hsla {
-    Hsla::from(rgb(0x2B1230))
+/// The dock controls' plain text — effort and permission: `#F0A8C8`.
+pub fn dock_control_pink_text() -> Hsla {
+    Hsla::from(rgb(0xF0A8C8))
 }
 
-/// The High chip's text: `#FF9CCB`.
-pub fn dock_chip_high_text() -> Hsla {
-    Hsla::from(rgb(0xFF9CCB))
+/// The dock controls' plain text — the model name: `#A99BE8`.
+pub fn dock_control_model_text() -> Hsla {
+    Hsla::from(rgb(0xA99BE8))
 }
 
-/// The model chip: `#1A1838` with `#B9A8FF` text.
-pub fn dock_chip_model_bg() -> Hsla {
-    Hsla::from(rgb(0x1A1838))
-}
-
-/// The model chip's text: `#B9A8FF`.
-pub fn dock_chip_model_text() -> Hsla {
-    Hsla::from(rgb(0xB9A8FF))
+/// The dock controls' hover background: `#12303A`, radius 6.
+pub fn dock_control_hover_bg() -> Hsla {
+    Hsla::from(rgb(0x12303A))
 }
 
 /// Stop: solid `#FF2E88` — the same value as [`nn_magenta`] — with
@@ -821,10 +821,8 @@ mod tests {
         nn_diff_add_fg, nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink, nn_hud_label, nn_ink,
         nn_table_head, register_embedded_fonts, dock_bg_top, dock_cell_context_color,
         dock_cell_context_tint, dock_cell_muted, dock_cell_speed_color, dock_cell_speed_tint,
-        dock_cell_tokens_color, dock_cell_tokens_tint,
-        dock_chip_folder_bg, dock_chip_folder_text, dock_chip_high_bg, dock_chip_high_text,
-        dock_chip_model_bg, dock_chip_model_text, dock_send_text, dock_stop_bg, dock_stop_text,
-        dock_tag_bg, dock_tag_text, dock_textbox_bg, DOSSIS_FAMILY, MONO,
+        dock_cell_tokens_color, dock_cell_tokens_tint, dock_send_text, dock_stop_bg,
+        dock_stop_text, dock_tag_bg, dock_tag_text, dock_textbox_bg, DOSSIS_FAMILY, MONO,
     };
     use gpui::{font, px, FontWeight, Hsla, TextSystem};
     use std::sync::OnceLock;
@@ -1063,17 +1061,6 @@ mod tests {
             ("step tag text on tag", dock_tag_text(), dock_tag_bg()),
             ("Send text on Send", dock_send_text(), nn_cyan()),
             ("Stop text on Stop", dock_stop_text(), dock_stop_bg()),
-            (
-                "folder chip text",
-                dock_chip_folder_text(),
-                dock_chip_folder_bg(),
-            ),
-            ("High chip text", dock_chip_high_text(), dock_chip_high_bg()),
-            (
-                "model chip text",
-                dock_chip_model_text(),
-                dock_chip_model_bg(),
-            ),
             (
                 "text box text",
                 nn_ink(),
