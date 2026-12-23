@@ -1597,9 +1597,8 @@ impl Render for ChatView {
             group
         });
         // Window task: the time and the steps leave the bottom dock for the
-        // title bar — the counter tag and the segment bar as the dock's task
-        // line draws them, the item text as the only part that shrinks, and
-        // the time in MONO 14 px.
+        // title bar — the counter and the burning seals, the item text as
+        // the only part that shrinks, and the time in MONO 14 px.
         let title_task = self.title_task();
         let title_section = title_task.map(|task| {
             let mut row = div()
@@ -1613,19 +1612,65 @@ impl Render for ChatView {
                 .min_w_0();
             if let Some(count) = &task.counter {
                 let weak_counter = weak.clone();
+                // The burning seals: one seal per step, joined by a line —
+                // solid before a done or current seal, dashed before a next
+                // one. The line is 30 px up to 6 steps and 12 px up to 12;
+                // above 12 steps there is no line and the seals are 22 px.
+                let seal_px = if count.total > 12 { 22. } else { 34. };
+                let line_w = if count.total > 12 {
+                    None
+                } else if count.total <= 6 {
+                    Some(30.)
+                } else {
+                    Some(12.)
+                };
+                let mut seals = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center();
+                for i in 0..count.total {
+                    if i > 0 {
+                        if let Some(w) = line_w {
+                            let lit = i < count.completed || count.half == Some(i);
+                            let line = if lit {
+                                div().w(px(w)).h(px(1.5)).bg(theme::seal_line_done())
+                            } else {
+                                div()
+                                    .w(px(w))
+                                    .h(px(1.5))
+                                    .border_dashed()
+                                    .border_b(px(1.5))
+                                    .border_color(theme::seal_line_next())
+                            };
+                            seals = seals.child(line);
+                        }
+                    }
+                    let src = if i < count.completed {
+                        "seal_done.svg"
+                    } else if count.half == Some(i) {
+                        "seal_now.svg"
+                    } else {
+                        "seal_next.svg"
+                    };
+                    seals = seals.child(
+                        img(src)
+                            .w(px(seal_px))
+                            .h(px(seal_px))
+                            .object_fit(ObjectFit::Contain)
+                            .with_fallback(|| div().into_any_element()),
+                    );
+                }
                 row = row
                     .child(
                         div()
                             .id("title-counter")
                             .flex_shrink_0()
-                            .bg(theme::dock_tag_bg())
-                            .text_color(theme::dock_tag_text())
-                            .rounded(px(3.))
-                            .px(px(6.))
-                            .py(px(1.))
+                            .flex()
+                            .flex_row()
                             .font_family(theme::MONO)
-                            .text_size(theme::TEXT_LABEL)
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
                             .cursor_pointer()
                             .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                                 if let Some(view) = weak_counter.upgrade() {
@@ -1637,20 +1682,18 @@ impl Render for ChatView {
                                     });
                                 }
                             })
-                            .child(format!(
-                                "{} {}/{}",
-                                count.word, count.current, count.total
-                            )),
+                            .child(
+                                div()
+                                    .text_color(theme::seal_counter_step())
+                                    .child(format!("{} {}", count.word, count.current)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme::seal_counter_total())
+                                    .child(format!("/{}", count.total)),
+                            ),
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .child(theme::dock_segment_bar(
-                                count.completed,
-                                count.half,
-                                count.total,
-                            )),
-                    );
+                    .child(seals);
             }
             if let Some(jobs) = &task.jobs_text {
                 row = row.child(
@@ -2464,6 +2507,22 @@ impl AssetSource for AppAssets {
         if path == "brand.svg" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
                 "../assets/brand.svg"
+            ))));
+        }
+        // The title bar's burning seals, embedded like the brand mark.
+        if path == "seal_done.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/seal_done.svg"
+            ))));
+        }
+        if path == "seal_now.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/seal_now.svg"
+            ))));
+        }
+        if path == "seal_next.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/seal_next.svg"
             ))));
         }
         Assets.load(path)

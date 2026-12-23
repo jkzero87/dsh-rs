@@ -651,6 +651,27 @@ pub fn dock_seg_pending() -> Hsla {
     Hsla::from(rgb(0x17404A))
 }
 
+/// The burning seals' joining line, 1.5 px high: solid `#FFB52E` before a
+/// done or current seal.
+pub fn seal_line_done() -> Hsla {
+    Hsla::from(rgb(0xFFB52E))
+}
+
+/// The burning seals' joining line before a next seal: dashed `#4A4688`.
+pub fn seal_line_next() -> Hsla {
+    Hsla::from(rgb(0x4A4688))
+}
+
+/// The title bar's step counter word and number — "STEP 4" — in `#FFB52E`.
+pub fn seal_counter_step() -> Hsla {
+    Hsla::from(rgb(0xFFB52E))
+}
+
+/// The title bar's step counter total — "/5" — in `#7F9BA0`.
+pub fn seal_counter_total() -> Hsla {
+    Hsla::from(rgb(0x7F9BA0))
+}
+
 /// The text box: sunken, `#040C13`, with a 1 px `#1D5561` border and
 /// radius 8; [`dock_textbox_focus`] — `#22E4F2`, [`nn_cyan`] — while the
 /// textarea has focus.
