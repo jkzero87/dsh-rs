@@ -73,6 +73,32 @@ Useful, after those: questions with options; root terminal; images and attachmen
 Later: skills; plan mode; files and terminal beside the chat; scheduled tasks; time per step panel; worktree per agent.
 Not copied: subagents and teams (0 uses), DeepSeek account and telemetry, chat connectors, Windows and Mac, remote hosts, plugin market, MCP client (for now).
 
+## What this week closed (2026-12-22)
+
+All done, each with its commit:
+
+- Progress and time left — `c922fda` (status strip, time-left estimate, clearer sidebar).
+- Draggable widths and useful sidebar — `ac83b11`.
+- /compact and its fixes — `fa3569d`, `1554f77`, `efce9e2`.
+- Protected opening messages — `6da1f2c` (reopened sessions, protected opening, real figures).
+- main.rs split — `b9f31da` (into modules).
+- Allow for this task — `57d7ee0` (the turn grant).
+- Grouped steps — `e703a07`.
+- Bottom dock — `e703a07`, `4ad6b1d` (readable dock, tooltips, running session listed).
+
+## Order of work
+
+1. Files with @ and commands with /
+2. Search, rename, archive and export sessions
+3. Model and permission choice
+4. Images and attachments
+5. Questions with options
+6. Go back to an earlier message
+7. Root terminal, repeated-call reminder, verified sources
+8. E5 engine core
+
+Second GPU (when it is mounted): measure one card against two, then choose the mode.
+
 ## Own engine
 Base: Basalt at 4 bits, plus 16-token copy windows after qwen4_fast. See local-llm-lab notes/2026-12-20-engine-ab.md.
 - [x] E1 prompt segments
