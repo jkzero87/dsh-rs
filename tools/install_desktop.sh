@@ -48,13 +48,13 @@ install() {
     desktop_content="[Desktop Entry]
 Type=Application
 Version=1.1
-Name=dsh-rs
+Name=Rustia
 Comment=Chat client for the dsh-rs local agent
 Exec=$APP
 Icon=dsh-rs
 Terminal=false
 Categories=Development;
-Keywords=agent;chat;dsh;
+Keywords=agent;chat;dsh;rustia;
 StartupWMClass=dsh-rs"
 
     mkdir -p "$DESKTOP_DIR" "$ICON_DIR"

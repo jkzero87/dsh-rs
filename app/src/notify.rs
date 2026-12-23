@@ -36,7 +36,7 @@ use serde_json::Value;
 /// `dsh-rs` or the `desktop-entry=dsh-rs` hint — does not stay in the
 /// notification list, while the one named `RS window` with no hint does.
 /// So the app never sends a desktop-entry hint either ([`build_command`]).
-pub const APP_NAME: &str = "RS window";
+pub const APP_NAME: &str = "Rustia";
 
 /// The command cap of an approval notification, in characters (the task).
 pub const MAX_COMMAND_CHARS: usize = 100;
@@ -144,17 +144,17 @@ pub fn decide(event: &NotifyEvent, window_active: bool) -> Option<Notification> 
             })
         }
         NotifyEvent::TurnEndedByLimit => Some(Notification {
-            summary: "dsh-rs: turn ended at the limit".to_string(),
+            summary: "Rustia: turn ended at the limit".to_string(),
             body: None,
             done: false,
         }),
         NotifyEvent::TurnEndedByError => Some(Notification {
-            summary: "dsh-rs: turn ended with an error".to_string(),
+            summary: "Rustia: turn ended with an error".to_string(),
             body: None,
             done: false,
         }),
         NotifyEvent::EngineDied => Some(Notification {
-            summary: "dsh-rs: the engine died".to_string(),
+            summary: "Rustia: the engine died".to_string(),
             body: None,
             done: false,
         }),
@@ -584,7 +584,7 @@ mod tests {
         assert_eq!(
             decide(&NotifyEvent::TurnEndedByLimit, false),
             Some(Notification {
-                summary: "dsh-rs: turn ended at the limit".to_string(),
+                summary: "Rustia: turn ended at the limit".to_string(),
                 body: None,
                 done: false,
             })
@@ -592,7 +592,7 @@ mod tests {
         assert_eq!(
             decide(&NotifyEvent::TurnEndedByError, false),
             Some(Notification {
-                summary: "dsh-rs: turn ended with an error".to_string(),
+                summary: "Rustia: turn ended with an error".to_string(),
                 body: None,
                 done: false,
             })
@@ -600,7 +600,7 @@ mod tests {
         assert_eq!(
             decide(&NotifyEvent::EngineDied, false),
             Some(Notification {
-                summary: "dsh-rs: the engine died".to_string(),
+                summary: "Rustia: the engine died".to_string(),
                 body: None,
                 done: false,
             })
@@ -747,7 +747,7 @@ mod tests {
     /// `dsh-rs.desktop`, by app name or by hint, vanishes from the list).
     #[test]
     fn app_name_is_the_gnome_kept_one() {
-        assert_eq!(APP_NAME, "RS window");
+        assert_eq!(APP_NAME, "Rustia");
     }
 
     /// The exact arguments: app name first, the icon only when one is
@@ -772,7 +772,7 @@ mod tests {
             args,
             vec![
                 "--app-name",
-                "RS window",
+                "Rustia",
                 "--icon",
                 "/home/x/.local/share/icons/hicolor/scalable/apps/dsh-rs.svg",
                 "--print-id",
@@ -796,7 +796,7 @@ mod tests {
             .collect();
         assert_eq!(
             args,
-            vec!["--app-name", "RS window", "--print-id", "Needs your permission"]
+            vec!["--app-name", "Rustia", "--print-id", "Needs your permission"]
         );
         assert!(
             args.iter().all(|a| !a.contains("hint") && !a.contains("desktop")),
