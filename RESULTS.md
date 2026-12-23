@@ -4020,5 +4020,4 @@ checkpoint. The change: when the whole conversation plus the summary's
 minimum room (SUMMARY_MIN_ROOM, 8,192 — summaries wrote a median of 6,228)
 fits the window, the summary continues the last routed request — the
 conversation's exact bytes, then the instruction, then the tail with the 16K
-cap — and the plan lands only if the summary fails. Check on a real session:
-pending.
+cap — and the plan lands only if the summary fails. Checked on a real session with /compact: 186 tokens read, 48,554 reused, 6.9 s; the two summaries of the old build that day read 68,883 and 86,434 and took 24.1 and 33.1 s.

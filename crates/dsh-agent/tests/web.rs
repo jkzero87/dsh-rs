@@ -76,7 +76,7 @@ fn binary_beside_the_exe_adds_the_web_text() {
 
     let message = developer_message(Some(&exe), None);
     let expected_web = include_str!("../src/assets/web.txt")
-        .replace("{DSH_WEB}", &binary.to_string_lossy().into_owned());
+        .replace("{DSH_WEB}", &binary.to_string_lossy());
     let expected = format!("{}\n\n{expected_web}", include_str!("../src/assets/developer.txt"));
     assert_eq!(
         message, expected,
