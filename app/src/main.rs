@@ -1411,7 +1411,7 @@ impl Render for ChatView {
             .bg(theme::nn_badge_working_bg())
             .text_color(theme::nn_badge_working_text())
             .font_family(theme::MONO)
-            .text_size(px(11.))
+            .text_size(px(14.))
             .px(px(9.))
             .py(px(3.))
             .rounded(px(4.))
@@ -1446,7 +1446,7 @@ impl Render for ChatView {
             .border_color(theme::nn_badge_needs_you_border())
             .text_color(theme::nn_badge_needs_you_text())
             .font_family(theme::MONO)
-            .text_size(px(11.))
+            .text_size(px(14.))
             .px(px(9.))
             .py(px(3.))
             .rounded(px(4.))
@@ -1484,8 +1484,8 @@ impl Render for ChatView {
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .font_family(theme::MONO)
-                    .text_size(px(11.))
-                    .text_color(tokens.colors.muted_foreground)
+                    .text_size(px(14.))
+                    .text_color(theme::nn_dim_ink())
                     .child(text)
             });
         let gpu_cards: Vec<title_status::GpuCard> = self
@@ -1515,12 +1515,12 @@ impl Render for ChatView {
                     div()
                         .when(index > 0, |this| this.ml(px(16.)))
                         .font_family(theme::MONO)
-                        .text_size(px(11.))
-                        .text_color(tokens.colors.muted_foreground)
+                        .text_size(px(14.))
+                        .text_color(theme::nn_dim_ink())
                         .child(label),
                 );
                 let fill_width = if card.total_mb > 0 {
-                    card.used_mb as f32 / card.total_mb as f32 * 54.
+                    card.used_mb as f32 / card.total_mb as f32 * 80.
                 } else {
                     0.
                 };
@@ -1530,21 +1530,21 @@ impl Render for ChatView {
                 let temp_color = if card.temp_c >= 80 {
                     theme::nn_gpu_hot()
                 } else {
-                    tokens.colors.muted_foreground
+                    theme::nn_dim_ink()
                 };
                 group = group
                     .child(
                         div()
                             .flex_shrink_0()
-                            .w(px(54.))
-                            .h(px(6.))
-                            .rounded(px(3.))
+                            .w(px(80.))
+                            .h(px(8.))
+                            .rounded(px(4.))
                             .bg(theme::nn_gpu_track())
                             .child(
                                 div()
                                     .w(px(fill_width))
-                                    .h(px(6.))
-                                    .rounded(px(3.))
+                                    .h(px(8.))
+                                    .rounded(px(4.))
                                     .bg(theme::nn_gpu_fill()),
                             ),
                     )
@@ -1556,8 +1556,8 @@ impl Render for ChatView {
                             .items_center()
                             .gap(px(8.))
                             .font_family(theme::MONO)
-                            .text_size(px(11.))
-                            .text_color(tokens.colors.muted_foreground)
+                            .text_size(px(14.))
+                            .text_color(theme::nn_dim_ink())
                             .child(format!("{:.1}/{:.0} GB", used_gb, total_gb))
                             .child(div().text_color(temp_color).child(format!("{}°", card.temp_c))),
                     );
@@ -1585,7 +1585,7 @@ impl Render for ChatView {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .text_size(px(16.))
+                            .text_size(px(18.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::nn_new_session_text())
                             .ml(px(8.))
