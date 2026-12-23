@@ -3,7 +3,6 @@
 
 use std::cmp::Ordering;
 use std::ffi::{c_char, c_void, CStr};
-use std::time::Instant;
 
 /// The C api of native/e5/e5_api.h, `repr(C)` and field for field the same. The function pointers are nullable
 /// here so the wrapper can refuse a half-filled api; the layout is the C struct's.
@@ -22,8 +21,9 @@ pub struct E5Api {
     pub prepare: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
     /// Backs `positions` positions of KV.
     pub kv_back: Option<unsafe extern "C" fn(*mut c_void, i32, i64) -> i32>,
-    /// Reads n tokens at pos; rows_after positions of the read follow.
-    pub prefill: Option<unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, i64, i64, i32) -> i32>,
+    /// Reads n tokens at pos; rows_after positions of the read follow; more: another part follows, the workspaces
+    /// stay.
+    pub prefill: Option<unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, i64, i64, i32, i32) -> i32>,
     /// The prompt is read: workspaces a part kept go back.
     pub end_prompt: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
     /// Greedy window of n tokens at pos; row_tokens[i] the pick after row i, logits (may be null) the n_vocab
@@ -38,6 +38,13 @@ pub struct E5Api {
     pub trim_kv: Option<unsafe extern "C" fn(*mut c_void, i32, i64) -> i32>,
     /// The experts take the room the caches gave back.
     pub kv_room_take: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
+    /// The running state's size; a negative answer is an error whose text is in `last_error`.
+    pub state_bytes: Option<unsafe extern "C" fn(*mut c_void, i32) -> i64>,
+    /// The running state at pos into buf (cap bytes); len gets the bytes it holds; an error when buf is too small.
+    pub state_save:
+        Option<unsafe extern "C" fn(*mut c_void, i32, i64, *mut u8, i64, *mut i64) -> i32>,
+    /// The running state at pos back from buf (len bytes).
+    pub state_restore: Option<unsafe extern "C" fn(*mut c_void, i32, i64, *const u8, i64) -> i32>,
     /// The text of the last error, or null when none.
     pub last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
 }
@@ -122,8 +129,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Reads `tokens` at `pos` on `slot`; the read still holds rows_after positions past them, of `total` all.
-    pub fn prefill(&self, slot: i32, tokens: &[i32], pos: i64, rows_after: i64, total: i32) -> Result<(), String> {
+    /// Reads `tokens` at `pos` on `slot`; the read still holds rows_after positions past them, of `total` the
+    /// whole prompt still has to read this part included; `more`: another part follows, the workspaces stay.
+    pub fn prefill(&self, slot: i32, tokens: &[i32], pos: i64, rows_after: i64, total: i32, more: bool) -> Result<(), String> {
         if tokens.len() > i32::MAX as usize {
             return Err("prefill: more tokens than i32::MAX".to_string());
         }
@@ -142,6 +150,7 @@ impl Engine {
                 pos,
                 rows_after,
                 total,
+                i32::from(more),
             )
         };
         if code != 0 {
@@ -279,6 +288,67 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// The running state's size on `slot`; a negative answer from the engine is an error.
+    pub fn state_bytes(&self, slot: i32) -> Result<i64, String> {
+        let state_bytes = self
+            .api
+            .state_bytes
+            .ok_or_else(|| "the engine carries no state_bytes call".to_string())?;
+        // SAFETY: the call checks the slot itself and catches every C++ exception; ctx stays alive for the call.
+        let bytes = unsafe { state_bytes(self.api.ctx, slot) };
+        if bytes < 0 {
+            return Err(self.error_text());
+        }
+        Ok(bytes)
+    }
+
+    /// Saves the running state at `pos` on `slot` into `buf`: an error when the state does not fit. Returns the
+    /// bytes the state holds (the slice's own length is the buffer's cap).
+    pub fn state_save(&self, slot: i32, pos: i64, buf: &mut [u8]) -> Result<i64, String> {
+        if buf.len() > i64::MAX as usize {
+            return Err("state_save: more bytes than i64::MAX".to_string());
+        }
+        let state_save = self
+            .api
+            .state_save
+            .ok_or_else(|| "the engine carries no state_save call".to_string())?;
+        let mut len: i64 = 0;
+        // SAFETY: buf is the caller's own buffer, the engine writes it over this call only; the call checks the
+        // slot and catches every C++ exception, and len is this frame's own.
+        let code = unsafe {
+            state_save(
+                self.api.ctx,
+                slot,
+                pos,
+                buf.as_mut_ptr(),
+                buf.len() as i64,
+                &mut len,
+            )
+        };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(len)
+    }
+
+    /// Restores the running state at `pos` on `slot` from `buf`: an error when the state's size is not len.
+    pub fn state_restore(&self, slot: i32, pos: i64, buf: &[u8]) -> Result<(), String> {
+        if buf.len() > i64::MAX as usize {
+            return Err("state_restore: more bytes than i64::MAX".to_string());
+        }
+        let state_restore = self
+            .api
+            .state_restore
+            .ok_or_else(|| "the engine carries no state_restore call".to_string())?;
+        // SAFETY: buf is a plain &[u8] the engine only reads over this call; the call checks the slot and catches
+        // every C++ exception.
+        let code = unsafe { state_restore(self.api.ctx, slot, pos, buf.as_ptr(), buf.len() as i64) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
+    }
 }
 
 /// What one generation produced: the tokens, the top 20 ids of the first pick, and the two phase times in ms.
@@ -290,13 +360,11 @@ pub struct Generated {
     pub decode_ms: f64,
 }
 
-/// Greedy generation on `slot` over `input`, in the order Basalt's scheduler runs one request (its
-/// session_request.cpp, session_request_read.cpp and decode_loop.hpp): max_window, then kv_back of n + w,
-/// trim_kv of n + 4096, kv_trim of n + w and kv_room_take; prefill of all but the last token at pos 0 (rows_after
-/// 0, total n - 1); end_prompt; then one window per token to make, each preceded by kv_back of pos + 1 and
-/// followed by kept; and kv_trim(0) after the last token. `kept` follows every window because Basalt commits the
-/// window there: a model that keeps its recurrent state across windows (Qwen4) settles it in decode_kept, and
-/// without this call that state is never updated.
+/// Greedy generation on `slot` over `input` in one go: a new conversation runs `input` with no stops and closes,
+/// so the calls are exactly the ones `Conversation::run` and `close` make (the same order Basalt's scheduler runs
+/// one request in: max_window, then kv_back of n + w, trim_kv of n + 4096, kv_trim of n + w and kv_room_take;
+/// prefill of all but the last token at pos 0 (rows_after 0, total n - 1, more 0); end_prompt; then one window
+/// per token to make, each preceded by kv_back of pos + 1 and followed by kept; and kv_trim(0) at close).
 pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Result<Generated, String> {
     if input.is_empty() {
         return Err("generate: empty input".to_string());
@@ -307,64 +375,20 @@ pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Re
     if max_new > i32::MAX as usize {
         return Err("generate: more new tokens than i32::MAX".to_string());
     }
-
-    let start = Instant::now();
-    let n = input.len();
-    let w = engine.max_window(slot)?;
-    engine.kv_back(slot, n as i64 + w as i64)?;
-    engine.trim_kv(slot, n as i64 + 4096)?;
-    engine.kv_trim(slot, n as i64 + w as i64)?;
-    engine.kv_room_take(slot)?;
-    let n_pre = n - 1;
-    if n_pre > 0 {
-        // The read still holds no rows past the last one, which the window decodes: rows_after 0.
-        engine.prefill(slot, &input[..n_pre], 0, 0, n_pre as i32)?;
-    }
-    engine.end_prompt(slot)?;
-    let prompt_ms = start.elapsed().as_secs_f64() * 1000.0;
-
-    let start = Instant::now();
-    let want_logits = max_new > 0 && engine.n_vocab() > 0;
-    let mut row_tokens = [0i32; 1];
-    let mut logits = vec![0f32; engine.n_vocab().max(0) as usize];
-    let mut tokens: Vec<i32> = Vec::with_capacity(max_new);
-    let mut top20: Vec<i32> = Vec::new();
-    let mut last = input[n - 1];  // the first window decodes the last input token
-    let mut pos = n as i64 - 1;
-    while tokens.len() < max_new {
-        engine.kv_back(slot, pos + 1)?;
-        engine.decode(
-            slot,
-            &[last],
-            pos,
-            &mut row_tokens,
-            if tokens.is_empty() && want_logits {
-                Some(&mut logits[..])
-            } else {
-                None
-            },
-        )?;
-        engine.decode_kept(slot, 1)?;
-        last = row_tokens[0];
-        pos += 1;
-        if tokens.is_empty() && want_logits {
-            top20 = top_k(&logits, 20);
-        }
-        tokens.push(last);
-    }
-    engine.kv_trim(slot, 0)?;
-    let decode_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let mut conversation = crate::conversation::Conversation::new(slot);
+    let run = conversation.run(engine, input, &[], max_new)?;
+    conversation.close(engine)?;
     Ok(Generated {
-        tokens,
-        top20,
-        prompt_ms,
-        decode_ms,
+        tokens: run.tokens,
+        top20: run.top20,
+        prompt_ms: run.prompt_ms,
+        decode_ms: run.decode_ms,
     })
 }
 
 /// The `k` token ids whose logits are the highest, highest first; ties by id. Fewer than k when the vocabulary
 /// is smaller.
-fn top_k(logits: &[f32], k: usize) -> Vec<i32> {
+pub(crate) fn top_k(logits: &[f32], k: usize) -> Vec<i32> {
     let count = logits.len().min(i32::MAX as usize);
     let mut ids: Vec<i32> = (0..count as i32).collect();
     ids.sort_by(|&a, &b| {

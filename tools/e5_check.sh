@@ -10,7 +10,11 @@
 # name with equal/total, first_diff, prompt_ms and decode_ms. The last line is BRIDGE OK when every request
 # has equal = total, else BRIDGE DIFFERS. A program that fails prints its stderr tail and the script ends 1.
 # OUT is $GPU_CHECK_DIR when set (gpu_check.sh gives it), else scratch/e5/check of the repo.
+# With one first argument "resume" it runs the E5d resume check instead: no reference and no wait, basalt-e5
+# with E5_MODE=resume over p4k and p32k of the reference inputs (E5_REQUESTS=$REF), one line per name, and a
+# last line of RESUME OK when every count is 128 and the resumed positions are 0, K, L, L, else RESUME DIFFERS.
 set -u
+MODE=${1:-}
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${GPU_CHECK_DIR:-$REPO/scratch/e5/check}
@@ -31,6 +35,58 @@ mkdir -p "$OUT"
 # so the reference comes from basalt --serve (tools/e5_ref.py) and basalt-e5 runs with the same set.
 COMMON=(--model "$MODEL" --kv int8 --max-context 40960 --gpu 0 --spec 0 --adapt-swaps 0
         --reproducible --prompt-cache 0 --max-running 1 --serve)
+
+# The resume check of E5d: the reference is skipped (nothing to record, nothing to wait for) and basalt-e5
+# alone runs with E5_MODE=resume over p4k and p32k of the reference inputs; then one line per name and the
+# verdict on the last line: RESUME OK when every count is 128 and the resumed positions are 0, K, L, L, else
+# RESUME DIFFERS.
+if [ "$MODE" = "resume" ]; then
+  e5out=$OUT/e5.jsonl
+  e5err=$OUT/e5.err
+  E5_MODE=resume E5_REQUESTS="$REF" E5_NAMES="p4k,p32k" E5_OUT="$e5out" \
+    "$BIN/basalt-e5" "${COMMON[@]}" </dev/null >"$OUT/e5.stdout" 2>"$e5err"
+  code=$?
+  if [ $code -ne 0 ]; then
+    echo "e5_check: basalt-e5 failed (exit $code); its stderr tail:" >&2
+    tail -n 20 "$e5err" >&2
+    exit 1
+  fi
+  python3 - "$e5out" "$REF" p4k p32k <<'EOF'
+import json, sys
+path, ref, names = sys.argv[1], sys.argv[2], sys.argv[3:]
+lengths = {}
+with open(ref) as f:
+    for line in f:
+        line = line.strip()
+        if line:
+            value = json.loads(line)
+            lengths[value["name"]] = len(value["input"])
+by_name = {}
+with open(path) as f:
+    for line in f:
+        line = line.strip()
+        if line:
+            value = json.loads(line)
+            by_name[value["name"]] = value
+ok = True
+for name in names:
+    value = by_name.get(name)
+    if value is None:
+        print(f"e5_check: {path} carries no line for {name}", file=sys.stderr)
+        sys.exit(1)
+    k = lengths.get(name, 0) // 2
+    print(
+        f"{name} b_eq_a={value['b_eq_a']} d_eq_c={value['d_eq_c']} resumed_at={value['resumed_at']} "
+        f"prompt_ms={value['prompt_ms']} snapshot_at={value['snapshot_at']} snapshot_bytes={value['snapshot_bytes']}"
+    )
+    resumed = value["resumed_at"]
+    if (value["b_eq_a"] != 128 or value["d_eq_c"] != 128
+            or resumed != [0, k, value["snapshot_at"], value["snapshot_at"]]):
+        ok = False
+print("RESUME OK" if ok else "RESUME DIFFERS")
+EOF
+  exit $?
+fi
 
 # a. The reference: one call to tools/e5_ref.py loads the engine once and records what Basalt --serve
 # generates for every name (greedy GEN, --max-new 128) into OUT/requests.jsonl; its stderr goes to

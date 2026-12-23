@@ -1,13 +1,15 @@
 //! The C entry point: reads the requests the environment names, drives `generate` on slot 0 for every name and
-//! writes one comparison line per name. The release profile panics on abort, so nothing here unwraps, expects or
-//! indexes unchecked on data that comes from files or from C++: every step returns its error text and `e5_main`
-//! puts it on stderr and returns 1.
+//! writes one comparison line per name; with E5_MODE=resume it runs the resume check of one slot instead (its
+//! lines go to stdout and to E5_OUT alike). The release profile panics on abort, so nothing here unwraps, expects
+//! or indexes unchecked on data that comes from files or from C++: every step returns its error text and
+//! `e5_main` puts it on stderr and returns 1.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 
 use crate::api::{generate, Engine, E5Api};
+use crate::conversation::Conversation;
 
 /// The C entry point of native/e5/e5_api.h: 0 when ok; on an error its text goes to stderr and the return is 1.
 /// Reads E5_REQUESTS (jsonl: name, input, output), E5_NAMES (comma separated) and E5_OUT.
@@ -23,6 +25,103 @@ pub unsafe extern "C" fn e5_main(api: *const E5Api) -> i32 {
             1
         }
     }
+}
+
+/// The resume check of E5_MODE=resume: one conversation per name on slot 0. With the input I of n tokens and
+/// K = n / 2: A runs I with the one stop [K] over 128 tokens; B runs I again with no stops and must resume at K;
+/// snapshot_here takes L from live. C runs I2 = I + B's tokens + the first 200 tokens of I with no stops and must
+/// resume at L from live; D runs I2 again with no stops and must resume at the snapshot L; close ends it. One
+/// stdout line and one E5_OUT line per name: B equals A and D equals C (each a count of 128 when they are the
+/// same), the four resumed_at, the four prompt_ms, the snapshot position and its bytes.
+fn run_resume(
+    engine: &Engine,
+    requests: &HashMap<String, Request>,
+    names: &[String],
+    out: &mut File,
+) -> Result<(), String> {
+    const MAX_NEW: usize = 128;
+    const TAIL: usize = 200;
+    engine.prepare(0)?;
+    for name in names {
+        let request = requests.get(name).ok_or_else(|| {
+            format!("e5_main: E5_NAMES names '{name}', which E5_REQUESTS does not carry")
+        })?;
+        let input = &request.input;
+        if input.is_empty() {
+            return Err(format!("e5_main: the request '{name}' has an empty input"));
+        }
+        let k = input.len() / 2;
+        let mut conversation = Conversation::new(0);
+        // A: a new conversation, the one stop at K.
+        let a = conversation.run(engine, input, &[k as i64], MAX_NEW)?;
+        // B: the same input again, no stops: it resumes at the snapshot at K.
+        let b = conversation.run(engine, input, &[], MAX_NEW)?;
+        // The snapshot of where B left live: the position L and the bytes it holds.
+        let l = conversation.snapshot_here(engine)?;
+        let snapshot_bytes = conversation
+            .snapshots()
+            .iter()
+            .find(|s| s.pos == l)
+            .map_or(0, |s| s.bytes.len());
+        // C: I2 = I + B's tokens + the first 200 tokens of I: it resumes at L from live.
+        let mut i2 = input.clone();
+        i2.extend_from_slice(&b.tokens);
+        i2.extend_from_slice(&input[..TAIL.min(input.len())]);
+        let c = conversation.run(engine, &i2, &[], MAX_NEW)?;
+        // D: I2 again, no stops: it resumes at the snapshot L.
+        let d = conversation.run(engine, &i2, &[], MAX_NEW)?;
+        conversation.close(engine)?;
+        let line = resume_line(
+            name,
+            equal_count(&b.tokens, &a.tokens),
+            equal_count(&d.tokens, &c.tokens),
+            &[a.resumed_at, b.resumed_at, c.resumed_at, d.resumed_at],
+            &[a.prompt_ms, b.prompt_ms, c.prompt_ms, d.prompt_ms],
+            l,
+            snapshot_bytes,
+        )?;
+        writeln!(out, "{line}").map_err(|e| format!("e5_main: cannot write the output line: {e}"))?;
+        writeln!(std::io::stdout(), "{line}")
+            .map_err(|e| format!("e5_main: cannot write stdout: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The count of equal tokens from the start of both lists; the first missing one counting as the difference.
+fn equal_count(a: &[i32], b: &[i32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// One resume-check line, as JSON, to the millisecond like the comparison line.
+#[allow(clippy::too_many_arguments)]
+fn resume_line(
+    name: &str,
+    b_eq_a: usize,
+    d_eq_c: usize,
+    resumed_at: &[usize],
+    prompt_ms: &[f64],
+    snapshot_at: i64,
+    snapshot_bytes: usize,
+) -> Result<String, String> {
+    let mut line = String::new();
+    line.push_str("{\"name\": ");
+    line.push_str(&json_string(name)?);
+    line.push_str(", \"b_eq_a\": ");
+    line.push_str(&b_eq_a.to_string());
+    line.push_str(", \"d_eq_c\": ");
+    line.push_str(&d_eq_c.to_string());
+    line.push_str(", \"resumed_at\": ");
+    let positions: Vec<String> = resumed_at.iter().map(|pos| pos.to_string()).collect();
+    line.push_str(&format!("[{}]", positions.join(", ")));
+    line.push_str(", \"prompt_ms\": ");
+    let times: Result<Vec<String>, String> = prompt_ms.iter().map(|ms| json_number(*ms)).collect();
+    line.push_str(&format!("[{}]", times?.join(", ")));
+    line.push_str(", \"snapshot_at\": ");
+    line.push_str(&snapshot_at.to_string());
+    line.push_str(", \"snapshot_bytes\": ");
+    line.push_str(&snapshot_bytes.to_string());
+    line.push('}');
+    Ok(line)
 }
 
 /// One request of E5_REQUESTS.
@@ -62,6 +161,11 @@ fn run(api: *const E5Api) -> Result<(), String> {
         .truncate(true)
         .open(&out_path)
         .map_err(|e| format!("e5_main: cannot open {out_path}: {e}"))?;
+
+    // E5_MODE=resume runs the resume check of one slot instead of the comparison; without it nothing changes.
+    if std::env::var("E5_MODE").map(|mode| mode == "resume").unwrap_or(false) {
+        return run_resume(&engine, &requests, &names, &mut out);
+    }
 
     // Once before the first request, as Basalt prepares the session once: generate no longer prepares.
     engine.prepare(0)?;

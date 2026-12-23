@@ -4,9 +4,11 @@
 // nothing unwinds into Rust.
 #include "e5_api.h"
 
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/model/adapter.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <string>
 #include <utility>
@@ -75,21 +77,21 @@ int32_t shim_kv_back(void* vctx, int32_t slot, int64_t positions) {
 }
 
 int32_t shim_prefill(void* vctx, int32_t slot, const int32_t* tokens, int32_t n, int64_t pos, int64_t rows_after,
-                     int32_t total) {
+                     int32_t total, int32_t more) {
     ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
     if (n < 0 || (n > 0 && tokens == nullptr)) {
         ctx.error.clear();
         ctx.error = "prefill: null tokens";
         return 1;
     }
-    return on_session(ctx, slot, [tokens, n, pos, rows_after, total](basalt::model::ModelSession& s) {
+    return on_session(ctx, slot, [tokens, n, pos, rows_after, total, more](basalt::model::ModelSession& s) {
         basalt::model::PrefillRequest pr;
         pr.tokens = tokens;
         pr.n_tokens = n;
         pr.pos = pos;
         pr.rows_after = rows_after;
         pr.total_tokens = total;
-        pr.more = false;  // one read at a time: the workspaces do not stay for another part
+        pr.more = more != 0;  // another part follows: the workspaces stay until end_prompt()
         return s.prefill_chunk(pr);
     });
 }
@@ -163,6 +165,67 @@ int32_t shim_kv_room_take(void* vctx, int32_t slot) {
     });
 }
 
+int64_t shim_state_bytes(void* vctx, int32_t slot) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    try {
+        if (basalt::model::ModelSession* s = session_at(ctx, slot)) return static_cast<int64_t>(s->running_bytes());
+    } catch (const std::exception& e) {
+        ctx.error = e.what();
+    } catch (...) {
+        ctx.error = "an unknown C++ exception";
+    }
+    return -1;  // a negative answer is the error; its text is in last_error
+}
+
+int32_t shim_state_save(void* vctx, int32_t slot, int64_t pos, uint8_t* buf, int64_t cap, int64_t* len) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    if (cap < 0 || len == nullptr || (cap > 0 && buf == nullptr)) {
+        ctx.error.clear();
+        ctx.error = "state_save: null buffer";
+        return 1;
+    }
+    return on_session(ctx, slot, [pos, buf, cap, len](basalt::model::ModelSession& s) {
+        basalt::core::RunningState rs;
+        if (const basalt::model::Result r = s.running_state(pos, true, rs); !r.ok()) return r;
+        if (rs.bytes() > static_cast<size_t>(cap)) {
+            return basalt::model::Result{basalt::model::Status::Error,
+                                         "the running state is " + std::to_string(rs.bytes()) +
+                                                 " bytes, the buffer holds " + std::to_string(cap)};
+        }
+        std::memcpy(buf, rs.head.data(), rs.head.size());
+        std::string e;
+        if (!basalt::core::running_copy_out(rs, buf, e)) {
+            return basalt::model::Result{basalt::model::Status::Error, e};
+        }
+        *len = static_cast<int64_t>(rs.bytes());
+        return basalt::model::Result{};
+    });
+}
+
+int32_t shim_state_restore(void* vctx, int32_t slot, int64_t pos, const uint8_t* buf, int64_t len) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    if (len < 0 || (len > 0 && buf == nullptr)) {
+        ctx.error.clear();
+        ctx.error = "state_restore: null buffer";
+        return 1;
+    }
+    return on_session(ctx, slot, [pos, buf, len](basalt::model::ModelSession& s) {
+        basalt::core::RunningState rs;
+        if (const basalt::model::Result r = s.running_state(pos, false, rs); !r.ok()) return r;
+        if (rs.bytes() != static_cast<size_t>(len)) {
+            return basalt::model::Result{basalt::model::Status::Error,
+                                         "the running state is " + std::to_string(rs.bytes()) +
+                                                 " bytes, the buffer holds " + std::to_string(len)};
+        }
+        std::string e;
+        if (!basalt::core::running_copy_in(rs, buf, e)) {
+            return basalt::model::Result{basalt::model::Status::Error, e};
+        }
+        return s.running_restored(pos, buf);
+    });
+}
+
 const char* shim_last_error(void* vctx) {
     if (vctx == nullptr) return nullptr;
     ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
@@ -201,6 +264,9 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     api.kv_trim = &shim_kv_trim;
     api.trim_kv = &shim_trim_kv;
     api.kv_room_take = &shim_kv_room_take;
+    api.state_bytes = &shim_state_bytes;
+    api.state_save = &shim_state_save;
+    api.state_restore = &shim_state_restore;
     api.last_error = &shim_last_error;
     return e5_main(&api);
 }

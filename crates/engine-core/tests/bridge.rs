@@ -14,7 +14,7 @@ enum Call {
     MaxWindow { slot: i32 },
     Prepare { slot: i32 },
     KvBack { slot: i32, positions: i64 },
-    Prefill { slot: i32, tokens: Vec<i32>, pos: i64, rows_after: i64, total: i32 },
+    Prefill { slot: i32, tokens: Vec<i32>, pos: i64, rows_after: i64, total: i32, more: bool },
     EndPrompt { slot: i32 },
     Decode { slot: i32, tokens: Vec<i32>, pos: i64, logits: bool },
     Kept { slot: i32, rows: i32 },
@@ -63,6 +63,7 @@ extern "C" fn fake_prefill(
     pos: i64,
     rows_after: i64,
     total: i32,
+    more: i32,
 ) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
@@ -74,6 +75,7 @@ extern "C" fn fake_prefill(
         pos,
         rows_after,
         total,
+        more: more != 0,
     });
     0
 }
@@ -157,6 +159,20 @@ extern "C" fn fake_kv_room_take(ctx: *mut c_void, slot: i32) -> i32 {
     0
 }
 
+// The three state calls the bridge carries: generate never makes them (a single run takes no snapshot), so the
+// stubs answer with nothing for the checks in this file; tests/conversation.rs gives them their own fake.
+extern "C" fn fake_state_bytes(_ctx: *mut c_void, _slot: i32) -> i64 {
+    0
+}
+
+extern "C" fn fake_state_save(_ctx: *mut c_void, _slot: i32, _pos: i64, _buf: *mut u8, _cap: i64, _len: *mut i64) -> i32 {
+    0
+}
+
+extern "C" fn fake_state_restore(_ctx: *mut c_void, _slot: i32, _pos: i64, _buf: *const u8, _len: i64) -> i32 {
+    0
+}
+
 extern "C" fn fake_last_error(ctx: *mut c_void) -> *const c_char {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
@@ -188,6 +204,9 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         kv_trim: Some(fake_kv_trim),
         trim_kv: Some(fake_trim_kv),
         kv_room_take: Some(fake_kv_room_take),
+        state_bytes: Some(fake_state_bytes),
+        state_save: Some(fake_state_save),
+        state_restore: Some(fake_state_restore),
         last_error: Some(fake_last_error),
     };
     (api, ptr)
@@ -241,7 +260,8 @@ fn generate_sends_the_right_calls_for_a_twelve_token_input() {
                 tokens: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
                 pos: 0,
                 rows_after: 0,
-                total: 11
+                total: 11,
+                more: false
             },
             Call::EndPrompt { slot: 0 },
             Call::KvBack { slot: 0, positions: 12 },
