@@ -729,6 +729,13 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Rustia settings part 1 (Juan 2026-12-24): Escape with the settings
+        // panel open closes it and does NOT stop a running turn.
+        if self.settings_open {
+            self.settings_open = false;
+            cx.notify();
+            return;
+        }
         self.stop(window, cx);
     }
 
@@ -741,6 +748,30 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.session_search.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Rustia settings part 1 (Juan 2026-12-24): Ctrl+, — open the settings
+    /// panel over the chat column.
+    pub(crate) fn on_open_settings(
+        &mut self,
+        _action: &OpenSettings,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_open = true;
+        cx.notify();
+    }
+
+    /// Rustia settings part 1 (Juan 2026-12-24): Ctrl+B — show or hide the
+    /// sidebar.
+    pub(crate) fn on_toggle_sidebar(
+        &mut self,
+        _action: &ToggleSidebar,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar = !self.sidebar;
         cx.notify();
     }
 

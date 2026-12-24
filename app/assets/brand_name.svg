@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-8 -8 120 29" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<defs>
+<filter id="g" x="-8" y="-8" width="120" height="29" filterUnits="userSpaceOnUse">
+<feGaussianBlur stdDeviation="2"/>
+</filter>
+<path id="a" d="M82 0V13M91.5 13L97.5 0L103.5 13"/>
+</defs>
+<path d="M0 13V0H7.5a3.5 3.5 0 0 1 0 7H0M6 7L11 13" stroke="#E3F4F4"/>
+<path d="M20.5 0V9a4 4 0 0 0 4 4H27.5a4 4 0 0 0 4-4V0" stroke="#E3F4F4"/>
+<path d="M52 0H44.25a3.25 3.25 0 0 0 0 6.5H48.75a3.25 3.25 0 0 1 0 6.5H41" stroke="#E3F4F4"/>
+<path d="M61.5 0H72.5M67 0V13" stroke="#E3F4F4"/>
+<use href="#a" stroke="#22E4F2" opacity=".7" filter="url(#g)"/>
+<use href="#a" stroke="#22E4F2"/>
+</svg>
