@@ -4263,3 +4263,9 @@ Only the second half holds (7 of 10 faster, but the median ratio is 1.020 <
 1.03), so the test gave KEEP V3.
 
 V3 stays. In practice it is a tie: the gain of the held-out exam (+4.1%) did not reach the real speed (+2.0% median), and repeats of one request vary more than that. No clear forgetting in the three other requests; the Spanish one was 8% slower, a single request. The trained weights are kept in scratch/drafter/hf-own1.
+
+## Where the time goes (2026-12-24)
+
+Decode round: 13.0 ms on average over 6,588 rounds of the 10 requests, 11.7 of them GPU verify. The GPU waits 0.38 ms for experts computed on the CPU: 2.9%, a ceiling of +3%. Real use in December has a 97.2% expert hit rate against 98.4% here. Verdict: moving the expert cache to Rust is not justified by speed.
+
+The last 60 Rustia sessions, 8.2 hours: model 72%, tools 22%, compaction 4%, approvals 1%. 78% of what the model writes is reasoning; 14 replies hit the token limit while thinking and gave nothing, 20 minutes in total.
