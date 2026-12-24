@@ -612,50 +612,114 @@ impl ChatView {
                                 ),
                         ),
                 )
-                // New session: the skin's magenta tube — `#FF2E8812` fill,
-                // `#FF2E8899` edge, `#FFD6E8` text, `0 0 10px #FF2E8833`
-                // glow. GPUI cannot vary a glow on hover, so the hover keeps
-                // the fill and only the edge goes full magenta (the skin
-                // keeps the fill there too).
-                .child(
-                    // Design task step 1: the New session button's label is
-                    // 700 (Dosis Bold). The kit Button sets no font_weight of
-                    // its own, so the label inherits it from this wrapper.
-                    div()
-                        .p_2()
-                        .font_weight(FontWeight::BOLD)
+                // New session: the bigger button (Juan 2026-12-24) — the
+                // width it has today, 8 px from each side of the sidebar,
+                // 56 px high; radius 12, a 1.5 px `#FF2E88` edge, the
+                // `#FF2E88` glow at alpha `0x55` with 16 px blur, the
+                // `#0A0308EB` fill; hover fills `#FF2E88` at alpha `0x26`,
+                // pressed at `0x40`. The content is a child div — the kit's
+                // label ignores the text size, as the effort control in
+                // composer.rs: the plus and "New session", 21 px bold in
+                // `#FFD6E8`, centred both ways.
+                .child({
+                    let button = Button::new("new-session")
+                        .accessibility_label("New session")
+                        .h(px(56.))
+                        .custom(
+                            ButtonCustomVariant::new(cx)
+                                .color(theme::nn_magenta())
+                                .foreground(theme::nn_new_session_text())
+                                .hover(theme::nn_new_session_hover())
+                                .active(theme::nn_new_session_active()),
+                        )
+                        .bg(theme::nn_new_session_bg())
+                        // The 1.5 px edge: the kit's numbered border
+                        // methods take whole pixels, this one takes any.
+                        .border(px(1.5))
+                        .border_color(theme::nn_new_session_border())
+                        .text_color(theme::nn_new_session_text())
+                        .rounded(px(12.))
+                        .shadow(vec![BoxShadow::new(
+                            px(0.),
+                            px(0.),
+                            theme::nn_new_session_glow(),
+                        )
+                        .blur_radius(px(16.))])
                         .child(
-                            Button::new("new-session")
-                                .label("New session")
-                                .custom(
-                                    ButtonCustomVariant::new(cx)
-                                        .color(theme::nn_magenta())
-                                        .foreground(theme::nn_new_session_text())
-                                        .hover(theme::nn_new_session_bg())
-                                        .active(theme::nn_new_session_bg()),
-                                )
-                                .bg(theme::nn_new_session_bg())
-                                .border_1()
-                                .border_color(theme::nn_new_session_border())
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(10.))
+                                .text_size(px(21.))
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(theme::nn_new_session_text())
-                                .shadow(vec![BoxShadow::new(
-                                    px(0.),
-                                    px(0.),
-                                    theme::nn_new_session_glow(),
+                                // The plus: two bars, 16 x 2.5 and 2.5 x
+                                // 16 px, crossed at their centres in
+                                // `#FF2E88`, each with the `0x80` alpha
+                                // glow at 6 px blur.
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w(px(16.))
+                                        .h(px(16.))
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top(px(6.75))
+                                                .w(px(16.))
+                                                .h(px(2.5))
+                                                .bg(theme::nn_magenta())
+                                                .shadow(vec![BoxShadow::new(
+                                                    px(0.),
+                                                    px(0.),
+                                                    theme::nn_new_session_plus_glow(),
+                                                )
+                                                .blur_radius(px(6.))]),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(px(6.75))
+                                                .top_0()
+                                                .w(px(2.5))
+                                                .h(px(16.))
+                                                .bg(theme::nn_magenta())
+                                                .shadow(vec![BoxShadow::new(
+                                                    px(0.),
+                                                    px(0.),
+                                                    theme::nn_new_session_plus_glow(),
+                                                )
+                                                .blur_radius(px(6.))]),
+                                        ),
                                 )
-                                .blur_radius(px(10.))])
-                                .on_click({
-                                    let weak = weak.clone();
-                                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                        if let Some(view) = weak.upgrade() {
-                                            view.update(cx, |view, cx| {
-                                                view.new_session(cx)
-                                            });
-                                        }
-                                    }
-                                }),
-                        ),
-                )
+                                .child("New session"),
+                        )
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                if let Some(view) = weak.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        view.new_session(cx)
+                                    });
+                                }
+                            }
+                        });
+                    div()
+                        // The 8 px each side the button has today; the whole
+                        // area takes the click.
+                        .px(px(8.))
+                        // The sign's wrapper leaves 4 px below it; these
+                        // 10 px make the spec's 14 px between the neon sign
+                        // and the button.
+                        .pt(px(10.))
+                        // 18 px between the button and the search field (the
+                        // field has no top padding of its own).
+                        .pb(px(18.))
+                        .child(button)
+                })
                 // Sessions task STEP 3: the search field under "New
                 // session" — the text box's colours (sunken `#02060A`,
                 // 1 px `#124752` edge that turns cyan with focus, radius

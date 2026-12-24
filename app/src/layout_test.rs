@@ -7168,3 +7168,108 @@ async fn the_brand_name_centres_over_the_sidebar_and_clears_the_button(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The bigger New session button (Juan 2026-12-24): the 56 px button under
+// the neon sign, and Ctrl+N.
+// ---------------------------------------------------------------------------
+
+/// The bigger New session button task: at a 357 px and at a 240 px sidebar
+/// the "new-session" button is 56 px high and starts at least 14 px under
+/// the neon sign ("sidebar-logo"), and Ctrl+N opens a new session like the
+/// click does.
+#[gpui_kit::test]
+async fn the_new_session_button_is_56_px_high_and_ctrl_n_opens_a_session(
+    cx: &mut TestAppContext,
+) {
+    for sidebar_width in [357., 240.] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (view, handle) = open_bare_view(cx, 1364., 900., move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.sidebar_width_pref = Some(sidebar_width);
+                view.sidebar = true;
+                view
+            })
+        })
+        .await;
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // The sidebar resolved to the preference.
+        let sidebar = {
+            let bounds = capture.borrow();
+            bounds
+                .get("sidebar")
+                .cloned()
+                .expect("no sidebar bounds")
+        };
+        assert!(
+            (f32::from(sidebar.size.width) - sidebar_width).abs() <= 1.,
+            "the sidebar did not resolve to {sidebar_width} px: {sidebar:?}"
+        );
+
+        let button = cx
+            .update_window(handle, |_, window, _cx| {
+                window
+                    .try_find("new-session")
+                    .map(|item| item.bounds())
+                    .expect("no New session button")
+            })
+            .unwrap();
+
+        // The button is 56 px high...
+        assert!(
+            (f32::from(button.size.height) - 56.).abs() <= 1.,
+            "the New session button is not 56 px high at {sidebar_width} px: \
+             {button:?}"
+        );
+        // ...and starts at least 14 px under the neon sign.
+        let logo = {
+            let bounds = capture.borrow();
+            bounds
+                .get("sidebar-logo")
+                .cloned()
+                .expect("no sidebar-logo bounds")
+        };
+        let logo_bottom = f32::from(logo.origin.y) + f32::from(logo.size.height);
+        let button_top = f32::from(button.origin.y);
+        assert!(
+            button_top - logo_bottom >= 14.,
+            "the New session button starts less than 14 px under the neon \
+             sign at {sidebar_width} px: sign bottom {logo_bottom}, button \
+             top {button_top}"
+        );
+
+        // Ctrl+N opens a new session from anywhere in the window, the same
+        // as the click: the session count grows by one and the new session
+        // is the one on screen.
+        let before = cx.update(|app| view.update(app, |v, _| (v.active.clone(), v.sessions.len())));
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.textarea.update(cx, |t, cx| t.focus(window, cx));
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.press("ctrl-n", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let after = cx.update(|app| view.update(app, |v, _| (v.active.clone(), v.sessions.len())));
+        assert_eq!(
+            after.1,
+            before.1 + 1,
+            "Ctrl+N did not open a new session at {sidebar_width} px"
+        );
+        assert_ne!(
+            after.0, before.0,
+            "Ctrl+N did not activate the new session at {sidebar_width} px"
+        );
+    }
+}

@@ -763,6 +763,18 @@ impl ChatView {
         cx.notify();
     }
 
+    /// The bigger New session button task (Juan 2026-12-24): Ctrl+N — a new
+    /// session from anywhere in the window, the same as the sidebar's
+    /// button.
+    pub(crate) fn on_new_session(
+        &mut self,
+        _action: &NewSession,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_session(cx);
+    }
+
     /// Rustia settings part 1 (Juan 2026-12-24): Ctrl+B — show or hide the
     /// sidebar.
     pub(crate) fn on_toggle_sidebar(
