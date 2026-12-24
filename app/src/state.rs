@@ -451,6 +451,24 @@ pub enum AppMsg {
     Died { reason: String },
 }
 
+/// The 2026-12-24 task: what fills the context window, from the engine's
+/// `context/parts` event, sent after each assistant/message. Each field is
+/// one kind of content's token count; `compact_at` is where the engine
+/// summarizes and `window` the context window. `None` in [`ChatState`]
+/// until the first event arrives (an old session, or one just summarized);
+/// `compaction/end` clears it — the old split is no longer true.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContextParts {
+    pub files: u64,
+    pub thinking: u64,
+    pub actions: u64,
+    pub yours: u64,
+    pub notes: u64,
+    pub rules: u64,
+    pub compact_at: u64,
+    pub window: u64,
+}
+
 pub struct ChatState {
     pub items: Vec<Item>,
     pub status: Status,
@@ -524,6 +542,10 @@ pub struct ChatState {
     /// sidebar — whose log folds through the same events — shows them too.
     /// Total prompt + completion tokens of the last assistant/message.
     pub context_tokens: Option<u64>,
+    /// The 2026-12-24 task: what fills the context window — the engine's
+    /// `context/parts` split, sent after each assistant/message. `None`
+    /// until the first event; `compaction/end` clears it.
+    pub context_parts: Option<ContextParts>,
     /// Cache-read share of the prompt, in percent, of the last usage.
     pub cache_percent: Option<u8>,
     /// Status strip (STEP 3): the session's token totals — `tokens_read` the
@@ -589,6 +611,7 @@ impl ChatState {
             turn_grant_active: false,
             turn_grant_commands: 0,
             context_tokens: None,
+            context_parts: None,
             cache_percent: None,
             tokens_read: 0,
             tokens_written: 0,
@@ -1058,6 +1081,15 @@ impl ChatState {
                 self.record_usage(&data);
                 self.finalize_assistant(&data, ch);
             }
+            // The 2026-12-24 task: what fills the context window. The engine
+            // sends it after each assistant/message; a missing `parts` or a
+            // zero `window` leaves the field as it is.
+            "context/parts" => {
+                if let Some(parts) = self.context_parts_from(&data) {
+                    self.context_parts = Some(parts);
+                    ch.status_changed = true;
+                }
+            }
             "tool/call" => {
                 // A tool call only follows a reply that was not cut —
                 // agent_loop.rs drops the tool calls of a cut reply — so
@@ -1203,6 +1235,10 @@ impl ChatState {
                 } else {
                     Status::Idle
                 };
+                // The 2026-12-24 task: the split is stale — compaction
+                // rewrote the context, so the CONTEXT cell falls back to
+                // the plain bar until the next `context/parts` arrives.
+                self.context_parts = None;
                 ch.status_changed = true;
             }
             // Piece: background commands — a job registered. The count feeds
@@ -1347,6 +1383,30 @@ impl ChatState {
         if let Some(start) = self.delta_start {
             self.note_rate(output, start.elapsed());
         }
+    }
+
+    /// The 2026-12-24 task: parse one `context/parts` event's `data`. The
+    /// split's `window` and `compactAt` sit beside the `parts` object, which
+    /// carries one token count per kind. `None` when `parts` is missing or
+    /// not an object, or when `window` is zero — the caller then leaves
+    /// [`ChatState::context_parts`] as it is.
+    fn context_parts_from(&self, data: &Value) -> Option<ContextParts> {
+        let parts = data.get("parts").filter(|p| p.is_object())?;
+        let window = data.get("window").and_then(Value::as_u64).unwrap_or(0);
+        if window == 0 {
+            return None;
+        }
+        let field = |key: &str| parts.get(key).and_then(Value::as_u64).unwrap_or(0);
+        Some(ContextParts {
+            files: field("files"),
+            thinking: field("thinking"),
+            actions: field("actions"),
+            yours: field("yours"),
+            notes: field("notes"),
+            rules: field("rules"),
+            compact_at: data.get("compactAt").and_then(Value::as_u64).unwrap_or(0),
+            window,
+        })
     }
 
     /// Fold one finished step's output sample. The step's rate becomes the
@@ -2100,49 +2160,51 @@ pub fn context_percent(context_tokens: Option<u64>, context_window: u64) -> Opti
     Some((percent, percent >= 80))
 }
 
-/// Status strip (STEP 3), dock cells task STEP 2: the SPEED cell's detail in
-/// two parts — the cache share at the left edge and the session average at
-/// the right: ("cache 97%", "avg 180"). A part with no value is the empty
-/// string.
-pub fn speed_muted(avg_tok_per_s: Option<u32>, cache_percent: Option<u8>) -> (String, String) {
-    let left = match cache_percent {
-        Some(cache) => format!("cache {cache}%"),
-        None => String::new(),
-    };
-    let right = match avg_tok_per_s {
-        Some(avg) => format!("avg {avg}"),
-        None => String::new(),
-    };
-    (left, right)
+/// The 2026-12-24 task: the SPEED cell's third row in two parts — the
+/// average and the cache share at the left, joined with " · " and carrying
+/// only the parts that exist ("avg 180 · cache 97%"); the session's written
+/// tokens at the right, in [`short_number`] ("1.1M written").
+pub fn speed_detail(avg: Option<u32>, cache: Option<u8>, written: u64) -> (String, String) {
+    let mut left: Vec<String> = Vec::new();
+    if let Some(avg) = avg {
+        left.push(format!("avg {avg}"));
+    }
+    if let Some(cache) = cache {
+        left.push(format!("cache {cache}%"));
+    }
+    (left.join(" · "), format!("{} written", short_number(written)))
 }
 
-/// Status strip (STEP 3), dock cells task STEP 2: the SESSION TOKENS cell's
-/// detail in two parts — what was read at the left edge and what was
-/// written at the right, in [`short_number`]: ("1.5M read", "1.1M written").
-pub fn tokens_muted(read: u64, written: u64) -> (String, String) {
-    (
-        format!("{} read", short_number(read)),
-        format!("{} written", short_number(written)),
-    )
-}
-
-/// Status strip (STEP 3), dock cells task STEP 2: the CONTEXT cell's detail
-/// — the empty left part and the context use at the right edge: ("",
-/// "8K / 131K"). Without a usage sample the right part's first figure is
-/// the dash.
-pub fn context_detail(context_tokens: Option<u64>, context_window: u64) -> (String, String) {
-    let used = match context_tokens {
+/// The 2026-12-24 task: the CONTEXT cell's muted line, after the label —
+/// the tokens over the window and, when the engine's summarize point is
+/// known, how many tokens remain until it: "46K of 131K · 61K until it
+/// summarizes". At or over the summarize point the line ends "· summarizes
+/// next". Without a usage sample the first figure is the dash.
+pub fn context_use(tokens: Option<u64>, window: u64, compact_at: Option<u64>) -> String {
+    let used = match tokens {
         Some(tokens) => short_number(tokens),
         None => "—".to_string(),
     };
-    (String::new(), format!("{used} / {}", short_number(context_window)))
+    let tail = match (tokens, compact_at) {
+        (Some(tokens), Some(compact_at)) if tokens >= compact_at => {
+            " · summarizes next".to_string()
+        }
+        (Some(tokens), Some(compact_at)) => {
+            format!(" · {} until it summarizes", short_number(compact_at - tokens))
+        }
+        _ => String::new(),
+    };
+    format!("{used} of {}{tail}", short_number(window))
 }
 
-/// Status strip (STEP 3): the SESSION TOKENS cell's tooltip line — the
-/// cached total beside the read and written: "38.5M more came from the
-/// cache".
-pub fn tokens_tooltip(cached: u64) -> String {
-    format!("{} more came from the cache", short_number(cached))
+/// The 2026-12-24 task: the SPEED cell's tooltip line — the read and the
+/// cached total beside it: "1.5M read · 38.5M more came from the cache".
+pub fn tokens_tooltip(read: u64, cached: u64) -> String {
+    format!(
+        "{} read · {} more came from the cache",
+        short_number(read),
+        short_number(cached)
+    )
 }
 
 /// Window dock task STEP 4: the event time of an envelope's `time` field,
@@ -3760,10 +3822,11 @@ mod tests {
         let avg = st.avg_tok_per_s().expect("an average after real samples");
         assert!((100..100_000).contains(&last), "last rate {last}");
         assert!((100..100_000).contains(&avg), "average {avg}");
-        // The two detail parts carry the cache share and the average, in the
-        // strip's format (dock cells task STEP 2).
-        let (_cache, avg_part) = speed_muted(st.tok_per_s, st.cache_percent);
-        assert!(avg_part.contains("avg "), "detail right: {avg_part}");
+        // The left detail part carries the average and the cache share, in
+        // the strip's format; the right one the written tokens.
+        let (left, right) = speed_detail(st.tok_per_s, st.cache_percent, st.tokens_written);
+        assert!(left.contains("avg "), "detail left: {left}");
+        assert!(right.contains("written"), "detail right: {right}");
     }
 
     /// Status strip (STEP 3): the compact number format at every edge —
@@ -3796,50 +3859,99 @@ mod tests {
         assert_eq!(context_percent(Some(104_858), 131_072), Some((80, true)));
     }
 
-    /// Status strip (STEP 3), dock cells task STEP 2: the SPEED cell's
-    /// detail in two parts — the cache share at the left and the session
-    /// average at the right, each part empty without a value.
+    /// The 2026-12-24 task: the SPEED cell's third row — the average and
+    /// the cache share at the left, joined with " · " and carrying only the
+    /// parts that exist; the written tokens at the right.
     #[test]
-    fn speed_muted_splits_cache_and_average() {
+    fn speed_detail_joins_average_and_cache_and_written() {
         assert_eq!(
-            speed_muted(Some(180), Some(97)),
-            ("cache 97%".to_string(), "avg 180".to_string())
+            speed_detail(Some(180), Some(97), 1_100_000),
+            ("avg 180 · cache 97%".to_string(), "1.1M written".to_string())
         );
         assert_eq!(
-            speed_muted(Some(180), None),
-            (String::new(), "avg 180".to_string())
+            speed_detail(Some(180), None, 1_100_000),
+            ("avg 180".to_string(), "1.1M written".to_string())
         );
         assert_eq!(
-            speed_muted(None, Some(97)),
-            ("cache 97%".to_string(), String::new())
+            speed_detail(None, Some(97), 1_100_000),
+            ("cache 97%".to_string(), "1.1M written".to_string())
         );
-        assert_eq!(speed_muted(None, None), (String::new(), String::new()));
+        assert_eq!(
+            speed_detail(None, None, 0),
+            (String::new(), "0 written".to_string())
+        );
     }
 
-    /// Status strip (STEP 3), dock cells task STEP 2: the SESSION TOKENS
-    /// cell's detail in two parts and its tooltip.
+    /// The 2026-12-24 task: the SPEED cell's tooltip — the read and the
+    /// cached total beside it.
     #[test]
-    fn tokens_lines_format_read_written_and_cache() {
+    fn tokens_tooltip_joins_read_and_cache() {
         assert_eq!(
-            tokens_muted(1_500_000, 1_100_000),
-            ("1.5M read".to_string(), "1.1M written".to_string())
+            tokens_tooltip(1_500_000, 38_500_000),
+            "1.5M read · 38.5M more came from the cache"
         );
-        assert_eq!(tokens_tooltip(38_500_000), "38.5M more came from the cache");
     }
 
-    /// Status strip (STEP 3), dock cells task STEP 2: the CONTEXT cell's
-    /// detail — the empty left part and the tokens over the window at the
-    /// right edge.
+    /// The 2026-12-24 task: the CONTEXT cell's muted line — the tokens over
+    /// the window and the tokens left until the engine summarizes; "sum-
+    /// marizes next" at or over the summarize point; the dash without a
+    /// usage sample.
     #[test]
-    fn context_detail_puts_the_window_share_at_the_right() {
+    fn context_use_reports_tokens_and_summarize_point() {
         assert_eq!(
-            context_detail(Some(8_000), 131_072),
-            (String::new(), "8K / 131K".to_string())
+            context_use(Some(46_000), 131_072, Some(107_520)),
+            "46K of 131K · 61K until it summarizes"
         );
         assert_eq!(
-            context_detail(None, 131_072),
-            (String::new(), "— / 131K".to_string())
+            context_use(Some(110_000), 131_072, Some(107_520)),
+            "110K of 131K · summarizes next"
         );
+        assert_eq!(context_use(Some(46_000), 131_072, None), "46K of 131K");
+        assert_eq!(context_use(None, 131_072, None), "— of 131K");
+    }
+
+    /// The 2026-12-24 task: the `context/parts` event fills the field; a
+    /// missing `parts` or a zero `window` leaves it as it is; `compaction/
+    /// end` clears it — the old split is no longer true.
+    #[test]
+    fn context_parts_event_fills_and_compaction_clears() {
+        let mut st = ChatState::new("");
+        assert_eq!(st.context_parts, None);
+        st.apply(AppMsg::Event(env(
+            "context/parts",
+            json!({ "turn": 1, "step": 1, "total": 1250,
+                    "compactAt": 107_520, "window": 131_072,
+                    "parts": { "files": 0, "thinking": 0, "actions": 0,
+                               "yours": 13, "notes": 0, "rules": 1237 } }),
+        )));
+        assert_eq!(
+            st.context_parts,
+            Some(ContextParts {
+                files: 0,
+                thinking: 0,
+                actions: 0,
+                yours: 13,
+                notes: 0,
+                rules: 1237,
+                compact_at: 107_520,
+                window: 131_072,
+            })
+        );
+        // A missing `parts` leaves the field as it is.
+        st.apply(AppMsg::Event(env(
+            "context/parts",
+            json!({ "turn": 1, "compactAt": 107_520, "window": 131_072 }),
+        )));
+        assert_eq!(st.context_parts.map(|p| p.rules), Some(1237));
+        // A zero `window` leaves it as it is.
+        st.apply(AppMsg::Event(env(
+            "context/parts",
+            json!({ "compactAt": 0, "window": 0, "parts": { "files": 1 } }),
+        )));
+        assert_eq!(st.context_parts.map(|p| p.rules), Some(1237));
+        // The compaction ends: the split is stale and cleared.
+        st.apply(AppMsg::Event(env("compaction/end", json!({ "turn": 1 }))));
+        assert_eq!(st.context_parts, None);
     }
 
     /// Status strip (STEP 3): the token totals fold through the real event

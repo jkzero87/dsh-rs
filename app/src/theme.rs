@@ -896,21 +896,36 @@ pub fn dock_context_bar_to() -> Hsla {
     Hsla::from(rgb(0xFF2E88))
 }
 
-/// TOKENS: tint `#160812` — the same hue as `#321328`, darkened until its
-/// largest channel is `0x16` (Neon over darkness, Juan 2026-12-24) — label
-/// and read share `#FF7DB8`, written share `#B0205F`.
-pub fn dock_cell_tokens_tint() -> Hsla {
-    Hsla::from(rgb(0x160812))
+/// The 2026-12-24 task: the CONTEXT cell's stacked bar — one colour per
+/// kind of content, in the bar's segment order (files, thinking, actions,
+/// yours, notes, rules).
+pub fn dock_part_files() -> Hsla {
+    Hsla::from(rgb(0x22E4F2))
 }
 
-/// TOKENS's label colour and read share: `#FF7DB8`.
-pub fn dock_cell_tokens_color() -> Hsla {
-    Hsla::from(rgb(0xFF7DB8))
+/// Thinking: `#9B5CFF`.
+pub fn dock_part_thinking() -> Hsla {
+    Hsla::from(rgb(0x9B5CFF))
 }
 
-/// TOKENS's written share: `#B0205F`.
-pub fn dock_tokens_written() -> Hsla {
-    Hsla::from(rgb(0xB0205F))
+/// Actions: `#FFD84D`.
+pub fn dock_part_actions() -> Hsla {
+    Hsla::from(rgb(0xFFD84D))
+}
+
+/// Yours: `#FF2E88`.
+pub fn dock_part_yours() -> Hsla {
+    Hsla::from(rgb(0xFF2E88))
+}
+
+/// Notes: `#39E58C`.
+pub fn dock_part_notes() -> Hsla {
+    Hsla::from(rgb(0x39E58C))
+}
+
+/// Rules: `#12909E`.
+pub fn dock_part_rules() -> Hsla {
+    Hsla::from(rgb(0x12909E))
 }
 
 /// SPEED: tint `#0D0916` — the same hue as `#241A3E`, darkened until its
@@ -1023,9 +1038,8 @@ mod tests {
         nn_diff_add_fg, nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink, nn_effort_high, nn_effort_low,
         nn_effort_xhigh, nn_hud_label, nn_ink, nn_magenta, nn_table_head, register_embedded_fonts,
         dock_bg_top, dock_card_bg, dock_cell_context_color, dock_cell_context_tint, dock_cell_muted,
-        dock_cell_speed_color, dock_cell_speed_tint, dock_cell_tokens_color, dock_cell_tokens_tint,
-        dock_send_bg, dock_stop_bg, dock_tag_bg, dock_tag_text, dock_textbox_bg, DOSSIS_FAMILY,
-        MONO,
+        dock_cell_speed_color, dock_cell_speed_tint, dock_send_bg, dock_stop_bg, dock_tag_bg,
+        dock_tag_text, dock_textbox_bg, DOSSIS_FAMILY, MONO,
     };
     use gpui::{font, px, FontWeight, Hsla, TextSystem};
     use std::sync::OnceLock;
@@ -1277,11 +1291,6 @@ mod tests {
                 dock_cell_context_tint(),
             ),
             (
-                "TOKENS label",
-                dock_cell_tokens_color(),
-                dock_cell_tokens_tint(),
-            ),
-            (
                 "SPEED label",
                 dock_cell_speed_color(),
                 dock_cell_speed_tint(),
@@ -1290,11 +1299,6 @@ mod tests {
                 "CONTEXT value",
                 nn_ink(),
                 dock_cell_context_tint(),
-            ),
-            (
-                "TOKENS value",
-                nn_ink(),
-                dock_cell_tokens_tint(),
             ),
             (
                 "SPEED value",
@@ -1310,11 +1314,6 @@ mod tests {
                 "CONTEXT muted",
                 dock_cell_muted(),
                 dock_cell_context_tint(),
-            ),
-            (
-                "TOKENS muted",
-                dock_cell_muted(),
-                dock_cell_tokens_tint(),
             ),
             (
                 "SPEED muted",
@@ -1339,7 +1338,6 @@ mod tests {
     fn dock_detail_line_clears_seven_to_one() {
         let pairs = [
             ("CONTEXT detail", dock_cell_muted(), dock_cell_context_tint()),
-            ("TOKENS detail", dock_cell_muted(), dock_cell_tokens_tint()),
             ("SPEED detail", dock_cell_muted(), dock_cell_speed_tint()),
         ];
         for (name, fg, bg) in pairs {

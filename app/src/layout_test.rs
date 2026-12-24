@@ -35,8 +35,8 @@ use gpui_kit::{
 use super::client::{Client, ClientOpts, ServerMsg};
 use super::clock::elapsed_label;
 use super::state::{
-    FileChange, FileChangeStatus, Item, ItemKind, TodoEntry, TodoStatus, ToolInfo, ToolStatus,
-    TurnChanges, step_count,
+    ContextParts, FileChange, FileChangeStatus, Item, ItemKind, TodoEntry, TodoStatus, ToolInfo,
+    ToolStatus, TurnChanges, step_count,
 };
 use super::theme::{
     register_embedded_fonts, DOCK_BAR_ROW_H, DOCK_CELL_PADDING, DOCK_CELL_ROW1_L,
@@ -731,12 +731,13 @@ async fn footer_cells_span_the_dock_width(cx: &mut TestAppContext) {
     );
 }
 
-/// Dock-polish task STEP 1, dock cells task STEP 2: inside the dock, the three
-/// cells reach both side edges and the bottom, each keeps its 18 px of padding
-/// inside, and their three rows sit at the same height across the cells. Row 1
-/// puts the label at the left padding and the value at the right padding on one
-/// baseline; the fixed-height bar row (16 px, the thin bars centred in it) and
-/// the detail row share their origins across the three cells.
+/// Dock-polish task STEP 1, dock cells task STEP 2, 2026-12-24 task: inside
+/// the dock, the two cells reach both side edges and the bottom, each keeps
+/// its 18 px of padding inside, and their three rows sit at the same height
+/// across the cells. Row 1 puts the label at the left padding and the value
+/// at the right padding on one baseline; the fixed-height bar row (16 px,
+/// the thin bars centred in it) and the detail row share their origins
+/// across the two cells.
 #[gpui_kit::test]
 async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext) {
     const W: f32 = 1700.;
@@ -773,11 +774,13 @@ async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext
             .cloned()
             .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
     };
-    let cells = ["context", "tokens", "speed"];
+    // The 2026-12-24 task: the TOKENS cell went away; the cells are
+    // "context" and "speed".
+    let cells = ["context", "speed"];
     let near = |a: f32, b: f32| (a - b).abs() <= 1.;
 
     // The first cell reaches the dock's left edge and the last one its right
-    // edge: the three cells plus the 1 px separators fill the dock.
+    // edge: the two cells plus the 1 px separator fill the dock.
     let dock = get("dock");
     let first = get("cell-context");
     let last = get("cell-speed");
@@ -831,7 +834,7 @@ async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext
         );
     }
 
-    // The rows sit at the same height in the three cells: same origin for
+    // The rows sit at the same height in the two cells: same origin for
     // every row type across the cells, and the bar row's fixed height.
     for suffix in ["label", "value", "bar", "detail"] {
         let origin_y = |cell: &str| {
@@ -891,14 +894,15 @@ async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext
     .unwrap();
 }
 
-/// Dock cells task STEP 2: the three dock cells keep the same fixed height at
-/// three window widths (1700 px, 1300 px and 1000 px). The rows' fixed heights
-/// do not depend on the width, so all three cells share one height at every
-/// width, and that height is the same across the three widths.
+/// Dock cells task STEP 2, 2026-12-24 task: the two dock cells keep the same
+/// fixed height at three window widths (1700 px, 1300 px and 1000 px). The
+/// rows' fixed heights do not depend on the width, so both cells share one
+/// height at every width, and that height is the same across the three
+/// widths.
 #[gpui_kit::test]
 async fn dock_cells_keep_equal_heights_at_three_widths(cx: &mut TestAppContext) {
     const H: f32 = 800.;
-    let cells = ["context", "tokens", "speed"];
+    let cells = ["context", "speed"];
     let mut height_at: Vec<(f32, f32)> = Vec::new(); // (width, cell height)
     for w in [1700., 1300., 1000.] {
         let capture = probe();
@@ -933,7 +937,7 @@ async fn dock_cells_keep_equal_heights_at_three_widths(cx: &mut TestAppContext) 
                 .cloned()
                 .unwrap_or_else(|| panic!("no bounds for `{name}` at {w} px"))
         };
-        // The three cells share one height at this width.
+        // The two cells share one height at this width.
         let mut first: Option<f32> = None;
         for cell in cells {
             let h = f32::from(get(&format!("cell-{cell}")).size.height);
@@ -1123,12 +1127,15 @@ async fn idle_time_cell_shows_seconds_not_a_dash(cx: &mut TestAppContext) {
     );
 }
 
-/// Dock-polish task STEP 1, dock cells task STEP 2: no text may be cut or
-/// overlap at 1000 px. The window's font family (the embedded Dosis and
-/// JetBrains Mono, registered like the theme does) renders the longest strings
-/// the cells can show; at 1000 px the dock gives every cell enough room for
-/// row 1's label + value and row 3's two detail parts. The wide layout without
-/// the sidebar is the narrowest case: three cells share the 1000 px dock.
+/// Dock-polish task STEP 1, dock cells task STEP 2, 2026-12-24 task: no text
+/// may be cut or overlap at 1000 px. The window's font family (the embedded
+/// Dosis and JetBrains Mono, registered like the theme does) renders the
+/// longest strings the cells can show; at 1000 px the dock gives every cell
+/// enough room for row 1 — CONTEXT's label, muted text and value, SPEED's
+/// label and value — and row 3 — CONTEXT's widest legend item, SPEED's two
+/// detail parts. The wide layout without the sidebar is the narrowest case:
+/// the two cells share the 1000 px dock, and each cell is measured against
+/// its own width.
 #[gpui_kit::test]
 async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
     const W: f32 = 1000.;
@@ -1161,17 +1168,22 @@ async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
     })
     .unwrap();
     let bounds = capture.borrow();
-    let cell = bounds
-        .get("cell-context")
-        .cloned()
-        .expect("a dock cell at 1000 px");
-    // The content width the cells give their text: the cell minus its 18 px
-    // of padding on both sides.
-    let content = f32::from(cell.size.width) - 2. * f32::from(DOCK_CELL_PADDING);
-    assert!(
-        content > 0.,
-        "the cell collapsed at 1000 px: {cell:?}"
-    );
+    // The 2026-12-24 task: each cell measured against its own width — the
+    // cell minus its 18 px of padding on both sides.
+    let content_of = |name: &str| -> f32 {
+        let cell = bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"));
+        let content = f32::from(cell.size.width) - 2. * f32::from(DOCK_CELL_PADDING);
+        assert!(
+            content > 0.,
+            "the cell collapsed at 1000 px: {cell:?}"
+        );
+        content
+    };
+    let context = content_of("cell-context");
+    let speed = content_of("cell-speed");
 
     // The platform text system with the embedded fonts, the same one the
     // theme registers at startup (theme.rs tests).
@@ -1191,52 +1203,184 @@ async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
         w
     };
     // The longest label, in the monospace family at the label size.
-    let label = width(MONO, FontWeight::NORMAL, DOCK_LABEL_SIZE, "SESSION TOKENS");
+    let label = width(MONO, FontWeight::NORMAL, DOCK_LABEL_SIZE, "CONTEXT");
     assert!(
-        label <= content,
-        "the longest label is cut at 1000 px: {label} px of text in {content} px of cell"
+        label <= context,
+        "the longest label is cut at 1000 px: {label} px of text in {context} px of cell"
     );
 
-    // Dock cells task STEP 2: row 1 puts the label at the left edge and the
-    // value at the right on one line; row 3 the detail in two parts. At
-    // 1000 px neither row may be cut nor overlap, so each cell's two parts
-    // (plus a few px of breathing room) must fit the content width. The
-    // widest label and value of row 1, and the widest detail parts of row 3.
+    // Dock cells task STEP 2 and the 2026-12-24 task: row 1 puts the label
+    // at the left edge, the muted text right after it and the value at the
+    // right on one line; row 3 the legend items (CONTEXT) or the detail in
+    // two parts (SPEED). At 1000 px neither row may be cut nor overlap, so
+    // each cell's texts (plus a few px of breathing room) must fit its own
+    // content width.
     let gap = 6.;
     let label_at = |text: &str| width(MONO, FontWeight::NORMAL, DOCK_LABEL_SIZE, text);
     let value_at = |text: &str| width(DOSSIS_FAMILY, FontWeight::MEDIUM, DOCK_VALUE_SIZE, text);
     let detail_at = |text: &str| width(DOSSIS_FAMILY, FontWeight::MEDIUM, DOCK_DETAIL_SIZE, text);
 
-    // Row 1 — the three cells' label + value. CONTEXT the longest label.
-    let row1 = [
-        ("CONTEXT", label_at("CONTEXT"), value_at("100%")),
-        ("TOKENS", label_at("TOKENS"), value_at("999K")),
-        ("SPEED", label_at("SPEED"), value_at("1024 tok/s")),
-    ];
-    for (cell, label_w, value_w) in row1 {
+    // Row 1 — CONTEXT: label + muted text + value; SPEED: label + value.
+    // The longest muted text is the one with the summarize point.
+    let context_row1 = label_at("CONTEXT")
+        + detail_at("46K of 131K · 61K until it summarizes")
+        + value_at("100%");
+    assert!(
+        context_row1 + gap <= context,
+        "cell context: the label, the muted text and the value are cut at 1000 px: \
+         {context_row1} + {gap} gap in {context} px of cell"
+    );
+    let speed_row1 = label_at("SPEED") + value_at("1024 tok/s");
+    assert!(
+        speed_row1 + gap <= speed,
+        "cell speed: the label and the value are cut at 1000 px: \
+         {speed_row1} + {gap} gap in {speed} px of cell"
+    );
+
+    // Row 3 — CONTEXT: the widest legend item fits (the items that do not
+    // fit disappear whole, but at least the widest one must show). The
+    // item: the 8 px square, 6 px inside, the name, 6 px, the tokens — the
+    // figures of the 1700 px test below.
+    for (name, tokens) in [
+        ("Files", "28K"),
+        ("Thinking", "9K"),
+        ("Actions", "3K"),
+        ("You", "1K"),
+        ("Rules", "5K"),
+    ] {
+        let item = 8. + 6. + detail_at(name) + 6. + detail_at(tokens);
         assert!(
-            label_w + value_w + gap <= content,
-            "cell {cell}: the label and the value are cut at 1000 px: \
-             {label_w} + {value_w} + {gap} gap in {content} px of cell"
+            item <= context,
+            "cell context: the legend item `{name} {tokens}` is cut at 1000 px: \
+             {item} px in {context} px of cell"
         );
     }
-    // Row 3 — the three cells' detail-left + detail-right, at the figures the
-    // cells show in their canonical form (dock cells task STEP 2): CONTEXT's
-    // window share, TOKENS' read/written, SPEED's cache share and average.
-    let row3 = [
-        ("CONTEXT", detail_at(""), detail_at("131K / 131K")),
-        ("TOKENS", detail_at("1.5M read"), detail_at("1.1M written")),
-        ("SPEED", detail_at("cache 100%"), detail_at("avg 1024")),
-    ];
-    for (cell, left_w, right_w) in row3 {
-        assert!(
-            left_w + right_w + gap <= content,
-            "cell {cell}: the detail parts are cut at 1000 px: \
-             {left_w} + {right_w} + {gap} gap in {content} px of cell"
-        );
-    }
+    // Row 3 — SPEED: the detail-left + detail-right at the figures the cell
+    // shows in their canonical form (2026-12-24 task): the average and the
+    // cache share at the left, the tokens written at the right.
+    let speed_row3 = detail_at("avg 1024 · cache 100%") + detail_at("1.1M written");
+    assert!(
+        speed_row3 + gap <= speed,
+        "cell speed: the detail parts are cut at 1000 px: \
+         {speed_row3} + {gap} gap in {speed} px of cell"
+    );
     println!(
-        "1000 px dock: content {content} px; label {label} px",
+        "1000 px dock: context {context} px; speed {speed} px; label {label} px",
+    );
+}
+
+/// The 2026-12-24 task: the CONTEXT cell's stacked bar at 1700 px — the
+/// engine's count of what fills the context (46K of 131K, summarizing at
+/// 107520). CONTEXT takes about twice the width of SPEED; the segments
+/// touch each other and add up to their share of the window; a part at zero
+/// tokens (notes) draws no segment; and the amber mark sits at compact_at /
+/// window of the bar.
+#[gpui_kit::test]
+async fn context_parts_bar_at_1700px(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            // The engine's count: 46K of 131K tokens, summarizing at 107520.
+            let state = view.active_state_mut().unwrap();
+            state.context_parts = Some(ContextParts {
+                files: 28_000,
+                thinking: 9_000,
+                actions: 3_000,
+                yours: 1_000,
+                notes: 0,
+                rules: 5_000,
+                compact_at: 107_520,
+                window: 131_072,
+            });
+            state.items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+    let near = |a: f32, b: f32| (a - b).abs() <= 3.;
+
+    // CONTEXT is about twice as wide as SPEED: the 1 px separator and the
+    // rounding are the whole difference.
+    let context = get("cell-context");
+    let speed = get("cell-speed");
+    let context_w = f32::from(context.size.width);
+    let speed_w = f32::from(speed.size.width);
+    assert!(
+        near(context_w, 2. * speed_w),
+        "CONTEXT is not about twice as wide as SPEED: {context_w} vs {speed_w}"
+    );
+
+    // The bar: the segments in the bar's order, touching, each as wide as
+    // its tokens / window of the bar, adding up to 46000 / 131072 of it.
+    let bar = get("cell-context-bar");
+    let bar_w = f32::from(bar.size.width);
+    let parts = [
+        ("files", 28_000),
+        ("thinking", 9_000),
+        ("actions", 3_000),
+        ("yours", 1_000),
+        ("rules", 5_000),
+    ];
+    let mut sum = 0.;
+    let mut prev_end: Option<f32> = None;
+    for (name, tokens) in parts {
+        let seg = get(&format!("cell-context-part-{name}"));
+        let seg_w = f32::from(seg.size.width);
+        let x = f32::from(seg.origin.x) - f32::from(bar.origin.x);
+        if let Some(end) = prev_end {
+            assert!(
+                near(x, end),
+                "the {name} segment does not touch the previous one: {x} vs {end}"
+            );
+        }
+        prev_end = Some(x + seg_w);
+        sum += seg_w;
+        assert!(
+            near(seg_w, tokens as f32 / 131_072. * bar_w),
+            "the {name} segment is not its share of the window: {seg_w} px of {bar_w}"
+        );
+    }
+    assert!(
+        near(sum, 46_000. / 131_072. * bar_w),
+        "the segments do not add up to their share of the window: {sum} px of {bar_w}"
+    );
+    // notes draws no segment.
+    assert!(
+        bounds.get("cell-context-part-notes").is_none(),
+        "notes drew a segment at zero tokens"
+    );
+    // The amber mark sits at compact_at / window of the bar.
+    let mark = get("cell-context-mark");
+    let mark_x = f32::from(mark.origin.x) - f32::from(bar.origin.x);
+    assert!(
+        near(mark_x, 107_520. / 131_072. * bar_w),
+        "the mark is not at the summarize point: {mark_x} px of {bar_w}"
     );
 }
 

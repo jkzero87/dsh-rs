@@ -1,12 +1,14 @@
+use super::state::ContextParts;
 use super::*;
 use gpui_kit::component::SemanticThemeTokens;
 
-/// Status strip task STEP 3: the tooltip entity of the SESSION TOKENS
-/// cell. The cached total is the one number the cells do not show: it lives
-/// here, "38.5M more came from the cache". Dock-polish task STEP 3: the
-/// card carries the window's font family set on itself, and every text its
-/// explicit colour — [`strip_tooltip_lines`] is the single source the
-/// contrast test in layout_test.rs walks.
+/// Status strip task STEP 3: the tooltip entity of the dock cells. The
+/// 2026-12-24 task: CONTEXT explains the parts bar and its amber mark,
+/// SPEED carries the read and cached figures — the one number the cells do
+/// not show: "1.5M read · 38.5M more came from the cache". Dock-polish task
+/// STEP 3: the card carries the window's font family set on itself, and
+/// every text its explicit colour — [`strip_tooltip_lines`] is the single
+/// source the contrast test in layout_test.rs walks.
 pub(crate) struct StripTooltip {
     text: String,
 }
@@ -37,17 +39,19 @@ impl Render for StripTooltip {
 }
 
 /// Window dock task STEP 3: what a cell draws where the old 3 px bar sat.
-/// The cells are equal width (`flex_1`), so every bar is a relative length
-/// and follows the cell's width (four cells, or two rows of two when
-/// narrow).
+/// The 2026-12-24 task: two cells — CONTEXT at two thirds of the width,
+/// SPEED the rest — so every bar is a relative length and follows its
+/// cell's width.
 enum StripBar {
     /// A single fill at `fill` of the track — solid `color`, or a left-to-
-    /// right `from` → `to` gradient when `gradient` is `Some` (CONTEXT).
+    /// right `from` → `to` gradient when `gradient` is `Some`. CONTEXT
+    /// keeps it for a session without a count: an old session, or one
+    /// just summarized.
     Fill(f64, Hsla, Option<(Hsla, Hsla)>),
-    /// Two shares of the track (TOKENS): `read` and `written` token counts
-    /// drawn as their share of the total, in `read_color` and
-    /// `written_color`.
-    Shares(u64, u64, Hsla, Hsla),
+    /// The 2026-12-24 task: CONTEXT's stacked bar — one segment per kind
+    /// of content in `parts`, each as wide as its share of the window, and
+    /// the amber mark where the engine summarizes.
+    Parts(ContextParts),
     /// A column chart (SPEED) of the session's last 30 step rates, oldest
     /// first, each column scaled to their maximum; the newest column is
     /// brighter. A session with none shows the empty track.
@@ -73,10 +77,12 @@ fn probe_hook(
 /// to start alignment; the baselines are met by hand instead. Both texts draw
 /// at the shared line height [`theme::DOCK_CELL_ROW1_L`]: the value (the
 /// larger text) sits at the row's top and the label is pushed down by the
-/// difference of the two fonts' baseline offsets at that line height. Returns
-/// `(label drop, row height)` — the row height fits the lower of the two line
-/// boxes, the same in every cell because the fonts and sizes are fixed.
-fn row1_baseline(window: &Window) -> (Pixels, Pixels) {
+/// difference of the two fonts' baseline offsets at that line height. The
+/// 2026-12-24 task adds a third text — the muted detail after the label —
+/// on the same baseline. Returns `(label drop, muted drop, row height)` —
+/// the row height fits the lower of the two line boxes, the same in every
+/// cell because the fonts and sizes are fixed.
+fn row1_baseline(window: &Window) -> (Pixels, Pixels, Pixels) {
     let ts = window.text_system();
     let mut label_font = font(theme::MONO);
     label_font.weight = FontWeight::NORMAL;
@@ -93,42 +99,61 @@ fn row1_baseline(window: &Window) -> (Pixels, Pixels) {
         theme::DOCK_VALUE_SIZE,
         theme::DOCK_CELL_ROW1_L,
     ));
+    // The 2026-12-24 task: the muted text after the label draws in the
+    // detail font at the detail size; it joins the value's baseline too.
+    let baseline_muted = f32::from(ts.baseline_offset(
+        ts.resolve_font(&value_font),
+        theme::DOCK_DETAIL_SIZE,
+        theme::DOCK_CELL_ROW1_L,
+    ));
     let drop = (baseline_value - baseline_label).max(0.0);
+    let muted_drop = (baseline_value - baseline_muted).max(0.0);
     let row_h = f32::from(theme::DOCK_CELL_ROW1_H)
         .max(drop + f32::from(theme::DOCK_CELL_ROW1_L))
         .ceil();
-    (px(drop), px(row_h))
+    (px(drop), px(muted_drop), px(row_h))
 }
 
 /// Status strip task STEP 3, window dock task STEP 3, dock-polish task
 /// STEP 1, dock cells task STEP 2: one cell of the dock — three rows at fixed
-/// heights, the same in the four cells. Row 1: the small HUD label in the
-/// cell's colour (13 px) at the left edge and the main value (24 px, `nn_ink`
-/// unless the caller passes amber) ending at the right padding, on one
-/// baseline. Row 2: the bar in its fixed-height row (16 px; the thin bars
-/// centred in it). Row 3: the detail in two parts, one at the left edge and
-/// one at the right (15 px `#A8C6CC`). The cell keeps 18 px of padding inside;
-/// the four cells fill the dock edge to edge and down to the window's bottom
-/// edge. Every row is a fixed height, so the four cells keep the same height
-/// whatever they show.
+/// heights, the same in the two cells. Row 1: the small HUD label in the
+/// cell's colour (13 px) at the left edge, right after it — the 2026-12-24
+/// task — a muted text in the detail font and size (15 px
+/// `#A8C6CC`, empty for SPEED) that shrinks with an ellipsis, and the main
+/// value (24 px, `nn_ink` unless the caller passes amber) ending at the
+/// right padding, on one baseline. Row 2: the bar in its fixed-height row
+/// (16 px; the thin bars centred in it). Row 3: the detail in two parts, one
+/// at the left edge and one at the right (15 px `#A8C6CC`) — or, when the
+/// cell has a legend (CONTEXT), the legend in place of the two detail
+/// texts. The cell keeps 18 px of padding inside; the cells fill the dock
+/// edge to edge and down to the window's bottom edge. Every row is a fixed
+/// height, so the cells keep the same height whatever they show.
+///
+/// The 2026-12-24 task: `width` is the cell's width (`Some` for CONTEXT,
+/// two thirds of the row, with `flex_shrink_0`; `None` for SPEED, which
+/// takes the rest with `flex_1`).
 #[allow(clippy::too_many_arguments)]
 fn strip_cell(
     cell: &str,
     label: &str,
+    detail_muted: String,
     value: String,
     value_color: Hsla,
     bar: StripBar,
     detail_left: String,
     detail_right: String,
+    legend: Option<Div>,
     tint: Hsla,
     label_color: Hsla,
+    width: Option<DefiniteLength>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     window: &Window,
 ) -> Div {
-    let (label_drop, row1_h) = row1_baseline(window);
+    let (label_drop, muted_drop, row1_h) = row1_baseline(window);
     div()
         .on_prepaint(probe_hook(probe, format!("cell-{cell}")))
-        .flex_1()
+        .when_some(width, |this, w| this.w(w).flex_shrink_0())
+        .when(width.is_none(), |this| this.flex_1())
         .min_w_0()
         .flex()
         .flex_col()
@@ -140,9 +165,11 @@ fn strip_cell(
         ))
         .px(theme::DOCK_CELL_PADDING)
         .py(theme::DOCK_CELL_PADDING)
-        // Row 1: the label at the left edge, the value ending at the right
-        // padding, on one baseline (the label pushed down by `label_drop`).
-        // The label shrinks first (ellipsis); the value keeps its width.
+        // Row 1: the label at the left edge, the muted detail right after
+        // it, the value ending at the right padding, on one baseline (the
+        // label pushed down by `label_drop`, the muted text by
+        // `muted_drop`). The label and the muted text shrink first
+        // (ellipsis); the value keeps its width.
         .child(
             div()
                 .on_prepaint(probe_hook(probe, format!("cell-{cell}-row1")))
@@ -154,18 +181,44 @@ fn strip_cell(
                 .justify_between()
                 .child(
                     div()
-                        .on_prepaint(probe_hook(probe, format!("cell-{cell}-label")))
+                        .flex()
+                        .flex_row()
+                        .items_start()
                         .min_w_0()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .mt(label_drop)
-                        .font_family(theme::MONO)
-                        .font_weight(FontWeight::NORMAL)
-                        .text_size(theme::DOCK_LABEL_SIZE)
-                        .line_height(theme::DOCK_CELL_ROW1_L)
-                        .text_color(label_color)
-                        .child(label.to_string()),
+                        .child(
+                            div()
+                                .on_prepaint(probe_hook(
+                                    probe,
+                                    format!("cell-{cell}-label"),
+                                ))
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .mt(label_drop)
+                                .font_family(theme::MONO)
+                                .font_weight(FontWeight::NORMAL)
+                                .text_size(theme::DOCK_LABEL_SIZE)
+                                .line_height(theme::DOCK_CELL_ROW1_L)
+                                .text_color(label_color)
+                                .child(label.to_string()),
+                        )
+                        .when(!detail_muted.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .mt(muted_drop)
+                                    .font_family(theme::DOSSIS_FAMILY)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(theme::DOCK_DETAIL_SIZE)
+                                    .line_height(theme::DOCK_CELL_ROW1_L)
+                                    .text_color(theme::dock_cell_muted())
+                                    .child(detail_muted.clone()),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -181,11 +234,23 @@ fn strip_cell(
                 ),
         )
         .child(strip_bar_row(&bar, cell, probe))
-        // Row 3: the detail in two parts — one at the left edge, one at the
-        // right. The left part shrinks first (ellipsis); the right keeps its
-        // width. A fixed height keeps the four cells equal.
-        .child(
-            div()
+        // Row 3: the legend when the cell has one (CONTEXT), in place of
+        // the two detail texts; else the detail in two parts — one at the
+        // left edge, one at the right. The left part shrinks first
+        // (ellipsis); the right keeps its width. A fixed height keeps the
+        // cells equal.
+        .child(match legend {
+            Some(legend) => div()
+                .on_prepaint(probe_hook(probe, format!("cell-{cell}-detail")))
+                .w_full()
+                .h(theme::DOCK_CELL_ROW3_H)
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_3p5()
+                .child(legend),
+            None => div()
                 .on_prepaint(probe_hook(probe, format!("cell-{cell}-detail")))
                 .flex()
                 .flex_row()
@@ -217,12 +282,14 @@ fn strip_cell(
                         .text_color(theme::dock_cell_muted())
                         .child(detail_right),
                 ),
-        )
+        })
 }
 
 /// The cell's bar row: one fixed height (16 px, dock-polish task STEP 1) so
-/// the four cells' bar rows sit at the same height, whatever the bar. The
-/// thin bars (6 px) are centred in it; the SPEED chart fills the row.
+/// the cells' bar rows sit at the same height, whatever the bar. The thin
+/// bars (6 px) are centred in it; the SPEED chart fills the row; the
+/// 2026-12-24 task's parts bar is a 10 px track centred in the row, with
+/// the amber mark spanning the full 16 px.
 fn strip_bar_row(
     bar: &StripBar,
     cell: &str,
@@ -237,9 +304,7 @@ fn strip_bar_row(
         .items_center()
         .child(match bar {
             StripBar::Fill(fill, color, gradient) => strip_bar(*fill, *color, *gradient),
-            StripBar::Shares(read, written, read_color, written_color) => {
-                strip_shares_bar(*read, *written, *read_color, *written_color)
-            }
+            StripBar::Parts(parts) => strip_parts_bar(parts, cell, probe),
             StripBar::Columns(rates) => strip_columns_chart(rates, cell, probe),
         })
 }
@@ -266,37 +331,135 @@ fn strip_bar(fill: f64, color: Hsla, gradient: Option<(Hsla, Hsla)>) -> Div {
         .child(div().w(relative(fill)).h(px(6.)).bg(fill_bg))
 }
 
-/// Window dock task STEP 3: the TOKENS bar — the read share (`read_color`)
-/// and the written share (`written_color`) of the track, each at its share
-/// of the two counts.
-fn strip_shares_bar(read: u64, written: u64, read_color: Hsla, written_color: Hsla) -> Div {
-    let total = read as f64 + written as f64;
-    let read_share = if total > 0. { read as f64 / total } else { 0. };
-    let written_share = if total > 0. { written as f64 / total } else { 0. };
-    div()
+/// The 2026-12-24 task: the CONTEXT cell's stacked bar — one segment per
+/// kind of content, in the bar's order (files, thinking, actions, yours,
+/// notes, rules), each as wide as its tokens / window, and the amber mark
+/// (`nn_amber`) — 2 px wide, the full 16 px row high — absolutely placed at
+/// compact_at / window. The mark's place and every segment's share are
+/// clamped to the bar; a part above zero tokens draws its segment, the
+/// others draw none. `cell` is the CONTEXT cell's key; every segment is
+/// probed as `cell-{cell}-part-{name}` and the mark as `cell-{cell}-mark`
+/// for the layout tests.
+fn strip_parts_bar(
+    parts: &ContextParts,
+    cell: &str,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    // The kinds in the bar's order: key, colour, tokens.
+    let kinds: [(&str, Hsla, u64); 6] = [
+        ("files", theme::dock_part_files(), parts.files),
+        ("thinking", theme::dock_part_thinking(), parts.thinking),
+        ("actions", theme::dock_part_actions(), parts.actions),
+        ("yours", theme::dock_part_yours(), parts.yours),
+        ("notes", theme::dock_part_notes(), parts.notes),
+        ("rules", theme::dock_part_rules(), parts.rules),
+    ];
+    // The 10 px track, centred in the 16 px row; the segments touch, the
+    // empty remainder stays the track colour.
+    let mut track = div()
         .w_full()
-        .h(px(6.))
+        .h(px(10.))
         .rounded(px(3.))
         .bg(theme::dock_bar_track())
         .overflow_hidden()
         .flex()
+        .flex_row();
+    for (key, color, tokens) in kinds {
+        if tokens == 0 {
+            continue;
+        }
+        let share = (tokens as f64 / parts.window as f64).clamp(0.0, 1.0) as f32;
+        let key = format!("cell-{cell}-part-{key}");
+        track = track.child(
+            div()
+                .on_prepaint(probe_hook(probe, key))
+                .w(relative(share))
+                .h(px(10.))
+                .flex_shrink_0()
+                .bg(color),
+        );
+    }
+    let mark_at = (parts.compact_at as f64 / parts.window as f64).clamp(0.0, 1.0) as f32;
+    div()
+        .w_full()
+        .h(theme::DOCK_BAR_ROW_H)
+        .relative()
+        .flex()
         .flex_row()
-        .when(read_share > 0., |this| {
-            this.child(
-                div()
-                    .w(relative(read_share as f32))
-                    .h(px(6.))
-                    .bg(read_color),
-            )
-        })
-        .when(written_share > 0., |this| {
-            this.child(
-                div()
-                    .w(relative(written_share as f32))
-                    .h(px(6.))
-                    .bg(written_color),
-            )
-        })
+        .items_center()
+        .child(track)
+        .child(
+            div()
+                .on_prepaint(probe_hook(probe, format!("cell-{cell}-mark")))
+                .absolute()
+                .left(relative(mark_at))
+                .w(px(2.))
+                .h(theme::DOCK_BAR_ROW_H)
+                .bg(theme::nn_amber()),
+        )
+}
+
+/// The 2026-12-24 task: the CONTEXT cell's row-3 legend — one item per kind
+/// of content above zero tokens, in the bar's order: an 8 px square with
+/// radius 2 in the kind's colour, the name and the tokens of the kind.
+/// 6 px inside an item, 14 px between items; the items wrap inside the
+/// fixed row height with overflow hidden, so an item that does not fit
+/// disappears whole and is never cut in half.
+fn strip_legend(parts: &ContextParts) -> Div {
+    let kinds: [(&str, Hsla, u64); 6] = [
+        ("Files", theme::dock_part_files(), parts.files),
+        ("Thinking", theme::dock_part_thinking(), parts.thinking),
+        ("Actions", theme::dock_part_actions(), parts.actions),
+        ("You", theme::dock_part_yours(), parts.yours),
+        ("Notes", theme::dock_part_notes(), parts.notes),
+        ("Rules", theme::dock_part_rules(), parts.rules),
+    ];
+    let mut legend = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap_3p5();
+    for (name, color, tokens) in kinds {
+        if tokens == 0 {
+            continue;
+        }
+        let tokens = state::short_number(tokens);
+        legend = legend.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .w(px(8.))
+                        .h(px(8.))
+                        .rounded(px(2.))
+                        .flex_shrink_0()
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child(tokens),
+                ),
+        );
+    }
+    legend
 }
 
 /// The SPEED cell's column chart (window dock task STEP 3, dock-polish task
@@ -733,14 +896,15 @@ impl ChatView {
     /// Status strip task STEP 3: the status strip that replaces the footer
     /// line. It sits directly under the composer rows — the caller adds it
     /// to the bottom dock, edge to edge and down to the window's bottom edge —
-    /// in three cells with thin separators: CONTEXT, SESSION TOKENS and
-    /// SPEED, one row at every width (the TIME cell moved to the title bar).
-    /// Each cell carries a small HUD label, a main value, the bar and
-    /// one detail line; a missing value is a dash. The empty session,
-    /// connecting and server-stopped states keep the footer's text: one
-    /// muted line. The probe keeps the footer's keys — "footer" in both
-    /// maps — so the layout tests measure the strip where they measured the
-    /// footer.
+    /// in two cells with a thin separator between them: CONTEXT (two thirds
+    /// of the width) and SPEED (the rest), one row at every width (the TIME
+    /// cell moved to the title bar; the TOKENS cell went away in the
+    /// 2026-12-24 task and its figures moved into SPEED). Each cell carries
+    /// a small HUD label, a main value, the bar and one detail row; a
+    /// missing value is a dash. The empty session, connecting and
+    /// server-stopped states keep the footer's text: one muted line. The
+    /// probe keeps the footer's keys — "footer" in both maps — so the
+    /// layout tests measure the strip where they measured the footer.
     pub(crate) fn status_strip(
         &mut self,
         window: &Window,
@@ -793,12 +957,15 @@ impl ChatView {
             );
         }
 
-        // The session's data for the three cells. Everything the cells read
+        // The session's data for the two cells. Everything the cells read
         // is cloned out here. Window dock task STEP 3: the SPEED cell also
         // draws the session's last 30 step rates (`step_rates`) as a column
-        // chart.
+        // chart. The 2026-12-24 task: `context_parts` is the engine's count
+        // of what fills the context; without it CONTEXT falls back to the
+        // single fill.
         let (
             context_tokens,
+            context_parts,
             cache_percent,
             tok_per_s,
             avg_tok_per_s,
@@ -811,6 +978,7 @@ impl ChatView {
             .map(|chat| {
                 (
                     chat.state.context_tokens,
+                    chat.state.context_parts,
                     chat.state.cache_percent,
                     chat.state.tok_per_s,
                     chat.state.avg_tok_per_s(),
@@ -821,6 +989,7 @@ impl ChatView {
                 )
             })
             .unwrap_or((
+                None,
                 None,
                 None,
                 None,
@@ -843,59 +1012,26 @@ impl ChatView {
             Some(percent) => format!("{percent}%"),
             None => "—".to_string(),
         };
-        // CONTEXT, dock cells task STEP 2: the detail in two parts — the
-        // empty left part and the context use at the right edge ("8K / 131K").
-        let (context_detail_left, context_detail_right) =
-            state::context_detail(context_tokens, CONTEXT_WINDOW);
+        // CONTEXT, dock cells task STEP 2 and the 2026-12-24 task: the
+        // muted text right after the label — the tokens over the window and
+        // the tokens left until the engine summarizes ("46K of 131K · 61K
+        // until it summarizes"); row 3 is the legend of the parts bar.
+        let context_muted = state::context_use(
+            context_tokens,
+            CONTEXT_WINDOW,
+            context_parts.map(|parts| parts.compact_at),
+        );
         let context_color = if context_amber {
             theme::nn_amber()
         } else {
             theme::nn_ink()
         };
-
-        // SESSION TOKENS, dock cells task STEP 2: the detail in two parts —
-        // what was read at the left edge, what was written at the right. The
-        // cached total lives only in the tooltip.
-        let tokens_value =
-            state::short_number(tokens_read.saturating_add(tokens_written));
-        let (tokens_detail_left, tokens_detail_right) =
-            state::tokens_muted(tokens_read, tokens_written);
-        let tooltip_text = state::tokens_tooltip(tokens_cached);
-
-        // SPEED, dock cells task STEP 2: the detail in two parts — the cache
-        // share at the left edge, the session average at the right.
-        let speed_value = match tok_per_s {
-            Some(rate) => format!("{rate} tok/s"),
-            None => "—".to_string(),
-        };
-        let (speed_detail_left, speed_detail_right) =
-            state::speed_muted(avg_tok_per_s, cache_percent);
-
-        // The whole line, for the text probe: the three main values joined,
-        // as the footer joined its parts.
-        text_probe.borrow_mut().insert(
-            "footer".into(),
-            [
-                context_value.clone(),
-                tokens_value.clone(),
-                speed_value.clone(),
-            ]
-            .join(" · "),
-        );
-
-        // Window dock task STEP 3, dock-polish task STEP 1, dock cells task
-        // STEP 2: the three cells — CONTEXT, TOKENS, SPEED — each with
-        // its tint, its HUD label in the cell's colour and its own bar:
-        // CONTEXT a cyan → magenta gradient (amber from 80 %), TOKENS the
-        // read/written shares, SPEED a column chart of the session's last 30
-        // step rates, filled from the right. The cells fill the dock edge to
-        // edge, in one row at every width.
-        let context_cell = strip_cell(
-            "context",
-            "CONTEXT",
-            context_value,
-            context_color,
-            StripBar::Fill(
+        // The 2026-12-24 task: with the engine's count, CONTEXT draws the
+        // stacked bar of the parts; without it — an old session, or one
+        // just summarized — it keeps the single fill at the context use.
+        let context_bar = match context_parts {
+            Some(parts) => StripBar::Parts(parts),
+            None => StripBar::Fill(
                 context_percent.map_or(0.0, |percent| percent as f64 / 100.0),
                 if context_amber {
                     theme::nn_amber()
@@ -911,55 +1047,82 @@ impl ChatView {
                     ))
                 },
             ),
-            context_detail_left,
-            context_detail_right,
+        };
+        let context_legend = context_parts.map(|parts| strip_legend(&parts));
+
+        // SPEED, dock cells task STEP 2 and the 2026-12-24 task: the detail
+        // in two parts — "avg 180 · cache 97%" at the left edge, the tokens
+        // written at the right. The read and cached figures live only in
+        // the tooltip.
+        let speed_value = match tok_per_s {
+            Some(rate) => format!("{rate} tok/s"),
+            None => "—".to_string(),
+        };
+        let (speed_detail_left, speed_detail_right) =
+            state::speed_detail(avg_tok_per_s, cache_percent, tokens_written);
+        let speed_tooltip = state::tokens_tooltip(tokens_read, tokens_cached);
+
+        // The whole line, for the text probe: the two main values joined,
+        // as the footer joined its parts.
+        text_probe.borrow_mut().insert(
+            "footer".into(),
+            [context_value.clone(), speed_value.clone()].join(" · "),
+        );
+
+        // Window dock task STEP 3, dock-polish task STEP 1, dock cells task
+        // STEP 2, 2026-12-24 task: the two cells — CONTEXT and SPEED — each
+        // with its tint, its HUD label in the cell's colour and its own bar:
+        // CONTEXT the stacked bar of the parts (the single fill without a
+        // count), SPEED a column chart of the session's last 30 step rates,
+        // filled from the right. CONTEXT takes two thirds of the width and
+        // does not shrink; SPEED takes the rest. The cells fill the dock
+        // edge to edge, in one row at every width.
+        let context_cell = strip_cell(
+            "context",
+            "CONTEXT",
+            context_muted,
+            context_value,
+            context_color,
+            context_bar,
+            String::new(),
+            String::new(),
+            context_legend,
             theme::dock_cell_context_tint(),
             theme::dock_cell_context_color(),
-            &probe,
-            window,
-        );
-        // The TOKENS bar shows the share read (#FF7DB8) and written
-        // (#B0205F) of the session's tokens; the cached total lives only in
-        // the tooltip.
-        let tokens_cell = strip_cell(
-            "tokens",
-            "TOKENS",
-            tokens_value,
-            theme::nn_ink(),
-            StripBar::Shares(
-                tokens_read,
-                tokens_written,
-                theme::dock_cell_tokens_color(),
-                theme::dock_tokens_written(),
-            ),
-            tokens_detail_left,
-            tokens_detail_right,
-            theme::dock_cell_tokens_tint(),
-            theme::dock_cell_tokens_color(),
+            Some(relative(2. / 3.)),
             &probe,
             window,
         )
-        // The cached total goes only in the tooltip. The `id` wraps the
-        // cell in a Stateful, which is where the fluent tooltip lives (the
-        // sidebar rows do the same).
-        .id("strip-session-tokens")
+        // The parts explanation goes only in the tooltip. The `id` wraps
+        // the cell in a Stateful, which is where the fluent tooltip lives
+        // (the sidebar rows do the same).
+        .id("strip-context-parts")
         .tooltip(move |_: &mut Window, cx: &mut App| {
-            let text = tooltip_text.clone();
+            let text = "Files: what the tools returned. Thinking: the model's reasoning. Actions: its replies and tool calls. You: your messages. Notes: summaries and the notebook. Rules: instructions and tools. The amber mark is where it summarizes.".to_string();
             cx.new(|_| StripTooltip { text }).into()
         });
         let speed_cell = strip_cell(
             "speed",
             "SPEED",
+            String::new(),
             speed_value,
             theme::nn_ink(),
             StripBar::Columns(step_rates),
             speed_detail_left,
             speed_detail_right,
+            None,
             theme::dock_cell_speed_tint(),
             theme::dock_cell_speed_color(),
+            None,
             &probe,
             window,
-        );
+        )
+        // The read and cached figures go only in the tooltip.
+        .id("strip-session-speed")
+        .tooltip(move |_: &mut Window, cx: &mut App| {
+            let text = speed_tooltip.clone();
+            cx.new(|_| StripTooltip { text }).into()
+        });
 
         let mut strip = div()
             .flex()
@@ -978,14 +1141,14 @@ impl ChatView {
                     probe.borrow_mut().insert("footer".into(), bounds);
                 }
             });
+        // The 2026-12-24 task: two cells and the one separator between
+        // them — CONTEXT at two thirds of the width, SPEED the rest.
         strip = strip.child(
             div()
                 .flex()
                 .flex_row()
                 .w_full()
                 .child(context_cell)
-                .child(strip_separator())
-                .child(tokens_cell)
                 .child(strip_separator())
                 .child(speed_cell),
         );
