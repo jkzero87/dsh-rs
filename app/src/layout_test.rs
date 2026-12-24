@@ -6838,7 +6838,10 @@ async fn end_sign_centres_and_time_sits_at_the_right_edge(cx: &mut TestAppContex
 /// sidebar, one GPU card and a running session with 7 steps and a
 /// "4–20m left" estimate — the real window's room: the seals are at
 /// least 30 px high, the steps group's centre is the task cell's centre
-/// within 1 px on both axes, and the group does not touch the time.
+/// within 1 px on both axes, the group does not touch the time, and the
+/// group ends above the bottom 2 px of the title bar — the neon line —
+/// (Rustia name, Juan 2026-12-24: the 30 px count line and the 18 px
+/// step text keep it clear).
 #[gpui_kit::test]
 async fn the_steps_group_centres_and_keeps_clear_of_the_time(cx: &mut TestAppContext) {
     let capture = probe();
@@ -6939,6 +6942,14 @@ async fn the_steps_group_centres_and_keeps_clear_of_the_time(cx: &mut TestAppCon
     assert!(
         !touches,
         "the steps group touches the time: group ({group_left}, {group_top}..{group_right}, {group_bottom}) vs time ({time_left}, {time_top}..{time_right}, {time_bottom})"
+    );
+    // The group ends above the bottom 2 px of the title bar — the neon
+    // line (Rustia name, Juan 2026-12-24).
+    let bar = get("title-bar");
+    let bar_bottom = f32::from(bar.origin.y) + f32::from(bar.size.height);
+    assert!(
+        group_bottom <= bar_bottom - 2.,
+        "the steps group reaches into the neon line: group bottom {group_bottom}, title bar bottom {bar_bottom}"
     );
 }
 
@@ -7083,5 +7094,77 @@ async fn the_sidebar_logo_and_cards_line_up_at_357(cx: &mut TestAppContext) {
                 && bottom <= sidebar_bottom,
             "the card `{name}` is outside the sidebar: {card:?} vs sidebar {sidebar:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rustia name (Juan 2026-12-24): the name centred over the whole sidebar.
+// ---------------------------------------------------------------------------
+
+/// The name is an absolute layer over the whole sidebar width: at 1364x900
+/// with a 357 px sidebar its centre is the sidebar's centre within 1 px —
+/// the width's centre, the layer sitting over the title bar's group — and
+/// it does not touch the menu button; at the 240 px minimum the two do not
+/// touch either.
+#[gpui_kit::test]
+async fn the_brand_name_centres_over_the_sidebar_and_clears_the_button(
+    cx: &mut TestAppContext,
+) {
+    for sidebar_width in [357., 240.] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (_view, handle) = open_bare_view(cx, 1364., 900., move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.reading_width_pref = None;
+                view.sidebar_width_pref = Some(sidebar_width);
+                view.sidebar = true;
+                view
+            })
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        let get = |name: &str| {
+            bounds
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no bounds for `{name}`; captured: {:?}", bounds.keys().collect::<Vec<_>>()))
+        };
+        let name = get("brand-name");
+        let toggle = get("sidebar-toggle");
+        let name_left = f32::from(name.origin.x);
+        let name_right = name_left + f32::from(name.size.width);
+        let name_top = f32::from(name.origin.y);
+        let name_bottom = name_top + f32::from(name.size.height);
+        let toggle_left = f32::from(toggle.origin.x);
+        let toggle_right = toggle_left + f32::from(toggle.size.width);
+        let toggle_top = f32::from(toggle.origin.y);
+        let toggle_bottom = toggle_top + f32::from(toggle.size.height);
+        let touches = name_left < toggle_right
+            && toggle_left < name_right
+            && name_top < toggle_bottom
+            && toggle_top < name_bottom;
+        assert!(
+            !touches,
+            "the name touches the menu button at {sidebar_width} px: \
+             name [{name_left}, {name_top}..{name_right}, {name_bottom}] vs \
+             button [{toggle_left}, {toggle_top}..{toggle_right}, {toggle_bottom}]"
+        );
+        if sidebar_width == 357. {
+            // The name's centre is the whole sidebar's width's centre.
+            let sidebar = get("sidebar");
+            let sidebar_cx =
+                f32::from(sidebar.origin.x) + f32::from(sidebar.size.width) / 2.;
+            let name_cx = name_left + f32::from(name.size.width) / 2.;
+            assert!(
+                (name_cx - sidebar_cx).abs() <= 1.,
+                "the name does not centre over the sidebar at 357 px: \
+                 name centre {name_cx}, sidebar centre {sidebar_cx}"
+            );
+        }
     }
 }

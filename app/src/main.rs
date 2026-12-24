@@ -1566,16 +1566,39 @@ impl Render for ChatView {
         } else {
             "Hide sidebar"
         };
+        // Rustia name (Juan 2026-12-24): the menu button is a square of its
+        // own — 42 x 42 px, 8 px from the window's left edge, centred in
+        // height: radius 10, fill #02060A, 1 px #22E4F2 border, the cyan
+        // shadow at alpha 0x40 with 8 px blur, the ☰ centred in it at 20 px
+        // in nn_cyan. Hover fills #22E4F2 at alpha 0x1F. The probe stays on
+        // the button so the layout test keeps its bounds.
         let sidebar_button = Button::new("sidebar-toggle")
-            .child(div().text_sm().child("☰"))
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .text_color(theme::nn_cyan())
+                    .whitespace_nowrap()
+                    .child("☰"),
+            )
             .custom(
                 ButtonCustomVariant::new(cx)
-                    .foreground(theme::nn_dim_ink())
-                    .hover(theme::dock_control_hover_bg()),
+                    .color(Hsla::from(rgb(0x22E4F2)))
+                    .foreground(theme::nn_cyan())
+                    .hover(Hsla::from(rgb(0x22E4F2)).alpha(0x1F as f32 / 255.)),
             )
-            .text_color(theme::nn_dim_ink())
-            .rounded(px(4.))
-            .px(px(8.))
+            .w(px(42.))
+            .h(px(42.))
+            .ml(px(8.))
+            .rounded(px(10.))
+            .bg(Hsla::from(rgb(0x02060A)))
+            .border_1()
+            .border_color(Hsla::from(rgb(0x22E4F2)))
+            .shadow(vec![BoxShadow::new(
+                px(0.),
+                px(0.),
+                Hsla::from(rgb(0x22E4F2)).alpha(0x40 as f32 / 255.),
+            )
+            .blur_radius(px(8.))])
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
@@ -1587,16 +1610,32 @@ impl Render for ChatView {
                 .item(PopupMenuItem::new("Settings").action(Box::new(OpenSettings)))
                 .item(PopupMenuItem::new(sidebar_label).action(Box::new(ToggleSidebar)))
         });
-        let sidebar_toggle = div().mx_1().my_1().child(sidebar_button);
-        // The brand cell (Rustia redesign 2, Juan 2026-12-24): the logo left
-        // the title bar for the sidebar. The cell keeps its width rule, its
-        // 1 px #22E4F2 right border and the two lines under the brand, always
-        // shown: open, the toggle plus the cell span exactly the sidebar's
-        // width — while it is dragged too — and the border lands on the
-        // sidebar's edge; closed, the cell is as wide as its content. The
+        // The brand cell (Rustia name, Juan 2026-12-24): the two text lines
+        // are gone — in their place the name artwork, brand_name.svg, 120 x
+        // 29 px with no box around it. The cell keeps its width rule and its
+        // 1 px #22E4F2 right border: open, the toggle plus the cell span
+        // exactly the sidebar's width — while it is dragged too — and the
+        // border lands on the sidebar's edge; closed, the cell is as wide as
+        // its content and the name follows the button after 12 px. The
         // nn_title_left background lives on the group below, so it also
         // covers the toggle, from the window's left edge, with no gap.
-        let brand_cell = div()
+        let brand_name = div()
+            .w(px(120.))
+            .h(px(29.))
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("brand-name".into(), bounds);
+                }
+            })
+            .child(
+                img("brand_name.svg")
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Contain)
+                    .with_fallback(|| div().into_any_element()),
+            );
+        let mut brand_cell = div()
             .id("brand-cell")
             .flex()
             .flex_row()
@@ -1610,32 +1649,21 @@ impl Render for ChatView {
                 move |bounds, _, _| {
                     probe.borrow_mut().insert("brand-cell".into(), bounds);
                 }
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::nn_ink())
-                            .whitespace_nowrap()
-                            .child("Rustia"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .text_color(theme::nn_dim_ink())
-                            .whitespace_nowrap()
-                            .child("local agent"),
-                    ),
-            );
+            });
+        if !self.sidebar {
+            // Closed, the name follows the button after 12 px: the cell's
+            // left padding is the gap.
+            brand_cell = brand_cell.pl(px(12.));
+        }
         // The toggle plus the brand cell: with the sidebar open the group
         // spans the live sidebar width (the drag resizes it every frame);
         // closed, the group is as wide as its content. The brand background
         // covers the group — the toggle included — from the window's left
-        // edge, with no gap.
+        // edge, with no gap. Open, the name is an absolute layer over the
+        // whole group, so its centre is the centre of the whole sidebar
+        // width, right above the neon sign: no click handler, and under the
+        // menu button — the layer is the group's first child, the button
+        // the second.
         let left_group = if self.sidebar {
             div()
                 .flex()
@@ -1644,7 +1672,19 @@ impl Render for ChatView {
                 .flex_shrink_0()
                 .w(px(sidebar_width))
                 .bg(theme::nn_title_left())
-                .child(sidebar_toggle)
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(brand_name),
+                )
+                .child(sidebar_button)
                 .child(brand_cell.flex_1())
         } else {
             div()
@@ -1653,8 +1693,8 @@ impl Render for ChatView {
                 .items_center()
                 .flex_shrink_0()
                 .bg(theme::nn_title_left())
-                .child(sidebar_toggle)
-                .child(brand_cell)
+                .child(sidebar_button)
+                .child(brand_cell.child(brand_name))
         };
         // The title bar's session name and status badges (Juan 2026-12-23):
         // the active session's row label — "New session" while it has no row
@@ -2197,6 +2237,10 @@ impl Render for ChatView {
                             .font_weight(FontWeight::BOLD)
                             .text_color(Hsla::from(rgb(0xFFB52E)))
                             .whitespace_nowrap()
+                            // The count's line height (Rustia name, Juan
+                            // 2026-12-24): 30 px, so the group's two lines
+                            // leave the neon line clear.
+                            .line_height(px(30.))
                             .child(format!("{}/{}", count.current, count.total)),
                     );
                     line = line.child(div().w(px(12.)));
@@ -2288,6 +2332,10 @@ impl Render for ChatView {
                             .text_size(px(15.))
                             .text_color(theme::nn_dim_ink())
                             .whitespace_nowrap()
+                            // The step text's line height (Rustia name,
+                            // Juan 2026-12-24): 18 px, the group ends at
+                            // least 2 px above the neon line.
+                            .line_height(px(18.))
                             .child(text),
                     );
                 }
@@ -3119,6 +3167,13 @@ impl AssetSource for AppAssets {
         if path == "brand_sign.png" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
                 "../assets/brand_sign.png"
+            ))));
+        }
+        // The Rustia name (Juan 2026-12-24): the title bar's brand name
+        // artwork, embedded like the brand sign.
+        if path == "brand_name.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/brand_name.svg"
             ))));
         }
         // The title bar's burning seals, embedded like the brand mark.
