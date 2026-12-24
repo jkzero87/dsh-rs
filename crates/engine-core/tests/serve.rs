@@ -7,7 +7,7 @@ use engine_core::{serve, Engine, E5Api, E5Sampling};
 use engine_tokenizer::Tokenizer;
 use std::ffi::{c_char, c_void, CString};
 use std::io::{BufRead as _, Read as _};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 
 /// The fake model's vocabulary: the logits ramp of the fake decode runs over it.
@@ -21,6 +21,26 @@ const CONTEXT: i64 = 4096;
 
 /// The end token the fake emits: a run ends with it.
 const EOS: i32 = 200;
+
+/// The rows the fake's image_encode gives, and the grid it reports.
+const IMG_N_ROWS: i32 = 4;
+const IMG_NX: i32 = 2;
+const IMG_NY: i32 = 2;
+const IMG_WIDTH: i32 = 8;
+
+/// What the read of a run saw, in order: a prefill of tokens, or the wholesale image of `pos` with the grid
+/// encode_image gave them.
+#[derive(Debug, Clone, PartialEq)]
+enum PhaseCall {
+    Prefill(Vec<i32>),
+    PrefillImage {
+        pos: i64,
+        n_rows: i32,
+        width: i32,
+        nx: i32,
+        ny: i32,
+    },
+}
 
 /// The fake engine: answers max_window with its own number, hands one token per row from `emit` (cycling over
 /// it), keeps every state it saved by position, and can cancel a chosen prefill or decode: the cancel goes
@@ -45,6 +65,16 @@ struct Fake {
     decode_count: usize,
     /// The sampling of every decode call, in order: None the greedy calls, Some the sampled ones.
     samplings: Vec<Option<E5Sampling>>,
+    /// What the read saw, in order: the prefills and the wholesale images.
+    phase_calls: Vec<PhaseCall>,
+    /// The image files encode_image saw, in order.
+    encoded: Vec<Vec<u8>>,
+    /// When up, the next image_encode fails: the error text is `error`'s.
+    fail_image: AtomicBool,
+    /// The (n_rows, width) the last successful image_encode wrote, for image_rows to check.
+    last_rows: (i32, i32),
+    /// The prompt ids grammar_begin saw, in order.
+    grammar_begins: Vec<Vec<i32>>,
 }
 
 extern "C" fn fake_prepare(ctx: *mut c_void, _slot: i32) -> i32 {
@@ -70,8 +100,8 @@ extern "C" fn fake_round_begin(_ctx: *mut c_void, _slot: i32, _running: i32) -> 
 extern "C" fn fake_prefill(
     ctx: *mut c_void,
     _slot: i32,
-    _tokens: *const i32,
-    _n: i32,
+    tokens: *const i32,
+    n: i32,
     _pos: i64,
     _rows_after: i64,
     _total: i32,
@@ -80,6 +110,13 @@ extern "C" fn fake_prefill(
 ) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
+    // SAFETY: tokens is the caller's own slice of n ids for the call; an empty n reads nothing.
+    let seen: &[i32] = if n > 0 {
+        unsafe { std::slice::from_raw_parts(tokens, n as usize) }
+    } else {
+        &[]
+    };
+    fake.phase_calls.push(PhaseCall::Prefill(seen.to_vec()));
     if !stop.is_null() {
         fake.stop_ptr = stop;
     }
@@ -226,18 +263,111 @@ extern "C" fn fake_kv_room_take(_ctx: *mut c_void, _slot: i32) -> i32 {
     0
 }
 
+/// The fake image encode: it records the bytes; when `fail_image` is up it fails with the fake's error text,
+/// otherwise it gives the fixed rows and grid.
+extern "C" fn fake_image_encode(
+    ctx: *mut c_void,
+    _slot: i32,
+    bytes: *const u8,
+    len: i64,
+    n_rows: *mut i32,
+    nx: *mut i32,
+    ny: *mut i32,
+    width: *mut i32,
+) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    // SAFETY: bytes is the caller's own slice of len bytes for the call only.
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(bytes, len.max(0) as usize) };
+    fake.encoded.push(bytes.to_vec());
+    if fake.fail_image.load(Ordering::SeqCst) {
+        fake.error = "the fake cannot encode this image".to_string();
+        return 1;
+    }
+    // SAFETY: the four counts are the caller's own outputs for the call.
+    unsafe {
+        *n_rows = IMG_N_ROWS;
+        *nx = IMG_NX;
+        *ny = IMG_NY;
+        *width = IMG_WIDTH;
+    }
+    fake.last_rows = (IMG_N_ROWS, IMG_WIDTH);
+    0
+}
+
+/// The fake image rows: it fills the caller's buffer with a position pattern and checks the capacity against
+/// what the last encode wrote.
+extern "C" fn fake_image_rows(ctx: *mut c_void, out: *mut f32, cap: i64) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    let (n_rows, width) = fake.last_rows;
+    if cap != n_rows as i64 * width as i64 {
+        fake.error = format!(
+            "the fake image holds {} rows of width {}",
+            n_rows, width
+        );
+        return 1;
+    }
+    // SAFETY: out is the caller's own buffer of cap floats, which the call fills for the caller.
+    unsafe {
+        for (index, slot) in std::slice::from_raw_parts_mut(out, cap as usize)
+            .iter_mut()
+            .enumerate()
+        {
+            *slot = index as f32;
+        }
+    }
+    0
+}
+
+extern "C" fn fake_images_done(_ctx: *mut c_void, _slot: i32) -> i32 {
+    0
+}
+
+/// The fake prefill_image: it records the wholesale image at its position.
+extern "C" fn fake_prefill_image(
+    ctx: *mut c_void,
+    _slot: i32,
+    _rows: *const f32,
+    n_rows: i32,
+    width: i32,
+    pos: i64,
+    nx: i32,
+    ny: i32,
+) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.phase_calls.push(PhaseCall::PrefillImage {
+        pos,
+        n_rows,
+        width,
+        nx,
+        ny,
+    });
+    0
+}
+
 /// The fake grammar: begin answers the guard off, like a start without a vocabulary, so the run goes without
 /// grammar calls; the ends it took are counted for the keys the engine reads.
 static GRAMMAR_ENDS: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn fake_grammar_begin(
-    _ctx: *mut c_void,
+    ctx: *mut c_void,
     _json: *const c_char,
     _len: i64,
-    _prompt: *const i32,
-    _n: i32,
+    prompt: *const i32,
+    n: i32,
     on: *mut i32,
 ) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    // SAFETY: prompt is the caller's own slice of n ids for the call; an empty n reads nothing.
+    let seen: &[i32] = if n > 0 {
+        unsafe { std::slice::from_raw_parts(prompt, n as usize) }
+    } else {
+        &[]
+    };
+    fake.grammar_begins.push(seen.to_vec());
     // SAFETY: on is the caller's own output pointer.
     unsafe { *on = 0 };
     0
@@ -298,10 +428,10 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         grammar_redraw: None,
         grammar_refine: None,
         round_begin: Some(fake_round_begin),
-        image_encode: None,
-        image_rows: None,
-        images_done: None,
-        prefill_image: None,
+        image_encode: Some(fake_image_encode),
+        image_rows: Some(fake_image_rows),
+        images_done: Some(fake_images_done),
+        prefill_image: Some(fake_prefill_image),
         last_error: Some(fake_last_error),
     };
     (api, ptr)
@@ -322,6 +452,11 @@ fn fake_with(emit: Vec<i32>) -> Fake {
         prefill_count: 0,
         decode_count: 0,
         samplings: Vec::new(),
+        phase_calls: Vec::new(),
+        encoded: Vec::new(),
+        fail_image: AtomicBool::new(false),
+        last_rows: (0, 0),
+        grammar_begins: Vec::new(),
     }
 }
 
@@ -495,6 +630,52 @@ fn encode_body(body: &str) -> Vec<i32> {
         .iter()
         .map(|&id| id as i32)
         .collect()
+}
+
+/// An IMAGE command: the line with the body's length, the newline and the body itself.
+fn image_cmd(bytes: &[u8]) -> Vec<u8> {
+    let mut command = format!("IMAGE {}\n", bytes.len()).into_bytes();
+    command.extend_from_slice(bytes);
+    command
+}
+
+/// A PROMPT command with one `images=` header word: the cache keys in order, comma separated.
+fn prompt_images_cmd(body: &str, keys: &[String]) -> Vec<u8> {
+    let command = format!("PROMPT {} images={}\n", body.len(), keys.join(","));
+    let mut command = command.into_bytes();
+    command.extend_from_slice(body.as_bytes());
+    command
+}
+
+/// The key of one image's bytes: the FNV-1a 64 hash as 16 lower-case hex digits, the way serve hashes them.
+fn fnv1a_key(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325; // the FNV-1a 64 offset basis
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3); // the FNV-1a 64 prime
+    }
+    format!("{hash:016x}")
+}
+
+/// The <|image_pad|> id: one special segment in this vocabulary.
+fn image_pad_id() -> i32 {
+    let mut counter = Tokenizer::load(tokenizer_dir()).expect("the tokenizer loads");
+    let literal = counter.encode([("<|image_pad|>", true)].into_iter());
+    assert_eq!(literal.len(), 1, "<|image_pad|> is one token in this vocabulary");
+    literal[0] as i32
+}
+
+/// The five lines a BGEN run over the fake's emit writes: RESUME, DONE, BADM, the one BT and BDONE, with `n`
+/// the prompt's length.
+fn check_run_lines(lines: &mut Lines, n: usize) {
+    check_line(&lines.next(), &["RESUME", "0", &n.to_string(), "10"]);
+    check_line(
+        &lines.next(),
+        &["DONE", "0", &n.to_string(), "<ms>", "0.0", "length", "0", "0", "0", "0", "0", "0", "0", "0.0", &n.to_string(), "0", "0", "<ms>"],
+    );
+    check_line(&lines.next(), &["BADM", "0", "2"]);
+    check_line(&lines.next(), &["BT", "0", &EOS.to_string()]);
+    check_line(&lines.next(), &["BDONE", "0", "1", "stop", "<ms>", "0", "0", "1", "0", "0", "0", "0"]);
 }
 
 #[test]
@@ -1057,6 +1238,268 @@ fn more_answers_err_when_the_last_run_ended_with_length() {
     );
 
     cmd_tx.send(b"PFREE 1\n".to_vec()).expect("the command goes through");
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    serve_handle
+        .join()
+        .expect("the serve thread ends")
+        .expect("serve ends well");
+}
+/// The IMAGE command: the key is the FNV-1a 64 of the bytes as 16 hex digits and the rows the fake gives; the
+/// second time the same image the cache answers and the engine encoded once. A bad header answers IMAGE ERR and
+/// the loop goes on.
+#[test]
+fn image_answers_the_key_and_the_rows_and_the_cache_avoids_a_second_encode() {
+    let bytes = b"the fake image of the serve test";
+    let key = fnv1a_key(bytes);
+    let mut fake = fake_with(vec![EOS]);
+    let (cmd_tx, mut lines, serve_handle) = spawn_serve(&mut fake);
+    check_start(&mut lines, "4096");
+
+    cmd_tx.send(image_cmd(bytes)).expect("the command goes through");
+    check_line(&lines.next(), &["IMAGE", &key, &IMG_N_ROWS.to_string()]);
+
+    // The second time: the cache answers, the engine encoded once.
+    cmd_tx.send(image_cmd(bytes)).expect("the command goes through");
+    check_line(&lines.next(), &["IMAGE", &key, &IMG_N_ROWS.to_string()]);
+    assert_eq!(fake.encoded.len(), 1, "the second IMAGE came from the cache");
+    assert_eq!(fake.encoded[0], bytes.to_vec());
+
+    // A bad header: IMAGE ERR on one line, and the next request still works.
+    cmd_tx.send(b"IMAGE not-a-length\n".to_vec()).expect("the command goes through");
+    let line = lines.next();
+    assert!(line.starts_with("IMAGE ERR "), "the line {line:?}");
+    cmd_tx.send(image_cmd(bytes)).expect("the command goes through");
+    check_line(&lines.next(), &["IMAGE", &key, &IMG_N_ROWS.to_string()]);
+
+    // End of input: serve ends well.
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    serve_handle
+        .join()
+        .expect("the serve thread ends")
+        .expect("serve ends well");
+}
+
+/// An encode error answers IMAGE ERR with the engine's text on one line; nothing enters the cache and the next
+/// request works.
+#[test]
+fn an_image_encode_error_answers_image_err_and_the_next_request_works() {
+    let bytes = b"an image the fake cannot encode";
+    let key = fnv1a_key(bytes);
+    let mut fake = fake_with(vec![EOS]);
+    fake.fail_image.store(true, Ordering::SeqCst);
+    let (cmd_tx, mut lines, serve_handle) = spawn_serve(&mut fake);
+    check_start(&mut lines, "4096");
+
+    cmd_tx.send(image_cmd(bytes)).expect("the command goes through");
+    check_line(
+        &lines.next(),
+        &["IMAGE", "ERR", "the", "fake", "cannot", "encode", "this", "image"],
+    );
+
+    // The next request works: the same bytes encode now, and the cache answers the time after.
+    fake.fail_image.store(false, Ordering::SeqCst);
+    cmd_tx.send(image_cmd(bytes)).expect("the command goes through");
+    check_line(&lines.next(), &["IMAGE", &key, &IMG_N_ROWS.to_string()]);
+    assert_eq!(fake.encoded.len(), 2, "the error left nothing in the cache");
+    cmd_tx.send(image_cmd(bytes)).expect("the command goes through");
+    check_line(&lines.next(), &["IMAGE", &key, &IMG_N_ROWS.to_string()]);
+    assert_eq!(fake.encoded.len(), 2, "the cached answer encoded nothing");
+
+    // End of input: serve ends well.
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    serve_handle
+        .join()
+        .expect("the serve thread ends")
+        .expect("serve ends well");
+}
+
+/// A PROMPT with images= replaces the <|image_pad|> id with the image's marks: the reply carries the new
+/// length, and the run reads text, image, text in order.
+#[test]
+fn a_prompt_with_one_image_has_the_right_length_and_reads_text_image_text() {
+    // The body has text after the image that the read reaches (the last token alone stays text and does not).
+    let body = "a <|image_pad|> b c";
+    let bytes = b"the one image of the prompt";
+    let key = fnv1a_key(bytes);
+    let pad = image_pad_id();
+    let mark = engine_core::image_mark(bytes);
+    let ids = encode_body(body);
+    assert_eq!(
+        ids.iter().filter(|&&id| id == pad).count(),
+        1,
+        "the body carries one <|image_pad|> token"
+    );
+    let pad_at = ids.iter().position(|&id| id == pad).expect("the pad sits in the ids");
+    // The expected ids: the text before, the image's marks, the text after.
+    let mut expected = ids[..pad_at].to_vec();
+    for _ in 0..IMG_N_ROWS {
+        expected.push(mark);
+    }
+    expected.extend_from_slice(&ids[pad_at + 1..]);
+    let n = expected.len();
+
+    let mut fake = fake_with(vec![EOS]);
+    let (cmd_tx, mut lines, serve_handle) = spawn_serve(&mut fake);
+    check_start(&mut lines, "4096");
+
+    cmd_tx.send(image_cmd(bytes)).expect("the command goes through");
+    check_line(&lines.next(), &["IMAGE", &key, &IMG_N_ROWS.to_string()]);
+
+    cmd_tx
+        .send(prompt_images_cmd(body, &[key]))
+        .expect("the command goes through");
+    check_line(&lines.next(), &["PROMPT", "1", &n.to_string()]);
+    cmd_tx
+        .send(b"BGEN 0 10 temperature=0.0 #1\n".to_vec())
+        .expect("the command goes through");
+    check_run_lines(&mut lines, n);
+
+    // The read: the text before the image, the image wholesale at its position, the text after (the last token
+    // stays text, so it is not read).
+    assert_eq!(
+        fake.phase_calls,
+        vec![
+            PhaseCall::Prefill(ids[..pad_at].to_vec()),
+            PhaseCall::PrefillImage {
+                pos: pad_at as i64,
+                n_rows: IMG_N_ROWS,
+                width: IMG_WIDTH,
+                nx: IMG_NX,
+                ny: IMG_NY,
+            },
+            PhaseCall::Prefill(expected[pad_at + IMG_N_ROWS as usize..n - 1].to_vec()),
+        ],
+        "the read goes prefill, prefill_image, prefill in order"
+    );
+
+    // End of input: serve ends well.
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    serve_handle
+        .join()
+        .expect("the serve thread ends")
+        .expect("serve ends well");
+}
+
+/// A PROMPT whose images= key is not in the cache, or whose pads and keys differ in number, answers PROMPT
+/// ERR and holds no prompt; the loop goes on.
+#[test]
+fn an_unknown_key_or_a_wrong_pad_count_answers_prompt_err() {
+    let bytes_a = b"the first image";
+    let bytes_b = b"the second image";
+    let key_a = fnv1a_key(bytes_a);
+    let key_b = fnv1a_key(bytes_b);
+    let mut fake = fake_with(vec![EOS]);
+    let (cmd_tx, mut lines, serve_handle) = spawn_serve(&mut fake);
+    check_start(&mut lines, "4096");
+
+    cmd_tx.send(image_cmd(bytes_a)).expect("the command goes through");
+    check_line(&lines.next(), &["IMAGE", &key_a, &IMG_N_ROWS.to_string()]);
+    cmd_tx.send(image_cmd(bytes_b)).expect("the command goes through");
+    check_line(&lines.next(), &["IMAGE", &key_b, &IMG_N_ROWS.to_string()]);
+
+    // The key is not in the cache.
+    cmd_tx
+        .send(prompt_images_cmd("a <|image_pad|> b", &["deadbeefdeadbeef".to_string()]))
+        .expect("the command goes through");
+    let line = lines.next();
+    assert!(line.starts_with("PROMPT ERR "), "the line {line:?}");
+
+    // One pad, two keys: the numbers differ.
+    cmd_tx
+        .send(prompt_images_cmd("a <|image_pad|> b", &[key_a.clone(), key_b.clone()]))
+        .expect("the command goes through");
+    let line = lines.next();
+    assert!(line.starts_with("PROMPT ERR "), "the line {line:?}");
+
+    // One key, no pad: the numbers differ too.
+    cmd_tx
+        .send(prompt_images_cmd("a b", std::slice::from_ref(&key_a)))
+        .expect("the command goes through");
+    let line = lines.next();
+    assert!(line.starts_with("PROMPT ERR "), "the line {line:?}");
+
+    // The loop goes on: a good prompt still works.
+    let body = "a <|image_pad|> b";
+    let mark = engine_core::image_mark(bytes_a);
+    let ids = encode_body(body);
+    let pad = image_pad_id();
+    let pad_at = ids.iter().position(|&id| id == pad).expect("the pad sits in the ids");
+    let n = ids.len() - 1 + IMG_N_ROWS as usize;
+    cmd_tx
+        .send(prompt_images_cmd(body, &[key_a]))
+        .expect("the command goes through");
+    check_line(&lines.next(), &["PROMPT", "1", &n.to_string()]);
+    let _ = (mark, pad_at);
+
+    // End of input: serve ends well.
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    serve_handle
+        .join()
+        .expect("the serve thread ends")
+        .expect("serve ends well");
+}
+
+/// The grammar must never see a negative id: with images it gets a copy of the ids with every mark replaced by
+/// the <|image_pad|> id; without images it gets the ids as today.
+#[test]
+fn the_grammar_never_sees_a_negative_id() {
+    let body = "a <|image_pad|> b";
+    let bytes = b"the image for the grammar";
+    let key = fnv1a_key(bytes);
+    let ids = encode_body(body);
+    let pad = image_pad_id();
+    let mut fake = fake_with(vec![EOS]);
+    let (cmd_tx, mut lines, serve_handle) = spawn_serve(&mut fake);
+    check_start(&mut lines, "4096");
+
+    cmd_tx.send(image_cmd(bytes)).expect("the command goes through");
+    check_line(&lines.next(), &["IMAGE", &key, &IMG_N_ROWS.to_string()]);
+
+    // With the image: one pad of four rows becomes four marks, and the copy gives every mark back as the pad
+    // id, so the grammar sees the pad four times and never a negative id.
+    let pad_at = ids.iter().position(|&id| id == pad).expect("the pad sits in the ids");
+    let mut expected_grammar = ids[..pad_at].to_vec();
+    for _ in 0..IMG_N_ROWS {
+        expected_grammar.push(pad);
+    }
+    expected_grammar.extend_from_slice(&ids[pad_at + 1..]);
+    let n = expected_grammar.len();
+    cmd_tx
+        .send(prompt_images_cmd(body, &[key]))
+        .expect("the command goes through");
+    check_line(&lines.next(), &["PROMPT", "1", &n.to_string()]);
+    cmd_tx
+        .send(b"BGEN 0 10 grammar=fake #1\n".to_vec())
+        .expect("the command goes through");
+    check_run_lines(&mut lines, n);
+    assert_eq!(fake.grammar_begins.len(), 1);
+    assert_eq!(
+        fake.grammar_begins[0], expected_grammar,
+        "every mark came back as the <|image_pad|> id"
+    );
+
+    // Without images: the grammar sees the ids as today.
+    let body2 = "a b c";
+    let ids2 = encode_body(body2);
+    cmd_tx.send(prompt_cmd(body2)).expect("the command goes through");
+    check_line(&lines.next(), &["PROMPT", "2", &ids2.len().to_string()]);
+    cmd_tx
+        .send(b"BGEN 0 10 grammar=fake #2\n".to_vec())
+        .expect("the command goes through");
+    check_run_lines(&mut lines, ids2.len());
+    assert_eq!(fake.grammar_begins.len(), 2);
+    assert_eq!(fake.grammar_begins[1], ids2);
+    assert!(
+        fake.grammar_begins.iter().all(|seen| seen.iter().all(|&id| id >= 0)),
+        "the grammar never saw a negative id"
+    );
+
+    // End of input: serve ends well.
     cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
     drop(cmd_tx);
     serve_handle

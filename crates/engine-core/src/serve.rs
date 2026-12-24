@@ -2,34 +2,187 @@
 //!
 //! The protocol is the one `crates/engine-server`'s `Driver::chat_stream_token` speaks and `crates/engine-wire`'s
 //! sse.rs parses: `INFO` and `READY` at start, `PROMPT <len>` followed by exactly `<len>` bytes of body (not by
-//! a line), `PMATCH`, `PFREE`, `MORE <handle> <len>` followed by `<len>` bytes of text, `BGEN 0 <max> <keys>
+//! a line), `IMAGE <len>` followed by exactly `<len>` bytes of the image file, `PMATCH`, `PFREE`,
+//! `MORE <handle> <len>` followed by `<len>` bytes of text, `BGEN 0 <max> <keys>
 //! #<handle>`, `STOP`/`BSTOP` and `QUIT`. The calling thread is
 //! the worker and the only one that touches the engine; a listener thread owns the reader, parses commands and
 //! sets the current cancel flag for `STOP` and `BSTOP` at once (they are never queued), sending everything else
 //! to the worker in arrival order. `QUIT` or end of input sets the current flag and closes the channel. A bad
 //! command or an engine error answers `ERR <text on one line>` and the loop goes on.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Write};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 use engine_tokenizer::Tokenizer;
 
-use crate::api::Engine;
-use crate::conversation::{resume_at, Conversation, Event, Finish, Run, RunOptions, Sampling};
+use crate::api::{Engine, ImageRows};
+use crate::conversation::{
+    image_mark, resume_at, Conversation, Event, Finish, ImageBlock, Run, RunOptions, Sampling,
+};
+
+/// The most bytes one IMAGE body may carry: past it the listener reads and drops the bytes and the worker answers
+/// `IMAGE ERR <why>`.
+const IMAGE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most bytes the image cache holds in total: past it the oldest entries leave, never the newest one.
+const CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+/// The key of one image file's bytes: its FNV-1a 64 hash as 16 lower-case hex digits.
+fn image_key(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325; // the FNV-1a 64 offset basis
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3); // the FNV-1a 64 prime
+    }
+    format!("{hash:016x}")
+}
+
+/// The image cache: key -> the rows and the mark of the bytes, in the order of last use. When the rows pass
+/// `CACHE_MAX_BYTES` in total the oldest leave, never the newest one. A held prompt keeps its own Rc, so its
+/// rows stay alive after the cache forgets the key.
+struct ImageCache {
+    entries: HashMap<String, Rc<ImageRows>>,
+    marks: HashMap<String, i32>,
+    order: VecDeque<String>,
+    total: usize,
+}
+
+impl ImageCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            marks: HashMap::new(),
+            order: VecDeque::new(),
+            total: 0,
+        }
+    }
+
+    /// The bytes one image's rows hold.
+    fn bytes(rows: &ImageRows) -> usize {
+        (rows.n_rows.max(0) as usize)
+            .saturating_mul(rows.width.max(0) as usize)
+            .saturating_mul(4)
+    }
+
+    /// The rows and the mark of `key` as the last use: `None` when the cache does not hold it.
+    fn get(&mut self, key: &str) -> Option<(Rc<ImageRows>, i32)> {
+        let rows = Rc::clone(self.entries.get(key)?);
+        let mark = *self.marks.get(key)?;
+        if let Some(position) = self.order.iter().position(|held| held == key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key.to_string());
+        Some((rows, mark))
+    }
+
+    /// Puts `key` in as the last use and lets the oldest entries leave while the total passes the limit (never
+    /// the newest one).
+    fn insert(&mut self, key: String, mark: i32, rows: Rc<ImageRows>) {
+        if let Some(old) = self.entries.remove(&key) {
+            self.total -= Self::bytes(&old);
+        }
+        self.marks.insert(key.clone(), mark);
+        self.total += Self::bytes(&rows);
+        self.entries.insert(key.clone(), rows);
+        self.order.push_back(key);
+        while self.total > CACHE_MAX_BYTES && self.order.len() > 1 {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(rows) = self.entries.remove(&oldest) {
+                    self.total -= Self::bytes(&rows);
+                }
+                self.marks.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// The images of one prompt: the position each image's marks start (sorted by position) and the rows.
+type PromptImages = Vec<(usize, Rc<ImageRows>)>;
+
+/// One held prompt: its ids and its images. The rows stay alive through the Rc even when the cache forgets the
+/// key.
+#[derive(Clone)]
+struct HeldPrompt {
+    ids: Vec<i32>,
+    images: PromptImages,
+}
+
+/// The images of one PROMPT: `None` keys (no `images=` header) leave the ids as they are. Otherwise each key is
+/// looked up in the cache (touched as the last use), its mark replaces one `<|image_pad|>` id in order, and the
+/// image blocks come out sorted by position. An unknown key, a pad count that differs from the key count or a
+/// tokenizer without `<|image_pad|>` is the error text.
+fn with_images(
+    ids: Vec<i32>,
+    keys: Option<&[String]>,
+    cache: &mut ImageCache,
+    image_pad_id: Option<i32>,
+) -> Result<(Vec<i32>, PromptImages), String> {
+    let Some(keys) = keys else {
+        return Ok((ids, Vec::new()));
+    };
+    let pad_id =
+        image_pad_id.ok_or_else(|| "the tokenizer has no <|image_pad|> token".to_string())?;
+    let mut looked: Vec<(Rc<ImageRows>, i32)> = Vec::with_capacity(keys.len());
+    for key in keys {
+        match cache.get(key) {
+            Some(entry) => looked.push(entry),
+            None => return Err(format!("image '{key}' is not in the cache")),
+        }
+    }
+    let pads: Vec<usize> = ids
+        .iter()
+        .enumerate()
+        .filter(|(_, &id)| id == pad_id)
+        .map(|(position, _)| position)
+        .collect();
+    if pads.len() != looked.len() {
+        return Err(format!(
+            "the prompt has {} <|image_pad|> tokens and {} image keys",
+            pads.len(),
+            looked.len()
+        ));
+    }
+    let mut new_ids: Vec<i32> = Vec::with_capacity(ids.len());
+    let mut blocks: Vec<(usize, Rc<ImageRows>)> = Vec::with_capacity(looked.len());
+    let mut previous = 0usize;
+    let mut shift: i64 = 0;
+    for (index, &position) in pads.iter().enumerate() {
+        let (rows, mark) = &looked[index];
+        new_ids.extend_from_slice(&ids[previous..position]);
+        let at = (position as i64 + shift) as usize;
+        for _ in 0..rows.n_rows {
+            new_ids.push(*mark);
+        }
+        shift += rows.n_rows as i64 - 1;
+        previous = position + 1;
+        blocks.push((at, Rc::clone(rows)));
+    }
+    new_ids.extend_from_slice(&ids[previous..]);
+    Ok((new_ids, blocks))
+}
 
 /// One command the listener sends to the worker, in arrival order.
 enum Command {
-    /// A `PROMPT` whose header parsed: the plain byte spans, the cut offsets and the body bytes.
+    /// A `PROMPT` whose header parsed: the plain byte spans, the cut offsets, the body bytes and the
+    /// `images=` keys (`None` when the header had no such word).
     Prompt {
         plain: Vec<(usize, usize)>,
         cuts: Vec<usize>,
         body: Vec<u8>,
+        images: Option<Vec<String>>,
     },
     /// A `PROMPT` whose header did not parse: the worker answers `PROMPT ERR <text>`.
     PromptFail(String),
+    /// `IMAGE <len>` followed by `<len>` bytes of the image file: the worker hashes the bytes, reuses the cache
+    /// rows or calls `engine.encode_image(0, bytes)`, and answers `IMAGE <key> <n_rows>` or `IMAGE ERR <text>`.
+    Image { body: Vec<u8> },
+    /// An `IMAGE` the listener could not carry (a bad header or more than 64 MiB, read and dropped): the worker
+    /// answers `IMAGE ERR <text>`.
+    ImageFail(String),
     /// `PMATCH <handle>`: the worker answers `PMATCH <handle> 0:<tokens a run would reuse>`.
     Pmatch(u64),
     /// `PFREE <handle>`: the worker forgets it, no reply.
@@ -94,7 +247,7 @@ where
 
     // The worker: the calling thread, the only one that touches the engine, one Conversation on slot 0.
     let mut conversation = Conversation::new(0);
-    let mut held: HashMap<u64, Vec<i32>> = HashMap::new();
+    let mut held: HashMap<u64, HeldPrompt> = HashMap::new();
     let mut next_handle: u64 = 1;
     // The last run that ended, for MORE: it is cleared when a run fails to end.
     let mut last_run: Option<LastRun> = None;
@@ -103,6 +256,17 @@ where
     let mut noticed_keys: HashSet<String> = HashSet::new();
     // The stop ids are looked up once, when serve starts, not in every request.
     let stop_ids = StopIds::lookup(tokenizer);
+    // The image cache: key -> the rows and the mark of the bytes, in the order of last use.
+    let mut cache = ImageCache::new();
+    // The <|image_pad|> id is looked up once, when serve starts, not in every request.
+    let image_pad_id: Option<i32> = {
+        let made = tokenizer.encode([("<|image_pad|>", true)].into_iter());
+        if made.len() == 1 {
+            i32::try_from(made[0]).ok()
+        } else {
+            None
+        }
+    };
 
     while write_ok {
         let command = match rx.recv() {
@@ -111,21 +275,75 @@ where
             Err(_) => break,
         };
         match command {
-            Command::Prompt { plain, cuts, body } => match encode_prompt(tokenizer, &plain, &cuts, &body) {
-                Ok(input) => {
-                    let handle = next_handle;
-                    next_handle += 1;
-                    let n = input.len();
-                    held.insert(handle, input);
-                    send(&mut writer, &mut write_ok, &format!("PROMPT {handle} {n}"));
-                }
-                // The driver reads a PROMPT reply or a PROMPT ERR; a plain ERR here would hang it.
-                Err(text) => send(&mut writer, &mut write_ok, &format!("PROMPT ERR {}", oneline(&text))),
-            },
+            Command::Prompt {
+                plain,
+                cuts,
+                body,
+                images,
+            } => {
+                let prompt = match encode_prompt(tokenizer, &plain, &cuts, &body)
+                    .and_then(|ids| with_images(ids, images.as_deref(), &mut cache, image_pad_id))
+                {
+                    Ok((ids, images)) => HeldPrompt { ids, images },
+                    // The driver reads a PROMPT reply or a PROMPT ERR; a plain ERR here would hang it.
+                    Err(text) => {
+                        send(
+                            &mut writer,
+                            &mut write_ok,
+                            &format!("PROMPT ERR {}", oneline(&text)),
+                        );
+                        continue;
+                    }
+                };
+                let handle = next_handle;
+                next_handle += 1;
+                let n = prompt.ids.len();
+                held.insert(handle, prompt);
+                send(&mut writer, &mut write_ok, &format!("PROMPT {handle} {n}"));
+            }
             Command::PromptFail(text) => send(&mut writer, &mut write_ok, &format!("PROMPT ERR {}", oneline(&text))),
+            Command::Image { body } => {
+                let key = image_key(&body);
+                match cache.get(&key) {
+                    Some((rows, _)) => {
+                        eprintln!("e5: image {key} cached");
+                        send(
+                            &mut writer,
+                            &mut write_ok,
+                            &format!("IMAGE {key} {}", rows.n_rows),
+                        );
+                    }
+                    None => {
+                        let start = Instant::now();
+                        match engine.encode_image(0, &body) {
+                            Ok(rows) => {
+                                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                                let n_rows = rows.n_rows;
+                                eprintln!(
+                                    "e5: image {key} {n_rows} rows {}x{} in {:.1} ms",
+                                    rows.nx, rows.ny, ms
+                                );
+                                let line = format!("IMAGE {key} {n_rows}");
+                                cache.insert(key, image_mark(&body), Rc::new(rows));
+                                send(&mut writer, &mut write_ok, &line);
+                            }
+                            Err(why) => send(
+                                &mut writer,
+                                &mut write_ok,
+                                &format!("IMAGE ERR {}", oneline(&why)),
+                            ),
+                        }
+                    }
+                }
+            }
+            Command::ImageFail(why) => send(
+                &mut writer,
+                &mut write_ok,
+                &format!("IMAGE ERR {}", oneline(&why)),
+            ),
             Command::Pmatch(handle) => match held.get(&handle) {
-                Some(input) => {
-                    let reuse = resume_at(conversation.live(), conversation.snapshots(), input);
+                Some(prompt) => {
+                    let reuse = resume_at(conversation.live(), conversation.snapshots(), &prompt.ids);
                     send(&mut writer, &mut write_ok, &format!("PMATCH {handle} 0:{reuse}"));
                 }
                 None => send(
@@ -181,19 +399,19 @@ where
                             .iter()
                             .map(|&id| id as i32)
                             .collect();
-                        // The new held prompt: the old one, the run's tokens without the final end token, and
-                        // the added text's ids. A BGEN on the handle then resumes at the end of live, which
-                        // holds the whole conversation.
+                        // The new held prompt: the old one (its images stay as they are), the run's tokens
+                        // without the final end token, and the added text's ids. A BGEN on the handle then
+                        // resumes at the end of live, which holds the whole conversation.
                         let last = last_run.as_ref().expect("MORE checked the last run");
                         let kept = last.tokens.len().saturating_sub(1);
-                        let mut input = held
+                        let mut prompt = held
                             .get(&handle)
                             .expect("MORE checked the held prompt")
                             .clone();
-                        input.extend_from_slice(&last.tokens[..kept]);
-                        input.extend_from_slice(&ids);
-                        let n = input.len();
-                        held.insert(handle, input);
+                        prompt.ids.extend_from_slice(&last.tokens[..kept]);
+                        prompt.ids.extend_from_slice(&ids);
+                        let n = prompt.ids.len();
+                        held.insert(handle, prompt);
                         last_run.as_mut().expect("MORE checked the last run").more_done = true;
                         // The reply: the new prompt length and the ids of the added text.
                         let id_words: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
@@ -219,8 +437,8 @@ where
                         continue;
                     }
                 };
-                let input = match held.get(&handle) {
-                    Some(input) => input,
+                let prompt = match held.get(&handle) {
+                    Some(prompt) => prompt,
                     None => {
                         send(
                             &mut writer,
@@ -230,11 +448,26 @@ where
                         continue;
                     }
                 };
-                // The grammar key, passed to grammar_begin unchanged with the prompt's ids, before the run. A
-                // refusal answers ERR grammar and no run happens; the conversation is not touched.
+                let input = &prompt.ids;
+                // The grammar key, passed to grammar_begin before the run. The grammar must never see a
+                // negative id: when the prompt has images it gets a copy of the ids with every mark replaced
+                // by the image_pad id; without images it gets the ids as today, with no copy. A refusal answers
+                // ERR grammar and no run happens; the conversation is not touched.
                 let grammar_json = grammar_of(&keys);
+                let gram_copy: Vec<i32>;
+                let gram_input: &[i32] = if grammar_json.is_none() || prompt.images.is_empty() {
+                    input
+                } else {
+                    let pad =
+                        image_pad_id.expect("a prompt with images was checked for <|image_pad|>");
+                    gram_copy = input
+                        .iter()
+                        .map(|&id| if id < 0 { pad } else { id })
+                        .collect();
+                    &gram_copy
+                };
                 let grammar_on = match grammar_json {
-                    Some(json) => match engine.grammar_begin(json.as_bytes(), input) {
+                    Some(json) => match engine.grammar_begin(json.as_bytes(), gram_input) {
                         Ok(on) => on,
                         Err(why) => {
                             send(&mut writer, &mut write_ok, &format!("ERR grammar: {}", oneline(&why)));
@@ -249,6 +482,15 @@ where
                     Some(ids) => im_start_stops(input, ids, FIRST_STOP_MIN),
                     None => Vec::new(),
                 };
+                // The run's images: the held prompt's, each at the position its marks start.
+                let blocks: Vec<ImageBlock> = prompt
+                    .images
+                    .iter()
+                    .map(|(at, rows)| ImageBlock {
+                        at: *at,
+                        rows,
+                    })
+                    .collect();
                 let run_start = Instant::now();
                 let mut read_done = false;
                 let mut resumed = 0usize;
@@ -257,7 +499,7 @@ where
                     input,
                     RunOptions {
                         stops: &stops,
-                        images: &[],
+                        images: &blocks,
                         max_new: cap,
                         eos,
                         cancel: Some(&cancel),
@@ -379,12 +621,20 @@ fn listen<R: BufRead>(
         }
         if let Some(rest) = text.strip_prefix("PROMPT ") {
             match parse_prompt_header(rest) {
-                Ok((plain, cuts, len)) => {
+                Ok((plain, cuts, len, images)) => {
                     let mut body = vec![0u8; len];
                     if reader.read_exact(&mut body).is_err() {
                         break; // the body was cut short: end of input
                     }
-                    if tx.send(Command::Prompt { plain, cuts, body }).is_err() {
+                    if tx
+                        .send(Command::Prompt {
+                            plain,
+                            cuts,
+                            body,
+                            images,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -393,6 +643,42 @@ fn listen<R: BufRead>(
                         break;
                     }
                 }
+            }
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("IMAGE ") {
+            let command = match parse_image_len(rest) {
+                Ok(len) if len > IMAGE_MAX_BYTES => {
+                    // Over the limit: the bytes are read and dropped, then the error goes to the worker.
+                    let mut scratch = vec![0u8; 64 * 1024];
+                    let mut left = len;
+                    let mut cut = false;
+                    while left > 0 {
+                        let n = left.min(scratch.len());
+                        if reader.read_exact(&mut scratch[..n]).is_err() {
+                            cut = true;
+                            break;
+                        }
+                        left -= n;
+                    }
+                    if cut {
+                        break; // the body was cut short: end of input
+                    }
+                    Command::ImageFail(format!(
+                        "the image of {len} bytes is over the 64 MiB limit"
+                    ))
+                }
+                Ok(len) => {
+                    let mut body = vec![0u8; len];
+                    if reader.read_exact(&mut body).is_err() {
+                        break; // the body was cut short: end of input
+                    }
+                    Command::Image { body }
+                }
+                Err(why) => Command::ImageFail(why),
+            };
+            if tx.send(command).is_err() {
+                break;
             }
             continue;
         }
@@ -475,15 +761,17 @@ fn listen<R: BufRead>(
     set_current(&current);
 }
 
-/// A parsed `PROMPT` header: the plain spans, the cut positions and the body length.
-type PromptHeader = (Vec<(usize, usize)>, Vec<usize>, usize);
+/// A parsed `PROMPT` header: the plain spans, the cut positions, the body length and the `images=` keys (`None`
+/// when the header carried no such word).
+type PromptHeader = (Vec<(usize, usize)>, Vec<usize>, usize, Option<Vec<String>>);
 
-/// The `PROMPT` header after the command word: `<len> [plain=a:b,...] [cut=c,...] [head words]`. Mirrors
-/// Basalt's scan: the length is the first word that parses whole and carries no '='; `plain=`/`cut=` carry the
-/// spans; any other word with '=' is a head word and is ignored.
+/// The `PROMPT` header after the command word: `<len> [plain=a:b,...] [cut=c,...] [images=k,k] [head words]`.
+/// Mirrors Basalt's scan: the length is the first word that parses whole and carries no '='; `plain=`/`cut=`
+/// carry the spans, `images=` the cache keys in order; any other word with '=' is a head word and is ignored.
 fn parse_prompt_header(rest: &str) -> Result<PromptHeader, String> {
     let mut plain = Vec::new();
     let mut cuts = Vec::new();
+    let mut images: Option<Vec<String>> = None;
     let mut len: Option<usize> = None;
     for word in rest.split_whitespace() {
         if let Some(spans) = word.strip_prefix("plain=") {
@@ -510,6 +798,14 @@ fn parse_prompt_header(rest: &str) -> Result<PromptHeader, String> {
                     cuts.push(cut);
                 }
             }
+        } else if let Some(list) = word.strip_prefix("images=") {
+            let mut keys = Vec::new();
+            for key in list.split(',') {
+                if !key.is_empty() {
+                    keys.push(key.to_string());
+                }
+            }
+            images = Some(keys);
         } else if !word.contains('=') && len.is_none() {
             if let Ok(parsed) = word.parse::<usize>() {
                 len = Some(parsed);
@@ -534,7 +830,17 @@ fn parse_prompt_header(rest: &str) -> Result<PromptHeader, String> {
         }
         previous = Some(cut);
     }
-    Ok((plain, cuts, len))
+    Ok((plain, cuts, len, images))
+}
+
+/// The length of an `IMAGE <len>` line: the first whitespace-separated word, all digits.
+fn parse_image_len(rest: &str) -> Result<usize, String> {
+    let word = rest
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| "no length".to_string())?;
+    word.parse()
+        .map_err(|_| format!("length '{word}' is not a number"))
 }
 
 /// The handle of a `PMATCH`/`PFREE` line: the first whitespace-separated word, all digits.
