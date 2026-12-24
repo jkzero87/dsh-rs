@@ -71,11 +71,15 @@
 //! event, dsh-rs does not — a fourth divergence, documented), so a resumed
 //! session rebuilds the rewritten message byte-identically.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use dsh_llm::{Block, Turn};
 use serde_json::Value;
 
 use crate::agent_loop::SessionLog;
 use crate::conversation::{Conversation, MessageKind};
+use crate::notebook::{FINDINGS_INSTRUCTION, NOTEBOOK_HEAD, Notebook, split_findings};
 use crate::session_log::uuid_v4;
 use crate::{Message, json_string};
 
@@ -178,16 +182,9 @@ pub struct UserEntry {
 /// the user typed, in order, kept for the whole session and never pruned,
 /// so entries shadowed by earlier compactions are still there. Compaction
 /// reads it to write each checkpoint's verbatim block.
-///
-/// `checkpoint_index` is the message index where the last compaction's
-/// checkpoint landed: a later compaction whose replaced range ends before
-/// it knows the old checkpoint sits in its tail and must not count it as a
-/// user-typed message there. It is stable between compactions (nothing is
-/// ever removed before a checkpoint except by a range that contains it).
 #[derive(Debug, Default)]
 pub struct UserLedger {
     entries: Vec<UserEntry>,
-    pub checkpoint_index: Option<usize>,
 }
 
 impl UserLedger {
@@ -205,6 +202,19 @@ impl UserLedger {
 
     pub fn entries(&self) -> &[UserEntry] {
         &self.entries
+    }
+
+    /// How many of the newest entries sit in the retained tail, given the
+    /// tail's user messages in order. Only a message with the entry's own
+    /// text is that entry: the engine writes user messages too (a checkpoint,
+    /// the task-list and repeat reminders, an automatic continue, the
+    /// notebook), and counting one of those would lose a real message.
+    fn entries_in_tail(&self, tail_user_messages: &[&str]) -> usize {
+        let mut left = self.entries.iter().rev().peekable();
+        for message in tail_user_messages.iter().rev() {
+            left.next_if(|entry| user_message(&entry.text) == **message);
+        }
+        self.entries.len() - left.len()
     }
 }
 
@@ -427,6 +437,9 @@ pub struct Compactor {
     /// may have left the model's view (the 2026-12-21 task). Reset on every
     /// call of the two.
     changed: bool,
+    /// The session notebook (2026-12-24), `None` with `--no-notebook`. It
+    /// lives with the session; the loop delivers it after a compaction.
+    notebook: Option<Rc<RefCell<Notebook>>>,
 }
 
 impl Compactor {
@@ -437,7 +450,21 @@ impl Compactor {
             basis: None,
             failure_mark: None,
             changed: false,
+            notebook: None,
         }
+    }
+
+    /// Turns the session notebook on for this compactor. The session writer
+    /// must carry the same one: its events are what the notebook folds.
+    pub fn with_notebook(mut self, notebook: Option<Rc<RefCell<Notebook>>>) -> Self {
+        self.notebook = notebook;
+        self
+    }
+
+    /// The notebook message to deliver before the next model call, when a
+    /// compaction made one due.
+    pub fn notebook_delivery(&self) -> Option<String> {
+        self.notebook.as_ref()?.borrow().delivery()
     }
 
     /// Whether the last `before_call` or `compact_after_rejection` rewrote
@@ -986,7 +1013,7 @@ impl Compactor {
         summarizer: &mut dyn Summarizer,
         log: &mut impl SessionLog,
         turn: u64,
-        mut user_ledger: Option<&mut UserLedger>,
+        user_ledger: Option<&mut UserLedger>,
         range: &Range,
         instruction: Option<&str>,
         on_demand: bool,
@@ -1021,18 +1048,14 @@ impl Compactor {
         // so they reappear here even though their messages are gone.
         let block = match user_ledger.as_deref() {
             Some(ledger) => {
-                let spans = conversation.message_spans();
-                let tail_user_spans = spans[range.last + 1..]
+                let spans = conversation.message_spans()[range.last + 1..].to_vec();
+                let text = conversation.request();
+                let tail_user_messages: Vec<&str> = spans
                     .iter()
                     .filter(|span| span.kind == MessageKind::User)
-                    .count();
-                // A checkpoint can sit in the tail only when the tail
-                // budget swallowed the whole opening; the ledger says
-                // where the last one landed, so it is not counted as a
-                // user-typed message.
-                let checkpoint_in_tail =
-                    usize::from(ledger.checkpoint_index.is_some_and(|index| index > range.last));
-                let in_tail = tail_user_spans.saturating_sub(checkpoint_in_tail);
+                    .map(|span| &text[span.start..span.end])
+                    .collect();
+                let in_tail = ledger.entries_in_tail(&tail_user_messages);
                 let entries = ledger.entries();
                 // The block holds every entry after the first (the task,
                 // which the conversation keeps) up to the last entry that
@@ -1062,35 +1085,35 @@ impl Compactor {
         //   conversation. The instruction carries the tail line
         //   ([`whole_tail_line`]) telling the model the last messages stay in
         //   the conversation, so it summarizes what comes before them.
+        // With the notebook on, the findings section follows dsh's text in
+        // both shapes; without it the instruction keeps its bytes.
+        let findings_section = match self.notebook {
+            Some(_) => FINDINGS_INSTRUCTION,
+            None => "",
+        };
+        let preserve = match instruction.map(str::trim) {
+            Some(text) if !text.is_empty() => {
+                format!("The user asked to preserve in particular: {text}")
+            }
+            _ => String::new(),
+        };
         let request = if whole {
             let n = conversation
                 .message_spans()
                 .len()
                 .saturating_sub(range.last + 1);
-            let owned_text = match instruction.map(str::trim) {
-                Some(text) if !text.is_empty() => format!(
-                    "{COMPACTION_INSTRUCTION}{}The user asked to preserve in particular: {text}",
-                    whole_tail_line(n)
-                ),
-                _ => format!("{COMPACTION_INSTRUCTION}{}", whole_tail_line(n)),
-            };
+            let owned_text = format!(
+                "{COMPACTION_INSTRUCTION}{findings_section}{}{preserve}",
+                whole_tail_line(n)
+            );
             let messages_end = conversation.messages_end();
             conversation.summary_request(messages_end, SUMMARY_MAX_TOKENS, &owned_text)
         } else {
-            let owned_instruction;
-            let instruction_text = match instruction.map(str::trim) {
-                Some(text) if !text.is_empty() => {
-                    owned_instruction = format!(
-                        "{COMPACTION_INSTRUCTION}The user asked to preserve in particular: {text}"
-                    );
-                    &owned_instruction
-                }
-                _ => COMPACTION_INSTRUCTION,
-            };
+            let owned_text = format!("{COMPACTION_INSTRUCTION}{findings_section}{preserve}");
             conversation.summary_request(
                 range.end_offset,
                 SUMMARY_MAX_TOKENS,
-                instruction_text,
+                &owned_text,
             )
         };
 
@@ -1139,6 +1162,16 @@ impl Compactor {
                 rejection = "summarization produced no text summary content".to_string();
                 continue;
             }
+            // The findings leave the summary: the notebook delivers them, and
+            // no text goes to the model twice. A missing or broken block
+            // leaves the summary as it came.
+            let mut findings = Vec::new();
+            if self.notebook.is_some()
+                && let Some((rest, lines)) = split_findings(&summary)
+            {
+                summary = rest;
+                findings = lines;
+            }
             // dsh's framing: preamble, open tag, the summary, close tag —
             // one user message, spliced in place. Piece 9b: the verbatim
             // user-messages block follows the close tag, written by
@@ -1162,8 +1195,11 @@ impl Compactor {
                 range.end_offset,
                 &Message::User(checkpoint_text),
             );
-            if let Some(ledger) = user_ledger.as_deref_mut() {
-                ledger.checkpoint_index = Some(range.first);
+            if let Some(notebook) = &self.notebook
+                && !findings.is_empty()
+            {
+                let record = notebook.borrow().findings_record(&findings);
+                log.compaction_findings(&compaction_id, &record);
             }
             log.compaction_summary(
                 &compaction_id,
@@ -1270,7 +1306,8 @@ impl Compactor {
 
     /// Whether the range holds only earlier checkpoint message(s) — the
     /// summaries an earlier compaction already condensed — and no newer
-    /// message. A checkpoint is the user message an earlier compaction spliced
+    /// message. The notebook message a compaction left behind is not a newer
+    /// one: the engine keeps its content and writes it again. A checkpoint is the user message an earlier compaction spliced
     /// in: its content opens with [`CHECKPOINT_PREAMBLE`]. The content of each
     /// span is read from its JSON slice of the request text, the same way the
     /// rewrite plan reads it; a span whose content cannot be read does not
@@ -1296,7 +1333,9 @@ impl Compactor {
                         .and_then(Value::as_str)
                         .map(str::to_string)
                 })
-                .is_some_and(|content| content.starts_with(CHECKPOINT_PREAMBLE))
+                .is_some_and(|content| {
+                    content.starts_with(CHECKPOINT_PREAMBLE) || content.starts_with(NOTEBOOK_HEAD)
+                })
         })
     }
 }
@@ -1332,10 +1371,12 @@ fn usage_field(usage: &Value, key: &str) -> i64 {
 /// The exact byte length the checkpoint's user message adds to the request:
 /// the same shape [`crate::conversation`] writes for a user message.
 fn checkpoint_message_len(content: &str) -> usize {
-    let mut out = String::from("{\"role\":\"user\",\"content\":");
-    out.push_str(&json_string(content));
-    out.push('}');
-    out.len()
+    user_message(content).len()
+}
+
+/// The bytes [`crate::conversation`] writes for a user message.
+fn user_message(content: &str) -> String {
+    format!("{{\"role\":\"user\",\"content\":{}}}", json_string(content))
 }
 
 /// The exact byte length a pruned tool result's message adds to the request:

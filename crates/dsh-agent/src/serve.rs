@@ -168,6 +168,7 @@ use crate::session_log::{AttachOptions, SessionWriter, WriterOptions, resolve_ro
 use crate::session_store;
 use crate::snapshot::{Snapshotter, SNAPSHOT_TIMEOUT};
 use crate::todo::{deployed_reminder_config, TodoState};
+use crate::notebook::Notebook;
 use crate::todo_tools::TodoTools;
 use crate::{Message, RequestHead};
 use dsh_protocol::{EventData, Record, parse_line};
@@ -359,6 +360,10 @@ pub struct ServeConfig {
     /// write them into every checkpoint verbatim. `--no-keep-user-messages`
     /// turns it off for measurement; the default is on.
     pub keep_user_messages: bool,
+    /// The session notebook (2026-12-24): after a compaction the model gets
+    /// its own map of the session as one user message. `--no-notebook` turns
+    /// it off; every request is then what it was before.
+    pub notebook: bool,
     /// Piece 9d: the retry waits for failed model calls, carried to every
     /// turn's model through [`DeltaAttachment::retry_delays`]. The tests
     /// build short schedules so a retry does not stretch the test; the live
@@ -2756,6 +2761,9 @@ struct SessionRuntime {
     /// the session, not with the per-prompt compactor, so entries shadowed
     /// by earlier compactions and by earlier prompts are still there.
     user_ledger: UserLedger,
+    /// The session's notebook, shared with the writer that feeds it and with
+    /// every compactor; `None` when it is off.
+    notebook: Option<Rc<RefCell<Notebook>>>,
     /// The session's task list (`todo_write`): lives with the session, shared
     /// with the per-turn tools wrapper, rebuilt from the log on resume.
     todo: Rc<RefCell<TodoState>>,
@@ -3468,6 +3476,10 @@ fn ensure_runtime<'a>(
                 json!({"sessionId": event_session, "event": event}),
             ));
         }));
+        let notebook = config
+            .notebook
+            .then(|| Rc::new(RefCell::new(Notebook::new(&session_cwd))));
+        writer.set_notebook(notebook.clone());
         sessions.insert(
             session_id.to_string(),
             SessionRuntime {
@@ -3477,6 +3489,7 @@ fn ensure_runtime<'a>(
                 opening_count: opening.len(),
                 opening,
                 user_ledger: UserLedger::new(),
+                notebook,
                 // The session's task list: empty until the first `todo_write`.
                 todo: Rc::new(RefCell::new(TodoState::new())),
                 // The session's job registry: empty until the first
@@ -3673,6 +3686,11 @@ fn resume_session(
     for message in &replay.messages {
         conversation.push(message);
     }
+    // The notebook before the closers too: it folds every event of the log.
+    let notebook = config
+        .notebook
+        .then(|| Rc::new(RefCell::new(replay.notebook)));
+    writer.set_notebook(notebook.clone());
     // The listener before the closers: the closers are session events like
     // any other and stream to the client.
     let event_output = Arc::clone(output);
@@ -3722,6 +3740,7 @@ fn resume_session(
             // log that already lost its opening counts what is really there.
             opening_count: session_store::opening_count(&replay.kinds),
             user_ledger: replay.user_ledger,
+            notebook,
             // The task list, rebuilt from the replayed log the way dsh's
             // restore folds the last successful `todo/write`: the last valid
             // `todo_write` call in the log wins. The reminder's counter is
@@ -3769,7 +3788,8 @@ fn apply_compact(
     // protected, and nothing lost is re-inserted.
     let opening_len = runtime.opening_count;
     let turn = runtime.turn;
-    let mut compactor = Compactor::new(opening_len, config.compact_at);
+    let mut compactor = Compactor::new(opening_len, config.compact_at)
+        .with_notebook(runtime.notebook.clone());
     // STEP 3: the basis the session's last turn left, when it left one —
     // the on-demand figures then follow the last priced response instead of
     // the byte fallback. Only compact_now ever sees it: the automatic
@@ -3964,7 +3984,8 @@ fn run_turn(
     // flag, so `session/interrupt` cuts an automatic summary mid-flight like
     // it cuts the on-demand compact (`apply_compact`, which carries the
     // session flag too).
-    let mut compactor = Compactor::new(runtime.opening_count, config.compact_at);
+    let mut compactor = Compactor::new(runtime.opening_count, config.compact_at)
+        .with_notebook(runtime.notebook.clone());
     let mut summarizer = LiveSummarizer::automatic(
         config.base_url.clone(),
         Arc::clone(interrupted),

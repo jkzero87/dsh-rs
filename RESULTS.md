@@ -4269,3 +4269,41 @@ V3 stays. In practice it is a tie: the gain of the held-out exam (+4.1%) did not
 Decode round: 13.0 ms on average over 6,588 rounds of the 10 requests, 11.7 of them GPU verify. The GPU waits 0.38 ms for experts computed on the CPU: 2.9%, a ceiling of +3%. Real use in December has a 97.2% expert hit rate against 98.4% here. Verdict: moving the expert cache to Rust is not justified by speed.
 
 The last 60 Rustia sessions, 8.2 hours: model 72%, tools 22%, compaction 4%, approvals 1%. 78% of what the model writes is reasoning; 14 replies hit the token limit while thinking and gave nothing, 20 minutes in total.
+
+## Notebook (2026-12-24)
+
+1. After a compaction the model gets one more user message at the END of the conversation, log kind `notebook`. There is no new tool and no read is refused.
+2. The map is the engine's: every file read, edited or written, with the merged line ranges seen. It also takes `sed -n 'A,Bp'`, `cat`, `head` and `tail` from bash when the command parses with certainty.
+3. At delivery the files are opened and the symbols inside the ranges get their current line numbers; a function over 200 lines lists its first-level `let` lines too. A file gets up to 1,000 characters of symbols, chosen from the place used last and back in time: first its edits, found by their `new_string` when it occurs exactly once, then its reads.
+4. The findings are the model's: a `<findings>` block in the summary call that already existed. The engine takes it out of the checkpoint and keeps every line word for word.
+5. Each finding carries a hash of the file it names; a later delivery marks it "(file changed since this note)".
+6. At most 8,000 characters. Findings first, up to 5,000 (the newest stay), then the map: edited files, then the most recent.
+7. Every path and its ranges get room before any symbol does. Only when the paths do not fit are whole files dropped, and counted.
+8. After a prune without a summary it stays quiet when it was delivered in the last 20 steps.
+9. The notebook is a fold of the logged events, the same function live and on resume. The findings are in the log as `compaction/findings`; there is no new file.
+10. On by default; `--no-notebook` turns it off for exec and serve.
+
+Baseline, `python3 tools/reread.py`, the last 150 sessions, none with a notebook:
+
+```
+compactions  sessions   reads       chars   before  before-comp  not-edited
+0                  96     604     4015793     5.0%         0.0%        0.0%
+1-2                31     933     6000914    27.1%        15.1%        9.5%
+3+                 23    2231    13400770    40.8%        30.8%       18.0%
+1+                 54    3164    19401684    36.5%        25.9%       15.4%
+```
+
+10.5 of the 25.9 points are files edited between the two reads, where reading again is often right.
+
+Replay without a model over the 55 sessions with a compaction (`cargo run --release -p dsh-agent --example notebook_replay`), one more than in the baseline above, which ran earlier the same day: 188 summaries, 333 messages.
+
+| map | findings | median | p90 | maximum | messages that dropped files | coverage |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| paths and ranges | none | 1,248 | 2,637 | 4,431 | 0 | 100.0% |
+| with today's symbols | none | 6,927 | 7,906 | 7,920 | 0 | 99.8% |
+| paths and ranges | full | 5,918 | 7,381 | 7,955 | 13 | 100.0% |
+| with today's symbols | full | 7,868 | 7,916 | 7,968 | 13 | 99.8% |
+
+Sizes in characters. Coverage: of the characters read again in the 20 steps after a summary, the share whose file and line were in the message. Every read enters the map, so it only shows that the limit does not drop the wrong files. It does not show that the model reads less: no model ran.
+
+The rule that decides, fixed before any real use: after the next 10 real sessions with a compaction that carry the notebook, the share read again before a compaction in files NOT edited in between goes from 15.4% to 8% or less. Above 12% the notebook is removed. Between 8% and 12%, 10 more sessions are measured. `python3 tools/reread.py` prints that number first, for the sessions with and without the notebook. Ten sessions drawn at random from the baseline, without a notebook, reach 8% by luck 4% of the time.

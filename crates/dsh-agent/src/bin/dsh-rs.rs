@@ -30,6 +30,7 @@ use dsh_agent::agent_loop::{self, SessionLog, Stop, Tools};
 use dsh_agent::compaction::{Compactor, DEFAULT_COMPACT_AT, UserLedger};
 use dsh_agent::jobs::JobRegistry;
 use dsh_agent::local_tools::LocalTools;
+use dsh_agent::notebook::Notebook;
 use dsh_agent::live::{
     self, LiveModel, LiveSummarizer, TimedTools, DEFAULT_BASE_URL, DEFAULT_MAX_STEPS,
     MAX_COMPLETION_TOKENS, MODEL, SERVE_DEFAULT_MAX_STEPS,
@@ -66,6 +67,10 @@ struct Args {
     /// checkpoint verbatim. On by default; `--no-keep-user-messages` turns
     /// it off for measurement.
     keep_user_messages: bool,
+    /// The session notebook (2026-12-24): after a compaction the model gets
+    /// its own map of the session. On by default; `--no-notebook` turns it
+    /// off.
+    notebook: bool,
     task: String,
 }
 
@@ -126,6 +131,7 @@ fn run_serve(args: &Args) -> Result<(), String> {
         }),
         interrupted: Arc::clone(&interrupted),
         keep_user_messages: args.keep_user_messages,
+        notebook: args.notebook,
         // Piece 9d: the default retry waits (0.5, 1, 2, 4 and 8 seconds).
         retry_delays: live::default_retry_delays(),
         // Piece B3: the binary decides where the library is and passes it
@@ -210,7 +216,12 @@ fn run_exec(args: &Args) -> Result<(), String> {
     );
     // Compaction (piece 9): one compactor per run, priced by the opening
     // messages; the summarizer goes through the same endpoint as the model.
-    let mut compactor = Compactor::new(opening_user_messages.len(), args.compact_at);
+    let notebook = args
+        .notebook
+        .then(|| Rc::new(RefCell::new(Notebook::new(&cwd))));
+    log.set_notebook(notebook.clone());
+    let mut compactor =
+        Compactor::new(opening_user_messages.len(), args.compact_at).with_notebook(notebook);
     let mut summarizer = LiveSummarizer::new(args.base_url.clone(), Arc::clone(&interrupted));
     // Piece 9b: the run's ledger of user-typed messages. A single-message
     // exec run keeps one entry — the task — which the block skips as the
@@ -316,6 +327,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
         sessions_dir: None,
         compact_at: DEFAULT_COMPACT_AT,
         keep_user_messages: true,
+        notebook: true,
         task: String::new(),
     };
     let mut task_given = false;
@@ -324,6 +336,9 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
         match arg.as_str() {
             "--no-keep-user-messages" => {
                 parsed.keep_user_messages = false;
+            }
+            "--no-notebook" => {
+                parsed.notebook = false;
             }
             "--cwd" | "--effort" | "--max-steps" | "--base-url" | "--sessions-dir"
             | "--compact-at" => {
@@ -373,10 +388,10 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
 fn usage() -> String {
     "usage: dsh-rs exec [--cwd DIR] [--effort low] [--max-steps 50] \
      [--base-url http://127.0.0.1:8094/v1] [--sessions-dir DIR] \
-     [--compact-at 107520] [--no-keep-user-messages] \"TASK\"\n\
+     [--compact-at 107520] [--no-keep-user-messages] [--no-notebook] \"TASK\"\n\
      \x20      dsh-rs serve [--base-url http://127.0.0.1:8094/v1] \
      [--max-steps 1000] [--sessions-dir DIR] [--compact-at 107520] \
-     [--no-keep-user-messages]"
+     [--no-keep-user-messages] [--no-notebook]"
         .to_string()
 }
 

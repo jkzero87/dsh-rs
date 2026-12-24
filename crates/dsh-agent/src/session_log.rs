@@ -47,8 +47,10 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::cell::RefCell;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dsh_protocol::{
@@ -61,6 +63,7 @@ use serde_json::{Value, json};
 
 use crate::agent_loop::{ApprovalRecord, DecidedBy, RetryRecord, SessionLog, TurnEnd};
 use crate::ToolCall;
+use crate::notebook::{FINDINGS_EVENT, Notebook};
 use dsh_llm::{Block, Turn};
 
 /// The dsh format generation this writer produces.
@@ -168,6 +171,8 @@ pub struct SessionWriter {
     /// (piece 8 step 13): `serve` streams each line to the client as a
     /// `session.event` notification. Set once, after `open`.
     listener: Option<LineListener>,
+    /// The session notebook, when it is on: a fold of the logged events.
+    notebook: Option<Rc<RefCell<Notebook>>>,
 }
 
 impl SessionWriter {
@@ -271,6 +276,7 @@ fn build(options: WriterOptions) -> Result<SessionWriter, String> {
         reasoning_effort: options.reasoning_effort.to_string(),
         max_completion_tokens: options.max_completion_tokens,
         listener: None,
+        notebook: None,
     })
 }
 
@@ -310,6 +316,7 @@ impl SessionWriter {
             reasoning_effort: options.reasoning_effort.to_string(),
             max_completion_tokens: options.max_completion_tokens,
             listener: None,
+            notebook: None,
         })
     }
 
@@ -324,6 +331,7 @@ impl SessionWriter {
             reasoning_effort: String::new(),
             max_completion_tokens: 0,
             listener: None,
+            notebook: None,
         }
     }
 
@@ -338,6 +346,12 @@ impl SessionWriter {
     /// The header line never reaches it.
     pub fn set_listener(&mut self, listener: LineListener) {
         self.listener = Some(listener);
+    }
+
+    /// Folds every event this writer logs into the session's notebook too,
+    /// the same fold a resume runs over the log. Without one nothing changes.
+    pub fn set_notebook(&mut self, notebook: Option<Rc<RefCell<Notebook>>>) {
+        self.notebook = notebook;
     }
 
     /// Piece 10 step 6: the effort the next turn's `request/header` records.
@@ -370,6 +384,9 @@ impl SessionWriter {
     /// (`type`, `seq`, `time`, `data`), seq from the writer's counter, time
     /// now in milliseconds.
     fn event(&mut self, ty: &str, data: EventData, data_keys: Vec<String>) {
+        if let Some(notebook) = &self.notebook {
+            notebook.borrow_mut().fold(ty, &data);
+        }
         let seq = self.seq;
         self.seq += 1;
         let record = Record::Event(Box::new(Event {
@@ -761,6 +778,17 @@ impl SessionLog for SessionWriter {
             "compaction/summary",
             EventData::CompactionSummary(data),
             keys,
+        );
+    }
+
+    fn compaction_findings(&mut self, compaction_id: &str, findings: &Value) {
+        // A dsh-rs-only event, before the `compaction/summary` it belongs to:
+        // the summary's text goes without the block, so a resumed session
+        // rebuilds the same checkpoint and the same notebook.
+        self.event(
+            FINDINGS_EVENT,
+            EventData::Unknown(json!({"compactionId": compaction_id, "findings": findings})),
+            vec!["compactionId".into(), "findings".into()],
         );
     }
 

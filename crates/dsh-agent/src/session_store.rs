@@ -75,6 +75,7 @@ use serde_json::Value;
 
 use crate::agent_loop::{INTERRUPTED_NOT_STARTED, INTERRUPTED_STARTED};
 use crate::compaction::{CHECKPOINT_PREAMBLE, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG, UserLedger};
+use crate::notebook::Notebook;
 use crate::session_log::{FILE_NAME, encode_segment, ensure_dir_0700, now_ms, uuid_v4};
 use crate::{Message, ToolCall};
 
@@ -944,6 +945,9 @@ pub struct Replay {
     /// missing, the module's title rule): the resumed session's compactions
     /// write the same verbatim blocks the live ones did.
     pub user_ledger: UserLedger,
+    /// The session's notebook (2026-12-24), folded from every event of the
+    /// log: files shadowed by a compaction are still in it.
+    pub notebook: Notebook,
 }
 
 /// Rebuilds one log's conversation (see the module docs). Errors name what
@@ -974,6 +978,7 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
     let mut saw_header = false;
     // Piece 9b: the ledger of user-typed messages, rebuilt in log order.
     let mut user_ledger = UserLedger::new();
+    let mut notebook = Notebook::new(Path::new("/"));
 
     for (index, line) in lines.iter().enumerate() {
         let line_no = index + 1;
@@ -987,7 +992,8 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
             Err(_) => continue,
         };
         match record {
-            Record::Header(_) => {
+            Record::Header(header) => {
+                notebook = Notebook::new(Path::new(header.cwd.as_deref().unwrap_or("/")));
                 if saw_header {
                     return Err(format!(
                         "{}: a second session header at line {line_no}",
@@ -1009,6 +1015,7 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
             }
             Record::Event(event) => {
                 last_seq = last_seq.max(event.seq);
+                notebook.fold(&event.ty, &event.data);
                 match &event.data {
                     EventData::TurnStart(data) => {
                         last_turn = data.turn;
@@ -1122,7 +1129,6 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
                         apply_checkpoint(
                             &mut messages,
                             &mut kinds,
-                            &mut user_ledger,
                             data,
                             event.seq,
                             path,
@@ -1164,6 +1170,7 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
         last_seq,
         last_turn,
         user_ledger,
+        notebook,
     })
 }
 
@@ -1195,7 +1202,6 @@ pub fn opening_count(kinds: &[String]) -> usize {
 fn apply_checkpoint(
     messages: &mut Vec<Message>,
     kinds: &mut Vec<String>,
-    user_ledger: &mut UserLedger,
     data: &dsh_protocol::CompactionSummaryData,
     seq: u64,
     path: &Path,
@@ -1252,10 +1258,6 @@ fn apply_checkpoint(
     // message, whatever it replaced.
     kinds.drain(start..=end);
     kinds.insert(start, "checkpoint".to_string());
-    // The ledger remembers where the checkpoint landed: a later compaction
-    // of the resumed session must not count it as a user-typed message in
-    // its tail.
-    user_ledger.checkpoint_index = Some(start);
     Ok(())
 }
 
@@ -1398,7 +1400,7 @@ fn text_of(block: &Value) -> &str {
 
 /// The text of a content value: one string as it is, an array of blocks as
 /// their text blocks joined by newlines (dsh's `extractTextContent`).
-fn block_text(content: &Value) -> String {
+pub(crate) fn block_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => {
