@@ -20,12 +20,23 @@ before.
 round would yield on them are printed for each kind of text (greedy, the
 selector's path, all seven drafts verified), and the best checkpoint by
 their full-set mean is kept in OUT.
+
+OUT/state.pt holds everything needed to stop and resume: the step, the fp32
+parameters by name, the optimizer state, the EMA weights when there are any,
+the best held mean, and the states of the sampler and the torch CPU and CUDA
+random numbers. It is written every `--save-every` steps and at the end; a
+start that finds one continues after its step without the step 0 measure.
+SIGINT and SIGTERM finish the current step, save, and exit 0. `--stop-at N`
+ends after step N as if it were the last one, while the rate schedule still
+runs over `--steps`.
 """
 
 import argparse
 import json
 import math
 import random
+import signal
+import sys
 import time
 from pathlib import Path
 
@@ -35,6 +46,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from .drafter import Drafter
+from .data import load_rows, load_state, save_state
 
 parser = argparse.ArgumentParser()
 parser.add_argument("draft", type=Path)
@@ -105,11 +117,34 @@ parser.add_argument(
     "--compile", action="store_true", help="torch.compile(model.forward, dynamic=True)"
 )
 parser.add_argument("--every", type=int, default=500)
+parser.add_argument("--log-every", type=int, default=20)
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument(
+    "--save-every", type=int, default=50, help="steps between state.pt saves"
+)
+parser.add_argument(
+    "--stop-at",
+    type=int,
+    default=None,
+    help="end after this step as if it were the last one",
+)
 args = parser.parse_args()
 torch.manual_seed(args.seed)
 rng = random.Random(args.seed)
 torch.backends.cuda.matmul.allow_tf32 = True
+
+# SIGINT and SIGTERM ask the loop to end: it finishes the current step, saves
+# the state, prints where it stopped, and exits 0.
+STOP_REQUESTED = False
+
+
+def _request_stop(signum, frame):
+    global STOP_REQUESTED
+    STOP_REQUESTED = True
+
+
+signal.signal(signal.SIGINT, _request_stop)
+signal.signal(signal.SIGTERM, _request_stop)
 
 
 def tensor(snapshot, name):
@@ -132,8 +167,10 @@ weights = torch.exp(
 
 
 def load_one(directory, require_raw=False):
+    """One features directory, as kept rows plus the span counts. The loop
+    spans are already dropped and the anchors built: see data.load_rows."""
     directory = Path(directory)
-    rows = [json.loads(line) for line in open(directory / "index.jsonl")]
+    rows, stats = load_rows(directory)
     kept = []
     for row in rows:
         row["path"] = directory / row["file"]
@@ -152,35 +189,37 @@ def load_one(directory, require_raw=False):
             continue
         topk_path = directory / ("topk-" + Path(row["file"]).stem + ".npz")
         row["topk_path"] = topk_path if topk_path.exists() else None
-        # Anchors: a block's pending token and the token after it are the target's.
-        row["anchors"] = np.concatenate(
-            [
-                np.arange(start, end - 1)
-                for start, end in row["spans"]
-                if end - start >= 2
-            ]
-            or [np.zeros(0, int)]
-        )
-        row["ends"] = np.concatenate(
-            [
-                np.full(max(end - 1 - start, 0), end)
-                for start, end in row["spans"]
-                if end - start >= 2
-            ]
-            or [np.zeros(0, int)]
-        )
-        if len(row["anchors"]):
-            kept.append(row)
-    return kept
+        kept.append(row)
+    return kept, stats
 
 
 def load(spec, require_raw=False):
+    """One or more comma-separated directories, as kept rows plus the span
+    counts of all of them."""
     rows = []
+    stats = {
+        "dropped_spans": 0,
+        "dropped_tokens": 0,
+        "kept_spans": 0,
+        "kept_tokens": 0,
+    }
     for part in str(spec).split(","):
         part = part.strip()
         if part:
-            rows.extend(load_one(part, require_raw=require_raw))
-    return rows
+            part_rows, part_stats = load_one(part, require_raw=require_raw)
+            rows.extend(part_rows)
+            for key in stats:
+                stats[key] += part_stats[key]
+    return rows, stats
+
+
+def stats_line(name, stats):
+    return (
+        f"{name}: spans dropped {stats['dropped_spans']}, "
+        f"tokens dropped {stats['dropped_tokens']}, "
+        f"spans kept {stats['kept_spans']}, "
+        f"tokens kept {stats['kept_tokens']}"
+    )
 
 
 def load_context(row, first, stop, use_raw):
@@ -313,6 +352,7 @@ def forward(batch, eval_mode=False):
 @torch.no_grad()
 def measure(rows, most=4000, use_raw=False):
     """Tokens a round yields on held text, by kind: one plus the drafts kept."""
+    torch.cuda.empty_cache()
     model.eval()
     pick = random.Random(1)
     kept = {}
@@ -329,17 +369,25 @@ def measure(rows, most=4000, use_raw=False):
     }
 
 
-train = load(args.features, require_raw=args.unfreeze_fc)
-held = load(args.held, require_raw=args.unfreeze_fc) if args.held else []
+train, train_stats = load(args.features, require_raw=args.unfreeze_fc)
+held, held_stats = (
+    load(args.held, require_raw=args.unfreeze_fc) if args.held else ([], None)
+)
+print(stats_line("train", train_stats), flush=True)
+if held_stats:
+    print(stats_line("held", held_stats), flush=True)
 mix = {
     kind: float(share)
     for kind, share in (part.split("=") for part in args.mix.split(","))
 }
 kinds = {kind: [row for row in train if row["kind"] == kind] for kind in mix}
 kinds = {kind: rows for kind, rows in kinds.items() if rows}
+# Within a kind, a sequence is drawn in proportion to its number of anchors,
+# times greedy_weight where that applies.
 kind_weights = {
     kind: [
-        args.greedy_weight if row.get("greedy") else 1.0 for row in rows
+        len(row["anchors"]) * (args.greedy_weight if row.get("greedy") else 1.0)
+        for row in rows
     ]
     for kind, rows in kinds.items()
 }
@@ -390,8 +438,41 @@ def swap_ema():
 
 args.out.mkdir(parents=True, exist_ok=True)
 log = open(args.out / "log.jsonl", "a")
+STATE = args.out / "state.pt"
 best = 0.0
-if held:
+start_step = 1
+if STATE.exists():
+    # Continue where the last run stopped: parameters, optimizer, EMA, best,
+    # and every random state, then the step after the saved one.
+    state = load_state(STATE)
+    for name in model.names:
+        model.w(name).data.copy_(state["params"][name])
+    optimizer.load_state_dict(state["optimizer"])
+    if state["ema"] is not None:
+        ema_weights = [e.cuda() for e in state["ema"]]
+    best = state["best"]
+    rng.setstate(state["rng"])
+    torch.set_rng_state(state["torch_cpu"])
+    if state["torch_cuda"] is not None:
+        torch.cuda.set_rng_state(state["torch_cuda"])
+    start_step = state["step"] + 1
+    print(f"resumed at step {state['step']}", flush=True)
+
+
+def save_checkpoint(step, best):
+    """Write state.pt: everything needed to continue after `step`."""
+    save_state(
+        STATE,
+        step,
+        [(name, model.w(name)) for name in model.names],
+        optimizer,
+        ema=ema_weights,
+        best=best,
+        rng=rng,
+    )
+
+
+if held and start_step == 1:
     gate = measure(held, most=4000, use_raw=args.unfreeze_fc)
     full = measure(held, most=0, use_raw=args.unfreeze_fc)
     best = sum(full.values()) / len(full)
@@ -405,7 +486,9 @@ if held:
 
 began, lost, kept = time.time(), 0.0, []
 last_log_time, last_log_step = began, 0  # for "s_step": the seconds per step since the last row
-for step in range(1, args.steps + 1):
+last_saved = 0
+for step in range(start_step, args.steps + 1):
+    # The rate schedule depends only on the step and --steps, also after a resume.
     cos = 0.5 + 0.5 * math.cos(math.pi * step / args.steps)
     mult = min(step / max(args.warm, 1), 1.0) * (
         args.min_rate + (1.0 - args.min_rate) * cos
@@ -444,11 +527,11 @@ for step in range(1, args.steps + 1):
             decay = min(args.ema, (1 + step) / (10 + step))
             for p, e in zip(trained, ema_weights):
                 e.mul_(decay).add_(p.data, alpha=1.0 - decay)
-    if step % 20 == 0:
+    if step % args.log_every == 0:
         now = time.time()
         row = {
             "step": step,
-            "loss": round(lost / 20, 4),
+            "loss": round(lost / args.log_every, 4),
             "tokens": round(1 + sum(kept) / len(kept), 3),
             "rate": rate,
             "s": round(now - began),
@@ -461,7 +544,11 @@ for step in range(1, args.steps + 1):
         log.flush()
         lost, kept = 0.0, []
         last_log_time, last_log_step = now, step
-    if step % args.every == 0 or step == args.steps:
+    if (
+        step % args.every == 0
+        or step == args.steps
+        or (args.stop_at is not None and step == args.stop_at)
+    ):
         model.save(args.out / "last")
         if held:
             gate = measure(held, most=4000, use_raw=args.unfreeze_fc)
@@ -494,3 +581,20 @@ for step in range(1, args.steps + 1):
                 swap_ema()
             log.write(json.dumps(entry) + "\n")
             log.flush()
+    if step % args.save_every == 0:
+        save_checkpoint(step, best)
+        last_saved = step
+    if args.stop_at is not None and step >= args.stop_at:
+        # End the run the way its last step would have ended.
+        if last_saved != step:
+            save_checkpoint(step, best)
+        break
+    if STOP_REQUESTED:
+        # A signal asked to end: the step above is finished, save and go.
+        save_checkpoint(step, best)
+        print(f"stopped at step {step}, state saved", flush=True)
+        sys.exit(0)
+else:
+    # The loop ran to --steps: state.pt saved at the end too.
+    if start_step <= args.steps and last_saved != args.steps:
+        save_checkpoint(args.steps, best)
