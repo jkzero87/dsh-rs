@@ -3292,9 +3292,11 @@ async fn the_folder_label_shows_the_default_folder_name(cx: &mut TestAppContext)
     );
 }
 
-/// Piece 10 step 6: a new session inherits the folder and the effort of
-/// the session on screen; the first session starts with the view's
-/// default effort and no folder until the folder control picks one.
+/// Piece 10 step 6: a new session inherits the folder of the session on
+/// screen when no folder is pinned; the first session starts with the
+/// view's default effort and no folder until the folder control picks one.
+/// Settings task part 1: the effort no longer comes from the session on
+/// screen — the new session takes the settings effort instead.
 #[gpui_kit::test]
 async fn a_new_session_inherits_folder_and_effort(cx: &mut TestAppContext) {
     let capture = probe();
@@ -3320,7 +3322,8 @@ async fn a_new_session_inherits_folder_and_effort(cx: &mut TestAppContext) {
     );
 
     // The session on screen takes a folder and an effort; the next session
-    // inherits both.
+    // inherits the folder, but takes the effort from the settings — not from
+    // the session on screen.
     cx.update(|app| {
         let view = view.clone();
         view.update(app, |v, cx| {
@@ -3341,7 +3344,160 @@ async fn a_new_session_inherits_folder_and_effort(cx: &mut TestAppContext) {
         })
     });
     assert_eq!(folder.as_deref(), Some("/tmp/inherited"));
-    assert_eq!(effort, "xhigh");
+    // Settings task part 1: the effort no longer comes from the session on
+    // screen — the new session takes the settings effort (the view default),
+    // not the `xhigh` the session on screen was set to.
+    assert_eq!(effort, "high");
+}
+
+/// Settings task part 1: a new session takes the effort and the permission
+/// from the settings — with the effort at low and auto-approve on, the new
+/// session is a low, Auto session.
+#[gpui_kit::test]
+async fn a_new_session_takes_the_effort_and_permission_from_the_settings(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    // The settings say low effort and auto-approve; `default_effort` tracks
+    // the settings effort (only `--effort` overrides it).
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.settings.effort = "low".to_string();
+            v.default_effort = "low".to_string();
+            v.settings.auto_approve = true;
+            v.new_session(cx);
+        });
+    });
+
+    let (effort, auto_approve) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let active = v.active.clone().expect("the new session");
+            let chat = v.sessions.get(&active).expect("the new chat");
+            (chat.effort.clone(), chat.auto_approve)
+        })
+    });
+    assert_eq!(
+        effort, "low",
+        "the new session did not take the settings effort"
+    );
+    assert!(
+        auto_approve,
+        "the new session did not take the settings permission"
+    );
+}
+
+/// Settings task part 1: Ctrl+, opens the settings panel and Escape closes
+/// it; the Escape that closes the panel does NOT stop a running turn.
+#[gpui_kit::test]
+async fn ctrl_comma_opens_the_settings_and_escape_closes_it_without_stopping(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    // The session on screen runs with a message waiting in the queue, and the
+    // composer holds the focus, like in the running window, so the Escape
+    // travels the input's escape action.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            if let Some(chat) = v.sessions.get_mut(&id) {
+                chat.running = true;
+            }
+            v.send("queued", window, cx);
+            v.textarea.update(cx, |t, cx| t.focus(window, cx));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Ctrl+, opens the settings panel.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-,", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        cx.update(|app| view.update(app, |v, _| v.settings_open)),
+        "Ctrl+, did not open the settings panel"
+    );
+
+    // Escape closes the panel and does not stop the running turn.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let (open, running, queue) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v.active.clone().expect("an active session");
+            let chat = v.sessions.get(&id).expect("the chat");
+            (v.settings_open, chat.running, chat.queue.clone())
+        })
+    });
+    assert!(!open, "Escape did not close the settings panel");
+    assert!(
+        running,
+        "the Escape that closed the panel stopped the running turn"
+    );
+    assert_eq!(
+        queue,
+        vec!["queued".to_string()],
+        "the Escape that closed the panel changed the queue"
+    );
+}
+
+/// Settings task part 1: the settings panel stays inside the chat column at
+/// a 1364x900 window and at a 960x700 window.
+#[gpui_kit::test]
+async fn the_settings_panel_stays_inside_the_chat_column(cx: &mut TestAppContext) {
+    for (width, height) in [(1364., 900.), (960., 700.)] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (_view, handle) = open_bare_view(cx, width, height, move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.settings_open = true;
+                view
+            })
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        let panel = bounds
+            .get("settings-panel")
+            .cloned()
+            .expect("no settings-panel bounds");
+        let column = bounds
+            .get("chat-column")
+            .cloned()
+            .expect("no chat-column bounds");
+        assert!(
+            panel.origin.x >= column.origin.x
+                && panel.origin.y >= column.origin.y
+                && panel.origin.x + panel.size.width <= column.origin.x + column.size.width
+                && panel.origin.y + panel.size.height <= column.origin.y + column.size.height,
+            "the settings panel is outside the chat column at {width}x{height}: \
+             panel {panel:?}, column {column:?}"
+        );
+    }
 }
 
 /// Piece 10 step 6: a loaded session takes its folder from the sidebar row

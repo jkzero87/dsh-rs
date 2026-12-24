@@ -123,6 +123,17 @@ pub fn nn_veil() -> Hsla {
     nn_hex(0x03090D, 0x66)
 }
 
+/// The veil for a wallpaper setting (settings task part 1): the same
+/// `#03090D` base, a different alpha per choice — soft `0x40`, medium
+/// `0x66` (today's veil), dark `0x99`. An unknown value is medium.
+pub fn nn_veil_for(wallpaper: &str) -> Hsla {
+    match wallpaper {
+        "soft" => nn_hex(0x03090D, 0x40),
+        "dark" => nn_hex(0x03090D, 0x99),
+        _ => nn_veil(),
+    }
+}
+
 /// The wash behind the chat column (Juan 2026-12-19): `#03090D` at alpha
 /// `0x78`. Over the bright parts of the wallpaper the chat text measured
 /// 2.0:1 (muted) and 3.0:1 (body) against the 4.5:1 target. Since piece 10

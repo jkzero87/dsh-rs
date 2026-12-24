@@ -63,6 +63,9 @@ mod session_actions;
 mod strip;
 // Title status task (Juan 2026-12-23): the title-bar git and GPU reads.
 mod title_status;
+// Settings task part 1 (Juan 2026-12-24): the new-session defaults, the look
+// preferences, and the settings panel over the chat column.
+mod settings;
 // Dock-polish task STEP 3: the row tooltip's card and data.
 use sidebar::{RowTooltip, row_tooltip_card};
 #[cfg(test)]
@@ -84,7 +87,7 @@ use commands::{classify_send, repo_warning, SendKind};
 use widths::{WidthDrag, WidthHandle};
 use transcript::{first_line_preview, row_gap, RowMark};
 
-actions!(chat, [Stop, FocusSessionSearch]);
+actions!(chat, [Stop, FocusSessionSearch, OpenSettings, ToggleSidebar]);
 
 /// Context for app-level key bindings (Escape -> Stop when the input is not
 /// focused; the input's own "Input" context handles Escape while focused and
@@ -423,10 +426,16 @@ struct ChatView {
     /// Session cwd, shown in the footer (folder basename) and the default
     /// for sessions that never pick a folder.
     cwd: String,
-    /// Piece 10 step 6: the effort new sessions inherit unless the session
-    /// on screen carries one. `main` sets it from `--effort`; the default
-    /// is [`DEFAULT_NEW_SESSION_EFFORT`].
+    /// Settings task part 1: the effort new sessions take. It starts from
+    /// the saved settings and `main` overrides it with `--effort` when that
+    /// was given; the default is [`DEFAULT_NEW_SESSION_EFFORT`].
     default_effort: String,
+    /// Settings task part 1: the saved settings the new-session defaults and
+    /// the look come from. Under `cfg(test)` this is the default.
+    settings: settings::Settings,
+    /// Settings task part 1: whether the settings panel is open over the
+    /// chat column. Escape, opening a session and New session close it.
+    settings_open: bool,
     scroller: Entity<MessageScrollerState>,
     textarea: Entity<TextareaState>,
     /// The `@`/`/` popup floating above the composer's text box (mentions and
@@ -531,10 +540,17 @@ impl ChatView {
             // Sessions task STEP 3: Ctrl+K focuses the sidebar's search
             // field from anywhere in the window.
             KeyBinding::new("ctrl-k", FocusSessionSearch, Some(CHAT_CONTEXT)),
+            // Settings task part 1: Ctrl+, opens the settings panel and
+            // Ctrl+B toggles the sidebar, both from the ☰ menu or the key.
+            KeyBinding::new("ctrl-,", OpenSettings, Some(CHAT_CONTEXT)),
+            KeyBinding::new("ctrl-b", ToggleSidebar, Some(CHAT_CONTEXT)),
         ]);
         // Sidebar task step 3: the saved layout (reading column and sidebar
         // widths) loads here; a missing or corrupt file leaves the defaults.
         let layout = layout::load();
+        // Settings task part 1: the saved settings the new-session defaults
+        // and the look come from; under `cfg(test)` this is the default.
+        let settings = settings::load();
         let scroller =
             cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
         let textarea = cx.new(|cx| {
@@ -561,15 +577,17 @@ impl ChatView {
         // 4b). Its id has the UUID form the server adopts as the log id.
         let first_id = new_session_id();
         let mut sessions = HashMap::new();
-        sessions.insert(
-            first_id.clone(),
-            SessionChat::new(
-                ChatState::new(cwd.clone()),
-                SessionKind::Created,
-                None,
-                DEFAULT_NEW_SESSION_EFFORT.to_string(),
-            ),
+        // Settings task part 1: the first session takes the effort and the
+        // permission from the settings; `main` overrides the effort with
+        // `--effort` when it was given.
+        let mut first = SessionChat::new(
+            ChatState::new(cwd.clone()),
+            SessionKind::Created,
+            None,
+            settings.effort.clone(),
         );
+        first.auto_approve = settings.auto_approve;
+        sessions.insert(first_id.clone(), first);
 
         let mut view = Self {
             sessions,
@@ -588,7 +606,11 @@ impl ChatView {
             pending_requests: HashMap::new(),
             client,
             cwd,
-            default_effort: DEFAULT_NEW_SESSION_EFFORT.to_string(),
+            // Settings task part 1: the new-session effort comes from the
+            // settings; `main` overrides it with `--effort` when given.
+            default_effort: settings.effort.clone(),
+            settings,
+            settings_open: false,
             scroller,
             textarea: textarea.clone(),
             popup: popup::PopupState::new(),
@@ -845,27 +867,35 @@ impl ChatView {
     /// first message; the row appears in the sidebar once the list refresh
     /// brings it back.
     fn new_session(&mut self, cx: &mut Context<Self>) {
+        // Settings task part 1: New session closes the settings panel.
+        self.settings_open = false;
         let id = new_session_id();
-        // Piece 10 step 6: a new session inherits the folder and the effort
-        // of the session on screen; with none on screen it starts with the
-        // view's default effort.
-        let (folder, effort) = self
-            .active
-            .as_deref()
-            .and_then(|id| self.sessions.get(id))
-            .map(|chat| (chat.folder.clone(), chat.effort.clone()))
-            .unwrap_or((None, self.default_effort.clone()));
-        // The 2026-12-22 audit: a new session that inherits a folder uses
-        // it, so it becomes the last folder used.
+        // Settings task part 1: the effort and the permission come from the
+        // settings, never inherited from the session on screen; `main`
+        // overrides the effort with `--effort` when it was given. The folder
+        // is the pinned one when "Always this one", else the last folder
+        // used (today's behaviour: the folder on screen).
+        let effort = self.default_effort.clone();
+        let folder = match self.settings.folder.as_deref().filter(|f| !f.is_empty()) {
+            Some(folder) => Some(folder.to_string()),
+            None => self
+                .active
+                .as_deref()
+                .and_then(|id| self.sessions.get(id))
+                .and_then(|chat| chat.folder.clone()),
+        };
+        // The 2026-12-22 audit: a new session that uses a folder remembers
+        // it as the last folder used.
         if let Some(folder) = folder.as_deref() {
             last_folder::remember(folder);
         }
-        let chat = SessionChat::new(
+        let mut chat = SessionChat::new(
             ChatState::new(self.cwd.clone()),
             SessionKind::Created,
             folder,
             effort,
         );
+        chat.auto_approve = self.settings.auto_approve;
         self.sessions.insert(id.clone(), chat);
         self.activate(&id, cx);
         // Refresh rule (piece 10 step 4b): a new session refreshes the list.
@@ -933,6 +963,109 @@ impl ChatView {
         if let Some(chat) = self.active_chat_mut() {
             chat.auto_approve = auto;
         }
+        cx.notify();
+    }
+
+    // Settings task part 1: the settings panel's actions. Each applies the
+    // choice and saves the file at once; the new-session settings also hand
+    // the value to the empty session on screen — a session that already has
+    // messages never changes.
+
+    /// The effort choice: the new-session effort and the default, and the
+    /// empty session on screen when it has no messages.
+    fn settings_set_effort(&mut self, effort: &str, cx: &mut Context<Self>) {
+        self.settings.effort = effort.to_string();
+        self.default_effort = effort.to_string();
+        if let Some(chat) = self.active_chat_mut() {
+            if chat.state.items.is_empty() {
+                chat.effort = effort.to_string();
+            }
+        }
+        settings::save(&self.settings);
+        cx.notify();
+    }
+
+    /// The permission choice: the new-session permission and the empty
+    /// session on screen when it has no messages.
+    fn settings_set_auto_approve(&mut self, auto: bool, cx: &mut Context<Self>) {
+        self.settings.auto_approve = auto;
+        if let Some(chat) = self.active_chat_mut() {
+            if chat.state.items.is_empty() {
+                chat.auto_approve = auto;
+            }
+        }
+        settings::save(&self.settings);
+        cx.notify();
+    }
+
+    /// "Last used": new sessions start in the last folder used again.
+    fn settings_set_folder_last(&mut self, cx: &mut Context<Self>) {
+        self.settings.folder = None;
+        settings::save(&self.settings);
+        cx.notify();
+    }
+
+    /// "Always this one": open the folder picker; the chosen folder becomes
+    /// the pinned one and the empty session on screen takes it.
+    fn settings_pick_folder(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose the folder for new sessions".into()),
+        };
+        let answer = cx.prompt_for_paths(options);
+        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
+            let Ok(Ok(Some(paths))) = answer.await else {
+                return;
+            };
+            let Some(path) = paths.first() else {
+                return;
+            };
+            let folder = path.to_string_lossy().into_owned();
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            view.update(cx, |view, cx| {
+                view.settings.folder = Some(folder.clone());
+                if let Some(chat) = view.active_chat_mut() {
+                    if chat.state.items.is_empty() {
+                        chat.folder = Some(folder.clone());
+                        chat.state.set_cwd(folder.clone());
+                    }
+                }
+                settings::save(&view.settings);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The text size choice: the kit theme's font size, and the window
+    /// refreshes so the whole window redraws at the new size.
+    fn settings_set_text_size(&mut self, size: u32, cx: &mut Context<Self>) {
+        self.settings.text_size = size;
+        settings::save(&self.settings);
+        Theme::update(cx, |theme| theme.font_size = px(size as f32));
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// The reading width choice: written to the layout exactly as a drag
+    /// ends, so the sidebar width is kept.
+    fn settings_set_reading_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.reading_width_pref = Some(width);
+        layout::save(&layout::Layout {
+            reading_width: self.reading_width_pref,
+            sidebar_width: self.sidebar_width_pref,
+        });
+        cx.notify();
+    }
+
+    /// The wallpaper choice: how dark the image behind the window is.
+    fn settings_set_wallpaper(&mut self, wallpaper: &str, cx: &mut Context<Self>) {
+        self.settings.wallpaper = wallpaper.to_string();
+        settings::save(&self.settings);
         cx.notify();
     }
 
@@ -1070,6 +1203,11 @@ impl ChatView {
     /// empty until the answer lands. The session's own draft returns to the
     /// textarea.
     fn open_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        // Settings task part 1: opening a session closes the settings panel.
+        if self.settings_open {
+            self.settings_open = false;
+            cx.notify();
+        }
         if self.active.as_deref() == Some(id) {
             return;
         }
@@ -1419,33 +1557,37 @@ impl Render for ChatView {
         // window, left to right — the sidebar toggle, the brand, the
         // project, the task, the badges, the GPU cells and the window
         // buttons the kit draws at the end.
-        let sidebar_toggle = div()
-            .id("sidebar-toggle")
-            .px_2()
-            .py_1()
-            .mx_1()
-            .my_1()
-            .cursor_pointer()
+        // Rustia settings part 1 (Juan 2026-12-24): the toggle opens a small
+        // menu — "Settings" (Ctrl+,) and "Hide/Show sidebar" (Ctrl+B) — made
+        // with the same dropdown code as the effort control. The probe stays
+        // on the button so the layout test keeps its bounds.
+        let sidebar_label = if self.sidebar {
+            "Show sidebar"
+        } else {
+            "Hide sidebar"
+        };
+        let sidebar_button = Button::new("sidebar-toggle")
+            .child(div().text_sm().child("☰"))
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(theme::nn_dim_ink())
+                    .hover(theme::dock_control_hover_bg()),
+            )
+            .text_color(theme::nn_dim_ink())
             .rounded(px(4.))
+            .px(px(8.))
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
                     probe.borrow_mut().insert("sidebar-toggle".into(), bounds);
                 }
-            })
-            .on_click({
-                let weak = weak.clone();
-                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    if let Some(view) = weak.upgrade() {
-                        view.update(cx, |view, cx| {
-                            view.sidebar = !view.sidebar;
-                            cx.notify();
-                        });
-                    }
-                }
-            })
-            .text_sm()
-            .child("☰");
+            });
+        let sidebar_button = sidebar_button.dropdown_menu(move |menu, _, _| {
+            menu
+                .item(PopupMenuItem::new("Settings").action(Box::new(OpenSettings)))
+                .item(PopupMenuItem::new(sidebar_label).action(Box::new(ToggleSidebar)))
+        });
+        let sidebar_toggle = div().mx_1().my_1().child(sidebar_button);
         // The brand cell (Rustia redesign 2, Juan 2026-12-24): the logo left
         // the title bar for the sidebar. The cell keeps its width rule, its
         // 1 px #22E4F2 right border and the two lines under the brand, always
@@ -2821,6 +2963,12 @@ impl Render for ChatView {
             }
         }
 
+        // Settings task part 1: the settings panel, absolute over the chat
+        // column — the sidebar and the title bar stay visible.
+        if self.settings_open {
+            chat_column = chat_column.child(settings::panel(self, &weak, &probe));
+        }
+
         let mut body = div().flex().flex_row().flex_1().min_h_0();
         if let Some(sidebar) = sidebar {
             body = body.child(sidebar);
@@ -2841,6 +2989,10 @@ impl Render for ChatView {
             // Sessions task STEP 3: Ctrl+K focuses the sidebar's search
             // field.
             .on_action(cx.listener(Self::on_focus_session_search))
+            // Rustia settings part 1 (Juan 2026-12-24): Ctrl+, opens the
+            // settings panel; Ctrl+B shows or hides the sidebar.
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
             // Sidebar task step 3: the width drags live here. The root is
             // full window, so its listeners see every mouse move and up no
             // matter what sits under the pointer — a drag does not depend
@@ -2887,7 +3039,7 @@ impl Render for ChatView {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .bg(theme::nn_veil()),
+                    .bg(theme::nn_veil_for(&self.settings.wallpaper)),
             )
             .child(title_bar)
             .child(body)
@@ -3023,8 +3175,15 @@ fn main() {
     // (a terminal) wins, as it always did, and is remembered for the next
     // start.
     let home = std::env::var("HOME").unwrap_or_default();
+    // Settings task part 1: a pinned folder ("Always this one") is where a
+    // new session starts when no --cwd was given; without it, the start
+    // takes the last folder used, as today. An explicit --cwd always wins.
+    let settings = settings::load();
+    let settings_folder = settings.folder.clone().filter(|folder| !folder.is_empty());
     let cwd = if args.cwd_explicit {
         args.cwd.clone()
+    } else if let Some(folder) = settings_folder {
+        folder
     } else {
         last_folder::startup_folder(&args.cwd, &home)
     };
@@ -3068,6 +3227,9 @@ fn main() {
             // Piece 10 step 5: the Neon Nocturno palette over the kit's
             // dark theme (tokens, buttons, scrollbars, title bar).
             theme::apply_neon_nocturno(cx, fonts_registered);
+            // Settings task part 1: the text size setting sets the kit
+            // theme's font size before the first window opens.
+            Theme::update(cx, |theme| theme.font_size = px(settings.text_size as f32));
             // The window key bindings (escape stops the turn, Ctrl+K focuses
             // the sidebar search) are bound in `ChatView::new`, so the layout
             // tests exercise the same bindings the running window uses.
