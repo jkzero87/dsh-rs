@@ -298,6 +298,22 @@ extern "C" fn fake_state_restore(_ctx: *mut c_void, _slot: i32, _pos: i64, _buf:
     0
 }
 
+/// The fake has no drafter: capture_on always accepts, capture_rows always refuses with no rows.
+extern "C" fn fake_capture_on(_ctx: *mut c_void, _on: i32) -> i32 {
+    0
+}
+
+extern "C" fn fake_capture_rows(
+    _ctx: *mut c_void,
+    _out: *mut f32,
+    _cap: i64,
+    _pos: *mut i64,
+    _n: *mut i32,
+    _width: *mut i32,
+) -> i32 {
+    1
+}
+
 extern "C" fn fake_last_error(ctx: *mut c_void) -> *const c_char {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
@@ -346,6 +362,8 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         images_done: Some(fake_images_done),
         prefill_image: Some(fake_prefill_image),
         last_error: Some(fake_last_error),
+        capture_on: Some(fake_capture_on),
+        capture_rows: Some(fake_capture_rows),
     };
     (api, ptr)
 }

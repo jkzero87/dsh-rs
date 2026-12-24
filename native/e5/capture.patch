@@ -1,0 +1,99 @@
+--- a/include/basalt/models/qwen4exp/decode/dflash2.hpp
++++ b/include/basalt/models/qwen4exp/decode/dflash2.hpp
+@@ -45,6 +45,12 @@
+ 
+ namespace basalt::core {
+ 
++/// The capture hook of the draft model's rows: a lane 1 commit that has it hands over the rows it normed (the
++/// projected and normed context the draft reads), `n` of them at positions pos .. pos + n - 1, each `width` floats
++/// (n_embd), copied to a host buffer first. `set_dflash2_rows_hook` installs it (`user`: the hook's own context) or
++/// removes it with a null hook; null by default, so a normal serve never calls it.
++using Dflash2RowsHook = void (*)(void* user, const float* rows, int n, int64_t pos, int width);
++void set_dflash2_rows_hook(Dflash2RowsHook hook, void* user);
+ 
+ inline void bind_batch_drawn_row(kernels::SamplerParams& sp, int t, int j, int n, const int32_t* tokens) {
+     if (sp.n_drawn > 0 && j < sp.n_drawn && j + 1 < n && sp.q_ids && sp.q_p && sp.q_n > 0) {
+@@ -327,6 +333,10 @@
+     std::vector<BatchGraph> batch_graphs_;
+     std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
+     bool graphs_ = true;
++    // capture (the rows hook): a lane 1 commit with a hook normed into rows_xn_ (kTapRows x n_embd fp32) and copied
++    // to rows_host_ for the hook; both allocated on the first lane 1 commit that has a hook, freed by the destructor
++    float* rows_xn_ = nullptr;
++    void* rows_host_ = nullptr;
+ };
+ 
+ }  // namespace basalt::core
+--- a/src/models/qwen4exp/decode/dflash2.cpp
++++ b/src/models/qwen4exp/decode/dflash2.cpp
+@@ -42,6 +42,15 @@
+ 
+ }  // namespace
+ 
++// capture: the rows hook and its own context, null by default; set_dflash2_rows_hook installs or removes them.
++Dflash2RowsHook g_dflash2_rows_hook = nullptr;
++void* g_dflash2_rows_user = nullptr;
++
++void set_dflash2_rows_hook(Dflash2RowsHook hook, void* user) {
++    g_dflash2_rows_hook = hook;
++    g_dflash2_rows_user = user;
++}
++
+ 
+ void Dflash2Drafter::destroy_batch_graphs() {
+     for (BatchGraph& g : batch_graphs_)
+@@ -56,6 +65,8 @@
+ Dflash2Drafter::~Dflash2Drafter() {
+     destroy_batch_graphs();
+     for (void* p : allocs_) cudaFree(p);
++    if (rows_xn_) cudaFree(rows_xn_);
++    if (rows_host_) cudaFreeHost(rows_host_);
+     if (h_meta_) cudaFreeHost(h_meta_);
+     if (h_ids_) cudaFreeHost(h_ids_);
+     if (h_conf_) cudaFreeHost(h_conf_);
+@@ -271,7 +282,28 @@
+         float* y[1] = {ln.ctx};
+         gemm(w, r, y, 1, K, ln.act, n, ln.ws, s, kernels::q8mma::Table::Fc);
+     }
+-    wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
++    // capture: a lane 1 commit with the rows hook normed into a device buffer of kTapRows x n_embd, allocated on the
++    // first lane 1 commit that has a hook; without a hook the argument stays the nullptr it always was
++    float* xn_rows = nullptr;
++    if (lane == 1 && g_dflash2_rows_hook != nullptr) {
++        if (rows_xn_ == nullptr) {
++            if (cudaMalloc(&rows_xn_, (size_t) kTapRows * n_embd_ * sizeof(float)) != cudaSuccess) {
++                err = std::string("dflash2: the capture rows buffer refused: ") + cudaGetErrorString(cudaGetLastError());
++                (void) cudaGetLastError();
++                return false;
++            }
++        }
++        if (rows_host_ == nullptr) {
++            if (cudaMallocHost(&rows_host_, (size_t) kTapRows * n_embd_ * sizeof(float)) != cudaSuccess) {
++                err = std::string("dflash2: the capture rows host buffer refused: ") +
++                    cudaGetErrorString(cudaGetLastError());
++                (void) cudaGetLastError();
++                return false;
++            }
++        }
++        xn_rows = rows_xn_;
++    }
++    wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, xn_rows, s);
+     kernels::RopeSpec rope;
+     rope.rot = c_.head_dim;
+     rope.theta = c_.theta;
+@@ -289,6 +321,15 @@
+     }
+     pdl.reset();
+     if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
++    // capture: after the lane 1 sync the hook's rows, n x n_embd floats, copied to the host buffer and handed over
++    if (lane == 1 && g_dflash2_rows_hook != nullptr) {
++        if (cudaMemcpy(rows_host_, rows_xn_, (size_t) n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
++            err = std::string("dflash2: the capture rows copy refused: ") + cudaGetErrorString(cudaGetLastError());
++            (void) cudaGetLastError();
++            return false;
++        }
++        g_dflash2_rows_hook(g_dflash2_rows_user, static_cast<const float*>(rows_host_), n, pos, (int) n_embd_);
++    }
+     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
+     return true;
+ }

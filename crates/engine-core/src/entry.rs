@@ -326,6 +326,12 @@ fn run(api: *const E5Api) -> Result<(), String> {
         return run_serve(&engine);
     }
 
+    // E5_MODE=capture saves the draft model's training rows over E5_REQUESTS into E5_OUT (its own env and its own
+    // schema) and stops before the comparison reads E5_NAMES.
+    if std::env::var("E5_MODE").map(|mode| mode == "capture").unwrap_or(false) {
+        return crate::capture::run(&engine);
+    }
+
     let requests_path = env_or_err("E5_REQUESTS")?;
     let names_raw = env_or_err("E5_NAMES")?;
     let out_path = env_or_err("E5_OUT")?;

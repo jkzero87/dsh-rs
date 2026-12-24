@@ -113,6 +113,15 @@ typedef struct E5Api {
                                                      ///< `width` at positions pos.. instead of token embeddings,
                                                      ///< with the grid (nx, ny) encode_image gave them
     const char* (*last_error)(void*);               ///< the text of the last error, or null when none
+    int32_t (*capture_on)(void*, int32_t on);        ///< installs (on: 1) or removes (on: 0) the drafter's rows
+                                                     ///< hook: the hook appends the rows every lane 1 commit
+                                                     ///< normed to the context and keeps the first position; a
+                                                     ///< call whose pos does not continue the last one is an
+                                                     ///< error (last_error at the next capture_rows)
+    int32_t (*capture_rows)(void*, float* out, int64_t cap, int64_t* pos, int32_t* n, int32_t* width);
+                                                     ///< copies the rows out (cap floats at most) and clears
+                                                     ///< them; *pos the first position kept, *n the rows, *width
+                                                     ///< the floats each row holds
 } E5Api;
 
 /// Drives the generation over the api's sessions. Returns 0 when ok; on an error its text goes to stderr and the

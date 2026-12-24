@@ -120,6 +120,26 @@ pub struct E5Api {
         Option<unsafe extern "C" fn(*mut c_void, i32, *const f32, i32, i32, i64, i32, i32) -> i32>,
     /// The text of the last error, or null when none.
     pub last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+    /// Installs (on: 1) or removes (on: 0) the drafter's rows hook: the hook appends the rows every lane 1 commit
+    /// normed to the context and keeps the first position; a call whose pos does not continue the last one is an
+    /// error (its text comes at the next `capture_rows`).
+    pub capture_on: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
+    /// Copies the rows out (cap floats at most) and clears them; `pos` the first position kept, `n` the rows,
+    /// `width` the floats each row holds.
+    pub capture_rows:
+        Option<unsafe extern "C" fn(*mut c_void, *mut f32, i64, *mut i64, *mut i32, *mut i32) -> i32>,
+}
+
+/// What `Engine::capture_rows` gave: the rows the drafter's hook collected, their first position and the floats
+/// each row holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapturedRows {
+    /// The first position the rows are at.
+    pub pos: i64,
+    /// The rows.
+    pub n: i32,
+    /// The floats each row holds.
+    pub width: i32,
 }
 
 /// What one image's encoding produced: the embedding rows and the grid encode_image gave them.
@@ -776,6 +796,41 @@ impl Engine {
             return Err(self.error_text());
         }
         Ok(())
+    }
+
+    /// Installs (`true`) or removes (`false`) the drafter's rows hook; the hook appends the rows every lane 1
+    /// commit normed to the context and keeps the first position.
+    pub fn capture_on(&self, on: bool) -> Result<(), String> {
+        let capture_on = self
+            .api
+            .capture_on
+            .ok_or_else(|| "the engine carries no capture_on call".to_string())?;
+        // SAFETY: the call catches every C++ exception; ctx stays alive for the call.
+        let code = unsafe { capture_on(self.api.ctx, i32::from(on)) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
+    }
+
+    /// Copies the rows the drafter's hook collected out of `out` (cap floats at most) and clears them: the first
+    /// position kept, the rows and the floats each row holds.
+    pub fn capture_rows(&self, out: &mut [f32]) -> Result<CapturedRows, String> {
+        let capture_rows = self
+            .api
+            .capture_rows
+            .ok_or_else(|| "the engine carries no capture_rows call".to_string())?;
+        let mut pos: i64 = 0;
+        let mut n: i32 = 0;
+        let mut width: i32 = 0;
+        // SAFETY: out is the caller's buffer the call fills with at most out.len() floats; the three outputs are
+        // this call's own locals; the call catches every C++ exception and ctx stays alive for the call.
+        let code =
+            unsafe { capture_rows(self.api.ctx, out.as_mut_ptr(), out.len() as i64, &mut pos, &mut n, &mut width) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(CapturedRows { pos, n, width })
     }
 }
 

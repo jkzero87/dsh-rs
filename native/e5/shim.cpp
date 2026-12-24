@@ -8,6 +8,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/program/options.hpp"
 
@@ -23,14 +24,22 @@
 namespace {
 
 /// What the api's ctx points at: the started model with its sessions, the text of the last error, the vocabulary the
-/// grammar walks (built once at start when --grammar is on), the request's Guard (grammar_begin makes one) and the
-/// rows the last encode_image left (image_encode fills them, image_rows copies them out and frees them).
+/// grammar walks (built once at start when --grammar is on), the request's Guard (grammar_begin makes one), the
+/// rows the last encode_image left (image_encode fills them, image_rows copies them out and frees them) and the
+/// draft model's rows the drafter's hook appends (capture_on installs the hook, capture_rows copies them out).
 struct ShimCtx {
     basalt::model::Started* started = nullptr;
     std::string error;
     std::optional<basalt::program::grammar::PackVocab> vocab;
     std::unique_ptr<basalt::program::grammar::Guard> guard;
     std::vector<float> image_rows;
+    // capture mode: the hook is installed, the rows appended so far, the first position kept, the floats each row
+    // holds and the hook's own error (a call whose pos does not continue the last one)
+    bool capture = false;
+    std::vector<float> capture_rows;
+    int64_t capture_pos = 0;
+    int capture_width = 0;
+    std::string capture_error;
 };
 
 /// The session of `slot`, or null with the error text set when the slot is out of range.
@@ -537,6 +546,102 @@ const char* shim_last_error(void* vctx) {
     return ctx.error.empty() ? nullptr : ctx.error.c_str();
 }
 
+/// The drafter's rows hook (capture mode): appends the rows of one lane 1 commit to the context and keeps the
+/// first position; a call whose pos does not continue the last one (or whose width changes) ends in capture_error,
+/// which capture_rows reports. The hook runs on the prompt-read thread while the context is quiet.
+void capture_rows_hook(void* vctx, const float* rows, int n, int64_t pos, int width) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    if (!ctx.capture || !ctx.capture_error.empty()) return;
+    if (n < 0 || width <= 0 || (n > 0 && rows == nullptr)) {
+        ctx.capture_error = "capture: the drafter gave no rows";
+        return;
+    }
+    if (n == 0) return;
+    if (ctx.capture_rows.empty()) {
+        ctx.capture_pos = pos;
+        ctx.capture_width = width;
+    } else {
+        const int64_t have = static_cast<int64_t>(ctx.capture_rows.size()) / ctx.capture_width;
+        if (width != ctx.capture_width) {
+            ctx.capture_error = "capture: the rows changed width, " + std::to_string(width) + " after " +
+                                std::to_string(ctx.capture_width);
+            return;
+        }
+        const int64_t next = ctx.capture_pos + have;
+        if (pos != next) {
+            ctx.capture_error = "capture: the rows at position " + std::to_string(pos) +
+                                " do not continue the ones at " + std::to_string(next);
+            return;
+        }
+    }
+    ctx.capture_rows.insert(ctx.capture_rows.end(), rows, rows + static_cast<size_t>(n) * width);
+}
+
+int32_t shim_capture_on(void* vctx, int32_t on) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    try {
+        if (on != 0) {
+            ctx.capture_rows.clear();
+            ctx.capture_pos = 0;
+            ctx.capture_width = 0;
+            ctx.capture_error.clear();
+            ctx.capture = true;
+            basalt::core::set_dflash2_rows_hook(&capture_rows_hook, &ctx);
+        } else {
+            basalt::core::set_dflash2_rows_hook(nullptr, nullptr);
+            ctx.capture = false;
+            ctx.capture_rows.clear();
+            ctx.capture_error.clear();
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        ctx.error = e.what();
+    } catch (...) {
+        ctx.error = "an unknown C++ exception";
+    }
+    return 1;
+}
+
+int32_t shim_capture_rows(void* vctx, float* out, int64_t cap, int64_t* pos, int32_t* n, int32_t* width) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    if (!ctx.capture_error.empty()) {
+        ctx.error = ctx.capture_error;
+        ctx.capture_error.clear();
+        ctx.capture_rows.clear();
+        return 1;
+    }
+    if (pos == nullptr || n == nullptr || width == nullptr) {
+        ctx.error = "capture_rows: null output";
+        return 1;
+    }
+    if (cap < 0 || (cap > 0 && out == nullptr)) {
+        ctx.error = "capture_rows: null buffer";
+        return 1;
+    }
+    if (!ctx.capture) {
+        ctx.error = "capture_rows: the hook is not installed";
+        return 1;
+    }
+    if (ctx.capture_rows.empty()) {
+        ctx.error = "capture_rows: the drafter gave no rows";
+        return 1;
+    }
+    const int64_t floats = static_cast<int64_t>(ctx.capture_rows.size());
+    if (floats > cap) {
+        ctx.error = "capture_rows: the buffer holds " + std::to_string(cap) + " floats, the rows " +
+                    std::to_string(floats);
+        return 1;
+    }
+    std::memcpy(out, ctx.capture_rows.data(), static_cast<size_t>(floats) * sizeof(float));
+    *pos = ctx.capture_pos;
+    *n = static_cast<int32_t>(floats / ctx.capture_width);
+    *width = ctx.capture_width;
+    ctx.capture_rows.clear();  // the rows are out: the next piece starts fresh
+    return 0;
+}
+
 }  // namespace
 
 namespace basalt::program::serve {
@@ -602,6 +707,8 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     api.images_done = &shim_images_done;
     api.prefill_image = &shim_prefill_image;
     api.last_error = &shim_last_error;
+    api.capture_on = &shim_capture_on;
+    api.capture_rows = &shim_capture_rows;
     return e5_main(&api);
 }
 

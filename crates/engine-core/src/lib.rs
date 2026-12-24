@@ -2,15 +2,18 @@
 //! started sessions and hands it to this crate's `e5_main` (native/e5/shim.cpp, native/e5/e5_api.h). This crate
 //! is the safe Rust side of that seam: the C struct as `repr(C)`, an `Engine` wrapper whose methods return
 //! `Result<_, String>`, the `generate` driver over it, the `Conversation` that keeps one conversation on one slot
-//! across runs (its recurrent state in snapshots), and the C entry point that compares a run against the
-//! recorded requests. Nothing here touches the GPU.
+//! across runs (its recurrent state in snapshots), the C entry point that compares a run against the recorded
+//! requests, and the capture mode (E5_MODE=capture) that saves the draft model's training rows. Nothing here
+//! touches the GPU.
 
 mod api;
+mod capture;
 mod conversation;
 mod entry;
 mod serve;
 
-pub use api::{generate, Engine, E5Api, E5Sampling, Generated, ImageRows};
+pub use api::{generate, CapturedRows, Engine, E5Api, E5Sampling, Generated, ImageRows};
+pub use capture::{fp8_e4m3, run_with};
 pub use conversation::{
     check_images, image_mark, resume_at, Conversation, Event, Finish, ImageBlock, Run, RunOptions, Sampling,
     Snapshot,
