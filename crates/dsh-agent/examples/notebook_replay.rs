@@ -3,11 +3,14 @@
 //! after a compaction it would have named. The logs are only read.
 //!
 //! Usage: cargo run --release -p dsh-agent --example notebook_replay -- \
-//!     [--root DIR] [-n 150] [--symbols]
+//!     [--root DIR] [-n 150] [--symbols] [--full-findings]
 //!
 //! The files on disk have changed since the sessions ran, so by default the
 //! map carries paths and ranges only. `--symbols` opens today's files: the
 //! sizes are then closer to the live ones, and files that are gone drop out.
+//!
+//! The old logs have no findings. `--full-findings` fills that part to its
+//! limit, the least room the map can get.
 //!
 //! Coverage: of the characters `read` returned in the 20 steps after a
 //! compaction on lines last read before it, the share whose file and line were
@@ -17,10 +20,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use dsh_agent::notebook::{Notebook, Rendered};
+use dsh_agent::notebook::{FINDINGS_EVENT, Notebook, Rendered};
 use dsh_agent::session_log::{FILE_NAME, resolve_root};
 use dsh_protocol::{EventData, Record, parse_line};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const WINDOW_STEPS: u64 = 20;
 const THREADS: usize = 4;
@@ -47,13 +50,14 @@ struct Delivered {
 fn main() {
     let mut root = None;
     let mut count = 150;
-    let mut symbols = false;
+    let (mut symbols, mut full_findings) = (false, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--root" => root = args.next().map(PathBuf::from),
             "-n" => count = args.next().and_then(|n| n.parse().ok()).expect("-n takes a number"),
             "--symbols" => symbols = true,
+            "--full-findings" => full_findings = true,
             other => panic!("unknown argument: {other}"),
         }
     }
@@ -79,7 +83,7 @@ fn main() {
                 scope.spawn(move || {
                     let mut totals = Totals::default();
                     for (_, log) in logs.iter().skip(index).step_by(THREADS) {
-                        replay(log, symbols, &mut totals);
+                        replay(log, symbols, full_findings, &mut totals);
                     }
                     totals
                 })
@@ -130,7 +134,7 @@ fn print_spread(name: &str, values: &mut [usize]) {
     println!("{name}: median {}, p90 {}, maximum {}", at(0.5), at(0.9), values[last]);
 }
 
-fn replay(log: &Path, symbols: bool, totals: &mut Totals) {
+fn replay(log: &Path, symbols: bool, full_findings: bool, totals: &mut Totals) {
     let content = std::fs::read_to_string(log).expect("the log is readable text");
     if !content.contains("\"type\":\"compaction/summary\"") {
         return;
@@ -158,6 +162,13 @@ fn replay(log: &Path, symbols: bool, totals: &mut Totals) {
             EventData::CompactionSummary(_) => {
                 compactions += 1;
                 last_summary = step;
+                if full_findings {
+                    let lines: Vec<Value> = (0..20)
+                        .map(|n| json!({"line": format!("{compactions}-{n} {}", "x".repeat(240))}))
+                        .collect();
+                    let findings = EventData::Unknown(json!({"findings": lines}));
+                    notebook.fold(FINDINGS_EVENT, &findings);
+                }
                 totals.summaries += 1;
             }
             // The live loop delivers right before the model call this answers.
@@ -175,7 +186,7 @@ fn replay(log: &Path, symbols: bool, totals: &mut Totals) {
             }
             EventData::ToolResult(result) => {
                 let Some(text) = result.message["content"][0]["text"].as_str() else {
-                    notebook.fold(&event.data);
+                    notebook.fold(&event.ty, &event.data);
                     continue;
                 };
                 let error = result.message.get("isError").and_then(Value::as_bool) == Some(true);
@@ -199,7 +210,7 @@ fn replay(log: &Path, symbols: bool, totals: &mut Totals) {
             }
             _ => {}
         }
-        notebook.fold(&event.data);
+        notebook.fold(&event.ty, &event.data);
     }
 }
 

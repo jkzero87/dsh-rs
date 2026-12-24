@@ -298,6 +298,11 @@ pub trait SessionLog {
         usage: &Value,
         user_block: &str,
     );
+    /// The notebook (2026-12-24): the lines of the summary's findings block,
+    /// each with the file it names and its hash
+    /// ([`crate::notebook::Notebook::findings_record`]). Default: records
+    /// nothing.
+    fn compaction_findings(&mut self, _compaction_id: &str, _findings: &Value) {}
     fn compaction_end(&mut self, turn: u64, compaction_id: &str);
     fn compaction_end_error(&mut self, turn: u64, compaction_id: &str, error: &str);
     /// Piece 9c: `compaction/prune` for one tool result the pre-call rewrite

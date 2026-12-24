@@ -7,6 +7,11 @@
 //! user message at the END of the conversation (kind [`NOTEBOOK_KIND`]).
 //! There is no tool to call and no read is refused.
 //!
+//! The message has two parts. The map is the engine's. The findings are the
+//! model's own lines, written in the summary call that already exists
+//! ([`FINDINGS_INSTRUCTION`]), taken out of the summary and kept word for
+//! word: no later compaction summarizes them again.
+//!
 //! The state is a fold of the session's own events ([`Notebook::fold`]): the
 //! live [`crate::session_log::SessionWriter`] feeds it every event it writes
 //! and [`crate::session_store::replay_log`] feeds it every event it reads, so
@@ -23,7 +28,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use dsh_protocol::EventData;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::session_store::block_text;
 
@@ -44,6 +49,17 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const FILE_SYMBOL_CHARS: usize = 1_000;
 /// A function longer than this lists its first-level `let` lines too.
 const LONG_FUNCTION_LINES: usize = 200;
+/// The part of the message the findings may take, so the map always has the
+/// rest. Over it the oldest findings are left out of the message.
+pub const FINDINGS_MAX_CHARS: usize = 5_000;
+/// The log event that carries the findings of one summary.
+pub const FINDINGS_EVENT: &str = "compaction/findings";
+/// What the summary instruction asks for when the notebook is on.
+pub const FINDINGS_INSTRUCTION: &str = "- End with a block between <findings> and </findings>, at most 15 lines, one note per line. The harness keeps these lines word for word for the rest of the session. Write what you would not want to find out again:\n  - `path` `symbol`: the fact, and why it matters.\n  - Decided: the decision, and its reason.\n  - Ruled out: what does not work or is not the cause, and the evidence.\n  - OPEN: a question that is not settled yet. Never write an open question as a conclusion.\n  Do not repeat in the checkpoint text what the block says, and leave out lines your notes already have.\n";
+const FINDINGS_OPEN: &str = "<findings>";
+const FINDINGS_CLOSE: &str = "</findings>";
+const FINDINGS_HEADING: &str = "Findings, in your own words:";
+const STALE_MARK: &str = " (file changed since this note)";
 /// The room kept for the line that counts what was left out.
 const NOTE_ROOM: usize = 80;
 /// The end of a range that runs to the end of the file (`cat FILE`).
@@ -71,6 +87,14 @@ struct FileNotes {
     order: u64,
 }
 
+/// One line the model wrote in a summary's findings block.
+#[derive(Debug, Clone)]
+struct Finding {
+    line: String,
+    /// The file the line names and its hash when the line was written.
+    file: Option<(PathBuf, String)>,
+}
+
 /// Why a delivery is due.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -90,6 +114,8 @@ pub struct Notebook {
     cwd: PathBuf,
     home: String,
     files: HashMap<PathBuf, FileNotes>,
+    /// In the order they were written, without duplicates.
+    findings: Vec<Finding>,
     /// The calls that wait for their result: name and arguments by call id.
     calls: HashMap<String, (String, String)>,
     /// Steps of the whole session, every turn included.
@@ -106,6 +132,7 @@ impl Notebook {
             cwd: cwd.to_path_buf(),
             home: std::env::var("HOME").unwrap_or_default(),
             files: HashMap::new(),
+            findings: Vec::new(),
             calls: HashMap::new(),
             step: 0,
             uses: 0,
@@ -116,8 +143,9 @@ impl Notebook {
 
     /// Folds one session event. Live and resumed sessions both come through
     /// here, with the same events in the same order.
-    pub fn fold(&mut self, data: &EventData) {
+    pub fn fold(&mut self, ty: &str, data: &EventData) {
         match data {
+            EventData::Unknown(data) if ty == FINDINGS_EVENT => self.add_findings(data),
             EventData::StepStart(_) => self.step += 1,
             EventData::ToolCall(call)
                 if matches!(call.name.as_str(), "read" | "edit" | "write" | "bash") =>
@@ -157,6 +185,92 @@ impl Notebook {
             }
             _ => {}
         }
+    }
+
+    /// The findings of one summary as the log records them: every line with
+    /// the file it names and that file's hash now, so a resumed session can
+    /// tell later whether the file changed.
+    pub fn findings_record(&self, lines: &[String]) -> Value {
+        let record = lines.iter().map(|line| {
+            let mut entry = json!({"line": line});
+            if let Some(path) = self.named_file(line)
+                && let Some(hash) = file_hash(&path)
+            {
+                entry["path"] = json!(path.to_string_lossy());
+                entry["hash"] = json!(hash);
+            }
+            entry
+        });
+        Value::Array(record.collect())
+    }
+
+    fn add_findings(&mut self, data: &Value) {
+        let entries = data.get("findings").and_then(Value::as_array);
+        for entry in entries.into_iter().flatten() {
+            let text = |key: &str| entry.get(key).and_then(Value::as_str);
+            let Some(line) = text("line") else { continue };
+            if self.findings.iter().any(|finding| finding.line == line) {
+                continue;
+            }
+            self.findings.push(Finding {
+                line: line.to_string(),
+                file: text("path")
+                    .zip(text("hash"))
+                    .map(|(path, hash)| (PathBuf::from(path), hash.to_string())),
+            });
+        }
+    }
+
+    /// The file one finding names: its first word in backticks, as a path
+    /// that exists or as the end of the path of exactly one file of the map.
+    fn named_file(&self, line: &str) -> Option<PathBuf> {
+        let name = line.split('`').nth(1)?.trim();
+        // `src/a.rs:120` names the file too.
+        let name = name.split(':').next().filter(|name| !name.is_empty())?;
+        let path = self.resolve(&self.cwd, name);
+        if path.is_file() {
+            return Some(path);
+        }
+        let mut matches = self.files.keys().filter(|path| path.ends_with(name));
+        match (matches.next(), matches.next()) {
+            (Some(path), None) => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    /// The findings part of the message, empty when there are none.
+    fn findings_text(&self, disk: bool) -> String {
+        let mut kept: Vec<String> = Vec::new();
+        let mut size = char_count(FINDINGS_HEADING) + NOTE_ROOM;
+        // One hash per file, however many lines name it.
+        let mut hashes: HashMap<&Path, Option<String>> = HashMap::new();
+        for finding in self.findings.iter().rev() {
+            let mut line = finding.line.clone();
+            if disk && let Some((path, hash)) = &finding.file {
+                let now = hashes.entry(path).or_insert_with(|| file_hash(path));
+                if now.as_ref() != Some(hash) {
+                    line.push_str(STALE_MARK);
+                }
+            }
+            size += char_count(&line) + 1;
+            if size > FINDINGS_MAX_CHARS {
+                break;
+            }
+            kept.push(line);
+        }
+        if self.findings.is_empty() {
+            return String::new();
+        }
+        let left_out = self.findings.len() - kept.len();
+        let mut text = FINDINGS_HEADING.to_string();
+        if left_out > 0 {
+            text.push_str(&format!("\n({left_out} older findings left out)"));
+        }
+        for line in kept.iter().rev() {
+            text.push('\n');
+            text.push_str(line);
+        }
+        text
     }
 
     /// Notes that the message went out.
@@ -330,11 +444,20 @@ impl Notebook {
                 .unwrap_or_default();
             lines.push((path.clone(), line, symbols));
         }
-        if lines.is_empty() {
+        let findings = self.findings_text(disk);
+        if lines.is_empty() && findings.is_empty() {
             return None;
         }
 
-        let mut text = format!("{NOTEBOOK_HEAD}\n\n{MAP_HEADING}");
+        let mut text = NOTEBOOK_HEAD.to_string();
+        if !findings.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&findings);
+        }
+        if !lines.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(MAP_HEADING);
+        }
         let mut room = NOTEBOOK_MAX_CHARS.saturating_sub(char_count(&text) + NOTE_ROOM);
         let mut kept = 0;
         for (_, line, _) in &lines {
@@ -421,6 +544,43 @@ fn ranges_text(ranges: &[(usize, usize)], last_lines: usize, disk: bool) -> Stri
     } else {
         format!(" lines {}", parts.join(", "))
     }
+}
+
+/// Splits a summary into the checkpoint text and the lines of its findings
+/// block. `None` when there is no whole block, or nothing around it: the
+/// summary is then used as it came.
+pub fn split_findings(summary: &str) -> Option<(String, Vec<String>)> {
+    let close = summary.rfind(FINDINGS_CLOSE)?;
+    let open = summary[..close].rfind(FINDINGS_OPEN)?;
+    let before = summary[..open].trim_end();
+    let after = summary[close + FINDINGS_CLOSE.len()..].trim();
+    let rest = match (before.is_empty(), after.is_empty()) {
+        (true, true) => return None,
+        (false, true) => before.to_string(),
+        (true, false) => after.to_string(),
+        (false, false) => format!("{before}\n\n{after}"),
+    };
+    let lines = summary[open + FINDINGS_OPEN.len()..close]
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    Some((rest, lines))
+}
+
+/// The hash of a file's bytes, `None` when it cannot be read or is too large.
+/// FNV-1a: it lives in the log, so it must not change between builds, and it
+/// only has to notice an edit.
+fn file_hash(path: &Path) -> Option<String> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let hash = fs::read(path).ok()?.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    Some(format!("{hash:016x}"))
 }
 
 fn char_count(text: &str) -> usize {
@@ -925,6 +1085,18 @@ mod tests {
             "cat a.rs &",
         ] {
             assert_eq!(reads(unsure), vec![], "{unsure}");
+        }
+    }
+
+    #[test]
+    fn the_findings_block_leaves_the_summary() {
+        let split = |summary: &str| split_findings(summary);
+        let (rest, lines) =
+            split("# Done\n\n<findings>\n- `a.rs` `f`: x\n\n  OPEN: why?  \n</findings>\n").unwrap();
+        assert_eq!(rest, "# Done");
+        assert_eq!(lines, ["- `a.rs` `f`: x", "  OPEN: why?"]);
+        for as_it_came in ["# Done", "# Done <findings> cut", "</findings> x <findings>", "<findings>\nx\n</findings>"] {
+            assert!(split(as_it_came).is_none(), "{as_it_came}");
         }
     }
 

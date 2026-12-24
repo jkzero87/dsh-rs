@@ -124,6 +124,8 @@ fn read_step(id: &str, file: &str, input_tokens: i64) -> Turn {
     reply(vec![block], input_tokens)
 }
 
+const SUMMARY: &str = "the summary\n\n<findings>\n- `a.rs` `a7`: empty, so nothing calls it\n- OPEN: is b.rs used?\n</findings>";
+
 struct Run {
     live: Conversation,
     requests: Vec<String>,
@@ -158,7 +160,7 @@ fn run_session(cwd: &Path, input_tokens: i64, on: bool) -> Run {
         ]),
         requests: Vec::new(),
     };
-    let mut summarizer = ScriptSummarizer::new(&["the summary"]);
+    let mut summarizer = ScriptSummarizer::new(&[SUMMARY]);
     let mut compactor = Compactor::new(opening.len(), 2_000).with_notebook(notebook.clone());
     let mut ledger = UserLedger::new();
     run_logged_compacting(
@@ -372,16 +374,49 @@ fn without_a_compaction_or_with_the_switch_off_no_byte_changes() {
     assert!(!instruction.contains("<findings>"));
     let after = user_messages(&off.requests[3]);
     assert_eq!(after.len(), 3, "the opening and the checkpoint: {after:?}");
-    // With it on, the same request plus one message at the end.
+    assert!(after[2].contains(SUMMARY), "the summary stays as it came");
+    // With it on, the findings leave the checkpoint (trap 5) and one message
+    // goes to the end.
     let on = run_session(&cwd, 3_000, true);
-    let end = off.requests[3].find("],\"stream\"").expect("the messages end");
-    assert_eq!(on.requests[3][..end], off.requests[3][..end], "the prefix stays");
+    assert!(on.summary_requests[0].contains("<findings>"));
     let messages = user_messages(&on.requests[3]);
     assert_eq!(messages.len(), 4);
+    assert!(messages[2].contains("<compacted-summary>the summary</compacted-summary>"));
+    assert_eq!(on.requests[3].matches("nothing calls it").count(), 1);
     assert!(messages[3].starts_with(NOTEBOOK_HEAD), "{}", messages[3]);
     for file in ["a.rs", "b.rs", "c.rs"] {
         assert!(messages[3].contains(&format!("- {file} lines 1-60\n")), "{}", messages[3]);
     }
+}
+
+#[test]
+fn findings_stay_word_for_word_and_say_when_their_file_changed() {
+    let cwd = folder("findings");
+    std::fs::create_dir(cwd.join("src")).unwrap();
+    std::fs::write(cwd.join("src/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(cwd.join("b.rs"), "fn b() {}\n").unwrap();
+    let notebook = Rc::new(RefCell::new(Notebook::new(&cwd)));
+    let mut log = writer(&cwd, Some(Rc::clone(&notebook)));
+    log_call(&mut log, "bash", json!({"command": "cat src/a.rs"}), "fn a() {}");
+    let mut note = |lines: &[String]| {
+        let record = notebook.borrow().findings_record(lines);
+        log.compaction_findings("id", &record);
+    };
+    // The first is named by the end of its path only.
+    let lines = ["- `a.rs:1` `a`: one", "- `b.rs` `b`: two", "- OPEN: three"].map(String::from);
+    note(&lines);
+    note(&lines[1..]);
+    std::fs::write(cwd.join("src/a.rs"), "fn a() { b() }\n").unwrap();
+    let text = notebook.borrow().render(true).expect("there is a message").text;
+    let expected = "- `a.rs:1` `a`: one (file changed since this note)\n- `b.rs` `b`: two\n- OPEN: three\n\n";
+    assert!(text.contains(&format!("in your own words:\n{expected}")), "{text}");
+    // Many findings: the newest stay, the rest is counted, the map keeps room.
+    let many: Vec<String> = (0..60).map(|n| format!("- {n} {}", "y".repeat(200))).collect();
+    note(&many);
+    let text = notebook.borrow().render(true).expect("there is a message").text;
+    assert!(text.chars().count() <= NOTEBOOK_MAX_CHARS);
+    assert!(text.contains("older findings left out)") && text.contains("- 59 yyy"));
+    assert!(!text.contains("- 0 yyy") && text.contains("- src/a.rs lines 1-1"));
 }
 
 #[test]
@@ -394,6 +429,7 @@ fn a_resumed_session_rebuilds_the_same_request_and_the_same_notebook() {
         resumed.push(message);
     }
     assert!(run.live.request().contains(NOTEBOOK_HEAD));
+    assert!(run.live.request().contains("- OPEN: is b.rs used?"));
     assert_eq!(resumed.request(), run.live.request());
 
     // Trap 3: the notebook is neither typed by the user nor an opening.

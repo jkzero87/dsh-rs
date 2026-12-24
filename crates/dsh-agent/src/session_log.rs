@@ -63,7 +63,7 @@ use serde_json::{Value, json};
 
 use crate::agent_loop::{ApprovalRecord, DecidedBy, RetryRecord, SessionLog, TurnEnd};
 use crate::ToolCall;
-use crate::notebook::Notebook;
+use crate::notebook::{FINDINGS_EVENT, Notebook};
 use dsh_llm::{Block, Turn};
 
 /// The dsh format generation this writer produces.
@@ -385,7 +385,7 @@ impl SessionWriter {
     /// now in milliseconds.
     fn event(&mut self, ty: &str, data: EventData, data_keys: Vec<String>) {
         if let Some(notebook) = &self.notebook {
-            notebook.borrow_mut().fold(&data);
+            notebook.borrow_mut().fold(ty, &data);
         }
         let seq = self.seq;
         self.seq += 1;
@@ -778,6 +778,17 @@ impl SessionLog for SessionWriter {
             "compaction/summary",
             EventData::CompactionSummary(data),
             keys,
+        );
+    }
+
+    fn compaction_findings(&mut self, compaction_id: &str, findings: &Value) {
+        // A dsh-rs-only event, before the `compaction/summary` it belongs to:
+        // the summary's text goes without the block, so a resumed session
+        // rebuilds the same checkpoint and the same notebook.
+        self.event(
+            FINDINGS_EVENT,
+            EventData::Unknown(json!({"compactionId": compaction_id, "findings": findings})),
+            vec!["compactionId".into(), "findings".into()],
         );
     }
 

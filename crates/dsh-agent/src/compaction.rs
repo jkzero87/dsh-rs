@@ -79,7 +79,7 @@ use serde_json::Value;
 
 use crate::agent_loop::SessionLog;
 use crate::conversation::{Conversation, MessageKind};
-use crate::notebook::{NOTEBOOK_HEAD, Notebook};
+use crate::notebook::{FINDINGS_INSTRUCTION, NOTEBOOK_HEAD, Notebook, split_findings};
 use crate::session_log::uuid_v4;
 use crate::{Message, json_string};
 
@@ -1085,35 +1085,35 @@ impl Compactor {
         //   conversation. The instruction carries the tail line
         //   ([`whole_tail_line`]) telling the model the last messages stay in
         //   the conversation, so it summarizes what comes before them.
+        // With the notebook on, the findings section follows dsh's text in
+        // both shapes; without it the instruction keeps its bytes.
+        let findings_section = match self.notebook {
+            Some(_) => FINDINGS_INSTRUCTION,
+            None => "",
+        };
+        let preserve = match instruction.map(str::trim) {
+            Some(text) if !text.is_empty() => {
+                format!("The user asked to preserve in particular: {text}")
+            }
+            _ => String::new(),
+        };
         let request = if whole {
             let n = conversation
                 .message_spans()
                 .len()
                 .saturating_sub(range.last + 1);
-            let owned_text = match instruction.map(str::trim) {
-                Some(text) if !text.is_empty() => format!(
-                    "{COMPACTION_INSTRUCTION}{}The user asked to preserve in particular: {text}",
-                    whole_tail_line(n)
-                ),
-                _ => format!("{COMPACTION_INSTRUCTION}{}", whole_tail_line(n)),
-            };
+            let owned_text = format!(
+                "{COMPACTION_INSTRUCTION}{findings_section}{}{preserve}",
+                whole_tail_line(n)
+            );
             let messages_end = conversation.messages_end();
             conversation.summary_request(messages_end, SUMMARY_MAX_TOKENS, &owned_text)
         } else {
-            let owned_instruction;
-            let instruction_text = match instruction.map(str::trim) {
-                Some(text) if !text.is_empty() => {
-                    owned_instruction = format!(
-                        "{COMPACTION_INSTRUCTION}The user asked to preserve in particular: {text}"
-                    );
-                    &owned_instruction
-                }
-                _ => COMPACTION_INSTRUCTION,
-            };
+            let owned_text = format!("{COMPACTION_INSTRUCTION}{findings_section}{preserve}");
             conversation.summary_request(
                 range.end_offset,
                 SUMMARY_MAX_TOKENS,
-                instruction_text,
+                &owned_text,
             )
         };
 
@@ -1162,6 +1162,16 @@ impl Compactor {
                 rejection = "summarization produced no text summary content".to_string();
                 continue;
             }
+            // The findings leave the summary: the notebook delivers them, and
+            // no text goes to the model twice. A missing or broken block
+            // leaves the summary as it came.
+            let mut findings = Vec::new();
+            if self.notebook.is_some()
+                && let Some((rest, lines)) = split_findings(&summary)
+            {
+                summary = rest;
+                findings = lines;
+            }
             // dsh's framing: preamble, open tag, the summary, close tag —
             // one user message, spliced in place. Piece 9b: the verbatim
             // user-messages block follows the close tag, written by
@@ -1185,6 +1195,12 @@ impl Compactor {
                 range.end_offset,
                 &Message::User(checkpoint_text),
             );
+            if let Some(notebook) = &self.notebook
+                && !findings.is_empty()
+            {
+                let record = notebook.borrow().findings_record(&findings);
+                log.compaction_findings(&compaction_id, &record);
+            }
             log.compaction_summary(
                 &compaction_id,
                 &summary,

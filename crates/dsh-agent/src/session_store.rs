@@ -1015,7 +1015,7 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
             }
             Record::Event(event) => {
                 last_seq = last_seq.max(event.seq);
-                notebook.fold(&event.data);
+                notebook.fold(&event.ty, &event.data);
                 match &event.data {
                     EventData::TurnStart(data) => {
                         last_turn = data.turn;
