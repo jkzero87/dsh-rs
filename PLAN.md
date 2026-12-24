@@ -123,7 +123,12 @@ Base: Basalt at 4 bits with an agent-tuned draft model (RESULTS.md, 2026-12-23).
   - [x] E5d conversation memory in Rust: state snapshots
   - [x] E5f draft windows; the own lookup drafts are dropped, because Basalt had them on in the daily speed check (2026-12-23) and the speed was the same
   - [x] E5g sampling, then the tool grammar
-  - [ ] E5h daily use: Rustia on engine-server + basalt-e5 (tools/manifiestate_rust); no images yet
+  - [x] E5h daily use: Rustia on engine-server + basalt-e5 (tools/manifiestate_rust); no images yet
+- [x] E6 images
+  - [x] E6a the image calls of the bridge
+  - [x] E6b a conversation reads images
+  - [x] E6c the serve loop receives images
+  - [x] E6d Rustia's images reach the engine
 
 ## Risks to watch
 

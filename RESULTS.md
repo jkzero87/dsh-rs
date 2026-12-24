@@ -4194,3 +4194,10 @@ DAILY DONE
 ```
 
 Before round_begin a real session ran at 119 tok/s (46 replies, scratch/e5/daily1.log).
+
+## E6: images (2026-12-23)
+
+A real screenshot pasted in Rustia was read with no error. Image reads:
+112 rows in 308.6 ms, 70 rows in 301.0 ms, 120 rows in 295.8 ms. On the next
+message the first image was cached and 7394 tokens were reused, 250 read.
+Speeds: 212.9 and 231.7 tok/s.

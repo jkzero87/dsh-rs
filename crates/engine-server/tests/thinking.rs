@@ -3,7 +3,7 @@
 //! make the model end inside <think>. Not ignored: the engine is a fixed
 //! script, not a recording.
 //!
-//! The four tests of the task:
+//! The tests of the task:
 //! - a reply that ends in the thinking and then answers with a tool call:
 //!   the driver sends MORE with the closing text, the second pass answers
 //!   with the tool call, and the stream ends with tool_calls;
@@ -12,7 +12,14 @@
 //!   pass's BDONE;
 //! - a normal reply sends no MORE;
 //! - a client that leaves between the passes: the run closes as in the
-//!   first pass (the drain ends on the pass's BDONE) and no reply completes.
+//!   first pass (the drain ends on the pass's BDONE) and no reply completes;
+//! - the thinking budget clipping the run inside the reasoning: the driver
+//!   wraps up with the wrap text (a sentence and the closing tag) and the
+//!   second pass answers with a tool call;
+//! - the budget clipping the run in the answer: the reply just goes on — the
+//!   MORE carries the empty text and nothing is added to it;
+//! - a request whose own max_new is at or under the budget: the BGEN's max
+//!   is the request's own, the run ends with length and no MORE comes.
 
 use engine_server::{CancelToken, Driver};
 use serde_json::json;
@@ -20,6 +27,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+/// The wrap text the driver sends when the budget clips a reply inside the
+/// reasoning (engine-server's THINKING_WRAP_TEXT): the tests fix it here.
+const WRAP_TEXT: &str =
+    "\n\nI have thought about this long enough; time to give my answer.</think>";
 
 fn workspace(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
@@ -100,6 +112,22 @@ fn stdin_kinds(path: &Path) -> Vec<String> {
         std::thread::sleep(Duration::from_millis(2));
     }
     panic!("the engine never logged the PFREE that closes the request");
+}
+
+/// The MORE commands' announced body lengths, in order: a line "MORE <h> <n>"
+/// announces n body bytes. A body with newlines inside spans log lines, but
+/// none of them starts with "MORE ", so the scan stays sound.
+fn more_lens(path: &Path) -> Vec<usize> {
+    let data = fs::read(path).unwrap_or_default();
+    let mut lens = Vec::new();
+    for line in data.split(|b| *b == b'\n') {
+        if line.starts_with(b"MORE ") {
+            if let Some(word) = line.split(|b| *b == b' ').nth(2) {
+                lens.push(String::from_utf8_lossy(word).parse().unwrap_or(usize::MAX));
+            }
+        }
+    }
+    lens
 }
 
 /// The request of the thinking scenarios: a user message, a stream, a budget
@@ -263,4 +291,130 @@ fn a_client_that_leaves_between_the_passes() {
         vec!["PROMPT", "PMATCH", "BGEN", "MORE", "BGEN", "BSTOP", "PFREE"],
         "the MORE went out, then the client's BSTOP closed the run"
     );
+}
+
+/// The thinking budget clipped the run inside the reasoning: the reply is
+/// inside the thinking with nothing held back, so the driver wraps up — MORE
+/// with the wrap text, a sentence and the closing tag — and the second pass
+/// answers with the tool call; the stream ends with tool_calls. One MORE, two
+/// passes.
+#[test]
+fn a_budget_reached_inside_the_thinking_wraps_up_then_tool_calls() {
+    let stdin_log = workspace("scratch/e5/thinking-stdin-budget-tool-call.log");
+    let mut driver = spawn_engine("budget_tool_call", &stdin_log);
+    let req = request(json!({
+        "reasoning_budget": 10,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        }]
+    }));
+    let token = Arc::new(CancelToken::new());
+    let mut out: Vec<u8> = Vec::new();
+    let ran = driver
+        .chat_stream_token(&req, token, &mut |piece: &[u8]| {
+            out.extend_from_slice(piece);
+            true
+        })
+        .expect("the reply completes");
+    assert!(ran, "the reply completed");
+    let text = String::from_utf8_lossy(&out).into_owned();
+    assert!(
+        text.contains("\"finish_reason\": \"tool_calls\""),
+        "the reply ends with tool_calls: {text}"
+    );
+    assert!(text.contains("data: [DONE]"), "the stream ends: {text}");
+    let kinds = stdin_kinds(&stdin_log);
+    assert_eq!(
+        kinds,
+        vec!["PROMPT", "PMATCH", "BGEN", "MORE", "BGEN", "BSTOP", "PFREE"],
+        "one MORE between the two passes, then the run closes"
+    );
+    // The MORE carried the wrap text, byte for byte.
+    assert_eq!(
+        more_lens(&stdin_log),
+        vec![WRAP_TEXT.len()],
+        "the MORE announced the wrap text"
+    );
+    let data = fs::read(&stdin_log).unwrap_or_default();
+    assert!(
+        String::from_utf8_lossy(&data).contains(WRAP_TEXT),
+        "the MORE body is the wrap text: {data:?}"
+    );
+}
+
+/// The thinking budget clipped the run in the answer: the reply is not inside
+/// the reasoning, so the MORE carries the empty text — the reply just goes on,
+/// nothing is added to it — and the second pass finishes the answer.
+#[test]
+fn a_budget_reached_in_the_answer_goes_on_with_nothing_added() {
+    let stdin_log = workspace("scratch/e5/thinking-stdin-budget-answer.log");
+    let mut driver = spawn_engine("budget_answer", &stdin_log);
+    let req = request(json!({"reasoning_budget": 16}));
+    let token = Arc::new(CancelToken::new());
+    let mut out: Vec<u8> = Vec::new();
+    let ran = driver
+        .chat_stream_token(&req, token, &mut |piece: &[u8]| {
+            out.extend_from_slice(piece);
+            true
+        })
+        .expect("the reply completes");
+    assert!(ran, "the reply completed");
+    let text = String::from_utf8_lossy(&out).into_owned();
+    assert!(
+        text.contains("\"finish_reason\": \"stop\""),
+        "the reply ends with stop: {text}"
+    );
+    assert!(text.contains("data: [DONE]"), "the stream ends: {text}");
+    let kinds = stdin_kinds(&stdin_log);
+    assert_eq!(
+        kinds,
+        vec!["PROMPT", "PMATCH", "BGEN", "MORE", "BGEN", "BSTOP", "PFREE"],
+        "one MORE between the two passes, then the run closes"
+    );
+    assert_eq!(
+        more_lens(&stdin_log),
+        vec![0],
+        "the MORE carried the empty text"
+    );
+    let data = fs::read(&stdin_log).unwrap_or_default();
+    assert!(
+        !String::from_utf8_lossy(&data).contains(WRAP_TEXT),
+        "no wrap text on a reply that is not inside the reasoning"
+    );
+}
+
+/// A request whose own max_new is at or under the budget: the BGEN's max is
+/// the request's own, so a length run is not the budget's clipping — the
+/// reply ends with length and no MORE comes.
+#[test]
+fn a_request_at_or_under_the_budget_ends_with_length() {
+    let stdin_log = workspace("scratch/e5/thinking-stdin-budget-own-max.log");
+    let mut driver = spawn_engine("budget_own_max", &stdin_log);
+    let req = request(json!({"max_tokens": 10, "reasoning_budget": 100}));
+    let token = Arc::new(CancelToken::new());
+    let mut out: Vec<u8> = Vec::new();
+    let ran = driver
+        .chat_stream_token(&req, token, &mut |piece: &[u8]| {
+            out.extend_from_slice(piece);
+            true
+        })
+        .expect("the reply completes");
+    assert!(ran, "the reply completed");
+    let text = String::from_utf8_lossy(&out).into_owned();
+    assert!(
+        text.contains("\"finish_reason\": \"length\""),
+        "the reply ends with length: {text}"
+    );
+    assert!(text.contains("data: [DONE]"), "the stream ends: {text}");
+    let kinds = stdin_kinds(&stdin_log);
+    assert_eq!(
+        kinds,
+        vec!["PROMPT", "PMATCH", "BGEN", "BSTOP", "PFREE"],
+        "no MORE: the BGEN's max was the request's own"
+    );
+    assert!(more_lens(&stdin_log).is_empty(), "no MORE came");
 }

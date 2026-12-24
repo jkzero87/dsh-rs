@@ -99,7 +99,7 @@ const TITLE_STATUS_INTERVAL: Duration = Duration::from_secs(5);
 
 const PROVIDER: &str = "basalt-local";
 const MODEL: &str = "qwen4-35b-a3b-nvfp4";
-const MAX_TOKENS: u64 = 16384;
+const MAX_TOKENS: u64 = 32768;
 
 /// Piece 10 step 7: the context window the status bar footer measures use
 /// against. Tokens show in thousands (`42310 -> 42K`); the use turns

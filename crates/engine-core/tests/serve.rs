@@ -1206,18 +1206,21 @@ fn more_answers_err_when_the_last_run_was_for_another_handle() {
         .expect("serve ends well");
 }
 
-/// MORE on a handle whose last run ended with length: the run did not end with stop, so the ERR line says
-/// so and the held prompt stays.
+/// MORE after a run that ended with length: every token is kept (there is no end token to drop), the added
+/// text goes in after them, and an empty text (len 0) is allowed.
 #[test]
-fn more_answers_err_when_the_last_run_ended_with_length() {
+fn more_after_length_keeps_every_token() {
     let body = "hello world";
     let n = encode_body(body).len();
+    let think = encode_body("</think>");
+    assert_eq!(think.len(), 1, "</think> is one token in this vocabulary");
 
-    // The fake emits two tokens and the run's cap is two: the run ends with length, not stop.
+    // The run makes two tokens and ends with length: both are kept.
     let mut fake = fake_with(vec![100, 101]);
     let (cmd_tx, mut lines, serve_handle) = spawn_serve(&mut fake);
     check_start(&mut lines, "4096");
 
+    // The first run: two tokens, no end token (length).
     cmd_tx.send(prompt_cmd(body)).expect("the command goes through");
     check_line(&lines.next(), &["PROMPT", "1", &n.to_string()]);
     cmd_tx.send(b"BGEN 0 2 temperature=0.0 #1\n".to_vec()).expect("the command goes through");
@@ -1231,11 +1234,38 @@ fn more_answers_err_when_the_last_run_ended_with_length() {
     check_line(&lines.next(), &["BT", "0", "101"]);
     check_line(&lines.next(), &["BDONE", "0", "2", "length", "<ms>", "0", "0", "2", "0", "0", "0", "0"]);
 
+    // MORE with the closing text: the new prompt length carries the old one, both run tokens (kept: the
+    // run ended with length, there is no end token to drop) and the closing token.
+    cmd_tx.send(more_cmd(1, "</think>")).expect("the command goes through");
+    let new_n = n + 2 + think.len();
+    check_line(
+        &lines.next(),
+        &["MORE", "1", &new_n.to_string(), &think[0].to_string()],
+    );
+
+    // The run for the handle has already been extended: a second MORE on it answers the ERR line.
     cmd_tx.send(more_cmd(1, "</think>")).expect("the command goes through");
     check_line(
         &lines.next(),
-        &["ERR", "MORE", "1:", "the", "last", "run", "ended", "with", "length"],
+        &["ERR", "MORE", "1:", "the", "run", "for", "that", "handle", "has", "already", "been", "extended"],
     );
+
+    // The second BGEN: live holds the old prompt and the first run token (the last one was never fed), so
+    // the run resumes at n + 1 and reads the second run token and the closing one.
+    cmd_tx.send(b"BGEN 0 1 temperature=0.0 #1\n".to_vec()).expect("the command goes through");
+    check_line(&lines.next(), &["RESUME", &(n + 1).to_string(), &new_n.to_string(), "1"]);
+    check_line(
+        &lines.next(),
+        &["DONE", "0", &new_n.to_string(), "<ms>", "0.0", "length", "0", "0", "0", "0", "0", "0", "0", "0.0", "2", "0", "0", "<ms>"],
+    );
+    check_line(&lines.next(), &["BADM", "0", "2"]);
+    check_line(&lines.next(), &["BT", "0", "100"]);
+    check_line(&lines.next(), &["BDONE", "0", "1", "length", "<ms>", "0", "0", "1", "0", "0", "0", "0"]);
+
+    // An empty text is allowed: the reply carries the new prompt length (the old one plus the run's one
+    // kept token) and no ids.
+    cmd_tx.send(more_cmd(1, "")).expect("the command goes through");
+    check_line(&lines.next(), &["MORE", "1", &(new_n + 1).to_string()]);
 
     cmd_tx.send(b"PFREE 1\n".to_vec()).expect("the command goes through");
     cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");

@@ -14,6 +14,16 @@ scripts instead of recordings. --scenario picks the script:
   normal           one pass: content text + the stop token; no MORE comes.
   leaves           pass 1 ends inside the thinking; pass 2 is an ordinary
                    answer (the client-leave test leaves between the passes).
+  budget_tool_call pass 1: reasoning text clipped at the BGEN's max_new (the
+                   thinking budget) — the run ends with length inside the
+                   reasoning; pass 2: a tool call + the stop.
+  budget_answer    pass 1: reasoning, the closing tag, then the answer's
+                   start, clipped at the max_new — the run ends with length in
+                   the answer; pass 2: the answer goes on + the stop.
+  budget_own_max   pass 1: text clipped at the max_new (the request's own
+                   max_new is at or under the budget, so the BGEN's max is
+                   the request's own); the run ends with length and no MORE
+                   comes.
 
 The commands:
 
@@ -28,10 +38,12 @@ The commands:
                                  after a MORE).
   MORE <handle> <len> + body   -> "MORE <handle> <n> <ids...>": the new
                                  prompt length (the old one, the run's tokens
-                                 without its end token, and the body's ids)
-                                 and the body's ids — the whole body is one
-                                 vocab token when the vocabulary has it, the
-                                 way serve encodes a MORE body.
+                                 — without its end token when the run ended
+                                 with stop, every token when it ended with
+                                 length — and the body's ids) and the body's
+                                 ids: the whole body is one vocab token when
+                                 the vocabulary has it, the way serve encodes
+                                 a MORE body.
   STOP                          -> "BADM 0 0" with no BDONE (the E5
                                  recording's cancel during prefill).
   BSTOP 0                        -> nothing here: the runs are synchronous,
@@ -106,6 +118,7 @@ class Engine:
         self.ntok = 0           # the prompt length the PROMPT reply carries
         self.pass_no = 0        # BGENs seen for the live handle
         self.run_ids = []       # the ids the live run emits
+        self.last_finish = "stop"  # how the live run's last BDONE ended
         self.tokens_printed = 0
 
     # -- encoding ----------------------------------------------------------
@@ -122,30 +135,72 @@ class Engine:
         return ids
 
     def encode_special(self, text):
-        """A MORE body: the whole text is one vocab token when the vocabulary
-        has it (a special segment, as serve encodes it); byte by byte else."""
+        """A MORE body: the way serve encodes it as a special segment — the
+        whole text is one vocab token when the vocabulary has it; else the
+        special literals pass through as their tokens (the wrap text's closing
+        </think> is one, the way Basalt's parse_special keeps it) and every
+        other byte stands for itself."""
         if text in self.vocab:
             return [self.vocab[text]]
-        return self.encode_chars(text)
+        specials = sorted(
+            (STOP_TEXT, THINK_CLOSE_TEXT, CALL_OPEN_TEXT, CALL_CLOSE_TEXT),
+            key=len,
+            reverse=True,
+        )
+        ids = []
+        i = 0
+        while i < len(text):
+            for sp in specials:
+                if text.startswith(sp, i):
+                    ids.append(self.vocab[sp])
+                    i += len(sp)
+                    break
+            else:
+                ids.extend(self.encode_chars(text[i: i + 1]))
+                i += 1
+        return ids
 
     # -- the scripts -------------------------------------------------------
-    def pass_ids(self, pass_no):
+    def tool_call_ids(self):
+        """The tool-call script: the call open, the function, the close, the
+        stop — the tool_call scenario's pass 2 and budget_tool_call's."""
+        nl = self.vocab[chr(BYTE_TO_CP[ord(NL_TEXT)])]
+        return (
+            [self.vocab[CALL_OPEN_TEXT]]
+            + self.encode_chars("<function=get_weather><parameter=city>")
+            + [nl]
+            + self.encode_chars("SF")
+            + [nl]
+            + self.encode_chars("</parameter></function]")
+            + [self.vocab[CALL_CLOSE_TEXT]]
+            + [self.vocab[STOP_TEXT]]
+        )
+
+    def pass_ids(self, pass_no, max_new):
         if self.scenario == "normal":
             return self.encode_chars("the answer is 42") + [self.vocab[STOP_TEXT]]
+        # The budget scenarios' first pass: the run is clipped at the BGEN's
+        # max_new (the thinking budget, or the request's own max_new when it is
+        # at or under the budget), so no stop token comes and the run ends with
+        # length.
+        if self.scenario == "budget_tool_call" and pass_no == 1:
+            return self.encode_chars("let me think about this for a while")[:max_new]
+        if self.scenario == "budget_answer" and pass_no == 1:
+            return (
+                self.encode_chars("let me think")
+                + [self.vocab[THINK_CLOSE_TEXT]]
+                + self.encode_chars("the answer is")
+            )[:max_new]
+        if self.scenario == "budget_own_max" and pass_no == 1:
+            return self.encode_chars("let me think about this")[:max_new]
         if pass_no == 1:
             return self.encode_chars("let me think") + [self.vocab[STOP_TEXT]]
         if self.scenario == "tool_call":
-            nl = self.vocab[chr(BYTE_TO_CP[ord(NL_TEXT)])]
-            return (
-                [self.vocab[CALL_OPEN_TEXT]]
-                + self.encode_chars("<function=get_weather><parameter=city>")
-                + [nl]
-                + self.encode_chars("SF")
-                + [nl]
-                + self.encode_chars("</parameter></function]")
-                + [self.vocab[CALL_CLOSE_TEXT]]
-                + [self.vocab[STOP_TEXT]]
-            )
+            return self.tool_call_ids()
+        if self.scenario == "budget_tool_call":
+            return self.tool_call_ids()
+        if self.scenario == "budget_answer":
+            return self.encode_chars(" answer is 42") + [self.vocab[STOP_TEXT]]
         if self.scenario == "thinking_twice":
             return self.encode_chars("still thinking") + [self.vocab[STOP_TEXT]]
         if self.scenario == "leaves":
@@ -186,8 +241,15 @@ class Engine:
             log("BGEN for handle %d, live is %s" % (handle, self.handle))
             return
         self.pass_no += 1
-        self.run_ids = self.pass_ids(self.pass_no)
+        self.run_ids = self.pass_ids(self.pass_no, max_new)
         self.tokens_printed = 0
+        # The run ends with stop when its last token is the stop token; a run
+        # the cap clipped (a budget scenario's first pass) ends with length.
+        self.last_finish = (
+            "stop"
+            if self.run_ids and self.run_ids[-1] == self.vocab[STOP_TEXT]
+            else "length"
+        )
         # The prompt-phase lines, then BADM, then the run, then the BDONE: the
         # real order (oracle-2: RESUME, DONE, BADM 0 2, BT ..., BDONE). The
         # run is synchronous: a cancel can never land inside it.
@@ -198,8 +260,8 @@ class Engine:
         for id_ in self.run_ids:
             print("BT 0 %d" % id_, flush=True)
             self.tokens_printed += 1
-        print("BDONE 0 %d stop 2.0 0 0 %d 0 0 0 0"
-              % (len(self.run_ids), len(self.run_ids)), flush=True)
+        print("BDONE 0 %d %s 2.0 0 0 %d 0 0 0 0"
+              % (len(self.run_ids), self.last_finish, len(self.run_ids)), flush=True)
 
     def on_more(self, line, body):
         words = line.split(" ")
@@ -210,9 +272,13 @@ class Engine:
             return
         text = body.decode("utf-8")
         ids = self.encode_special(text)
-        # The new prompt length: the old one, the run's tokens without its end
-        # token, and the added text's ids — as serve computes it.
-        kept = len(self.run_ids) - 1
+        # The new prompt length: the old one, the run's tokens and the added
+        # text's ids — as serve computes it: a run that ended with stop loses
+        # its end token, a run that ended with length keeps every token (there
+        # is no end token to drop).
+        kept = (
+            len(self.run_ids) - 1 if self.last_finish == "stop" else len(self.run_ids)
+        )
         n = self.ntok + kept + len(ids)
         id_words = " ".join(str(i) for i in ids)
         print("MORE %d %d %s" % (handle, n, id_words), flush=True)
@@ -288,7 +354,8 @@ class Engine:
 def main():
     ap = argparse.ArgumentParser(description="E5 thinking engine")
     ap.add_argument("--scenario", required=True,
-                    choices=["tool_call", "thinking_twice", "normal", "leaves"])
+                    choices=["tool_call", "thinking_twice", "normal", "leaves",
+                             "budget_tool_call", "budget_answer", "budget_own_max"])
     ap.add_argument("--stdin-log", default=None,
                     help="file receiving every stdin command in the recorded format")
     ap.add_argument("--vocab", default="scratch/e2/tok",

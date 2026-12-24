@@ -47,7 +47,7 @@ fn tmp_target(name: &str) -> PathBuf {
 fn head() -> RequestHead {
     RequestHead {
         model: "qwen4-35b-a3b-nvfp4".to_string(),
-        max_completion_tokens: 16384,
+        max_completion_tokens: 32768,
         reasoning_effort: "low".to_string(),
     }
 }
@@ -374,7 +374,7 @@ fn run_logged_records_the_rejected_escalation() {
         cwd: Path::new("/home/jkzero/dsh-rs"),
         model: "qwen4-35b-a3b-nvfp4",
         reasoning_effort: "low",
-        max_completion_tokens: 16384,
+        max_completion_tokens: 32768,
         session_id: None,
     });
     let outcome = run_logged(

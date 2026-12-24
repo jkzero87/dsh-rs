@@ -8201,7 +8201,7 @@ fn an_old_log_compacted_from_one_resumes_without_error() {
             cwd: &dir,
             model: "qwen4-35b-a3b-nvfp4",
             reasoning_effort: "low",
-            max_completion_tokens: 16384,
+            max_completion_tokens: 32768,
             session_id: Some(old_id),
         });
         writer.turn_start(1);

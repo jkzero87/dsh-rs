@@ -162,7 +162,7 @@ fn writer_options<'a>(root: &'a Path) -> WriterOptions<'a> {
         cwd: Path::new("/home/jkzero/dsh-rs"),
         model: "qwen4-35b-a3b-nvfp4",
         reasoning_effort: "low",
-        max_completion_tokens: 16384,
+        max_completion_tokens: 32768,
         session_id: None,
     }
 }
@@ -337,7 +337,7 @@ fn the_replay_run_writes_a_dsh_shaped_log() {
             let config = &data["header"]["config"];
             assert_eq!(config["model"], "qwen4-35b-a3b-nvfp4");
             assert_eq!(config["reasoningEffort"], "low");
-            assert_eq!(config["maxTokens"], 16384);
+            assert_eq!(config["maxTokens"], 32768);
             assert_eq!(
                 config.as_object().unwrap().keys().collect::<Vec<_>>(),
                 ["model", "reasoningEffort", "maxTokens"]

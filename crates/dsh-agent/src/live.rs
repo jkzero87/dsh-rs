@@ -29,7 +29,7 @@ use crate::{Message, RequestHead, ToolCall, time_line};
 
 /// The model and token budget of the live run, as recorded in dsh.
 pub const MODEL: &str = "qwen4-35b-a3b-nvfp4";
-pub const MAX_COMPLETION_TOKENS: u32 = 16384;
+pub const MAX_COMPLETION_TOKENS: u32 = 32768;
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8094/v1";
 pub const DEFAULT_MAX_STEPS: u32 = 50;
 /// `serve` gets its own default (Juan 2026-12-21): a server turn runs up to

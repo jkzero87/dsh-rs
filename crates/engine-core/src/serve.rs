@@ -195,8 +195,9 @@ enum Command {
         cancel: Arc<AtomicI32>,
     },
     /// `MORE <handle> <len>` followed by `<len>` bytes of text: extend the handle's held prompt with the last
-    /// run's tokens (without its end token) and the text as a special segment. Valid only when the last run was
-    /// for that handle and ended with stop.
+    /// run's tokens and the text as a special segment. Valid only when the last run was for that handle and
+    /// ended with stop or length: after stop the run's tokens lose their end token, after length every token
+    /// is kept (there is no end token to drop), and an empty text (len 0) is allowed.
     More {
         handle: u64,
         body: Vec<u8>,
@@ -356,9 +357,9 @@ where
                 held.remove(&handle);
             }
             Command::More { handle, body } => {
-                // MORE extends the handle's held prompt with the last run's tokens (without its end token) and
-                // the text as a special segment. It is valid only when the last run was for that handle and
-                // ended with stop, once per run; otherwise the reply is the ERR line.
+                // MORE extends the handle's held prompt with the last run's tokens and the text as a special
+                // segment. It is valid only when the last run was for that handle and ended with stop or
+                // length, once per run; otherwise the reply is the ERR line.
                 let why = match held.get(&handle) {
                     None => Some("no prompt is held under that handle".to_string()),
                     Some(_) => match &last_run {
@@ -368,8 +369,7 @@ where
                             (_, true, _) => {
                                 Some("the run for that handle has already been extended".to_string())
                             }
-                            (_, _, Finish::Stop) => None,
-                            (_, _, Finish::Length) => Some("the last run ended with length".to_string()),
+                            (_, _, Finish::Stop | Finish::Length) => None,
                             (_, _, Finish::Cancel) => Some("the last run ended with cancel".to_string()),
                             (_, _, Finish::Error) => Some("the last run ended with error".to_string()),
                         },
@@ -399,11 +399,15 @@ where
                             .iter()
                             .map(|&id| id as i32)
                             .collect();
-                        // The new held prompt: the old one (its images stay as they are), the run's tokens
-                        // without the final end token, and the added text's ids. A BGEN on the handle then
-                        // resumes at the end of live, which holds the whole conversation.
+                        // The new held prompt: the old one (its images stay as they are), the run's tokens and
+                        // the added text's ids. A run that ended with stop loses its end token; a run that
+                        // ended with length keeps every token (there is no end token to drop). A BGEN on the
+                        // handle then resumes at the end of live, which holds the whole conversation.
                         let last = last_run.as_ref().expect("MORE checked the last run");
-                        let kept = last.tokens.len().saturating_sub(1);
+                        let kept = match last.finish {
+                            Finish::Length => last.tokens.len(),
+                            _ => last.tokens.len().saturating_sub(1),
+                        };
                         let mut prompt = held
                             .get(&handle)
                             .expect("MORE checked the held prompt")

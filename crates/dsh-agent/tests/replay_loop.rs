@@ -584,7 +584,7 @@ fn an_auto_continue_message_replays_without_titling_or_ledgering() {
         cwd: Path::new("/home/jkzero/dsh-rs"),
         model: "qwen4-35b-a3b-nvfp4",
         reasoning_effort: "low",
-        max_completion_tokens: 16384,
+        max_completion_tokens: 32768,
         session_id: None,
     });
     writer.turn_start(1);

@@ -291,6 +291,18 @@ pub fn bgen_cmd(request: &Value, cfg: &WireConfig, handle: i64) -> Vec<u8> {
     format!("BGEN 0 {left}{keys} #{handle}").into_bytes()
 }
 
+/// The request's own max_new: the value the request asks for, capped by the
+/// context room, before the thinking budget narrows it — what `bgen_cmd`
+/// computes as `cap` before the budget. The server reads it when a length
+/// BDONE comes to check whether the BGEN's max was the budget (under this
+/// value) or the request's own.
+pub fn request_max_tokens(request: &Value, cfg: &WireConfig) -> i64 {
+    let ctx = i64::from(cfg.max_context) - CTX_SLACK;
+    let checked = checked_max_tokens(request);
+    let cap = if checked <= 0 { ctx } else { checked };
+    cap.min(ctx)
+}
+
 /// E5h: validate a request before the builders run on it: the checks the
 /// request-time code makes as panics, with the same rules and the same texts
 /// as `Err` instead. The server calls it before queueing a request, so a bad

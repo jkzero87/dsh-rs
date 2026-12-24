@@ -120,18 +120,19 @@ pub struct ChatStream<'a> {
     stop_ids: Vec<u32>,
     /// A stop id was seen: the reply ended, no token may follow.
     stopped: bool,
-    /// The first pass's figures when the reply continued after the model ended
-    /// inside the thinking ([`ChatStream::continue_after_thinking_end`]): the
-    /// last BDONE sums the tokens, ms, drafts and windows with them, and the
-    /// prompt figures stay the first pass's.
+    /// The first pass's figures when the reply continued after the thinking
+    /// closed ([`ChatStream::continue_after_thinking_end`]): the last BDONE
+    /// sums the tokens, ms, drafts and windows with them, and the prompt
+    /// figures stay the first pass's.
     continued: Option<ContinuedFigures>,
 }
 
-/// The first pass's figures, kept when the reply continued after the model
-/// ended inside the thinking.
+/// The first pass's figures, kept when the reply continued after the thinking
+/// closed.
 struct ContinuedFigures {
     /// The reply's count when the second pass began: the first pass's tokens
-    /// with the end token taken out and the added ids counted in.
+    /// with the end token taken out (a stop BDONE) or all of them (a length
+    /// one), and the added ids counted in.
     tokens: i64,
     decode_ms: f64,
     drafts_accepted: i64,
@@ -311,7 +312,8 @@ impl<'a> ChatStream<'a> {
         }
         if let Some(rest) = engine_line.strip_prefix("RESUME ") {
             // The second pass's RESUME adds nothing: the prompt figures are
-            // the first pass's (the reply continued after an ended thinking).
+            // the first pass's (the reply continued after the thinking
+            // closed).
             if self.continued.is_some() {
                 return out;
             }
@@ -365,30 +367,51 @@ impl<'a> ChatStream<'a> {
             && self.parser.in_reasoning_holding_nothing()
     }
 
-    /// Continue the reply after [`ChatStream::bdone_stops_inside_thinking`]
-    /// said yes: the end token leaves the count (it is not part of the
-    /// reply), `ids` — the ids the engine's MORE line answered with, the
-    /// text added to the prompt, the closing `</think>` — are fed as reply
-    /// tokens, and the first pass's figures are kept for the sums the last
-    /// BDONE makes. Returns the SSE bytes the added ids produce. From here
-    /// the second pass's RESUME, DONE and BADM lines add nothing to the
-    /// stream, and the last BDONE's tokens, ms, drafts and windows are the
-    /// sums of both passes while the prompt figures stay the first pass's.
+    /// Whether the reply is inside the reasoning with nothing held back,
+    /// whatever the BDONE's finish word: the ended-in-thinking check asks it
+    /// with a stop BDONE ([`ChatStream::bdone_stops_inside_thinking`]), and
+    /// the budget wrap asks it with a length one to choose its text.
+    pub fn in_reasoning_holding_nothing(&self) -> bool {
+        self.parser.in_reasoning_holding_nothing()
+    }
+
+    /// Continue the reply after the thinking closed: the end token leaves the
+    /// count, `ids` — the ids the engine's MORE line answered with, the text
+    /// added to the prompt, the closing `</think>` — are fed as reply tokens,
+    /// and the first pass's figures are kept for the sums the last BDONE
+    /// makes. Returns the SSE bytes the added ids produce. From here the
+    /// second pass's RESUME, DONE and BADM lines add nothing to the stream,
+    /// and the last BDONE's tokens, ms, drafts and windows are the sums of
+    /// both passes while the prompt figures stay the first pass's.
+    ///
+    /// Two BDONEs open this: a stop inside the reasoning
+    /// ([`ChatStream::bdone_stops_inside_thinking`]) and a length run the
+    /// thinking budget clipped (the driver checks the budget and the
+    /// once-per-request flag). The stop case drops the end token from the
+    /// count; the length case has no end token, so no token leaves it.
     pub fn continue_after_thinking_end(&mut self, bdone: &str, ids: &[u32]) -> Vec<u8> {
-        assert!(
-            self.bdone_stops_inside_thinking(bdone),
-            "engine-wire: continued a reply whose BDONE did not stop inside the reasoning: {bdone:?}"
-        );
-        assert!(
-            self.continued.is_none(),
-            "engine-wire: a reply continued twice: {bdone:?}"
-        );
         // The whole line: BDONE <slot> <n> <finish> <ms> <drafts accepted> <draft_n> <windows> ...
         let words: Vec<&str> = bdone.split_whitespace().collect();
         assert!(
             words.len() >= 8,
             "engine-wire: BDONE line without its figures: {bdone:?}"
         );
+        // The finish word opens the continuation: a stop inside the reasoning
+        // or a length the budget clipped.
+        assert!(
+            words[3] == "stop" || words[3] == "length",
+            "engine-wire: continued a reply whose BDONE is neither stop nor length: {bdone:?}"
+        );
+        assert!(
+            self.continued.is_none(),
+            "engine-wire: a reply continued twice: {bdone:?}"
+        );
+        if words[3] == "stop" {
+            assert!(
+                self.parser.in_reasoning_holding_nothing(),
+                "engine-wire: continued a reply whose BDONE did not stop inside the reasoning: {bdone:?}"
+            );
+        }
         let decode_ms: f64 = words[4]
             .parse()
             .unwrap_or_else(|e| panic!("engine-wire: BDONE ms {:?}: {e}", words[4]));
@@ -401,10 +424,14 @@ impl<'a> ChatStream<'a> {
         let windows: i64 = words[7]
             .parse()
             .unwrap_or_else(|e| panic!("engine-wire: BDONE decode_windows {:?}: {e}", words[7]));
-        // The end token was counted when its BT line came: it is not part of
-        // the reply, it leaves the count, and the stop flag leaves with it.
-        self.n = self.n.saturating_sub(1);
-        self.stopped = false;
+        if words[3] == "stop" {
+            // The end token was counted when its BT line came: it is not part
+            // of the reply, it leaves the count, and the stop flag leaves
+            // with it. The length case has no end token: no token leaves the
+            // count.
+            self.n = self.n.saturating_sub(1);
+            self.stopped = false;
+        }
         // The added ids are reply tokens: the parser sees the closing
         // </think> (which emits no event of its own) and every count moves
         // with them.
