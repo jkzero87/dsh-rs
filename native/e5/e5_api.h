@@ -95,6 +95,10 @@ typedef struct E5Api {
     int32_t (*grammar_refine)(void*, int32_t* drafts, int32_t n, int32_t* kept);
                                                                  ///< prunes the n drafts in place (refine_drafts
                                                                  ///< pruning only); *kept the drafts left
+    int32_t (*round_begin)(void*, int32_t slot, int32_t running); ///< the model's upkeep before a window, with
+                                                     ///< `running` slots about to run (this one among them): the
+                                                     ///< experts take the VRAM and the expert cache its room back;
+                                                     ///< a refusal is an error with its text
     const char* (*last_error)(void*);               ///< the text of the last error, or null when none
 } E5Api;
 

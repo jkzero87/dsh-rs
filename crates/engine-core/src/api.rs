@@ -102,6 +102,9 @@ pub struct E5Api {
     pub grammar_redraw: Option<unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32, *mut i32) -> i32>,
     /// Prunes the n drafts in place; `kept` the drafts left.
     pub grammar_refine: Option<unsafe extern "C" fn(*mut c_void, *mut i32, i32, *mut i32) -> i32>,
+    /// The model's upkeep before a window on `slot`, with `running` slots about to run (this one among them):
+    /// the experts take the VRAM and the expert cache its room back; a refusal is an error with its text.
+    pub round_begin: Option<unsafe extern "C" fn(*mut c_void, i32, i32) -> i32>,
     /// The text of the last error, or null when none.
     pub last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
 }
@@ -622,6 +625,21 @@ impl Engine {
         }
         Ok(kept)
     }
+
+    /// The model's upkeep before a window on `slot`, with `running` slots about to run (this one among them):
+    /// the experts take the VRAM and the expert cache its room back; a refusal is an error with its text.
+    pub fn round_begin(&self, slot: i32, running: i32) -> Result<(), String> {
+        let round_begin = self
+            .api
+            .round_begin
+            .ok_or_else(|| "the engine carries no round_begin call".to_string())?;
+        // SAFETY: the call checks the slot itself and catches every C++ exception; ctx stays alive for the call.
+        let code = unsafe { round_begin(self.api.ctx, slot, running) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
+    }
 }
 
 /// What one generation produced: the tokens, the top 20 ids of the first pick, and the two phase times in ms.
@@ -637,8 +655,9 @@ pub struct Generated {
 /// so the calls are exactly the ones `Conversation::run` and `close` make (the same order Basalt's scheduler runs
 /// one request in: max_window, then kv_back of n + w, trim_kv of n + 4096, kv_trim of n + w and kv_room_take;
 /// prefill of all but the last token at pos 0 (rows_after 0, total n - 1, more 0); end_prompt; then the decode
-/// windows, each preceded by kv_back of pos + T and followed by kept, plus the next window's draft after every
-/// kept but the last one when the model's window holds more than one row; and kv_trim(0) at close).
+/// windows, each preceded by kv_back of pos + T - every window but the run's first, also by round_begin of 1 -
+/// and followed by kept, plus the next window's draft after every kept but the last one when the model's window
+/// holds more than one row; and kv_trim(0) at close).
 pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Result<Generated, String> {
     if input.is_empty() {
         return Err("generate: empty input".to_string());

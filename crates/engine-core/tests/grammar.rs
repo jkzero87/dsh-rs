@@ -187,6 +187,10 @@ extern "C" fn gfake_kv_back(_ctx: *mut c_void, _slot: i32, _positions: i64) -> i
     0
 }
 
+extern "C" fn gfake_round_begin(_ctx: *mut c_void, _slot: i32, _running: i32) -> i32 {
+    0
+}
+
 extern "C" fn gfake_prefill(
     ctx: *mut c_void,
     _slot: i32,
@@ -492,6 +496,7 @@ fn fake_api(fake: &mut GFake) -> (E5Api, *mut GFake) {
         grammar_scan: Some(gfake_grammar_scan),
         grammar_redraw: Some(gfake_grammar_redraw),
         grammar_refine: Some(gfake_grammar_refine),
+        round_begin: Some(gfake_round_begin),
         last_error: Some(gfake_last_error),
     };
     (api, ptr)
@@ -660,6 +665,10 @@ extern "C" fn sfake_kv_back(_ctx: *mut c_void, _slot: i32, _positions: i64) -> i
     0
 }
 
+extern "C" fn sfake_round_begin(_ctx: *mut c_void, _slot: i32, _running: i32) -> i32 {
+    0
+}
+
 extern "C" fn sfake_prefill(ctx: *mut c_void, _slot: i32, _tokens: *const i32, n: i32, pos: i64, _rows_after: i64, _total: i32, _more: i32, _stop: *const i32) -> i32 {
     // SAFETY: ctx is the pointer to the SFake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut SFake) };
@@ -806,6 +815,7 @@ fn sfake_api(fake: &mut SFake) -> (E5Api, *mut SFake) {
         grammar_scan: None,
         grammar_redraw: None,
         grammar_refine: None,
+        round_begin: Some(sfake_round_begin),
         last_error: Some(sfake_last_error),
     };
     (api, ptr)

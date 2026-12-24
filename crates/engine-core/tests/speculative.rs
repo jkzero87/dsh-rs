@@ -128,6 +128,10 @@ extern "C" fn strict_kv_back(_ctx: *mut c_void, _slot: i32, _positions: i64) -> 
     0
 }
 
+extern "C" fn strict_round_begin(_ctx: *mut c_void, _slot: i32, _running: i32) -> i32 {
+    0
+}
+
 extern "C" fn strict_prefill(
     ctx: *mut c_void,
     _slot: i32,
@@ -402,6 +406,7 @@ fn fake_api(fake: &mut Strict) -> (E5Api, *mut Strict) {
         grammar_scan: None,
         grammar_redraw: None,
         grammar_refine: None,
+        round_begin: Some(strict_round_begin),
         last_error: Some(strict_last_error),
     };
     (api, ptr)

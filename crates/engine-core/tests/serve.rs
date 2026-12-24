@@ -63,6 +63,10 @@ extern "C" fn fake_kv_back(_ctx: *mut c_void, _slot: i32, _positions: i64) -> i3
     0
 }
 
+extern "C" fn fake_round_begin(_ctx: *mut c_void, _slot: i32, _running: i32) -> i32 {
+    0
+}
+
 extern "C" fn fake_prefill(
     ctx: *mut c_void,
     _slot: i32,
@@ -293,6 +297,7 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         grammar_scan: None,
         grammar_redraw: None,
         grammar_refine: None,
+        round_begin: Some(fake_round_begin),
         last_error: Some(fake_last_error),
     };
     (api, ptr)

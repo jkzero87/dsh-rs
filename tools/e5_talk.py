@@ -45,6 +45,13 @@ same in the two, rust ended every step with BDONE and no "error" and every call 
 ended with "stop" is good, else TOOLS DIFFER. It writes the replies of both to texts.md. --tools --dry-run
 prints the number of tools of each step instead of running.
 
+With --daily it runs the same check as --tools - the same steps, the recorded BGEN lines, the same table and
+texts.md - but both engines start with the daily flags: --model MODEL --max-context 131072 --kv int8
+--drafter dflash2 --max-running 1 --gpu 0 --grammar on --prompt-cache 6 --serve; no --spec, no
+--suffix-draft, no --adapt-swaps and no --reproducible. Its last lines are the total tokens and the total
+decode seconds of each engine, then DAILY DONE; there is no verdict on the texts. --daily --dry-run prints
+the two command lines and runs nothing.
+
 The engine is driven through tools/e5_ref.py's Engine class (it reads lines, watches for silence and always
 ends the engine); its send is for lines, so the prompt bodies go as raw bytes.
 
@@ -52,6 +59,7 @@ ends the engine); its send is for lines, so the prompt bodies go as raw bytes.
   e5_talk.py --drafts-only  run the fair drafts check, rust8off vs rust8on (it needs the GPU)
   e5_talk.py --sampled      run the sampling check, basalt against three rust passes (it needs the GPU)
   e5_talk.py --tools        run the tool-grammar check, basalt against basalt-e5 (it needs the GPU)
+  e5_talk.py --daily        run the daily speed check with the daily flags (it needs the GPU)
   e5_talk.py --dry-run      parse the recording only and print the steps with their token counts and sizes
 
 The output (talk.jsonl and each engine's stderr) goes to $GPU_CHECK_DIR when set, else scratch/e5/talk.
@@ -313,6 +321,13 @@ def common_flags(model, spec, suffix):
     return flags
 
 
+def daily_flags(model):
+    """The daily flags of the production start: the model, the 128K context, the kv, the pack's drafter, the
+    grammar, the prompt cache and the server; no spec, no suffix-draft, no adapt-swaps, no reproducible."""
+    return ["--model", model, "--max-context", "131072", "--kv", "int8", "--drafter", "dflash2",
+            "--max-running", "1", "--gpu", "0", "--grammar", "on", "--prompt-cache", "6", "--serve"]
+
+
 def wait_card_free(max_s=60):
     """Wait until the card holds under 500 MiB, at most max_s seconds (as tools/e5_check.sh does)."""
     end = time.time() + max_s
@@ -376,6 +391,7 @@ def drive_prompt(eng, name, i, p, keys="", seed=None, recorded_bgen=None):
     resumed, read_ms, tokens, tok_s, bdone = 0, None, [], None, False
     finish = None
     acc = off = win = None
+    decode_ms = None                                   # the decode time of the BDONE line, for the --daily totals
     while True:
         line = eng.read_line()
         if not line:
@@ -416,8 +432,8 @@ def drive_prompt(eng, name, i, p, keys="", seed=None, recorded_bgen=None):
     eng.send("BSTOP 0")
     eng.send(f"PFREE {handle}")
     return {"step": i, "handle": handle, "recorded_n": p["n"], "n": n, "resumed": resumed,
-            "read_ms": read_ms, "tokens": tokens, "tok_s": tok_s, "bdone": bdone, "finish": finish,
-            "acc": acc, "off": off, "win": win, "body": len(p["body"])}
+            "read_ms": read_ms, "tokens": tokens, "tok_s": tok_s, "decode_ms": decode_ms, "bdone": bdone,
+            "finish": finish, "acc": acc, "off": off, "win": win, "body": len(p["body"])}
 
 
 def run_engine(name, binary, flags, env, prompts, outdir):
@@ -612,8 +628,8 @@ def write_tool_texts(outdir, runs, texts):
         w.write("\n".join(lines))
 
 
-def tools_verdict(runs):
-    """The per-step lines and the verdict of the --tools mode: basalt against basalt-e5 on the tool grammar."""
+def tools_table(runs):
+    """The per-step lines of the table --tools and --daily share; it returns whether the verdict's checks hold."""
     base, rust = runs["basalt"], runs["rust"]
     ok = True
     for i in range(len(base)):
@@ -628,45 +644,67 @@ def tools_verdict(runs):
             ok = False                               # rust ended every step with BDONE and no error
         if r["finish"] == "stop" and r["calls"][0] != r["calls"][1]:
             ok = False                               # every call of a reply that ended with stop is good
-    print("TOOLS OK" if ok else "TOOLS DIFFER")
+    return ok
+
+
+def tools_verdict(runs):
+    """The verdict of the --tools mode, after its table."""
+    print("TOOLS OK" if tools_table(runs) else "TOOLS DIFFER")
     return 0
 
 
-def run_tools(steps, bgens):
-    """The --tools mode: two starts with --spec 8 --suffix-draft 0 --grammar on, basalt then basalt-e5, one
-    run per step with the recorded BGEN line of the step at max_new 3000, then the verdict and texts.md."""
-    outdir = os.environ.get("GPU_CHECK_DIR") or os.path.join(REPO, "scratch/e5/talk")
-    os.makedirs(outdir, exist_ok=True)
-    model = model_path()
-    flags = common_flags(model, 8, 0) + ["--grammar", "on"]
+def daily_verdict(runs):
+    """The ending of the --daily mode: the table of --tools without its verdict, then the total tokens and the
+    total decode seconds of each engine, then DAILY DONE; no verdict on the texts."""
+    tools_table(runs)
+    for key, label in (("basalt", "basalt"), ("rust", "basalt-e5")):
+        tokens = sum(len(s["tokens"]) for s in runs[key])
+        seconds = sum(s["decode_ms"] or 0.0 for s in runs[key]) / 1000.0
+        print(f"{label}: {tokens} tokens in {seconds:.1f} s")
+    print("DAILY DONE")
+    return 0
+
+
+def run_two_starts(steps, bgens, flags, outdir):
+    """The two starts --tools and --daily share: basalt then basalt-e5 with these flags, one run per step with
+    the recorded BGEN line of the step; it returns the runs of both, and a Fail goes to the caller."""
     engines = [
         ("basalt", os.path.join(BIN, "basalt"), {}),
         ("rust", os.path.join(BIN, "basalt-e5"),
          {"E5_MODE": "serve", "DSH_TOKENIZER_DIR": TOK_DIR}),
     ]
     runs = {}
-    try:
-        for i, (name, binary, env) in enumerate(engines):
-            if i > 0:
-                wait_card_free(60)                   # the free card between two engines
-            for key in ("E5_MODE", "DSH_TOKENIZER_DIR", "E5_DRAFTS"):
-                os.environ.pop(key, None)
-            for key, value in env.items():
-                os.environ[key] = value
-            eng = Engine(binary, flags, outdir)
-            out = []
+    for i, (name, binary, env) in enumerate(engines):
+        if i > 0:
+            wait_card_free(60)                       # the free card between two engines
+        for key in ("E5_MODE", "DSH_TOKENIZER_DIR", "E5_DRAFTS"):
+            os.environ.pop(key, None)
+        for key, value in env.items():
+            os.environ[key] = value
+        eng = Engine(binary, flags, outdir)
+        out = []
+        try:
+            eng.wait_ready()
+            for j, p in enumerate(steps, 1):
+                out.append(drive_prompt(eng, name, j, p, recorded_bgen=bgens[p["handle"]]))
+        finally:
+            eng.shutdown()
+            ref, dst = os.path.join(outdir, "ref.err"), os.path.join(outdir, f"{name}.err")
             try:
-                eng.wait_ready()
-                for j, p in enumerate(steps, 1):
-                    out.append(drive_prompt(eng, name, j, p, recorded_bgen=bgens[p["handle"]]))
-            finally:
-                eng.shutdown()
-                ref, dst = os.path.join(outdir, "ref.err"), os.path.join(outdir, f"{name}.err")
-                try:
-                    os.replace(ref, dst)
-                except OSError:
-                    pass
-            runs[name] = out
+                os.replace(ref, dst)
+            except OSError:
+                pass
+        runs[name] = out
+    return runs
+
+
+def run_check(steps, bgens, flags, verdict):
+    """The check --tools and --daily run the same: the two starts with these flags, the replies decoded and
+    their calls counted, texts.md, then the verdict of the mode; a Fail ends it with 1."""
+    outdir = os.environ.get("GPU_CHECK_DIR") or os.path.join(REPO, "scratch/e5/talk")
+    os.makedirs(outdir, exist_ok=True)
+    try:
+        runs = run_two_starts(steps, bgens, flags, outdir)
     except Fail as e:
         print(f"e5_talk: {e.reason}", file=sys.stderr)
         return 1
@@ -677,7 +715,21 @@ def run_tools(steps, bgens):
         for s, text in zip(runs[name], texts[name]):
             s["calls"] = count_calls(text, step_tools[s["step"] - 1])
     write_tool_texts(outdir, runs, texts)
-    return tools_verdict(runs)
+    return verdict(runs)
+
+
+def run_tools(steps, bgens):
+    """The --tools mode: two starts with --spec 8 --suffix-draft 0 --grammar on, basalt then basalt-e5, one
+    run per step with the recorded BGEN line of the step at max_new 3000, then the verdict and texts.md."""
+    model = model_path()
+    return run_check(steps, bgens, common_flags(model, 8, 0) + ["--grammar", "on"], tools_verdict)
+
+
+def run_daily(steps, bgens):
+    """The --daily mode: the same check with the daily flags of both starts, then the totals of the engines
+    instead of a verdict."""
+    model = model_path()
+    return run_check(steps, bgens, daily_flags(model), daily_verdict)
 
 
 def run_tools_mode(steps, dry_run):
@@ -692,6 +744,22 @@ def run_tools_mode(steps, dry_run):
                   f"tools={len(tools_of_bgen(bgens[s['handle']]))}")
         return 0
     return run_tools(steps, bgens)
+
+
+def run_daily_mode(steps, dry_run):
+    """The --daily mode: with --dry-run it prints the two command lines and runs nothing, else it runs."""
+    bgens = parse_tools_bgens([s["handle"] for s in steps])
+    missing = [s["handle"] for s in steps if s["handle"] not in bgens]
+    if missing:
+        raise Fail(f"stdin.log carries no BGEN line for handles {missing}")
+    if dry_run:
+        model = model_path()
+        flags = daily_flags(model)
+        for name, binary in (("basalt", os.path.join(BIN, "basalt")),
+                             ("basalt-e5", os.path.join(BIN, "basalt-e5"))):
+            print(f"{name}: {binary} {' '.join(flags)}")
+        return 0
+    return run_daily(steps, bgens)
 
 
 def run_conversation(steps, drafts_only):
@@ -769,6 +837,8 @@ def main(argv):
                     help="run the sampling check: basalt once per step, rust three times (no seed, seed 7 twice)")
     ap.add_argument("--tools", action="store_true",
                     help="run the tool-grammar check: basalt against basalt-e5, both with --grammar on")
+    ap.add_argument("--daily", action="store_true",
+                    help="run the daily speed check: the --tools check with the daily flags of both starts")
     args = ap.parse_args(argv)
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
@@ -780,6 +850,12 @@ def main(argv):
     if args.tools:
         try:
             return run_tools_mode(steps, args.dry_run)
+        except Fail as e:
+            print(f"e5_talk: {e.reason}", file=sys.stderr)
+            return 1
+    if args.daily:
+        try:
+            return run_daily_mode(steps, args.dry_run)
         except Fail as e:
             print(f"e5_talk: {e.reason}", file=sys.stderr)
             return 1

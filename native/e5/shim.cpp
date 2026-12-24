@@ -81,6 +81,11 @@ int32_t shim_prepare(void* vctx, int32_t slot) {
     return on_session(ctx, slot, [](basalt::model::ModelSession& s) { return s.prepare(); });
 }
 
+int32_t shim_round_begin(void* vctx, int32_t slot, int32_t running) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    return on_session(ctx, slot, [running](basalt::model::ModelSession& s) { return s.round_begin(running); });
+}
+
 int32_t shim_kv_back(void* vctx, int32_t slot, int64_t positions) {
     ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
     return on_session(ctx, slot, [positions](basalt::model::ModelSession& s) { return s.kv_back(positions); });
@@ -517,6 +522,7 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     api.grammar_scan = &shim_grammar_scan;
     api.grammar_redraw = &shim_grammar_redraw;
     api.grammar_refine = &shim_grammar_refine;
+    api.round_begin = &shim_round_begin;
     api.last_error = &shim_last_error;
     return e5_main(&api);
 }

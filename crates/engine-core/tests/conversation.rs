@@ -18,6 +18,7 @@ const STATE_BYTES: usize = 6;
 enum Call {
     MaxWindow { slot: i32 },
     KvBack { slot: i32, positions: i64 },
+    RoundBegin { slot: i32, running: i32 },
     Prefill { slot: i32, tokens: Vec<i32>, pos: i64, rows_after: i64, total: i32, more: bool },
     StateBytes { slot: i32 },
     StateSave { slot: i32, pos: i64, cap: i64 },
@@ -62,6 +63,13 @@ extern "C" fn fake_kv_back(ctx: *mut c_void, slot: i32, positions: i64) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
     fake.calls.push(Call::KvBack { slot, positions });
+    0
+}
+
+extern "C" fn fake_round_begin(ctx: *mut c_void, slot: i32, running: i32) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.calls.push(Call::RoundBegin { slot, running });
     0
 }
 
@@ -303,6 +311,7 @@ fn fake_api(fake: &mut Fake) -> (engine_core::E5Api, *mut Fake) {
         grammar_scan: None,
         grammar_redraw: None,
         grammar_refine: None,
+        round_begin: Some(fake_round_begin),
         last_error: Some(fake_last_error),
     };
     (api, ptr)
@@ -428,7 +437,8 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
     // A: max_window, kv_back of 8 + 21, no state to restore at 0, trim_kv of 8 + 4096, kv_trim of 29,
     // kv_room_take; the part [0, 4) of the read (total 7, more: the part before the end), the snapshot at 4,
     // then the part [4, 7) (total 3, no more part); end_prompt; the two windows, each preceded by kv_back of
-    // pos + 1 and followed by kept. No kv_trim(0): the conversation stays on the card.
+    // pos + 1 - the second window also by round_begin(1) - and followed by kept. No kv_trim(0): the conversation
+    // stays on the card.
     // B: max_window, kv_back of 29, the restore of the state at 4, trim_kv, kv_trim, kv_room_take; live cuts to
     // 4 and the snapshot stays; the one part [4, 7); end_prompt; the two windows again.
     // The snapshot here: the state bytes and the save at 9.
@@ -469,6 +479,7 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
             Call::Kept { slot: 0, rows: 1 },
             Call::Draft { slot: 0, anchor: 100, pos: 8, want: 20 },
             Call::KvBack { slot: 0, positions: 9 },
+            Call::RoundBegin { slot: 0, running: 1 },
             Call::Decode { slot: 0, tokens: vec![100], pos: 8, logits: false, own_drafts: false },
             Call::Kept { slot: 0, rows: 1 },
             Call::MaxWindow { slot: 0 },
@@ -491,6 +502,7 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
             Call::Kept { slot: 0, rows: 1 },
             Call::Draft { slot: 0, anchor: 102, pos: 8, want: 20 },
             Call::KvBack { slot: 0, positions: 9 },
+            Call::RoundBegin { slot: 0, running: 1 },
             Call::Decode { slot: 0, tokens: vec![102], pos: 8, logits: false, own_drafts: false },
             Call::Kept { slot: 0, rows: 1 },
             Call::StateBytes { slot: 0 },
@@ -514,6 +526,7 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
             Call::Kept { slot: 0, rows: 1 },
             Call::Draft { slot: 0, anchor: 104, pos: 11, want: 20 },
             Call::KvBack { slot: 0, positions: 12 },
+            Call::RoundBegin { slot: 0, running: 1 },
             Call::Decode { slot: 0, tokens: vec![104], pos: 11, logits: false, own_drafts: false },
             Call::Kept { slot: 0, rows: 1 },
             Call::MaxWindow { slot: 0 },
@@ -536,10 +549,50 @@ fn a_run_with_one_stop_and_the_same_input_again_make_the_calls() {
             Call::Kept { slot: 0, rows: 1 },
             Call::Draft { slot: 0, anchor: 106, pos: 11, want: 20 },
             Call::KvBack { slot: 0, positions: 12 },
+            Call::RoundBegin { slot: 0, running: 1 },
             Call::Decode { slot: 0, tokens: vec![106], pos: 11, logits: false, own_drafts: false },
             Call::Kept { slot: 0, rows: 1 },
         ]
     );
+}
+
+#[test]
+fn a_run_of_k_windows_makes_k_minus_one_round_begin_calls() {
+    // Three single-row windows (the fake has no drafter and max_new 3): exactly k - 1 round_begin calls, each
+    // between that window's kv_back and its decode; the run's first window gets none.
+    let mut fake = fake_with(vec![100, 101, 102], false);
+    let (api, ptr) = fake_api(&mut fake);
+    let engine = Engine::new(api);
+    let input: Vec<i32> = (1..=8).collect();
+    let mut conv = Conversation::new(0);
+    let run = run_plain(&mut conv, &engine, &input, &[], 3).expect("the fake engine serves");
+    assert_eq!(run.windows, 3);
+    // SAFETY: ptr is the pointer to the Fake this test owns and keeps alive.
+    let calls = unsafe { &(*ptr).calls };
+    let begins: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| matches!(call, Call::RoundBegin { slot: 0, running: 1 }))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        begins.len(),
+        2,
+        "a run of k windows makes k - 1 round_begin calls, got {}",
+        begins.len()
+    );
+    for at in begins {
+        let before = at.checked_sub(1).and_then(|at| calls.get(at));
+        let after = calls.get(at + 1);
+        assert!(
+            matches!(before, Some(Call::KvBack { slot: 0, .. })),
+            "the round_begin at {at} does not follow its window's kv_back"
+        );
+        assert!(
+            matches!(after, Some(Call::Decode { slot: 0, .. })),
+            "the round_begin at {at} does not precede its window's decode"
+        );
+    }
 }
 
 #[test]

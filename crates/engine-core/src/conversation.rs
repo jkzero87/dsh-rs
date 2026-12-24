@@ -330,6 +330,8 @@ impl Conversation {
         // 4. end_prompt, then the decode loop: the cancel flag is checked before every window, a generated token
         // in eos ends the run with Stop, and on_event sees one Event::Tokens per window after its decode_kept.
         // ReadDone comes after end_prompt and before the first window; the cancelled read above never comes here.
+        // Every window sits behind kv_back of pos + T, and every window but the run's first also behind
+        // round_begin(1), the model's upkeep Basalt's TierStep runs before its windows.
         // With drafts the window holds the carried token plus the drafter's proposals, one window verifies them
         // and keeps the accepted prefix; with w = 1 or drafts false no draft or own_window call is made at all.
         engine.end_prompt(slot)?;
@@ -398,6 +400,11 @@ impl Conversation {
             window[0] = last;
             window[1..t].copy_from_slice(&drafts[..t - 1]);
             engine.kv_back(slot, pos + t as i64)?;
+            // Basalt's TierStep runs the model's upkeep before every window but the request's first: the experts
+            // take the VRAM and the expert cache its room back, with one slot running.
+            if windows > 0 {
+                engine.round_begin(slot, 1)?;
+            }
             let window_sampling = sampled.map(|s| crate::api::E5Sampling {
                 seed: run_seed,
                 counter: tokens.len() as u64,

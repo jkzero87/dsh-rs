@@ -14,6 +14,7 @@ enum Call {
     MaxWindow { slot: i32 },
     Prepare { slot: i32 },
     KvBack { slot: i32, positions: i64 },
+    RoundBegin { slot: i32, running: i32 },
     Prefill { slot: i32, tokens: Vec<i32>, pos: i64, rows_after: i64, total: i32, more: bool },
     EndPrompt { slot: i32 },
     Decode { slot: i32, tokens: Vec<i32>, pos: i64, logits: bool, own_drafts: bool },
@@ -53,6 +54,13 @@ extern "C" fn fake_kv_back(ctx: *mut c_void, slot: i32, positions: i64) -> i32 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
     fake.calls.push(Call::KvBack { slot, positions });
+    0
+}
+
+extern "C" fn fake_round_begin(ctx: *mut c_void, slot: i32, running: i32) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.calls.push(Call::RoundBegin { slot, running });
     0
 }
 
@@ -245,6 +253,7 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         grammar_scan: None,
         grammar_redraw: None,
         grammar_refine: None,
+        round_begin: Some(fake_round_begin),
         last_error: Some(fake_last_error),
     };
     (api, ptr)
@@ -274,9 +283,9 @@ fn generate_sends_the_right_calls_for_a_twelve_token_input() {
     let calls = unsafe { &(*ptr).calls };
     // The full list of calls, in the order Basalt's scheduler runs one request: max_window, then kv_back of
     // n + w, trim_kv of n + 4096, kv_trim of n + w and kv_room_take; the prefill of the first eleven tokens;
-    // end_prompt; then the three windows, each one preceded by kv_back of pos + 1 and followed by kept, and the
-    // draft of the next window's rows after every kept but the last one (the fake model has no drafter, so it
-    // offers no drafts); and kv_trim(0) after the last token.
+    // end_prompt; then the three windows, each one preceded by kv_back of pos + 1 - the second and third also by
+    // round_begin(1) - and followed by kept, and the draft of the next window's rows after every kept but the
+    // last one (the fake model has no drafter, so it offers no drafts); and kv_trim(0) after the last token.
     assert_eq!(
         calls,
         &vec![
@@ -319,6 +328,7 @@ fn generate_sends_the_right_calls_for_a_twelve_token_input() {
                 want: 20
             },
             Call::KvBack { slot: 0, positions: 13 },
+            Call::RoundBegin { slot: 0, running: 1 },
             Call::Decode {
                 slot: 0,
                 tokens: vec![15],
@@ -334,6 +344,7 @@ fn generate_sends_the_right_calls_for_a_twelve_token_input() {
                 want: 20
             },
             Call::KvBack { slot: 0, positions: 14 },
+            Call::RoundBegin { slot: 0, running: 1 },
             Call::Decode {
                 slot: 0,
                 tokens: vec![16],
