@@ -10,7 +10,9 @@ use std::borrow::Cow;
 
 use serde_json::Value;
 
-use crate::frontend::{Args, ArgVal, Content, Effort, IntMsg, Role, ToolCall, ToolSpec};
+use crate::frontend::{
+    Args, ArgVal, Content, Effort, IntMsg, MixPart, Role, ToolCall, ToolSpec,
+};
 use crate::pyfmt;
 use crate::Segment;
 
@@ -31,12 +33,34 @@ fn dt<'a>(segs: &mut Vec<Segment<'a>>, text: Cow<'a, str>) {
     segs.push(Segment { text, special: false });
 }
 
-fn push_content<'a>(segs: &mut Vec<Segment<'a>>, content: &Content<'a>) {
+/// serve/models/qwen4_encoding.py's _render_content: an image part renders,
+/// in its place among the texts, as one special segment.
+const VISION_IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
+fn push_content<'a>(
+    segs: &mut Vec<Segment<'a>>,
+    content: &Content<'a>,
+    sources: &mut Vec<Cow<'a, str>>,
+) {
     match content {
         Content::Text(t) => dt(segs, t.clone()),
         Content::Parts(ps) => {
             for p in ps {
                 dt(segs, p.clone());
+            }
+        }
+        Content::Mixed(parts) => {
+            for p in parts {
+                match p {
+                    MixPart::Text(t) => dt(segs, t.clone()),
+                    MixPart::Image(src) => {
+                        sp(segs, VISION_IMAGE);
+                        // The source goes out in render order: tool results
+                        // may be reordered, so it is collected while the
+                        // prompt renders, not taken from the body.
+                        sources.push(src.clone());
+                    }
+                }
             }
         }
     }
@@ -46,6 +70,28 @@ pub fn render<'a>(
     effort: Effort,
     msgs: &[IntMsg<'a>],
     tools: Option<&[ToolSpec]>,
+) -> Result<Vec<Segment<'a>>, String> {
+    // The image sources are of no use here; render_with_images collects them.
+    let mut sources = Vec::new();
+    render_all(effort, msgs, tools, &mut sources)
+}
+
+/// The segments and the image sources, the sources in the order they were
+/// rendered (see [`push_content`]).
+pub fn render_with_images<'a>(
+    effort: Effort,
+    msgs: &[IntMsg<'a>],
+    tools: Option<&[ToolSpec]>,
+    sources: &mut Vec<Cow<'a, str>>,
+) -> Result<Vec<Segment<'a>>, String> {
+    render_all(effort, msgs, tools, sources)
+}
+
+fn render_all<'a>(
+    effort: Effort,
+    msgs: &[IntMsg<'a>],
+    tools: Option<&[ToolSpec]>,
+    sources: &mut Vec<Cow<'a, str>>,
 ) -> Result<Vec<Segment<'a>>, String> {
     // normalize_messages: role validation (developer -> system already applied).
     for m in msgs {
@@ -77,19 +123,20 @@ pub fn render<'a>(
         } else {
             Some(tools_norm)
         },
+        sources,
     );
     for m in msgs {
         match m.role {
-            Role::System => render_system(&mut segs, &m.content, None),
+            Role::System => render_system(&mut segs, &m.content, None, sources),
             Role::User => {
                 sp(&mut segs, "<|im_start|>user\n");
-                push_content(&mut segs, &m.content);
+                push_content(&mut segs, &m.content, sources);
                 sp(&mut segs, "<|im_end|>\n");
             }
-            Role::Assistant => render_assistant(&mut segs, m),
+            Role::Assistant => render_assistant(&mut segs, m, sources),
             Role::Tool => {
                 sp(&mut segs, "<|im_start|>tool\n");
-                push_content(&mut segs, &m.content);
+                push_content(&mut segs, &m.content, sources);
                 sp(&mut segs, "\n<|im_end|>\n");
             }
             Role::Other(_) => unreachable!("validated above"),
@@ -109,11 +156,12 @@ fn render_system<'a>(
     segs: &mut Vec<Segment<'a>>,
     content: &Content<'a>,
     tools: Option<Vec<String>>,
+    sources: &mut Vec<Cow<'a, str>>,
 ) {
     sp(segs, "<|im_start|>system\n");
     let content_segs: Vec<Segment<'a>> = {
         let mut v = Vec::new();
-        push_content(&mut v, content);
+        push_content(&mut v, content, sources);
         v // only non-empty parts are pushed, so !is_empty() == any(text)
     };
     let any_content = !content_segs.is_empty();
@@ -128,14 +176,18 @@ fn render_system<'a>(
     sp(segs, "<|im_end|>\n");
 }
 
-fn render_assistant<'a>(segs: &mut Vec<Segment<'a>>, m: &IntMsg<'a>) {
+fn render_assistant<'a>(
+    segs: &mut Vec<Segment<'a>>,
+    m: &IntMsg<'a>,
+    sources: &mut Vec<Cow<'a, str>>,
+) {
     sp(segs, "<|im_start|>assistant\n");
     // The content block is canonicalized at its outer data-text boundaries:
     // leading whitespace of the first non-empty segment, trailing whitespace of
     // the last. Special segments never appear here (data only), so the
     // allow_special break in Basalt's loops is unreachable.
     let mut block: Vec<Segment<'a>> = Vec::new();
-    push_content(&mut block, &m.content);
+    push_content(&mut block, &m.content, sources);
     for s in &mut block {
         if s.text.is_empty() {
             continue;

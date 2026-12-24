@@ -94,7 +94,7 @@ fn recorded_slots() {
         let mut expected_prompt = pair.prompt_line.as_bytes().to_vec();
         expected_prompt.push(b'\n');
         expected_prompt.extend_from_slice(&body);
-        let got_prompt = engine_wire::prompt_cmd(&request, &cfg);
+        let got_prompt = engine_wire::prompt_cmd(&request, &cfg, &[]);
 
         // BGEN command = the BGEN line.
         let expected_bgen = pair.bgen_line.as_bytes().to_vec();

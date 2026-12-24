@@ -18,7 +18,8 @@
 # ~/bin/manifiestate_qwen4 — the same model and the same key file.
 #
 # The stack: E5_MODE=serve engine-server (this repo) speaks the slot protocol to
-# scratch/e5/basalt-011-src/bin/basalt-e5 (--serve), the engine holds the model on GPU 0.
+# scratch/e5/basalt-011-src/bin/basalt-e5 (--serve --vision), the engine holds the
+# model on GPU 0; --vision is what lets it read the requests' images (E6d).
 # The tokenizer loads from scratch/e2/tok (DSH_TOKENIZER_DIR).
 # Ready = GET /v1/models answers with the key (through curl -H @-, never on the command line).
 # If the server exits during the load, the last 30 lines of the log are printed and the script
@@ -83,7 +84,7 @@ E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
   -- "$REPO/scratch/e5/basalt-011-src/bin/basalt-e5" \
   --serve --model "$MODEL" \
   --max-context 131072 --kv int8 --drafter dflash2 \
-  --max-running 1 --gpu 0 --grammar on --prompt-cache 0 \
+  --max-running 1 --gpu 0 --grammar on --prompt-cache 0 --vision \
   > "$LOG" 2>&1 < /dev/null &
 echo "loading Qwen4 on Rustia (log: $LOG)..."
 

@@ -1370,8 +1370,10 @@ fn http_engine_death_exits() {
 // E5h: daily use — the three guards around a request
 // ---------------------------------------------------------------------------
 
-/// E5h: an image request answers 400 with the render error's text before it
-/// is queued (the engine never sees it), and the next request is served.
+/// E5h/E6d: an image request whose image is not a data: URL answers 400 with
+/// the error's text before it is queued (the engine never sees it), and the
+/// next request is served. (E6d: a data: URL with base64 data is served;
+/// an http:// URL is not.)
 #[test]
 fn http_image_request_400() {
     let _lock = port_lock();
@@ -1382,7 +1384,7 @@ fn http_image_request_400() {
         "messages": [{ "role": "user", "content": [
             { "type": "text", "text": "hola" },
             { "type": "image_url",
-              "image_url": { "url": "data:image/png;base64,AAAA" } }
+              "image_url": { "url": "http://example.com/a.png" } }
         ] }]
     });
     let resp = post_dsh_style(&serde_json::to_vec(&image).unwrap());
@@ -1399,7 +1401,7 @@ fn http_image_request_400() {
         .unwrap_or_else(|| panic!("the 400 body carries no error message: {body}"));
     assert!(
         message.contains("image"),
-        "the 400 message must say the engine does not read images: {message}"
+        "the 400 message must say why the image was rejected: {message}"
     );
     // The next request is served: the first recorded pair.
     let pairs = load_pairs(&oracle_dir());

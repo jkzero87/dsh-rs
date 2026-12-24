@@ -29,7 +29,7 @@
 //! loads from DSH_TOKENIZER_DIR at spawn.
 
 use engine_tokenizer::Tokenizer;
-use engine_wire::{ChatStream, WireConfig, bgen_cmd, prompt_cmd, ORACLE_SERVER};
+use engine_wire::{ChatStream, WireConfig, bgen_cmd, images, prompt_cmd, ORACLE_SERVER};
 use serde_json::Value;
 use std::io::{self, BufRead, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -381,9 +381,22 @@ impl Driver {
         // cancel never writes a stop line for a run that is no longer active.
         let _deactivate = DeactivateRun(&self.inner.active_run);
 
+        // 0. IMAGE (E6d): before the PROMPT, the bytes of each image the
+        //    request carries, one at a time; every one is answered with
+        //    `IMAGE <key> <n_rows>`. An `IMAGE ERR <why>` line ends the
+        //    request with that text: nothing is held yet, so there is nothing
+        //    to free. The keys go to the PROMPT line in the render order.
+        let mut image_keys: Vec<String> = Vec::new();
+        for bytes in images(request).map_err(io::Error::other)? {
+            let mut cmd = format!("IMAGE {}\n", bytes.len()).into_bytes();
+            cmd.extend_from_slice(&bytes);
+            self.write(&cmd)?;
+            image_keys.push(self.read_image_reply()?);
+        }
+
         // 1. PROMPT: the command line plus the request body; the reply names
         //    the slot and the prompt length.
-        self.write(&prompt_cmd(request, &self.inner.cfg))?;
+        self.write(&prompt_cmd(request, &self.inner.cfg, &image_keys))?;
         let (handle, ntok) = self.read_prompt_reply()?;
 
         // 2. PMATCH — the driver asks once: the answer only says whether the
@@ -763,6 +776,31 @@ impl Driver {
                         io::Error::other(format!("malformed PROMPT reply: {line}"))
                     })?;
                 return Ok((handle, ntok));
+            }
+        }
+    }
+
+    /// The IMAGE reply: `IMAGE <key> <n_rows>`. The engine answers an image
+    /// it cannot hold with `IMAGE ERR <text>`, which ends the request.
+    fn read_image_reply(&self) -> io::Result<String> {
+        loop {
+            let line = self.read_protocol_line()?;
+            // An ERR line ends the request where it lands; nothing is held
+            // yet in this phase, so there is nothing to free.
+            if line.starts_with("ERR") {
+                return Err(io::Error::other(line));
+            }
+            if line.starts_with("IMAGE ERR") {
+                return Err(io::Error::other(line));
+            }
+            if let Some(rest) = line.strip_prefix("IMAGE ") {
+                let mut parts = rest.split_whitespace();
+                let key = parts.next().unwrap_or("");
+                let n_rows = parts.next().and_then(|v| v.parse::<usize>().ok());
+                if key.is_empty() || n_rows.is_none() || parts.next().is_some() {
+                    return Err(io::Error::other(format!("malformed IMAGE reply: {line}")));
+                }
+                return Ok(key.to_string());
             }
         }
     }

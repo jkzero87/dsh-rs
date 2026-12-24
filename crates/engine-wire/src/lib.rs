@@ -20,9 +20,10 @@
 //! requests in scratch/e4/oracle-1 (`tests/recorded_slots.rs`, ignored).
 //!
 //! Scope: the text path (the engine printed `INFO text_prompt=1`) of a chat
-//! request. `gent` panics when the request body does not render (image parts,
-//! bad tool schemas, ...): the recorded requests all render, and the signature
-//! has no `Result`.
+//! request. Images (E6d) travel as the `images=` keys of the PROMPT line;
+//! [`images`] decodes their bytes. `gent` panics when the request body does
+//! not render (bad tool schemas, ...): the recorded requests all render, and
+//! the signature has no `Result`.
 
 use serde_json::{json, Value};
 
@@ -215,20 +216,32 @@ fn header_words(plain: &[(usize, usize)], cuts: &[usize]) -> String {
 /// request (process_slots.py:277-284 `_hold_prompt`):
 ///
 /// ```text
-/// PROMPT {len(body)}{header_words}\n{body}
+/// PROMPT {len(body)}{header_words}{images}\n{body}
 /// ```
+///
+/// E6d: `images` is `" images={key},{key}"` when the request carries image
+/// keys, in the order the images render; empty otherwise.
 ///
 /// No sampling keys and no max_new on the line; the body has no trailing
 /// newline — the next command byte follows it directly. The engine answers
 /// `PROMPT <handle> <ntok>`; `#<handle>` is the BGEN ref. `cfg` carries nothing
 /// the PROMPT line needs; it is kept for symmetry with `bgen_cmd`.
-pub fn prompt_cmd(request: &Value, cfg: &WireConfig) -> Vec<u8> {
+pub fn prompt_cmd(request: &Value, cfg: &WireConfig, image_keys: &[String]) -> Vec<u8> {
     let _ = cfg;
     let (body, plain, cuts) = render_spans(request);
     let mut out: Vec<u8> = Vec::with_capacity(body.len() + 64);
     out.extend_from_slice(b"PROMPT ");
     out.extend_from_slice(body.len().to_string().as_bytes());
     out.extend_from_slice(header_words(&plain, &cuts).as_bytes());
+    if !image_keys.is_empty() {
+        out.extend_from_slice(b" images=");
+        for (i, key) in image_keys.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(key.as_bytes());
+        }
+    }
     out.push(b'\n');
     out.extend_from_slice(&body);
     out
@@ -322,7 +335,84 @@ pub fn validate(request: &Value, cfg: &WireConfig) -> Result<(), String> {
         check_budget(request)?;
     }
     check_grammar(request, cfg)?;
+    // E6d: the images decode here too, so a bad image answers 400 like any
+    // other bad field.
+    images(request)?;
     Ok(())
+}
+
+/// E6d: the bytes of every image the request carries, in the order they
+/// render — the render order, which a reordering of tool results can change,
+/// so the sources come from [`engine_prompt::render_with_images`], not from
+/// the body. Only data: URLs with base64 data are accepted; any other source
+/// is an error that says so.
+pub fn images(request: &Value) -> Result<Vec<Vec<u8>>, String> {
+    let (_segs, sources) = engine_prompt::render_with_images(request)?;
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(sources.len());
+    for src in &sources {
+        out.push(image_bytes(src)?);
+    }
+    Ok(out)
+}
+
+/// One image source's bytes: a `data:` URL whose media type carries the
+/// `base64` parameter, as `urllib.parse` reads it.
+fn image_bytes(src: &str) -> Result<Vec<u8>, String> {
+    let rest = src
+        .strip_prefix("data:")
+        .ok_or_else(|| format!("image source is not a data: URL: {src}"))?;
+    let (meta, data) = rest
+        .split_once(',')
+        .ok_or_else(|| format!("image source is not a data: URL: {src}"))?;
+    if !meta.ends_with(";base64") && meta != "base64" {
+        return Err(format!("image source is not base64 data: {src}"));
+    }
+    b64_decode(data).map_err(|e| format!("image source: {e}"))
+}
+
+/// A small strict base64 decoder: the standard alphabet, `=` padding only at
+/// the end, 0, 1 or 2 padding characters. No new dependency.
+fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = s.as_bytes();
+    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
+        return Err("base64 has more than two padding characters".to_string());
+    }
+    let core = &bytes[..bytes.len() - pad];
+    if core.len() % 4 == 1 {
+        return Err("base64 has an invalid length".to_string());
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(core.len() / 4 * 3 + 2);
+    for chunk in core.chunks(4) {
+        let mut acc: u32 = 0;
+        for &c in chunk {
+            let v = val(c).ok_or_else(|| {
+                format!(
+                    "base64 has a character outside the alphabet: '{}'",
+                    c as char
+                )
+            })?;
+            acc = (acc << 6) | v as u32;
+        }
+        // A 2-, 3- or 4-character chunk carries 12, 18 or 24 bits; the
+        // leading 8, 16 or 24 of them are the decoded bytes.
+        let total = chunk.len() * 6;
+        let nout = chunk.len() * 3 / 4;
+        for i in 0..nout {
+            out.push(((acc >> (total - 8 * (i + 1))) & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }
 
 /// `apply_effort` (serve/frontend.py:121-133) as a check: the same rules, the
@@ -1303,7 +1393,7 @@ mod tests {
     #[test]
     fn prompt_line_has_no_keys() {
         let req = json!({"messages": [{"role": "user", "content": "hola"}]});
-        let cmd = String::from_utf8(prompt_cmd(&req, &ORACLE_SERVER)).unwrap();
+        let cmd = String::from_utf8(prompt_cmd(&req, &ORACLE_SERVER, &[])).unwrap();
         let (line, body) = cmd.split_once('\n').unwrap();
         assert!(line.starts_with("PROMPT "), "{line}");
         assert!(!line.contains("temperature"), "{line}");

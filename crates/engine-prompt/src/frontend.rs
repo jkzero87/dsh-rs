@@ -32,6 +32,18 @@ pub enum Content<'a> {
     Text(Cow<'a, str>),
     /// Several text parts (`TextParts`), rendered one data segment each.
     Parts(Vec<Cow<'a, str>>),
+    /// A list holding at least one image part: every part in its place, so
+    /// an image renders among the texts (E6d).
+    Mixed(Vec<MixPart<'a>>),
+}
+
+/// One part of a [`Content::Mixed`] list: a text part or an image part with
+/// its source, in the shapes of `serve/frontend.py`'s `_image_source`.
+pub enum MixPart<'a> {
+    Text(Cow<'a, str>),
+    /// The image's source as `_image_source` yields it: a data: URL, an
+    /// http(s) URL or a local path.
+    Image(Cow<'a, str>),
 }
 
 // ----------------------------------------------------------- tool calls
@@ -96,7 +108,23 @@ impl Content<'_> {
                     .map(|c| Cow::Owned(c.into_owned()))
                     .collect(),
             ),
+            Content::Mixed(ps) => Content::Mixed(
+                ps.into_iter()
+                    .map(|p| match p {
+                        MixPart::Text(c) => MixPart::Text(Cow::Owned(c.into_owned())),
+                        MixPart::Image(c) => MixPart::Image(Cow::Owned(c.into_owned())),
+                    })
+                    .collect(),
+            ),
         }
+    }
+}
+
+impl Content<'_> {
+    /// True when the content list holds at least one image part: only a
+    /// `Mixed` list can.
+    fn has_images(&self) -> bool {
+        matches!(self, Content::Mixed(_))
     }
 }
 
@@ -216,6 +244,17 @@ fn convert_msg<'a>(m: &'a Value) -> Result<IntMsg<'a>, String> {
         other => Role::Other(Cow::Borrowed(other)),
     };
     let content = parts_of(m.get("content"))?;
+    // E6d: Basalt renders images in every role; this crate allows them in
+    // user and tool messages only. The declared role decides: a late
+    // "system" message is still a system message here.
+    if matches!(role, Role::System | Role::Assistant) && content.has_images() {
+        let name = if matches!(role, Role::System) {
+            "system"
+        } else {
+            "assistant"
+        };
+        return Err(format!("image parts are not allowed in {name} messages"));
+    }
     let call_id = if matches!(role, Role::Tool) {
         id_str(m.get("tool_call_id"))
     } else {
@@ -277,8 +316,8 @@ fn tool_call_of<'a>(c: &'a Value) -> Result<ToolCall<'a>, String> {
 }
 
 /// `_parts_of` + `_text_of`: the one form of message content in every API.
-/// Media and document parts are outside this piece's text-only scope; Basalt
-/// renders them, this crate errors (documented deviation).
+/// Image parts are carried (E6d); video, audio and document parts stay
+/// errors — Basalt renders them, this crate refuses (documented deviation).
 fn parts_of<'a>(content: Option<&'a Value>) -> Result<Content<'a>, String> {
     let content = match content {
         // _parts_of: None (missing key or JSON null) -> _text_of(None) -> "".
@@ -308,12 +347,10 @@ fn parts_from_list<'a>(parts: &[&'a Value]) -> Result<Content<'a>, String> {
             }
         }
     }
-    // _has_image: image and video parts become vision segments in Basalt.
+    // Video parts become vision segments in Basalt too; this crate still
+    // refuses them (documented deviation), as it refuses audio.
     for p in parts {
         if let Some(t) = p.get("type").and_then(Value::as_str) {
-            if matches!(t, "image_url" | "input_image" | "image") {
-                return Err("image parts are not supported".to_string());
-            }
             if matches!(t, "video_url" | "input_video" | "video") {
                 return Err("video parts are not supported".to_string());
             }
@@ -327,32 +364,98 @@ fn parts_from_list<'a>(parts: &[&'a Value]) -> Result<Content<'a>, String> {
             }
         }
     }
-    // _text_of: text parts only; anything else is dropped.
-    let mut out: Vec<Cow<'a, str>> = Vec::new();
-    for p in parts {
-        if let Some(obj) = p.as_object() {
-            let is_text = match obj.get("type") {
-                None | Some(Value::Null) => true,
-                Some(v) => v.as_str() == Some("text") || v.as_str() == Some("input_text"),
-            };
-            if is_text {
-                match obj.get("text") {
-                    None | Some(Value::Null) => out.push(Cow::Borrowed("")),
-                    Some(Value::String(s)) => out.push(Cow::Borrowed(s)),
-                    Some(_) => return Err("content text must be a string".to_string()),
+    // E6d: an image part renders in its place among the texts as one
+    // vision segment (serve/models/qwen4_encoding.py's _render_content).
+    // A list without images keeps the old text-only shape; with one, every
+    // part keeps its place in a Mixed list.
+    let has_image = parts.iter().any(|p| {
+        matches!(
+            p.get("type").and_then(Value::as_str),
+            Some("image_url") | Some("input_image") | Some("image")
+        )
+    });
+    if !has_image {
+        // _text_of: text parts only; anything else is dropped.
+        let mut out: Vec<Cow<'a, str>> = Vec::new();
+        for p in parts {
+            if let Some(obj) = p.as_object() {
+                let is_text = match obj.get("type") {
+                    None | Some(Value::Null) => true,
+                    Some(v) => v.as_str() == Some("text") || v.as_str() == Some("input_text"),
+                };
+                if is_text {
+                    match obj.get("text") {
+                        None | Some(Value::Null) => out.push(Cow::Borrowed("")),
+                        Some(Value::String(s)) => out.push(Cow::Borrowed(s)),
+                        Some(_) => return Err("content text must be a string".to_string()),
+                    }
                 }
             }
         }
-    }
-    if out.len() > 1 {
-        Ok(Content::Parts(out))
-    } else {
+        if out.len() > 1 {
+            return Ok(Content::Parts(out));
+        }
         // _text_of joins the parts; a 0- or 1-part list joins to the empty
         // string or to its only element, which needs no new allocation.
-        Ok(Content::Text(
+        return Ok(Content::Text(
             out.into_iter().next().unwrap_or(Cow::Borrowed("")),
-        ))
+        ));
     }
+    let mut mixed: Vec<MixPart<'a>> = Vec::new();
+    for p in parts {
+        let Some(obj) = p.as_object() else { continue };
+        if matches!(
+            obj.get("type").and_then(Value::as_str),
+            Some("image_url") | Some("input_image") | Some("image")
+        ) {
+            mixed.push(MixPart::Image(image_source(p)));
+            continue;
+        }
+        let is_text = match obj.get("type") {
+            None | Some(Value::Null) => true,
+            Some(v) => v.as_str() == Some("text") || v.as_str() == Some("input_text"),
+        };
+        if is_text {
+            match obj.get("text") {
+                None | Some(Value::Null) => mixed.push(MixPart::Text(Cow::Borrowed(""))),
+                Some(Value::String(s)) => mixed.push(MixPart::Text(Cow::Borrowed(s))),
+                Some(_) => return Err("content text must be a string".to_string()),
+            }
+        }
+    }
+    Ok(Content::Mixed(mixed))
+}
+
+/// An image part's source, in the shapes of `serve/frontend.py`'s
+/// `_image_source`: an `image_url` part carries a string or `{"url"}`, an
+/// `input_image` part its `image_url` the same way, and an `image` part a
+/// `source` dict — base64 becomes a data: URL, else url or path. A value
+/// that is not a non-empty string counts as missing, as Python's `or` does.
+fn nonempty_str(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn image_source(part: &Value) -> Cow<'_, str> {
+    if part.get("type").and_then(Value::as_str) == Some("image") {
+        let src = part.get("source").filter(|s| s.is_object());
+        let Some(src) = src else {
+            return Cow::Borrowed("");
+        };
+        if src.get("type").and_then(Value::as_str) == Some("base64") {
+            let media = nonempty_str(src.get("media_type")).unwrap_or("image/png");
+            let data = nonempty_str(src.get("data")).unwrap_or("");
+            return Cow::Owned(format!("data:{media};base64,{data}"));
+        }
+        return nonempty_str(src.get("url"))
+            .or_else(|| nonempty_str(src.get("path")))
+            .map(Cow::Borrowed)
+            .unwrap_or(Cow::Borrowed(""));
+    }
+    let url = match part.get("image_url") {
+        Some(Value::Object(o)) => o.get("url"),
+        other => other,
+    };
+    nonempty_str(url).map(Cow::Borrowed).unwrap_or(Cow::Borrowed(""))
 }
 
 /// `_checked_tool_call` argument normalization plus the frontend's string

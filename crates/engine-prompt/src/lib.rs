@@ -16,9 +16,13 @@
 //! expectations, `tests/oracle_diff.rs` (ignored; needs `PROMPT_IN` and
 //! `PROMPT_ORACLE` files) diffs against freshly generated oracle output.
 //!
-//! Text-only by design. Deliberate deviations from Basalt:
-//! - image/video parts: Basalt renders vision placeholders; this crate errors
-//!   ("image/video parts are not supported").
+//! Images (E6d): a content list may hold image parts; each renders, in its
+//! place among the texts, as one `<|vision_start|><|image_pad|><|vision_end|>`
+//! segment. [`render_with_images`] also hands out the image sources in the
+//! order they were rendered. Deliberate deviations from Basalt:
+//! - images in system and assistant messages: Basalt renders them; this crate
+//!   errors ("image parts are not allowed in ... messages").
+//! - video parts: Basalt renders vision placeholders; this crate errors.
 //! - audio parts: Basalt drops them silently; this crate errors.
 //! - document parts: Basalt expands them to text + page images; this crate errors.
 //! - `stable_tool_order`: Basalt's process-level tool-name memory is skipped; the
@@ -55,4 +59,20 @@ pub fn render(body: &serde_json::Value) -> Result<Vec<Segment<'_>>, String> {
     }
     let (msgs, tools, effort) = frontend::convert(body)?;
     encoder::render(effort, &msgs, tools.as_deref())
+}
+
+/// The segments and the image sources, the sources in the order they were
+/// rendered: tool results may be reordered, so the sources are collected
+/// while the prompt renders, not taken from the body afterwards. Both borrow
+/// from the request body.
+pub fn render_with_images(
+    body: &serde_json::Value,
+) -> Result<(Vec<Segment<'_>>, Vec<Cow<'_, str>>), String> {
+    if !body.is_object() {
+        return Err("request body must be an object".to_string());
+    }
+    let (msgs, tools, effort) = frontend::convert(body)?;
+    let mut sources: Vec<Cow<'_, str>> = Vec::new();
+    let segs = encoder::render_with_images(effort, &msgs, tools.as_deref(), &mut sources)?;
+    Ok((segs, sources))
 }
