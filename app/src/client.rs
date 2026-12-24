@@ -101,9 +101,11 @@ pub struct Client {
 const STDERR_RING: usize = 120;
 
 impl Client {
-    /// Spawn `program serve` with the given options.
-    pub fn spawn(program: &str, opts: &ClientOpts) -> std::io::Result<Self> {
-        Self::spawn_with(program, &["serve"], opts)
+    /// Spawn `program serve` with the given options; `extra` are the extra
+    /// arguments for the engine, appended after `serve`.
+    pub fn spawn(program: &str, extra: &[&str], opts: &ClientOpts) -> std::io::Result<Self> {
+        let args: Vec<&str> = std::iter::once("serve").chain(extra.iter().copied()).collect();
+        Self::spawn_with(program, &args, opts)
     }
 
     /// Spawn an arbitrary command line (tests use `/bin/sh -c ...`).

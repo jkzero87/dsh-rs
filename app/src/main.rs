@@ -1080,6 +1080,20 @@ impl ChatView {
         cx.notify();
     }
 
+    /// A flag row (Settings task part 2): one Agent or Notifications switch,
+    /// saved at once.
+    fn settings_set_flag(&mut self, flag: settings::Flag, value: bool, cx: &mut Context<Self>) {
+        match flag {
+            settings::Flag::Notebook => self.settings.notebook = value,
+            settings::Flag::KeepThinking => self.settings.keep_thinking = value,
+            settings::Flag::NotifyFinished => self.settings.notify_finished = value,
+            settings::Flag::NotifyPermission => self.settings.notify_permission = value,
+            settings::Flag::NotifyProblems => self.settings.notify_problems = value,
+        }
+        settings::save(&self.settings);
+        cx.notify();
+    }
+
     /// The folder `files/list` searches: the session on screen's cwd, falling
     /// back to the window's.
     fn files_cwd(&self) -> String {
@@ -2369,7 +2383,10 @@ fn main() {
         reasoning_effort: args.effort.clone(),
         max_tokens: MAX_TOKENS,
     };
-    let client = match Client::spawn(&server_path, &opts) {
+    // Settings task part 2: the engine flags come from the settings — the
+    // working memory off and the thoughts kept change the arguments.
+    let engine_args = settings::engine_args(&settings);
+    let client = match Client::spawn(&server_path, &engine_args, &opts) {
         Ok(client) => client,
         Err(e) => {
             eprintln!("dsh-app: cannot start {server_path}: {e}");

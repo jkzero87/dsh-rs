@@ -493,6 +493,10 @@ impl ChatView {
     /// be read is `Unknown`: the window is treated as not active and the
     /// log says "unknown".
     pub(crate) fn notify(&mut self, event: NotifyEvent, cx: &mut Context<Self>) {
+        // Settings task part 2: a kind the user turned off says nothing.
+        if !settings::wants(&self.settings, &event) {
+            return;
+        }
         let active = match cx.update_window(self.window_handle, |_, window, _| {
             window.is_window_active()
         }) {

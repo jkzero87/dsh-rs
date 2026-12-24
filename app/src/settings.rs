@@ -42,6 +42,24 @@ pub struct Settings {
     pub(crate) text_size: u32,
     /// How dark the image is behind the window: `soft`, `medium` or `dark`.
     pub(crate) wallpaper: String,
+    /// Settings task part 2: the agent keeps a map of what it read, for
+    /// after it forgets. On by default.
+    pub(crate) notebook: bool,
+    /// Settings task part 2: shorten the old long thoughts when the context
+    /// fills up. Off by default: they are kept.
+    #[serde(rename = "keepThinking")]
+    pub(crate) keep_thinking: bool,
+    /// Settings task part 2: notify when a task ends. On by default.
+    #[serde(rename = "notifyFinished")]
+    pub(crate) notify_finished: bool,
+    /// Settings task part 2: notify when a command waits for the answer.
+    /// On by default.
+    #[serde(rename = "notifyPermission")]
+    pub(crate) notify_permission: bool,
+    /// Settings task part 2: notify about errors, limits and the engine
+    /// stopping. On by default.
+    #[serde(rename = "notifyProblems")]
+    pub(crate) notify_problems: bool,
 }
 
 impl Default for Settings {
@@ -52,6 +70,11 @@ impl Default for Settings {
             folder: None,
             text_size: 17,
             wallpaper: "medium".to_string(),
+            notebook: true,
+            keep_thinking: false,
+            notify_finished: true,
+            notify_permission: true,
+            notify_problems: true,
         }
     }
 }
@@ -81,10 +104,15 @@ pub fn load_in(dir: &Path) -> Settings {
     };
     Settings {
         effort: sane_effort(value.get("effort")),
-        auto_approve: sane_bool(value.get("autoApprove")),
+        auto_approve: sane_bool(value.get("autoApprove"), false),
         folder: sane_folder(value.get("folder")),
         text_size: sane_text_size(value.get("textSize")),
         wallpaper: sane_wallpaper(value.get("wallpaper")),
+        notebook: sane_bool(value.get("notebook"), true),
+        keep_thinking: sane_bool(value.get("keepThinking"), false),
+        notify_finished: sane_bool(value.get("notifyFinished"), true),
+        notify_permission: sane_bool(value.get("notifyPermission"), true),
+        notify_problems: sane_bool(value.get("notifyProblems"), true),
     }
 }
 
@@ -97,9 +125,9 @@ fn sane_effort(value: Option<&Value>) -> String {
         .to_string()
 }
 
-/// A boolean; anything that is not one is the default (`false`).
-fn sane_bool(value: Option<&Value>) -> bool {
-    value.and_then(Value::as_bool).unwrap_or(false)
+/// A boolean; anything that is not one is `default`, the field's own default.
+fn sane_bool(value: Option<&Value>, default: bool) -> bool {
+    value.and_then(Value::as_bool).unwrap_or(default)
 }
 
 /// A folder path: a non-empty string, else no preference (last folder used).
@@ -168,6 +196,36 @@ pub fn save_in(dir: &Path, settings: &Settings) -> std::io::Result<()> {
     std::fs::rename(&tmp, dir.join("settings.json"))
 }
 
+/// Settings task part 2: the extra arguments the engine starts with. The
+/// working memory off asks for `--no-notebook`; keeping the old thoughts
+/// asks for `--keep-thinking`. With the defaults there are none.
+pub fn engine_args(settings: &Settings) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    if !settings.notebook {
+        args.push("--no-notebook");
+    }
+    if settings.keep_thinking {
+        args.push("--keep-thinking");
+    }
+    args
+}
+
+/// Settings task part 2: whether the user wants this event's notification.
+/// The finished switch answers for a finished turn, the permission switch
+/// for an approval, the problems switch for a limit, an error and the
+/// engine dying. The user's stop and the automatic continue have no
+/// switch: they go on as today.
+pub fn wants(settings: &Settings, event: &NotifyEvent) -> bool {
+    match event {
+        NotifyEvent::TurnFinished { .. } => settings.notify_finished,
+        NotifyEvent::ApprovalNeeded { .. } => settings.notify_permission,
+        NotifyEvent::TurnEndedByLimit | NotifyEvent::TurnEndedByError | NotifyEvent::EngineDied => {
+            settings.notify_problems
+        }
+        NotifyEvent::TurnStopped | NotifyEvent::AutoContinue => true,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The settings panel (settings.rs, as the task requires)
 // ---------------------------------------------------------------------------
@@ -190,6 +248,36 @@ pub enum SettingAction {
     ReadingWidth(f32),
     /// Set the wallpaper darkness.
     Wallpaper(&'static str),
+    /// Set one of the flag rows: the Agent and Notifications switches.
+    Flag(Flag, bool),
+}
+
+/// The flag rows of the Agent and Notifications sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flag {
+    /// Working memory: the map of what the agent read.
+    Notebook,
+    /// Old long thoughts: shortened when the context fills up.
+    KeepThinking,
+    /// A task ended.
+    NotifyFinished,
+    /// A command waits for the answer.
+    NotifyPermission,
+    /// Errors, limits, or the engine stopped.
+    NotifyProblems,
+}
+
+impl Flag {
+    /// The flag's name in the element id: `settings-{flag}-{value}`.
+    fn slug(self) -> &'static str {
+        match self {
+            Flag::Notebook => "notebook",
+            Flag::KeepThinking => "keep-thinking",
+            Flag::NotifyFinished => "notify-finished",
+            Flag::NotifyPermission => "notify-permission",
+            Flag::NotifyProblems => "notify-problems",
+        }
+    }
 }
 
 /// The panel over the chat column: the sidebar and the title bar stay
@@ -302,6 +390,71 @@ fn card(
             "Wallpaper",
             "How dark the image is behind the window.",
             wallpaper_choices(weak, view),
+        ))
+        .child(section_header("Agent"))
+        .child(row(
+            weak,
+            "Working memory",
+            "Keeps a map of what it read, for after it forgets.",
+            flag_choices(
+                weak,
+                Flag::Notebook,
+                view.settings.notebook,
+                [("On", true), ("Off", false)],
+            ),
+        ))
+        .child(row(
+            weak,
+            "Old long thoughts",
+            "Shortens them when the context fills up.",
+            flag_choices(
+                weak,
+                Flag::KeepThinking,
+                view.settings.keep_thinking,
+                [("Shorten", false), ("Keep", true)],
+            ),
+        ))
+        .child(
+            div()
+                .text_size(px(13.))
+                .text_color(theme::nn_dim_ink())
+                .pt(px(4.))
+                .whitespace_nowrap()
+                .child("Applies the next time Rustia starts."),
+        )
+        .child(section_header("Notifications"))
+        .child(row(
+            weak,
+            "Finished",
+            "When a task ends.",
+            flag_choices(
+                weak,
+                Flag::NotifyFinished,
+                view.settings.notify_finished,
+                [("On", true), ("Off", false)],
+            ),
+        ))
+        .child(row(
+            weak,
+            "Permission",
+            "When a command waits for your answer.",
+            flag_choices(
+                weak,
+                Flag::NotifyPermission,
+                view.settings.notify_permission,
+                [("On", true), ("Off", false)],
+            ),
+        ))
+        .child(row(
+            weak,
+            "Problems",
+            "Errors, limits, or the engine stopped.",
+            flag_choices(
+                weak,
+                Flag::NotifyProblems,
+                view.settings.notify_problems,
+                [("On", true), ("Off", false)],
+            ),
         ))
 }
 
@@ -456,6 +609,9 @@ fn choice(
                         SettingAction::Wallpaper(wallpaper) => {
                             view.settings_set_wallpaper(wallpaper, cx)
                         }
+                        SettingAction::Flag(flag, value) => {
+                            view.settings_set_flag(flag, value, cx)
+                        }
                     });
                 }
             }
@@ -565,6 +721,30 @@ fn reading_width_choices(weak: &WeakEntity<ChatView>, view: &ChatView) -> Vec<gp
         .collect()
 }
 
+/// The two buttons of a flag row: `value` says which is chosen, the labels
+/// come with the value each button sets. The ids are
+/// `settings-{flag}-{value}`.
+fn flag_choices(
+    weak: &WeakEntity<ChatView>,
+    flag: Flag,
+    value: bool,
+    labels: [(&'static str, bool); 2],
+) -> Vec<gpui::Stateful<Div>> {
+    labels
+        .iter()
+        .map(|(label, on)| {
+            choice(
+                weak,
+                format!("settings-{}-{}", flag.slug(), if *on { "true" } else { "false" }),
+                label,
+                value == *on,
+                theme::nn_cyan(),
+                SettingAction::Flag(flag, *on),
+            )
+        })
+        .collect()
+}
+
 /// The wallpaper choices: Soft, Medium, Dark.
 fn wallpaper_choices(weak: &WeakEntity<ChatView>, view: &ChatView) -> Vec<gpui::Stateful<Div>> {
     [("Soft", "soft"), ("Medium", "medium"), ("Dark", "dark")]
@@ -590,7 +770,9 @@ fn wallpaper_choices(weak: &WeakEntity<ChatView>, view: &ChatView) -> Vec<gpui::
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, load_in, save_in};
+    use super::{engine_args, wants, Settings, load_in, save_in};
+
+    use crate::notify::NotifyEvent;
 
     /// A fresh temporary directory for one test.
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -619,6 +801,11 @@ mod tests {
             folder: Some("/tmp/some folder".to_string()),
             text_size: 20,
             wallpaper: "dark".to_string(),
+            notebook: false,
+            keep_thinking: true,
+            notify_finished: false,
+            notify_permission: false,
+            notify_problems: false,
         };
         save_in(&dir, &settings).unwrap();
         assert_eq!(load_in(&dir), settings);
@@ -636,7 +823,7 @@ mod tests {
         let dir = temp_dir("bad");
         std::fs::write(
             dir.join("settings.json"),
-            r#"{"effort": "extreme", "autoApprove": true, "textSize": 19, "wallpaper": "neon"}"#,
+            r#"{"effort": "extreme", "autoApprove": true, "textSize": 19, "wallpaper": "neon", "notebook": "yes", "keepThinking": 1}"#,
         )
         .unwrap();
         let settings = load_in(&dir);
@@ -644,6 +831,87 @@ mod tests {
         assert!(settings.auto_approve, "a good value still reads");
         assert_eq!(settings.text_size, 17, "19 is not on the row");
         assert_eq!(settings.wallpaper, "medium", "neon is not on the row");
+        assert!(settings.notebook, "a wrong value is its own default");
+        assert!(!settings.keep_thinking, "a wrong value is its own default");
         std::fs::remove_dir_all(&dir).unwrap();
+
+        // An old file without the part 2 fields loads with their defaults.
+        let dir = temp_dir("old");
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"effort": "high", "autoApprove": false, "textSize": 17, "wallpaper": "medium"}"#,
+        )
+        .unwrap();
+        let settings = load_in(&dir);
+        assert!(settings.notebook, "the notebook defaults to on");
+        assert!(!settings.keep_thinking, "the thoughts default to kept");
+        assert!(settings.notify_finished, "finished defaults to on");
+        assert!(settings.notify_permission, "permission defaults to on");
+        assert!(settings.notify_problems, "problems default to on");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Settings task part 2: the engine arguments — nothing with the
+    /// defaults, both flags when the agent rows change.
+    #[test]
+    fn engine_args_carry_only_the_changed_agent_flags() {
+        assert!(engine_args(&Settings::default()).is_empty());
+        let settings = Settings {
+            notebook: false,
+            keep_thinking: true,
+            ..Settings::default()
+        };
+        assert_eq!(
+            engine_args(&settings),
+            vec!["--no-notebook", "--keep-thinking"]
+        );
+    }
+
+    /// Settings task part 2: each notification switch silences its own kind
+    /// only; the two switchless kinds always go on.
+    #[test]
+    fn wants_follows_the_notification_switches() {
+        let finished = NotifyEvent::TurnFinished {
+            title: "t".to_string(),
+            elapsed: None,
+        };
+        let approval = NotifyEvent::ApprovalNeeded {
+            command: "ls".to_string(),
+        };
+        let limit = NotifyEvent::TurnEndedByLimit;
+        let error = NotifyEvent::TurnEndedByError;
+        let died = NotifyEvent::EngineDied;
+
+        let settings = Settings::default();
+        assert!(wants(&settings, &finished));
+        assert!(wants(&settings, &approval));
+        assert!(wants(&settings, &limit));
+        assert!(wants(&settings, &error));
+        assert!(wants(&settings, &died));
+        assert!(wants(&settings, &NotifyEvent::TurnStopped));
+        assert!(wants(&settings, &NotifyEvent::AutoContinue));
+
+        let settings = Settings {
+            notify_finished: false,
+            ..Settings::default()
+        };
+        assert!(!wants(&settings, &finished));
+        assert!(wants(&settings, &approval));
+
+        let settings = Settings {
+            notify_permission: false,
+            ..Settings::default()
+        };
+        assert!(!wants(&settings, &approval));
+        assert!(wants(&settings, &finished));
+
+        let settings = Settings {
+            notify_problems: false,
+            ..Settings::default()
+        };
+        assert!(!wants(&settings, &limit));
+        assert!(!wants(&settings, &error));
+        assert!(!wants(&settings, &died));
+        assert!(wants(&settings, &finished));
     }
 }
