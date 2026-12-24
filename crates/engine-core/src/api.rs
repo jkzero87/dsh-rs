@@ -808,6 +808,7 @@ pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Re
     let mut conversation = crate::conversation::Conversation::new(slot);
     let options = crate::conversation::RunOptions {
         stops: &[],
+        images: &[],
         max_new,
         eos: &[],
         cancel: None,

@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Instant;
 
-use crate::api::{top_k, Engine};
+use crate::api::{top_k, Engine, ImageRows};
 
 /// One checkpoint of the recurrent state: the position it holds the state at and the bytes `state_save` gave for
 /// it. `pos` is the number of tokens the engine had consumed when the save ran, so a restore puts the state back
@@ -69,6 +69,8 @@ pub struct Sampling {
 pub struct RunOptions<'a> {
     /// Positions the read ends a part at (a snapshot goes there); sorted and deduped inside.
     pub stops: &'a [i64],
+    /// The images the run feeds, sorted by `at`: the `n_rows` positions from each `at` hold the image's mark.
+    pub images: &'a [ImageBlock<'a>],
     /// The most tokens the run makes.
     pub max_new: usize,
     /// A generated token in this list ends the run with `Finish::Stop`.
@@ -158,6 +160,94 @@ pub fn resume_at(live: &[i32], snapshots: &[Snapshot], input: &[i32]) -> usize {
     best
 }
 
+/// The mark of one image: the FNV-1a 64 hash of the image file's bytes folded to a negative i32. The same bytes
+/// give the same mark, and the mark is never 0 or positive, so it never passes for a token id.
+pub fn image_mark(bytes: &[u8]) -> i32 {
+    let mut hash: u64 = 0xcbf29ce484222325; // the FNV-1a 64 offset basis
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3); // the FNV-1a 64 prime
+    }
+    let folded = (hash ^ (hash >> 32)) as i32;
+    if folded < 0 {
+        folded
+    } else if folded > 0 {
+        -folded
+    } else {
+        i32::MIN
+    }
+}
+
+/// One image a run feeds: where it starts in the input and the rows its encoding produced.
+#[derive(Debug, Clone)]
+pub struct ImageBlock<'a> {
+    /// The position the image starts at: the `n_rows` positions from here hold the image's mark.
+    pub at: usize,
+    /// The rows the image's encoding produced.
+    pub rows: &'a ImageRows,
+}
+
+/// The checks over the images of one run, before any engine call: every image has rows and sits inside the input
+/// with the last input token left as text; the images do not overlap and are sorted by `at`; every position an
+/// image holds is negative (its mark), and no negative id sits outside every image; and no stop falls strictly
+/// inside an image.
+pub fn check_images(input: &[i32], images: &[ImageBlock<'_>], stops: &[i64]) -> Result<(), String> {
+    let last = input.len().saturating_sub(1);
+    let mut previous_end = 0usize;
+    for (index, block) in images.iter().enumerate() {
+        let rows = block.rows.n_rows;
+        if rows <= 0 {
+            return Err(format!("check_images: image {index} has no rows"));
+        }
+        let end = block.at + rows as usize;
+        if end > last {
+            return Err(format!(
+                "check_images: image {index} ends at {end}, past the last input token at {last}"
+            ));
+        }
+        if block.at < previous_end {
+            return Err(format!(
+                "check_images: image {index} starts at {}, before the previous image ends at {previous_end}",
+                block.at
+            ));
+        }
+        for (offset, &id) in input[block.at..end].iter().enumerate() {
+            if id >= 0 {
+                return Err(format!(
+                    "check_images: image {index} holds the id {id} at position {}",
+                    block.at + offset
+                ));
+            }
+        }
+        previous_end = end;
+    }
+    for (position, &id) in input.iter().enumerate() {
+        if id < 0
+            && !images
+                .iter()
+                .any(|block| block.at <= position && position < block.at + block.rows.n_rows as usize)
+        {
+            return Err(format!(
+                "check_images: the negative id {id} at position {position} is outside every image"
+            ));
+        }
+    }
+    for &stop in stops {
+        if let Ok(position) = usize::try_from(stop) {
+            for block in images {
+                let end = block.at + block.rows.n_rows as usize;
+                if block.at < position && position < end {
+                    return Err(format!(
+                        "check_images: the stop {stop} falls strictly inside the image at {}",
+                        block.at
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One conversation on one slot: the tokens the engine has consumed (`live`) and the snapshots of the recurrent
 /// state taken along the way.
 #[derive(Debug)]
@@ -221,6 +311,7 @@ impl Conversation {
     ) -> Result<Run, String> {
         let RunOptions {
             stops,
+            images,
             max_new,
             eos,
             cancel,
@@ -229,6 +320,7 @@ impl Conversation {
             grammar,
             sampling,
         } = options;
+        check_images(input, images, stops)?;
         if input.is_empty() {
             return Err("conversation: empty input".to_string());
         }
@@ -283,11 +375,12 @@ impl Conversation {
         self.live.truncate(resume);
 
         // 3. The read: from the resume point to n - 1, in parts that end at each stop between them (sorted, no
-        // repeats) and at n - 1. Each part reads [at, end) at pos at: total is what the whole prompt still has
-        // to read this part included (n - 1 - at), rows_after 0, and more when the part ends before n - 1. After
-        // a part that ends at a stop, the snapshot goes there. The cancel flag goes to every prefill and is
-        // checked after every prefill and before every snapshot: when it is set the read is unknown, so the run
-        // restores the newest kept snapshot instead.
+        // repeats) and at n - 1. Every part goes through read_parts, which reads [from, to) as a sequence: text
+        // up to the next image goes to prefill, the image goes to prefill_image whole, then text again. For text
+        // parts total is what the whole prompt still has to read this part included (n - 1 - at), rows_after 0,
+        // and more when the part ends before n - 1. After a part that ends at a stop, the snapshot goes there.
+        // The cancel flag goes to every prefill and is checked after every part and before every snapshot: when
+        // it is set the read is unknown, so the run restores the newest kept snapshot instead.
         on_event(Event::Resumed(resume));
         let end_all = n - 1;
         let mut stops_ordered: Vec<usize> = Vec::new();
@@ -305,15 +398,9 @@ impl Conversation {
         }
         let mut at = resume;
         for &end in &stops_ordered {
-            engine.prefill(
-                slot,
-                &input[at..end],
-                at as i64,
-                0,
-                (end_all - at) as i32,
-                end < end_all,
-                cancel,
-            )?;
+            if !self.read_parts(engine, input, images, end_all, at, end, cancel)? {
+                return self.cancelled_read(engine, input, resume, start);
+            }
             at = end;
             if cancelled(cancel) {
                 return self.cancelled_read(engine, input, resume, start);
@@ -321,7 +408,9 @@ impl Conversation {
             self.take_snapshot(engine, end as i64)?;
         }
         if at < end_all {
-            engine.prefill(slot, &input[at..end_all], at as i64, 0, (end_all - at) as i32, false, cancel)?;
+            if !self.read_parts(engine, input, images, end_all, at, end_all, cancel)? {
+                return self.cancelled_read(engine, input, resume, start);
+            }
             if cancelled(cancel) {
                 return self.cancelled_read(engine, input, resume, start);
             }
@@ -542,6 +631,78 @@ impl Conversation {
             windows,
             grammar_redraws,
         })
+    }
+
+    /// Reads `[from, to)` as a sequence of parts: text up to the next image goes to prefill, the image goes to
+    /// prefill_image whole, then text again. For a text part total is what the whole prompt still has to read
+    /// this part included (`end_all - at`) and more is true when the part ends before `end_all`; rows_after is 0.
+    /// An image that ends at or before `from` is already read and leaves; a resume point strictly inside an
+    /// image cannot happen and is an error when it does. The cancel flag goes to every prefill and is checked
+    /// after every part: `Ok(false)` comes back when it is set, and the parts before it already went.
+    #[allow(clippy::too_many_arguments)]
+    fn read_parts(
+        &self,
+        engine: &Engine,
+        input: &[i32],
+        images: &[ImageBlock<'_>],
+        end_all: usize,
+        from: usize,
+        to: usize,
+        cancel: Option<&AtomicI32>,
+    ) -> Result<bool, String> {
+        let slot = self.slot;
+        let mut at = from;
+        for block in images {
+            let start = block.at;
+            let end = start + block.rows.n_rows as usize;
+            if end <= from {
+                // The image ends at or before the part's start: already read, it leaves.
+                continue;
+            }
+            if start < from {
+                return Err(format!(
+                    "conversation: position {from} falls inside the image at {start}"
+                ));
+            }
+            if start >= to {
+                // The image sits past this part: the text up to `to` ends it.
+                break;
+            }
+            if start > at {
+                engine.prefill(
+                    slot,
+                    &input[at..start],
+                    at as i64,
+                    0,
+                    (end_all - at) as i32,
+                    start < end_all,
+                    cancel,
+                )?;
+                if cancelled(cancel) {
+                    return Ok(false);
+                }
+            }
+            engine.prefill_image(slot, block.rows, start as i64)?;
+            if cancelled(cancel) {
+                return Ok(false);
+            }
+            at = end;
+        }
+        if at < to {
+            engine.prefill(
+                slot,
+                &input[at..to],
+                at as i64,
+                0,
+                (end_all - at) as i32,
+                to < end_all,
+                cancel,
+            )?;
+            if cancelled(cancel) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The cancel fired during the read: whatever the read did is unknown. End the prompt, take no snapshot, go

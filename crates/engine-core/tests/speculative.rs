@@ -436,6 +436,7 @@ fn serve(
             input,
             RunOptions {
                 stops: &[],
+                images: &[],
                 max_new,
                 eos,
                 cancel: None,

@@ -66,6 +66,7 @@ fn run_resume(
             input,
             RunOptions {
                 stops: &[k as i64],
+                images: &[],
                 max_new: MAX_NEW,
                 eos: &[],
                 cancel: None,
@@ -82,6 +83,7 @@ fn run_resume(
             input,
             RunOptions {
                 stops: &[],
+                images: &[],
                 max_new: MAX_NEW,
                 eos: &[],
                 cancel: None,
@@ -108,6 +110,7 @@ fn run_resume(
             &i2,
             RunOptions {
                 stops: &[],
+                images: &[],
                 max_new: MAX_NEW,
                 eos: &[],
                 cancel: None,
@@ -124,6 +127,7 @@ fn run_resume(
             &i2,
             RunOptions {
                 stops: &[],
+                images: &[],
                 max_new: MAX_NEW,
                 eos: &[],
                 cancel: None,
@@ -155,6 +159,7 @@ fn run_resume(
             input,
             RunOptions {
                 stops: &[k as i64],
+                images: &[],
                 max_new: MAX_NEW,
                 eos: &[],
                 cancel: Some(&*flag),
@@ -185,6 +190,7 @@ fn run_resume(
             input,
             RunOptions {
                 stops: &[k as i64],
+                images: &[],
                 max_new: MAX_NEW,
                 eos: &[],
                 cancel: None,

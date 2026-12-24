@@ -525,6 +525,7 @@ fn serve(
             input,
             RunOptions {
                 stops: &[],
+                images: &[],
                 max_new,
                 eos,
                 cancel: None,
@@ -998,10 +999,13 @@ fn serve_answers_a_refused_grammar_with_err_and_the_next_request_works() {
     let done = lines.next();
     assert!(done.starts_with("BDONE 0 4 length "), "the run ends at max_new: {done}");
     assert!(done.ends_with(" 0 0 4 0 0 0 0"), "no drafts, four single-row windows: {done}");
-    assert_eq!(fake.ends, 1, "the Guard went after the run");
 
     cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
     drop(cmd_tx);
     handle.join().expect("the serve thread joins").expect("serve ends well");
+    // The Guard goes after every run, also after an error or a cancel: the join above proves the serve thread
+    // is through it, so the end is counted here and not right after the BDONE line (the run and the end are
+    // two steps on the serve thread, and the line only proves the first).
+    assert_eq!(fake.ends, 1, "the Guard went after the run");
     assert!(fake.violation.is_none(), "{}", fake.violation.take().unwrap_or_default());
 }

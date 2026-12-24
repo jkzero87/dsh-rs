@@ -11,6 +11,9 @@ mod entry;
 mod serve;
 
 pub use api::{generate, Engine, E5Api, E5Sampling, Generated, ImageRows};
-pub use conversation::{resume_at, Conversation, Event, Finish, Run, RunOptions, Sampling, Snapshot};
+pub use conversation::{
+    check_images, image_mark, resume_at, Conversation, Event, Finish, ImageBlock, Run, RunOptions, Sampling,
+    Snapshot,
+};
 pub use entry::e5_main;
 pub use serve::{im_start_stops, serve, StopIds};

@@ -257,6 +257,7 @@ where
                     input,
                     RunOptions {
                         stops: &stops,
+                        images: &[],
                         max_new: cap,
                         eos,
                         cancel: Some(&cancel),

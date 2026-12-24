@@ -362,6 +362,7 @@ fn run_plain(
         input,
         RunOptions {
             stops,
+            images: &[],
             max_new,
             eos: &[],
             cancel: None,
@@ -658,6 +659,7 @@ fn an_end_token_ends_the_run_and_live_is_right() {
             &input,
             RunOptions {
                 stops: &[],
+                images: &[],
                 max_new: 4,
                 eos: &[101],
                 cancel: None,
@@ -700,6 +702,7 @@ fn a_cancel_during_the_second_part_of_a_read_restores_the_snapshot() {
             &input,
             RunOptions {
                 stops: &[4],
+                images: &[],
                 max_new: 2,
                 eos: &[],
                 cancel: Some(&flag),
@@ -732,6 +735,7 @@ fn a_cancel_during_the_second_part_of_a_read_restores_the_snapshot() {
             &input,
             RunOptions {
                 stops: &[],
+                images: &[],
                 max_new: 2,
                 eos: &[],
                 cancel: None,
@@ -767,6 +771,7 @@ fn a_cancel_while_writing_then_live_plus_two_tokens_continues_with_no_restore() 
             &input,
             RunOptions {
                 stops: &[],
+                images: &[],
                 max_new: 4,
                 eos: &[],
                 cancel: Some(&flag),
@@ -798,6 +803,7 @@ fn a_cancel_while_writing_then_live_plus_two_tokens_continues_with_no_restore() 
             &input2,
             RunOptions {
                 stops: &[],
+                images: &[],
                 max_new: 2,
                 eos: &[],
                 cancel: None,
