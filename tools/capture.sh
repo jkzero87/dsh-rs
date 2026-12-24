@@ -45,7 +45,7 @@ if [ -n "$LIMIT" ]; then
   ENVIRON+=(E5_LIMIT="$LIMIT")
 fi
 
-"${ENVIRON[@]}" "$BIN/basalt-e5" --serve --model "$MODEL" --max-context 131072 --kv int8 \
+env "${ENVIRON[@]}" "$BIN/basalt-e5" --serve --model "$MODEL" --max-context 131072 --kv int8 \
   --drafter dflash2 --max-running 1 --gpu 0 --prompt-cache 0 </dev/null
 code=$?
 if [ $code -ne 0 ]; then
