@@ -24,6 +24,7 @@ use serde_json::Value;
 use crate::conversation::Conversation;
 use crate::compaction::{self, Compactor, Summarizer, UserLedger};
 use crate::live::OpeningMessage;
+use crate::notebook::NOTEBOOK_KIND;
 use crate::repeat::RepeatGuard;
 use crate::{Message, ToolCall};
 
@@ -613,6 +614,23 @@ fn inject_todo_reminder(
     }
 }
 
+/// The notebook at the END of the conversation (2026-12-24): after a
+/// compaction rewrote the conversation, the session's own map and findings
+/// enter as one more user message, logged with kind [`NOTEBOOK_KIND`]. It
+/// goes before the task-list reminder, in the same two places. Without a
+/// notebook, or without a compaction, nothing is pushed.
+fn inject_notebook(
+    conversation: &mut Conversation,
+    compactor: &Compactor,
+    turn: u64,
+    log: &mut impl SessionLog,
+) {
+    if let Some(text) = compactor.notebook_delivery() {
+        conversation.push(&Message::User(text.clone()));
+        log.user_message(turn, &text, NOTEBOOK_KIND);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_logged_inner(
     conversation: &mut Conversation,
@@ -704,6 +722,9 @@ fn run_logged_inner(
         {
             tools.todo_compacted();
         }
+        if let Some((compactor, _)) = compaction.as_ref() {
+            inject_notebook(conversation, compactor, turn, log);
+        }
         inject_todo_reminder(conversation, tools, turn, log);
         let mut request_messages_end = conversation.messages_end();
         let request = conversation.request();
@@ -728,6 +749,7 @@ fn run_logged_inner(
                 // fires once after it, at the END of the conversation, then
                 // the retried request is built.
                 tools.todo_compacted();
+                inject_notebook(conversation, compactor, turn, log);
                 inject_todo_reminder(conversation, tools, turn, log);
                 request_messages_end = conversation.messages_end();
                 let request = conversation.request();

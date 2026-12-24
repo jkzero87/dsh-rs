@@ -1,0 +1,941 @@
+//! The notebook: a working memory that survives compaction (2026-12-24).
+//!
+//! When a compaction replaces old messages with a summary, the model reads
+//! the same files again: 26% of what `read` returned in the sessions with a
+//! compaction. The engine keeps a map of the files the session read, edited
+//! or wrote, and puts it in front of the model after each compaction, as one
+//! user message at the END of the conversation (kind [`NOTEBOOK_KIND`]).
+//! There is no tool to call and no read is refused.
+//!
+//! The state is a fold of the session's own events ([`Notebook::fold`]): the
+//! live [`crate::session_log::SessionWriter`] feeds it every event it writes
+//! and [`crate::session_store::replay_log`] feeds it every event it reads, so
+//! a resumed session holds the notebook the live one held. The delivered text
+//! depends on the files on disk, but it is in the log as a user message: a
+//! resume never renders it again.
+//!
+//! Line numbers: the ranges are the ones the session saw, in the numbering of
+//! that moment. The symbols are read from the file at delivery, so their line
+//! numbers are the current ones.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use dsh_protocol::EventData;
+use serde_json::Value;
+
+use crate::session_store::block_text;
+
+/// The `source.kind` of the delivered message.
+pub const NOTEBOOK_KIND: &str = "notebook";
+/// The first line of every delivered message; the compactor knows the
+/// message by it.
+pub const NOTEBOOK_HEAD: &str = "These are your own notes from this session, kept by the harness across context compactions: use them to open the exact range you need instead of reading whole files again.";
+/// The size limit of one delivered message, in characters.
+pub const NOTEBOOK_MAX_CHARS: usize = 8_000;
+/// After a prune without a summary, no delivery when one happened this many
+/// steps ago or less.
+pub const PRUNE_QUIET_STEPS: u64 = 20;
+/// Files over this size are left out of the map.
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// The characters of symbols one file may take, so one large file does not
+/// use the room of all the others.
+const FILE_SYMBOL_CHARS: usize = 1_000;
+/// A function longer than this lists its first-level `let` lines too.
+const LONG_FUNCTION_LINES: usize = 200;
+/// The room kept for the line that counts what was left out.
+const NOTE_ROOM: usize = 80;
+/// The end of a range that runs to the end of the file (`cat FILE`).
+const TO_END: usize = usize::MAX;
+
+const MAP_HEADING: &str = "Files you used, edited and most recent first. The line ranges are the ones you saw then; the symbols carry their current line numbers:";
+
+/// The part of a file one call showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// Lines `first..=last`, 1-based; the last may be the end of the file.
+    Lines(usize, usize),
+    /// The last N lines (`tail`): only the file on disk says which.
+    Last(usize),
+}
+
+#[derive(Debug, Default, Clone)]
+struct FileNotes {
+    /// Sorted, merged, 1-based and inclusive.
+    ranges: Vec<(usize, usize)>,
+    /// The longest `tail` seen, 0 for none.
+    last_lines: usize,
+    edited: bool,
+    /// The order of its last use among all uses of the session.
+    order: u64,
+}
+
+/// Why a delivery is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    Prune,
+    Summary,
+}
+
+/// One rendered message, with the files its map names.
+pub struct Rendered {
+    pub text: String,
+    pub files: Vec<PathBuf>,
+}
+
+/// The notebook of one session.
+#[derive(Debug, Clone)]
+pub struct Notebook {
+    cwd: PathBuf,
+    home: String,
+    files: HashMap<PathBuf, FileNotes>,
+    /// The calls that wait for their result: name and arguments by call id.
+    calls: HashMap<String, (String, String)>,
+    /// Steps of the whole session, every turn included.
+    step: u64,
+    uses: u64,
+    pending: Option<Pending>,
+    last_delivery: Option<u64>,
+}
+
+impl Notebook {
+    /// An empty notebook of a session that runs in `cwd`.
+    pub fn new(cwd: &Path) -> Self {
+        Notebook {
+            cwd: cwd.to_path_buf(),
+            home: std::env::var("HOME").unwrap_or_default(),
+            files: HashMap::new(),
+            calls: HashMap::new(),
+            step: 0,
+            uses: 0,
+            pending: None,
+            last_delivery: None,
+        }
+    }
+
+    /// Folds one session event. Live and resumed sessions both come through
+    /// here, with the same events in the same order.
+    pub fn fold(&mut self, data: &EventData) {
+        match data {
+            EventData::StepStart(_) => self.step += 1,
+            EventData::ToolCall(call)
+                if matches!(call.name.as_str(), "read" | "edit" | "write" | "bash") =>
+            {
+                self.calls.insert(
+                    call.call_id.clone(),
+                    (call.name.clone(), call.arguments.clone()),
+                );
+            }
+            EventData::ToolResult(result) => {
+                let id = result
+                    .message
+                    .get("source")
+                    .and_then(|source| source.get("callId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let Some((name, arguments)) = self.calls.remove(id) else {
+                    return;
+                };
+                if result.message.get("isError").and_then(Value::as_bool) == Some(true) {
+                    return;
+                }
+                let text = block_text(result.message.get("content").unwrap_or(&Value::Null));
+                self.observe(&name, &arguments, &text);
+            }
+            // The model was asked: what was due has been delivered, or there
+            // was nothing to deliver.
+            EventData::AssistantMessage(_) => self.pending = None,
+            EventData::UserMessage(message)
+                if message.source.get("kind").and_then(Value::as_str) == Some(NOTEBOOK_KIND) =>
+            {
+                self.delivered();
+            }
+            EventData::CompactionSummary(_) => self.pending = Some(Pending::Summary),
+            EventData::CompactionPrune(_) if self.pending.is_none() => {
+                self.pending = Some(Pending::Prune);
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes that the message went out.
+    pub fn delivered(&mut self) {
+        self.pending = None;
+        self.last_delivery = Some(self.step);
+    }
+
+    /// Whether a compaction rewrote the conversation and the model has not
+    /// been told since. A prune alone stays quiet for a while after a
+    /// delivery.
+    pub fn due(&self) -> bool {
+        match self.pending {
+            None => false,
+            Some(Pending::Summary) => true,
+            Some(Pending::Prune) => self
+                .last_delivery
+                .is_none_or(|step| self.step - step > PRUNE_QUIET_STEPS),
+        }
+    }
+
+    /// The message to deliver now, or `None` when none is due or there is
+    /// nothing to say.
+    pub fn delivery(&self) -> Option<String> {
+        if !self.due() {
+            return None;
+        }
+        self.render(true).map(|rendered| rendered.text)
+    }
+
+    /// One successful call: which file, which lines.
+    fn observe(&mut self, name: &str, arguments: &str, text: &str) {
+        let Ok(args) = serde_json::from_str::<Value>(arguments) else {
+            return;
+        };
+        let file_path = args.get("file_path").and_then(Value::as_str);
+        match name {
+            "read" => {
+                let Some(path) = text
+                    .strip_prefix("<path>")
+                    .and_then(|rest| rest.split_once("</path>"))
+                    .map(|(path, _)| PathBuf::from(path))
+                else {
+                    return;
+                };
+                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let last = read_footer_last(text).unwrap_or(0);
+                self.use_file(path, Some(Seen::Lines(offset, last)));
+            }
+            "edit" => {
+                if let Some(path) = file_path {
+                    let path = self.resolve(&self.cwd, path);
+                    self.use_file(path, None).edited = true;
+                }
+            }
+            "write" => {
+                let content = args.get("content").and_then(Value::as_str);
+                if let (Some(path), Some(content)) = (file_path, content) {
+                    let path = self.resolve(&self.cwd, path);
+                    let notes = self.use_file(path, None);
+                    notes.edited = true;
+                    // The model wrote every line of it: older ranges are gone.
+                    notes.last_lines = 0;
+                    notes.ranges.clear();
+                    add_range(&mut notes.ranges, 1, content.lines().count());
+                }
+            }
+            "bash" => {
+                let background = args.get("run_in_background") == Some(&Value::Bool(true));
+                let Some(command) = args.get("command").and_then(Value::as_str) else {
+                    return;
+                };
+                if background || !bash_succeeded(text) {
+                    return;
+                }
+                let mut base = self.cwd.clone();
+                if let Some(dir) = args.get("workdir").and_then(Value::as_str) {
+                    base = base.join(dir);
+                }
+                for read in bash_reads(command) {
+                    let dir = match &read.dir {
+                        Some(dir) => self.resolve(&base, dir),
+                        None => base.clone(),
+                    };
+                    let path = self.resolve(&dir, &read.file);
+                    self.use_file(path, Some(read.seen));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn use_file(&mut self, path: PathBuf, seen: Option<Seen>) -> &mut FileNotes {
+        self.uses += 1;
+        let notes = self.files.entry(path).or_default();
+        notes.order = self.uses;
+        match seen {
+            Some(Seen::Lines(first, last)) => add_range(&mut notes.ranges, first, last),
+            Some(Seen::Last(lines)) => notes.last_lines = notes.last_lines.max(lines),
+            None => {}
+        }
+        notes
+    }
+
+    /// The real path of one argument: `~/` expanded, joined to `base`,
+    /// symlinks resolved when the file is there.
+    fn resolve(&self, base: &Path, path: &str) -> PathBuf {
+        let joined = match path.strip_prefix("~/") {
+            Some(rest) => Path::new(&self.home).join(rest),
+            None => base.join(path),
+        };
+        if let Ok(real) = joined.canonicalize() {
+            return real;
+        }
+        let mut out = PathBuf::new();
+        for component in joined.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+
+    /// The path as the model writes it: relative inside the session's folder.
+    fn shown(&self, path: &Path) -> String {
+        path.strip_prefix(&self.cwd)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Whether the map has this line of this file, for the replay's coverage.
+    /// A `tail` does not count: its lines are not known without the file.
+    pub fn covers(&self, path: &Path, line: usize) -> bool {
+        self.files.get(path).is_some_and(|notes| {
+            notes.ranges.iter().any(|(first, last)| (*first..=*last).contains(&line))
+        })
+    }
+
+    /// The whole message, `None` when the notebook is empty. With `disk` off
+    /// no file is opened: paths and ranges only, for a replay over old logs.
+    ///
+    /// Every file's path and ranges get their room before any symbol does, so
+    /// a file with many symbols never pushes another file out. When even the
+    /// paths do not fit, whole files are dropped from the end and counted.
+    pub fn render(&self, disk: bool) -> Option<Rendered> {
+        let mut files: Vec<(&PathBuf, &FileNotes)> = self.files.iter().collect();
+        files.sort_by_key(|(_, notes)| (!notes.edited, std::cmp::Reverse(notes.order)));
+        let mut lines: Vec<(PathBuf, String, String)> = Vec::new();
+        for (path, notes) in files {
+            let content = if disk {
+                match load(path) {
+                    Some(content) => Some(content),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+            let ranges = notes.current_ranges(content.as_deref());
+            let mut line = format!("- {}", self.shown(path));
+            if notes.edited {
+                line.push_str(" (edited)");
+            }
+            line.push_str(&ranges_text(&ranges, notes.last_lines, disk));
+            let symbols = content
+                .map(|content| symbols_text(path, &content, &ranges))
+                .unwrap_or_default();
+            lines.push((path.clone(), line, symbols));
+        }
+        if lines.is_empty() {
+            return None;
+        }
+
+        let mut text = format!("{NOTEBOOK_HEAD}\n\n{MAP_HEADING}");
+        let mut room = NOTEBOOK_MAX_CHARS.saturating_sub(char_count(&text) + NOTE_ROOM);
+        let mut kept = 0;
+        for (_, line, _) in &lines {
+            let size = char_count(line) + 1;
+            if size > room {
+                break;
+            }
+            room -= size;
+            kept += 1;
+        }
+        let left_out = lines.len() - kept;
+        lines.truncate(kept);
+        for (_, line, symbols) in &lines {
+            text.push('\n');
+            text.push_str(line);
+            let size = char_count(symbols) + 3;
+            if !symbols.is_empty() && size <= room {
+                room -= size;
+                text.push_str("\n  ");
+                text.push_str(symbols);
+            }
+        }
+        if left_out > 0 {
+            text.push_str(&format!("\n({left_out} more files left out, the least recent ones)"));
+        }
+        Some(Rendered {
+            text,
+            files: lines.into_iter().map(|(path, _, _)| path).collect(),
+        })
+    }
+}
+
+impl FileNotes {
+    /// The ranges against the file as it is now: `tail` resolved, everything
+    /// cut at the last line. Without the content, as they were seen.
+    fn current_ranges(&self, content: Option<&str>) -> Vec<(usize, usize)> {
+        let Some(content) = content else {
+            return self.ranges.clone();
+        };
+        let total = content.lines().count();
+        let mut out = Vec::new();
+        for (first, last) in &self.ranges {
+            add_range(&mut out, *first, (*last).min(total));
+        }
+        if self.last_lines > 0 {
+            add_range(&mut out, total.saturating_sub(self.last_lines) + 1, total);
+        }
+        out
+    }
+}
+
+/// Adds `first..=last` to a sorted, merged list; an empty range adds nothing.
+pub fn add_range(ranges: &mut Vec<(usize, usize)>, first: usize, last: usize) {
+    if first == 0 || last < first {
+        return;
+    }
+    ranges.push((first, last));
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (first, last) in ranges.drain(..) {
+        match merged.last_mut() {
+            Some(previous) if first <= previous.1.saturating_add(1) => {
+                previous.1 = previous.1.max(last);
+            }
+            _ => merged.push((first, last)),
+        }
+    }
+    *ranges = merged;
+}
+
+fn ranges_text(ranges: &[(usize, usize)], last_lines: usize, disk: bool) -> String {
+    let mut parts: Vec<String> = ranges
+        .iter()
+        .map(|(first, last)| match *last {
+            TO_END => format!("{first}-end"),
+            last => format!("{first}-{last}"),
+        })
+        .collect();
+    if !disk && last_lines > 0 {
+        parts.push(format!("last {last_lines}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" lines {}", parts.join(", "))
+    }
+}
+
+fn char_count(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// A text file of a reasonable size, or `None`.
+fn load(path: &Path) -> Option<String> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let content = String::from_utf8(fs::read(path).ok()?).ok()?;
+    (!content.contains('\0')).then_some(content)
+}
+
+/// The last line one `read` showed, from the footer
+/// [`crate::read_output::render_read`] writes.
+fn read_footer_last(text: &str) -> Option<usize> {
+    let footer = text.strip_suffix("\n</content>")?.lines().next_back()?;
+    if let Some(rest) = footer.strip_prefix("(End of file - total ") {
+        return rest.split(' ').next()?.parse().ok();
+    }
+    let (_, rest) = footer.split_once("howing lines ")?;
+    let (_, rest) = rest.split_once('-')?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..digits].parse().ok()
+}
+
+// ---------------------------------------------------------------------------
+// Symbols
+// ---------------------------------------------------------------------------
+
+/// One landmark of a file: its current line and how it reads, as `fn load`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Symbol {
+    pub line: usize,
+    pub label: String,
+}
+
+/// The landmarks inside the ranges, as one line of text.
+fn symbols_text(path: &Path, content: &str, ranges: &[(usize, usize)]) -> String {
+    let mut out = String::new();
+    let mut size = 0;
+    let mut left_out = 0;
+    for symbol in symbols(path, content) {
+        if !ranges.iter().any(|(first, last)| (*first..=*last).contains(&symbol.line)) {
+            continue;
+        }
+        let part = format!("{} {}", symbol.line, symbol.label);
+        let part_size = char_count(&part) + 2;
+        if left_out > 0 || size + part_size > FILE_SYMBOL_CHARS {
+            left_out += 1;
+            continue;
+        }
+        size += part_size;
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&part);
+    }
+    if left_out > 0 {
+        out.push_str(&format!(" (+{left_out} more)"));
+    }
+    out
+}
+
+/// A line scanner, not a parser: what looks like a definition at the start of
+/// a line is one. Other languages have no symbols.
+pub fn symbols(path: &Path, content: &str) -> Vec<Symbol> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("rs") => rust_symbols(content),
+        Some("py") => python_symbols(content),
+        Some("md") => markdown_symbols(content),
+        _ => Vec::new(),
+    }
+}
+
+/// The identifier `text` starts with, empty when it starts with none.
+fn identifier(text: &str) -> &str {
+    let end = text
+        .find(|c: char| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+fn rust_symbols(content: &str) -> Vec<Symbol> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut out = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(label) = rust_label(line.trim_start()) else {
+            continue;
+        };
+        let is_function = label.starts_with("fn ");
+        out.push(Symbol { line: index + 1, label });
+        if !is_function {
+            continue;
+        }
+        // The function ends at the first closing brace in its own column.
+        let indent = indent_of(line);
+        let body = &lines[index + 1..];
+        let Some(length) = body
+            .iter()
+            .position(|line| indent_of(line) == indent && line.trim_start().starts_with('}'))
+        else {
+            continue;
+        };
+        if length + 2 <= LONG_FUNCTION_LINES {
+            continue;
+        }
+        for (offset, line) in body[..length].iter().enumerate() {
+            if indent_of(line) != indent + 4 {
+                continue;
+            }
+            let Some(rest) = line.trim_start().strip_prefix("let ") else {
+                continue;
+            };
+            let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+            let name = identifier(rest);
+            let after = rest[name.len()..].trim_start();
+            if !name.is_empty() && (after.starts_with('=') || after.starts_with(':')) {
+                out.push(Symbol {
+                    line: index + 2 + offset,
+                    label: format!("let {name}"),
+                });
+            }
+        }
+    }
+    out.sort_by_key(|symbol| symbol.line);
+    out
+}
+
+/// The label of one line of Rust, when it opens a definition.
+fn rust_label(line: &str) -> Option<String> {
+    let mut rest = line;
+    if let Some(after) = rest.strip_prefix("pub") {
+        rest = match after.strip_prefix('(') {
+            Some(scope) => scope.split_once(')')?.1.trim_start(),
+            None => after.strip_prefix(' ')?,
+        };
+    }
+    // `const fn` is a function, `const NAME` a constant.
+    if let Some(after) = rest.strip_prefix("const ")
+        && !["fn ", "unsafe ", "async ", "extern "].iter().any(|word| after.starts_with(word))
+    {
+        let name = identifier(after);
+        return (!name.is_empty() && name != "_").then(|| format!("const {name}"));
+    }
+    for word in ["const ", "async ", "unsafe ", "extern \"C\" "] {
+        rest = rest.strip_prefix(word).unwrap_or(rest);
+    }
+    if rest.starts_with("impl ") || rest.starts_with("impl<") {
+        let head = rest.split(['{', ';']).next().unwrap_or(rest);
+        let head = head.split(" where").next().unwrap_or(head);
+        return Some(head.trim().to_string());
+    }
+    for word in ["fn", "struct", "enum", "trait", "mod"] {
+        if let Some(after) = rest.strip_prefix(word).and_then(|after| after.strip_prefix(' ')) {
+            let name = identifier(after);
+            return (!name.is_empty()).then(|| format!("{word} {name}"));
+        }
+    }
+    None
+}
+
+fn python_symbols(content: &str) -> Vec<Symbol> {
+    let mut out = Vec::new();
+    for (index, line) in content.lines().enumerate() {
+        let line = line.trim_start();
+        let line = line.strip_prefix("async ").unwrap_or(line);
+        for word in ["def", "class"] {
+            let Some(after) = line.strip_prefix(word).and_then(|after| after.strip_prefix(' '))
+            else {
+                continue;
+            };
+            let name = identifier(after);
+            if !name.is_empty() {
+                out.push(Symbol {
+                    line: index + 1,
+                    label: format!("{word} {name}"),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn markdown_symbols(content: &str) -> Vec<Symbol> {
+    let mut out = Vec::new();
+    let mut fenced = false;
+    for (index, line) in content.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        let level = line.len() - line.trim_start_matches('#').len();
+        if !fenced && (1..=6).contains(&level) && line[level..].starts_with(' ') {
+            out.push(Symbol {
+                line: index + 1,
+                label: line.trim_end().to_string(),
+            });
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The simple bash reads
+// ---------------------------------------------------------------------------
+
+/// One file a bash command showed: the folder `cd` named before it, if any.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BashRead {
+    pub dir: Option<String>,
+    pub file: String,
+    pub seen: Seen,
+}
+
+/// Whether the result says the whole command ran and all its output is here.
+fn bash_succeeded(text: &str) -> bool {
+    let last = text.lines().next_back().unwrap_or("");
+    let failed = ["[exit code: ", "[killed by signal: ", "[timed out after ", "[stopped: "]
+        .iter()
+        .any(|marker| last.starts_with(marker));
+    !failed && !text.contains("[output truncated; full output: ")
+}
+
+/// Commands that only print, so what follows them is not affected.
+const PRINTING: [&str; 9] =
+    ["echo", "printf", "pwd", "true", "grep", "rg", "ls", "wc", "find"];
+/// Of those, the ones that always succeed: `&&` after them always goes on.
+const ALWAYS_SUCCEED: [&str; 5] = ["cd", "echo", "printf", "pwd", "true"];
+
+struct Segment {
+    words: Vec<String>,
+    /// Joined to the one before by `&&`; otherwise by `;`, a new line, or
+    /// nothing.
+    and: bool,
+    /// Its output does not reach the model as it is: a pipe or a redirect.
+    diverted: bool,
+}
+
+/// The files a command showed with `sed -n 'A,Bp'`, `cat`, `head` or `tail`,
+/// alone or in a list with `cd` and commands that only print. Anything the
+/// splitter does not know makes the whole answer empty.
+pub fn bash_reads(command: &str) -> Vec<BashRead> {
+    let Some(segments) = split_command(command) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut dir: Option<String> = None;
+    // Whether this segment ran for sure, and succeeded for sure.
+    let mut sure = true;
+    for (index, segment) in segments.iter().enumerate() {
+        // The command as a whole succeeded, so a run of `&&` up to the end
+        // ran in full.
+        let runs = !segment.and || sure || segments[index..].iter().all(|later| later.and);
+        let name = segment.words[0].as_str();
+        if name == "cd" {
+            let [_, target] = segment.words.as_slice() else {
+                return Vec::new();
+            };
+            if !runs || target == "-" {
+                return Vec::new();
+            }
+            dir = Some(match dir {
+                Some(dir) if !target.starts_with(['/', '~']) => format!("{dir}/{target}"),
+                _ => target.clone(),
+            });
+        } else if matches!(name, "sed" | "cat" | "head" | "tail") {
+            if runs && !segment.diverted {
+                for (file, seen) in reader(&segment.words).unwrap_or_default() {
+                    out.push(BashRead { dir: dir.clone(), file, seen });
+                }
+            }
+            // An in-place edit is not a read, and `sed` can write.
+            if name == "sed" && segment.words.get(1).is_none_or(|flag| flag != "-n") {
+                return Vec::new();
+            }
+        } else if !PRINTING.contains(&name) {
+            return Vec::new();
+        }
+        sure = runs && !segment.diverted && ALWAYS_SUCCEED.contains(&name);
+    }
+    out
+}
+
+/// The files and lines of one reading command, `None` for any other form.
+fn reader(words: &[String]) -> Option<Vec<(String, Seen)>> {
+    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    let is_file = |word: &str| !word.is_empty() && !word.starts_with('-');
+    let mut out = Vec::new();
+    match words[0].as_str() {
+        "cat" => {
+            let files = args.strip_prefix(&["-n"]).unwrap_or(&args);
+            if files.is_empty() || !files.iter().all(|file| is_file(file)) {
+                return None;
+            }
+            for file in files {
+                out.push((file.to_string(), Seen::Lines(1, TO_END)));
+            }
+        }
+        "sed" => {
+            let ["-n", script, file] = args.as_slice() else {
+                return None;
+            };
+            if !is_file(file) {
+                return None;
+            }
+            for part in script.split(';') {
+                let range = part.trim().strip_suffix('p')?;
+                let (first, last) = range.split_once(',').unwrap_or((range, range));
+                let first: usize = first.trim().parse().ok()?;
+                let last = match last.trim() {
+                    "$" => TO_END,
+                    last => last.parse().ok()?,
+                };
+                out.push((file.to_string(), Seen::Lines(first, last)));
+            }
+        }
+        name @ ("head" | "tail") => {
+            let (count, file) = match args.as_slice() {
+                [file] if is_file(file) => ("10", file),
+                ["-n", count, file] if is_file(file) => (*count, file),
+                [flag, file] if is_file(file) => {
+                    let count = flag.strip_prefix("-n").or(flag.strip_prefix('-'))?;
+                    (count, file)
+                }
+                _ => return None,
+            };
+            let from = count.strip_prefix('+');
+            let digits = from.unwrap_or(count);
+            if !digits.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let count: usize = digits.parse().ok()?;
+            let seen = match (name, from) {
+                ("head", None) => Seen::Lines(1, count),
+                ("tail", None) => Seen::Last(count),
+                ("tail", Some(_)) => Seen::Lines(count.max(1), TO_END),
+                _ => return None,
+            };
+            out.push((file.to_string(), seen));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Splits a command into its segments, or `None` when it holds anything but
+/// plain words, quotes, `;`, `&&`, `|`, new lines and simple redirects.
+fn split_command(command: &str) -> Option<Vec<Segment>> {
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word: Option<String> = None;
+    let (mut and, mut diverted, mut piped) = (false, false, false);
+    let mut chars = command.trim().chars().peekable();
+    loop {
+        let next = chars.next();
+        match next {
+            None | Some(';' | '\n' | '|' | '&') => {
+                words.extend(word.take());
+                let double = next.is_some() && chars.peek() == next.as_ref();
+                let is_pipe = next == Some('|');
+                if (next == Some('&')) != double && next != Some('\n') {
+                    // A lone `&`, `||`, or `;;`.
+                    return None;
+                }
+                if words.is_empty() {
+                    // A blank line between commands, or a dangling operator.
+                    if next == Some('\n') && !and && !piped {
+                        continue;
+                    }
+                    if next.is_none() && !and && !piped {
+                        break;
+                    }
+                    return None;
+                }
+                if !piped {
+                    segments.push(Segment {
+                        words: std::mem::take(&mut words),
+                        and,
+                        diverted: diverted || is_pipe,
+                    });
+                }
+                // The later parts of a pipeline read the pipe: not kept.
+                words.clear();
+                piped = is_pipe;
+                diverted = false;
+                if !is_pipe {
+                    and = next == Some('&');
+                }
+                if next == Some('&') {
+                    chars.next();
+                }
+                if next.is_none() {
+                    break;
+                }
+            }
+            Some(c) if c.is_whitespace() => words.extend(word.take()),
+            Some('\'') => {
+                let word = word.get_or_insert_default();
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            Some('"') => {
+                let word = word.get_or_insert_default();
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '$' | '`' => return None,
+                        '\\' => match chars.next()? {
+                            c @ ('"' | '\\' | '$' | '`') => word.push(c),
+                            c => word.extend(['\\', c]),
+                        },
+                        c => word.push(c),
+                    }
+                }
+            }
+            Some('>') => {
+                // `2>/dev/null` and `2>&1` leave stdout alone.
+                let only_stderr = word.as_deref() == Some("2");
+                if only_stderr {
+                    word = None;
+                }
+                words.extend(word.take());
+                while chars.peek().is_some_and(|c| *c == ' ' || *c == '>') {
+                    chars.next();
+                }
+                let mut target = String::new();
+                while let Some(c) = chars.next_if(|c| !c.is_whitespace() && !";|".contains(*c)) {
+                    target.push(c);
+                }
+                if only_stderr && !matches!(target.as_str(), "/dev/null" | "&1") {
+                    return None;
+                }
+                diverted |= !only_stderr;
+            }
+            Some('$' | '`' | '\\' | '(' | ')' | '{' | '}' | '<' | '*' | '?' | '[' | '#' | '!') => {
+                return None;
+            }
+            Some(c) => word.get_or_insert_default().push(c),
+        }
+    }
+    Some(segments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_merge_when_they_touch() {
+        let mut ranges = Vec::new();
+        for (first, last) in [(40, 60), (1, 10), (11, 20), (50, 70), (0, 5), (9, 3), (90, TO_END)] {
+            add_range(&mut ranges, first, last);
+        }
+        assert_eq!(ranges, vec![(1, 20), (40, 70), (90, TO_END)]);
+    }
+
+    #[test]
+    fn only_certain_bash_reads_count() {
+        let reads = |command: &str| -> Vec<(String, Seen)> {
+            bash_reads(command)
+                .into_iter()
+                .map(|read| match read.dir {
+                    Some(dir) => (format!("{dir}/{}", read.file), read.seen),
+                    None => (read.file, read.seen),
+                })
+                .collect()
+        };
+        let one = |file: &str, seen: Seen| vec![(file.to_string(), seen)];
+        assert_eq!(reads("sed -n '5,9p' a.rs"), one("a.rs", Seen::Lines(5, 9)));
+        assert_eq!(reads("cat -n a.rs 2>/dev/null"), one("a.rs", Seen::Lines(1, TO_END)));
+        assert_eq!(reads("head -30 a.rs"), one("a.rs", Seen::Lines(1, 30)));
+        assert_eq!(reads("tail -n +7 a.rs"), one("a.rs", Seen::Lines(7, TO_END)));
+        assert_eq!(reads("tail -n 7 a.rs"), one("a.rs", Seen::Last(7)));
+        assert_eq!(
+            reads("cd app && grep -n \"a\\|b\" x.rs | head -5; echo '--- $x'; sed -n 1,20p x.rs"),
+            one("app/x.rs", Seen::Lines(1, 20))
+        );
+        for unsure in [
+            "cat a.rs | head -5",
+            "cat a.rs > b.rs",
+            "cat $FILE",
+            "cat *.rs",
+            "cat <<EOF",
+            "sed -i 's/a/b/' a.rs",
+            "sed -n '/fn/p' a.rs",
+            "cargo test && cat a.rs",
+            "grep x y && cat a.rs; true",
+            "for f in a b; do cat a.rs; done",
+            "cat a.rs || cat b.rs",
+            "cat a.rs &",
+        ] {
+            assert_eq!(reads(unsure), vec![], "{unsure}");
+        }
+    }
+
+    #[test]
+    fn a_read_result_says_which_lines_it_showed() {
+        let text: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        let last = |offset, limit| {
+            let shown = crate::read_output::render_read("/f", "/f", &text, offset, limit);
+            read_footer_last(&shown.expect("the read is valid"))
+        };
+        assert_eq!(last(Some(5), Some(10)), Some(14));
+        assert_eq!(last(Some(5), None), Some(30));
+    }
+}
