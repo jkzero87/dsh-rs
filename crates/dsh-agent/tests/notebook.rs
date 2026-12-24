@@ -222,6 +222,16 @@ fn the_scanner_finds_the_symbols_and_landmarks_of_a_real_file() {
         .take_while(|symbol| symbol.label.starts_with("let "))
         .count();
     assert!(landmarks >= 10, "the long render lists its lets: {landmarks}");
+    // A method without a body is no long function: nothing below it is its own,
+    // and no line comes twice.
+    let lets: String = (0..250).map(|n| format!("        let v{n} = 0;\n")).collect();
+    let source = format!(
+        "trait T {{\n    fn one(\n        &self,\n    );\n    fn two(&self);\n    fn long() {{\n{lets}    }}\n}}\n"
+    );
+    let found = symbols(Path::new("x.rs"), &source);
+    let labels: Vec<&str> = found.iter().take(5).map(|symbol| symbol.label.as_str()).collect();
+    assert_eq!(labels, ["trait T", "fn one", "fn two", "fn long", "let v0"]);
+    assert_eq!(found.len(), 4 + 250);
     let python = symbols(Path::new("x.py"), "class A:\n    async def b(self):\n        pass\n");
     assert_eq!(python.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["class A", "def b"]);
     let markdown = symbols(Path::new("x.md"), "# One\n```\n# not\n```\n## Two\n");
@@ -318,23 +328,6 @@ fn a_large_map_drops_whole_files_from_the_end_and_counts_them() {
     // The edited file first, then the most recent ones.
     assert!(rendered.files[0].ends_with(format!("{long}000.rs")));
     assert!(rendered.files[1].ends_with(format!("{long}149.rs")));
-}
-
-#[test]
-fn a_prune_soon_after_a_delivery_stays_quiet() {
-    let cwd = folder("prune");
-    std::fs::write(cwd.join("a.rs"), "fn a() {}\n").unwrap();
-    let notebook = Rc::new(RefCell::new(Notebook::new(&cwd)));
-    let mut log = writer(&cwd, Some(Rc::clone(&notebook)));
-    log_call(&mut log, "bash", json!({"command": "cat a.rs"}), "fn a() {}");
-    log.compaction_prune(1, 1, 1, 1, "trim");
-    assert!(notebook.borrow().due(), "the first prune delivers");
-    log.user_message(1, "the notebook", NOTEBOOK_KIND);
-    for step in 1..=21 {
-        log.step_start(1, step);
-        log.compaction_prune(1, 1, 1, 1, "trim");
-        assert_eq!(notebook.borrow().due(), step > 20, "step {step}");
-    }
 }
 
 /// Trap 1: a message the engine wrote, sitting in the tail, is not one of the

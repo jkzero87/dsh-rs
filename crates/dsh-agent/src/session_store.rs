@@ -75,6 +75,7 @@ use serde_json::Value;
 
 use crate::agent_loop::{INTERRUPTED_NOT_STARTED, INTERRUPTED_STARTED};
 use crate::compaction::{CHECKPOINT_PREAMBLE, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG, UserLedger};
+use crate::forget::{CARD_MODE, THINKING_MODE};
 use crate::notebook::Notebook;
 use crate::session_log::{FILE_NAME, encode_segment, ensure_dir_0700, now_ms, uuid_v4};
 use crate::{Message, ToolCall};
@@ -1307,6 +1308,33 @@ fn apply_prune(
             messages.len()
         ));
     }
+    // The mode: "trim" prunes, "mask" masks. A log written before masking
+    // existed carries no mode and rebuilds as a trim. Forget by use has two
+    // more, and their events carry the text itself.
+    let mode = data.extra.get("mode").and_then(Value::as_str).unwrap_or("trim");
+    if matches!(mode, CARD_MODE | THINKING_MODE) {
+        let text = data.extra.get("content").and_then(Value::as_str);
+        let old = match &mut messages[start] {
+            Message::ToolResult { content, .. } if mode == CARD_MODE => content,
+            Message::Assistant { reasoning_content, .. } if mode == THINKING_MODE => reasoning_content,
+            _ => {
+                return Err(format!(
+                    "{}: compaction/prune at seq {seq}: message {start} is not what the mode \
+                     '{mode}' rewrites",
+                    path.display()
+                ));
+            }
+        };
+        let Some(text) = text else {
+            return Err(format!(
+                "{}: compaction/prune at seq {seq} carries no content — the log does not say \
+                 what the message became",
+                path.display()
+            ));
+        };
+        *old = text.to_string();
+        return Ok(());
+    }
     let (Some(head), Some(tail)) = (
         data.extra.get("headChars").and_then(Value::as_u64),
         data.extra.get("tailChars").and_then(Value::as_u64),
@@ -1317,9 +1345,6 @@ fn apply_prune(
             path.display()
         ));
     };
-    // The mode: "trim" prunes, "mask" masks. A log written before masking
-    // existed carries no mode and rebuilds as a trim.
-    let mode = data.extra.get("mode").and_then(Value::as_str).unwrap_or("trim");
     match &mut messages[start] {
         Message::ToolResult { content, .. } => match mode {
             "trim" => {
@@ -1351,7 +1376,7 @@ fn apply_prune(
 /// and text (last block wins, empty text is no text) and the tool-call
 /// blocks in order — the same shape [`crate::agent_loop`] builds in
 /// memory, so a resumed request carries the same bytes.
-fn assistant_parts(message: &Value) -> (Option<String>, String, Vec<ToolCall>) {
+pub(crate) fn assistant_parts(message: &Value) -> (Option<String>, String, Vec<ToolCall>) {
     let mut text = String::new();
     let mut reasoning_content = String::new();
     let mut tool_calls = Vec::new();

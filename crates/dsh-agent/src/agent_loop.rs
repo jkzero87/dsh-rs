@@ -339,6 +339,22 @@ pub trait SessionLog {
         tail_chars: u64,
         mode: &str,
     );
+    /// Forget by use: a `compaction/prune` that carries its new text, because
+    /// no budget rebuilds it. `mode` is `card` (a tool result, with the file
+    /// `lines` that stand whole on it) or `thinking` (the reasoning of a
+    /// reply). Default: records nothing.
+    fn compaction_rewrite(
+        &mut self,
+        _message_index: u64,
+        _shadowed_token_count: u64,
+        _mode: &str,
+        _content: &str,
+        _lines: &[(usize, usize)],
+    ) {
+    }
+    /// Forget by use: what one prune batch did, after its events. Default:
+    /// records nothing.
+    fn compaction_batch(&mut self, _batch: &compaction::Batch) {}
     /// Piece 9d: `llm/retry` for one failed model attempt the live model
     /// retried — `record` carries the attempt number, the wait before the
     /// next attempt (0 when no attempt follows), and the failure text.
