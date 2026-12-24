@@ -4177,3 +4177,20 @@ TOOLS OK
 ```
 
 Basalt's guard redrew nothing in the seven steps, so the redraw path has only been tested with the fake model.
+
+## E5h: daily speed (2026-12-23)
+
+```
+step 1: n 8761 8761  resumed 0 0  tokens 579 193  finish stop stop  tok_s 177.1 197.9  calls 2/2 2/2
+step 2: n 9021 9021  resumed 8757 8757  tokens 201 126  finish stop stop  tok_s 173.1 189.4  calls 1/1 1/1
+step 3: n 9964 9964  resumed 9017 9017  tokens 230 166  finish stop stop  tok_s 208.5 240.6  calls 1/1 1/1
+step 4: n 11143 11143  resumed 9960 9960  tokens 586 694  finish stop stop  tok_s 171.3 177.5  calls 0/0 0/0
+step 5: n 11839 11839  resumed 11139 11139  tokens 207 277  finish stop stop  tok_s 188.0 201.6  calls 1/1 1/1
+step 6: n 14128 14128  resumed 11835 11835  tokens 222 255  finish stop stop  tok_s 268.2 253.3  calls 2/2 2/2
+step 7: n 16246 16246  resumed 14124 14124  tokens 924 1218  finish stop stop  tok_s 180.8 176.1  calls 0/0 0/0
+basalt: 2949 tokens in 16.0 s
+basalt-e5: 2929 tokens in 15.5 s
+DAILY DONE
+```
+
+Before round_begin a real session ran at 119 tok/s (46 replies, scratch/e5/daily1.log).

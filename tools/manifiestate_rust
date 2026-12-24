@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # Start Qwen4-35B-A3B NVFP4 on Rustia (engine-server + basalt-e5, :8094), then follow the server log.
 #
+# engine-server runs under tools/engine_watch.sh, which waits for it: if the engine dies on its
+# own (exit 3) or panics (exit 134) after living at least 60 s (WATCH_MIN_LIFE_S), the watcher
+# waits for the GPU to free (nvidia-smi under WATCH_FREE_MIB MiB, 240 s max) and starts it
+# again; a signal (chao) or a failed load exits without restarting. The watcher gets the same
+# flags, the same environment and writes to the same log.
+#
 # Same structure as manifiestate_qwen4: setsid + nohup, stdin from /dev/null, output to its log,
 # PID recorded in $RUN; `chao` stops it (the listener on :8094 is engine-server, and basalt-e5
-# is its child, so stop_port's listener + descendants cover both processes). Refuses to start
-# if :8092, :8093 or :8094 is listening.
+# is its child, so stop_port's listener + descendants cover both processes; engine_watch then
+# sees the signal's exit code and does not restart). Refuses to start if :8092, :8093 or
+# :8094 is listening.
 #
 # The repo is found through the symlink this script may be reached by (readlink -f of $0), so
 # tools/manifiestate_rust works from ~/bin too. MODEL and KEYFILE are the lines of
@@ -68,7 +75,8 @@ fi
 
 LOG=~/logs/qwen4_rust_$STAMP.log
 E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
-  setsid nohup "$REPO/target/release/engine-server" \
+  setsid nohup "$REPO/tools/engine_watch.sh" \
+  "$REPO/target/release/engine-server" \
   --listen 0.0.0.0:$PORT \
   --api-key-file "$KEYFILE" \
   --model-name "$MODEL_NAME" \

@@ -121,7 +121,7 @@ Base: Basalt at 4 bits with an agent-tuned draft model (RESULTS.md, 2026-12-23).
   - [x] E5b bridge: Rust drives Basalt's loaded model (native/e5, crates/engine-core); both sides written and linked; GPU check 2026-12-23: 128/128 tokens equal on p500, p4k and p32k
   - [x] E5c scheduler: one simple queue
   - [x] E5d conversation memory in Rust: state snapshots
-  - [x] E5f draft windows (own lookup drafts pending)
+  - [x] E5f draft windows; the own lookup drafts are dropped, because Basalt had them on in the daily speed check (2026-12-23) and the speed was the same
   - [x] E5g sampling, then the tool grammar
   - [ ] E5h daily use: Rustia on engine-server + basalt-e5 (tools/manifiestate_rust); no images yet
 
