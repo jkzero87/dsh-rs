@@ -203,13 +203,50 @@ pub fn nn_new_session_glow() -> Hsla {
     nn_hex(0xFF2E88, 0x33)
 }
 
-/// Session rows: hover `#22E4F214`, active `#22E4F224` (skin.css).
+/// The hover tint (skin.css `--nn-row-hover` `#22E4F214`): the composer's
+/// hover keeps it. The sidebar rows left the row hover for the card edge
+/// (Rustia redesign 2, Juan 2026-12-24).
 pub fn nn_row_hover() -> Hsla {
     nn_hex(0x22E4F2, 0x14)
 }
 
-pub fn nn_row_active() -> Hsla {
-    nn_hex(0x22E4F2, 0x24)
+// ---------------------------------------------------------------------------
+// Session cards (Rustia redesign 2, Juan 2026-12-24): every sidebar row is a
+// card — radius 10, a 1 px edge, 12 px by 10 px of padding — with the lit
+// colours for the open session and the running one.
+// ---------------------------------------------------------------------------
+
+/// The resting card edge: `#1C8F9C`.
+pub fn nn_row_card_border() -> Hsla {
+    Hsla::from(rgb(0x1C8F9C))
+}
+
+/// The resting card fill: `#061E28` at alpha `0xE0`, over the wallpaper.
+pub fn nn_row_card_bg() -> Hsla {
+    nn_hex(0x061E28, 0xE0)
+}
+
+/// The open session's and the running session's card fill: `#084250` at
+/// alpha `0xE0`. Their edge is [`nn_cyan`] `#22E4F2`.
+pub fn nn_row_open_bg() -> Hsla {
+    nn_hex(0x084250, 0xE0)
+}
+
+/// The running card's shadow: `#22E4F2` at alpha `0x55`, 14 px blur.
+pub fn nn_row_running_glow() -> Hsla {
+    nn_hex(0x22E4F2, 0x55)
+}
+
+/// The running card's progress bar track: `#17474D` (the same colour as
+/// [`nn_line`], kept its own name at the bar's use).
+pub fn nn_progress_track() -> Hsla {
+    Hsla::from(rgb(0x17474D))
+}
+
+/// The running card's progress bar fill: `#FFB347` (the same amber as
+/// [`nn_amber`], kept its own name at the bar's use).
+pub fn nn_progress_fill() -> Hsla {
+    Hsla::from(rgb(0xFFB347))
 }
 
 /// User-bubble glow: `-4px 0 14px #FF2E8822` (skin.css).

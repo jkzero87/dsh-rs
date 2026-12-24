@@ -1444,21 +1444,21 @@ impl Render for ChatView {
             })
             .text_sm()
             .child("☰");
-        // The brand cell (Rustia redesign 1 point 3): the JKZERO logo and,
-        // from a 300 px sidebar up, the two lines under it. With the
-        // sidebar open the toggle plus the cell span exactly the sidebar's
-        // width — while it is dragged too — and with it closed the cell is
-        // as wide as its content. The cell carries the brand's background
-        // and a 1 px #22E4F2 right border.
+        // The brand cell (Rustia redesign 2, Juan 2026-12-24): the logo left
+        // the title bar for the sidebar. The cell keeps its width rule, its
+        // 1 px #22E4F2 right border and the two lines under the brand, always
+        // shown: open, the toggle plus the cell span exactly the sidebar's
+        // width — while it is dragged too — and the border lands on the
+        // sidebar's edge; closed, the cell is as wide as its content. The
+        // nn_title_left background lives on the group below, so it also
+        // covers the toggle, from the window's left edge, with no gap.
         let brand_cell = div()
             .id("brand-cell")
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.))
             .px(px(10.))
             .h(theme::TITLE_H)
-            .bg(theme::nn_title_left())
             .border_r_1()
             .border_color(Hsla::from(rgb(0x22E4F2)))
             .on_prepaint({
@@ -1468,37 +1468,30 @@ impl Render for ChatView {
                 }
             })
             .child(
-                img("brand_logo.svg")
-                    .w(px(147.))
-                    .h(px(36.))
-                    .object_fit(ObjectFit::Contain)
-                    .with_fallback(|| div().into_any_element()),
-            )
-            .when(self.sidebar && sidebar_width >= 300., |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_size(px(18.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::nn_ink())
-                                .whitespace_nowrap()
-                                .child("Rustia"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .text_color(theme::nn_dim_ink())
-                                .whitespace_nowrap()
-                                .child("local agent"),
-                        ),
-                )
-            });
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::nn_ink())
+                            .whitespace_nowrap()
+                            .child("Rustia"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .text_color(theme::nn_dim_ink())
+                            .whitespace_nowrap()
+                            .child("local agent"),
+                    ),
+            );
         // The toggle plus the brand cell: with the sidebar open the group
         // spans the live sidebar width (the drag resizes it every frame);
-        // closed, the group is as wide as its content.
+        // closed, the group is as wide as its content. The brand background
+        // covers the group — the toggle included — from the window's left
+        // edge, with no gap.
         let left_group = if self.sidebar {
             div()
                 .flex()
@@ -1506,6 +1499,7 @@ impl Render for ChatView {
                 .items_center()
                 .flex_shrink_0()
                 .w(px(sidebar_width))
+                .bg(theme::nn_title_left())
                 .child(sidebar_toggle)
                 .child(brand_cell.flex_1())
         } else {
@@ -1514,6 +1508,7 @@ impl Render for ChatView {
                 .flex_row()
                 .items_center()
                 .flex_shrink_0()
+                .bg(theme::nn_title_left())
                 .child(sidebar_toggle)
                 .child(brand_cell)
         };
@@ -1840,8 +1835,8 @@ impl Render for ChatView {
         let sidebar_part = if self.sidebar {
             sidebar_width
         } else {
-            // The toggle plus the logo-only brand cell, closed.
-            210.
+            // The toggle plus the brand cell (the two lines), closed.
+            150.
         };
         // The project cell: 14 px of padding each side around the 140 px
         // text cap; closed, the session name and the hairline join it.
@@ -2821,7 +2816,7 @@ fn new_session_id() -> String {
 const TASK_ROW_MIN_WORKED_MS: u64 = 120_000;
 
 /// Asset source (piece 10 step 5): the kit's icon catalog plus the app's
-/// own embedded assets — `assets/brand_logo.svg`, the title bar's brand
+/// own embedded assets — `assets/brand_logo.svg`, the sidebar's brand
 /// logo, baked in at compile time so the window shows it even before the
 /// theme files are copied.
 struct AppAssets;

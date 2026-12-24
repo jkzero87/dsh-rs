@@ -4,20 +4,25 @@ impl ChatView {
 
     pub(crate) fn sidebar_block(&mut self, window: &Window, cx: &mut Context<Self>, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, sidebar_width: f32) -> Option<AnyElement> {
         // The sidebar (design task step 4, sidebar task step 2): a column
-        // with the new-session button and the session rows, grouped under hud
-        // labels by the local date of the last update. The rows container
-        // scrolls on its own; the layout test guards it inside the window.
+        // with the brand logo, the new-session button and the session rows,
+        // grouped under labels by the local date of the last update. The rows
+        // container scrolls on its own; the layout test guards it inside the
+        // window. Rustia redesign 2 (Juan 2026-12-24): every row — the task
+        // rows, the quick chats too — is a card (radius 10, a 1 px edge,
+        // 12 px by 10 px of padding), the open session and the running one
+        // carry the lit colours, the card waiting for approval wears the
+        // amber edge, and the running one adds a progress bar at its bottom.
         // Three row kinds (sidebar task step 2): a task row (change reports,
         // 2 minutes or more of worked time, running or waiting) shows the
         // engine's label under a status mark, over a muted folder · worked ·
         // ±lines line with the clock time at the right edge; a running row
         // adds "RUNNING n/m · elapsed · time left" (correction 1b: the time
         // left is that row's own session's estimate) and the current task
-        // item; everything
-        // else is a quick chat — one muted line with the label and the clock
-        // time. Hovering any row shows a tooltip with the full label, path,
-        // turns and files changed; the active row keeps its teal background
-        // and gains a 3 px cyan left bar.
+        // item; everything else is a quick chat — one muted line with the
+        // label and the clock time. Hovering any row shows a tooltip with
+        // the full label, path, turns and files changed; the hover only
+        // tracks while the pointer is inside the window (the tooltip bug,
+        // below).
         let sidebar = self.sidebar.then(|| {
             // Design task step 4: group the rows by the local date of the
             // last update. The server sends them newest-first, so a group's
@@ -82,6 +87,12 @@ impl ChatView {
                             step_text: count
                                 .as_ref()
                                 .map(|c| format!("{} {}/{}", c.word, c.current, c.total)),
+                            // Rustia redesign 2 (Juan 2026-12-24): the same
+                            // fraction the title bar's steps use —
+                            // `StepCount::progress` — for the running card's
+                            // progress bar. None with no task list: the bar
+                            // does not draw.
+                            progress: count.as_ref().map(|c| c.progress as f32),
                             // Window dock task STEP 2: the step text next to
                             // the counter already says "STEP 3/4" — the item
                             // text does not repeat it (display only).
@@ -105,18 +116,39 @@ impl ChatView {
                 }
                 let weak_row = weak.clone();
                 let session_id = row.id.clone();
-                // Piece 10 step 5: the skin's row states — active
-                // `#22E4F224`, hover `#22E4F214` (skin.css).
-                let row_bg = if active {
-                    theme::nn_row_active()
+                // Rustia redesign 2 (Juan 2026-12-24): every row is a card —
+                // radius 10, a 1 px edge, 12 px by 10 px of padding. The open
+                // session and the running one carry the lit colours; the card
+                // waiting for approval wears the amber edge. The 3 px bar on
+                // the active row's left edge goes away.
+                let card_open = active || row.running;
+                let card_bg = if card_open {
+                    theme::nn_row_open_bg()
                 } else {
-                    Hsla::transparent_black()
+                    theme::nn_row_card_bg()
+                };
+                let card_border = if row.waiting_approval {
+                    theme::nn_amber()
+                } else if card_open {
+                    theme::nn_cyan()
+                } else {
+                    theme::nn_row_card_border()
                 };
                 // Sidebar task step 2, dock-polish task STEP 3: the hover
                 // tooltip — full label, full path, turns, worked time,
                 // finish clock and change reports. The hover opens the card
                 // beside the sidebar after 500 ms (the show task in
                 // ChatView); the row's bounds feed its placement.
+                //
+                // The tooltip bug (Juan 2026-12-24): GPUI keeps the last
+                // pointer position, so once the pointer leaves the window the
+                // next redraw would count the row under the old position as
+                // hovered again and the tooltip card would come back. The
+                // hover listener and the hover style attach only while the
+                // pointer is inside the window; without the listener the
+                // row's hover state stays false, and the tooltip works again
+                // when the pointer returns.
+                let pointer_in = pointer_inside(window);
                 let tooltip_data = RowTooltip {
                     id: row.id.clone(),
                     label: row.label.clone(),
@@ -128,24 +160,29 @@ impl ChatView {
                     added: row.added,
                     removed: row.removed,
                 };
-                let weak_hover = weak.clone();
-                let hover_id = row.id.clone();
                 let mut row_el = div()
                     .id(format!("session-row-{}", row.id))
                     .relative()
                     .flex()
                     .flex_col()
-                    .px_3()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(card_border)
+                    .bg(card_bg)
                     .cursor_pointer()
-                    .bg(row_bg)
                     .on_prepaint({
                         let probe = probe.clone();
                         let key = format!("session-row-{}", row.id);
                         move |bounds, _, _| {
                             probe.borrow_mut().insert(key.clone(), bounds);
                         }
-                    })
-                    .on_hover(move |hovered: &bool, _: &mut Window, cx: &mut App| {
+                    });
+                if pointer_in {
+                    let weak_hover = weak.clone();
+                    let hover_id = row.id.clone();
+                    row_el = row_el.on_hover(move |hovered: &bool, _: &mut Window, cx: &mut App| {
                         let Some(view) = weak_hover.upgrade() else {
                             return;
                         };
@@ -165,22 +202,23 @@ impl ChatView {
                             }
                         });
                     });
-                if row.running || is_task {
-                    row_el = row_el.py_2();
-                } else {
-                    // Sidebar task step 2: quick chats get less vertical
-                    // padding than task and running rows.
-                    row_el = row_el.py_1();
+                    // Hover: the card's edge goes cyan (the open session is
+                    // already cyan, so it does not change there).
+                    row_el = row_el.hover(|style| style.border_color(theme::nn_cyan()));
                 }
-                row_el = row_el
-                    .when(!active, |this| {
-                        this.hover(|style| style.bg(theme::nn_row_hover()))
-                    })
-                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                        if let Some(view) = weak_row.upgrade() {
-                            view.update(cx, |v, cx| v.open_session(&session_id, cx));
-                        }
-                    });
+                row_el = row_el.on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    if let Some(view) = weak_row.upgrade() {
+                        view.update(cx, |v, cx| v.open_session(&session_id, cx));
+                    }
+                });
+                if row.running {
+                    // The running card's shadow: 14 px blur, #22E4F2 at
+                    // alpha 0x55.
+                    row_el = row_el.shadow(vec![
+                        BoxShadow::new(px(0.), px(0.), theme::nn_row_running_glow())
+                            .blur_radius(px(14.)),
+                    ]);
+                }
                 // Sidebar task step 2: the row's content by kind. Sessions
                 // task STEP 3: a renamed row's content is the rename text
                 // box instead — the label edits in place.
@@ -202,19 +240,34 @@ impl ChatView {
                 } else {
                     row_el = row_el.children(quick_row_children(row, &clock));
                 }
-                // Design task step 4: the active row gains a 3 px cyan
-                // bar down its left edge.
-                row_el = row_el.when(active, |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(3.))
-                            .bg(theme::nn_cyan()),
-                    )
-                });
+                // Rustia redesign 2 (Juan 2026-12-24): the running card
+                // carries a 5 px rounded progress bar at its bottom — track
+                // #17474D, fill #FFB347 — with the same fraction the title
+                // bar uses for its steps. No bar when the session has no
+                // steps. The bar sits inside the card's 10 px corner radius
+                // on each side so it stays within the card's straight bottom
+                // edge.
+                if row.running {
+                    if let Some(fraction) = live.as_ref().and_then(|live| live.progress) {
+                        row_el = row_el.child(
+                            div()
+                                .absolute()
+                                .left(px(10.))
+                                .right(px(10.))
+                                .bottom_0()
+                                .h(px(5.))
+                                .rounded_full()
+                                .bg(theme::nn_progress_track())
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(fraction))
+                                        .rounded_full()
+                                        .bg(theme::nn_progress_fill()),
+                                ),
+                        );
+                    }
+                }
                 // Sessions task STEP 3: rename edits the label in place —
                 // Enter saves, Esc cancels, and an empty text brings back
                 // the automatic label (the engine's empty title removes the
@@ -316,10 +369,12 @@ impl ChatView {
                 });
                 rows.push(row_el.into_any_element());
             }
-            // Sessions task STEP 3: the "IN CONVERSATIONS" section — the
+            // Sessions task STEP 3: the "In conversations" section — the
             // `session/search` hits the live filter does not already show
-            // (they were found by their content alone), under the hud
-            // header, each with its snippet: muted text, the match in cyan.
+            // (they were found by their content alone), under the group
+            // heading, each with its snippet: muted text, the match in
+            // cyan. Rustia redesign 2 (Juan 2026-12-24): the heading takes
+            // the group-heading style — 16 px bold, nn_dim_ink.
             let hits = self.conversation_hits();
             if !hits.is_empty() {
                 rows.push(
@@ -328,7 +383,10 @@ impl ChatView {
                         .px_3()
                         .pt_3()
                         .pb_1()
-                        .child(theme::hud_label("IN CONVERSATIONS"))
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::nn_dim_ink())
+                        .child("In conversations")
                         .test_support()
                         .into_any_element(),
                 );
@@ -408,6 +466,12 @@ impl ChatView {
             // photo is loaded from the theme dir; a missing file falls back
             // to the wash alone (the layout test covers that).
             let sidebar_photo = self.theme_dir.join("wallpaper-blur.jpg");
+            // Rustia redesign 2 (Juan 2026-12-24): the logo's size follows
+            // the sidebar — width = sidebar_width - 16 (the same 8 px each
+            // side as the New session button), height = width * 68 / 300 —
+            // so it grows and shrinks while the sidebar is dragged.
+            let logo_w = sidebar_width - 16.;
+            let logo_h = logo_w * 68. / 300.;
             div()
                 // Sidebar task step 3: the width Juan drags (240..=480,
                 // default 300), resolved from the saved preference.
@@ -493,9 +557,34 @@ impl ChatView {
                             linear_color_stop(theme::nn_magenta(), 1.),
                         )),
                 )
-                // Rustia redesign 1 (Juan 2026-12-24): the 96 px brand
-                // block is gone — the brand moved to the title bar — so
-                // the sidebar starts with New session.
+                // Rustia redesign 2 (Juan 2026-12-24): the JKZERO logo leads
+                // the sidebar — above New session, from side to side: the
+                // same 8 px each side as the button, and it grows and
+                // shrinks with the drag. 10 px of space above it, 4 px
+                // below; no line under it.
+                .child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(10.))
+                        .pb(px(4.))
+                        .child(
+                            div()
+                                .w(px(logo_w))
+                                .h(px(logo_h))
+                                .on_prepaint({
+                                    let probe = probe.clone();
+                                    move |bounds, _, _| {
+                                        probe.borrow_mut().insert("sidebar-logo".into(), bounds);
+                                    }
+                                })
+                                .child(
+                                    img("brand_logo.svg")
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .with_fallback(|| div().into_any_element()),
+                                ),
+                        ),
+                )
                 // New session: the skin's magenta tube — `#FF2E8812` fill,
                 // `#FF2E8899` edge, `#FFD6E8` text, `0 0 10px #FF2E8833`
                 // glow. GPUI cannot vary a glow on hover, so the hover keeps
@@ -562,9 +651,16 @@ impl ChatView {
                             }
                         })
                         .child(
+                            // Rustia redesign 2 (Juan 2026-12-24): the list
+                            // keeps 8 px of side padding, and the cards sit
+                            // 10 px apart.
                             div()
                                 .size_full()
                                 .overflow_y_scrollbar()
+                                .px(px(8.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
                                 .children(rows),
                         ),
                 )
@@ -660,6 +756,10 @@ struct RunningLive {
     step_text: Option<String>,
     current: Option<String>,
     elapsed: Option<String>,
+    /// Rustia redesign 2 (Juan 2026-12-24): `StepCount::progress` as f32 —
+    /// the same fraction the title bar's steps use — or `None` with no task
+    /// list, which is also when the running card's progress bar hides.
+    progress: Option<f32>,
     /// Correction 1b: the session's own estimate text ("20–40m left"), or
     /// `None` when the rule says show nothing.
     eta: Option<String>,
@@ -905,7 +1005,9 @@ fn task_row_children(row: &SessionRow, clock: &str, folder: &str) -> Vec<AnyElem
     let has_del = row.removed.is_some_and(|r| r > 0);
     if has_add || has_del {
         parts.push(row_muted(" · "));
-        let mut diff = div().flex().flex_row().gap_1().text_size(px(13.));
+        // Rustia redesign 2 (Juan 2026-12-24): the 13 px texts inside the
+        // cards become 15 px.
+        let mut diff = div().flex().flex_row().gap_1().text_size(px(15.));
         if has_add {
             diff = diff.child(
                 div()
@@ -934,7 +1036,7 @@ fn task_row_children(row: &SessionRow, clock: &str, folder: &str) -> Vec<AnyElem
                 .items_center()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(13.))
+                .text_size(px(15.))
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .children(parts),
@@ -942,7 +1044,7 @@ fn task_row_children(row: &SessionRow, clock: &str, folder: &str) -> Vec<AnyElem
         .child(
             div()
                 .text_color(theme::nn_dim_ink())
-                .text_size(px(13.))
+                .text_size(px(15.))
                 .whitespace_nowrap()
                 .child(clock.to_string()),
         );
@@ -979,7 +1081,8 @@ fn task_row_children(row: &SessionRow, clock: &str, folder: &str) -> Vec<AnyElem
 /// 1b) — while the turn runs. A row waiting for approval reads "WAITING FOR YOU"
 /// (amber) instead: the turn is stopped on the approval, not running. Under
 /// it, the current task item (`data.current_content` from
-/// [`crate::step_count`]) in one muted line. All lines are 13 px; the clock
+/// [`crate::step_count`]) in one muted line. All lines are 15 px (Rustia
+/// redesign 2); the clock
 /// stays at the status line's right edge. Both update live: the footer tick
 /// re-renders every second while a turn runs.
 fn running_row_children(
@@ -1035,7 +1138,9 @@ fn running_row_children(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(13.))
+                // Rustia redesign 2 (Juan 2026-12-24): 15 px like the rest
+                // of the card's texts.
+                .text_size(px(15.))
                 .text_color(status_color)
                 .whitespace_nowrap()
                 .overflow_hidden()
@@ -1044,7 +1149,7 @@ fn running_row_children(
         .child(
             div()
                 .text_color(theme::nn_dim_ink())
-                .text_size(px(13.))
+                .text_size(px(15.))
                 .whitespace_nowrap()
                 .child(clock.to_string()),
         );
@@ -1074,7 +1179,7 @@ fn running_row_children(
     if let Some(current) = live.and_then(|live| live.current.clone()) {
         children.push(
             div()
-                .text_size(px(13.))
+                .text_size(px(15.))
                 .text_color(theme::nn_dim_ink())
                 .whitespace_nowrap()
                 .overflow_hidden()
@@ -1132,13 +1237,14 @@ pub(crate) enum SidebarGroup {
 }
 
 impl SidebarGroup {
-    /// The hud label that heads the group (design task step 4).
+    /// The heading that heads the group (design task step 4). Rustia
+    /// redesign 2 (Juan 2026-12-24): normal case, no slashes.
     fn label(self) -> &'static str {
         match self {
-            SidebarGroup::Today => "TODAY //",
-            SidebarGroup::Yesterday => "YESTERDAY //",
-            SidebarGroup::Last7Days => "LAST 7 DAYS //",
-            SidebarGroup::Older => "OLDER //",
+            SidebarGroup::Today => "Today",
+            SidebarGroup::Yesterday => "Yesterday",
+            SidebarGroup::Last7Days => "Last 7 days",
+            SidebarGroup::Older => "Older",
         }
     }
 }
@@ -1159,12 +1265,34 @@ pub(crate) fn sidebar_group(row_day: i64, today: i64) -> SidebarGroup {
     }
 }
 
-/// The hud label that heads a sidebar group (design task step 4).
+/// The heading that heads a sidebar group (design task step 4). Rustia
+/// redesign 2 (Juan 2026-12-24): no longer the 12 px mono hud label —
+/// 16 px bold, nn_dim_ink, normal case without the slashes.
 fn group_header(group: SidebarGroup) -> AnyElement {
     div()
         .px_3()
         .pt_3()
         .pb_1()
-        .child(theme::hud_label(group.label()))
+        .text_size(px(16.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme::nn_dim_ink())
+        .child(group.label())
         .into_any_element()
+}
+
+/// The tooltip bug fix (Juan 2026-12-24): GPUI keeps the last pointer
+/// position, so once the pointer leaves the window the next redraw would
+/// count the row under the old position as hovered again and the tooltip
+/// card would come back. The row's hover listener and hover style attach
+/// only while this says the pointer is inside the window; without the
+/// listener the row's hover state stays false, so the tooltip works again
+/// when the pointer returns. Under `cfg!(test)` it is always true: the
+/// test window always answers false for `is_window_hovered`, and the hover
+/// tests need the listener.
+fn pointer_inside(window: &Window) -> bool {
+    if cfg!(test) {
+        true
+    } else {
+        window.is_window_hovered()
+    }
 }

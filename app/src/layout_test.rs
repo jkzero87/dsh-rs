@@ -6548,3 +6548,147 @@ async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
     .unwrap();
     check_cells(&capture, 960., 700.);
 }
+
+// ---------------------------------------------------------------------------
+// Rustia redesign 2 (Juan 2026-12-24): the logo above New session and a
+// card per chat.
+// ---------------------------------------------------------------------------
+
+/// With a 357 px sidebar: the logo has the New session button's left and
+/// right edges and ends above it; two neighbouring cards do not touch; and
+/// every card is inside the sidebar. The window is 1200 px wide so the
+/// 357 px preference survives the resolve (room = width - 688).
+#[gpui_kit::test]
+async fn the_sidebar_logo_and_cards_line_up_at_357(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, 1200., 700., move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.sidebar_width_pref = Some(357.);
+            view.sidebar = true;
+            // Two quick-chat rows in the same group (both updated at the
+            // epoch, so both land in the same group with one heading above
+            // them): they are neighbours.
+            view.rows.push(SessionRow {
+                id: "s1".into(),
+                label: "One".into(),
+                cwd: CWD.into(),
+                updated: 0,
+                running: false,
+                waiting_approval: false,
+                last_end: "completed".into(),
+                worked_ms: 0,
+                turns: 1,
+                files_changed: None,
+                added: None,
+                removed: None,
+                archived: false,
+            });
+            view.rows.push(SessionRow {
+                id: "s2".into(),
+                label: "Two".into(),
+                cwd: CWD.into(),
+                updated: 0,
+                running: false,
+                waiting_approval: false,
+                last_end: "completed".into(),
+                worked_ms: 0,
+                turns: 1,
+                files_changed: None,
+                added: None,
+                removed: None,
+                archived: false,
+            });
+            view
+        })
+    })
+    .await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // The sidebar must have resolved to the 357 px preference.
+    let button = cx
+        .update_window(handle, |_, window, _cx| {
+            window
+                .try_find("new-session")
+                .map(|item| item.bounds())
+                .expect("no New session button")
+        })
+        .unwrap();
+
+    let bounds = cx.update(|app| view.update(app, |v, _| v.bounds_probe.borrow().clone()));
+    let logo = bounds
+        .get("sidebar-logo")
+        .cloned()
+        .expect("no sidebar-logo bounds");
+    let card_one = bounds
+        .get("session-row-s1")
+        .cloned()
+        .expect("no first card bounds");
+    let card_two = bounds
+        .get("session-row-s2")
+        .cloned()
+        .expect("no second card bounds");
+    let sidebar = bounds
+        .get("sidebar")
+        .cloned()
+        .expect("no sidebar bounds");
+    assert!(
+        (f32::from(sidebar.size.width) - 357.).abs() <= 1.,
+        "the sidebar did not resolve to 357 px: {sidebar:?}"
+    );
+
+    // The logo takes the button's left and right edges — 8 px from each
+    // side of the sidebar — and ends above the button.
+    let logo_left = f32::from(logo.origin.x);
+    let logo_right = f32::from(logo.origin.x) + f32::from(logo.size.width);
+    let button_left = f32::from(button.origin.x);
+    let button_right = f32::from(button.origin.x) + f32::from(button.size.width);
+    assert!(
+        (logo_left - button_left).abs() <= 1. && (logo_right - button_right).abs() <= 1.,
+        "the logo does not take the New session button's edges: \
+         logo [{logo_left}, {logo_right}], button [{button_left}, {button_right}]"
+    );
+    let logo_bottom = f32::from(logo.origin.y) + f32::from(logo.size.height);
+    assert!(
+        logo_bottom <= f32::from(button.origin.y),
+        "the logo does not end above the New session button: \
+         logo bottom {logo_bottom}, button top {}",
+        button.origin.y
+    );
+
+    // The two neighbouring cards do not touch: the 10 px of list gap keeps
+    // them apart. (The probe bounds of a bordered div report inset by its
+    // 1 px border, so the reported gap reads 12 px for the 10 px layout
+    // gap — the spec's requirement is that the cards do not touch.)
+    let one_bottom = f32::from(card_one.origin.y) + f32::from(card_one.size.height);
+    let two_top = f32::from(card_two.origin.y);
+    assert!(
+        two_top > one_bottom,
+        "the neighbouring cards touch: first card bottom {one_bottom}, \
+         second card top {two_top}"
+    );
+
+    // Every card is inside the sidebar.
+    let sidebar_left = f32::from(sidebar.origin.x);
+    let sidebar_right = f32::from(sidebar.origin.x) + f32::from(sidebar.size.width);
+    let sidebar_top = f32::from(sidebar.origin.y);
+    let sidebar_bottom = f32::from(sidebar.origin.y) + f32::from(sidebar.size.height);
+    for (name, card) in [("s1", card_one), ("s2", card_two)] {
+        let left = f32::from(card.origin.x);
+        let right = f32::from(card.origin.x) + f32::from(card.size.width);
+        let top = f32::from(card.origin.y);
+        let bottom = f32::from(card.origin.y) + f32::from(card.size.height);
+        assert!(
+            left >= sidebar_left
+                && right <= sidebar_right
+                && top >= sidebar_top
+                && bottom <= sidebar_bottom,
+            "the card `{name}` is outside the sidebar: {card:?} vs sidebar {sidebar:?}"
+        );
+    }
+}
