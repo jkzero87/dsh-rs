@@ -4307,3 +4307,53 @@ Replay without a model over the 55 sessions with a compaction (`cargo run --rele
 Sizes in characters. Coverage: of the characters read again in the 20 steps after a summary, the share whose file and line were in the message. Every read enters the map, so it only shows that the limit does not drop the wrong files. It does not show that the model reads less: no model ran.
 
 The rule that decides, fixed before any real use: after the next 10 real sessions with a compaction that carry the notebook, the share read again before a compaction in files NOT edited in between goes from 15.4% to 8% or less. Above 12% the notebook is removed. Between 8% and 12%, 10 more sessions are measured. `python3 tools/reread.py` prints that number first, for the sessions with and without the notebook. Ten sessions drawn at random from the baseline, without a notebook, reach 8% by luck 4% of the time.
+
+## What to forget at a prune: the policies compared (2026-12-24)
+
+`python3 tools/forget.py --until 2026-12-24T17:50`, the last 150 sessions, no model. 65 of them have a prune: 309 logged batches, 124 of those in the same step as a summary (the engine did that until 2026-12-23). In the 20 steps after a batch the model read 4,448,713 characters again; 2,228,492 with no summary since the prune.
+
+```
+policy       once   alone  summary  not-edited     all  batches    freed  <=10 steps  summaries  worst sessions
+P0           0.5%   10.3%     2.9%        7.6%    8.8%      3.2    24704           6        170  0b9cef4c:0% 0bb15713:0% 32abe9fa:0%
+P1-55        1.4%   11.8%     2.7%        8.9%    9.5%      3.2    24831           6        170  0b9cef4c:0% 0bb15713:0% 32abe9fa:0%
+P1-65        7.2%   15.9%     3.3%       14.3%   12.4%      3.3    24782           7        169  0b9cef4c:0% 32abe9fa:0% 3dd2f857:0%
+P1-75       21.5%   25.4%     3.9%       24.0%   16.7%      3.5    25551          13        169  42eacace:0% 5415559c:0% 636ad191:0%
+P2-55        4.7%   15.2%     4.7%       13.4%   13.0%      3.3    26472           4        160  32abe9fa:0% 3dd2f857:0% 42eacace:0%
+P2-65       10.3%   21.8%     5.8%       19.6%   15.2%      3.4    27164           6        159  32abe9fa:0% 3dd2f857:0% 5415559c:0%
+P2-75       21.2%   27.6%     4.7%       25.2%   19.9%      3.9    27108          16        161  65a528ff:0% ec502972:0% f29875df:0%
+P3-55        5.9%   16.5%     4.7%       14.8%   13.7%      3.2    26472           4        160  32abe9fa:0% 3dd2f857:0% 42eacace:0%
+P3-65       14.2%   25.9%     6.0%       24.8%   17.7%      3.4    26798           5        159  32abe9fa:0% 3dd2f857:0% 5415559c:0%
+P3-75       31.2%   34.6%     4.5%       33.5%   23.2%      3.9    26977          16        161  65a528ff:0% e604cdc6:0% ec502972:0%
+best        62.4%   54.4%    14.9%       56.0%   33.6%      3.2    23395          10        177  65a528ff:0% 79a5b959:0% f83f6654:1%
+log         65.5%    1.6%     0.0%        1.1%    1.3%      4.7    16887           0        183  0b9cef4c:0% 0bb15713:0% 22ce0d17:0%
+```
+
+- `all`: the share of those characters that would still stand whole, every batch counted. `alone`: only the reads with no logged summary since the prune. `not-edited`: `alone`, files not edited in between. `once`: the policy takes over the real context at each batch and decides one time; `log` there is what stood before the batch, the ceiling. `summary`: the share of `alone` that the policy's own summaries took. `batches`: per session. `freed`: median tokens per batch. `<=10 steps`: batches that close to the one before, all sessions. `summaries`: all sessions. Worst sessions by `alone`, only those with 5,000 characters or more.
+- Price: bytes of each policy's context times the last logged prompt tokens per byte, as the compactor does. The trigger is 107,520. A policy that cannot get under 90% of it pays a summary.
+- P2 and P3 let the used functions go least recently used first. A name counts from 4 letters; from 1, 6 or 8 letters P3-75 moves by 1 point at most.
+
+No policy of the design reaches 40%. P3-75 is the best: 23.2% of all, 34.6% alone. Nothing was built.
+
+Why: at the trigger the context holds 34% thinking, 28% old results, 18% tail, 10% actions, 6% opening and 3% summary. The policies choose only among the 28%. Of what P3-75 loses, 34% are functions never used before, 27% used functions let go for room, 27% lines with no function name in view (the middle of a body, tests), 7% went in a summary and 6% are files without functions.
+
+The server keeps old thinking in the prompt: after a long thought and a short result the next prompt grows by 1.02 times the output tokens (median of 302 cases).
+
+What if the old thinking went first, up to the target (`--drop-thinking`), then the same policies:
+
+```
+policy       once   alone  summary  not-edited     all  batches    freed  <=10 steps  summaries  worst sessions
+P0           0.5%    9.5%     1.5%        6.9%   10.8%      5.8    38349          48         46  0b9cef4c:0% 0bb15713:0% 32abe9fa:0%
+P1-55       17.2%   19.0%     1.9%       16.1%   16.6%      6.2    39283          49         46  0b9cef4c:0% 0bb15713:0% 3dd2f857:0%
+P1-65       37.9%   35.6%     1.5%       33.3%   26.3%      6.7    38230          60         46  636ad191:0% 88119b03:0% 89e7e653:0%
+P1-75       50.4%   45.0%     1.5%       44.2%   36.6%      7.9    28657         107         47  636ad191:0% d0183440:0% e7f4c1ca:0%
+P2-55       24.4%   24.0%     0.1%       22.3%   21.1%      6.1    44188          37         35  ec502972:0% f29875df:0% fcf00034:0%
+P2-65       32.8%   32.3%     0.1%       30.3%   27.4%      6.9    38488          61         35  ec502972:0% f29875df:0% f83f6654:1%
+P2-75       41.3%   39.3%     0.1%       37.2%   36.4%      8.3    28604         109         36  ec502972:0% f83f6654:1% 33b4ec04:9%
+P3-55       28.4%   28.7%     0.1%       26.9%   23.1%      6.1    43754          38         35  ec502972:0% f29875df:0% e7f4c1ca:0%
+P3-65       43.4%   40.5%     0.1%       39.8%   32.4%      6.9    38527          53         36  ec502972:0% f29875df:0% f83f6654:1%
+P3-75       54.0%   51.1%     0.1%       50.6%   42.5%      8.2    28830         105         36  f83f6654:1% e7f4c1ca:3% 91c01b41:11%
+best        63.8%   65.2%     2.5%       67.3%   48.4%      6.2    34937          60         48  f83f6654:0% e7f4c1ca:16% 91c01b41:38%
+log         65.5%    1.6%     0.0%        1.1%    1.3%      4.7    16887           0        183  0b9cef4c:0% 0bb15713:0% 22ce0d17:0%
+```
+
+Not in the design, and a replay does not show what the model loses without its old thinking. More batches too: 8.2 per session for P3-75 against 3.9, but 36 summaries against 161.
