@@ -4201,3 +4201,29 @@ A real screenshot pasted in Rustia was read with no error. Image reads:
 112 rows in 308.6 ms, 70 rows in 301.0 ms, 120 rows in 295.8 ms. On the next
 message the first image was cached and 7394 tokens were reused, 250 read.
 Speeds: 212.9 and 231.7 tok/s.
+
+## Draft model v3 (2026-12-23)
+
+A/B of the two draft models on the same 10 picked requests (scratch/drafter/list.txt): v1 is the pack adopted in the A/B above (Qwen4-35B-A3B-NVFP4-v2-agentdraft.basalt, DFlash2-v1 drafter), v3 the pack with the v3 drafter spliced in (Qwen4-35B-A3B-NVFP4-v2-draftv3.basalt, omkardamame/Qwen4-35B-A3B-DFlash2-v3, built by get_v3.sh). Same engine (~/engines/basalt-0.11.0) and same server flags for both, warm-up plus 5 sends per request; run script scratch/drafter/run4.sh, report scratch/drafter/report4.py, raw results scratch/drafter/results4.jsonl. Full output in scratch/gpu/drafter-v3/stdout:
+
+```
+request             v1        v3   ratio v1 tok/win v3 tok/win  v3 wins
+req-01.json      223.3     231.7   1.038        2.7        3.0      yes
+req-02.json      174.8     183.9   1.052        2.1        2.2      yes
+req-03.json      192.6     206.9   1.074        2.2        2.5      yes
+req-04.json      192.9     204.6   1.061        2.2        2.5      yes
+req-05.json      217.7     224.8   1.033        2.7        2.7      yes
+req-06.json      201.1     192.6   0.958        2.5        2.4       no
+req-07.json      190.1     216.2   1.137        2.3        2.7      yes
+req-08.json      225.5     197.3   0.875        2.8        2.4       no
+req-09.json      327.5     340.4   1.039        5.3        6.0      yes
+req-10.json      245.1     238.2   0.972        3.7        3.4       no
+median ratio v3/v1: 1.039
+v3 is faster in 7 of 10 requests
+VERDICT: ADOPT V3 (1.039 >= 1.03 and v3 faster in 7 >= 7 requests)
+```
+
+The rule, fixed before the run (report4.py header): ADOPT V3 when the median
+ratio is 1.03 or more and v3 is faster in at least 7 of the 10 requests; else
+KEEP V1. Both hold (median ratio 1.039, 7 of 10 faster), so the test gave
+ADOPT V3. The margin is small, reasoning and coding won 6 of 7, edits lost 2 of 3. (The 10 requests are the 7 reasoning/coding group T and the 3 edit group E of list.txt: T won 6 of 7 — req-06 lost — and E lost 2 of 3 — req-08 and req-10 lost.)
