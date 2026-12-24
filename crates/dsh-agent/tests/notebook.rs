@@ -248,6 +248,56 @@ fn the_symbols_carry_the_line_numbers_of_now() {
     assert!(notebook.borrow().delivery().is_none());
 }
 
+/// A file of 400 functions, `fn long_name_of_function_NNN` on line NNN.
+fn many_functions() -> String {
+    (1..=400).map(|n| format!("fn long_name_of_function_{n:03}() {{ {n}; }}\n")).collect()
+}
+
+#[test]
+fn a_file_with_many_symbols_shows_the_ones_last_used() {
+    let cwd = folder("recent");
+    std::fs::write(cwd.join("a.rs"), many_functions()).unwrap();
+    let notebook = Rc::new(RefCell::new(Notebook::new(&cwd)));
+    let mut log = writer(&cwd, Some(Rc::clone(&notebook)));
+    for range in ["1,200", "380,400"] {
+        let command = format!("sed -n '{range}p' a.rs");
+        log_call(&mut log, "bash", json!({"command": command}), "fn");
+    }
+    let render = || notebook.borrow().render(true).expect("there is a map").text;
+    let has = |text: &str, n: usize| text.contains(&format!("{n} fn long_name_of_function_{n:03}"));
+    let text = render();
+    assert!((380..=400).all(|n| has(&text, n)), "{text}");
+    // The room that is left goes to the older range, and line order stays.
+    assert!(has(&text, 1) && !has(&text, 100), "{text}");
+    assert!(text.find("1 fn long").unwrap() < text.find("380 fn long").unwrap());
+    // Read again, the top is the most recent range.
+    log_call(&mut log, "bash", json!({"command": "sed -n '1,200p' a.rs"}), "fn");
+    assert!(!has(&render(), 380));
+}
+
+#[test]
+fn an_edit_is_the_most_recent_place_when_its_text_occurs_once() {
+    let cwd = folder("edit-place");
+    let file = cwd.join("a.rs");
+    std::fs::write(&file, many_functions()).unwrap();
+    let notebook = Rc::new(RefCell::new(Notebook::new(&cwd)));
+    let mut log = writer(&cwd, Some(Rc::clone(&notebook)));
+    let edit = json!({"file_path": "a.rs", "old_string": "x", "new_string": "{ 300; }"});
+    log_call(&mut log, "edit", edit, "updated");
+    log_call(&mut log, "bash", json!({"command": "sed -n '1,200p' a.rs"}), "fn");
+    let render = || notebook.borrow().render(true).expect("there is a map").text;
+    assert!(render().contains("300 fn long_name_of_function_300"), "{}", render());
+    // Moved by later lines, it is found where it is now.
+    std::fs::write(&file, format!("// top\n{}", many_functions())).unwrap();
+    assert!(render().contains("301 fn long_name_of_function_300"), "{}", render());
+    // Twice in the file: no guess.
+    std::fs::write(&file, format!("{}// {{ 300; }}\n", many_functions())).unwrap();
+    assert!(!render().contains("function_300"), "{}", render());
+    // Inside a function it brings the function it sits in.
+    std::fs::write(&file, "fn one() {}\nfn two() {\n    { 300; }\n}\n").unwrap();
+    assert!(render().contains("2 fn two"), "{}", render());
+}
+
 #[test]
 fn a_large_map_drops_whole_files_from_the_end_and_counts_them() {
     let cwd = folder("limit");
@@ -438,7 +488,8 @@ fn a_resumed_session_rebuilds_the_same_request_and_the_same_notebook() {
     assert_eq!(opening_count(&replay.kinds), 2);
     assert_eq!(opening_count(&["user".into(), NOTEBOOK_KIND.into()]), 1);
 
-    // The next compaction finds the same notebook in both.
+    // The next compaction finds the same notebook in both, the order the
+    // ranges were used in included.
     let live = run.notebook.expect("the notebook is on");
     let render = |notebook: &Notebook| notebook.render(true).expect("there is a map").text;
     assert_eq!(render(&replay.notebook), render(&live.borrow()));

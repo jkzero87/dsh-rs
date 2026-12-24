@@ -2,7 +2,10 @@
 """How much of what `read` returns had been read before (the notebook's yardstick).
 
 Reads the session logs of dsh-rs, never writes. For the last N sessions (by
-the log's mtime), grouped by the number of compactions that landed, it prints:
+the log's mtime), it first prints the number that decides (RESULTS.md,
+"Notebook"): the share read again before a compaction, in files not edited in
+between, over the sessions with a compaction. Then, grouped by the number of
+compactions that landed:
 
   sessions     sessions in the group
   reads        `read` calls that returned file lines
@@ -169,6 +172,13 @@ def main():
         logs = [log for log in logs if os.path.getmtime(log) <= limit]
     logs = sorted(logs, key=os.path.getmtime, reverse=True)[: args.n]
     sessions = [scan(log) for log in logs]
+    print("read again before a compaction, files not edited in between, sessions with a compaction:")
+    for title, notebook in (("with the notebook", True), ("without it", False)):
+        part = [s for s in sessions if s["compactions"] and s["notebook"] == notebook]
+        chars = sum(s["chars"] for s in part)
+        share = f"{100 * sum(s['clean'] for s in part) / chars:.1f}%" if chars else "-"
+        print(f"  {title:<18}{share:>6}  ({len(part)} sessions)")
+    print()
     header = f"{'compactions':<12}{'sessions':>9}{'reads':>8}{'chars':>12}{'before':>9}{'before-comp':>13}{'not-edited':>12}"
     for title, notebook in (("without a notebook message", False), ("with a notebook message", True)):
         part = [s for s in sessions if s["notebook"] == notebook]

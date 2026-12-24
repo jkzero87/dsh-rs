@@ -76,10 +76,21 @@ pub enum Seen {
     Last(usize),
 }
 
+/// One place of a file the session used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    Read(Seen),
+    /// The `new_string` of an edit: the file on disk says where it is now.
+    Edit(String),
+}
+
 #[derive(Debug, Default, Clone)]
 struct FileNotes {
     /// Sorted, merged, 1-based and inclusive.
     ranges: Vec<(usize, usize)>,
+    /// The places in the order of their last use, the most recent last: they
+    /// choose the symbols.
+    places: Vec<Place>,
     /// The longest `tail` seen, 0 for none.
     last_lines: usize,
     edited: bool,
@@ -323,7 +334,11 @@ impl Notebook {
             "edit" => {
                 if let Some(path) = file_path {
                     let path = self.resolve(&self.cwd, path);
-                    self.use_file(path, None).edited = true;
+                    let notes = self.use_file(path, None);
+                    notes.edited = true;
+                    if let Some(new) = args.get("new_string").and_then(Value::as_str) {
+                        notes.use_place(Place::Edit(new.replace("\r\n", "\n")));
+                    }
                 }
             }
             "write" => {
@@ -335,7 +350,10 @@ impl Notebook {
                     // The model wrote every line of it: older ranges are gone.
                     notes.last_lines = 0;
                     notes.ranges.clear();
-                    add_range(&mut notes.ranges, 1, content.lines().count());
+                    notes.places.clear();
+                    let lines = content.lines().count();
+                    add_range(&mut notes.ranges, 1, lines);
+                    notes.use_place(Place::Read(Seen::Lines(1, lines)));
                 }
             }
             "bash" => {
@@ -367,6 +385,9 @@ impl Notebook {
         self.uses += 1;
         let notes = self.files.entry(path).or_default();
         notes.order = self.uses;
+        if let Some(seen) = seen {
+            notes.use_place(Place::Read(seen));
+        }
         match seen {
             Some(Seen::Lines(first, last)) => add_range(&mut notes.ranges, first, last),
             Some(Seen::Last(lines)) => notes.last_lines = notes.last_lines.max(lines),
@@ -440,7 +461,7 @@ impl Notebook {
             }
             line.push_str(&ranges_text(&ranges, notes.last_lines, disk));
             let symbols = content
-                .map(|content| symbols_text(path, &content, &ranges))
+                .map(|content| symbols_text(path, &content, &ranges, &notes.places))
                 .unwrap_or_default();
             lines.push((path.clone(), line, symbols));
         }
@@ -491,6 +512,12 @@ impl Notebook {
 }
 
 impl FileNotes {
+    /// The same place used again only moves to the end.
+    fn use_place(&mut self, place: Place) {
+        self.places.retain(|old| *old != place);
+        self.places.push(place);
+    }
+
     /// The ranges against the file as it is now: `tail` resolved, everything
     /// cut at the last line. Without the content, as they were seen.
     fn current_ranges(&self, content: Option<&str>) -> Vec<(usize, usize)> {
@@ -621,27 +648,90 @@ pub struct Symbol {
     pub label: String,
 }
 
-/// The landmarks inside the ranges, as one line of text.
-fn symbols_text(path: &Path, content: &str, ranges: &[(usize, usize)]) -> String {
-    let mut out = String::new();
-    let mut size = 0;
-    let mut left_out = 0;
-    for symbol in symbols(path, content) {
-        if !ranges.iter().any(|(first, last)| (*first..=*last).contains(&symbol.line)) {
-            continue;
-        }
-        let part = format!("{} {}", symbol.line, symbol.label);
-        let part_size = char_count(&part) + 2;
-        if left_out > 0 || size + part_size > FILE_SYMBOL_CHARS {
-            left_out += 1;
-            continue;
-        }
-        size += part_size;
-        if !out.is_empty() {
-            out.push_str(", ");
-        }
-        out.push_str(&part);
+/// The lines of the one occurrence of `new` in the file. `None` when there is
+/// none or more than one: the place is not guessed.
+fn locate_edit(content: &str, new: &str) -> Option<(usize, usize)> {
+    if new.trim().is_empty() {
+        return None;
     }
+    let start = content.find(new)?;
+    // From the next character on, so an overlapping copy counts too.
+    let next = start + content[start..].chars().next()?.len_utf8();
+    if content[next..].contains(new) {
+        return None;
+    }
+    let first = content[..start].matches('\n').count() + 1;
+    Some((first, first + new.lines().count() - 1))
+}
+
+/// The landmarks of the places the session used, as one line of text.
+///
+/// They are chosen from the most recent place back until the room is full,
+/// and printed in line order. Edits come before every read, the last edit
+/// first; an edit also brings the landmark it sits under, since most edits are
+/// inside a function and hold no definition of their own.
+fn symbols_text(
+    path: &Path,
+    content: &str,
+    ranges: &[(usize, usize)],
+    places: &[Place],
+) -> String {
+    let content = content.replace("\r\n", "\n");
+    let total = content.lines().count();
+    let all = symbols(path, &content);
+    if all.is_empty() {
+        return String::new();
+    }
+    let edits = places.iter().rev().filter_map(|place| match place {
+        Place::Edit(new) => {
+            let (first, last) = locate_edit(&content, new)?;
+            let above = all.iter().rev().find(|symbol| symbol.line <= first);
+            Some((above.map_or(first, |symbol| symbol.line), first, last))
+        }
+        Place::Read(_) => None,
+    });
+    let reads = places.iter().rev().filter_map(|place| match place {
+        Place::Read(Seen::Lines(first, last)) => Some((*first, *first, *last)),
+        Place::Read(Seen::Last(lines)) => {
+            let first = total.saturating_sub(*lines) + 1;
+            Some((first, first, total))
+        }
+        Place::Edit(_) => None,
+    });
+    let used: Vec<(usize, usize, usize)> = edits.chain(reads).collect();
+
+    let part = |symbol: &Symbol| format!("{} {}", symbol.line, symbol.label);
+    let mut chosen = vec![false; all.len()];
+    let mut size = 0;
+    'places: for (above, first, last) in &used {
+        for (symbol, chosen) in all.iter().zip(&mut chosen) {
+            let inside = symbol.line == *above || (*first..=*last).contains(&symbol.line);
+            if !inside || *chosen {
+                continue;
+            }
+            let part_size = char_count(&part(symbol)) + 2;
+            if size + part_size > FILE_SYMBOL_CHARS {
+                break 'places;
+            }
+            size += part_size;
+            *chosen = true;
+        }
+    }
+    let parts: Vec<String> = all
+        .iter()
+        .zip(&chosen)
+        .filter(|(_, chosen)| **chosen)
+        .map(|(symbol, _)| part(symbol))
+        .collect();
+    let mut out = parts.join(", ");
+    let left_out = all
+        .iter()
+        .zip(&chosen)
+        .filter(|(symbol, chosen)| {
+            let seen = |(first, last): &(usize, usize)| (*first..=*last).contains(&symbol.line);
+            !**chosen && ranges.iter().any(seen)
+        })
+        .count();
     if left_out > 0 {
         out.push_str(&format!(" (+{left_out} more)"));
     }
