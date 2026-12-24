@@ -7,9 +7,12 @@
 //! `<root>/<projectKey(cwd)>/session-<uuid>/session.v4.jsonl`, directories
 //! 0700 and the file 0600.
 
-use dsh_agent::agent_loop::{Model, SessionLog, Stop, ToolOutcome, Tools, TurnEnd, run_logged};
+use dsh_agent::agent_loop::{
+    Model, SessionLog, Stop, ToolOutcome, Tools, TurnEnd, run_logged, run_logged_compacting,
+};
 use dsh_agent::compaction::{
-    MASK_HEAD_CHARS, PRUNE_HEAD_CHARS, PRUNE_TAIL_CHARS, mask_text, prune_text,
+    MASK_HEAD_CHARS, PRUNE_HEAD_CHARS, PRUNE_TAIL_CHARS, Compactor, CONTEXT_WINDOW, Summarizer,
+    mask_text, prune_text,
 };
 use dsh_agent::conversation::Conversation;
 use dsh_agent::live::OpeningMessage;
@@ -18,7 +21,7 @@ use dsh_agent::session_store::replay_log;
 use dsh_agent::{Message, RequestHead, ToolCall};
 use dsh_llm::{Block, Turn, parse_stream};
 use dsh_protocol::{EventData, Record, parse_line};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -923,4 +926,145 @@ fn an_interrupted_reasoning_reply_rebuilds_on_resume() {
             std::mem::discriminant(other)
         ),
     }
+}
+
+/// The summarizer of a run that never compacts: it must never be asked.
+struct NoSummary;
+
+impl Summarizer for NoSummary {
+    fn summarize(&mut self, _request: &str) -> Result<Turn, String> {
+        panic!("the summarizer was asked: the run compacted unexpectedly")
+    }
+}
+
+/// The context count (this task): a scripted run with a compactor logs one
+/// `context/parts` event per model reply — the reply's real usage priced
+/// over the request the reply answered — and a resumed session reads the
+/// log without errors and rebuilds the same request, byte for byte.
+#[test]
+fn the_run_logs_one_context_parts_per_reply_and_resumes_byte_identical() {
+    let root = temp_root("context-parts");
+    let opening = vec![
+        OpeningMessage {
+            text: "TASK-1".to_string(),
+            kind: "user",
+        },
+        OpeningMessage {
+            text: "CTX-1".to_string(),
+            kind: "user",
+        },
+        OpeningMessage {
+            text: "TIME-1".to_string(),
+            kind: "user",
+        },
+    ];
+    let mut conversation = Conversation::new(&head());
+    for message in &opening {
+        conversation.push(&Message::User(message.text.clone()));
+    }
+
+    // Two replies with usage: a tool step and the finish.
+    let mut model = ScriptedModel::new(vec![
+        Ok(Turn {
+            content: vec![
+                Block::Text("working on step 1".to_string()),
+                Block::ToolCall {
+                    id: "call-1".to_string(),
+                    name: "read".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            ],
+            stop_reason: "toolUse".to_string(),
+            usage: json!({"inputTokens": 1000, "cacheReadTokens": 200, "outputTokens": 50}),
+        }),
+        Ok(Turn {
+            content: vec![Block::Text("done".to_string())],
+            stop_reason: "stop".to_string(),
+            usage: json!({"inputTokens": 2000, "cacheReadTokens": 0, "outputTokens": 30}),
+        }),
+    ]);
+    let mut tools = EchoTools;
+    let mut writer = SessionWriter::open(writer_options(&root));
+    let path = writer.path().expect("the log opened").to_path_buf();
+    // A trigger far above the usage: no compaction, so the summarizer is
+    // never asked, and the event's compactAt is this trigger.
+    let mut compactor = Compactor::new(3, 100_000);
+    let mut summarizer = NoSummary;
+    let outcome = run_logged_compacting(
+        &mut conversation,
+        &mut model,
+        &mut tools,
+        10,
+        1,
+        &opening,
+        &mut writer,
+        None,
+        &mut compactor,
+        &mut summarizer,
+    )
+    .expect("the loop runs");
+    assert_eq!(outcome.stop, Stop::Finished);
+    drop(writer);
+
+    let (_session, file) = sole_session(&root);
+    assert_eq!(file, path);
+    let (_header, events) = read_log(&file);
+
+    // One context/parts per reply, right after the assistant/message of
+    // the reply, and no other event of its kind.
+    let mut replies = 0;
+    for pair in events.windows(2) {
+        if pair[0].ty == "assistant/message" {
+            replies += 1;
+            assert_eq!(
+                pair[1].ty, "context/parts",
+                "the context count follows its reply"
+            );
+        }
+    }
+    assert_eq!(replies, 2, "the run had two replies");
+    let parts_events: Vec<&dsh_protocol::Event> = events
+        .iter()
+        .filter(|event| event.ty == "context/parts")
+        .collect();
+    assert_eq!(parts_events.len(), 2, "one context/parts event per reply");
+
+    // The figures of each event: the turn and the step of the reply, its
+    // real total (inputTokens + cacheReadTokens + outputTokens), the
+    // compactor's trigger and the window, and the six token figures —
+    // which add up exactly to the total.
+    let totals = [1250u64, 2030u64];
+    for (index, (event, total)) in parts_events.iter().zip(totals).enumerate() {
+        let EventData::Unknown(data) = &event.data else {
+            panic!("context/parts carries raw JSON: {:?}", event.data);
+        };
+        assert_eq!(data["turn"], 1);
+        assert_eq!(data["step"], index as u64 + 1);
+        assert_eq!(data["total"], total);
+        assert_eq!(data["compactAt"], 100_000);
+        assert_eq!(data["window"], CONTEXT_WINDOW);
+        let parts = &data["parts"];
+        let sum = parts["files"].as_u64().expect("files")
+            + parts["thinking"].as_u64().expect("thinking")
+            + parts["actions"].as_u64().expect("actions")
+            + parts["yours"].as_u64().expect("yours")
+            + parts["notes"].as_u64().expect("notes")
+            + parts["rules"].as_u64().expect("rules");
+        assert_eq!(sum, total, "the six token figures add up to the total");
+    }
+
+    // The resume: the log replays without errors — the new event is read
+    // and ignored like any other unknown type — and the rebuilt
+    // conversation gives the same request, byte for byte.
+    let replay = replay_log(&file).expect("the log replays without errors");
+    let mut resumed = Conversation::new(&head());
+    for message in &replay.messages {
+        resumed.push(message);
+    }
+    assert_eq!(
+        resumed.request(),
+        conversation.request(),
+        "the resumed session rebuilds the same request"
+    );
+    fs::remove_dir_all(&root).unwrap();
 }

@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::conversation::Conversation;
+use crate::conversation::{Conversation, ContextParts};
 use crate::compaction::{self, Compactor, Summarizer, UserLedger};
-use crate::live::OpeningMessage;
+use crate::live::{OpeningMessage, usage_field};
 use crate::notebook::NOTEBOOK_KIND;
 use crate::repeat::RepeatGuard;
 use crate::{Message, ToolCall};
@@ -261,6 +261,23 @@ pub trait SessionLog {
     fn request_header(&mut self);
     fn step_start(&mut self, turn: u64, step: u64);
     fn assistant_message(&mut self, turn: u64, step: u64, reply: &Turn);
+    /// The context count (this task): one `context/parts` event per model
+    /// reply that entered the conversation — what the request the reply
+    /// answered was filled with, in bytes per category ([`ContextParts`]),
+    /// and `total` is the reply's real token usage (`inputTokens` +
+    /// `cacheReadTokens` + `outputTokens`). `compact_at` is the compactor's
+    /// trigger and `window` the context window. The loop calls it only with
+    /// a compactor and a reply with usable usage. Default: records nothing.
+    fn context_parts(
+        &mut self,
+        _turn: u64,
+        _step: u64,
+        _total: u64,
+        _compact_at: u64,
+        _window: u64,
+        _parts: &ContextParts,
+    ) {
+    }
     fn tool_call(&mut self, turn: u64, step: u64, call: &ToolCall);
     fn tool_result(
         &mut self,
@@ -824,6 +841,27 @@ fn run_logged_inner(
                 .retain(|block| !matches!(block, Block::ToolCall { .. }));
         }
         log.assistant_message(turn, step, &reply);
+        // The context count (this task): one `context/parts` event of its
+        // own per reply that entered the conversation — what the request
+        // the reply answered was filled with, in bytes per category, and
+        // `total` is the reply's real usage (`inputTokens` +
+        // `cacheReadTokens` + `outputTokens`). No event without a compactor
+        // or without usable usage.
+        if let Some((compactor, _)) = compaction.as_ref() {
+            let total = usage_field(&reply.usage, "inputTokens")
+                + usage_field(&reply.usage, "cacheReadTokens")
+                + usage_field(&reply.usage, "outputTokens");
+            if total > 0 {
+                log.context_parts(
+                    turn,
+                    step,
+                    total as u64,
+                    compactor.compact_at,
+                    compaction::CONTEXT_WINDOW,
+                    &conversation.parts(),
+                );
+            }
+        }
         // The task-list reminder's counter folds this reply, like dsh folds
         // its `assistant/message` event while a list is unfinished.
         tools.todo_assistant_message();

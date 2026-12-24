@@ -7,6 +7,8 @@
 //! when it is pushed: producing the request for step k costs only writing
 //! the tail, so the total work grows linearly with the conversation.
 
+use crate::compaction::CHECKPOINT_PREAMBLE;
+use crate::notebook::NOTEBOOK_HEAD;
 use crate::{Message, RequestHead, json_string};
 use std::path::{Path, PathBuf};
 
@@ -30,6 +32,51 @@ pub struct MessageSpan {
     pub start: usize,
     pub end: usize,
     pub kind: MessageKind,
+    /// The bytes of the message's serialized `reasoning_content` value —
+    /// the quoted JSON string the request carries — for an assistant
+    /// message, 0 for every other message: the `thinking` figure of
+    /// [`Conversation::parts`].
+    pub thinking: usize,
+}
+
+/// What fills the context, in bytes per category: the six figures of
+/// [`Conversation::parts`], and they add up to the length of the whole
+/// request (the head, every message with the comma before it, and the
+/// tail):
+///
+/// - `rules`: the head (everything before the first message), the tail
+///   with the tools, and the user messages the engine writes — the
+///   content that starts with `<system-reminder>` or with `Time sampled
+///   while preparing`, and the todo, repeat and auto-continue reminders;
+/// - `yours`: the other user messages — what the user typed;
+/// - `notes`: the user messages that start with
+///   [`CHECKPOINT_PREAMBLE`](crate::compaction::CHECKPOINT_PREAMBLE) or
+///   with [`NOTEBOOK_HEAD`](crate::notebook::NOTEBOOK_HEAD);
+/// - `thinking`: the `thinking` bytes of the assistant messages;
+/// - `actions`: the rest of the assistant messages — their text and tool
+///   calls;
+/// - `files`: the tool results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContextParts {
+    pub rules: usize,
+    pub yours: usize,
+    pub notes: usize,
+    pub thinking: usize,
+    pub actions: usize,
+    pub files: usize,
+}
+
+/// The whole tokens per category of one step, in proportion to the bytes
+/// of [`ContextParts`]: [`split_tokens`] splits the step's real total over
+/// the six, and they add up exactly to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContextTokens {
+    pub rules: u64,
+    pub yours: u64,
+    pub notes: u64,
+    pub thinking: u64,
+    pub actions: u64,
+    pub files: u64,
 }
 
 /// The request text of one conversation, grown by appending.
@@ -165,6 +212,7 @@ impl Conversation {
             start,
             end,
             kind: kind_of(message),
+            thinking: thinking_bytes(message),
         });
     }
 
@@ -202,6 +250,56 @@ impl Conversation {
     /// One span per pushed message, in push order (piece 9).
     pub fn message_spans(&self) -> &[MessageSpan] {
         &self.spans
+    }
+
+    /// What fills the context, in bytes per category: the six figures of
+    /// [`ContextParts`], and they add up to the length of the whole request
+    /// — the head, every message with the comma before it, and the tail.
+    ///
+    /// The categories:
+    /// - `rules`: the head (everything before the first message), the tail
+    ///   with the tools, and the user messages the engine writes — the
+    ///   content that starts with `<system-reminder>` or with `Time sampled
+    ///   while preparing`, and the todo, repeat and auto-continue reminders;
+    /// - `yours`: the other user messages — what the user typed;
+    /// - `notes`: the user messages that start with the checkpoint preamble
+    ///   or with the notebook head;
+    /// - `thinking`: the `thinking` bytes of the assistant messages;
+    /// - `actions`: the rest of the assistant messages — their text and tool
+    ///   calls;
+    /// - `files`: the tool results.
+    ///
+    /// The start of a message content is JSON-escaped text: the category
+    /// compares the content against the escaped prefix of each engine text
+    /// and never parses the message.
+    pub fn parts(&self) -> ContextParts {
+        let mut parts = ContextParts::default();
+        // The head: everything before the first message — the comma before
+        // the first message belongs to the head — plus the tail with the
+        // tools. Both are rules, whatever the messages carry.
+        let head = self
+            .spans
+            .first()
+            .map_or(self.messages_end, |span| span.start - 1);
+        parts.rules += head + self.tail.len();
+        for span in &self.spans {
+            // The message and the comma that precedes it: every byte of the
+            // request belongs to exactly one message's figure.
+            let bytes = span.end - span.start + 1;
+            match span.kind {
+                MessageKind::ToolResult => parts.files += bytes,
+                MessageKind::Assistant { .. } => {
+                    parts.thinking += span.thinking;
+                    parts.actions += bytes - span.thinking;
+                }
+                MessageKind::User => match classify_user(&self.text[span.start..span.end]) {
+                    UserText::Rules => parts.rules += bytes,
+                    UserText::Note => parts.notes += bytes,
+                    UserText::Yours => parts.yours += bytes,
+                },
+            }
+        }
+        parts
     }
 
     /// The summarization request of one compaction (piece 9): the exact
@@ -266,6 +364,7 @@ impl Conversation {
                         start: start_offset,
                         end: start_offset + checkpoint.len(),
                         kind: kind_of(message),
+                        thinking: thinking_bytes(message),
                     });
                     inserted = true;
                 }
@@ -273,6 +372,7 @@ impl Conversation {
                     start: (span.start as isize + delta) as usize,
                     end: (span.end as isize + delta) as usize,
                     kind: span.kind,
+                    thinking: span.thinking,
                 });
             }
         }
@@ -281,6 +381,7 @@ impl Conversation {
                 start: start_offset,
                 end: start_offset + checkpoint.len(),
                 kind: kind_of(message),
+                thinking: thinking_bytes(message),
             });
         }
         self.spans = spans;
@@ -295,6 +396,121 @@ fn kind_of(message: &Message) -> MessageKind {
             tool_calls: tool_calls.len(),
         },
         Message::ToolResult { .. } => MessageKind::ToolResult,
+    }
+}
+
+/// The bytes of the serialized `reasoning_content` value of one message —
+/// the quoted JSON string the request carries, exactly what
+/// [`Conversation::parts`] counts as thinking — and 0 for every message
+/// that is not an assistant one.
+fn thinking_bytes(message: &Message) -> usize {
+    match message {
+        Message::Assistant {
+            reasoning_content, ..
+        } => json_string(reasoning_content).len(),
+        _ => 0,
+    }
+}
+
+/// What one user message is, for [`Conversation::parts`]: the engine's
+/// text, a note, or the user's.
+enum UserText {
+    Rules,
+    Note,
+    Yours,
+}
+
+/// The fixed bytes before a user message's content value: the serialized
+/// message starts with exactly this, then the JSON-escaped content.
+const USER_CONTENT_PREFIX: &str = "{\"role\":\"user\",\"content\":";
+
+/// The prefixes of the user messages the engine writes: the content that
+/// starts with one is a rule, not the user's. The todo reminder starts
+/// with `<system-reminder>` like the runtime context and the agent
+/// instructions do; the repeat reminder carries dsh's two texts; the
+/// auto-continue notice carries its one text. The time line is the
+/// `Time sampled while preparing` line.
+const ENGINE_USER_PREFIXES: [&str; 5] = [
+    "<system-reminder>",
+    "Time sampled while preparing",
+    "You are repeating the exact same tool call",
+    "Repeated tool call detected:",
+    "Your last reply was cut by the token limit",
+];
+
+/// What one user message is, by the start of its content. The text after
+/// the fixed `{"role":"user","content":` prefix is the content value: the
+/// opening quote, then the JSON-escaped content. Escaping is character by
+/// character, so a content that starts with a prefix serializes to a value
+/// that starts with the opening quote plus the escaped prefix — and the
+/// category compares against that, never parsing the message.
+fn classify_user(message: &str) -> UserText {
+    let content = &message[USER_CONTENT_PREFIX.len()..];
+    if ENGINE_USER_PREFIXES
+        .iter()
+        .any(|prefix| content.starts_with(&escaped_start(prefix)))
+    {
+        return UserText::Rules;
+    }
+    if content.starts_with(&escaped_start(CHECKPOINT_PREAMBLE))
+        || content.starts_with(&escaped_start(NOTEBOOK_HEAD))
+    {
+        return UserText::Note;
+    }
+    UserText::Yours
+}
+
+/// The start of the serialized content value of a content that begins with
+/// `prefix`: the opening quote plus the JSON-escaped prefix — the quoted
+/// prefix without its closing quote, which a longer content does not carry
+/// there.
+fn escaped_start(prefix: &str) -> String {
+    let quoted = json_string(prefix);
+    quoted[..quoted.len() - 1].to_string()
+}
+
+/// The whole tokens per category, in proportion to the bytes: each
+/// category gets the floor of its share of `total`, and the rounding rest
+/// goes to the largest one — the category with the most bytes, ties to
+/// the first in declaration order — so the six add up exactly to
+/// `total`. A split of no bytes at all stays all zero; a real request
+/// always carries the head and the tail, so that never happens.
+pub fn split_tokens(parts: &ContextParts, total: u64) -> ContextTokens {
+    let bytes = [
+        parts.rules,
+        parts.yours,
+        parts.notes,
+        parts.thinking,
+        parts.actions,
+        parts.files,
+    ];
+    let sum: usize = bytes.iter().sum();
+    if sum == 0 || total == 0 {
+        return ContextTokens::default();
+    }
+    let sum = sum as u64;
+    let mut tokens = [0u64; 6];
+    let mut floor = 0u64;
+    for (index, byte) in bytes.iter().enumerate() {
+        // u128 so a huge total never overflows the share.
+        tokens[index] = (total as u128 * *byte as u128 / sum as u128) as u64;
+        floor += tokens[index];
+    }
+    // The rounding rest goes to the largest one.
+    let mut largest = 0;
+    for index in 1..bytes.len() {
+        if bytes[index] > bytes[largest] {
+            largest = index;
+        }
+    }
+    tokens[largest] += total - floor;
+    ContextTokens {
+        rules: tokens[0],
+        yours: tokens[1],
+        notes: tokens[2],
+        thinking: tokens[3],
+        actions: tokens[4],
+        files: tokens[5],
     }
 }
 

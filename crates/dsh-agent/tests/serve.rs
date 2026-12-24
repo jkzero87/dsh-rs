@@ -913,8 +913,8 @@ fn the_prompt_run_emits_status_events_and_answers_wait_in_dsh_order() {
     assert_eq!(frame["result"], json!({}));
 
     // dsh's event order for one text turn: turn/start, the step with the
-    // inbox messages and the request header, the answer, the step end,
-    // turn/end.
+    // inbox messages and the request header, the answer, the context count
+    // of the request it answered, the step end, turn/end.
     assert_eq!(
         event_types,
         [
@@ -925,6 +925,7 @@ fn the_prompt_run_emits_status_events_and_answers_wait_in_dsh_order() {
             "user/message",
             "request/header",
             "assistant/message",
+            "context/parts",
             "step/end",
             "turn/end",
         ],
@@ -1024,6 +1025,8 @@ fn two_prompts_of_one_session_share_the_conversation_and_the_log() {
 
     // Turn one is the full opening; turn two carries only its own user
     // message (the conversation is already there) and its request header.
+    // Each reply carries usage and the session has a compactor, so a
+    // context/parts event follows each assistant/message.
     assert_eq!(
         event_types,
         [
@@ -1034,6 +1037,7 @@ fn two_prompts_of_one_session_share_the_conversation_and_the_log() {
             "user/message",
             "request/header",
             "assistant/message",
+            "context/parts",
             "step/end",
             "turn/end",
             "turn/start",
@@ -1041,6 +1045,7 @@ fn two_prompts_of_one_session_share_the_conversation_and_the_log() {
             "user/message",
             "request/header",
             "assistant/message",
+            "context/parts",
             "step/end",
             "turn/end",
         ],

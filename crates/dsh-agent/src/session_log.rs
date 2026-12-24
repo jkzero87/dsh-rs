@@ -62,6 +62,7 @@ use dsh_protocol::{
 use serde_json::{Value, json};
 
 use crate::agent_loop::{ApprovalRecord, DecidedBy, RetryRecord, SessionLog, TurnEnd};
+use crate::conversation::{split_tokens, ContextParts};
 use crate::ToolCall;
 use crate::notebook::{FINDINGS_EVENT, Notebook};
 use dsh_llm::{Block, Turn};
@@ -551,6 +552,48 @@ impl SessionLog for SessionWriter {
             keys: data_keys.clone(),
         };
         self.event("assistant/message", EventData::AssistantMessage(data), data_keys);
+    }
+
+    fn context_parts(
+        &mut self,
+        turn: u64,
+        step: u64,
+        total: u64,
+        compact_at: u64,
+        window: u64,
+        parts: &ContextParts,
+    ) {
+        // The context count (this task): a dsh-rs-only event of its own,
+        // after the `assistant/message` of the reply it prices. `parts` are
+        // the whole tokens per category, in proportion to the bytes of the
+        // request the reply answered, and they add up exactly to `total`.
+        let tokens = split_tokens(parts, total);
+        self.event(
+            "context/parts",
+            EventData::Unknown(json!({
+                "turn": turn,
+                "step": step,
+                "total": total,
+                "compactAt": compact_at,
+                "window": window,
+                "parts": {
+                    "files": tokens.files,
+                    "thinking": tokens.thinking,
+                    "actions": tokens.actions,
+                    "yours": tokens.yours,
+                    "notes": tokens.notes,
+                    "rules": tokens.rules,
+                },
+            })),
+            vec![
+                "turn".into(),
+                "step".into(),
+                "total".into(),
+                "compactAt".into(),
+                "window".into(),
+                "parts".into(),
+            ],
+        );
     }
 
     fn assistant_interrupted(&mut self, turn: u64, step: u64, reasoning: &str, text: &str) {
