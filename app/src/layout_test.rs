@@ -6412,3 +6412,139 @@ fn search_filter_and_snippet_spans() {
         "the date is YYYY-MM-DD: {today}"
     );
 }
+
+/// Rustia redesign 1 (Juan 2026-12-24): one title bar across the whole
+/// window. At 1364x900 with a 357 px sidebar and an 8-step task: the brand
+/// cell's right edge equals the sidebar's right edge, no two cells overlap,
+/// every cell ends inside the window and the seals draw. At 960x700 no two
+/// cells overlap.
+#[gpui_kit::test]
+async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
+    // The view both scenarios share: the 357 px sidebar preference (the
+    // window's room clamps it), one user item so the task cell shows, an
+    // 8-step task (two done, one in progress, five pending) and a title
+    // status with a git text and one graphics card.
+    let build = move |cap: Probe| {
+        move |window: &mut Window, cx: &mut App| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.reading_width_pref = None;
+                view.sidebar_width_pref = Some(357.);
+                view.sidebar = true;
+                view.active_state_mut().unwrap().items.push(Item {
+                    kind: ItemKind::User,
+                    text: "hola".into(),
+                    tool: None,
+                    open: false,
+                    approval: None,
+                    changes: None,
+                    time: None,
+                });
+                let mut todos = Vec::new();
+                for i in 0..8 {
+                    todos.push(TodoEntry {
+                        content: format!("the task number {i}"),
+                        status: match i {
+                            0 | 1 => TodoStatus::Completed,
+                            2 => TodoStatus::InProgress,
+                            _ => TodoStatus::Pending,
+                        },
+                    });
+                }
+                view.active_state_mut().unwrap().todos = Some(todos);
+                view.title_status = Some(super::title_status::TitleStatus {
+                    git: Some("main · 3 changed".into()),
+                    gpus: vec![super::title_status::GpuCard {
+                        used_mb: 15_155,
+                        total_mb: 16_384,
+                        temp_c: 52,
+                    }],
+                });
+                view
+            })
+        }
+    };
+    // No two cells overlap: the x and y ranges of every pair stay apart,
+    // and every cell ends inside the window it draws into.
+    fn check_cells(capture: &Probe, width: f32, height: f32) {
+        let bounds = capture.borrow();
+        let get = |name: &str| {
+            bounds
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no bounds for `{name}`; captured: {:?}", bounds.keys().collect::<Vec<_>>()))
+        };
+        let cells: Vec<(&str, Bounds<Pixels>)> = vec![
+            ("sidebar-toggle", get("sidebar-toggle")),
+            ("brand-cell", get("brand-cell")),
+            ("project-cell", get("project-cell")),
+            ("task-cell", get("task-cell")),
+            ("gpu-card-0", get("gpu-card-0")),
+        ];
+        for (i, (name_a, a)) in cells.iter().enumerate() {
+            for (name_b, b) in &cells[i + 1..] {
+                let a_right = f32::from(a.origin.x) + f32::from(a.size.width);
+                let b_right = f32::from(b.origin.x) + f32::from(b.size.width);
+                let a_bottom = f32::from(a.origin.y) + f32::from(a.size.height);
+                let b_bottom = f32::from(b.origin.y) + f32::from(b.size.height);
+                let overlap_x = f32::from(a.origin.x) < b_right && f32::from(b.origin.x) < a_right;
+                let overlap_y = f32::from(a.origin.y) < b_bottom && f32::from(b.origin.y) < a_bottom;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "`{name_a}` and `{name_b}` overlap: {a:?} vs {b:?}"
+                );
+            }
+            let right = f32::from(a.origin.x) + f32::from(a.size.width);
+            let bottom = f32::from(a.origin.y) + f32::from(a.size.height);
+            assert!(
+                a.size.width > px(0.) && right <= width && bottom <= height,
+                "`{name_a}` does not end inside the {width}x{height} window: {a:?}"
+            );
+        }
+    }
+    // Scenario A: 1364x900 — the brand cell ends exactly at the sidebar's
+    // right edge and the seals draw.
+    let capture = probe();
+    let (view, handle) = open_bare_view(cx, 1364., 900., build(capture.clone())).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    {
+        let bounds = capture.borrow();
+        let sidebar = bounds
+            .get("sidebar")
+            .cloned()
+            .expect("no sidebar bounds");
+        let brand = bounds
+            .get("brand-cell")
+            .cloned()
+            .expect("no brand-cell bounds");
+        let sidebar_right = f32::from(sidebar.origin.x) + f32::from(sidebar.size.width);
+        let brand_right = f32::from(brand.origin.x) + f32::from(brand.size.width);
+        assert!(
+            (sidebar_right - brand_right).abs() <= 1.,
+            "the brand cell does not end at the sidebar's right edge: {brand_right} vs {sidebar_right}"
+        );
+        let seals = bounds
+            .get("title-seals")
+            .cloned()
+            .expect("no title-seals bounds");
+        assert!(
+            seals.size.width > px(0.),
+            "the seals do not draw at 1364x900 with 8 steps: {seals:?}"
+        );
+    }
+    check_cells(&capture, 1364., 900.);
+    // The view must stay alive until the frames are drawn; drop it here so
+    // the second window opens cleanly.
+    drop(view);
+    // Scenario B: 960x700 — no two cells overlap.
+    let capture = probe();
+    let (_view, handle) = open_bare_view(cx, 960., 700., build(capture.clone())).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    check_cells(&capture, 960., 700.);
+}

@@ -1412,6 +1412,11 @@ impl Render for ChatView {
         // Client; the client's Drop closes the server's stdin pipe, so the
         // server exits. The wrapper carries the layout probe so the test can
         // assert the bar's bounds.
+        //
+        // Rustia redesign 1 (Juan 2026-12-24): one bar across the whole
+        // window, left to right — the sidebar toggle, the brand, the
+        // project, the task, the badges, the GPU cells and the window
+        // buttons the kit draws at the end.
         let sidebar_toggle = div()
             .id("sidebar-toggle")
             .px_2()
@@ -1420,6 +1425,12 @@ impl Render for ChatView {
             .my_1()
             .cursor_pointer()
             .rounded(px(4.))
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("sidebar-toggle".into(), bounds);
+                }
+            })
             .on_click({
                 let weak = weak.clone();
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -1433,6 +1444,79 @@ impl Render for ChatView {
             })
             .text_sm()
             .child("☰");
+        // The brand cell (Rustia redesign 1 point 3): the JKZERO logo and,
+        // from a 300 px sidebar up, the two lines under it. With the
+        // sidebar open the toggle plus the cell span exactly the sidebar's
+        // width — while it is dragged too — and with it closed the cell is
+        // as wide as its content. The cell carries the brand's background
+        // and a 1 px #22E4F2 right border.
+        let brand_cell = div()
+            .id("brand-cell")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .h(theme::TITLE_H)
+            .bg(theme::nn_title_left())
+            .border_r_1()
+            .border_color(Hsla::from(rgb(0x22E4F2)))
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("brand-cell".into(), bounds);
+                }
+            })
+            .child(
+                img("brand_logo.svg")
+                    .w(px(147.))
+                    .h(px(36.))
+                    .object_fit(ObjectFit::Contain)
+                    .with_fallback(|| div().into_any_element()),
+            )
+            .when(self.sidebar && sidebar_width >= 300., |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::nn_ink())
+                                .whitespace_nowrap()
+                                .child("Rustia"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .text_color(theme::nn_dim_ink())
+                                .whitespace_nowrap()
+                                .child("local agent"),
+                        ),
+                )
+            });
+        // The toggle plus the brand cell: with the sidebar open the group
+        // spans the live sidebar width (the drag resizes it every frame);
+        // closed, the group is as wide as its content.
+        let left_group = if self.sidebar {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .w(px(sidebar_width))
+                .child(sidebar_toggle)
+                .child(brand_cell.flex_1())
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .child(sidebar_toggle)
+                .child(brand_cell)
+        };
         // The title bar's session name and status badges (Juan 2026-12-23):
         // the active session's row label — "New session" while it has no row
         // — then the two badges at the right. Each badge hides at zero, and
@@ -1530,71 +1614,128 @@ impl Render for ChatView {
                     }
                 }
             });
-        // Title status task (Juan 2026-12-23): the git text right after the
-        // session name, and one bar + text per graphics card after the
-        // badges. Both read the last background refresh (`start_title_status`);
+        // Title status task (Juan 2026-12-23): the git text and the graphics
+        // cards read the last background refresh (`start_title_status`);
         // nothing shows until the first read answers.
-        let git_element = self
+        //
+        // Rustia redesign 1 point 4: the git text is the project cell's
+        // second line — one 16 px line with " · " shown as ", " (example:
+        // "main, 3 changed"), in the state colour of today; without " · "
+        // the branch alone keeps its colour.
+        let git_line = self
             .title_status
             .as_ref()
             .and_then(|status| status.git.clone())
             .map(|text| {
-                // Window task: two lines in a column — the branch in MAIN,
-                // the state below in SMALL, coloured by the state. Without
-                // " · " there is only the branch.
-                let (branch, rest) = match text.split_once(" · ") {
-                    Some((branch, rest)) => (Some(branch.to_string()), Some(rest.to_string())),
-                    None => (Some(text.clone()), None),
+                let color = match text.split_once(" · ") {
+                    Some((_, rest)) if rest.ends_with("up to date") => {
+                        Hsla::from(rgb(0x7FD6DE))
+                    }
+                    Some((_, rest)) if rest.ends_with("changed") => theme::nn_amber(),
+                    Some((_, rest)) if rest.ends_with("to push") => {
+                        Hsla::from(rgb(0xFF6FAE))
+                    }
+                    Some((_, _)) => Hsla::from(rgb(0x9DBDC2)),
+                    None => theme::nn_ink(),
                 };
-                let mut block = div()
-                    .flex_shrink_0()
+                div()
+                    .text_size(px(16.))
                     .whitespace_nowrap()
-                    .flex()
-                    .flex_col()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_color(color)
+                    .child(text.replace(" · ", ", "))
+            });
+        // Rustia redesign 1 point 4: the project cell — the folder's last
+        // part ("~" for the home folder) at 20 px bold over the git text,
+        // 14 px of side padding and 140 px of text at most, cut with an
+        // ellipsis. With the sidebar closed the session name follows after
+        // the hairline, as today.
+        let project_folder = {
+            let folder = self.title_status_folder();
+            let is_home = std::env::var("HOME").is_ok_and(|home| {
+                let home = home.trim_end_matches('/');
+                !home.is_empty() && folder == home
+            });
+            if is_home {
+                "~".to_string()
+            } else {
+                std::path::Path::new(&folder)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| ".".into())
+            }
+        };
+        let project_cell = div()
+            .id("project-cell")
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .h(theme::TITLE_H)
+            .px(px(14.))
+            .bg(theme::nn_title_middle())
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("project-cell".into(), bounds);
+                }
+            })
+            .when(!self.sidebar, |this| {
+                this
                     .child(
                         div()
-                            .text_size(px(17.))
-                            .line_height(px(19.))
+                            .ml(px(8.))
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::nn_new_session_text())
+                            .child(session_label),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(1.))
+                            .h(px(14.))
+                            .bg(rgb(0x1F4A54))
+                            .ml(px(12.))
+                            .mr(px(12.)),
+                    )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .max_w(px(140.))
+                    .child(
+                        div()
+                            .text_size(px(20.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::nn_ink())
-                            .child(branch.unwrap_or_default()),
-                    );
-                if let Some(rest) = rest {
-                    let detail_color = if rest.ends_with("up to date") {
-                        Hsla::from(rgb(0x7FD6DE))
-                    } else if rest.ends_with("changed") {
-                        theme::nn_amber()
-                    } else if rest.ends_with("to push") {
-                        Hsla::from(rgb(0xFF6FAE))
-                    } else {
-                        Hsla::from(rgb(0x9DBDC2))
-                    };
-                    block = block.child(
-                        div()
-                            .text_size(px(14.))
-                            .line_height(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(detail_color)
-                            .child(rest),
-                    );
-                }
-                block
-            });
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(project_folder),
+                    )
+                    .when_some(git_line, |this, line| this.child(line)),
+            );
         let gpu_cards: Vec<title_status::GpuCard> = self
             .title_status
             .as_ref()
             .map_or_else(Vec::new, |status| status.gpus.clone());
-        let gpu_group = (!gpu_cards.is_empty()).then(|| {
-            let mut group = div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .flex()
-                .flex_row()
-                .items_center();
-            for (index, card) in gpu_cards.iter().enumerate() {
+        // Rustia redesign 1 point 6: one cell per graphics card — the
+        // label, the memory figure and the temperature in one row, the
+        // used/total bar below it. The bar at the bottom edge goes away.
+        let gpu_cells: Vec<gpui::Stateful<Div>> = gpu_cards
+            .iter()
+            .enumerate()
+            .map(|(index, card)| {
                 // Every card gets a label: "GPU" alone, "GPU 1", "GPU 2" ...
-                // with two or more cards. The second card and later sit
-                // 16 px away from the card before it.
+                // with two or more cards.
                 let label = if gpu_cards.len() >= 2 {
                     format!("GPU {}", index + 1)
                 } else {
@@ -1608,110 +1749,171 @@ impl Render for ChatView {
                 } else {
                     theme::nn_ink()
                 };
-                // Window task: the 80 px bar is gone; the card is a block of
-                // three — the label over "memory", the memory figure, the
-                // temperature — with 14 px between them and 16 px of side
-                // padding. The bottom edge carries the used/total line.
                 let fill_fraction = if card.total_mb > 0 {
                     card.used_mb as f32 / card.total_mb as f32
                 } else {
                     0.
                 };
-                group = group.child(
-                    div()
-                        .flex_shrink_0()
-                        .relative()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(14.))
-                        .px(px(16.))
-                        .h(theme::TITLE_H)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .line_height(px(16.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Hsla::from(rgb(0xF0B8CE)))
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .line_height(px(16.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Hsla::from(rgb(0x9DBDC2)))
-                                        .child("memory"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_baseline()
-                                .child(
-                                    div()
-                                        .text_size(px(24.))
-                                        .line_height(px(24.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme::nn_ink())
-                                        .child(format!("{:.1}", used_gb)),
-                                )
-                                .child(
-                                    div()
-                                        .ml(px(5.))
-                                        .text_size(px(15.))
-                                        .text_color(Hsla::from(rgb(0x9DBDC2)))
-                                        .child(format!("/ {:.0} GB", total_gb)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(24.))
-                                .line_height(px(24.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(temp_color)
-                                .child(format!("{}°", card.temp_c)),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .bottom_0()
-                                .h(px(3.))
-                                .w(relative(fill_fraction))
-                                .bg(Hsla::from(rgb(0xFF6FAE))),
-                        ),
-                );
-            }
-            group
-        });
+                div()
+                    .id(format!("gpu-card-{index}"))
+                    .flex_shrink_0()
+                    .w(px(200.))
+                    .h(theme::TITLE_H)
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(5.))
+                    .px(px(12.))
+                    .bg(theme::nn_title_right())
+                    .border_l_1()
+                    .border_color(Hsla::from(rgb(0xFF2E88)))
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        let name = format!("gpu-card-{index}");
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert(name.clone(), bounds);
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .whitespace_nowrap()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .text_color(theme::nn_dim_ink())
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::nn_ink())
+                                    .child(format!("{:.1} / {:.0} GB", used_gb, total_gb)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(temp_color)
+                                    .child(format!("{}°", card.temp_c)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(5.))
+                            .rounded_full()
+                            .bg(Hsla::from(rgb(0x2A0F20)))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(fill_fraction))
+                                    .rounded_full()
+                                    .bg(Hsla::from(rgb(0xFF2E88)))
+                                    .shadow(vec![BoxShadow::new(
+                                        px(0.),
+                                        px(0.),
+                                        Hsla::from(rgb(0xFF2E88)).alpha(0.4),
+                                    )
+                                    .blur_radius(px(8.))]),
+                            ),
+                    )
+            })
+            .collect();
         // Window task: the time and the steps leave the bottom dock for the
-        // title bar — the steps column and the burning seals, and the time
-        // in VALUE. The middle section's bottom edge carries the counter's
-        // progress while the steps show.
+        // title bar. Rustia redesign 1 point 5: the task cell takes the free
+        // width — the step column on the left, the time column on the
+        // right, the seals between them in the first size that fits, and
+        // the 3 px amber progress line above the neon line when no seal
+        // size fits.
         let title_task = self.title_task();
-        let steps_progress = title_task.as_ref().and_then(|task| {
+        // The seal fit works from the spec's inputs — the window width, the
+        // sidebar, the project cell, 200 px per GPU card and 110 px for the
+        // window buttons — less the task cell's own text: the step column
+        // at its 150 px cap, the time column, the row gaps and the jobs
+        // text when it shows.
+        let window_w = f32::from(window.bounds().size.width);
+        let sidebar_part = if self.sidebar {
+            sidebar_width
+        } else {
+            // The toggle plus the logo-only brand cell, closed.
+            210.
+        };
+        // The project cell: 14 px of padding each side around the 140 px
+        // text cap; closed, the session name and the hairline join it.
+        let project_w = 168. + if self.sidebar { 0. } else { 155. };
+        let jobs_w = title_task
+            .as_ref()
+            .and_then(|task| task.jobs_text.as_ref())
+            .map_or(0., |_| 130.);
+        let task_room = window_w - sidebar_part - project_w
+            - 200. * gpu_cards.len() as f32
+            - 110.
+            - 150.
+            - 200.
+            - 20.
+            - jobs_w;
+        // The seals draw in the first size that fits: 28 px with 10 px
+        // lines, 24 px with 8 px lines, 18 px with 2 px gaps and no lines.
+        let seal_fit = title_task.as_ref().and_then(|task| {
             if task.end_sign.is_some() {
-                None
-            } else {
-                task.counter.as_ref().map(|count| count.progress as f32)
+                return None;
             }
+            let count = task.counter.as_ref()?;
+            let total = count.total as f32;
+            let gaps = count.total.saturating_sub(1) as f32;
+            [(28., Some(10.)), (24., Some(8.)), (18., None)]
+                .into_iter()
+                .find(|(seal_px, line_w)| {
+                    let line_w = line_w.unwrap_or(2.);
+                    total * seal_px + gaps * line_w <= task_room
+                })
         });
-        let title_section = title_task.map(|task| {
-            let mut row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .whitespace_nowrap()
-                // A long step text shrinks instead of pushing the graphics
-                // card out of the title bar.
-                .min_w_0();
+        // The progress line draws above the neon line only when the seals
+        // do not fit; with the seals showing it does not draw.
+        let progress_fraction = if seal_fit.is_none() {
+            title_task.as_ref().and_then(|task| {
+                if task.end_sign.is_some() {
+                    None
+                } else {
+                    task.counter.as_ref().map(|count| count.progress as f32)
+                }
+            })
+        } else {
+            None
+        };
+        let task_cell = div()
+            .id("task-cell")
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .h(theme::TITLE_H)
+            .px(px(14.))
+            .bg(theme::nn_title_middle())
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("task-cell".into(), bounds);
+                }
+            })
+            .when_some(title_task, |this, task| {
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .whitespace_nowrap()
+                    // A long step text shrinks instead of pushing the
+                    // graphics cell out of the title bar.
+                    .min_w_0()
+                    .w_full();
             // The fighting-game sign of how the last turn ended: the first
             // element of the row, so the time reads "sign, 36s · 02:31".
             // With a sign the steps hide: no counter, no seals, no item text.
@@ -1732,58 +1934,10 @@ impl Render for ChatView {
             };
             if let Some(count) = &counter {
                 let weak_counter = weak.clone();
-                // The burning seals: one seal per step, joined by a line —
-                // solid before a done or current seal, dashed before a next
-                // one. The line is 30 px up to 6 steps and 12 px up to 12;
-                // above 12 steps there is no line and the seals are 22 px.
-                let seal_px = if count.total > 12 { 22. } else { 34. };
-                let line_w = if count.total > 12 {
-                    None
-                } else if count.total <= 6 {
-                    Some(30.)
-                } else {
-                    Some(12.)
-                };
-                let mut seals = div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center();
-                for i in 0..count.total {
-                    if i > 0 {
-                        if let Some(w) = line_w {
-                            let lit = i < count.completed || count.half == Some(i);
-                            let line = if lit {
-                                div().w(px(w)).h(px(1.5)).bg(theme::seal_line_done())
-                            } else {
-                                div()
-                                    .w(px(w))
-                                    .h(px(1.5))
-                                    .border_dashed()
-                                    .border_b(px(1.5))
-                                    .border_color(theme::seal_line_next())
-                            };
-                            seals = seals.child(line);
-                        }
-                    }
-                    let src = if i < count.completed {
-                        "seal_done.svg"
-                    } else if count.half == Some(i) {
-                        "seal_now.svg"
-                    } else {
-                        "seal_next.svg"
-                    };
-                    seals = seals.child(
-                        img(src)
-                            .w(px(seal_px))
-                            .h(px(seal_px))
-                            .object_fit(ObjectFit::Contain)
-                            .with_fallback(|| div().into_any_element()),
-                    );
-                }
-                // Window task: the steps are a column — "Step n" + "/m" in
-                // MAIN over the item text in SMALL — and the seals sit to
-                // its right. Clicking the column still folds the todo card.
+                // Window task: the steps are a column — "Step n of m" in
+                // the amber of today at 20 px bold over the step text in
+                // 16 px at 150 px. Clicking the column still folds the
+                // todo card.
                 let mut column = div()
                     .id("title-counter")
                     .flex_shrink_0()
@@ -1802,41 +1956,82 @@ impl Render for ChatView {
                     })
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_baseline()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(Hsla::from(rgb(0xFFB52E)))
                             .whitespace_nowrap()
-                            .child(
-                                div()
-                                    .text_size(px(17.))
-                                    .line_height(px(19.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(Hsla::from(rgb(0xFFB52E)))
-                                    .child(format!("Step {}", count.current)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(17.))
-                                    .line_height(px(19.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(Hsla::from(rgb(0x9DA6C8)))
-                                    .child(format!("/{}", count.total)),
-                            ),
+                            .child(format!("Step {} of {}", count.current, count.total)),
                     );
                 if let Some(text) = &task.item_text {
                     column = column.child(
                         div()
-                            .max_w(px(260.))
+                            .max_w(px(150.))
                             .overflow_hidden()
                             .text_ellipsis()
-                            .text_size(px(14.))
-                            .line_height(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(16.))
                             .text_color(Hsla::from(rgb(0x9DBDC2)))
+                            .whitespace_nowrap()
                             .child(text.clone()),
                     );
                 }
-                row = row.child(column).child(seals);
+                row = row.child(column);
+                // The burning seals sit to the column's right: one seal per
+                // step, joined by a line — solid before a done or current
+                // seal, dashed before a next one — in the first size that
+                // fits: 28 px with 10 px lines, 24 px with 8 px lines,
+                // 18 px with 2 px gaps and no lines. When no size fits
+                // they do not draw; the amber progress line takes their
+                // place along the bar's bottom edge.
+                if let Some((seal_px, line_w)) = seal_fit {
+                    let mut seals = div()
+                        .id("title-seals")
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .on_prepaint({
+                            let probe = probe.clone();
+                            move |bounds, _, _| {
+                                probe.borrow_mut().insert("title-seals".into(), bounds);
+                            }
+                        });
+                    for i in 0..count.total {
+                        if i > 0 {
+                            if let Some(w) = line_w {
+                                let lit = i < count.completed || count.half == Some(i);
+                                let line = if lit {
+                                    div().w(px(w)).h(px(1.5)).bg(theme::seal_line_done())
+                                } else {
+                                    div()
+                                        .w(px(w))
+                                        .h(px(1.5))
+                                        .border_dashed()
+                                        .border_b(px(1.5))
+                                        .border_color(theme::seal_line_next())
+                                };
+                                seals = seals.child(line);
+                            } else {
+                                // The 18 px size has no lines: a 2 px gap.
+                                seals = seals.child(div().w(px(2.)));
+                            }
+                        }
+                        let src = if i < count.completed {
+                            "seal_done.svg"
+                        } else if count.half == Some(i) {
+                            "seal_now.svg"
+                        } else {
+                            "seal_next.svg"
+                        };
+                        seals = seals.child(
+                            img(src)
+                                .w(px(seal_px))
+                                .h(px(seal_px))
+                                .object_fit(ObjectFit::Contain)
+                                .with_fallback(|| div().into_any_element()),
+                        );
+                    }
+                    row = row.child(seals);
+                }
             }
             if let Some(jobs) = &task.jobs_text {
                 row = row.child(
@@ -1847,105 +2042,54 @@ impl Render for ChatView {
                         .child(jobs.clone()),
                 );
             }
-            // Window task: the time in VALUE; a non-empty detail becomes a
-            // column to its right — a SMALL label above the value.
+            // Rustia redesign 1 point 5: the time column — the value in
+            // its colour of today at 20 px bold, its detail below in
+            // one 16 px line ("2-15m left", "usually 12m",
+            // "finished 13:52").
             let mut time = div()
                 .flex_shrink_0()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .text_size(px(24.))
-                .line_height(px(24.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(task.time_color)
-                .child(task.time_value.clone());
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::BOLD)
+                        .whitespace_nowrap()
+                        .text_color(task.time_color)
+                        .child(task.time_value.clone()),
+                );
             if !task.time_detail.is_empty() {
-                let detail = task.time_detail.as_str();
-                let (label, value) = if let Some(x) = detail.strip_suffix(" left") {
-                    ("left", x.to_string())
-                } else if let Some(x) = detail.strip_prefix("usually ") {
-                    ("usually", x.to_string())
-                } else if let Some(x) = detail.strip_prefix("finished ") {
-                    ("finished", x.to_string())
-                } else {
-                    ("at", detail.to_string())
-                };
                 time = time.child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .whitespace_nowrap()
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .line_height(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Hsla::from(rgb(0x9DBDC2)))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .line_height(px(16.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::nn_ink())
-                                .child(value),
-                        ),
-                );
-            }
-            row.child(time)
-        });
-        let has_title_section = title_section.is_some();
-        // Left section: the session name and the vertical line when the
-        // sidebar is hidden, and the git text — only as wide as its content,
-        // and not drawn when it has nothing to show. The 14 px padding
-        // replaces the old margins of the name and the git text.
-        let left_section = (!self.sidebar || git_element.is_some()).then(|| {
-            let mut left = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                // Window dock card task point 5: a long session name shrinks
-                // (the name div ellipsises) instead of pushing the rest out.
-                .min_w_0()
-                .px(px(14.))
-                .h(theme::TITLE_H)
-                .bg(theme::nn_title_left());
-            if !self.sidebar {
-                left = left.child(
-                    div()
-                        .min_w_0()
+                        .text_size(px(16.))
+                        .text_color(theme::nn_dim_ink())
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .text_size(px(18.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::nn_new_session_text())
-                        .ml(px(8.))
-                        .child(session_label),
+                        .child(task.time_detail.clone()),
                 );
             }
-            if let Some(element) = git_element {
-                if !self.sidebar {
-                    // The 1 px hairline between the name and the git text,
-                    // with 12 px of space on each side.
-                    left = left.child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(1.))
-                            .h(px(14.))
-                            .bg(rgb(0x1F4A54))
-                            .ml(px(12.))
-                            .mr(px(12.)),
-                    );
-                }
-                left = left.child(element);
-            }
-            left
-        });
+            row = row.child(time);
+            this.child(row)
+            })
+            .when_some(progress_fraction, |this, fraction| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .bottom(px(2.))
+                        .h(px(3.))
+                        .w(relative(fraction))
+                        .bg(Hsla::from(rgb(0xFFB52E))),
+                )
+            });
+        // Rustia redesign 1 point 2: the neon line along the bar's bottom
+        // edge, over the full window width — the left half #22E4F2 to
+        // #8A2BE2 with a 10 px #22E4F2 glow at 0x66, the right half
+        // #8A2BE2 to #FF2E88 with a 10 px #FF2E88 glow at 0x88.
         let title_bar = div()
             .flex_shrink_0()
+            .relative()
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
@@ -1954,56 +2098,36 @@ impl Render for ChatView {
             })
             .child(
                 TitleBar::new()
-                    // Window task: the taller bar (48 px) in Dosis.
+                    // Window task: the taller bar in Dosis. Rustia redesign
+                    // 1: 62 px, and the kit's 12 px left padding goes — the
+                    // toggle sits flush with the window edge so the toggle
+                    // plus the brand cell span exactly the sidebar's width.
                     .h(theme::TITLE_H)
                     // Piece 10 step 5: smoked glass `#040E14B3` over the
                     // wallpaper instead of the kit's mix gradient; the
                     // bottom hairline is `--nn-line` via the theme token.
                     .bg(theme::nn_title_bar())
-                    .child(sidebar_toggle)
-                    // Left, middle and right sections: coloured, borderless
-                    // and gapless, each as high as the bar. The left section
-                    // is only as wide as its content; the middle takes all
-                    // the free width (flex_1 with min_w_0) and centres the
-                    // task line; the right section is only as wide as the
-                    // graphics cards. The badges keep the plain bar
-                    // background between the middle and the right section.
-                    .when_some(left_section, |this, element| this.child(element))
-                    .when_some(title_section, |this, element| {
-                        // Window task: the section is the positioning block
-                        // for the progress line at its bottom edge.
-                        let mut element = element
-                            .flex_1()
-                            .justify_center()
-                            .px(px(14.))
-                            .h(theme::TITLE_H)
-                            .bg(theme::nn_title_middle())
-                            .relative();
-                        if let Some(fraction) = steps_progress {
-                            element = element.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .bottom_0()
-                                    .h(px(3.))
-                                    .w(relative(fraction))
-                                    .bg(Hsla::from(rgb(0xFFB52E))),
-                            );
-                        }
-                        this.child(element)
-                    })
-                    .when(!has_title_section, |this| this.child(div().flex_1()))
+                    .pl(px(0.))
+                    .child(left_group)
+                    .child(project_cell)
+                    .child(task_cell)
                     .when(!self.sidebar && working_count > 0, |this| {
                         this.child(working_badge)
                     })
                     .when(needs_you_count > 0, |this| this.child(needs_you_badge))
-                    .when_some(gpu_group, |this, element| {
-                        this.child(
-                            element
-                                .h(theme::TITLE_H)
-                                .bg(theme::nn_title_right()),
-                        )
-                    }),
+                    .children(gpu_cells),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.))
+                    .flex()
+                    .flex_row()
+                    .child(neon_half(0x22E4F2, 0x8A2BE2, 0x22E4F2, 0x66))
+                    .child(neon_half(0x8A2BE2, 0xFF2E88, 0xFF2E88, 0x88)),
             );
 
         // The notice and the error banner follow the session on screen
@@ -2646,6 +2770,26 @@ fn folder_name(cwd: &str) -> String {
         .unwrap_or_else(|| ".".into())
 }
 
+/// One half of the title bar's neon line (Rustia redesign 1, Juan
+/// 2026-12-24): a horizontal gradient from `from` to `to` with a 10 px
+/// glow of `glow` at `glow_alpha`, as wide as its share of the bar.
+fn neon_half(from: u32, to: u32, glow: u32, glow_alpha: u8) -> Div {
+    div()
+        .flex_1()
+        .h(px(2.))
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(Hsla::from(rgb(from)), 0.),
+            linear_color_stop(Hsla::from(rgb(to)), 1.),
+        ))
+        .shadow(vec![BoxShadow::new(
+            px(0.),
+            px(0.),
+            Hsla::from(rgb(glow)).alpha(f32::from(glow_alpha) / 255.),
+        )
+        .blur_radius(px(10.))])
+}
+
 /// A status marker (✓ ✗ ▸ ▾ ▶ ⋯ ○) in JetBrains Mono inside a fixed-width
 /// box. Dosis has no glyphs for these, so they must come from MONO; the fixed
 /// box keeps the transcript rows aligned (design task step 1). The colour is
@@ -2677,16 +2821,16 @@ fn new_session_id() -> String {
 const TASK_ROW_MIN_WORKED_MS: u64 = 120_000;
 
 /// Asset source (piece 10 step 5): the kit's icon catalog plus the app's
-/// own embedded assets — `assets/brand.svg`, the sidebar brand mark, baked
-/// in at compile time so the window shows it even before the theme files
-/// are copied.
+/// own embedded assets — `assets/brand_logo.svg`, the title bar's brand
+/// logo, baked in at compile time so the window shows it even before the
+/// theme files are copied.
 struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == "brand.svg" {
+        if path == "brand_logo.svg" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../assets/brand.svg"
+                "../assets/brand_logo.svg"
             ))));
         }
         // The title bar's burning seals, embedded like the brand mark.

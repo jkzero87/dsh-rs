@@ -493,22 +493,9 @@ impl ChatView {
                             linear_color_stop(theme::nn_magenta(), 1.),
                         )),
                 )
-                // Brand mark: the skin's 96 px sidebar header holds the
-                // logo at its 216x65 aspect.
-                .child(
-                    div()
-                        .h(px(96.))
-                        .flex()
-                        .items_center()
-                        .px_3()
-                        .child(
-                            img("brand.svg")
-                                .w(px(216.))
-                                .h(px(65.))
-                                .object_fit(ObjectFit::Contain)
-                                .with_fallback(|| div().into_any_element()),
-                        ),
-                )
+                // Rustia redesign 1 (Juan 2026-12-24): the 96 px brand
+                // block is gone — the brand moved to the title bar — so
+                // the sidebar starts with New session.
                 // New session: the skin's magenta tube — `#FF2E8812` fill,
                 // `#FF2E8899` edge, `#FFD6E8` text, `0 0 10px #FF2E8833`
                 // glow. GPUI cannot vary a glow on hover, so the hover keeps

@@ -141,20 +141,20 @@ pub fn nn_title_bar() -> Hsla {
     nn_hex(0x040E14, 0xB3)
 }
 
-/// The title bar's three coloured sections (Juan 2026-12-23): the left
-/// section (name and git text) is `#0B2A33`, the middle section (the task
-/// line) is `#1C1A3A` and the right section (the graphics cards) is
-/// `#331428`.
+/// The title bar's three coloured sections (Rustia redesign 1, Juan
+/// 2026-12-24): the brand cell `#0B3A46`, the project and task cells
+/// `#281E60` and the GPU cell `#5C143E`, each at 85% alpha so the
+/// wallpaper's light shows through.
 pub fn nn_title_left() -> Hsla {
-    Hsla::from(rgb(0x0B2A33))
+    nn_hex(0x0B3A46, 0xD9)
 }
 
 pub fn nn_title_middle() -> Hsla {
-    Hsla::from(rgb(0x1C1A3A))
+    nn_hex(0x281E60, 0xD9)
 }
 
 pub fn nn_title_right() -> Hsla {
-    Hsla::from(rgb(0x331428))
+    nn_hex(0x5C143E, 0xD9)
 }
 
 /// The title bar's status badges (Juan 2026-12-23): "n WORKING" is a
@@ -178,17 +178,6 @@ pub fn nn_badge_needs_you_border() -> Hsla {
 
 pub fn nn_badge_needs_you_text() -> Hsla {
     Hsla::from(rgb(0xF0B8CE))
-}
-
-/// Title status task (Juan 2026-12-23): the title bar's graphics-card
-/// memory bar — a 54 px by 6 px track `#0E3A42` (the working badge's fill)
-/// with a fill `#3FA3AD` (the working badge's text) as wide as used/total.
-pub fn nn_gpu_track() -> Hsla {
-    Hsla::from(rgb(0x0E3A42))
-}
-
-pub fn nn_gpu_fill() -> Hsla {
-    Hsla::from(rgb(0x3FA3AD))
 }
 
 /// A graphics card at or above 80 degrees paints its temperature `#D9A441`.
@@ -311,8 +300,9 @@ pub const TEXT_LABEL: Pixels = px(12.);
 /// Body text size, the rem base (design task step 1).
 pub const BODY_FONT_SIZE: Pixels = TEXT_BODY;
 
-/// The title bar's height (window task): the bar and its three sections.
-pub const TITLE_H: Pixels = px(48.);
+/// The title bar's height (Rustia redesign 1, Juan 2026-12-24): the bar,
+/// its cells and the neon line at its bottom edge.
+pub const TITLE_H: Pixels = px(62.);
 
 // The embedded static faces. Dosis ships upstream as a variable font; these
 // are its wght=500/600/700 instances (fonttools varLib.instancer, see
@@ -663,16 +653,6 @@ pub fn seal_line_done() -> Hsla {
 /// The burning seals' joining line before a next seal: dashed `#4A4688`.
 pub fn seal_line_next() -> Hsla {
     Hsla::from(rgb(0x4A4688))
-}
-
-/// The title bar's step counter word and number — "STEP 4" — in `#FFB52E`.
-pub fn seal_counter_step() -> Hsla {
-    Hsla::from(rgb(0xFFB52E))
-}
-
-/// The title bar's step counter total — "/5" — in `#7F9BA0`.
-pub fn seal_counter_total() -> Hsla {
-    Hsla::from(rgb(0x7F9BA0))
 }
 
 /// The text box: sunken, `#040C13`, with a 1 px `#1D5561` border and
