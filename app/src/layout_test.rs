@@ -1384,6 +1384,126 @@ async fn context_parts_bar_at_1700px(cx: &mut TestAppContext) {
     );
 }
 
+/// The 2026-12-24 context detail task, at 1700 px: closed (the default) the
+/// `context-detail` probe does not exist — nothing looks different from
+/// today. Open, the block ends exactly where the row of cells begins, its
+/// six rows share one height (22 px each), the amber mark sits at
+/// compact_at / window of the 72 px chart, and the dock still ends at the
+/// window's bottom edge — the block pushes the transcript up, it does not
+/// float over it.
+#[gpui_kit::test]
+async fn context_detail_at_1700px(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            // The engine's count: 46K of 131K tokens, summarizing at 107520.
+            let state = view.active_state_mut().unwrap();
+            state.context_parts = Some(ContextParts {
+                files: 28_000,
+                thinking: 9_000,
+                actions: 3_000,
+                yours: 1_000,
+                notes: 0,
+                rules: 5_000,
+                compact_at: 107_520,
+                window: 131_072,
+            });
+            // A few steps of history for the chart, the newest at the right.
+            state.context_history = vec![12_000, 24_000, 38_000, 46_000];
+            state.items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    let redraw = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    let near = |a: f32, b: f32| (a - b).abs() <= 3.;
+
+    // Closed is the default: the detail block is not drawn at all.
+    redraw(cx);
+    assert!(
+        capture.borrow().get("context-detail").is_none(),
+        "the detail block is drawn while closed"
+    );
+
+    // A click on the CONTEXT cell opens it.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.context_detail_open = true;
+            cx.notify();
+        })
+    });
+    redraw(cx);
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+
+    // The block ends exactly where the row of cells begins.
+    let detail = get("context-detail");
+    let context_cell = get("cell-context");
+    assert!(
+        near(
+            f32::from(detail.origin.y) + f32::from(detail.size.height),
+            f32::from(context_cell.origin.y)
+        ),
+        "the detail block does not end at the row of cells: {detail:?} vs {context_cell:?}"
+    );
+
+    // The six rows share one height — 22 px each, all six shown, also at 0.
+    for key in ["files", "thinking", "actions", "yours", "notes", "rules"] {
+        let row = get(&format!("context-detail-row-{key}"));
+        assert!(
+            (f32::from(row.size.height) - 22.).abs() <= 1.,
+            "the {key} row is not 22 px high: {row:?}"
+        );
+    }
+
+    // The amber mark sits at compact_at / window of the 72 px chart, from
+    // the bottom.
+    let chart = get("context-detail-chart");
+    let chart_h = f32::from(chart.size.height);
+    assert!(near(chart_h, 72.), "the chart is not 72 px high: {chart_h}");
+    let mark = get("context-detail-mark");
+    let mark_from_bottom = f32::from(chart.origin.y)
+        + chart_h
+        - (f32::from(mark.origin.y) + f32::from(mark.size.height));
+    assert!(
+        near(mark_from_bottom, 107_520. / 131_072. * 72.),
+        "the mark is not at the summarize point of the chart: {mark_from_bottom} px of {chart_h}"
+    );
+
+    // The dock still ends at the window's bottom edge: the block pushed the
+    // transcript up, it did not float over it.
+    let dock = get("dock");
+    assert!(
+        near(f32::from(dock.origin.y) + f32::from(dock.size.height), H),
+        "the dock does not end at the window's bottom edge: {dock:?}"
+    );
+}
+
 /// Window dock task STEP 2: the bottom dock is static — it spans from the
 /// sidebar's right edge (or the window's left edge when the sidebar is
 /// hidden) to the window's right edge, pinned to the window's bottom edge,
@@ -4954,6 +5074,55 @@ async fn a_compact_in_a_session_with_no_messages_says_there_is_nothing_to_compac
         !pending,
         "an empty session made a request to compact"
     );
+}
+
+/// The context detail task: the "Summarize now" button calls `send_compact`
+/// with `from_button` true — the text box keeps its text (no clean, no focus
+/// steal) and the draft stays the user's; the ordinary compact still cleans
+/// the text box and clears the draft.
+#[gpui_kit::test]
+async fn a_button_compact_leaves_the_text_box_as_it_was(cx: &mut TestAppContext) {
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), Rc::new(RefCell::new(HashMap::new())));
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session_id = v.active.clone().expect("a session");
+            // The user's own draft, typed in the box.
+            v.textarea.update(cx, |t, cx| t.set_value("my draft", window, cx));
+            if let Some(chat) = v.sessions.get_mut(&session_id) {
+                chat.draft = "my draft".to_string();
+            }
+            // The button's compact: the text box and the draft stay.
+            v.send_compact(&session_id, None, true, window, cx);
+            let value = v.textarea.update(cx, |t, _| t.value().to_string());
+            let draft = v.sessions.get(&session_id).map(|c| c.draft.clone());
+            assert_eq!(value, "my draft", "the button compact cleaned the text box");
+            assert_eq!(
+                draft.as_deref(),
+                Some("my draft"),
+                "the button compact touched the draft"
+            );
+            // The ordinary compact still cleans the text box and clears the
+            // draft.
+            v.send_compact(&session_id, None, false, window, cx);
+            let value = v.textarea.update(cx, |t, _| t.value().to_string());
+            let draft = v.sessions.get(&session_id).map(|c| c.draft.clone());
+            assert_eq!(value, "", "the ordinary compact did not clean the text box");
+            assert_eq!(
+                draft.as_deref(),
+                Some(""),
+                "the ordinary compact did not clear the draft"
+            );
+        });
+    })
+    .unwrap();
 }
 
 /// The engine's "done" answer shows one muted line with the token counts and

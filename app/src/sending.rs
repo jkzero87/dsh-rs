@@ -21,7 +21,7 @@ impl ChatView {
                 return;
             }
             SendKind::Compact(instructions) => {
-                self.send_compact(&session_id, instructions, window, cx);
+                self.send_compact(&session_id, instructions, false, window, cx);
                 return;
             }
             SendKind::New => {
@@ -334,10 +334,17 @@ impl ChatView {
     /// rides the resume like a prompt (piece 10 step 4b): the engine does
     /// not have the session open, and a compact that beats the resume would
     /// answer the not-open error.
+    ///
+    /// `from_button`: the CONTEXT detail's "Summarize now" button calls it
+    /// with true. Then the text box is not cleaned or focused and
+    /// `chat.draft` is not touched — whatever is typed there stays, since
+    /// the button never wrote it. Everything else stays: the resume, the
+    /// "Nothing to compact yet" notice, the queue while a turn runs.
     pub(crate) fn send_compact(
         &mut self,
         session_id: &str,
         instructions: Option<String>,
+        from_button: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -360,7 +367,11 @@ impl ChatView {
             });
         if needs_resume {
             if let Some(chat) = self.sessions.get_mut(session_id) {
-                chat.draft = command.clone();
+                // From the button the draft stays as it is; the command
+                // still rides the resume below.
+                if !from_button {
+                    chat.draft = command.clone();
+                }
                 chat.running = true;
                 if chat.started.is_none() {
                     chat.started = Some(Instant::now());
@@ -389,12 +400,17 @@ impl ChatView {
             return;
         }
         // The command is sent like a prompt: the textarea cleans with it.
-        self.textarea.update(cx, |s, cx| {
-            s.clean(window, cx);
-            s.focus(window, cx);
-        });
+        // From the button the text box and the draft stay as they are.
+        if !from_button {
+            self.textarea.update(cx, |s, cx| {
+                s.clean(window, cx);
+                s.focus(window, cx);
+            });
+        }
         if let Some(chat) = self.sessions.get_mut(session_id) {
-            chat.draft = String::new();
+            if !from_button {
+                chat.draft = String::new();
+            }
             chat.repo_warning = None;
         }
         // A session with no messages has nothing to compact: the muted line

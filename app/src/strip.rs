@@ -168,8 +168,9 @@ fn strip_cell(
         // Row 1: the label at the left edge, the muted detail right after
         // it, the value ending at the right padding, on one baseline (the
         // label pushed down by `label_drop`, the muted text by
-        // `muted_drop`). The label and the muted text shrink first
-        // (ellipsis); the value keeps its width.
+        // `muted_drop`). The context detail task: 12 px between the label
+        // and the muted text — they touched ("CONTEXT46K of 131K"); the
+        // label keeps its width, only the muted text shrinks (ellipsis).
         .child(
             div()
                 .on_prepaint(probe_hook(probe, format!("cell-{cell}-row1")))
@@ -185,16 +186,15 @@ fn strip_cell(
                         .flex_row()
                         .items_start()
                         .min_w_0()
+                        .gap_3()
                         .child(
                             div()
                                 .on_prepaint(probe_hook(
                                     probe,
                                     format!("cell-{cell}-label"),
                                 ))
-                                .min_w_0()
+                                .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
                                 .mt(label_drop)
                                 .font_family(theme::MONO)
                                 .font_weight(FontWeight::NORMAL)
@@ -340,20 +340,67 @@ fn strip_bar(fill: f64, color: Hsla, gradient: Option<(Hsla, Hsla)>) -> Div {
 /// others draw none. `cell` is the CONTEXT cell's key; every segment is
 /// probed as `cell-{cell}-part-{name}` and the mark as `cell-{cell}-mark`
 /// for the layout tests.
+/// The context detail task: the six kinds of content in the bar's order —
+/// key (the probe's suffix), name (the legend's label), explanation (the
+/// detail row's muted text), colour and tokens. The three places that
+/// listed the kinds — the parts bar, the legend and the detail rows — read
+/// this one function.
+fn strip_kinds(
+    parts: &ContextParts,
+) -> [(&'static str, &'static str, &'static str, Hsla, u64); 6] {
+    [
+        (
+            "files",
+            "Files",
+            "what the tools returned",
+            theme::dock_part_files(),
+            parts.files,
+        ),
+        (
+            "thinking",
+            "Thinking",
+            "the model's reasoning",
+            theme::dock_part_thinking(),
+            parts.thinking,
+        ),
+        (
+            "actions",
+            "Actions",
+            "its replies and tool calls",
+            theme::dock_part_actions(),
+            parts.actions,
+        ),
+        (
+            "yours",
+            "You",
+            "your messages",
+            theme::dock_part_yours(),
+            parts.yours,
+        ),
+        (
+            "notes",
+            "Notes",
+            "summaries and the notebook",
+            theme::dock_part_notes(),
+            parts.notes,
+        ),
+        (
+            "rules",
+            "Rules",
+            "instructions and tools",
+            theme::dock_part_rules(),
+            parts.rules,
+        ),
+    ]
+}
+
 fn strip_parts_bar(
     parts: &ContextParts,
     cell: &str,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Div {
     // The kinds in the bar's order: key, colour, tokens.
-    let kinds: [(&str, Hsla, u64); 6] = [
-        ("files", theme::dock_part_files(), parts.files),
-        ("thinking", theme::dock_part_thinking(), parts.thinking),
-        ("actions", theme::dock_part_actions(), parts.actions),
-        ("yours", theme::dock_part_yours(), parts.yours),
-        ("notes", theme::dock_part_notes(), parts.notes),
-        ("rules", theme::dock_part_rules(), parts.rules),
-    ];
+    let kinds = strip_kinds(parts);
     // The 10 px track, centred in the 16 px row; the segments touch, the
     // empty remainder stays the track colour.
     let mut track = div()
@@ -364,7 +411,7 @@ fn strip_parts_bar(
         .overflow_hidden()
         .flex()
         .flex_row();
-    for (key, color, tokens) in kinds {
+    for (key, _name, _explanation, color, tokens) in kinds {
         if tokens == 0 {
             continue;
         }
@@ -406,21 +453,14 @@ fn strip_parts_bar(
 /// fixed row height with overflow hidden, so an item that does not fit
 /// disappears whole and is never cut in half.
 fn strip_legend(parts: &ContextParts) -> Div {
-    let kinds: [(&str, Hsla, u64); 6] = [
-        ("Files", theme::dock_part_files(), parts.files),
-        ("Thinking", theme::dock_part_thinking(), parts.thinking),
-        ("Actions", theme::dock_part_actions(), parts.actions),
-        ("You", theme::dock_part_yours(), parts.yours),
-        ("Notes", theme::dock_part_notes(), parts.notes),
-        ("Rules", theme::dock_part_rules(), parts.rules),
-    ];
+    let kinds = strip_kinds(parts);
     let mut legend = div()
         .flex()
         .flex_row()
         .items_center()
         .flex_wrap()
         .gap_3p5();
-    for (name, color, tokens) in kinds {
+    for (_key, name, _explanation, color, tokens) in kinds {
         if tokens == 0 {
             continue;
         }
@@ -539,6 +579,276 @@ fn strip_columns_chart(
 /// dock task STEP 3).
 fn strip_separator() -> Div {
     div().w_px().bg(theme::dock_cell_sep())
+}
+
+/// The context detail task: the block a click on the CONTEXT cell opens —
+/// inside the dock, directly above the two cells, full width. The CONTEXT
+/// tint as background, the cells' 18 px of padding, and a 1 px
+/// `dock_cell_sep` line under it. With the session's `context_parts`: the
+/// chart of the history, the six kind rows and the "Summarize now"
+/// button. Without them: one muted line — the count appears after the next
+/// reply. Probed as `context-detail`.
+fn context_detail_block(
+    parts: Option<&ContextParts>,
+    history: &[u64],
+    running: bool,
+    weak: WeakEntity<ChatView>,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    let content: Div = match parts {
+        Some(parts) => div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(context_detail_header(running, weak, probe))
+            .child(context_detail_chart(parts, history, probe))
+            .child(context_detail_rows(parts, probe)),
+        None => div().child(
+            div()
+                .whitespace_nowrap()
+                .font_family(theme::DOSSIS_FAMILY)
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(theme::DOCK_DETAIL_SIZE)
+                .text_color(theme::dock_cell_muted())
+                .child("The count appears after the next reply."),
+        ),
+    };
+    div()
+        .on_prepaint(probe_hook(probe, "context-detail".into()))
+        .flex()
+        .flex_col()
+        .w_full()
+        .child(
+            div()
+                .w_full()
+                .bg(theme::dock_cell_context_tint())
+                .px(theme::DOCK_CELL_PADDING)
+                .py(theme::DOCK_CELL_PADDING)
+                .flex()
+                .flex_col()
+                .child(content),
+        )
+        .child(div().w_full().h(px(1.)).bg(theme::dock_cell_sep()))
+}
+
+/// The context detail task's header row: the "CONTEXT PER STEP" title and,
+/// at the right, the "Summarize now" button — the look of the dock's other
+/// controls (`DOCK_CONTROL_H` high), which calls `send_compact` with
+/// `from_button` true. While a turn runs its text is "Summarize after this
+/// turn", because the engine queues it. Probed as `context-detail-button`.
+fn context_detail_header(
+    running: bool,
+    weak: WeakEntity<ChatView>,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    let label = if running {
+        "Summarize after this turn"
+    } else {
+        "Summarize now"
+    };
+    let weak_btn = weak;
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .child(
+            div()
+                .whitespace_nowrap()
+                .font_family(theme::MONO)
+                .font_weight(FontWeight::NORMAL)
+                .text_size(theme::DOCK_LABEL_SIZE)
+                .text_color(theme::dock_cell_context_color())
+                .child("CONTEXT PER STEP"),
+        )
+        .child(
+            div()
+                .id("context-summarize")
+                .on_prepaint(probe_hook(probe, "context-detail-button".into()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .h(theme::DOCK_CONTROL_H)
+                .text_size(px(15.))
+                .rounded(px(6.))
+                .px(theme::DOCK_CHIP_PAD_X)
+                .text_color(theme::dock_cell_context_color())
+                .hover(|style| style.bg(theme::dock_control_hover_bg()))
+                .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    if let Some(view) = weak_btn.upgrade() {
+                        view.update(cx, |view, cx| {
+                            if let Some(session_id) = view.active.clone() {
+                                view.send_compact(&session_id, None, true, window, cx);
+                            }
+                        });
+                    }
+                })
+                .child(label),
+        )
+}
+
+/// The context detail task's chart: one column per step — the session's
+/// `context_history` totals, the newest at the right edge — on 120 equal
+/// slots filled from the right, like [`strip_columns_chart`], on the
+/// `dock_bar_track` colour. A column's height is the total / window of the
+/// 72 px, in `dock_part_files`; the newest one in `nn_ink`. The amber line
+/// is 1 px high, absolutely placed at compact_at / window from the bottom —
+/// where the engine summarizes. Probed as `context-detail-chart` and
+/// `context-detail-mark`.
+fn context_detail_chart(
+    parts: &ContextParts,
+    history: &[u64],
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    const SLOTS: usize = 120;
+    const CHART_H: f32 = 72.;
+    // The engine guarantees a window above zero (`context_parts_from`
+    // rejects it), so the division never divides by zero.
+    let window = parts.window.max(1) as f64;
+    let mut chart = div()
+        .on_prepaint(probe_hook(probe, "context-detail-chart".into()))
+        .w_full()
+        .h(px(CHART_H))
+        .rounded(px(3.))
+        .bg(theme::dock_bar_track())
+        .relative()
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .items_end();
+    // The history shows the last 120 totals; the newest sits at the right
+    // edge, like the SPEED chart's columns.
+    let shown = &history[history.len().saturating_sub(SLOTS)..];
+    for slot in 0..SLOTS {
+        // Counting from the right, slot `SLOTS - 1` is the newest total:
+        // the total for this slot sits `SLOTS - 1 - slot` slots from the
+        // right edge, when the history holds that many totals.
+        let offset = (SLOTS - 1 - slot) as isize;
+        let child = if offset < shown.len() as isize {
+            let total = shown[shown.len() - 1 - offset as usize];
+            let height = (total as f64 / window).clamp(0.0, 1.0) as f32 * CHART_H;
+            let color = if offset == 0 {
+                theme::nn_ink()
+            } else {
+                theme::dock_part_files()
+            };
+            Some(div().w_full().h(px(height)).bg(color))
+        } else {
+            None
+        };
+        // One of the 120 slots: equal width, the column (when the slot
+        // holds a total) filling it from the bottom. Empty slots stay
+        // empty.
+        chart = chart.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .children(child),
+        );
+    }
+    // The amber line: where the engine summarizes, from the bottom.
+    let mark = (parts.compact_at as f64 / window).clamp(0.0, 1.0) as f32;
+    chart = chart.child(
+        div()
+            .on_prepaint(probe_hook(probe, "context-detail-mark".into()))
+            .absolute()
+            .left_0()
+            .w_full()
+            .h(px(1.))
+            .bottom(px(mark * CHART_H))
+            .bg(theme::nn_amber()),
+    );
+    chart
+}
+
+/// The context detail task's six rows — one per kind of content, in the
+/// bar's order, all six always shown, also at 0: the legend's square, the
+/// name, the muted explanation, and at the right edge the tokens and the
+/// percent of the window. Detail font and size, 22 px per row. Every row
+/// is probed as `context-detail-row-{key}` for the layout tests.
+fn context_detail_rows(
+    parts: &ContextParts,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    // The engine guarantees a window above zero (`context_parts_from`
+    // rejects it), so the percent never divides by zero.
+    let window = parts.window.max(1) as f64;
+    let mut rows = div().flex().flex_col().w_full();
+    for (key, name, explanation, color, tokens) in strip_kinds(parts) {
+        let percent = ((tokens as f64 / window) * 100.0).round() as u64;
+        let key = format!("context-detail-row-{key}");
+        rows = rows.child(
+            div()
+                .on_prepaint(probe_hook(probe, key))
+                .w_full()
+                .h(px(22.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                // The legend's square: 8 px, radius 2, the kind's colour.
+                .child(
+                    div()
+                        .w(px(8.))
+                        .h(px(8.))
+                        .rounded(px(2.))
+                        .flex_shrink_0()
+                        .bg(color),
+                )
+                // The name.
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::nn_ink())
+                        .child(name),
+                )
+                // The muted explanation: it shrinks with an ellipsis.
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child(explanation),
+                )
+                // The tokens and the percent of the window, at the right
+                // edge.
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child(state::short_number(tokens)),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child(format!("{percent}%")),
+                ),
+        );
+    }
+    rows
 }
 
 /// Window task: the title bar's time and step data — the old TIME cell's
@@ -912,6 +1222,9 @@ impl ChatView {
         tokens: &SemanticThemeTokens,
         probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
         text_probe: Rc<RefCell<HashMap<String, String>>>,
+        // The context detail task: the view's weak handle — the CONTEXT
+        // cell's click toggles the detail block through it.
+        weak: WeakEntity<ChatView>,
     ) -> Option<Div> {
         let status_text = self.status_text();
         let strip_idle_and_empty = empty_session
@@ -973,6 +1286,8 @@ impl ChatView {
             tokens_written,
             tokens_cached,
             step_rates,
+            running,
+            context_history,
         ) = self
             .active_chat()
             .map(|chat| {
@@ -986,6 +1301,11 @@ impl ChatView {
                     chat.state.tokens_written,
                     chat.state.tokens_cached,
                     chat.state.step_rates.clone(),
+                    // The context detail task: the turn's running flag
+                    // tells the "Summarize now" button what to say, and
+                    // the history feeds its chart.
+                    chat.running,
+                    chat.state.context_history.clone(),
                 )
             })
             .unwrap_or((
@@ -997,6 +1317,8 @@ impl ChatView {
                 0,
                 0,
                 0,
+                Vec::new(),
+                false,
                 Vec::new(),
             ));
 
@@ -1077,6 +1399,9 @@ impl ChatView {
         // filled from the right. CONTEXT takes two thirds of the width and
         // does not shrink; SPEED takes the rest. The cells fill the dock
         // edge to edge, in one row at every width.
+        // The context detail task: the cell's click reaches the view
+        // through a weak handle of its own.
+        let weak_cell = weak.clone();
         let context_cell = strip_cell(
             "context",
             "CONTEXT",
@@ -1093,13 +1418,24 @@ impl ChatView {
             &probe,
             window,
         )
-        // The parts explanation goes only in the tooltip. The `id` wraps
-        // the cell in a Stateful, which is where the fluent tooltip lives
-        // (the sidebar rows do the same).
+        // The context detail task: a click on the cell opens or closes the
+        // detail block above the row of cells; the tooltip only points at
+        // it — the parts explanation lives in the block's rows. The `id`
+        // wraps the cell in a Stateful, which is where the fluent tooltip
+        // and the click live (the sidebar rows do the same).
         .id("strip-context-parts")
         .tooltip(move |_: &mut Window, cx: &mut App| {
-            let text = "Files: what the tools returned. Thinking: the model's reasoning. Actions: its replies and tool calls. You: your messages. Notes: summaries and the notebook. Rules: instructions and tools. The amber mark is where it summarizes.".to_string();
+            let text = "What fills the context. Click for the detail.".to_string();
             cx.new(|_| StripTooltip { text }).into()
+        })
+        .cursor_pointer()
+        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            if let Some(view) = weak_cell.upgrade() {
+                view.update(cx, |view, cx| {
+                    view.context_detail_open = !view.context_detail_open;
+                    cx.notify();
+                });
+            }
         });
         let speed_cell = strip_cell(
             "speed",
@@ -1124,6 +1460,8 @@ impl ChatView {
             cx.new(|_| StripTooltip { text }).into()
         });
 
+        // The context detail task: whether the detail block is open.
+        let detail_open = self.context_detail_open;
         let mut strip = div()
             .flex()
             .flex_shrink_0()
@@ -1134,13 +1472,27 @@ impl ChatView {
             // below; each cell carries its own 18 px of padding inside. The
             // cells touch the 1 px separators — no gaps between them.
             .flex_col()
-            .gap_2()
+            // The context detail task: the 8 px gap only when the detail
+            // block is closed — with it open the block touches the row of
+            // cells, its own 1 px `dock_cell_sep` line between them.
+            .when(!detail_open, |this| this.gap_2())
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
                     probe.borrow_mut().insert("footer".into(), bounds);
                 }
             });
+        // The context detail task: the open detail block is the strip's
+        // first child — above the row of cells, full width.
+        if detail_open {
+            strip = strip.child(context_detail_block(
+                context_parts.as_ref(),
+                &context_history,
+                running,
+                weak.clone(),
+                &probe,
+            ));
+        }
         // The 2026-12-24 task: two cells and the one separator between
         // them — CONTEXT at two thirds of the width, SPEED the rest.
         strip = strip.child(

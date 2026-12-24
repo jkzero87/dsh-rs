@@ -437,6 +437,11 @@ struct ChatView {
     /// Settings task part 1: whether the settings panel is open over the
     /// chat column. Escape, opening a session and New session close it.
     settings_open: bool,
+    /// The context detail task: whether the CONTEXT cell's detail block is
+    /// open, inside the dock directly above the two cells. A click on the
+    /// CONTEXT cell toggles it; closed is the default, and then nothing
+    /// looks different from today.
+    context_detail_open: bool,
     scroller: Entity<MessageScrollerState>,
     textarea: Entity<TextareaState>,
     /// The `@`/`/` popup floating above the composer's text box (mentions and
@@ -615,6 +620,8 @@ impl ChatView {
             default_effort: settings.effort.clone(),
             settings,
             settings_open: false,
+            // The context detail task: the detail block starts closed.
+            context_detail_open: false,
             scroller,
             textarea: textarea.clone(),
             popup: popup::PopupState::new(),
@@ -1721,6 +1728,7 @@ impl Render for ChatView {
             &tokens,
             probe.clone(),
             self.text_probe.clone(),
+            weak.clone(),
         );
 
         // Window dock task STEP 2: the conversation area and the bottom
