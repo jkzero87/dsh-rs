@@ -279,6 +279,32 @@ fn main() {
     exit(0);
 }
 
+/// The last piece of a failed request: one SSE event carrying the error —
+/// `data: {json}` plus a blank line, and no `[DONE]`. An error text that
+/// starts with "IMAGE ERR " is the engine's answer to an image it cannot
+/// read: the message is "the engine could not read an image: " plus the rest
+/// of the text, type invalid_request_error, code 400. Any other error text
+/// is the message itself, type server_error, code 500.
+fn error_chunk(text: &str) -> Vec<u8> {
+    const IMAGE_ERR: &str = "IMAGE ERR ";
+    let (message, kind, code) = match text.strip_prefix(IMAGE_ERR) {
+        Some(rest) => (
+            format!("the engine could not read an image: {rest}"),
+            "invalid_request_error",
+            400i64,
+        ),
+        None => (text.to_string(), "server_error", 500i64),
+    };
+    let json = serde_json::json!({
+        "error": {
+            "message": message,
+            "type": kind,
+            "code": code,
+        },
+    });
+    format!("data: {json}\n\n").into_bytes()
+}
+
 /// The driver thread: own the Driver, serve one request at a time from the
 /// queue. Every SSE piece goes to the request's bounded channel with
 /// `blocking_send`; a failed send means the client is gone, the sink returns
@@ -311,6 +337,15 @@ fn driver_loop(
         let result = driver.chat_stream_token(&request, token, &mut |piece: &[u8]| {
             pieces.blocking_send(Bytes::copy_from_slice(piece)).is_ok()
         });
+        // The engine failed the request and is still alive: the client is
+        // still waiting for an answer, so send one last piece carrying the
+        // error before the sender drops. A failed send is ignored: the
+        // client may have left. No [DONE] follows this piece.
+        if let Err(e) = &result {
+            if !driver.engine_gone() {
+                let _ = pieces.blocking_send(Bytes::from(error_chunk(&e.to_string())));
+            }
+        }
         // The response body ends as soon as the driver is done with the run,
         // however it ended — including a skipped job, which wrote nothing to
         // the engine. Drop the sender here, before the error handling and the

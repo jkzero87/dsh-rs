@@ -71,6 +71,23 @@ fn fail_retryable(message: impl Into<String>) -> Failure {
     }
 }
 
+/// A parser error turned into the Failure the caller sees. When the parser
+/// ended on a server error chunk it kept the chunk's message and code in
+/// `server_error`: the message is "the model server: " plus the chunk's
+/// message, and the call is retryable only for the transient codes. Any
+/// other parser error stays a retryable parser failure, as before.
+fn parser_failure(parser: &StreamParser, e: String) -> Failure {
+    match &parser.server_error {
+        Some(err) => Failure {
+            message: format!("the model server: {}", err.message),
+            status_line: String::new(),
+            excerpt: String::new(),
+            retryable: matches!(err.code, 408 | 429 | 500 | 502 | 503 | 504),
+        },
+        None => fail_retryable(format!("parser: {e}")),
+    }
+}
+
 /// POST `body` to `{base_url}/chat/completions` with the API key from
 /// ~/.config/llama/api_key, stream the reply into a [`StreamParser`] and
 /// return the parsed [`Turn`] with the call's status and timing.
@@ -250,9 +267,9 @@ fn call_inner(
             if first_body.is_none() {
                 first_body = Some(Instant::now());
             }
-            parser
-                .feed(&data)
-                .map_err(|e| fail_retryable(format!("parser: {e}")))?;
+            if let Err(e) = parser.feed(&data) {
+                return Err(parser_failure(&parser, e));
+            }
             body_bytes += data.len();
             // Every chunk's data is followed by CRLF.
             // The inner failure keeps its retryable: an interrupted read
@@ -289,14 +306,17 @@ fn call_inner(
             if first_body.is_none() {
                 first_body = Some(Instant::now());
             }
-            parser
-                .feed(&data)
-                .map_err(|e| fail_retryable(format!("parser: {e}")))?;
+            if let Err(e) = parser.feed(&data) {
+                return Err(parser_failure(&parser, e));
+            }
             body_bytes += data.len();
         }
     }
 
-    let turn = parser.finish().map_err(|e| fail_retryable(format!("parser: {e}")))?;
+    let turn = match parser.finish() {
+        Ok(turn) => turn,
+        Err(e) => return Err(parser_failure(&parser, e)),
+    };
     let stats = Stats {
         status_line,
         first_body_ms: first_body.map(|t| (t - started).as_secs_f64() * 1000.0),

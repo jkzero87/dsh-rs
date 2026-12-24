@@ -91,6 +91,17 @@ impl Block {
     }
 }
 
+/// The error object of a stream chunk that carries `"error"`: the message
+/// and the numeric code. The parser keeps it in
+/// [`StreamParser::server_error`] and ends the parse with an Err.
+#[derive(Debug, Clone)]
+pub struct ServerError {
+    /// The error's message.
+    pub message: String,
+    /// The error's numeric code.
+    pub code: i64,
+}
+
 /// Incremental parser for one Basalt SSE stream (one turn).
 ///
 /// Feed the body bytes in any piece sizes: arbitrary slices are accepted,
@@ -121,6 +132,11 @@ pub struct StreamParser {
     /// non-empty name (`"tool"`). The hook never sees arguments. Default
     /// None: without a hook the parser behaves exactly as before.
     delta_hook: Option<DeltaHook>,
+    /// A chunk that carried an "error" object: the message and code the
+    /// server sent. The parse ends with an Err on that chunk; the field
+    /// keeps what the server sent so the caller can report it. None until
+    /// such a chunk arrives.
+    pub server_error: Option<ServerError>,
 }
 
 impl Default for StreamParser {
@@ -141,6 +157,7 @@ impl StreamParser {
             stop_reason: None,
             usage: None,
             delta_hook: None,
+            server_error: None,
         }
     }
 
@@ -197,8 +214,10 @@ impl StreamParser {
     }
 
     /// Process the final unterminated line (if any), check the stream
-    /// invariants, then build the `serde_json` values once.
-    pub fn finish(mut self) -> Result<Turn, String> {
+    /// invariants, then build the `serde_json` values once. It borrows the
+    /// parser so the caller can still read `server_error` when the last
+    /// line ended the parse.
+    pub fn finish(&mut self) -> Result<Turn, String> {
         if !self.done && !self.line.is_empty() {
             let line = std::mem::take(&mut self.line);
             self.process_line(&line)?;
@@ -206,9 +225,11 @@ impl StreamParser {
 
         let stop_reason = self
             .stop_reason
+            .take()
             .ok_or_else(|| "stream ended without a finish_reason".to_string())?;
         let (prompt_tokens, completion_tokens, cached_tokens) = self
             .usage
+            .take()
             .ok_or_else(|| "stream ended without a usage chunk".to_string())?;
 
         let mut usage_json = Map::new();
@@ -227,7 +248,7 @@ impl StreamParser {
 
         // The blocks move into the turn as they are; their JSON shape is
         // rendered on demand by Block::to_json.
-        let content = self.blocks;
+        let content = std::mem::take(&mut self.blocks);
 
         Ok(Turn {
             content,
@@ -254,6 +275,26 @@ impl StreamParser {
         }
         let chunk: Value =
             serde_json::from_str(payload).map_err(|e| format!("invalid JSON chunk: {e}"))?;
+
+        // A chunk with an "error" object ends the parse: keep the message
+        // and code for the caller, then fail. Chunks without one are
+        // unaffected.
+        if let Some(error) = chunk.get("error").and_then(Value::as_object) {
+            let server_error = ServerError {
+                message: error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+            };
+            let err = format!(
+                "the model server sent an error chunk (code {}): {}",
+                server_error.code, server_error.message
+            );
+            self.server_error = Some(server_error);
+            return Err(err);
+        }
 
         if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
             for choice in choices {
