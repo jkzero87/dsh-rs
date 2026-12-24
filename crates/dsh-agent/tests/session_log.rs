@@ -11,21 +11,26 @@ use dsh_agent::agent_loop::{
     Model, SessionLog, Stop, ToolOutcome, Tools, TurnEnd, run_logged, run_logged_compacting,
 };
 use dsh_agent::compaction::{
-    MASK_HEAD_CHARS, PRUNE_HEAD_CHARS, PRUNE_TAIL_CHARS, Compactor, CONTEXT_WINDOW, Summarizer,
-    mask_text, prune_text,
+    MASK_HEAD_CHARS, MASK_THRESHOLD_CHARS, PRUNE_HEAD_CHARS, PRUNE_THRESHOLD_CHARS, PRUNE_TAIL_CHARS,
+    Compactor, CONTEXT_WINDOW, Summarizer, mask_text, prune_text,
 };
 use dsh_agent::conversation::Conversation;
+use dsh_agent::forget::cut_text;
 use dsh_agent::live::OpeningMessage;
+use dsh_agent::notebook::Notebook;
+use dsh_agent::read_output::render_read;
 use dsh_agent::session_log::{SessionWriter, WriterOptions};
 use dsh_agent::session_store::replay_log;
 use dsh_agent::{Message, RequestHead, ToolCall};
 use dsh_llm::{Block, Turn, parse_stream};
 use dsh_protocol::{EventData, Record, parse_line};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -1065,6 +1070,396 @@ fn the_run_logs_one_context_parts_per_reply_and_resumes_byte_identical() {
         resumed.request(),
         conversation.request(),
         "the resumed session rebuilds the same request"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The bytes the JSON encoding of `text` carries inside a request: its own
+/// bytes plus one per escaped newline — the read outputs hold no other
+/// character JSON escapes, so this is exact.
+fn json_bytes(text: &str) -> usize {
+    text.len() + text.matches('\n').count()
+}
+
+/// What weighs the most in the context (this task): two reads of the same
+/// file and one bash call, laid out by hand in the loop's event order, with
+/// the compactor's trigger derived from the real sizes before the first
+/// event is written — so a prune cuts the first read between the second and
+/// third `context/parts` events. The file appears once in the largest list
+/// with both reads' bytes added, largest first; after the cut its weight
+/// goes down with what is left of it.
+#[test]
+fn the_largest_list_groups_the_reads_and_the_cut_lowers_the_weight() {
+    let root = temp_root("context-largest");
+    let file = "/home/jkzero/dsh-rs/crates/dsh-agent/src/agent_loop.rs";
+
+    // The two reads of the file: the first over the prune threshold — the
+    // prune can cut it — and the second under the mask threshold, a small
+    // read the prune leaves whole. The filler holds no character JSON
+    // escapes beyond the newlines between its lines.
+    let filler = (1..=300)
+        .map(|n| format!("fn filler_{n}() -> usize {{ {n} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let read1 = render_read(file, file, &filler, Some(1), Some(300)).expect("the first read");
+    let read2 = render_read(file, file, &filler, Some(221), Some(9)).expect("the second read");
+    assert!(
+        read1.chars().count() > PRUNE_THRESHOLD_CHARS,
+        "the first read must cross the prune threshold"
+    );
+    assert!(
+        read2.chars().count() <= MASK_THRESHOLD_CHARS,
+        "the second read must stay under the mask threshold"
+    );
+
+    let read1_call = ToolCall {
+        id: "call-1".to_string(),
+        name: "read".to_string(),
+        arguments: json!({"file_path": file}).to_string(),
+    };
+    let read2_call = ToolCall {
+        id: "call-2".to_string(),
+        name: "read".to_string(),
+        arguments: json!({"file_path": file}).to_string(),
+    };
+    let bash1_call = ToolCall {
+        id: "call-3".to_string(),
+        name: "bash".to_string(),
+        arguments: json!({"command": "cargo test --release -p dsh-agent"}).to_string(),
+    };
+    let bash2_call = ToolCall {
+        id: "call-4".to_string(),
+        name: "bash".to_string(),
+        arguments: json!({"command": "cargo build --release -p dsh-agent"}).to_string(),
+    };
+    let reply1_text = "I will read the file and run the tests.";
+    let reply2_text = "The tests pass; now the release build. ".repeat(166);
+
+    let assistant1 = Message::Assistant {
+        content: Some(reply1_text.to_string()),
+        reasoning_content: String::new(),
+        tool_calls: vec![read1_call.clone(), read2_call.clone(), bash1_call.clone()],
+    };
+    let result1 = Message::ToolResult {
+        content: read1.clone(),
+        tool_call_id: "call-1".to_string(),
+    };
+    let result2 = Message::ToolResult {
+        content: read2.clone(),
+        tool_call_id: "call-2".to_string(),
+    };
+    let result3 = Message::ToolResult {
+        content: "ok (331 passed)".to_string(),
+        tool_call_id: "call-3".to_string(),
+    };
+    let assistant2 = Message::Assistant {
+        content: Some(reply2_text.clone()),
+        reasoning_content: String::new(),
+        tool_calls: vec![bash2_call.clone()],
+    };
+    let result4 = Message::ToolResult {
+        content: "ok".to_string(),
+        tool_call_id: "call-4".to_string(),
+    };
+    // The opening: three user messages big enough that the first reply's
+    // ratio stays small — the trigger math below needs the estimate to grow
+    // across the steps, not fall when the basis changes.
+    let opening = [
+        format!("task: {}", "read the file and run the tests. ".repeat(70)),
+        format!("context: {}", "the repository at /home/jkzero/dsh-rs. ".repeat(70)),
+        format!("time: {}", "the turn begins on 2026-12-24. ".repeat(70)),
+    ];
+
+    // A measuring conversation: the same head and the same messages as the
+    // run below. The trigger must exist before the first event is written —
+    // every `context/parts` event carries it — so the sizes it depends on
+    // are measured here first; the run asserts it passes through the same
+    // states.
+    let mut probe = Conversation::new(&head());
+    for text in &opening {
+        probe.push(&Message::User(text.clone()));
+    }
+    let end_open = probe.messages_end();
+    let bytes1 = probe.request().len();
+    probe.push(&assistant1);
+    probe.push(&result1);
+    probe.push(&result2);
+    probe.push(&result3);
+    let end1 = probe.messages_end();
+    let bytes2 = probe.request().len();
+    let end2 = probe.messages_end();
+    probe.push(&assistant2);
+    probe.push(&result4);
+    let spans = probe.message_spans();
+    let last_group = (spans[8].end - spans[8].start) + (spans[7].end - spans[7].start);
+    let pushed = probe.messages_end() - end2;
+
+    // The usage of the three replies and the trigger the run needs: step 2's
+    // estimate stays at or under it (no prune before the second count) and
+    // step 3's crosses it (the prune lands between the two counts); the
+    // prune's savings land the estimate at or below 90% of it (the plan
+    // lands without a summary); the tail budget — 17% of the trigger, priced
+    // at the request's ratio — is filled by the last group alone, so the
+    // reads stay out of the tail and the plan can reach them.
+    let ratio1 = 100.0 / bytes1 as f64;
+    let estimate2 = 110.0 + (end1 - end_open) as f64 * ratio1;
+    let ratio2 = 1000.0 / bytes2 as f64;
+    let estimate3 = 1010.0 + pushed as f64 * ratio2;
+    let cut1 = cut_text(&read1);
+    let savings = (json_bytes(&read1) - json_bytes(&cut1)) as f64 * ratio2;
+    let low = ((estimate3 - savings) / 0.9).ceil() as u64;
+    let high = ((last_group as f64 * ratio2 - 2.0) / 0.17).floor() as u64;
+    assert!(
+        estimate3 as u64 > low,
+        "the trigger window is empty: {low} above the estimate {estimate3}"
+    );
+    let top = high.min(estimate3 as u64 - 1);
+    assert!(
+        low <= top,
+        "no trigger leaves room for the prune: estimate2={estimate2} estimate3={estimate3} savings={savings} last_group={last_group} ratio2={ratio2} bytes1={bytes1} bytes2={bytes2} pushed={pushed} low={low} high={high}"
+    );
+    let compact_at = (low + top) / 2;
+    assert!(
+        estimate2 <= compact_at as f64,
+        "step 2 must not prune: estimate {estimate2}, trigger {compact_at}"
+    );
+    assert!(
+        estimate3 > compact_at as f64,
+        "step 3 must prune: estimate {estimate3}, trigger {compact_at}"
+    );
+
+    // The run, in the loop's event order.
+    let mut conversation = Conversation::new(&head());
+    for text in &opening {
+        conversation.push(&Message::User(text.clone()));
+    }
+    let mut writer = SessionWriter::open(writer_options(&root));
+    let path = writer.path().expect("the log opened").to_path_buf();
+    // The notebook the log folds into: the labels come from its ledger.
+    writer.set_notebook(Some(Rc::new(RefCell::new(Notebook::new(Path::new(
+        "/home/jkzero/dsh-rs",
+    ))))));
+    let mut summarizer = NoSummary;
+    let mut compactor = Compactor::new(3, compact_at);
+
+    writer.turn_start(1);
+    writer.step_start(1, 1);
+    for text in &opening {
+        writer.user_message(1, text, "user");
+    }
+    writer.request_header();
+    // Step 1: the pre-call check without a basis; the three calls run.
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut writer, 1, None)
+        .expect("step 1 fits");
+    let bytes1_real = conversation.request().len();
+    let end_open_real = conversation.messages_end();
+    assert_eq!(bytes1_real, bytes1, "the probe prices the same opening");
+    let reply1 = Turn {
+        content: vec![
+            Block::Text(reply1_text.to_string()),
+            Block::ToolCall {
+                id: read1_call.id.clone(),
+                name: read1_call.name.clone(),
+                arguments: read1_call.arguments.clone(),
+            },
+            Block::ToolCall {
+                id: read2_call.id.clone(),
+                name: read2_call.name.clone(),
+                arguments: read2_call.arguments.clone(),
+            },
+            Block::ToolCall {
+                id: bash1_call.id.clone(),
+                name: bash1_call.name.clone(),
+                arguments: bash1_call.arguments.clone(),
+            },
+        ],
+        stop_reason: "toolUse".to_string(),
+        usage: json!({"inputTokens": 100, "cacheReadTokens": 0, "outputTokens": 10}),
+    };
+    compactor.on_response(bytes1_real, end_open_real, &reply1.usage);
+    writer.assistant_message(1, 1, &reply1);
+    // The first count: no result stands in the context yet — the list is
+    // empty, the detail shows "Nothing yet.".
+    writer.context_parts(
+        1,
+        1,
+        110,
+        compact_at,
+        CONTEXT_WINDOW,
+        &conversation.parts(),
+        &conversation.result_sizes(),
+    );
+    conversation.push(&assistant1);
+    writer.tool_call(1, 1, &read1_call);
+    writer.tool_result(1, 1, "call-1", &read1, false);
+    conversation.push(&result1);
+    writer.tool_call(1, 1, &read2_call);
+    writer.tool_result(1, 1, "call-2", &read2, false);
+    conversation.push(&result2);
+    writer.tool_call(1, 1, &bash1_call);
+    writer.tool_result(1, 1, "call-3", "ok (331 passed)", false);
+    conversation.push(&result3);
+    writer.step_end(1, 1);
+
+    // Step 2: the pre-call check stays at or under the trigger; the second
+    // count sees the three results of step 1.
+    writer.step_start(1, 2);
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut writer, 1, None)
+        .expect("step 2 fits under the trigger");
+    let bytes2_real = conversation.request().len();
+    let end2_real = conversation.messages_end();
+    assert_eq!(
+        (bytes2_real, end2_real),
+        (bytes2, end2),
+        "the probe prices the same step 1"
+    );
+    let reply2 = Turn {
+        content: vec![
+            Block::Text(reply2_text.clone()),
+            Block::ToolCall {
+                id: bash2_call.id.clone(),
+                name: bash2_call.name.clone(),
+                arguments: bash2_call.arguments.clone(),
+            },
+        ],
+        stop_reason: "toolUse".to_string(),
+        usage: json!({"inputTokens": 1000, "cacheReadTokens": 0, "outputTokens": 10}),
+    };
+    compactor.on_response(bytes2_real, end2_real, &reply2.usage);
+    writer.assistant_message(1, 2, &reply2);
+    let parts2 = conversation.parts();
+    let sizes2 = conversation.result_sizes();
+    writer.context_parts(1, 2, 1010, compact_at, CONTEXT_WINDOW, &parts2, &sizes2);
+    conversation.push(&assistant2);
+    writer.tool_call(1, 2, &bash2_call);
+    writer.tool_result(1, 2, "call-4", "ok", false);
+    conversation.push(&result4);
+    writer.step_end(1, 2);
+
+    // Step 3: the pre-call check crosses the trigger — the prune cuts the
+    // first read, the plan lands without a summary — and the third count
+    // sees what is left of it.
+    writer.step_start(1, 3);
+    compactor
+        .before_call(&mut conversation, &mut summarizer, &mut writer, 1, None)
+        .expect("the prune lands without a summary");
+    let parts3 = conversation.parts();
+    let sizes3 = conversation.result_sizes();
+    let reply3 = Turn {
+        content: vec![Block::Text("done".to_string())],
+        stop_reason: "stop".to_string(),
+        usage: json!({"inputTokens": 1000, "cacheReadTokens": 0, "outputTokens": 10}),
+    };
+    writer.assistant_message(1, 3, &reply3);
+    writer.context_parts(1, 3, 1010, compact_at, CONTEXT_WINDOW, &parts3, &sizes3);
+    conversation.push(&Message::Assistant {
+        content: Some("done".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: Vec::new(),
+    });
+    writer.step_end(1, 3);
+    writer.turn_end(1, TurnEnd::Completed);
+    drop(writer);
+
+    let (_session, logged) = sole_session(&root);
+    assert_eq!(logged, path);
+    let (_header, events) = read_log(&logged);
+    let parts_events: Vec<&dsh_protocol::Event> = events
+        .iter()
+        .filter(|event| event.ty == "context/parts")
+        .collect();
+    assert_eq!(parts_events.len(), 3, "one context/parts event per reply");
+    fn data(event: &dsh_protocol::Event) -> &Value {
+        match &event.data {
+            EventData::Unknown(data) => data,
+            other => panic!("context/parts carries raw JSON: {other:?}"),
+        }
+    }
+
+    // The first count: the list is empty.
+    assert_eq!(
+        data(parts_events[0])["largest"],
+        json!([]),
+        "the first count has no results"
+    );
+
+    // The second count: the file appears once with both reads' bytes added,
+    // largest first — over the bash call's own line.
+    assert_eq!(
+        sizes2.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+        vec![4, 5, 6],
+        "the three results stand at their indices"
+    );
+    let bytes2_total = parts2.rules
+        + parts2.yours
+        + parts2.notes
+        + parts2.thinking
+        + parts2.actions
+        + parts2.files;
+    let (b4, b5, b6) = (sizes2[0].1, sizes2[1].1, sizes2[2].1);
+    let file_tokens2 = (b4 + b5) as u64 * 1010 / bytes2_total as u64;
+    let test_tokens2 = b6 as u64 * 1010 / bytes2_total as u64;
+    let expected2 = json!([
+        {"label": file, "tokens": file_tokens2},
+        {"label": "cargo test --release -p dsh-agent", "tokens": test_tokens2},
+    ]);
+    let largest2 = data(parts_events[1])["largest"]
+        .as_array()
+        .expect("the largest list");
+    assert_eq!(
+        largest2,
+        expected2.as_array().expect("an array"),
+        "the file appears once with both sizes added, largest first"
+    );
+    // The file's line prices both reads, not the larger one alone.
+    assert!(
+        file_tokens2 > b4 as u64 * 1010 / bytes2_total as u64,
+        "the file prices both reads, not one"
+    );
+
+    // The cut: the prune landed between the two counts.
+    assert!(
+        events
+            .iter()
+            .any(|event| event.ty == "compaction/prune"),
+        "the prune landed"
+    );
+
+    // The third count: the cut read weighs what is left of it — the file's
+    // line went down, the bash lines keep their bytes.
+    assert_eq!(
+        sizes3.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+        vec![4, 5, 6, 8],
+        "the four results stand at their indices"
+    );
+    let bytes3_total = parts3.rules
+        + parts3.yours
+        + parts3.notes
+        + parts3.thinking
+        + parts3.actions
+        + parts3.files;
+    let (b4p, b5p, b6p, b8p) = (sizes3[0].1, sizes3[1].1, sizes3[2].1, sizes3[3].1);
+    let file_tokens3 = (b4p + b5p) as u64 * 1010 / bytes3_total as u64;
+    let test_tokens3 = b6p as u64 * 1010 / bytes3_total as u64;
+    let build_tokens3 = b8p as u64 * 1010 / bytes3_total as u64;
+    let expected3 = json!([
+        {"label": file, "tokens": file_tokens3},
+        {"label": "cargo test --release -p dsh-agent", "tokens": test_tokens3},
+        {"label": "cargo build --release -p dsh-agent", "tokens": build_tokens3},
+    ]);
+    let largest3 = data(parts_events[2])["largest"]
+        .as_array()
+        .expect("the largest list");
+    assert_eq!(
+        largest3,
+        expected3.as_array().expect("an array"),
+        "the cut read lowered the file's line"
+    );
+    assert!(
+        file_tokens3 < file_tokens2,
+        "the cut read lowered the file's weight"
     );
     fs::remove_dir_all(&root).unwrap();
 }

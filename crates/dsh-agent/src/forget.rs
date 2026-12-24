@@ -215,6 +215,42 @@ impl Ledger {
         }
     }
 
+    /// The name of the message at `index` in the conversation — the context
+    /// detail weighs its tool results by it. A read is named by its path;
+    /// any other result by its call: the `file_path` argument when there is
+    /// one, a `bash` command's first line cut to 80 characters, else the
+    /// tool name. `None` when the message is not a tool result.
+    pub fn label(&self, index: usize) -> Option<String> {
+        let note = self.slots.get(index)?.as_ref()?;
+        if let Some(read) = &note.read {
+            return Some(read.path.to_string_lossy().into_owned());
+        }
+        let (name, arguments) = &note.call;
+        if name.is_empty() {
+            return None;
+        }
+        if let Ok(Value::Object(args)) = serde_json::from_str::<Value>(arguments) {
+            if let Some(path) = args.get("file_path").and_then(Value::as_str) {
+                return Some(path.to_string());
+            }
+            if name == "bash"
+                && let Some(command) = args.get("command").and_then(Value::as_str)
+            {
+                let first: String = command
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect();
+                if !first.is_empty() {
+                    return Some(first);
+                }
+            }
+        }
+        Some(name.clone())
+    }
+
     /// One successful `read`, with the lines it brought back.
     fn read(&mut self, text: &str) -> Option<Read> {
         let (path, rest) = text.strip_prefix("<path>")?.split_once("</path>")?;

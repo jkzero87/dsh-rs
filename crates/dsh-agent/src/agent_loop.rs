@@ -266,8 +266,14 @@ pub trait SessionLog {
     /// answered was filled with, in bytes per category ([`ContextParts`]),
     /// and `total` is the reply's real token usage (`inputTokens` +
     /// `cacheReadTokens` + `outputTokens`). `compact_at` is the compactor's
-    /// trigger and `window` the context window. The loop calls it only with
-    /// a compactor and a reply with usable usage. Default: records nothing.
+    /// trigger and `window` the context window, and `results` are the
+    /// tool results the conversation holds now — each message index and its
+    /// bytes ([`crate::conversation::Conversation::result_sizes`]) — for the
+    /// event's largest list. The loop calls it only with a compactor and a
+    /// reply with usable usage. Default: records nothing.
+    // The task (2026-12-24) adds `results` to this method: eight arguments
+    // are what the event needs.
+    #[allow(clippy::too_many_arguments)]
     fn context_parts(
         &mut self,
         _turn: u64,
@@ -276,6 +282,7 @@ pub trait SessionLog {
         _compact_at: u64,
         _window: u64,
         _parts: &ContextParts,
+        _results: &[(usize, usize)],
     ) {
     }
     fn tool_call(&mut self, turn: u64, step: u64, call: &ToolCall);
@@ -875,6 +882,7 @@ fn run_logged_inner(
                     compactor.compact_at,
                     compaction::CONTEXT_WINDOW,
                     &conversation.parts(),
+                    &conversation.result_sizes(),
                 );
             }
         }

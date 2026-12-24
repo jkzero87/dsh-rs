@@ -1387,7 +1387,8 @@ async fn context_parts_bar_at_1700px(cx: &mut TestAppContext) {
 /// The 2026-12-24 context detail task, at 1700 px: closed (the default) the
 /// `context-detail` probe does not exist — nothing looks different from
 /// today. Open, the block ends exactly where the row of cells begins, its
-/// six rows share one height (22 px each), the amber mark sits at
+/// two columns — the six kinds and the largest list — sit side by side with
+/// their rows at one height (22 px each), the amber mark sits at
 /// compact_at / window of the 72 px chart, and the dock still ends at the
 /// window's bottom edge — the block pushes the transcript up, it does not
 /// float over it.
@@ -1416,6 +1417,13 @@ async fn context_detail_at_1700px(cx: &mut TestAppContext) {
             });
             // A few steps of history for the chart, the newest at the right.
             state.context_history = vec![12_000, 24_000, 38_000, 46_000];
+            // The largest list: three entries, largest first — the detail
+            // draws the two columns side by side.
+            state.context_largest = vec![
+                ("crates/dsh-agent/src/agent_loop.rs".to_string(), 14_000),
+                ("cargo test --release -p dsh-agent".to_string(), 6_000),
+                ("crates/dsh-agent/src/conversation.rs".to_string(), 3_000),
+            ];
             state.items.push(Item {
                 kind: ItemKind::User,
                 text: "hola".into(),
@@ -1479,6 +1487,56 @@ async fn context_detail_at_1700px(cx: &mut TestAppContext) {
             (f32::from(row.size.height) - 22.).abs() <= 1.,
             "the {key} row is not 22 px high: {row:?}"
         );
+    }
+
+    // The two columns side by side (the 2026-12-24 task): the kinds on the
+    // left, the largest on the right. The columns do not overlap, row n of
+    // the list has the same height on screen as row n of the kinds, and
+    // every percent of the left column ends at the same x.
+    let kinds = ["files", "thinking", "actions", "yours", "notes", "rules"];
+    let kind_rows: Vec<_> = kinds
+        .iter()
+        .map(|key| get(&format!("context-detail-row-{key}")))
+        .collect();
+    let largest_rows: Vec<_> = (0..3)
+        .map(|n| get(&format!("context-detail-largest-row-{n}")))
+        .collect();
+    for (n, left) in kind_rows.iter().enumerate() {
+        for right in &largest_rows {
+            assert!(
+                f32::from(left.origin.x) + f32::from(left.size.width)
+                    <= f32::from(right.origin.x) + 1.,
+                "the two columns overlap at row {n}: {:?} vs {:?}",
+                left,
+                right
+            );
+        }
+    }
+    for (n, (left, right)) in kind_rows.iter().zip(largest_rows.iter()).enumerate() {
+        assert!(
+            (f32::from(right.size.height) - f32::from(left.size.height)).abs() <= 1.,
+            "row {n} of the two columns differ in height: {:?} vs {:?}",
+            left,
+            right
+        );
+    }
+    let mut percent_end = None;
+    for key in kinds {
+        let row = get(&format!("context-detail-row-{key}"));
+        let percent = get(&format!("context-detail-percent-{key}"));
+        let end = f32::from(percent.origin.x) + f32::from(percent.size.width);
+        assert!(
+            end <= f32::from(row.origin.x) + f32::from(row.size.width) + 1.,
+            "the {key} percent leaves its row: {end} vs {:?}",
+            row
+        );
+        match percent_end {
+            None => percent_end = Some(end),
+            Some(first) => assert!(
+                (end - first).abs() <= 1.,
+                "the percents do not end at the same x: {end} vs {first}"
+            ),
+        }
     }
 
     // The amber mark sits at compact_at / window of the 72 px chart, from

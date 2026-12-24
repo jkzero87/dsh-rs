@@ -585,12 +585,14 @@ fn strip_separator() -> Div {
 /// inside the dock, directly above the two cells, full width. The CONTEXT
 /// tint as background, the cells' 18 px of padding, and a 1 px
 /// `dock_cell_sep` line under it. With the session's `context_parts`: the
-/// chart of the history, the six kind rows and the "Summarize now"
-/// button. Without them: one muted line — the count appears after the next
-/// reply. Probed as `context-detail`.
+/// chart of the history, the two columns of rows (the six kinds and what
+/// weighs the most in the context now) and the "Summarize now" button.
+/// Without them: one muted line — the count appears after the next reply.
+/// Probed as `context-detail`.
 fn context_detail_block(
     parts: Option<&ContextParts>,
     history: &[u64],
+    largest: &[(String, u64)],
     running: bool,
     weak: WeakEntity<ChatView>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
@@ -602,7 +604,7 @@ fn context_detail_block(
             .gap_2()
             .child(context_detail_header(running, weak, probe))
             .child(context_detail_chart(parts, history, probe))
-            .child(context_detail_rows(parts, probe)),
+            .child(context_detail_columns(parts, largest, probe)),
         None => div().child(
             div()
                 .whitespace_nowrap()
@@ -766,10 +768,159 @@ fn context_detail_chart(
     chart
 }
 
-/// The context detail task's six rows — one per kind of content, in the
-/// bar's order, all six always shown, also at 0: the legend's square, the
-/// name, the muted explanation, and at the right edge the tokens and the
-/// percent of the window. Detail font and size, 22 px per row. Every row
+/// The context detail task's two columns under the chart: the six kind
+/// rows ("BY KIND") at the left and what weighs the most in the context now
+/// ("LARGEST IN THE CONTEXT") at the right — equal width, 32 px between.
+/// Each column carries its title in the look of "CONTEXT PER STEP", so the
+/// rows of both columns start at the same height.
+fn context_detail_columns(
+    parts: &ContextParts,
+    largest: &[(String, u64)],
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    fn column(title: &'static str, rows: Div) -> Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .font_family(theme::MONO)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_size(theme::DOCK_LABEL_SIZE)
+                    .text_color(theme::dock_cell_context_color())
+                    .child(title),
+            )
+            .child(rows)
+    }
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .gap(px(32.))
+        .child(column("BY KIND", context_detail_rows(parts, probe)))
+        .child(column(
+            "LARGEST IN THE CONTEXT",
+            context_detail_largest(largest, parts.window, probe),
+        ))
+}
+
+/// Whether a label is a file path rather than a command or a tool name: it
+/// carries a `/` and no whitespace. A path that does not fit loses its
+/// beginning, not its end — the file name is what matters — so its ellipsis
+/// sits at the start; anything else (a command, a tool name) keeps its
+/// beginning, its ellipsis at the end.
+fn label_is_path(label: &str) -> bool {
+    label.contains('/') && !label.chars().any(char::is_whitespace)
+}
+
+/// The context detail task's right column: up to six rows — what weighs the
+/// most in the context now, largest first, each with its tokens and the
+/// percent of the window. A row is 22 px like a kind row: the label in the
+/// MONO family at DOCK_LABEL_SIZE taking the free width, then the tokens
+/// and the percent in the kind rows' fixed widths. Every row is probed as
+/// `context-detail-largest-row-{n}`; the column as
+/// `context-detail-largest`. With an empty list, one muted line.
+fn context_detail_largest(
+    largest: &[(String, u64)],
+    window: u64,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    if largest.is_empty() {
+        return div()
+            .on_prepaint(probe_hook(probe, "context-detail-largest".into()))
+            .w_full()
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .font_family(theme::DOSSIS_FAMILY)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(theme::DOCK_DETAIL_SIZE)
+                    .text_color(theme::dock_cell_muted())
+                    .child("Nothing yet."),
+            );
+    }
+    // The engine guarantees a window above zero (`context_parts_from`
+    // rejects it), so the percent never divides by zero.
+    let window = window.max(1) as f64;
+    let mut rows = div()
+        .on_prepaint(probe_hook(probe, "context-detail-largest".into()))
+        .flex()
+        .flex_col()
+        .w_full();
+    for (index, (label, tokens)) in largest.iter().enumerate() {
+        let percent = ((*tokens as f64 / window) * 100.0).round() as u64;
+        let key = format!("context-detail-largest-row-{index}");
+        rows = rows.child(
+            div()
+                .on_prepaint(probe_hook(probe, key))
+                .w_full()
+                .h(px(22.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                // The label: it takes the free width; one that does not fit
+                // loses its beginning when it is a path, its end otherwise.
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .when(label_is_path(label), |this| this.text_ellipsis_start())
+                        .when(!label_is_path(label), |this| this.text_ellipsis())
+                        .font_family(theme::MONO)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(theme::DOCK_LABEL_SIZE)
+                        .text_color(theme::nn_ink())
+                        .child(label.clone()),
+                )
+                // The tokens and the percent, in the kind rows' fixed
+                // widths, right-aligned.
+                .child(
+                    div()
+                        .w(px(56.))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child(state::short_number(*tokens)),
+                )
+                .child(
+                    div()
+                        .w(px(44.))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child(format!("{percent}%")),
+                ),
+        );
+    }
+    rows
+}
+
+/// The context detail task's six kind rows ("BY KIND") — one per kind of
+/// content, in the bar's order, all six always shown, also at 0: the
+/// legend's square, the name, the muted explanation taking the free width,
+/// and at the right edge the tokens and the percent of the window in fixed
+/// widths, right-aligned. Detail font and size, 22 px per row. Every row
 /// is probed as `context-detail-row-{key}` for the layout tests.
 fn context_detail_rows(
     parts: &ContextParts,
@@ -779,9 +930,12 @@ fn context_detail_rows(
     // rejects it), so the percent never divides by zero.
     let window = parts.window.max(1) as f64;
     let mut rows = div().flex().flex_col().w_full();
-    for (key, name, explanation, color, tokens) in strip_kinds(parts) {
+    for (kind, name, explanation, color, tokens) in strip_kinds(parts) {
         let percent = ((tokens as f64 / window) * 100.0).round() as u64;
-        let key = format!("context-detail-row-{key}");
+        let key = format!("context-detail-row-{kind}");
+        // The percent's own box, so the layout tests can check that every
+        // row's percent ends at the same x.
+        let percent_key = format!("context-detail-percent-{kind}");
         rows = rows.child(
             div()
                 .on_prepaint(probe_hook(probe, key))
@@ -811,9 +965,11 @@ fn context_detail_rows(
                         .text_color(theme::nn_ink())
                         .child(name),
                 )
-                // The muted explanation: it shrinks with an ellipsis.
+                // The muted explanation: it takes the free width and
+                // shrinks with an ellipsis.
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .whitespace_nowrap()
                         .overflow_hidden()
@@ -825,9 +981,13 @@ fn context_detail_rows(
                         .child(explanation),
                 )
                 // The tokens and the percent of the window, at the right
-                // edge.
+                // edge, in fixed widths so every row's numbers line up.
                 .child(
                     div()
+                        .w(px(56.))
+                        .flex()
+                        .items_center()
+                        .justify_end()
                         .whitespace_nowrap()
                         .flex_shrink_0()
                         .font_family(theme::DOSSIS_FAMILY)
@@ -838,6 +998,11 @@ fn context_detail_rows(
                 )
                 .child(
                     div()
+                        .on_prepaint(probe_hook(probe, percent_key))
+                        .w(px(44.))
+                        .flex()
+                        .items_center()
+                        .justify_end()
                         .whitespace_nowrap()
                         .flex_shrink_0()
                         .font_family(theme::DOSSIS_FAMILY)
@@ -1288,6 +1453,7 @@ impl ChatView {
             step_rates,
             running,
             context_history,
+            context_largest,
         ) = self
             .active_chat()
             .map(|chat| {
@@ -1306,6 +1472,7 @@ impl ChatView {
                     // the history feeds its chart.
                     chat.running,
                     chat.state.context_history.clone(),
+                    chat.state.context_largest.clone(),
                 )
             })
             .unwrap_or((
@@ -1319,6 +1486,7 @@ impl ChatView {
                 0,
                 Vec::new(),
                 false,
+                Vec::new(),
                 Vec::new(),
             ));
 
@@ -1488,6 +1656,7 @@ impl ChatView {
             strip = strip.child(context_detail_block(
                 context_parts.as_ref(),
                 &context_history,
+                &context_largest,
                 running,
                 weak.clone(),
                 &probe,

@@ -555,6 +555,9 @@ impl SessionLog for SessionWriter {
         self.event("assistant/message", EventData::AssistantMessage(data), data_keys);
     }
 
+    // The task (2026-12-24) adds `results` to `context_parts`: eight
+    // arguments are what the event needs.
+    #[allow(clippy::too_many_arguments)]
     fn context_parts(
         &mut self,
         turn: u64,
@@ -563,12 +566,50 @@ impl SessionLog for SessionWriter {
         compact_at: u64,
         window: u64,
         parts: &ContextParts,
+        results: &[(usize, usize)],
     ) {
         // The context count (this task): a dsh-rs-only event of its own,
         // after the `assistant/message` of the reply it prices. `parts` are
         // the whole tokens per category, in proportion to the bytes of the
         // request the reply answered, and they add up exactly to `total`.
         let tokens = split_tokens(parts, total);
+        // What weighs the most in the context now: the tool results of the
+        // conversation, grouped by their label and summed in bytes, the six
+        // largest first, each priced in tokens the same way the parts are —
+        // its bytes over the whole request's bytes, times `total`. Only what
+        // stands in the context counts: a result a prune cut or turned into
+        // a card weighs what is left of it. Without a notebook there are no
+        // labels: the list is empty.
+        let mut largest: Vec<Value> = Vec::new();
+        if let Some(notebook) = &self.notebook {
+            let borrowed = notebook.borrow();
+            let ledger = borrowed.ledger();
+            let mut bytes_by_label: Vec<(String, usize)> = Vec::new();
+            for (index, bytes) in results {
+                if let Some(label) = ledger.label(*index) {
+                    match bytes_by_label.iter_mut().find(|(name, _)| name == &label) {
+                        Some(entry) => entry.1 += bytes,
+                        None => bytes_by_label.push((label, *bytes)),
+                    }
+                }
+            }
+            // The whole request's bytes: the six figures of `parts` add up
+            // to them (piece 9), and the engine keeps a tail, so never zero.
+            let request_bytes = parts.rules
+                + parts.yours
+                + parts.notes
+                + parts.thinking
+                + parts.actions
+                + parts.files;
+            bytes_by_label.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+            bytes_by_label.truncate(6);
+            largest = bytes_by_label
+                .into_iter()
+                .map(|(label, bytes)| {
+                    json!({"label": label, "tokens": bytes as u64 * total / request_bytes as u64})
+                })
+                .collect();
+        }
         self.event(
             "context/parts",
             EventData::Unknown(json!({
@@ -585,6 +626,7 @@ impl SessionLog for SessionWriter {
                     "notes": tokens.notes,
                     "rules": tokens.rules,
                 },
+                "largest": largest,
             })),
             vec![
                 "turn".into(),
@@ -593,6 +635,7 @@ impl SessionLog for SessionWriter {
                 "compactAt".into(),
                 "window".into(),
                 "parts".into(),
+                "largest".into(),
             ],
         );
     }

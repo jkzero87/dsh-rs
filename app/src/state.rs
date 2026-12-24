@@ -551,6 +551,12 @@ pub struct ChatState {
     /// not clear it: the drop after a compaction is what the chart shows.
     /// At most the last 120 totals.
     pub context_history: Vec<u64>,
+    /// The context detail task: what weighs the most in the context now —
+    /// the `context/parts` event's `largest` list, label and tokens, largest
+    /// first, a path inside the session's folder shown relative to it.
+    /// Empty until the first event (an older log has no `largest`);
+    /// `compaction/end` clears it with `context_parts`.
+    pub context_largest: Vec<(String, u64)>,
     /// Cache-read share of the prompt, in percent, of the last usage.
     pub cache_percent: Option<u8>,
     /// Status strip (STEP 3): the session's token totals — `tokens_read` the
@@ -618,6 +624,7 @@ impl ChatState {
             context_tokens: None,
             context_parts: None,
             context_history: Vec::new(),
+            context_largest: Vec::new(),
             cache_percent: None,
             tokens_read: 0,
             tokens_written: 0,
@@ -1102,6 +1109,22 @@ impl ChatState {
                             self.context_history.drain(..excess);
                         }
                     }
+                    // The context detail task: what weighs the most, the
+                    // event's `largest` list — label and tokens, largest
+                    // first. A path inside the session's folder shows
+                    // relative to it, like the tool rows; an older log
+                    // without `largest` leaves the list empty.
+                    let mut largest: Vec<(String, u64)> = Vec::new();
+                    if let Some(entries) = data.get("largest").and_then(Value::as_array) {
+                        for entry in entries {
+                            let Some(label) = entry.get("label").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let tokens = entry.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+                            largest.push((relativize(label, &self.cwd), tokens));
+                        }
+                    }
+                    self.context_largest = largest;
                     ch.status_changed = true;
                 }
             }
@@ -1253,7 +1276,9 @@ impl ChatState {
                 // The 2026-12-24 task: the split is stale — compaction
                 // rewrote the context, so the CONTEXT cell falls back to
                 // the plain bar until the next `context/parts` arrives.
+                // The largest list is stale with it.
                 self.context_parts = None;
+                self.context_largest.clear();
                 ch.status_changed = true;
             }
             // Piece: background commands — a job registered. The count feeds
@@ -2090,6 +2115,14 @@ fn relative_path(args: &Value, cwd: &str) -> String {
     let Some(path) = args.get("file_path").and_then(Value::as_str) else {
         return String::new();
     };
+    relativize(path, cwd)
+}
+
+/// `path` relative to the session folder when it lives under it; the path
+/// as given otherwise (relative, or absolute but outside the folder). A
+/// string that is no path under the folder — a bash command, say — comes
+/// back as given.
+fn relativize(path: &str, cwd: &str) -> String {
     let path = std::path::Path::new(path);
     if !cwd.is_empty() {
         if let Ok(relative) = path.strip_prefix(cwd) {
@@ -3966,6 +3999,48 @@ mod tests {
         assert_eq!(st.context_parts.map(|p| p.rules), Some(1237));
         // The compaction ends: the split is stale and cleared.
         st.apply(AppMsg::Event(env("compaction/end", json!({ "turn": 1 }))));
+        assert_eq!(st.context_parts, None);
+    }
+
+    /// The context detail task: the event's `largest` list fills
+    /// `context_largest` — a path inside the session's folder shows
+    /// relative to it, like the tool rows; a string that is no path inside
+    /// the folder comes back as given; an older log without `largest`
+    /// leaves the list empty; `compaction/end` clears it with the split.
+    #[test]
+    fn context_largest_event_fills_and_relativizes() {
+        let mut st = ChatState::new("/home/jkzero/dsh-rs");
+        assert!(st.context_largest.is_empty());
+        st.apply(AppMsg::Event(env(
+            "context/parts",
+            json!({ "turn": 1, "step": 1, "total": 1250,
+                    "compactAt": 107_520, "window": 131_072,
+                    "parts": { "files": 900, "thinking": 0, "actions": 0,
+                               "yours": 13, "notes": 0, "rules": 337 },
+                    "largest": [
+                        { "label": "/home/jkzero/dsh-rs/crates/dsh-agent/src/agent_loop.rs",
+                          "tokens": 11 },
+                        { "label": "cargo test --release -p dsh-agent", "tokens": 5 },
+                    ] }),
+        )));
+        assert_eq!(
+            st.context_largest,
+            vec![
+                ("crates/dsh-agent/src/agent_loop.rs".to_string(), 11),
+                ("cargo test --release -p dsh-agent".to_string(), 5),
+            ],
+            "the path shows relative to the folder, the command as given"
+        );
+        // An older log without `largest` leaves the list empty.
+        st.apply(AppMsg::Event(env(
+            "context/parts",
+            json!({ "turn": 1, "compactAt": 107_520, "window": 131_072,
+                    "parts": { "files": 1 } }),
+        )));
+        assert!(st.context_largest.is_empty());
+        // The compaction ends: the list is cleared with the split.
+        st.apply(AppMsg::Event(env("compaction/end", json!({ "turn": 1 }))));
+        assert!(st.context_largest.is_empty());
         assert_eq!(st.context_parts, None);
     }
 

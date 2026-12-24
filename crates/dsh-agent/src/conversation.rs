@@ -302,6 +302,20 @@ impl Conversation {
         parts
     }
 
+    /// The tool results of the conversation, in push order: each result's
+    /// message index and its bytes with the comma before it, as
+    /// [`Conversation::parts`] counts them. The context detail weighs what
+    /// stands in the context now: a result a prune cut or turned into a card
+    /// weighs what is left of it, because the rewrite replaced its bytes.
+    pub fn result_sizes(&self) -> Vec<(usize, usize)> {
+        self.spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| span.kind == MessageKind::ToolResult)
+            .map(|(index, span)| (index, span.end - span.start + 1))
+            .collect()
+    }
+
     /// The summarization request of one compaction (piece 9): the exact
     /// bytes of the conversation up to the end of the compacted range
     /// (`end_offset`), then the instruction as the final user message, then
