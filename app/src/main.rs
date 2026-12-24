@@ -87,7 +87,7 @@ use commands::{classify_send, repo_warning, SendKind};
 use widths::{WidthDrag, WidthHandle};
 use transcript::{first_line_preview, row_gap, RowMark};
 
-actions!(chat, [Stop, FocusSessionSearch, OpenSettings, ToggleSidebar]);
+actions!(chat, [Stop, FocusSessionSearch, NewSession, OpenSettings, ToggleSidebar]);
 
 /// Context for app-level key bindings (Escape -> Stop when the input is not
 /// focused; the input's own "Input" context handles Escape while focused and
@@ -543,6 +543,9 @@ impl ChatView {
             // Settings task part 1: Ctrl+, opens the settings panel and
             // Ctrl+B toggles the sidebar, both from the ☰ menu or the key.
             KeyBinding::new("ctrl-,", OpenSettings, Some(CHAT_CONTEXT)),
+            // The bigger New session button task: Ctrl+N starts a new
+            // session from anywhere in the window, the same as the click.
+            KeyBinding::new("ctrl-n", NewSession, Some(CHAT_CONTEXT)),
             KeyBinding::new("ctrl-b", ToggleSidebar, Some(CHAT_CONTEXT)),
         ]);
         // Sidebar task step 3: the saved layout (reading column and sidebar
@@ -1562,9 +1565,9 @@ impl Render for ChatView {
         // with the same dropdown code as the effort control. The probe stays
         // on the button so the layout test keeps its bounds.
         let sidebar_label = if self.sidebar {
-            "Show sidebar"
-        } else {
             "Hide sidebar"
+        } else {
+            "Show sidebar"
         };
         // Rustia name (Juan 2026-12-24): the menu button is a square of its
         // own — 42 x 42 px, 8 px from the window's left edge, centred in
@@ -3040,6 +3043,9 @@ impl Render for ChatView {
             // Rustia settings part 1 (Juan 2026-12-24): Ctrl+, opens the
             // settings panel; Ctrl+B shows or hides the sidebar.
             .on_action(cx.listener(Self::on_open_settings))
+            // The bigger New session button task: Ctrl+N starts a new
+            // session from anywhere in the window.
+            .on_action(cx.listener(Self::on_new_session))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             // Sidebar task step 3: the width drags live here. The root is
             // full window, so its listeners see every mouse move and up no

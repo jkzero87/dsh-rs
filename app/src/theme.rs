@@ -199,16 +199,32 @@ pub fn nn_gpu_hot() -> Hsla {
     Hsla::from(rgb(0xD9A441))
 }
 
-/// New-session button: fill `#0A0308EB` (Neon over darkness, Juan
-/// 2026-12-24 — the fill was the magenta tint `#FF2E8812`), border
-/// `#FF2E8899`, text `#FFD6E8`, glow `0 0 10px #FF2E8833` (skin.css);
-/// the border, the text and the glow stay as they were.
+/// New-session button, the bigger one (Juan 2026-12-24): the fill stays
+/// `#0A0308` at alpha `0xEB` (Neon over darkness — it was the magenta
+/// tint `#FF2E8812` before that). The border goes full `#FF2E88` (it was
+/// `#FF2E8899`) and 1.5 px wide; the glow `#FF2E88` at alpha `0x55` with
+/// 16 px blur (it was alpha `0x33` with 10 px); hover fills `#FF2E88` at
+/// alpha `0x26` and pressed at `0x40` (both were the resting fill); the
+/// text stays `#FFD6E8`.
 pub fn nn_new_session_bg() -> Hsla {
     nn_hex(0x0A0308, 0xEB)
 }
 
+/// The hover fill: `#FF2E88` at alpha `0x26` (the bigger New session
+/// button, Juan 2026-12-24; the resting fill was the hover colour until
+/// now).
+pub fn nn_new_session_hover() -> Hsla {
+    nn_hex(0xFF2E88, 0x26)
+}
+
+/// The pressed fill: `#FF2E88` at alpha `0x40` (the bigger New session
+/// button, Juan 2026-12-24).
+pub fn nn_new_session_active() -> Hsla {
+    nn_hex(0xFF2E88, 0x40)
+}
+
 pub fn nn_new_session_border() -> Hsla {
-    nn_hex(0xFF2E88, 0x99)
+    nn_hex(0xFF2E88, 0xFF)
 }
 
 pub fn nn_new_session_text() -> Hsla {
@@ -216,7 +232,13 @@ pub fn nn_new_session_text() -> Hsla {
 }
 
 pub fn nn_new_session_glow() -> Hsla {
-    nn_hex(0xFF2E88, 0x33)
+    nn_hex(0xFF2E88, 0x55)
+}
+
+/// The plus sign's glow: `#FF2E88` at alpha `0x80`, 6 px blur (the bigger
+/// New session button, Juan 2026-12-24).
+pub fn nn_new_session_plus_glow() -> Hsla {
+    nn_hex(0xFF2E88, 0x80)
 }
 
 /// The hover tint (skin.css `--nn-row-hover` `#22E4F214`): the composer's
