@@ -720,16 +720,7 @@ pub fn dock_seg_pending() -> Hsla {
     Hsla::from(rgb(0x17404A))
 }
 
-/// The burning seals' joining line, 1.5 px high: solid `#FFB52E` before a
-/// done or current seal.
-pub fn seal_line_done() -> Hsla {
-    Hsla::from(rgb(0xFFB52E))
-}
 
-/// The burning seals' joining line before a next seal: dashed `#4A4688`.
-pub fn seal_line_next() -> Hsla {
-    Hsla::from(rgb(0x4A4688))
-}
 
 /// The text box: sunken, `#02060A` (Neon over darkness, Juan 2026-12-24;
 /// it was `#040C13`), with a 1 px `#124752` border (it was `#1D5561`) and

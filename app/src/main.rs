@@ -1820,22 +1820,13 @@ impl Render for ChatView {
             })
             .collect();
         // Window task: the time and the steps leave the bottom dock for the
-        // title bar. Rustia redesign 1 point 5: the task cell takes the free
-        // width — the step column on the left, the time column on the
-        // right, the seals between them in the first size that fits, and
-        // the 3 px amber progress line above the neon line when no seal
-        // size fits. Neon over darkness point 4 (Juan 2026-12-24): the
-        // time always ends 14 px from the cell's right edge; the end sign
-        // centres over the whole cell when it fits; the seals centre over
-        // the whole cell when the centred strip touches neither the step
-        // text nor the time, and in the middle of the space between the
-        // two otherwise.
+        // title bar. Big centred flames (Juan 2026-12-24): the time column
+        // on the right, its width from the text it holds; the steps group
+        // centred over the whole cell — both ways — in the free width the
+        // two time reserves leave; the end sign centred over the whole cell
+        // when the free width holds it. The time always ends 14 px from the
+        // cell's right edge, as it always has.
         let title_task = self.title_task();
-        // The seal fit works from the spec's inputs — the window width, the
-        // sidebar, the project cell, 200 px per GPU card and 110 px for the
-        // window buttons — less the task cell's own text: the step column
-        // at its 150 px cap, the time column, the row gaps and the jobs
-        // text when it shows.
         let window_w = f32::from(window.bounds().size.width);
         let sidebar_part = if self.sidebar {
             sidebar_width
@@ -1846,45 +1837,53 @@ impl Render for ChatView {
         // The project cell: 14 px of padding each side around the 140 px
         // text cap; closed, the session name and the hairline join it.
         let project_w = 168. + if self.sidebar { 0. } else { 155. };
-        let jobs_w = title_task
-            .as_ref()
-            .and_then(|task| task.jobs_text.as_ref())
-            .map_or(0., |_| 130.);
-        // The task cell's own width: the same inputs as the seal fit's,
-        // before the cell's own text comes off (Neon over darkness point
-        // 4, Juan 2026-12-24 — the sign and the seals centre against it).
+        // The time column's width: the larger of 11 px per character of
+        // the time value and 8 px per character of the time detail.
+        let time_w = title_task.as_ref().map_or(0., |task| {
+            (11. * task.time_value.chars().count() as f32)
+                .max(8. * task.time_detail.chars().count() as f32)
+        });
+        // The task cell's own width: the window width, the sidebar, the
+        // project cell, 200 px per GPU card and 110 px for the window
+        // buttons.
         let cell_w = window_w - sidebar_part - project_w
             - 200. * gpu_cards.len() as f32
             - 110.;
-        let task_room = cell_w - 150. - 200. - 20. - jobs_w;
-        // The seals draw in the first size that fits: 28 px with 10 px
-        // lines, 24 px with 8 px lines, 18 px with 2 px gaps and no lines.
-        let seal_fit = title_task.as_ref().and_then(|task| {
-            if task.end_sign.is_some() {
-                return None;
-            }
-            let count = task.counter.as_ref()?;
-            let total = count.total as f32;
-            let gaps = count.total.saturating_sub(1) as f32;
-            [(28., Some(10.)), (24., Some(8.)), (18., None)]
-                .into_iter()
-                .find(|(seal_px, line_w)| {
-                    let line_w = line_w.unwrap_or(2.);
-                    total * seal_px + gaps * line_w <= task_room
-                })
-        });
-        // The progress line draws above the neon line only when the seals
-        // do not fit; with the seals showing it does not draw.
-        let progress_fraction = if seal_fit.is_none() {
-            title_task.as_ref().and_then(|task| {
-                if task.end_sign.is_some() {
-                    None
-                } else {
-                    task.counter.as_ref().map(|count| count.progress as f32)
+        // The free width the steps group has: the cell less the two time
+        // reserves — each the 14 px padding, the time column and 12 px
+        // more.
+        let free_w = cell_w - 2. * (14. + time_w + 12.);
+        // The seal size: the largest even size from 38 down to 18 px for
+        // which the count, the 12 px and the seals fit in free_w — 14 px
+        // per character for the count, the gap between seals the size
+        // divided by 8, rounded. When not even 18 px fits the bar takes
+        // the seals' place: the rest of free_w after the count and the
+        // 12 px, at most 220 px. With an end sign the steps hide; with no
+        // counter neither draws.
+        let (seal_px, bar_w) = match title_task.as_ref() {
+            Some(task) if task.end_sign.is_none() => match task.counter.as_ref() {
+                Some(count) => {
+                    let count_w = 14.
+                        * format!("{}/{}", count.current, count.total)
+                            .chars()
+                            .count() as f32;
+                    let total = count.total as f32;
+                    let gaps = count.total.saturating_sub(1) as f32;
+                    let mut sizes: Vec<f32> = (18..=38).step_by(2).map(|s| s as f32).collect();
+                    sizes.reverse();
+                    match sizes
+                        .into_iter()
+                        .find(|seal| {
+                            let gap = (seal / 8.).round();
+                            count_w + 12. + total * seal + gaps * gap <= free_w
+                        }) {
+                        Some(seal) => (Some(seal), 0.),
+                        None => (None, (free_w - count_w - 12.).clamp(0., 220.)),
+                    }
                 }
-            })
-        } else {
-            None
+                None => (None, 0.),
+            },
+            _ => (None, 0.),
         };
         let task_cell = div()
             .id("task-cell")
@@ -1904,41 +1903,13 @@ impl Render for ChatView {
                 }
             })
             .when_some(title_task, |this, task| {
-                // Neon over darkness point 4 (Juan 2026-12-24): the
-                // geometry the sign and the seals centre against — the
-                // cell's width from the seal fit's inputs. The left
-                // content's width: the step column at its 150 px cap plus
-                // the jobs text with the row's 10 px gap when it shows.
-                // The sign centres when the cell is wide enough for the
-                // centred sign and the time column: the sign's half
-                // width each side of the centre, the 14 px paddings and
-                // two time columns of the 200 px estimate. Too narrow,
-                // the sign keeps the row's first place (today's order).
+                // Big centred flames (Juan 2026-12-24): the sign centres
+                // over the whole cell when the free width holds it; too
+                // narrow, it keeps the row's first place (today's order).
+                // With a sign the steps hide: no counter, no seals, no
+                // item text — the jobs text alone may still show.
                 let has_sign = task.end_sign.is_some();
-                let has_counter = !has_sign && task.counter.is_some();
-                let left_w = if has_counter {
-                    150. + if task.jobs_text.is_some() { 140. } else { 0. }
-                } else {
-                    0.
-                };
-                let sign_centres =
-                    task.end_sign.map(|(_, w)| cell_w >= w + 28. + 2. * 200.);
-                let seal_strip_w = match (seal_fit, task.counter.as_ref()) {
-                    (Some((seal_px, line_w)), Some(count)) => {
-                        let total = count.total as f32;
-                        let gaps = count.total.saturating_sub(1) as f32;
-                        Some(total * seal_px + gaps * line_w.unwrap_or(2.))
-                    }
-                    _ => None,
-                };
-                // The seals centre over the whole cell when the centred
-                // strip touches neither the step text nor the time: its
-                // half width fits between the cell's centre and each
-                // edge — the left content ends at 14 + left_w, the time
-                // column starts 14 + 200 from the right.
-                let seals_centre_whole = seal_strip_w.map(|sw| {
-                    sw <= (cell_w - 2. * (14. + left_w)).min(cell_w - 428.)
-                });
+                let sign_centres = task.end_sign.map(|(_, w)| free_w >= w);
                 let mut row = div()
                     .flex()
                     .flex_row()
@@ -1979,128 +1950,24 @@ impl Render for ChatView {
                     row = row.child(make_sign(file, w));
                 }
             }
-            let counter = if task.end_sign.is_some() {
-                None
-            } else {
-                task.counter
+            let counter = if has_sign { None } else { task.counter };
+            // Big centred flames (Juan 2026-12-24): the steps group's
+            // second line — the current step's text, and the jobs text of
+            // today after it when background jobs run. With an end sign
+            // the step text hides; the jobs text alone may still show.
+            let line2_text = {
+                let step = if has_sign {
+                    None
+                } else {
+                    task.item_text.as_deref()
+                };
+                match (step, task.jobs_text.as_deref()) {
+                    (Some(step), Some(jobs)) => Some(format!("{step} · {jobs}")),
+                    (Some(step), None) => Some(step.to_string()),
+                    (None, Some(jobs)) => Some(jobs.to_string()),
+                    (None, None) => None,
+                }
             };
-            // The seals leave the row for their centring layer (below):
-            // built here, drawn over the cell after the row.
-            let mut seals_el = None;
-            if let Some(count) = &counter {
-                let weak_counter = weak.clone();
-                // Window task: the steps are a column — "Step n of m" in
-                // the amber of today at 20 px bold over the step text in
-                // 16 px at 150 px. Clicking the column still folds the
-                // todo card.
-                let mut column = div()
-                    .id("title-counter")
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .cursor_pointer()
-                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                        if let Some(view) = weak_counter.upgrade() {
-                            view.update(cx, |view, cx| {
-                                if let Some(chat) = view.active_chat_mut() {
-                                    chat.todo_folded = !chat.todo_folded;
-                                }
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(Hsla::from(rgb(0xFFB52E)))
-                            .whitespace_nowrap()
-                            .child(format!("Step {} of {}", count.current, count.total)),
-                    );
-                if let Some(text) = &task.item_text {
-                    column = column.child(
-                        div()
-                            .max_w(px(150.))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_size(px(16.))
-                            .text_color(Hsla::from(rgb(0x9DBDC2)))
-                            .whitespace_nowrap()
-                            .child(text.clone()),
-                    );
-                }
-                row = row.child(column);
-                // The burning seals (Rustia redesign 1 point 5): one seal
-                // per step, joined by a line — solid before a done or
-                // current seal, dashed before a next one — in the first
-                // size that fits: 28 px with 10 px lines, 24 px with 8 px
-                // lines, 18 px with 2 px gaps and no lines. When no size
-                // fits they do not draw; the amber progress line takes
-                // their place along the bar's bottom edge. Neon over
-                // darkness point 4 (Juan 2026-12-24): an absolute layer
-                // centres them — over the whole cell when the centred
-                // strip touches neither the step text nor the time, and
-                // in the middle of the space between the two otherwise.
-                if let Some((seal_px, line_w)) = seal_fit {
-                    let mut seals = div()
-                        .id("title-seals")
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .on_prepaint({
-                            let probe = probe.clone();
-                            move |bounds, _, _| {
-                                probe.borrow_mut().insert("title-seals".into(), bounds);
-                            }
-                        });
-                    for i in 0..count.total {
-                        if i > 0 {
-                            if let Some(w) = line_w {
-                                let lit = i < count.completed || count.half == Some(i);
-                                let line = if lit {
-                                    div().w(px(w)).h(px(1.5)).bg(theme::seal_line_done())
-                                } else {
-                                    div()
-                                        .w(px(w))
-                                        .h(px(1.5))
-                                        .border_dashed()
-                                        .border_b(px(1.5))
-                                        .border_color(theme::seal_line_next())
-                                };
-                                seals = seals.child(line);
-                            } else {
-                                // The 18 px size has no lines: a 2 px gap.
-                                seals = seals.child(div().w(px(2.)));
-                            }
-                        }
-                        let src = if i < count.completed {
-                            "seal_done.svg"
-                        } else if count.half == Some(i) {
-                            "seal_now.svg"
-                        } else {
-                            "seal_next.svg"
-                        };
-                        seals = seals.child(
-                            img(src)
-                                .w(px(seal_px))
-                                .h(px(seal_px))
-                                .object_fit(ObjectFit::Contain)
-                                .with_fallback(|| div().into_any_element()),
-                        );
-                    }
-                    seals_el = Some(seals);
-                }
-            }
-            if let Some(jobs) = &task.jobs_text {
-                row = row.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(theme::TEXT_SMALL)
-                        .text_color(theme::nn_dim_ink())
-                        .child(jobs.clone()),
-                );
-            }
             // Rustia redesign 1 point 5: the time column — the value in
             // its colour of today at 20 px bold, its detail below in
             // one 16 px line ("2-15m left", "usually 12m",
@@ -2140,6 +2007,148 @@ impl Render for ChatView {
                 );
             }
             row = row.child(time);
+            // The steps group (Big centred flames, Juan 2026-12-24): one
+            // group whose centre is the centre of the whole cell, both
+            // ways — the absolute layer below centres it. Line 1: the
+            // count in the amber of today at 26 px bold, 12 px, then the
+            // seals — no joining lines between them — in the size that
+            // fits, or the progress bar when not even 18 px fits. Line 2,
+            // centred under line 1: the current step's text in 15 px dim
+            // ink, one line at most free_w wide, cut with an ellipsis,
+            // the jobs text joining it. A click on the group folds the
+            // todo card, as the step column did.
+            let mut group_el = None;
+            if counter.is_some() || line2_text.is_some() {
+                let weak_counter = weak.clone();
+                let mut group = div()
+                    .id("steps-group")
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        if let Some(view) = weak_counter.upgrade() {
+                            view.update(cx, |view, cx| {
+                                if let Some(chat) = view.active_chat_mut() {
+                                    chat.todo_folded = !chat.todo_folded;
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert("steps-group".into(), bounds);
+                        }
+                    });
+                if let Some(count) = &counter {
+                    let mut line = div()
+                        .flex()
+                        .flex_row()
+                        .items_center();
+                    line = line.child(
+                        div()
+                            .text_size(px(26.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(Hsla::from(rgb(0xFFB52E)))
+                            .whitespace_nowrap()
+                            .child(format!("{}/{}", count.current, count.total)),
+                    );
+                    line = line.child(div().w(px(12.)));
+                    match seal_px {
+                        Some(seal_px) => {
+                            // The burning seals: one seal per step, the
+                            // gap between seals the size divided by 8,
+                            // rounded; no joining lines. The current
+                            // step's seal sits on a round shadow:
+                            // #FFB52E at alpha 0x66 with 10 px blur.
+                            let gap = (seal_px / 8.).round();
+                            let mut seals = div()
+                                .id("title-seals")
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(gap))
+                                .on_prepaint({
+                                    let probe = probe.clone();
+                                    move |bounds, _, _| {
+                                        probe.borrow_mut().insert("title-seals".into(), bounds);
+                                    }
+                                });
+                            for i in 0..count.total {
+                                let src = if i < count.completed {
+                                    "seal_done.svg"
+                                } else if count.half == Some(i) {
+                                    "seal_now.svg"
+                                } else {
+                                    "seal_next.svg"
+                                };
+                                let seal = img(src)
+                                    .w(px(seal_px))
+                                    .h(px(seal_px))
+                                    .object_fit(ObjectFit::Contain)
+                                    .with_fallback(|| div().into_any_element());
+                                seals = seals.child(if count.half == Some(i) {
+                                    div()
+                                        .w(px(seal_px))
+                                        .h(px(seal_px))
+                                        .rounded_full()
+                                        .shadow(vec![BoxShadow::new(
+                                            px(0.),
+                                            px(0.),
+                                            Hsla::from(rgb(0xFFB52E))
+                                                .alpha(0x66 as f32 / 255.),
+                                        )
+                                        .blur_radius(px(10.))])
+                                        .child(seal)
+                                        .into_any_element()
+                                } else {
+                                    seal.into_any_element()
+                                });
+                            }
+                            line = line.child(seals);
+                        }
+                        None => {
+                            // Not even 18 px fits: the rounded bar in
+                            // place of the seals — 8 px high, the rest of
+                            // free_w after the count and the 12 px, at
+                            // most 220 px, track #2A1C0A, fill #FFB52E
+                            // at the progress fraction.
+                            line = line.child(
+                                div()
+                                    .w(px(bar_w))
+                                    .h(px(8.))
+                                    .rounded_full()
+                                    .bg(Hsla::from(rgb(0x2A1C0A)))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(count.progress as f32))
+                                            .rounded_full()
+                                            .bg(Hsla::from(rgb(0xFFB52E))),
+                                    ),
+                            );
+                        }
+                    }
+                    group = group.child(line);
+                }
+                if let Some(text) = line2_text {
+                    group = group.child(
+                        div()
+                            .max_w(px(free_w.max(0.)))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(15.))
+                            .text_color(theme::nn_dim_ink())
+                            .whitespace_nowrap()
+                            .child(text),
+                    );
+                }
+                group_el = Some(group);
+            }
             let mut cell_el = this.child(row);
             // The sign's centring layer: over the full cell, centring its
             // child, no click handler (Neon over darkness point 4, Juan
@@ -2159,10 +2168,10 @@ impl Render for ChatView {
                     );
                 }
             }
-            // The seals' centring layer: over the whole cell, or in the
-            // middle of the space between the step text and the time.
-            if let Some(seals) = seals_el {
-                let layer = if seals_centre_whole == Some(true) {
+            // The steps group's layer: over the whole cell, centring the
+            // group both ways.
+            if let Some(group) = group_el {
+                cell_el = cell_el.child(
                     div()
                         .absolute()
                         .top_0()
@@ -2171,31 +2180,10 @@ impl Render for ChatView {
                         .flex()
                         .items_center()
                         .justify_center()
-                } else {
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(14. + left_w))
-                        .right(px(14. + 200.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                };
-                cell_el = cell_el.child(layer.child(seals));
+                        .child(group),
+                );
             }
             cell_el
-            })
-            .when_some(progress_fraction, |this, fraction| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .bottom(px(2.))
-                        .h(px(3.))
-                        .w(relative(fraction))
-                        .bg(Hsla::from(rgb(0xFFB52E))),
-                )
             });
         // Rustia redesign 1 point 2: the neon line along the bar's bottom
         // edge, over the full window width — the left half #22E4F2 to
@@ -2958,16 +2946,17 @@ fn new_session_id() -> String {
 const TASK_ROW_MIN_WORKED_MS: u64 = 120_000;
 
 /// Asset source (piece 10 step 5): the kit's icon catalog plus the app's
-/// own embedded assets — `assets/brand_logo.svg`, the sidebar's brand
-/// logo, baked in at compile time so the window shows it even before the
-/// theme files are copied.
+/// own embedded assets — `assets/brand_sign.png`, the sidebar's glass neon
+/// sign (Big centred flames, Juan 2026-12-24; it was `brand_logo.svg`),
+/// baked in at compile time so the window shows it even before the theme
+/// files are copied.
 struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == "brand_logo.svg" {
+        if path == "brand_sign.png" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../assets/brand_logo.svg"
+                "../assets/brand_sign.png"
             ))));
         }
         // The title bar's burning seals, embedded like the brand mark.

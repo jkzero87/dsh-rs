@@ -6550,10 +6550,10 @@ async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
 }
 
 /// Neon over darkness point 4 (Juan 2026-12-24): at 1364x900 with a 357 px
-/// sidebar and a session whose last turn ended "completed", the end sign
-/// centres over the task cell — its centre within 1 px of the cell's centre
-/// on both axes — and the time and its detail end 14 px from the cell's
-/// right edge, 1 px of tolerance.
+/// sidebar, one GPU card — the real window's room — and a session whose
+/// last turn ended "completed", the end sign centres over the task cell —
+/// its centre within 1 px of the cell's centre on both axes — and the time
+/// and its detail end 14 px from the cell's right edge, 1 px of tolerance.
 #[gpui_kit::test]
 async fn end_sign_centres_and_time_sits_at_the_right_edge(cx: &mut TestAppContext) {
     let capture = probe();
@@ -6591,6 +6591,16 @@ async fn end_sign_centres_and_time_sits_at_the_right_edge(cx: &mut TestAppContex
                 time: None,
             });
             view.scroller.update(cx, |s, cx| s.append(1, cx));
+            // One GPU card, like the title bar test: the cell's width is
+            // the real window's room.
+            view.title_status = Some(super::title_status::TitleStatus {
+                git: Some("main · 3 changed".into()),
+                gpus: vec![super::title_status::GpuCard {
+                    used_mb: 15_155,
+                    total_mb: 16_384,
+                    temp_c: 52,
+                }],
+            });
             view
         })
     })
@@ -6629,6 +6639,114 @@ async fn end_sign_centres_and_time_sits_at_the_right_edge(cx: &mut TestAppContex
         (time_right - (cell_right - 14.)).abs() <= 1.,
         "the time does not end 14 px from the cell's right edge: {time_right} vs {}",
         cell_right - 14.
+    );
+}
+
+/// Big centred flames (Juan 2026-12-24): at 1364x900 with a 357 px
+/// sidebar, one GPU card and a running session with 7 steps and a
+/// "4–20m left" estimate — the real window's room: the seals are at
+/// least 30 px high, the steps group's centre is the task cell's centre
+/// within 1 px on both axes, and the group does not touch the time.
+#[gpui_kit::test]
+async fn the_steps_group_centres_and_keeps_clear_of_the_time(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, 1364., 900., move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = Some(357.);
+            view.sidebar = true;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            // 7 steps: three done, the fourth in progress, three pending.
+            let mut todos = Vec::new();
+            for i in 0..7 {
+                todos.push(TodoEntry {
+                    content: format!("the task number {i}"),
+                    status: match i {
+                        0..=2 => TodoStatus::Completed,
+                        3 => TodoStatus::InProgress,
+                        _ => TodoStatus::Pending,
+                    },
+                });
+            }
+            view.active_state_mut().unwrap().todos = Some(todos);
+            // A turn running ten minutes. The sample's horizon is 22 m
+            // and the turn's implied total 20 m at the 0.5 progress of
+            // 3.5 of 7 steps: the estimate comes out "4–20m left".
+            view.task_minutes = vec![10., 10., 20., 22., 24.];
+            if let Some(chat) = view.active_chat_mut() {
+                chat.running = true;
+                chat.started = Some(Instant::now() - Duration::from_secs(600));
+            }
+            // One GPU card, like the title bar test: the cell's width is
+            // the real window's room.
+            view.title_status = Some(super::title_status::TitleStatus {
+                git: Some("main · 3 changed".into()),
+                gpus: vec![super::title_status::GpuCard {
+                    used_mb: 15_155,
+                    total_mb: 16_384,
+                    temp_c: 52,
+                }],
+            });
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds for `{name}`; captured: {:?}", bounds.keys().collect::<Vec<_>>()))
+    };
+    let cell = get("task-cell");
+    let group = get("steps-group");
+    let seals = get("title-seals");
+    let time = get("task-time");
+    // The seals are at least 30 px high.
+    assert!(
+        f32::from(seals.size.height) >= 30.,
+        "the seals are too small: {:?}",
+        seals.size
+    );
+    // The group's centre is the whole cell's centre, 1 px of tolerance.
+    let cell_cx = f32::from(cell.origin.x) + f32::from(cell.size.width) / 2.;
+    let cell_cy = f32::from(cell.origin.y) + f32::from(cell.size.height) / 2.;
+    let group_cx = f32::from(group.origin.x) + f32::from(group.size.width) / 2.;
+    let group_cy = f32::from(group.origin.y) + f32::from(group.size.height) / 2.;
+    assert!(
+        (group_cx - cell_cx).abs() <= 1. && (group_cy - cell_cy).abs() <= 1.,
+        "the steps group does not centre over the task cell: group ({group_cx}, {group_cy}) vs cell ({cell_cx}, {cell_cy})"
+    );
+    // The group does not touch the time.
+    let group_left = f32::from(group.origin.x);
+    let group_right = f32::from(group.origin.x) + f32::from(group.size.width);
+    let group_top = f32::from(group.origin.y);
+    let group_bottom = f32::from(group.origin.y) + f32::from(group.size.height);
+    let time_left = f32::from(time.origin.x);
+    let time_right = f32::from(time.origin.x) + f32::from(time.size.width);
+    let time_top = f32::from(time.origin.y);
+    let time_bottom = f32::from(time.origin.y) + f32::from(time.size.height);
+    let touches = group_left < time_right
+        && time_left < group_right
+        && group_top < time_bottom
+        && time_top < group_bottom;
+    assert!(
+        !touches,
+        "the steps group touches the time: group ({group_left}, {group_top}..{group_right}, {group_bottom}) vs time ({time_left}, {time_top}..{time_right}, {time_bottom})"
     );
 }
 

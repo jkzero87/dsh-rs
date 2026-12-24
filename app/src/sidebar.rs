@@ -491,12 +491,13 @@ impl ChatView {
             // photo is loaded from the theme dir; a missing file falls back
             // to the wash alone (the layout test covers that).
             let sidebar_photo = self.theme_dir.join("wallpaper-blur.jpg");
-            // Rustia redesign 2 (Juan 2026-12-24): the logo's size follows
-            // the sidebar — width = sidebar_width - 16 (the same 8 px each
-            // side as the New session button), height = width * 68 / 300 —
-            // so it grows and shrinks while the sidebar is dragged.
+            // Big centred flames (Juan 2026-12-24): the glass neon sign's
+            // size follows the sidebar — width = sidebar_width - 16 (the
+            // same 8 px each side as the New session button), height =
+            // width * 70 / 342 (the sign's own proportions) — so it grows
+            // and shrinks while the sidebar is dragged.
             let logo_w = sidebar_width - 16.;
-            let logo_h = logo_w * 68. / 300.;
+            let logo_h = logo_w * 70. / 342.;
             div()
                 // Sidebar task step 3: the width Juan drags (240..=480,
                 // default 300), resolved from the saved preference.
@@ -582,11 +583,12 @@ impl ChatView {
                             linear_color_stop(theme::nn_magenta(), 1.),
                         )),
                 )
-                // Rustia redesign 2 (Juan 2026-12-24): the JKZERO logo leads
-                // the sidebar — above New session, from side to side: the
-                // same 8 px each side as the button, and it grows and
-                // shrinks with the drag. 10 px of space above it, 4 px
-                // below; no line under it.
+                // Big centred flames (Juan 2026-12-24): the glass neon
+                // sign leads the sidebar — above New session, from side to
+                // side: the same 8 px each side as the button, and it
+                // grows and shrinks with the drag. 10 px of space above
+                // it, 4 px below; no line under it. It was the JKZERO logo
+                // (`brand_logo.svg`).
                 .child(
                     div()
                         .px(px(8.))
@@ -603,7 +605,7 @@ impl ChatView {
                                     }
                                 })
                                 .child(
-                                    img("brand_logo.svg")
+                                    img("brand_sign.png")
                                         .size_full()
                                         .object_fit(ObjectFit::Contain)
                                         .with_fallback(|| div().into_any_element()),
