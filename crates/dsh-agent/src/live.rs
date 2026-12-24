@@ -309,16 +309,21 @@ pub struct LiveSummarizer {
     base_url: String,
     /// Set when the client's stdin closed: the next call never starts.
     interrupted: Arc<AtomicBool>,
-    /// `None` for the automatic path: the call is the plain [`call`], which
-    /// cannot be cut mid-call, so an interrupt only stops a call that has not
-    /// started. The on-demand `/compact` sets it to the session's interrupt
-    /// flag, and then the call goes through [`call_live`], which drops the
-    /// socket when the flag is set mid-call — so `session/interrupt` cancels
-    /// a compact that is already summarizing.
+    /// The session's interrupt flag (piece 10 step 1): `Some` for the serve
+    /// paths — the on-demand `/compact` and the automatic summary of a
+    /// session ([`LiveSummarizer::automatic`]) — and then the call goes
+    /// through [`call_live`], which drops the socket when the flag is set
+    /// mid-call, so `session/interrupt` cancels a summary that is already
+    /// running. `None` only for `exec` ([`LiveSummarizer::new`]): the plain
+    /// [`call`], whose run is one turn of one process and whose flag is
+    /// never set.
     live: Option<Arc<AtomicBool>>,
 }
 
 impl LiveSummarizer {
+    /// The summarizer of `exec` (piece 8): the plain call — `exec` runs one
+    /// turn of one process and its flag is never set. The serve entry points
+    /// use [`LiveSummarizer::automatic`] and [`LiveSummarizer::on_demand`].
     pub fn new(base_url: String, interrupted: Arc<AtomicBool>) -> Self {
         LiveSummarizer { base_url, interrupted, live: None }
     }
@@ -332,13 +337,32 @@ impl LiveSummarizer {
             live: Some(interrupted),
         }
     }
+
+    /// The automatic summarizer of a serve session: both flags ride the
+    /// pre-call check — stdin closing and the session's interrupt — and the
+    /// call goes through [`call_live`] with the session's flag, as
+    /// [`LiveSummarizer::on_demand`] does, so `session/interrupt` cuts an
+    /// automatic summary mid-flight.
+    pub fn automatic(
+        base_url: String,
+        stdin_closed: Arc<AtomicBool>,
+        session_flag: Arc<AtomicBool>,
+    ) -> Self {
+        LiveSummarizer {
+            base_url,
+            interrupted: stdin_closed,
+            live: Some(session_flag),
+        }
+    }
 }
 
 impl LiveSummarizer {
-    /// The pre-call interrupt reason: the automatic path stops because stdin
-    /// closed; the on-demand path stops because the session was interrupted.
+    /// The pre-call interrupt reason: the session's flag stops because the
+    /// session was interrupted; the stdin flag stops because stdin closed.
+    /// The on-demand path carries one flag in both places — the session's —
+    /// so its stop is always the interrupted one.
     fn interrupted_message(&self) -> String {
-        if self.live.is_some() {
+        if self.live.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             "interrupted: stopped before the summarization call".to_string()
         } else {
             "stdin closed: stopped before the summarization call".to_string()
@@ -348,19 +372,30 @@ impl LiveSummarizer {
 
 impl Summarizer for LiveSummarizer {
     fn summarize(&mut self, request: &str) -> Result<Turn, String> {
-        if self.interrupted.load(Ordering::SeqCst) {
+        // The pre-call stop: the stdin flag stops every path when stdin
+        // closed; the session's flag (the on-demand path, and the automatic
+        // path of a serve session) stops the call when the session was
+        // interrupted. `exec`'s flag is never set, so its path is unchanged.
+        if self.interrupted.load(Ordering::SeqCst)
+            || self
+                .live
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
             return Err(self.interrupted_message());
         }
         // Images: expand the markers in the bytes that go to the server.
         let request = crate::images::expand_images(request);
         let started = Instant::now();
         let result = match &self.live {
-            // The on-demand path: the session's flag cuts the call mid-flight.
+            // The serve paths (on-demand, and the automatic path of a
+            // session): the session's flag cuts the call mid-flight.
             Some(flag) => {
                 let hook: dsh_llm::DeltaHook = Box::new(|_, _| {});
                 dsh_llm::client::call_live(request.as_bytes(), &self.base_url, flag, hook)
             }
-            // The automatic path: unchanged, the plain non-interruptible call.
+            // `exec`: the plain call — the run is one turn of one process
+            // and its flag is never set.
             None => dsh_llm::client::call(request.as_bytes(), &self.base_url),
         };
         let (turn, _stats) = result.map_err(client_error)?;
@@ -373,6 +408,16 @@ impl Summarizer for LiveSummarizer {
             "compaction: summary in {elapsed:.1}s prompt_tokens={prompt} cache_read_tokens={cached} completion_tokens={completion}",
         );
         Ok(turn)
+    }
+
+    /// Whether either flag is set: the attempts loop ends at once when a
+    /// failed summary was a stop, not a rejection to retry.
+    fn interrupted(&self) -> bool {
+        self.interrupted.load(Ordering::SeqCst)
+            || self
+                .live
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
 }
 

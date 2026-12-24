@@ -684,6 +684,15 @@ fn run_logged_inner(
             log.turn_end(turn, TurnEnd::Error(error.clone()));
             return Err(error);
         }
+        // A stop that landed during the compaction (the summary call was
+        // cut) ends the turn as interrupted before any new model call:
+        // `before_call` can return Ok after the failed summary — the
+        // request still fits the window — and the loop would build the
+        // next request and call the model. The flag is checked right
+        // after `before_call`, before the reminder and the request.
+        if let Some(stop) = stop.as_ref() && stop.interrupted.load(Ordering::SeqCst) {
+            return Ok(end_interrupted(conversation, turn, step, tools, log, &stop.deltas, None, last_text));
+        }
         // The task-list reminder (the 2026-12-21 task): a compaction, mask
         // or summary above rewrote the conversation — the list may have
         // left the model's view — and every 40 steps without a `todo_write`

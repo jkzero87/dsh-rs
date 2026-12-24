@@ -3957,8 +3957,19 @@ fn run_turn(
     // endpoint as the model. The opening count is the session's — the length
     // of its turn-1 opening, or the opening the resumed log carries — not
     // the one message a later turn adds.
+    //
+    // Piece: the stop cuts the automatic summary too — the summarizer of
+    // this turn is the session's: it carries the stdin flag and the session's
+    // interrupt flag, and the call goes through `call_live` with the session
+    // flag, so `session/interrupt` cuts an automatic summary mid-flight like
+    // it cuts the on-demand compact (`apply_compact`, which carries the
+    // session flag too).
     let mut compactor = Compactor::new(runtime.opening_count, config.compact_at);
-    let mut summarizer = LiveSummarizer::new(config.base_url.clone(), Arc::clone(interrupted));
+    let mut summarizer = LiveSummarizer::automatic(
+        config.base_url.clone(),
+        Arc::clone(interrupted),
+        Arc::clone(&session_flag),
+    );
     let mut stop = StopState {
         interrupted: Arc::clone(&session_flag),
         deltas: Rc::clone(&channel),

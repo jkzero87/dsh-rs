@@ -7173,6 +7173,190 @@ fn an_interrupt_during_the_summary_cancels_the_compact() {
     drop(summary);
 }
 
+/// A stop during the AUTOMATIC summary: the turn's own compaction asks for
+/// the summary while it streams; `session/interrupt` cuts the call, the
+/// compaction closes with its error, the turn ends as aborted well under two
+/// seconds, and no later request reaches the server — the cut summary is not
+/// asked for again, and no model call follows the stop.
+#[test]
+fn a_stop_during_the_automatic_summary_ends_the_turn_aborted() {
+    let dir = workspace("serve-auto-summary-stop");
+    // The same sizes the automatic-compaction resume test uses: the results
+    // are big enough that the second prompt of the turn prices the basis
+    // above the trigger, and the prune plan does not land the request alone.
+    let big = format!("{}{}\n", "x".repeat(20_000), "tail");
+    fs::write(dir.join("big1.txt"), &big).expect("big1.txt");
+    fs::write(dir.join("big2.txt"), &big).expect("big2.txt");
+    let root = dir.join("sessions");
+
+    // The summary model holds the call open: no finish reason, so the
+    // summary streams until the interrupt lands.
+    let summary = ModelServer::spawn(vec![SseScript {
+        chunks: vec![text_chunk("partial summary")],
+        hold: true,
+    }]);
+
+    let base_url = summary.base_url.clone();
+    // Turn 1 reads the two big files with a small usage: no compaction.
+    // Turn 2's first call reads big1 with the usage that prices the basis
+    // above the trigger, so its second call's before-call check asks for
+    // the automatic summary — the call that holds here. The safety turn
+    // never runs: the stop must cut the summary before any further model
+    // call.
+    let small = json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15});
+    let priced = json!({"inputTokens": 3000, "outputTokens": 5, "totalTokens": 3005});
+    let script = VecDeque::from(vec![
+        read_big_turn("big1.txt", "call-read-1", small.clone()),
+        read_big_turn("big2.txt", "call-read-2", small.clone()),
+        usage_turn(vec![Block::Text("both read".to_string())], small.clone(), "stop"),
+        read_big_turn("big1.txt", "call-read-3", priced.clone()),
+        usage_turn(
+            vec![Block::Text("never reached".to_string())],
+            small.clone(),
+            "stop",
+        ),
+    ]);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let script = Arc::new(Mutex::new(script));
+    let factory_script = Arc::clone(&script);
+    let factory_requests = Arc::clone(&requests);
+    let mut server = spawn_with_factory(
+        base_url,
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&factory_script),
+                requests: Arc::clone(&factory_requests),
+            }) as Box<dyn Model>
+        }),
+        requests,
+        interrupted,
+        root.clone(),
+        2000,
+        vec![Duration::from_millis(5); 5],
+        None,
+    );
+
+    initialize(&mut server, &dir, false);
+    prompt(&server, 1, "s1", "first");
+    collect_until_idle(&server, "s1");
+
+    // Turn 2: the first call prices the basis; the second call's
+    // before-call check asks for the automatic summary. Wait for the
+    // summary's request to be read by the holding server — the call is
+    // streaming when the stop lands. (The connection count rises at
+    // accept, before the request is read, so the request log is the wait.)
+    prompt(&server, 2, "s1", "second");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while summary.request_log().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let held_request = summary.request_log();
+    assert_eq!(
+        held_request.len(),
+        1,
+        "one summary call reached the server: {}",
+        held_request.len()
+    );
+    assert!(
+        held_request[0].contains("CONTEXT CHECKPOINT COMPACTION"),
+        "the held request is the summary of the whole conversation"
+    );
+    assert!(
+        held_request[0].contains("call-read-1"),
+        "the summary carries turn 1's conversation: {}",
+        held_request[0].len()
+    );
+
+    // Stop the session while the summary streams.
+    let started = Instant::now();
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 11, "method": "session/interrupt",
+        "params": {"sessionId": "s1"},
+    }));
+
+    // The compaction closes with its error, then the turn ends as aborted.
+    let mut saw_compaction_end = false;
+    let mut saw_abort = false;
+    while !(saw_compaction_end && saw_abort) {
+        let frame = server.recv();
+        if frame["method"] != json!("session.event") {
+            continue;
+        }
+        let event = &frame["params"]["event"];
+        match event["type"].as_str() {
+            Some("compaction/end") => {
+                assert!(
+                    event["data"]["error"]
+                        .as_str()
+                        .is_some_and(|error| !error.is_empty()),
+                    "the compaction closes with its error: {frame}"
+                );
+                saw_compaction_end = true;
+            }
+            Some("turn/end") => {
+                assert_eq!(
+                    event["data"]["reason"]["kind"],
+                    json!("aborted"),
+                    "the interrupted turn ends aborted: {frame}"
+                );
+                saw_abort = true;
+            }
+            _ => {}
+        }
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the turn closed as aborted in {elapsed:?}, not under two seconds"
+    );
+
+    // No later request: the run made four model calls (three in turn 1, one
+    // in turn 2 before the summary), and the summary server saw one
+    // connection — the cut call was not asked for again.
+    let req = server.request_log();
+    assert_eq!(req.len(), 4, "no model call after the cut summary: {req:#?}");
+    assert_eq!(
+        summary.connection_count(),
+        1,
+        "the cut summary was not asked for again"
+    );
+
+    server.close_stdin();
+    server.join();
+
+    // The session log carries the two closers.
+    let events = session_log_events(&root);
+    let compaction_ends: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == json!("compaction/end"))
+        .collect();
+    assert_eq!(
+        compaction_ends.len(),
+        1,
+        "one compaction/end in the log: {events:#?}"
+    );
+    assert!(
+        compaction_ends[0]["data"]["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()),
+        "the logged compaction/end carries the error: {compaction_ends:#?}"
+    );
+    let turn_ends: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == json!("turn/end"))
+        .filter(|e| e["data"]["turn"] == json!(2))
+        .collect();
+    assert_eq!(turn_ends.len(), 1, "one turn/end for turn 2: {events:#?}");
+    assert_eq!(
+        turn_ends[0]["data"]["reason"]["kind"],
+        json!("aborted"),
+        "the logged turn/end is aborted: {turn_ends:#?}"
+    );
+
+    drop(summary);
+}
+
 /// Two sessions on one server: each `/compact` runs on its own conversation,
 /// neither touches the other's log, and both answer with their own outcome.
 #[test]

@@ -24,7 +24,10 @@
 //! prefix at all. The cap is 16K, so thinking cannot eat the whole budget.
 //! A summary is rejected when it is empty, calls a tool, hits the token
 //! limit, or is not smaller than the range it replaces; up to
-//! `compactionRetries` further attempts follow. If all fail the run
+//! `compactionRetries` further attempts follow. Two rejections end the
+//! attempts at once: a summary cut by the token limit — asking again only
+//! produces the same cut reply — and a summary a stop cut, which a retry
+//! would only cut again. If all fail the run
 //! continues without compacting, and stops with a clear error only when the
 //! next request cannot fit the window. A server rejection for length
 //! compacts once and retries once.
@@ -297,6 +300,14 @@ pub fn mask_text(text: &str, head: usize) -> String {
 /// through the same channel the main model calls use.
 pub trait Summarizer {
     fn summarize(&mut self, request: &str) -> Result<Turn, String>;
+
+    /// Whether the summarizer was stopped by an interrupt (the session's
+    /// flag or the closing of stdin): a failed summary that was a stop ends
+    /// the attempts at once — a retry would only be stopped again. The
+    /// default is `false`: a fake summarizer is never interrupted.
+    fn interrupted(&self) -> bool {
+        false
+    }
 }
 
 /// What one compaction attempt ended as.
@@ -1084,21 +1095,31 @@ impl Compactor {
         };
 
         let mut rejection = String::new();
+        // The attempts really made, for the failure line: a stop or a
+        // token-limit cut ends the attempts before the last one.
+        let mut attempts = 0u32;
         for _attempt in 0..=COMPACTION_RETRIES {
+            attempts += 1;
             let reply = match summarizer.summarize(&request) {
                 Ok(reply) => reply,
                 Err(error) => {
                     rejection = format!("the summarization call failed: {error}");
+                    // A stop cut the call: the retry would only be stopped
+                    // again, so the attempts end here.
+                    if summarizer.interrupted() {
+                        break;
+                    }
                     continue;
                 }
             };
             // dsh's rejections, in dsh's order of importance: a reply cut by
-            // the token limit is an incomplete checkpoint; a tool call is not
-            // checkpoint text; the text must be there; and the framed
-            // checkpoint must be smaller than what it replaces.
+            // the token limit is an incomplete checkpoint — asking again
+            // only produces the same cut reply, so the attempts end here; a
+            // tool call is not checkpoint text; the text must be there; and
+            // the framed checkpoint must be smaller than what it replaces.
             if reply.stop_reason == "length" {
                 rejection = "the summary hit the token limit".to_string();
-                continue;
+                break;
             }
             if reply
                 .content
@@ -1159,7 +1180,7 @@ impl Compactor {
             return CompactOutcome::Done;
         }
         log.compaction_end_error(turn, &compaction_id, &rejection);
-        eprintln!("compaction: failed after {} attempts: {rejection}", COMPACTION_RETRIES + 1);
+        eprintln!("compaction: failed after {attempts} attempts: {rejection}");
         CompactOutcome::Failed(rejection)
     }
 

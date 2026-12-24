@@ -110,6 +110,31 @@ fn summary_turn(text: &str) -> Turn {
     }
 }
 
+/// A summary reply cut by the token limit: an incomplete checkpoint — a
+/// rejection that ends the attempts at once, because asking again would only
+/// produce the same cut reply.
+fn length_turn(text: &str) -> Turn {
+    Turn {
+        content: vec![Block::Text(text.to_string())],
+        stop_reason: "length".to_string(),
+        usage: usage(0, 0),
+    }
+}
+
+/// A summary reply that called a tool: not checkpoint text — a rejection,
+/// and one that is retried like the other rejections.
+fn tool_call_summary_turn() -> Turn {
+    Turn {
+        content: vec![Block::ToolCall {
+            id: "call-summary-tool".to_string(),
+            name: "read".to_string(),
+            arguments: "{}".to_string(),
+        }],
+        stop_reason: "toolUse".to_string(),
+        usage: usage(0, 0),
+    }
+}
+
 fn usage(input: i64, output: i64) -> Value {
     json!({
         "inputTokens": input,
@@ -1169,6 +1194,108 @@ fn bad_summaries_are_retried_then_continue_and_only_an_unfittable_request_stops(
         assert_eq!(final_request.matches(SUMMARY_OPEN_TAG).count(), 1);
         tool_results_keep_their_calls(final_request);
     }
+}
+
+/// The piece: the stop cuts the automatic summary, and a summary cut by the
+/// token limit is not asked for again — the attempts end at once with the
+/// rejection, and the run continues (the request still fits the window). The
+/// second script entry would land if the loop asked again; it must stay
+/// untouched.
+#[test]
+fn a_summary_cut_by_the_token_limit_is_asked_once() {
+    let events = Events::new();
+    let mut conversation = opened_conversation();
+    let mut model = ScriptModel {
+        script: VecDeque::from([tool_step(1), tool_step(2), finish_step("done")]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let mut tools = EchoTools { calls: Vec::new(), filler: VecDeque::new() };
+    let mut log = CountingLog { events: Vec::new() };
+    let mut compactor = Compactor::new(3, 12_000);
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::from([
+            length_turn("A summary cut mid-sentence"),
+            summary_turn("Read the files; two steps are done."),
+        ]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let outcome = run_logged_compacting(
+        &mut conversation,
+        &mut model,
+        &mut tools,
+        10,
+        1,
+        &opening_messages(),
+        &mut log,
+        None,
+        &mut compactor,
+        &mut summarizer,
+    )
+    .expect("the loop runs");
+    assert_eq!(outcome.stop, Stop::Finished);
+    assert_eq!(
+        summarizer.requests.len(),
+        1,
+        "the length reply ends the attempts: no second ask"
+    );
+    assert_eq!(log.count("compaction/start"), 1);
+    assert_eq!(log.count("compaction/summary"), 0);
+    assert_eq!(log.count("compaction/end-error"), 1);
+    // The transaction failed: no checkpoint in the final request, and the
+    // run continued with the conversation as it was.
+    let final_request = model.requests.last().expect("a final request");
+    assert!(!final_request.contains(SUMMARY_OPEN_TAG));
+}
+
+/// The other rejections keep their retries: a summary that called a tool is
+/// asked for again, and the second summary lands.
+#[test]
+fn a_summary_that_called_a_tool_is_still_retried() {
+    let events = Events::new();
+    let mut conversation = opened_conversation();
+    let mut model = ScriptModel {
+        script: VecDeque::from([tool_step(1), tool_step(2), finish_step("done")]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let mut tools = EchoTools { calls: Vec::new(), filler: VecDeque::new() };
+    let mut log = CountingLog { events: Vec::new() };
+    let mut compactor = Compactor::new(3, 12_000);
+    let mut summarizer = ScriptSummarizer {
+        script: VecDeque::from([
+            tool_call_summary_turn(),
+            summary_turn("Read the files; two steps are done."),
+        ]),
+        events: events.clone(),
+        requests: Vec::new(),
+    };
+    let outcome = run_logged_compacting(
+        &mut conversation,
+        &mut model,
+        &mut tools,
+        10,
+        1,
+        &opening_messages(),
+        &mut log,
+        None,
+        &mut compactor,
+        &mut summarizer,
+    )
+    .expect("the loop runs");
+    assert_eq!(outcome.stop, Stop::Finished);
+    assert_eq!(
+        summarizer.requests.len(),
+        2,
+        "the tool-call summary is retried once, then the good one lands"
+    );
+    assert_eq!(log.count("compaction/start"), 1);
+    assert_eq!(log.count("compaction/summary"), 1);
+    assert_eq!(log.count("compaction/end-error"), 0);
+    let final_request = model.requests.last().expect("a final request");
+    assert_eq!(final_request.matches(SUMMARY_OPEN_TAG).count(), 1);
+    tool_results_keep_their_calls(final_request);
 }
 
 // ---------------------------------------------------------------------------
