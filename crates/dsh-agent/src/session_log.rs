@@ -64,6 +64,7 @@ use serde_json::{Value, json};
 use crate::agent_loop::{ApprovalRecord, DecidedBy, RetryRecord, SessionLog, TurnEnd};
 use crate::conversation::{split_tokens, ContextParts};
 use crate::ToolCall;
+use crate::compaction::Batch;
 use crate::notebook::{FINDINGS_EVENT, Notebook};
 use dsh_llm::{Block, Turn};
 
@@ -906,6 +907,54 @@ impl SessionLog for SessionWriter {
             keys: keys.clone(),
         };
         self.event("compaction/prune", EventData::CompactionPrune(data), keys);
+    }
+
+    fn compaction_rewrite(
+        &mut self,
+        message_index: u64,
+        shadowed_token_count: u64,
+        mode: &str,
+        content: &str,
+        lines: &[(usize, usize)],
+    ) {
+        let mut extra = Extra::new();
+        extra.insert("mode".to_string(), json!(mode));
+        extra.insert("content".to_string(), json!(content));
+        extra.insert("kept".to_string(), json!(lines));
+        let keys: Vec<String> = [
+            "shadowedRange",
+            "shadowedSeqs",
+            "shadowedTokenCount",
+            "mode",
+            "content",
+            "kept",
+        ]
+        .map(String::from)
+        .to_vec();
+        let data = CompactionPruneData {
+            shadowed_range: json!({"start": message_index, "end": message_index}),
+            shadowed_seqs: json!([message_index]),
+            shadowed_token_count,
+            extra,
+            keys: keys.clone(),
+        };
+        self.event("compaction/prune", EventData::CompactionPrune(data), keys);
+    }
+
+    fn compaction_batch(&mut self, batch: &Batch) {
+        let fields = [
+            ("targetShare", json!(batch.target_share)),
+            ("thoughts", json!(batch.thoughts)),
+            ("results", json!(batch.results)),
+            ("usedLetGo", json!(batch.used_let_go)),
+            ("pinnedLetGo", json!(batch.pinned_let_go)),
+            ("stepsSinceLast", json!(batch.steps_since_last)),
+            ("tokensBefore", json!(batch.tokens_before)),
+            ("tokensAfter", json!(batch.tokens_after)),
+        ];
+        let keys = fields.iter().map(|(key, _)| key.to_string()).collect();
+        let data = fields.into_iter().map(|(key, value)| (key.to_string(), value)).collect();
+        self.event("compaction/batch", EventData::Unknown(Value::Object(data)), keys);
     }
 
     fn llm_retry(&mut self, turn: u64, step: u64, record: &RetryRecord) {

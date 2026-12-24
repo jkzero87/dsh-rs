@@ -1,0 +1,421 @@
+//! Forget by use (2026-12-24): what a prune lets go and what stays, how far it
+//! goes, the cards, the thinking rule, and that a resume rebuilds every byte.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use dsh_agent::agent_loop::SessionLog;
+use dsh_agent::compaction::{Compactor, MASK_MARKER, Summarizer, THOUGHT_MARKER};
+use dsh_agent::conversation::Conversation;
+use dsh_agent::forget::PRUNE_MESSAGE_MAX_CHARS;
+use dsh_agent::notebook::{NOTEBOOK_HEAD, Notebook};
+use dsh_agent::read_output::render_read;
+use dsh_agent::session_log::{SessionWriter, WriterOptions};
+use dsh_agent::session_store::replay_log;
+use dsh_agent::{Message, RequestHead, ToolCall};
+use dsh_llm::{Block, Turn};
+use serde_json::{Value, json};
+
+fn head() -> RequestHead {
+    RequestHead {
+        model: "test-model".to_string(),
+        max_completion_tokens: 16384,
+        reasoning_effort: "low".to_string(),
+    }
+}
+
+/// These prunes are enough alone: a summary is a failure of the test.
+struct NoSummary;
+
+impl Summarizer for NoSummary {
+    fn summarize(&mut self, _request: &str) -> Result<Turn, String> {
+        panic!("no summary is due");
+    }
+}
+
+/// One session at one token per byte: the log and the conversation get the
+/// same messages, as the loop gives them.
+struct Session {
+    cwd: PathBuf,
+    live: Conversation,
+    log: SessionWriter,
+    notebook: Rc<RefCell<Notebook>>,
+    steps: u64,
+}
+
+impl Session {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let cwd = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "forget-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&cwd).expect("the test folder is created");
+        let cwd = cwd.canonicalize().expect("the test folder is there");
+        let mut log = SessionWriter::open(WriterOptions {
+            sessions_root: Some(&cwd.join("sessions")),
+            cwd: &cwd,
+            model: "test-model",
+            reasoning_effort: "low",
+            max_completion_tokens: 16384,
+            session_id: None,
+        });
+        let notebook = Rc::new(RefCell::new(Notebook::new(&cwd)));
+        log.set_notebook(Some(Rc::clone(&notebook)));
+        log.turn_start(1);
+        let mut live = Conversation::new(&head());
+        log.user_message(1, "the task", "user");
+        live.push(&Message::User("the task".to_string()));
+        Session { cwd, live, log, notebook, steps: 0 }
+    }
+
+    /// One reply that thinks and calls a tool, and the tool's result.
+    fn step(&mut self, thought: &str, name: &str, arguments: Value, result: &str) {
+        self.steps += 1;
+        let id = format!("call-{}", self.steps);
+        let call = ToolCall { id: id.clone(), name: name.to_string(), arguments: arguments.to_string() };
+        let mut content = vec![Block::Reasoning(thought.to_string())];
+        content.push(Block::ToolCall {
+            id: id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        });
+        let reply = Turn { content, stop_reason: "tool_calls".to_string(), usage: Value::Null };
+        self.log.step_start(1, self.steps);
+        self.log.assistant_message(1, self.steps, &reply);
+        self.log.tool_call(1, self.steps, &call);
+        self.log.tool_result(1, self.steps, &id, result, false);
+        self.live.push(&Message::Assistant {
+            content: None,
+            reasoning_content: thought.to_string(),
+            tool_calls: vec![call],
+        });
+        self.live.push(&Message::ToolResult { content: result.to_string(), tool_call_id: id });
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        std::fs::write(self.cwd.join(file), text).expect("the file is written");
+    }
+
+    fn read(&mut self, file: &str) {
+        let path = self.cwd.join(file);
+        let text = std::fs::read_to_string(&path).expect("the file is there");
+        let path = path.to_string_lossy();
+        let result = render_read(&path, file, &text, None, None).expect("the read is valid");
+        self.step("", "read", json!({"file_path": file}), &result);
+    }
+
+    /// Ten small steps that hold a fifth of the conversation: more than the
+    /// tail, and slow enough for the 75% target to hold.
+    fn quiet_steps(&mut self) {
+        let each = self.live.request().len() / 40;
+        for _ in 0..10 {
+            self.step("", "bash", json!({"command": "x".repeat(each)}), "ok");
+        }
+    }
+
+    /// Prunes with a trigger just under what the conversation holds, and
+    /// returns that trigger.
+    fn prune_with(&mut self, compactor: impl Fn(Compactor) -> Compactor) -> f64 {
+        let bytes = self.live.request().len();
+        let mut compactor = compactor(Compactor::new(1, bytes as u64 - 1));
+        let usage = json!({"inputTokens": bytes, "cacheReadTokens": 0, "outputTokens": 0});
+        compactor.on_response(bytes, self.live.messages_end(), &usage);
+        compactor
+            .before_call(&mut self.live, &mut NoSummary, &mut self.log, 1, None)
+            .expect("the prune is enough");
+        assert!(compactor.conversation_changed());
+        bytes as f64 - 1.0
+    }
+
+    fn prune(&mut self) -> f64 {
+        let notebook = Rc::clone(&self.notebook);
+        self.prune_with(|compactor| compactor.with_notebook(Some(Rc::clone(&notebook))))
+    }
+
+    fn messages(&mut self) -> Vec<Value> {
+        let request: Value = serde_json::from_str(self.live.request()).expect("JSON");
+        request["messages"].as_array().expect("messages")[1..].to_vec()
+    }
+
+    /// The results of the calls that read this file, oldest first.
+    fn reads(&mut self, file: &str) -> Vec<String> {
+        let path = format!("{}/{file}", self.cwd.display());
+        let texts = self.messages().into_iter().filter(|message| message["role"] == "tool");
+        let texts = texts.map(|message| message["content"].as_str().expect("text").to_string());
+        texts.filter(|text| text.lines().next().is_some_and(|line| line.contains(&path))).collect()
+    }
+
+    /// The events of one type, from the log on disk.
+    fn events(&self, ty: &str) -> Vec<Value> {
+        let log = std::fs::read_to_string(self.log.path().expect("the log is open")).expect("a log");
+        let events = log.lines().map(|line| serde_json::from_str::<Value>(line).expect("JSON"));
+        events.filter(|event| event["type"] == ty).map(|mut event| event["data"].take()).collect()
+    }
+}
+
+/// `count` functions of ten lines, `fn {prefix}_NN`.
+fn functions(prefix: &str, count: usize) -> String {
+    let body = "    let value = compute(1, 2, 3);\n".repeat(8);
+    (0..count).map(|n| format!("fn {prefix}_{n:02}() {{\n{body}}}\n")).collect()
+}
+
+fn is_card(text: &str) -> bool {
+    text.starts_with("[card of an earlier read: ")
+}
+
+#[test]
+fn copies_go_first_then_other_files_and_it_stops_at_the_target() {
+    let mut session = Session::new("order");
+    for file in ["work", "copy", "one", "two", "three", "four"] {
+        session.write(&format!("{file}.rs"), &functions(file, 20));
+    }
+    for file in ["work.rs", "one.rs", "copy.rs", "two.rs", "three.rs", "copy.rs", "four.rs"] {
+        session.read(file);
+    }
+    let edit = json!({"file_path": "work.rs", "old_string": "fn work_03() {", "new_string": "fn work_03() {"});
+    session.step("", "edit", edit, "updated");
+    session.quiet_steps();
+    let trigger = session.prune();
+
+    // The older copy, then the oldest of the files that are not worked on.
+    let cards = |session: &mut Session, file: &str| -> Vec<bool> {
+        session.reads(file).iter().map(|text| is_card(text)).collect()
+    };
+    assert_eq!(cards(&mut session, "copy.rs"), [true, false]);
+    assert_eq!(cards(&mut session, "one.rs"), [true]);
+    assert_eq!(cards(&mut session, "work.rs"), [false], "edited: it goes last");
+    assert_eq!(cards(&mut session, "four.rs"), [false], "the target was reached before");
+    // Under the target, by less than one of these files.
+    let after = session.live.request().len() as f64;
+    let file = functions("one", 20).len() as f64;
+    assert!(after <= 0.75 * trigger && after > 0.75 * trigger - 1.3 * file, "{after} of {trigger}");
+}
+
+#[test]
+fn a_function_the_model_named_stays_whole_and_the_rest_become_signatures() {
+    let mut session = Session::new("used");
+    session.write("a.rs", &functions("alpha", 99));
+    session.read("a.rs");
+    session.step("alpha_07 is the one to change", "bash", json!({"command": "true"}), "ok");
+    session.quiet_steps();
+    session.prune();
+    let card = session.reads("a.rs").remove(0);
+    assert!(is_card(&card), "{card}");
+    assert!(card.lines().next().unwrap().contains("lines 1-990. Whole: lines 71-80."), "{card}");
+    // Its ten lines, one line for each of the others, and the heading.
+    assert_eq!(card.lines().count(), 10 + 98 + 1);
+    assert!(card.contains("71: fn alpha_07() {\n72:     let value"));
+    assert!(card.contains("\n61: fn alpha_06() {\n71: "));
+}
+
+#[test]
+fn what_is_read_again_after_it_was_forgotten_stays_until_it_is_edited() {
+    let mut session = Session::new("again");
+    session.write("a.rs", &functions("alpha", 99));
+    session.write("b.rs", &functions("beta", 99));
+    session.read("a.rs");
+    session.quiet_steps();
+    session.prune();
+    assert!(is_card(&session.reads("a.rs")[0]));
+    // Read again, it outlasts a file read after it.
+    session.read("a.rs");
+    session.read("b.rs");
+    session.quiet_steps();
+    session.prune();
+    assert!(is_card(&session.reads("b.rs")[0]));
+    assert!(!is_card(&session.reads("a.rs")[1]), "pinned");
+    // Written over, the pin is gone and nothing else holds it.
+    session.step("", "write", json!({"file_path": "a.rs", "content": "new"}), "written");
+    session.quiet_steps();
+    session.prune();
+    assert!(is_card(&session.reads("a.rs")[1]));
+}
+
+#[test]
+fn when_all_is_in_use_the_least_recent_goes_and_a_fast_session_goes_deeper() {
+    let mut session = Session::new("guard");
+    session.write("a.rs", &functions("alpha", 40));
+    session.read("a.rs");
+    let named: Vec<String> = (0..40).map(|n| format!("alpha_{n:02}")).collect();
+    // The last named are the first functions of the file.
+    for name in named.iter().rev() {
+        session.step(name, "bash", json!({"command": "true"}), "ok");
+    }
+    session.quiet_steps();
+    let trigger = session.prune();
+    let card = session.reads("a.rs").remove(0);
+    assert!(card.contains("Whole: lines 1-"), "{card}");
+    let batch = session.events("compaction/batch").remove(0);
+    assert!(batch["usedLetGo"].as_u64().unwrap() > 0 && batch["pinnedLetGo"] == 0, "{batch}");
+    assert_eq!(batch["targetShare"], 0.75);
+    assert!(session.live.request().len() as f64 <= 0.75 * trigger);
+
+    // Reads in the last ten steps: at 75% the next prune would come soon.
+    for n in 0..12 {
+        let file = format!("f{n}.rs");
+        session.write(&file, &functions("gamma", 12));
+        session.read(&file);
+    }
+    let trigger = session.prune();
+    let batch = session.events("compaction/batch").remove(1);
+    assert_eq!(batch["targetShare"], 0.65, "{batch}");
+    assert_eq!(batch["stepsSinceLast"], 12);
+    assert!(session.live.request().len() as f64 <= 0.65 * trigger);
+}
+
+#[test]
+fn a_card_shows_whole_signatures_structs_enums_and_constants() {
+    let mut session = Session::new("card");
+    let filler = "    // what the body does\n".repeat(60);
+    let source = format!(
+        "use std::fmt;\n\npub const LIMIT: usize = 8_000;\n\n/// Doc.\n#[derive(Debug)]\npub struct Point {{\n    pub x: i64,\n    pub y: i64,\n}}\n\nenum Kind {{\n    One,\n    Two(u8),\n}}\n\nimpl Point {{\n    pub fn moved(\n        &self,\n        by: i64,\n    ) -> Self {{\n{filler}    }}\n}}\n"
+    );
+    session.write("a.rs", &source);
+    session.read("a.rs");
+    session.quiet_steps();
+    session.prune();
+    let card = session.reads("a.rs").remove(0);
+    let (head, body) = card.split_once('\n').expect("a heading and a body");
+    assert!(head.ends_with("Signatures only. For the exact text, read the range again]"), "{head}");
+    assert_eq!(
+        body,
+        "3: pub const LIMIT: usize = 8_000;\n7: pub struct Point {\n8:     pub x: i64,\n9:     pub y: i64,\n10: }\n12: enum Kind {\n13:     One,\n14:     Two(u8),\n15: }\n17: impl Point {\n18:     pub fn moved(\n19:         &self,\n20:         by: i64,\n21:     ) -> Self {"
+    );
+}
+
+/// A session with a card, a masked output and shortened thoughts.
+fn mixed(name: &str) -> (Session, String) {
+    let mut session = Session::new(name);
+    let long = format!("{} The tests fail in parse. So I read it.", "I think about this. ".repeat(150));
+    session.step("a short thought", "bash", json!({"command": "ls"}), "a.rs");
+    session.step(&long, "bash", json!({"command": "echo \"é\\n\" | cat"}), &"out ".repeat(1_000));
+    session.write("a.rs", &functions("alpha", 30));
+    session.read("a.rs");
+    session.quiet_steps();
+    (session, long)
+}
+
+#[test]
+fn a_long_old_thought_is_shortened_and_nothing_else_of_its_message() {
+    let (mut session, long) = mixed("thinking");
+    // One more long thought, inside the last ten steps.
+    session.step(&long, "bash", json!({"command": "true"}), "ok");
+    let before = session.messages();
+    session.prune();
+    let after = session.messages();
+    assert_eq!(after[1], before[1], "a short thought stays");
+    let thought = after[3]["reasoning_content"].as_str().expect("text");
+    let end = thought.strip_prefix(THOUGHT_MARKER).expect("the marker opens it");
+    assert!(long.ends_with(end) && end.starts_with("I think about this. "), "{end}");
+    assert!(end.chars().count() <= 400);
+    assert_eq!(after[3]["tool_calls"], before[3]["tool_calls"]);
+    assert_eq!(after[3]["content"], before[3]["content"]);
+    assert_eq!(after[after.len() - 2], before[before.len() - 2], "a recent thought stays");
+    // The log keeps the original.
+    assert_eq!(session.events("assistant/message")[1]["message"]["content"][0]["text"], long);
+}
+
+#[test]
+fn keep_thinking_turns_off_only_the_thinking_rule() {
+    let (mut session, long) = mixed("keep-thinking");
+    let notebook = Rc::clone(&session.notebook);
+    session.prune_with(|compactor| {
+        compactor.with_notebook(Some(Rc::clone(&notebook))).with_keep_thinking(true)
+    });
+    assert_eq!(session.messages()[3]["reasoning_content"], long);
+    assert!(is_card(&session.reads("a.rs")[0]));
+}
+
+#[test]
+fn a_resume_rebuilds_every_byte_and_the_same_choice() {
+    let (mut session, _) = mixed("resume");
+    session.prune();
+    let modes: Vec<Value> =
+        session.events("compaction/prune").iter().map(|event| event["mode"].clone()).collect();
+    for mode in ["thinking", "mask", "card"] {
+        assert!(modes.contains(&json!(mode)), "{mode} in {modes:?}");
+    }
+    let rebuild = |session: &Session| {
+        let replay = replay_log(session.log.path().expect("the log is open")).expect("it replays");
+        let mut resumed = Conversation::new(&head());
+        for message in &replay.messages {
+            resumed.push(message);
+        }
+        (resumed, replay.notebook)
+    };
+    let (mut resumed, notebook) = rebuild(&session);
+    assert_eq!(resumed.request(), session.live.request());
+    assert_eq!(notebook.delivery(), session.notebook.borrow().delivery());
+
+    // The next prune of the resumed session is the one of the live session.
+    session.read("a.rs");
+    session.write("b.rs", &functions("beta", 30));
+    session.read("b.rs");
+    session.quiet_steps();
+    let (resumed, notebook) = rebuild(&session);
+    let live = std::mem::replace(&mut session.live, resumed);
+    let live_notebook = std::mem::replace(&mut session.notebook, Rc::new(RefCell::new(notebook)));
+    session.log.set_notebook(None);
+    session.prune();
+    let resumed_request = session.live.request().to_string();
+    session.live = live;
+    session.notebook = live_notebook;
+    session.prune();
+    assert_eq!(resumed_request, session.live.request());
+}
+
+#[test]
+fn after_a_prune_the_model_is_told_what_stands_and_what_does_not() {
+    let (mut session, _) = mixed("message");
+    session.write("b.rs", &functions("beta", 3));
+    session.read("b.rs");
+    session.prune();
+    let text = session.notebook.borrow().delivery().expect("a prune makes it due");
+    let text = text.strip_prefix(NOTEBOOK_HEAD).expect("the head opens it").trim_start();
+    assert_eq!(
+        text,
+        "Older results above were shortened to free context. Nothing was summarized.\n\n\
+         Still whole above, no need to read again:\n- b.rs lines 1-30\n\n\
+         Now a card with signatures, or cut; read the range if you need its text:\n- a.rs lines 1-300\n\n\
+         1 other old outputs are cut.\nYour older long thoughts were shortened to their last lines."
+    );
+    // Many files: it stays small and counts what it leaves out.
+    for n in 0..80 {
+        let file = format!("{}{n}.rs", "long_file_name_".repeat(3));
+        session.write(&file, &functions("many", 10));
+        session.read(&file);
+    }
+    session.prune();
+    let text = session.notebook.borrow().delivery().expect("due again");
+    assert!(text.chars().count() <= PRUNE_MESSAGE_MAX_CHARS, "{}", text.chars().count());
+    assert_eq!(text.matches(" more files)").count(), 2, "{text}");
+}
+
+#[test]
+fn without_the_notebook_the_prune_is_the_old_one() {
+    let (mut session, long) = mixed("off");
+    let before = session.messages();
+    session.prune_with(|compactor| compactor);
+    let after = session.messages();
+    assert_eq!(after[3]["reasoning_content"], long);
+    assert!(session.reads("a.rs").is_empty() || !is_card(&session.reads("a.rs")[0]));
+    // Every old result over the limit is cut to its head, and logged as before.
+    for (before, after) in before.iter().zip(&after) {
+        let old = before["content"].as_str().unwrap_or_default();
+        let new = after["content"].as_str().unwrap_or_default();
+        if before["role"] == "tool" && old.len() > 600 {
+            assert!(new.contains(MASK_MARKER) || new.contains("tool result middle pruned"), "{new}");
+        } else {
+            assert_eq!(before, after);
+        }
+    }
+    for event in session.events("compaction/prune") {
+        let keys: Vec<&String> = event.as_object().expect("an object").keys().collect();
+        assert!(!keys.iter().any(|key| *key == "content" || *key == "kept"), "{keys:?}");
+    }
+    assert!(session.events("compaction/batch").is_empty());
+}

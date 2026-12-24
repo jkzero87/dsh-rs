@@ -172,7 +172,7 @@ fn replay(log: &Path, symbols: bool, full_findings: bool, totals: &mut Totals) {
                 totals.summaries += 1;
             }
             // The live loop delivers right before the model call this answers.
-            EventData::AssistantMessage(_) if notebook.due() => {
+            EventData::AssistantMessage(_) if notebook.summary_due() => {
                 if let Some(message) = notebook.render(symbols) {
                     totals.sizes.push(message.text.chars().count());
                     totals.files.push(message.files.len());

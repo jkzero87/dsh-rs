@@ -680,6 +680,7 @@ fn spawn_with_factory(
         interrupted: Arc::clone(&interrupted),
         keep_user_messages: true,
         notebook: true,
+        keep_thinking: false,
         retry_delays,
         // Piece B3: the library the test sets; `None` keeps the requests
         // byte-identical to before the piece.

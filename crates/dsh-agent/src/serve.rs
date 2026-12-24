@@ -364,6 +364,9 @@ pub struct ServeConfig {
     /// its own map of the session as one user message. `--no-notebook` turns
     /// it off; every request is then what it was before.
     pub notebook: bool,
+    /// Forget by use without its thinking rule (`--keep-thinking`): a prune
+    /// never shortens an old thought.
+    pub keep_thinking: bool,
     /// Piece 9d: the retry waits for failed model calls, carried to every
     /// turn's model through [`DeltaAttachment::retry_delays`]. The tests
     /// build short schedules so a retry does not stretch the test; the live
@@ -3789,7 +3792,8 @@ fn apply_compact(
     let opening_len = runtime.opening_count;
     let turn = runtime.turn;
     let mut compactor = Compactor::new(opening_len, config.compact_at)
-        .with_notebook(runtime.notebook.clone());
+        .with_notebook(runtime.notebook.clone())
+        .with_keep_thinking(config.keep_thinking);
     // STEP 3: the basis the session's last turn left, when it left one —
     // the on-demand figures then follow the last priced response instead of
     // the byte fallback. Only compact_now ever sees it: the automatic
@@ -3985,7 +3989,8 @@ fn run_turn(
     // it cuts the on-demand compact (`apply_compact`, which carries the
     // session flag too).
     let mut compactor = Compactor::new(runtime.opening_count, config.compact_at)
-        .with_notebook(runtime.notebook.clone());
+        .with_notebook(runtime.notebook.clone())
+        .with_keep_thinking(config.keep_thinking);
     let mut summarizer = LiveSummarizer::automatic(
         config.base_url.clone(),
         Arc::clone(interrupted),

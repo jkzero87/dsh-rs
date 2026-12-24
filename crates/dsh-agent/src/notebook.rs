@@ -30,6 +30,7 @@ use std::path::{Component, Path, PathBuf};
 use dsh_protocol::EventData;
 use serde_json::{Value, json};
 
+use crate::forget::Ledger;
 use crate::session_store::block_text;
 
 /// The `source.kind` of the delivered message.
@@ -39,9 +40,6 @@ pub const NOTEBOOK_KIND: &str = "notebook";
 pub const NOTEBOOK_HEAD: &str = "These are your own notes from this session, kept by the harness across context compactions: use them to open the exact range you need instead of reading whole files again.";
 /// The size limit of one delivered message, in characters.
 pub const NOTEBOOK_MAX_CHARS: usize = 8_000;
-/// After a prune without a summary, no delivery when one happened this many
-/// steps ago or less.
-pub const PRUNE_QUIET_STEPS: u64 = 20;
 /// Files over this size are left out of the map.
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// The characters of symbols one file may take, so one large file does not
@@ -133,7 +131,10 @@ pub struct Notebook {
     step: u64,
     uses: u64,
     pending: Option<Pending>,
-    last_delivery: Option<u64>,
+    /// The step of the last prune batch.
+    last_prune: Option<u64>,
+    /// What stands whole in the conversation, and what the model used of it.
+    ledger: Ledger,
 }
 
 impl Notebook {
@@ -148,13 +149,15 @@ impl Notebook {
             step: 0,
             uses: 0,
             pending: None,
-            last_delivery: None,
+            last_prune: None,
+            ledger: Ledger::default(),
         }
     }
 
     /// Folds one session event. Live and resumed sessions both come through
     /// here, with the same events in the same order.
     pub fn fold(&mut self, ty: &str, data: &EventData) {
+        self.ledger.fold(data);
         match data {
             EventData::Unknown(data) if ty == FINDINGS_EVENT => self.add_findings(data),
             EventData::StepStart(_) => self.step += 1,
@@ -191,8 +194,9 @@ impl Notebook {
                 self.delivered();
             }
             EventData::CompactionSummary(_) => self.pending = Some(Pending::Summary),
-            EventData::CompactionPrune(_) if self.pending.is_none() => {
-                self.pending = Some(Pending::Prune);
+            EventData::CompactionPrune(_) => {
+                self.last_prune = Some(self.step);
+                self.pending.get_or_insert(Pending::Prune);
             }
             _ => {}
         }
@@ -287,29 +291,41 @@ impl Notebook {
     /// Notes that the message went out.
     pub fn delivered(&mut self) {
         self.pending = None;
-        self.last_delivery = Some(self.step);
     }
 
     /// Whether a compaction rewrote the conversation and the model has not
-    /// been told since. A prune alone stays quiet for a while after a
-    /// delivery.
+    /// been told since.
     pub fn due(&self) -> bool {
-        match self.pending {
-            None => false,
-            Some(Pending::Summary) => true,
-            Some(Pending::Prune) => self
-                .last_delivery
-                .is_none_or(|step| self.step - step > PRUNE_QUIET_STEPS),
-        }
+        self.pending.is_some()
+    }
+
+    /// Whether what is due follows a summary: only then the whole map goes.
+    pub fn summary_due(&self) -> bool {
+        self.pending == Some(Pending::Summary)
     }
 
     /// The message to deliver now, or `None` when none is due or there is
-    /// nothing to say.
+    /// nothing to say. After a prune alone it is the short one: what still
+    /// stands and what does not. An older one is out of date by then, so every
+    /// batch is told.
     pub fn delivery(&self) -> Option<String> {
-        if !self.due() {
-            return None;
+        match self.pending? {
+            Pending::Summary => self.render(true).map(|rendered| rendered.text),
+            Pending::Prune => {
+                let text = self.ledger.message(|path| self.shown(path))?;
+                Some(format!("{NOTEBOOK_HEAD}\n\n{text}"))
+            }
         }
-        self.render(true).map(|rendered| rendered.text)
+    }
+
+    /// The ledger the compactor chooses by.
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// The steps since the last prune batch.
+    pub fn steps_since_prune(&self) -> Option<u64> {
+        self.last_prune.map(|step| self.step - step)
     }
 
     /// One successful call: which file, which lines.
@@ -334,6 +350,8 @@ impl Notebook {
             "edit" => {
                 if let Some(path) = file_path {
                     let path = self.resolve(&self.cwd, path);
+                    let old = args.get("old_string").and_then(Value::as_str);
+                    self.ledger.edited(&path, Some(old.unwrap_or_default()));
                     let notes = self.use_file(path, None);
                     notes.edited = true;
                     if let Some(new) = args.get("new_string").and_then(Value::as_str) {
@@ -345,6 +363,7 @@ impl Notebook {
                 let content = args.get("content").and_then(Value::as_str);
                 if let (Some(path), Some(content)) = (file_path, content) {
                     let path = self.resolve(&self.cwd, path);
+                    self.ledger.edited(&path, None);
                     let notes = self.use_file(path, None);
                     notes.edited = true;
                     // The model wrote every line of it: older ranges are gone.
@@ -750,14 +769,14 @@ pub fn symbols(path: &Path, content: &str) -> Vec<Symbol> {
 }
 
 /// The identifier `text` starts with, empty when it starts with none.
-fn identifier(text: &str) -> &str {
+pub(crate) fn identifier(text: &str) -> &str {
     let end = text
         .find(|c: char| !c.is_alphanumeric() && c != '_')
         .unwrap_or(text.len());
     &text[..end]
 }
 
-fn indent_of(line: &str) -> usize {
+pub(crate) fn indent_of(line: &str) -> usize {
     line.len() - line.trim_start_matches(' ').len()
 }
 
@@ -773,19 +792,12 @@ fn rust_symbols(content: &str) -> Vec<Symbol> {
         if !is_function {
             continue;
         }
-        // The function ends at the first closing brace in its own column.
         let indent = indent_of(line);
-        let body = &lines[index + 1..];
-        let Some(length) = body
-            .iter()
-            .position(|line| indent_of(line) == indent && line.trim_start().starts_with('}'))
-        else {
-            continue;
-        };
-        if length + 2 <= LONG_FUNCTION_LINES {
+        let (head, end) = function_lines(&lines, index);
+        if end - index < LONG_FUNCTION_LINES {
             continue;
         }
-        for (offset, line) in body[..length].iter().enumerate() {
+        for (offset, line) in lines[head + 1..end].iter().enumerate() {
             if indent_of(line) != indent + 4 {
                 continue;
             }
@@ -797,18 +809,36 @@ fn rust_symbols(content: &str) -> Vec<Symbol> {
             let after = rest[name.len()..].trim_start();
             if !name.is_empty() && (after.starts_with('=') || after.starts_with(':')) {
                 out.push(Symbol {
-                    line: index + 2 + offset,
+                    line: head + 2 + offset,
                     label: format!("let {name}"),
                 });
             }
         }
     }
     out.sort_by_key(|symbol| symbol.line);
+    // A function inside a long one: its lines were listed by both.
+    out.dedup_by_key(|symbol| symbol.line);
     out
 }
 
+/// The last line of the signature that starts at `first`, and the last line of
+/// its body: the first closing brace in its own column, or the end of the
+/// lines. Without a body (`fn x();`), or with one on the signature's own last
+/// line, the two are the same.
+pub(crate) fn function_lines(lines: &[&str], first: usize) -> (usize, usize) {
+    let end = lines.len() - 1;
+    let ends = |line: &&str| line.contains('{') || line.trim_end().ends_with(';');
+    let head = lines[first..].iter().position(ends).map_or(end, |offset| first + offset);
+    if !lines[head].trim_end().ends_with('{') {
+        return (head, head);
+    }
+    let indent = indent_of(lines[first]);
+    let closes = |line: &&str| indent_of(line) == indent && line.trim_start().starts_with('}');
+    (head, lines[head + 1..].iter().position(closes).map_or(end, |offset| head + 1 + offset))
+}
+
 /// The label of one line of Rust, when it opens a definition.
-fn rust_label(line: &str) -> Option<String> {
+pub(crate) fn rust_label(line: &str) -> Option<String> {
     let mut rest = line;
     if let Some(after) = rest.strip_prefix("pub") {
         rest = match after.strip_prefix('(') {

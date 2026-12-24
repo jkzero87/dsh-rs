@@ -57,6 +57,8 @@ import statistics
 TRIGGER = 107_520
 TAIL = 0.17
 WINDOW = 20
+KEEP_THOUGHT = 400  # characters a shortened thought keeps
+THOUGHT_MARK = 100
 HEAD_BYTES = 14_000  # developer message and tools
 SUMMARY_BYTES = 11_000 + 7_000  # median logged summary, plus the notebook
 CARD_HEAD = 160
@@ -160,12 +162,13 @@ SPLIT = {".rs": rust_units, ".py": python_units, ".md": markdown_units}
 class Item:
     """One message of the conversation."""
 
-    __slots__ = ("at", "step", "kind", "bytes", "path", "lines", "units", "same", "cut", "numbers", "chars", "thinking")
+    __slots__ = ("at", "step", "kind", "bytes", "path", "lines", "units", "same", "cut", "numbers", "chars", "thinking", "short")
 
     def __init__(self, at, step, kind, nbytes):
         self.at, self.step, self.kind, self.bytes = at, step, kind, nbytes
         self.path = self.lines = self.units = self.same = None
         self.cut, self.numbers, self.chars, self.thinking = nbytes, frozenset(), 0, 0
+        self.short = None  # the thinking once shortened, None when it stays
 
     def content(self, text, same):
         self.same, self.chars = same, len(text)
@@ -229,6 +232,7 @@ class Policy:
         self.gone = set()  # (path, line number) forgotten here
         self.batches, self.freed, self.summaries, self.steps, self.guard = 0, [], 0, [], 0
         self.fills = []
+        self.deeper, self.deep = False, 0
         self.bare = set()  # assistant messages without their thinking
         self.by_summary = set()  # of `gone`, the lines a summary took
 
@@ -292,8 +296,19 @@ class Policy:
         before = self.total
         old, cut = self.old(ratio)
         results = [i for i in old if i.kind == "tool" and i.chars > 600]
+        self.deeper = self.world.guard and self.growth() * ratio > TRIGGER - self.target
+        self.deep += self.deeper
         state = dict(self.now), dict(self.kept), set(self.gone), set(self.by_summary), set(self.bare)
         self.fill(old, cut, ratio)
+        if self.world.short_thought:
+            for item in old:
+                if item.short is None or item.at in self.bare or item.step > step - 10:
+                    continue
+                if self.done(ratio):
+                    break
+                self.bare.add(item.at)
+                self.total -= item.thinking - item.short
+                self.now[item.at] -= item.thinking - item.short
         if self.world.drop_thinking:
             for item in old:
                 if item.thinking and item.at not in self.bare and not self.done(ratio):
@@ -319,7 +334,7 @@ class Policy:
         for item in old:
             now = self.now[item.at]
             if item.kind == "assistant":
-                thinking = 0 if item.at in self.bare else item.thinking
+                thinking = (item.short or 0) if item.at in self.bare else item.thinking
                 parts["thinking"] += thinking
                 parts["actions"] += now - thinking
             else:
@@ -345,7 +360,17 @@ class Policy:
         self.summaries += 1
 
     def done(self, ratio):
-        return self.total * ratio <= self.target
+        return self.total * ratio <= (0.65 * TRIGGER if self.deeper else self.target)
+
+    def growth(self):
+        """The bytes of the last 10 steps: what the next 10 are expected to add."""
+        steps, total = 0, 0
+        for item in reversed(self.live[self.world.opening :]):
+            total += self.now[item.at]
+            steps += item.kind == "assistant"
+            if steps == 10:
+                break
+        return total
 
     def mask(self, item):
         if item.at not in self.kept:
@@ -391,6 +416,9 @@ class Policy:
     def card(self, item, kept):
         cost = CARD_HEAD + sum(u.bytes if k in kept else u.sig for k, u in enumerate(item.units))
         self.set(item, cost, frozenset(kept))
+
+    def pinned_in(self, item, first, last):
+        return any(self.pinned.get((item.path, item.lines[k][0]), item.at + 1) <= item.at for k in range(first, last + 1))
 
     def last_use(self, item, unit):
         """The last use of a function after the read, or None."""
@@ -441,7 +469,10 @@ class Policy:
                 if self.done(ratio):
                     return
                 if not item.units:
-                    self.mask(item)
+                    if item.path and item.lines and item.at not in self.kept and self.pinned_in(item, 0, len(item.lines) - 1):
+                        used.append((True, item.at, item.at, None, item))
+                    else:
+                        self.mask(item)
                     continue
                 kept = self.kept.get(item.at)
                 kept = set(range(len(item.units))) if kept is None else set(kept)
@@ -450,12 +481,16 @@ class Policy:
                     last = self.last_use(item, item.units[k])
                     if last is not None:
                         keep.add(k)
-                        used.append((last, item.at, k, item))
+                        unit = item.units[k]
+                        used.append((self.pinned_in(item, unit.first, unit.last), last, item.at, k, item))
                 if keep != kept:
                     self.card(item, keep)
-            for _, _, k, item in sorted(used, key=lambda u: u[:3]):
+            for _, _, _, k, item in sorted(used, key=lambda u: u[:3]):
                 if self.done(ratio):
                     return
+                if k is None:
+                    self.mask(item)
+                    continue
                 kept = self.kept.get(item.at)
                 kept = set(range(len(item.units))) if kept is None else set(kept)
                 self.card(item, kept - {k})
@@ -467,6 +502,7 @@ class Policy:
 class World:
     def __init__(self):
         self.opening, self.now, self.clock, self.drop_thinking = 0, 0, 0, False
+        self.short_thought, self.guard = 0, False
         self.mentions = collections.defaultdict(list)
         self.edited, self.asked = set(), ""
         self.reads = collections.defaultdict(list)  # (path, number) -> steps
@@ -491,12 +527,12 @@ def load(log):
     return events
 
 
-def scan(log, drop_thinking=False):
+def scan(log, drop_thinking=False, short_thought=0, guard=False):
     events = load(log)
     if not any(e.get("type") == "compaction/prune" for e in events):
         return None
     world, cwd, calls, step = World(), "/", {}, 0
-    world.drop_thinking = drop_thinking
+    world.drop_thinking, world.short_thought, world.guard = drop_thinking, short_thought, guard
     # First pass: when every line is read, for `best`.
     for event in events:
         if event.get("type") == "step/start":
@@ -561,6 +597,9 @@ def scan(log, drop_thinking=False):
             nbytes = sum(size(t) + 40 for t in texts) + 40
             item = push("assistant", nbytes)
             item.thinking = sum(size(b.get("text") or "") for b in message.get("content") or [] if b.get("type") == "reasoning")
+            thought = "".join(b.get("text") or "" for b in message.get("content") or [] if b.get("type") == "reasoning")
+            if short_thought and len(thought) > short_thought:
+                item.short = min(item.thinking, size(thought[-KEEP_THOUGHT:]) + THOUGHT_MARK)
             for word in {w for t in texts for w in WORD.findall(t)}:
                 world.mentions[word].append(at)
             for policy in policies:
@@ -668,6 +707,11 @@ def main():
     parser.add_argument("-j", "--jobs", type=int, default=4)
     parser.add_argument("--drop-thinking", action="store_true",
                         help="what if every policy let go of the old thinking first, up to its target")
+    parser.add_argument("--short-thought", type=int, default=0, metavar="CHARS",
+                        help="old thoughts over this size keep their last 400 characters, oldest first, up to "
+                        "the target; the tail and the last 10 steps keep theirs whole")
+    parser.add_argument("--guard", action="store_true",
+                        help="go down to 65%% when the last 10 steps grew more than the target leaves free")
     args = parser.parse_args()
     logs = glob.glob(os.path.join(args.root, "*", "*", "session.v4.jsonl"))
     if args.until:
@@ -677,7 +721,7 @@ def main():
     # The large logs first, so no worker is left alone with one at the end.
     logs.sort(key=os.path.getsize, reverse=True)
     with multiprocessing.Pool(args.jobs) as pool:
-        work = functools.partial(scan, drop_thinking=args.drop_thinking)
+        work = functools.partial(scan, drop_thinking=args.drop_thinking, short_thought=args.short_thought, guard=args.guard)
         sessions = [s for s in pool.map(work, logs, chunksize=1) if s]
     total = [sum(s[1][k] for s in sessions) for k in range(3)]
     print(f"{len(sessions)} sessions with a prune; read again in the {WINDOW} steps after one: "

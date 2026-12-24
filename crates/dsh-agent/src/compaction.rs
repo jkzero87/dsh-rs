@@ -70,6 +70,16 @@
 //! budgets; the log keeps the full original tool/result (dsh replaces the
 //! event, dsh-rs does not — a fourth divergence, documented), so a resumed
 //! session rebuilds the rewritten message byte-identically.
+//!
+//! Forget by use (2026-12-24), with the notebook on; `--no-notebook` keeps all
+//! of piece 9c as it was. The pass stops at [`TARGET_SHARE`] of the trigger
+//! instead of cutting everything. First the old long thoughts
+//! ([`shorten_thought`]; `--keep-thinking` leaves them), oldest first, then the
+//! tool results in the order of [`crate::forget`]. When the last
+//! [`GUARD_STEPS`] steps grew more than the target leaves free, the same batch
+//! goes down to [`DEEP_SHARE`]. These `compaction/prune` events carry the new
+//! text (`mode` `card` or `thinking`), and one `compaction/batch` closes each
+//! batch. The 90% rule, the summary and the failure path are the same.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -78,10 +88,11 @@ use dsh_llm::{Block, Turn};
 use serde_json::Value;
 
 use crate::agent_loop::SessionLog;
-use crate::conversation::{Conversation, MessageKind};
+use crate::conversation::{Conversation, MessageKind, MessageSpan};
+use crate::forget::{CARD_MODE, Candidate, Lines, Rewrite, THINKING_MODE};
 use crate::notebook::{FINDINGS_INSTRUCTION, NOTEBOOK_HEAD, Notebook, split_findings};
 use crate::session_log::uuid_v4;
-use crate::{Message, json_string};
+use crate::{Message, ToolCall, json_string};
 
 /// The model's context window, as the preset and Basalt configure it.
 pub const CONTEXT_WINDOW: u64 = 131_072;
@@ -139,6 +150,21 @@ pub const MASK_THRESHOLD_CHARS: usize = 600;
 pub const MASK_HEAD_CHARS: usize = 300;
 pub const MASK_MARKER: &str =
     "\n[... output masked to save context; run the command again or read the file if you need it]";
+
+/// Forget by use: a prune stops at this share of the trigger.
+pub const TARGET_SHARE: f64 = 0.75;
+/// The share it goes down to when [`TARGET_SHARE`] would not hold.
+pub const DEEP_SHARE: f64 = 0.65;
+/// The steps the target has to hold, judged by what the last ones added.
+pub const GUARD_STEPS: usize = 10;
+/// The thinking of the last steps is never touched, whatever its size.
+pub const THINKING_STEPS: usize = 10;
+/// A thought of this many characters or fewer is never touched.
+pub const SHORT_THOUGHT_CHARS: usize = 1_000;
+/// The characters at the end of a long thought that stay.
+pub const THOUGHT_KEEP_CHARS: usize = 400;
+/// The line that takes the place of the start of a shortened thought.
+pub const THOUGHT_MARKER: &str = "[start of this earlier thought removed to save context]\n";
 
 /// dsh's summarization directive, exactly as
 /// packages/compaction/compaction-basic/src/summarizer.ts builds it: the
@@ -306,6 +332,19 @@ pub fn mask_text(text: &str, head: usize) -> String {
     out
 }
 
+/// A long thought reduced to [`THOUGHT_MARKER`] and its last
+/// [`THOUGHT_KEEP_CHARS`] characters, from the start of a sentence on, or of a
+/// word when no sentence starts there.
+pub fn shorten_thought(text: &str) -> String {
+    let text = text.trim_end();
+    let skip = char_count(text).saturating_sub(THOUGHT_KEEP_CHARS);
+    let end = &text[text.char_indices().nth(skip).map_or(0, |(at, _)| at)..];
+    let after = |mark: &str| end.find(mark).map(|at| at + mark.len());
+    let sentence = [". ", "? ", "! ", "\n"].iter().filter_map(|mark| after(mark)).min();
+    let start = sentence.filter(|at| !end[*at..].trim().is_empty()).or_else(|| after(" "));
+    format!("{THOUGHT_MARKER}{}", end[start.unwrap_or(0)..].trim_start())
+}
+
 /// The summarization side of the loop: one checkpoint call per request,
 /// through the same channel the main model calls use.
 pub trait Summarizer {
@@ -369,18 +408,24 @@ struct Range {
 /// the head and tail over the prune threshold, the mask keeps the head alone
 /// over the mask threshold. The mode rides the `compaction/prune` event so a
 /// resumed session rebuilds the message with the same function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PruneMode {
     Trim,
     Mask,
+    /// Forget by use: a card, with the lines that stand whole on it.
+    Card(Vec<Lines>),
+    /// Forget by use: an old long thought.
+    Thinking,
 }
 
 impl PruneMode {
     /// The mode's name on the `compaction/prune` event.
-    fn as_str(self) -> &'static str {
+    fn as_str(&self) -> &'static str {
         match self {
             PruneMode::Trim => "trim",
             PruneMode::Mask => "mask",
+            PruneMode::Card(_) => CARD_MODE,
+            PruneMode::Thinking => THINKING_MODE,
         }
     }
 }
@@ -394,8 +439,55 @@ struct PruneItem {
     start: usize,
     end: usize,
     mode: PruneMode,
+    /// The text that changes: a result's content or a message's thinking.
     new_content: String,
-    tool_call_id: String,
+    /// The whole message with it.
+    message: Message,
+    /// The bytes of that message in the request.
+    new_bytes: usize,
+}
+
+impl PruneItem {
+    fn result(
+        index: usize,
+        span: &MessageSpan,
+        mode: PruneMode,
+        content: String,
+        tool_call_id: String,
+    ) -> Self {
+        PruneItem {
+            index,
+            start: span.start,
+            end: span.end,
+            mode,
+            new_bytes: tool_result_message_len(&content, &tool_call_id),
+            new_content: content.clone(),
+            message: Message::ToolResult { content, tool_call_id },
+        }
+    }
+}
+
+/// What one pass would rewrite, and what a `compaction/batch` says of it.
+#[derive(Default)]
+struct PrunePlan {
+    items: Vec<PruneItem>,
+    /// Forget by use only: the share of the trigger it aimed at, and the
+    /// functions in use, pinned ones apart, it had to let go.
+    batch: Option<Batch>,
+}
+
+/// One prune batch, for the log.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Batch {
+    pub target_share: f64,
+    pub thoughts: usize,
+    pub results: usize,
+    pub used_let_go: usize,
+    pub pinned_let_go: usize,
+    /// The steps since the batch before, when there was one.
+    pub steps_since_last: Option<u64>,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
 }
 
 /// The estimate basis: the last response's usage and the request it
@@ -440,6 +532,8 @@ pub struct Compactor {
     /// The session notebook (2026-12-24), `None` with `--no-notebook`. It
     /// lives with the session; the loop delivers it after a compaction.
     notebook: Option<Rc<RefCell<Notebook>>>,
+    /// `--keep-thinking`: no old thought is shortened.
+    keep_thinking: bool,
 }
 
 impl Compactor {
@@ -451,7 +545,14 @@ impl Compactor {
             failure_mark: None,
             changed: false,
             notebook: None,
+            keep_thinking: false,
         }
+    }
+
+    /// Turns the thinking rule of the prune off.
+    pub fn with_keep_thinking(mut self, keep_thinking: bool) -> Self {
+        self.keep_thinking = keep_thinking;
+        self
     }
 
     /// Turns the session notebook on for this compactor. The session writer
@@ -596,11 +697,11 @@ impl Compactor {
         // the summary fails. When it does not fit, the plan lands first and
         // the summary stops at the range end, as before.
         let plan = match tail_start {
-            Some(tail_start) => self.rewrite_plan_at(conversation, tail_start),
-            None => Vec::new(),
+            Some(tail_start) => self.rewrite_plan_at(conversation, tail_start, before),
+            None => PrunePlan::default(),
         };
         let whole = fits_whole(before);
-        if !whole && !plan.is_empty() {
+        if !whole && !plan.items.is_empty() {
             self.apply_prune_plan(conversation, log, &plan, before);
             self.changed = true;
         }
@@ -655,7 +756,7 @@ impl Compactor {
                 // When the summary ran on the whole conversation the plan did
                 // not land first. The conversation has not changed, so the
                 // plan's offsets are still valid: land it now.
-                if whole && !plan.is_empty() {
+                if whole && !plan.items.is_empty() {
                     self.apply_prune_plan(conversation, log, &plan, before);
                     self.changed = true;
                 }
@@ -703,9 +804,9 @@ impl Compactor {
         // the prune threshold, mask the rest over the mask threshold. When
         // the rewrite alone lands the estimate at or below 90% of the
         // trigger, it applies and no summary is asked for.
-        let plan = self.rewrite_plan(conversation);
-        let savings = self.prune_savings(&plan);
-        if !plan.is_empty() && estimate - savings <= 0.9 * self.compact_at as f64 {
+        let plan = self.rewrite_plan(conversation, estimate);
+        let savings = self.prune_savings(&plan.items);
+        if !plan.items.is_empty() && estimate - savings <= 0.9 * self.compact_at as f64 {
             self.apply_prune_plan(conversation, log, &plan, estimate);
             self.changed = true;
             return Ok(());
@@ -719,7 +820,7 @@ impl Compactor {
         if let Some(mark) = self.failure_mark
             && estimate - mark < SUMMARY_RETRY_GROWTH_TOKENS
         {
-            if !plan.is_empty() {
+            if !plan.items.is_empty() {
                 self.apply_prune_plan(conversation, log, &plan, estimate);
                 self.changed = true;
             }
@@ -749,7 +850,7 @@ impl Compactor {
         // When it does not fit, the plan lands first and the summary stops at
         // the range end, as before.
         let whole = fits_whole(estimate);
-        if !whole && !plan.is_empty() {
+        if !whole && !plan.items.is_empty() {
             self.apply_prune_plan(conversation, log, &plan, estimate);
             self.changed = true;
         }
@@ -786,7 +887,7 @@ impl Compactor {
                 // conversation as it stands and decide between continuing and
                 // the window error. When the summary stopped at the range end
                 // the plan already landed before the call.
-                if whole && !plan.is_empty() {
+                if whole && !plan.items.is_empty() {
                     self.apply_prune_plan(conversation, log, &plan, estimate);
                     self.changed = true;
                 }
@@ -839,21 +940,115 @@ impl Compactor {
     /// carries a prune or mask marker is never rewritten again. Nothing lands
     /// here: the plan prices out before the caller decides between applying
     /// it alone and summarizing what remains.
-    fn rewrite_plan(&self, conversation: &mut Conversation) -> Vec<PruneItem> {
+    ///
+    /// With the notebook on, [`Compactor::plan_by_use`] chooses instead.
+    fn rewrite_plan(&self, conversation: &mut Conversation, estimate: f64) -> PrunePlan {
         let Some(tail_start) = self.tail_start(conversation) else {
-            return Vec::new();
+            return PrunePlan::default();
         };
-        self.rewrite_plan_at(conversation, tail_start)
+        self.rewrite_plan_at(conversation, tail_start, estimate)
+    }
+
+    /// Forget by use: only as far as the target needs, the old long thoughts
+    /// first, then the results in the ledger's order.
+    fn plan_by_use(
+        &self,
+        notebook: &Notebook,
+        conversation: &mut Conversation,
+        tail_start: usize,
+        estimate: f64,
+    ) -> PrunePlan {
+        let spans = conversation.message_spans().to_vec();
+        let opening = self.opening_messages.min(spans.len());
+        if opening >= tail_start {
+            return PrunePlan::default();
+        }
+        let ratio = self.ratio();
+        let trigger = self.compact_at as f64;
+        // The start of the last `steps` steps, a step being one reply.
+        let last_steps = |steps: usize| {
+            let replies = spans[opening..].iter().enumerate().rev();
+            let mut replies = replies.filter(|(_, span)| matches!(span.kind, MessageKind::Assistant { .. }));
+            replies.nth(steps - 1).map_or(opening, |(offset, _)| opening + offset)
+        };
+        // The guard: the next steps are expected to add what the last ones did.
+        let grown = (conversation.messages_end() - spans[last_steps(GUARD_STEPS)].start) as f64;
+        let holds = grown * ratio <= trigger * (1.0 - TARGET_SHARE);
+        let share = if holds { TARGET_SHARE } else { DEEP_SHARE };
+        let mut need = (estimate - share * trigger) / ratio;
+
+        let text = conversation.request();
+        let mut items = Vec::new();
+        if !self.keep_thinking {
+            let end = tail_start.min(last_steps(THINKING_STEPS));
+            for (index, span) in spans.iter().enumerate().take(end).skip(opening) {
+                if need <= 0.0 {
+                    break;
+                }
+                // Fewer bytes than the limit has characters: a short one.
+                if span.thinking <= SHORT_THOUGHT_CHARS {
+                    continue;
+                }
+                let Some(item) = shortened(index, span, &text[span.start..span.end]) else {
+                    continue;
+                };
+                need -= (item.end - item.start) as f64 - item.new_bytes as f64;
+                items.push(item);
+            }
+        }
+        let thoughts = items.len();
+        let mut old = Vec::new();
+        if need > 0.0 {
+            for (index, span) in spans.iter().enumerate().take(tail_start).skip(opening) {
+                if span.kind == MessageKind::ToolResult
+                    && let Some((content, call_id)) = result_parts(&text[span.start..span.end])
+                {
+                    old.push(Candidate { index, call_id, content });
+                }
+            }
+        }
+        let choice = notebook.ledger().choose(old, need);
+        for (index, rewrite) in choice.rewrites {
+            let span = &spans[index];
+            let Some((content, call_id)) = result_parts(&text[span.start..span.end]) else {
+                continue;
+            };
+            let (mode, content) = match rewrite {
+                Rewrite::Cut => cut_result(&content),
+                Rewrite::Card { content, kept } => (PruneMode::Card(kept), content),
+            };
+            items.push(PruneItem::result(index, span, mode, content, call_id));
+        }
+        // Applied from the last message to the first.
+        items.sort_by_key(|item| item.index);
+        let batch = Batch {
+            target_share: share,
+            thoughts,
+            results: items.len() - thoughts,
+            used_let_go: choice.used_let_go,
+            pinned_let_go: choice.pinned_let_go,
+            steps_since_last: notebook.steps_since_prune(),
+            ..Batch::default()
+        };
+        PrunePlan { items, batch: Some(batch) }
     }
 
     /// The plan against a known tail: [`Compactor::rewrite_plan`] computes the
     /// tail with the basis's own ratio, [`Compactor::compact_now`] with the
     /// tail it already walked. The plan itself is the same function.
-    fn rewrite_plan_at(&self, conversation: &mut Conversation, tail_start: usize) -> Vec<PruneItem> {
+    fn rewrite_plan_at(
+        &self,
+        conversation: &mut Conversation,
+        tail_start: usize,
+        estimate: f64,
+    ) -> PrunePlan {
+        if let Some(notebook) = &self.notebook {
+            return self.plan_by_use(&notebook.borrow(), conversation, tail_start, estimate);
+        }
         let spans = conversation.message_spans().to_vec();
         let opening = self.opening_messages.min(spans.len());
         if opening >= tail_start {
-            return Vec::new();
+            return PrunePlan::default();
         }
         // The content of a span comes from parsing its JSON slice of the
         // conversation text.
@@ -864,13 +1059,7 @@ impl Compactor {
             if span.kind != MessageKind::ToolResult {
                 continue;
             }
-            let Ok(value) = serde_json::from_str::<Value>(&text[span.start..span.end]) else {
-                continue;
-            };
-            let (Some(content), Some(tool_call_id)) = (
-                value.get("content").and_then(Value::as_str),
-                value.get("tool_call_id").and_then(Value::as_str),
-            ) else {
+            let Some((content, tool_call_id)) = result_parts(&text[span.start..span.end]) else {
                 continue;
             };
             // A result that already carries a prune or mask marker was
@@ -878,24 +1067,13 @@ impl Compactor {
             if content.contains(PRUNE_MARKER) || content.contains(MASK_MARKER) {
                 continue;
             }
-            let chars = char_count(content);
-            let (mode, new_content) = if chars > PRUNE_THRESHOLD_CHARS {
-                (PruneMode::Trim, prune_text(content, PRUNE_HEAD_CHARS, PRUNE_TAIL_CHARS))
-            } else if chars > MASK_THRESHOLD_CHARS {
-                (PruneMode::Mask, mask_text(content, MASK_HEAD_CHARS))
-            } else {
+            if char_count(&content) <= MASK_THRESHOLD_CHARS {
                 continue;
-            };
-            plan.push(PruneItem {
-                index,
-                start: span.start,
-                end: span.end,
-                mode,
-                new_content,
-                tool_call_id: tool_call_id.to_string(),
-            });
+            }
+            let (mode, new_content) = cut_result(&content);
+            plan.push(PruneItem::result(index, span, mode, new_content, tool_call_id));
         }
-        plan
+        PrunePlan { items: plan, batch: None }
     }
 
     /// The tokens the plan would save (piece 9c), priced by the last
@@ -910,10 +1088,7 @@ impl Compactor {
         }
         let ratio = basis.prompt_tokens as f64 / basis.request_bytes as f64;
         let old_bytes: usize = plan.iter().map(|item| item.end - item.start).sum();
-        let new_bytes: usize = plan
-            .iter()
-            .map(|item| tool_result_message_len(&item.new_content, &item.tool_call_id))
-            .sum();
+        let new_bytes: usize = plan.iter().map(|item| item.new_bytes).sum();
         (old_bytes as f64 - new_bytes as f64) * ratio
     }
 
@@ -929,20 +1104,26 @@ impl Compactor {
         &self,
         conversation: &mut Conversation,
         log: &mut impl SessionLog,
-        plan: &[PruneItem],
+        plan: &PrunePlan,
         estimate_before: f64,
     ) {
         let ratio = self.ratio();
-        for item in plan.iter().rev() {
-            let message = Message::ToolResult {
-                content: item.new_content.clone(),
-                tool_call_id: item.tool_call_id.clone(),
-            };
-            conversation.splice(item.start, item.end, &message);
+        for item in plan.items.iter().rev() {
+            conversation.splice(item.start, item.end, &item.message);
             let tokens = ((item.end - item.start) as f64 * ratio).round().max(0.0) as u64;
+            let kept = match &item.mode {
+                PruneMode::Card(kept) => Some(kept.as_slice()),
+                PruneMode::Thinking => Some(&[][..]),
+                PruneMode::Trim | PruneMode::Mask => None,
+            };
+            if let Some(kept) = kept {
+                let mode = item.mode.as_str();
+                log.compaction_rewrite(item.index as u64, tokens, mode, &item.new_content, kept);
+                continue;
+            }
             let (head_chars, tail_chars) = match item.mode {
                 PruneMode::Trim => (PRUNE_HEAD_CHARS as u64, PRUNE_TAIL_CHARS as u64),
-                PruneMode::Mask => (MASK_HEAD_CHARS as u64, 0),
+                _ => (MASK_HEAD_CHARS as u64, 0),
             };
             log.compaction_prune(
                 item.index as u64,
@@ -953,9 +1134,18 @@ impl Compactor {
             );
         }
         let estimate_after = self.estimate(conversation).unwrap_or(estimate_before);
+        let mut thoughts = String::new();
+        if let Some(batch) = plan.batch {
+            thoughts = format!(" and {} thought(s)", batch.thoughts);
+            log.compaction_batch(&Batch {
+                tokens_before: estimate_before.round().max(0.0) as u64,
+                tokens_after: estimate_after.round().max(0.0) as u64,
+                ..batch
+            });
+        }
         eprintln!(
-            "compaction/prune: rewrote {} tool result(s); estimate {:.0} -> {:.0} tokens",
-            plan.len(),
+            "compaction/prune: rewrote {} tool result(s){thoughts}; estimate {:.0} -> {:.0} tokens",
+            plan.batch.map_or(plan.items.len(), |batch| batch.results),
             estimate_before,
             estimate_after
         );
@@ -1377,6 +1567,57 @@ fn checkpoint_message_len(content: &str) -> usize {
 /// The bytes [`crate::conversation`] writes for a user message.
 fn user_message(content: &str) -> String {
     format!("{{\"role\":\"user\",\"content\":{}}}", json_string(content))
+}
+
+/// The content and the call id of one serialized tool result.
+fn result_parts(message: &str) -> Option<(String, String)> {
+    let value: Value = serde_json::from_str(message).ok()?;
+    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+    Some((text("content")?, text("tool_call_id")?))
+}
+
+/// A result cut by its size: trimmed or masked.
+fn cut_result(content: &str) -> (PruneMode, String) {
+    let trim = char_count(content) > PRUNE_THRESHOLD_CHARS;
+    (if trim { PruneMode::Trim } else { PruneMode::Mask }, crate::forget::cut_text(content))
+}
+
+/// One serialized reply with its long thought shortened; `None` when the
+/// thought is short. The text and the tool calls keep their bytes: they are
+/// read back and written by the same function.
+fn shortened(index: usize, span: &MessageSpan, message: &str) -> Option<PruneItem> {
+    let value: Value = serde_json::from_str(message).ok()?;
+    let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+    let thought = text(&value, "reasoning_content")?;
+    if char_count(&thought) <= SHORT_THOUGHT_CHARS {
+        return None;
+    }
+    let calls = value.get("tool_calls").and_then(Value::as_array).into_iter().flatten();
+    let tool_calls = calls
+        .map(|call| {
+            let function = call.get("function")?;
+            Some(ToolCall {
+                id: text(call, "id")?,
+                name: text(function, "name")?,
+                arguments: text(function, "arguments")?,
+            })
+        })
+        .collect::<Option<Vec<ToolCall>>>()?;
+    let new_content = shorten_thought(&thought);
+    let old_bytes = json_string(&thought).len();
+    Some(PruneItem {
+        index,
+        start: span.start,
+        end: span.end,
+        mode: PruneMode::Thinking,
+        new_bytes: span.end - span.start - old_bytes + json_string(&new_content).len(),
+        message: Message::Assistant {
+            content: text(&value, "content"),
+            reasoning_content: new_content.clone(),
+            tool_calls,
+        },
+        new_content,
+    })
 }
 
 /// The exact byte length a pruned tool result's message adds to the request:

@@ -4279,7 +4279,7 @@ The last 60 Rustia sessions, 8.2 hours: model 72%, tools 22%, compaction 4%, app
 5. Each finding carries a hash of the file it names; a later delivery marks it "(file changed since this note)".
 6. At most 8,000 characters. Findings first, up to 5,000 (the newest stay), then the map: edited files, then the most recent.
 7. Every path and its ranges get room before any symbol does. Only when the paths do not fit are whole files dropped, and counted.
-8. After a prune without a summary it stays quiet when it was delivered in the last 20 steps.
+8. After a prune without a summary it stays quiet when it was delivered in the last 20 steps. Replaced by "Forget by use" below.
 9. The notebook is a fold of the logged events, the same function live and on resume. The findings are in the log as `compaction/findings`; there is no new file.
 10. On by default; `--no-notebook` turns it off for exec and serve.
 
@@ -4357,3 +4357,53 @@ log         65.5%    1.6%     0.0%        1.1%    1.3%      4.7    16887        
 ```
 
 Not in the design, and a replay does not show what the model loses without its old thinking. More batches too: 8.2 per session for P3-75 against 3.9, but 36 summaries against 161.
+
+## Forget by use (2026-12-24)
+
+The policy: P3 at 75%, and before it the old long thoughts. A thought goes only when it has more than 1,000 characters, is not in the tail and is older than the last 10 steps; oldest first, as far as the target needs. It keeps one marker line and its last 400 characters, from the start of a sentence. Of the 16,577 thoughts of the last 150 sessions 65% are short and hold 8% of the volume; the 15% over 4,000 characters hold 76%.
+
+`python3 tools/forget.py --until 2026-12-24T17:50 --short-thought 1000`, the gate (alone 45% or more, 60 summaries or fewer). It passes with little room; 500 characters as the limit gives 47.1% and 57.
+
+```
+policy       once   alone  summary  not-edited     all  batches    freed  <=10 steps  summaries  worst sessions
+P0           0.5%   10.0%     1.3%        8.9%    9.7%      5.5    36631          37         64  0b9cef4c:0% 0bb15713:0% 32abe9fa:0%
+P1-75       43.9%   39.4%     0.8%       38.1%   30.6%      7.3    28523          90         63  636ad191:0% 88119b03:0% d0183440:0%
+P2-75       37.6%   36.6%     1.4%       33.4%   32.1%      7.4    28403          90         60  ec502972:0% f29875df:0% e7f4c1ca:0%
+P3-75       50.3%   46.1%     1.5%       44.6%   36.9%      7.5    28598          95         58  e7f4c1ca:0% f83f6654:0% 91c01b41:6%
+best        63.8%   60.8%     6.3%       63.1%   45.2%      5.8    33871          41         67  e7f4c1ca:0% f83f6654:0% e7b25fe4:36%
+```
+
+With the guard (`--guard`: when the last 10 steps grew more than the target leaves free, the same batch goes to 65%) and what is read again after being forgotten going last:
+
+```
+policy       once   alone  summary  not-edited     all  batches    freed  <=10 steps  summaries  worst sessions
+P3-75       42.2%   40.4%     1.6%       39.2%   31.4%      7.0    28818          64         59  e7f4c1ca:0% f83f6654:0% 33b4ec04:8%
+best        63.8%   60.8%     6.3%       63.1%   45.2%      5.8    33871          41         67  e7f4c1ca:0% f83f6654:0% e7b25fe4:36%
+```
+
+The guard takes the close batches from 95 to 64 and costs 5.6 points: 40.4%, under the 45% of the gate, which was set for the rule without it.
+
+What the engine does, `cargo run --release -p dsh-agent --example forget_replay`: the real compactor over the last 150 logs, no model. At every prune a second conversation, rebuilt from the logged events alone, has the same bytes.
+
+| | batches per session | close batches | to 65% | summaries | freed, median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default | 6.4 | 53 | 135 of 448 | 69 | 29,469 |
+| `--keep-thinking` | 3.5 | 8 | 80 of 242 | 177 | 27,270 |
+| `--no-notebook` | | | | 184 | |
+
+70 sessions pass the trigger. In 201 of the 448 batches something read again after being forgotten had to go a second time: the target does not hold it.
+
+What the engine does differently from the design:
+
+1. A `compaction/prune` with mode `card` or `thinking` carries its new text and, for a card, the lines that stand whole. Trim and mask keep their budgets. One `compaction/batch` per batch has the target, the functions in use and the pinned ones let go, and the steps since the last batch.
+2. The message after a prune goes out after every batch, not at most every 20 steps: the one before says that things stand which no longer do.
+3. "Never twice within 10 steps unless the trigger is reached again" needs no code: only the trigger starts a prune.
+4. On `/compact` a failed summary lands the prune only as far as the 75% target, so nothing below it.
+5. The chat template writes `reasoning_content`, trimmed, in the reply's think block and the tool calls after it. A shortened thought is an ordinary thought there.
+
+The rule that decides, fixed before any real use. After 10 real sessions that pruned by use, `python3 tools/reread.py` prints both numbers first:
+
+- Read again after it was forgotten, prunes counted, files not edited in between. Baseline: 21.2% over 70 sessions (15.1% over 56 when only summaries count). At 10.6% or less it stays. Above 15.9% it is removed. In between, 10 sessions more.
+- Thinking tokens per step after the first prune, against the steps before it and against the old sessions. The old sessions go from 690 to 782 on their own, +13%. If the new ones are more than 25% above both their own steps before and the 782, the model thinks again what it lost, and `--keep-thinking` becomes the default.
+
+Not proven: that the model reads less, or that it works as well with its old long thoughts shortened. No model ran. A read counts as forgotten when any batch came in between, even if its text still stood, and by use there are more batches: the first number is harder on the new way than on the old.
