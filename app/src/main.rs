@@ -1824,7 +1824,12 @@ impl Render for ChatView {
         // width — the step column on the left, the time column on the
         // right, the seals between them in the first size that fits, and
         // the 3 px amber progress line above the neon line when no seal
-        // size fits.
+        // size fits. Neon over darkness point 4 (Juan 2026-12-24): the
+        // time always ends 14 px from the cell's right edge; the end sign
+        // centres over the whole cell when it fits; the seals centre over
+        // the whole cell when the centred strip touches neither the step
+        // text nor the time, and in the middle of the space between the
+        // two otherwise.
         let title_task = self.title_task();
         // The seal fit works from the spec's inputs — the window width, the
         // sidebar, the project cell, 200 px per GPU card and 110 px for the
@@ -1845,13 +1850,13 @@ impl Render for ChatView {
             .as_ref()
             .and_then(|task| task.jobs_text.as_ref())
             .map_or(0., |_| 130.);
-        let task_room = window_w - sidebar_part - project_w
+        // The task cell's own width: the same inputs as the seal fit's,
+        // before the cell's own text comes off (Neon over darkness point
+        // 4, Juan 2026-12-24 — the sign and the seals centre against it).
+        let cell_w = window_w - sidebar_part - project_w
             - 200. * gpu_cards.len() as f32
-            - 110.
-            - 150.
-            - 200.
-            - 20.
-            - jobs_w;
+            - 110.;
+        let task_room = cell_w - 150. - 200. - 20. - jobs_w;
         // The seals draw in the first size that fits: 28 px with 10 px
         // lines, 24 px with 8 px lines, 18 px with 2 px gaps and no lines.
         let seal_fit = title_task.as_ref().and_then(|task| {
@@ -1899,6 +1904,41 @@ impl Render for ChatView {
                 }
             })
             .when_some(title_task, |this, task| {
+                // Neon over darkness point 4 (Juan 2026-12-24): the
+                // geometry the sign and the seals centre against — the
+                // cell's width from the seal fit's inputs. The left
+                // content's width: the step column at its 150 px cap plus
+                // the jobs text with the row's 10 px gap when it shows.
+                // The sign centres when the cell is wide enough for the
+                // centred sign and the time column: the sign's half
+                // width each side of the centre, the 14 px paddings and
+                // two time columns of the 200 px estimate. Too narrow,
+                // the sign keeps the row's first place (today's order).
+                let has_sign = task.end_sign.is_some();
+                let has_counter = !has_sign && task.counter.is_some();
+                let left_w = if has_counter {
+                    150. + if task.jobs_text.is_some() { 140. } else { 0. }
+                } else {
+                    0.
+                };
+                let sign_centres =
+                    task.end_sign.map(|(_, w)| cell_w >= w + 28. + 2. * 200.);
+                let seal_strip_w = match (seal_fit, task.counter.as_ref()) {
+                    (Some((seal_px, line_w)), Some(count)) => {
+                        let total = count.total as f32;
+                        let gaps = count.total.saturating_sub(1) as f32;
+                        Some(total * seal_px + gaps * line_w.unwrap_or(2.))
+                    }
+                    _ => None,
+                };
+                // The seals centre over the whole cell when the centred
+                // strip touches neither the step text nor the time: its
+                // half width fits between the cell's centre and each
+                // edge — the left content ends at 14 + left_w, the time
+                // column starts 14 + 200 from the right.
+                let seals_centre_whole = seal_strip_w.map(|sw| {
+                    sw <= (cell_w - 2. * (14. + left_w)).min(cell_w - 428.)
+                });
                 let mut row = div()
                     .flex()
                     .flex_row()
@@ -1909,24 +1949,44 @@ impl Render for ChatView {
                     // graphics cell out of the title bar.
                     .min_w_0()
                     .w_full();
-            // The fighting-game sign of how the last turn ended: the first
-            // element of the row, so the time reads "sign, 36s · 02:31".
-            // With a sign the steps hide: no counter, no seals, no item text.
-            if let Some((file, w)) = task.end_sign {
-                row = row.child(
-                    img(file)
-                        .flex_shrink_0()
-                        .w(px(w))
-                        .h(px(34.))
-                        .object_fit(ObjectFit::Contain)
-                        .with_fallback(|| div().into_any_element()),
-                );
+            // The fighting-game sign (Rustia redesign 1 point 5): the last
+            // turn's end — FINISHED, KO or STOPPED. Neon over darkness
+            // point 4 (Juan 2026-12-24): its centre is the centre of the
+            // whole cell — an absolute layer over the full cell centres
+            // it and carries no click handler; too narrow for the centred
+            // sign and the time, it keeps the row's first place (today's
+            // order). With a sign the steps hide: no counter, no seals,
+            // no item text.
+            let make_sign = |file: &'static str, w: f32| {
+                div()
+                    .flex_shrink_0()
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert("end-sign".into(), bounds);
+                        }
+                    })
+                    .child(
+                        img(file)
+                            .w(px(w))
+                            .h(px(34.))
+                            .object_fit(ObjectFit::Contain)
+                            .with_fallback(|| div().into_any_element()),
+                    )
+            };
+            if sign_centres != Some(true) {
+                if let Some((file, w)) = task.end_sign {
+                    row = row.child(make_sign(file, w));
+                }
             }
             let counter = if task.end_sign.is_some() {
                 None
             } else {
                 task.counter
             };
+            // The seals leave the row for their centring layer (below):
+            // built here, drawn over the cell after the row.
+            let mut seals_el = None;
             if let Some(count) = &counter {
                 let weak_counter = weak.clone();
                 // Window task: the steps are a column — "Step n of m" in
@@ -1970,13 +2030,17 @@ impl Render for ChatView {
                     );
                 }
                 row = row.child(column);
-                // The burning seals sit to the column's right: one seal per
-                // step, joined by a line — solid before a done or current
-                // seal, dashed before a next one — in the first size that
-                // fits: 28 px with 10 px lines, 24 px with 8 px lines,
-                // 18 px with 2 px gaps and no lines. When no size fits
-                // they do not draw; the amber progress line takes their
-                // place along the bar's bottom edge.
+                // The burning seals (Rustia redesign 1 point 5): one seal
+                // per step, joined by a line — solid before a done or
+                // current seal, dashed before a next one — in the first
+                // size that fits: 28 px with 10 px lines, 24 px with 8 px
+                // lines, 18 px with 2 px gaps and no lines. When no size
+                // fits they do not draw; the amber progress line takes
+                // their place along the bar's bottom edge. Neon over
+                // darkness point 4 (Juan 2026-12-24): an absolute layer
+                // centres them — over the whole cell when the centred
+                // strip touches neither the step text nor the time, and
+                // in the middle of the space between the two otherwise.
                 if let Some((seal_px, line_w)) = seal_fit {
                     let mut seals = div()
                         .id("title-seals")
@@ -2025,7 +2089,7 @@ impl Render for ChatView {
                                 .with_fallback(|| div().into_any_element()),
                         );
                     }
-                    row = row.child(seals);
+                    seals_el = Some(seals);
                 }
             }
             if let Some(jobs) = &task.jobs_text {
@@ -2040,11 +2104,22 @@ impl Render for ChatView {
             // Rustia redesign 1 point 5: the time column — the value in
             // its colour of today at 20 px bold, its detail below in
             // one 16 px line ("2-15m left", "usually 12m",
-            // "finished 13:52").
+            // "finished 13:52"). Neon over darkness point 4 (Juan
+            // 2026-12-24): the time and its detail always sit at the
+            // right end of the cell, 14 px from its edge, in every
+            // state — `ml_auto` pushes the column against the cell's
+            // right padding.
             let mut time = div()
                 .flex_shrink_0()
+                .ml_auto()
                 .flex()
                 .flex_col()
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("task-time".into(), bounds);
+                    }
+                })
                 .child(
                     div()
                         .text_size(px(20.))
@@ -2065,7 +2140,51 @@ impl Render for ChatView {
                 );
             }
             row = row.child(time);
-            this.child(row)
+            let mut cell_el = this.child(row);
+            // The sign's centring layer: over the full cell, centring its
+            // child, no click handler (Neon over darkness point 4, Juan
+            // 2026-12-24).
+            if sign_centres == Some(true) {
+                if let Some((file, w)) = task.end_sign {
+                    cell_el = cell_el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(make_sign(file, w)),
+                    );
+                }
+            }
+            // The seals' centring layer: over the whole cell, or in the
+            // middle of the space between the step text and the time.
+            if let Some(seals) = seals_el {
+                let layer = if seals_centre_whole == Some(true) {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                } else {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(14. + left_w))
+                        .right(px(14. + 200.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                };
+                cell_el = cell_el.child(layer.child(seals));
+            }
+            cell_el
             })
             .when_some(progress_fraction, |this, fraction| {
                 this.child(
@@ -2080,8 +2199,9 @@ impl Render for ChatView {
             });
         // Rustia redesign 1 point 2: the neon line along the bar's bottom
         // edge, over the full window width — the left half #22E4F2 to
-        // #8A2BE2 with a 10 px #22E4F2 glow at 0x66, the right half
-        // #8A2BE2 to #FF2E88 with a 10 px #FF2E88 glow at 0x88.
+        // #8A2BE2, the right half #8A2BE2 to #FF2E88. Neon over darkness
+        // (Juan 2026-12-24): both halves glow at alpha 0x40 with an 8 px
+        // blur (neon_half).
         let title_bar = div()
             .flex_shrink_0()
             .relative()
@@ -2121,8 +2241,8 @@ impl Render for ChatView {
                     .h(px(2.))
                     .flex()
                     .flex_row()
-                    .child(neon_half(0x22E4F2, 0x8A2BE2, 0x22E4F2, 0x66))
-                    .child(neon_half(0x8A2BE2, 0xFF2E88, 0xFF2E88, 0x88)),
+                    .child(neon_half(0x22E4F2, 0x8A2BE2, 0x22E4F2, 0x40))
+                    .child(neon_half(0x8A2BE2, 0xFF2E88, 0xFF2E88, 0x40)),
             );
 
         // The notice and the error banner follow the session on screen
@@ -2551,10 +2671,13 @@ impl Render for ChatView {
             let (task_line, text_box, controls_row) =
                 self.composer_rows(window, cx, weak.clone(), probe.clone(), &tokens, true);
             // Window dock card task point 1: the text box and its controls
-            // become one card — `#030B10`, a 1 px border (the text box's
-            // resting border, its focus colour while focused), radius 10,
-            // 12 px on the sides and 8 px at the bottom. The card clips
-            // nothing, so the "@" popup still opens above it.
+            // become one card — `#02060A` (Neon over darkness, Juan
+            // 2026-12-24; it was `#030B10`), a 1 px border (the text box's
+            // resting border; while focused, `#22E4F2` at alpha `0xB3`
+            // with a `#22E4F2` `0x2E` glow of 10 px blur — Neon over
+            // darkness, Juan 2026-12-24), radius 10, 12 px on the sides and
+            // 8 px at the bottom. The card clips nothing, so the "@" popup
+            // still opens above it.
             let composer_focused = self
                 .textarea
                 .read(cx)
@@ -2562,7 +2685,7 @@ impl Render for ChatView {
                 .focus_handle()
                 .is_focused(window);
             let card_border = if composer_focused {
-                theme::dock_textbox_focus()
+                theme::dock_card_focus_border()
             } else {
                 theme::dock_textbox_border()
             };
@@ -2573,8 +2696,9 @@ impl Render for ChatView {
                 .flex()
                 .flex_col()
                 // Window dock task STEP 3: the dock's surface — an opaque
-                // vertical gradient, #0E2431 at the top to #07131C at the
-                // bottom.
+                // vertical gradient, #050E14 at the top to #020609 at the
+                // bottom (Neon over darkness, Juan 2026-12-24; the stops
+                // were #0E2431 and #07131C).
                 .bg(linear_gradient(
                     180.,
                     linear_color_stop(theme::dock_bg_top(), 0.),
@@ -2587,7 +2711,10 @@ impl Render for ChatView {
                     }
                 })
                 // Window dock task STEP 3: the top edge — a 2 px line,
-                // cyan to magenta from left to right, with a soft cyan glow.
+                // cyan to magenta from left to right, with a soft cyan
+                // glow. Neon over darkness (Juan 2026-12-24): the glow is
+                // `#22E4F2` at alpha 0x40 (theme.rs) with an 8 px blur,
+                // the same gradient as the title bar's neon line.
                 .child(
                     div()
                         .w_full()
@@ -2602,7 +2729,7 @@ impl Render for ChatView {
                             px(0.),
                             theme::dock_edge_glow(),
                         )
-                        .blur_radius(px(10.))]),
+                        .blur_radius(px(8.))]),
                 )
                 .child(
                     // Dock-polish task STEP 1: the composer rows keep the
@@ -2636,6 +2763,19 @@ impl Render for ChatView {
                                         .bg(theme::dock_card_bg())
                                         .border_1()
                                         .border_color(card_border)
+                                        // Neon over darkness (Juan
+                                        // 2026-12-24): while the text box
+                                        // has the focus the card also
+                                        // carries a `#22E4F2` `0x2E`
+                                        // shadow of 10 px blur.
+                                        .when(composer_focused, |this| {
+                                            this.shadow(vec![BoxShadow::new(
+                                                px(0.),
+                                                px(0.),
+                                                theme::dock_card_focus_glow(),
+                                            )
+                                            .blur_radius(px(10.))])
+                                        })
                                         .rounded(px(10.))
                                         .px(px(12.))
                                         .pb(px(8.))
@@ -2766,8 +2906,10 @@ fn folder_name(cwd: &str) -> String {
 }
 
 /// One half of the title bar's neon line (Rustia redesign 1, Juan
-/// 2026-12-24): a horizontal gradient from `from` to `to` with a 10 px
-/// glow of `glow` at `glow_alpha`, as wide as its share of the bar.
+/// 2026-12-24): a horizontal gradient from `from` to `to` with an 8 px
+/// glow of `glow` at `glow_alpha` — Neon over darkness (Juan 2026-12-24):
+/// alpha `0x40` on both halves, 8 px blur — as wide as its share of the
+/// bar.
 fn neon_half(from: u32, to: u32, glow: u32, glow_alpha: u8) -> Div {
     div()
         .flex_1()
@@ -2782,7 +2924,7 @@ fn neon_half(from: u32, to: u32, glow: u32, glow_alpha: u8) -> Div {
             px(0.),
             Hsla::from(rgb(glow)).alpha(f32::from(glow_alpha) / 255.),
         )
-        .blur_radius(px(10.))])
+        .blur_radius(px(8.))])
 }
 
 /// A status marker (✓ ✗ ▸ ▾ ▶ ⋯ ○) in JetBrains Mono inside a fixed-width

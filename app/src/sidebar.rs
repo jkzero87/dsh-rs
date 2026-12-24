@@ -120,9 +120,11 @@ impl ChatView {
                 // radius 10, a 1 px edge, 12 px by 10 px of padding. The open
                 // session and the running one carry the lit colours; the card
                 // waiting for approval wears the amber edge. The 3 px bar on
-                // the active row's left edge goes away.
+                // the active row's left edge goes away. Neon over darkness
+                // point 3 (Juan 2026-12-24): the waiting card keeps the
+                // normal fill and shadows — only its edge goes amber.
                 let card_open = active || row.running;
-                let card_bg = if card_open {
+                let card_bg = if card_open && !row.waiting_approval {
                     theme::nn_row_open_bg()
                 } else {
                     theme::nn_row_card_bg()
@@ -133,6 +135,15 @@ impl ChatView {
                     theme::nn_cyan()
                 } else {
                     theme::nn_row_card_border()
+                };
+                // Neon over darkness point 3 (Juan 2026-12-24): the title's
+                // colour reads the state — the open, running and waiting
+                // cards keep today's pale pink, the normal card's title goes
+                // #D8BCC9.
+                let title_color = if active || row.running || row.waiting_approval {
+                    theme::nn_new_session_text()
+                } else {
+                    theme::nn_row_title()
                 };
                 // Sidebar task step 2, dock-polish task STEP 3: the hover
                 // tooltip — full label, full path, turns, worked time,
@@ -211,14 +222,28 @@ impl ChatView {
                         view.update(cx, |v, cx| v.open_session(&session_id, cx));
                     }
                 });
-                if row.running {
-                    // The running card's shadow: 14 px blur, #22E4F2 at
-                    // alpha 0x55.
-                    row_el = row_el.shadow(vec![
-                        BoxShadow::new(px(0.), px(0.), theme::nn_row_running_glow())
-                            .blur_radius(px(14.)),
-                    ]);
-                }
+                // Neon over darkness point 3 (Juan 2026-12-24): every card
+                // carries two shadows — a soft glow and a black drop — and
+                // the glow's colour and size read the state: the normal
+                // card's #22E4F2 at 0x1A with 10 px blur, the open session's
+                // at 0x55 with 14 px, the running one at 0x80 with 16 px;
+                // the waiting card keeps the normal glow. The black one —
+                // #000000 at 0xBF, 12 px blur, 4 px down — stays on all of
+                // them.
+                let (glow, glow_blur) = if row.waiting_approval {
+                    (theme::nn_row_card_glow(), 10.)
+                } else if row.running {
+                    (theme::nn_row_running_glow(), 16.)
+                } else if card_open {
+                    (theme::nn_row_open_glow(), 14.)
+                } else {
+                    (theme::nn_row_card_glow(), 10.)
+                };
+                row_el = row_el.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), glow).blur_radius(px(glow_blur)),
+                    BoxShadow::new(px(0.), px(4.), theme::nn_row_card_shadow())
+                        .blur_radius(px(12.)),
+                ]);
                 // Sidebar task step 2: the row's content by kind. Sessions
                 // task STEP 3: a renamed row's content is the rename text
                 // box instead — the label edits in place.
@@ -234,9 +259,9 @@ impl ChatView {
                             ),
                     );
                 } else if row.running {
-                    row_el = row_el.children(running_row_children(row, live.as_ref(), &clock));
+                    row_el = row_el.children(running_row_children(row, live.as_ref(), &clock, title_color));
                 } else if is_task {
-                    row_el = row_el.children(task_row_children(row, &clock, &folder));
+                    row_el = row_el.children(task_row_children(row, &clock, &folder, title_color));
                 } else {
                     row_el = row_el.children(quick_row_children(row, &clock));
                 }
@@ -630,8 +655,8 @@ impl ChatView {
                         ),
                 )
                 // Sessions task STEP 3: the search field under "New
-                // session" — the text box's colours (sunken `#040C13`,
-                // 1 px `#1D5561` edge that turns cyan with focus, radius
+                // session" — the text box's colours (sunken `#02060A`,
+                // 1 px `#124752` edge that turns cyan with focus, radius
                 // 8). Typing filters the rows by label and folder at once;
                 // from three characters, after a 300 ms pause, it also asks
                 // the engine (`session/search`). Esc clears the field;
@@ -675,7 +700,7 @@ impl ChatView {
     }
 
     /// Sessions task STEP 3: the sidebar's search field — the text box's
-    /// colours (the dock's sunken `#040C13`, the 1 px `#1D5561` edge that
+    /// colours (the dock's sunken `#02060A`, the 1 px `#124752` edge that
     /// turns cyan with focus, radius 8), the live row filter's input and
     /// the home of the debounced `session/search` (session_actions.rs).
     /// Esc clears the field; with an empty field the action goes on to the
@@ -966,7 +991,12 @@ pub(crate) fn split_label_prefix(label: &str) -> (Option<String>, String) {
 /// status but `completed` writes its word ("stopped", "failed", "cut",
 /// "interrupted") in place of the worked time. Added lines in green, removed
 /// in red, both softened. Parts with no value are left out.
-fn task_row_children(row: &SessionRow, clock: &str, folder: &str) -> Vec<AnyElement> {
+fn task_row_children(
+    row: &SessionRow,
+    clock: &str,
+    folder: &str,
+    title_color: Hsla,
+) -> Vec<AnyElement> {
     let (prefix, title) = split_label_prefix(&row.label);
     let (mark, mark_color, end_word) = if row.waiting_approval {
         ("○", theme::nn_amber(), Some("WAITING FOR YOU"))
@@ -978,7 +1008,10 @@ fn task_row_children(row: &SessionRow, clock: &str, folder: &str) -> Vec<AnyElem
         .min_w_0()
         .text_size(theme::TEXT_BODY)
         .font_weight(FontWeight::BOLD)
-        .text_color(theme::nn_new_session_text())
+        // Neon over darkness point 3 (Juan 2026-12-24): the title's
+        // colour reads the state — #D8BCC9 on the normal card, the lit
+        // #FFD6E8 on the open, running and waiting ones.
+        .text_color(title_color)
         .line_clamp(2)
         .child(title);
     // The info line: prefix · folder · worked (or the status word) ·
@@ -1072,7 +1105,9 @@ fn task_row_children(row: &SessionRow, clock: &str, folder: &str) -> Vec<AnyElem
 
 /// The running row's children (status strip task STEP 4): the mark and a
 /// column with the title, the status line and the current task item. The
-/// title carries the same pale pink 700 styling as every task title; a
+/// title carries the same pale pink 700 styling as every task title (Neon
+/// over darkness point 3, Juan 2026-12-24: the running card keeps the lit
+/// #FFD6E8 — the colour comes in as `title_color`); a
 /// label's short prefix leads the status line lower-cased. The status line
 /// reads "RUNNING {step_text} · {elapsed} · {eta}" (cyan) — the step text
 /// is the count of the live task list ("STEP 3/4", or "TASK 3/4" when the
@@ -1089,6 +1124,7 @@ fn running_row_children(
     row: &SessionRow,
     live: Option<&RunningLive>,
     clock: &str,
+    title_color: Hsla,
 ) -> Vec<AnyElement> {
     let (prefix, title) = split_label_prefix(&row.label);
     let title_el = div()
@@ -1096,7 +1132,7 @@ fn running_row_children(
         .min_w_0()
         .text_size(theme::TEXT_BODY)
         .font_weight(FontWeight::BOLD)
-        .text_color(theme::nn_new_session_text())
+        .text_color(title_color)
         .line_clamp(2)
         .child(title);
     // The status line: the prefix first, then RUNNING/WAITING, the step

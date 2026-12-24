@@ -429,43 +429,54 @@ impl ChatView {
         dock: bool,
     ) -> (Option<AnyElement>, AnyElement, AnyElement) {
         // Window task: both cards draw the same rows — the sunken text box,
-        // the chips and the solid Send/Stop buttons.
+        // the chips and the Send/Stop buttons. Neon over darkness (Juan
+        // 2026-12-24): the buttons are near-black fills with a 1 px neon
+        // edge — Send's fill `#03141B` with the cyan border and arrow,
+        // Stop's fill `#16050E` with the magenta border and square; on
+        // hover the fill takes the border colour at alpha 0x33.
         let send_disabled = !self.send_enabled();
         // Window task: Send/Stop are 32 x 32 px buttons with radius 8 —
-        // Send cyan with the kit's up arrow, Stop magenta with a filled
-        // 11 px square — in both cards.
+        // Send with the kit's up arrow, Stop with a filled 11 px square —
+        // in both cards.
         let send_button = if self.active_running() {
             let mut button = Button::new("send");
-            // Stop: solid `#FF2E88` with a filled 11 px `#2B0014` square.
+            // Stop: fill `#16050E`, 1 px `#FF2E88` border, `#FF2E88`
+            // square; hover paints the border colour at 0x33 (theme.rs).
             button = button
                 .custom(
                     ButtonCustomVariant::new(cx)
-                        .color(theme::dock_stop_bg())
-                        .foreground(theme::dock_stop_text())
-                        .hover(theme::dock_stop_bg())
-                        .active(theme::dock_stop_bg()),
+                        .color(theme::nn_magenta())
+                        .foreground(theme::nn_magenta())
+                        .hover(theme::dock_stop_hover_bg())
+                        .active(theme::dock_stop_hover_bg()),
                 )
                 .bg(theme::dock_stop_bg())
-                .text_color(theme::dock_stop_text())
+                .border_1()
+                .border_color(theme::nn_magenta())
+                .text_color(theme::nn_magenta())
                 .rounded(px(8.))
                 .w(px(32.))
                 .h(px(32.))
-                .child(div().w(px(11.)).h(px(11.)).bg(theme::dock_stop_text()))
+                .child(div().w(px(11.)).h(px(11.)).bg(theme::nn_magenta()))
                 .when(send_disabled, |this| this.opacity(0.5));
             button
         } else {
             let mut button = Button::new("send");
-            // Send: solid cyan with the kit's up arrow in `#04141B`.
+            // Send: fill `#03141B`, 1 px `#22E4F2` border, the kit's up
+            // arrow in `#22E4F2`; hover paints the border colour at 0x33
+            // (theme.rs).
             button = button
                 .custom(
                     ButtonCustomVariant::new(cx)
                         .color(theme::nn_cyan())
-                        .foreground(theme::dock_send_text())
-                        .hover(theme::nn_cyan())
-                        .active(theme::nn_cyan()),
+                        .foreground(theme::nn_cyan())
+                        .hover(theme::dock_send_hover_bg())
+                        .active(theme::dock_send_hover_bg()),
                 )
-                .bg(theme::nn_cyan())
-                .text_color(theme::dock_send_text())
+                .bg(theme::dock_send_bg())
+                .border_1()
+                .border_color(theme::nn_cyan())
+                .text_color(theme::nn_cyan())
                 .rounded(px(8.))
                 .icon(IconName::ArrowUp)
                 .w(px(32.))
@@ -913,8 +924,9 @@ impl ChatView {
 
     pub(crate) fn composer_card(&self, window: &Window, cx: &mut Context<Self>, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, _tokens: &SemanticThemeTokens) -> Div {
         // Piece 10 step 6b: one composer card used in both states. The
-        // card carries the skin's surfaces — `#081820E0` over the
-        // wallpaper, a 10 px rounding, the `--nn-line` edge and the drop
+        // card carries the skin's surfaces — `#03090DEB` over the
+        // wallpaper (Neon over darkness, Juan 2026-12-24; it was
+        // `#081820E0`), a 10 px rounding, the `--nn-line` edge and the drop
         // shadow (`0 8px 30px #00000066`) — and the edge turns
         // `--nn-cyan` while the textarea has focus (the kit paints no
         // focus band of its own once the appearance is off). Window dock

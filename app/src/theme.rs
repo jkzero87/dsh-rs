@@ -46,16 +46,18 @@ pub fn nn_dim_ink() -> Hsla {
     Hsla::from(rgb(0xB4CACD))
 }
 
-/// `--nn-card` `#081820E0`: the composer and user-bubble card, over the
-/// wallpaper.
+/// `--nn-card`: the composer and user-bubble card, over the wallpaper.
+/// Neon over darkness (Juan 2026-12-24): `#03090D` at alpha `0xEB` — the
+/// card sinks into the darkness and only its edges carry colour.
 pub fn nn_card() -> Hsla {
-    nn_hex(0x081820, 0xE0)
+    nn_hex(0x03090D, 0xEB)
 }
 
-/// `--nn-card-solid` `#0A1C24`: opaque card fill (the approval card cannot
-/// show the wallpaper through it without a live blur).
+/// `--nn-card-solid`: opaque card fill (the approval card cannot
+/// show the wallpaper through it without a live blur). Neon over darkness
+/// (Juan 2026-12-24): `#050E14`.
 pub fn nn_card_solid() -> Hsla {
-    Hsla::from(rgb(0x0A1C24))
+    Hsla::from(rgb(0x050E14))
 }
 
 /// Markdown table header row: [`nn_card_solid`] one step lighter toward
@@ -64,15 +66,15 @@ pub fn nn_card_solid() -> Hsla {
 /// now sits on the card colour and the header is slightly lighter. The lift is
 /// guarded by `table_head_reads_as_one_step_above_the_body` at the bottom.
 pub fn nn_table_head() -> Hsla {
-    // #0F2B32: nn_card_solid #0A1C24 with each channel lifted ~35% of the way
-    // to nn_line #17474D (10,28,36 -> 15,43,50).
-    Hsla::from(rgb(0x0F2B32))
+    // Neon over darkness (Juan 2026-12-24): #0A1D24, nn_card_solid #050E14
+    // lifted toward nn_line #124048 (5,14,20 -> 10,29,36).
+    Hsla::from(rgb(0x0A1D24))
 }
 
-/// `--nn-line` `#17474D`: hairlines — borders, the scrollbar thumb, the
-/// composer edge.
+/// `--nn-line`: hairlines — borders, the scrollbar thumb, the composer
+/// edge. Neon over darkness (Juan 2026-12-24): `#124048`.
 pub fn nn_line() -> Hsla {
-    Hsla::from(rgb(0x17474D))
+    Hsla::from(rgb(0x124048))
 }
 
 /// `--nn-cyan` `#22E4F2`: accent — the sidebar edge, row hovers, focus ring,
@@ -142,19 +144,20 @@ pub fn nn_title_bar() -> Hsla {
 }
 
 /// The title bar's three coloured sections (Rustia redesign 1, Juan
-/// 2026-12-24): the brand cell `#0B3A46`, the project and task cells
-/// `#281E60` and the GPU cell `#5C143E`, each at 85% alpha so the
-/// wallpaper's light shows through.
+/// 2026-12-24): the brand cell, the project and task cells and the GPU
+/// cell. Neon over darkness (Juan 2026-12-24): `#03151A`, `#0A0818` and
+/// `#16050E`, each at 92% alpha — almost black, the neon lives in the
+/// lines between them.
 pub fn nn_title_left() -> Hsla {
-    nn_hex(0x0B3A46, 0xD9)
+    nn_hex(0x03151A, 0xEB)
 }
 
 pub fn nn_title_middle() -> Hsla {
-    nn_hex(0x281E60, 0xD9)
+    nn_hex(0x0A0818, 0xEB)
 }
 
 pub fn nn_title_right() -> Hsla {
-    nn_hex(0x5C143E, 0xD9)
+    nn_hex(0x16050E, 0xEB)
 }
 
 /// The title bar's status badges (Juan 2026-12-23): "n WORKING" is a
@@ -185,10 +188,12 @@ pub fn nn_gpu_hot() -> Hsla {
     Hsla::from(rgb(0xD9A441))
 }
 
-/// New-session button: fill `#FF2E8812`, border `#FF2E8899`, text `#FFD6E8`,
-/// glow `0 0 10px #FF2E8833` (skin.css).
+/// New-session button: fill `#0A0308EB` (Neon over darkness, Juan
+/// 2026-12-24 — the fill was the magenta tint `#FF2E8812`), border
+/// `#FF2E8899`, text `#FFD6E8`, glow `0 0 10px #FF2E8833` (skin.css);
+/// the border, the text and the glow stay as they were.
 pub fn nn_new_session_bg() -> Hsla {
-    nn_hex(0xFF2E88, 0x12)
+    nn_hex(0x0A0308, 0xEB)
 }
 
 pub fn nn_new_session_border() -> Hsla {
@@ -216,25 +221,57 @@ pub fn nn_row_hover() -> Hsla {
 // colours for the open session and the running one.
 // ---------------------------------------------------------------------------
 
-/// The resting card edge: `#1C8F9C`.
+/// The resting card edge: `#124752` (Neon over darkness, Juan
+/// 2026-12-24; the resting hairline was `#1C8F9C`).
 pub fn nn_row_card_border() -> Hsla {
-    Hsla::from(rgb(0x1C8F9C))
+    Hsla::from(rgb(0x124752))
 }
 
-/// The resting card fill: `#061E28` at alpha `0xE0`, over the wallpaper.
+/// The resting card fill: `#02060A` at alpha `0xEB` (Neon over darkness,
+/// Juan 2026-12-24), over the wallpaper. The quick chats and the card
+/// waiting for approval wear it too.
 pub fn nn_row_card_bg() -> Hsla {
-    nn_hex(0x061E28, 0xE0)
+    nn_hex(0x02060A, 0xEB)
 }
 
-/// The open session's and the running session's card fill: `#084250` at
-/// alpha `0xE0`. Their edge is [`nn_cyan`] `#22E4F2`.
+/// The open session's and the running session's card fill: `#03141B` at
+/// alpha `0xF0` (Neon over darkness, Juan 2026-12-24). Their edge is
+/// [`nn_cyan`] `#22E4F2`.
 pub fn nn_row_open_bg() -> Hsla {
-    nn_hex(0x084250, 0xE0)
+    nn_hex(0x03141B, 0xF0)
 }
 
-/// The running card's shadow: `#22E4F2` at alpha `0x55`, 14 px blur.
-pub fn nn_row_running_glow() -> Hsla {
+/// The normal card's glow: `#22E4F2` at alpha `0x1A`, 10 px blur
+/// (Neon over darkness, Juan 2026-12-24).
+pub fn nn_row_card_glow() -> Hsla {
+    nn_hex(0x22E4F2, 0x1A)
+}
+
+/// The open session's glow: `#22E4F2` at alpha `0x55`, 14 px blur
+/// (Neon over darkness, Juan 2026-12-24).
+pub fn nn_row_open_glow() -> Hsla {
     nn_hex(0x22E4F2, 0x55)
+}
+
+/// The running card's shadow: `#22E4F2` at alpha `0x80`, 16 px blur
+/// (Neon over darkness, Juan 2026-12-24; the open session's glow was
+/// the running card's until now).
+pub fn nn_row_running_glow() -> Hsla {
+    nn_hex(0x22E4F2, 0x80)
+}
+
+/// The black shadow every card carries under its glow (Neon over
+/// darkness, Juan 2026-12-24): `#000000` at alpha `0xBF`, 12 px blur,
+/// 4 px down.
+pub fn nn_row_card_shadow() -> Hsla {
+    nn_hex(0x000000, 0xBF)
+}
+
+/// The resting card's title: `#D8BCC9` (Neon over darkness, Juan
+/// 2026-12-24). The open session, the running one and the card waiting
+/// for approval keep the lit `#FFD6E8` of [`nn_new_session_text`].
+pub fn nn_row_title() -> Hsla {
+    Hsla::from(rgb(0xD8BCC9))
 }
 
 /// The running card's progress bar track: `#17474D` (the same colour as
@@ -636,21 +673,23 @@ pub fn dock_edge_to() -> Hsla {
     Hsla::from(rgb(0xFF2E88))
 }
 
-/// The soft cyan glow under the edge: `#22E4F2` at alpha `0x59`, blurred.
+/// The soft cyan glow under the edge: `#22E4F2` at alpha `0x40` (Neon over
+/// darkness, Juan 2026-12-24; it was `0x59`), blurred 8 px at the use.
 pub fn dock_edge_glow() -> Hsla {
-    nn_hex(0x22E4F2, 0x59)
+    nn_hex(0x22E4F2, 0x40)
 }
 
-/// The dock background's top stop: `#0E2431`. The gradient runs down to
+/// The dock background's top stop: `#050E14` (Neon over darkness, Juan
+/// 2026-12-24; it was `#0E2431`). The gradient runs down to
 /// [`dock_bg_bottom`], opaque.
 pub fn dock_bg_top() -> Hsla {
-    Hsla::from(rgb(0x0E2431))
+    Hsla::from(rgb(0x050E14))
 }
 
-/// The dock background's bottom stop: `#07131C`. The cells' gradients also
-/// end here.
+/// The dock background's bottom stop: `#020609` (Neon over darkness, Juan
+/// 2026-12-24; it was `#07131C`). The cells' gradients also end here.
 pub fn dock_bg_bottom() -> Hsla {
-    Hsla::from(rgb(0x07131C))
+    Hsla::from(rgb(0x020609))
 }
 
 /// The step counter's tag: a small solid cyan fill — `#22E4F2`, the same
@@ -692,16 +731,18 @@ pub fn seal_line_next() -> Hsla {
     Hsla::from(rgb(0x4A4688))
 }
 
-/// The text box: sunken, `#040C13`, with a 1 px `#1D5561` border and
+/// The text box: sunken, `#02060A` (Neon over darkness, Juan 2026-12-24;
+/// it was `#040C13`), with a 1 px `#124752` border (it was `#1D5561`) and
 /// radius 8; [`dock_textbox_focus`] — `#22E4F2`, [`nn_cyan`] — while the
 /// textarea has focus.
 pub fn dock_textbox_bg() -> Hsla {
-    Hsla::from(rgb(0x040C13))
+    Hsla::from(rgb(0x02060A))
 }
 
-/// The text box's resting border: `#1D5561`.
+/// The text box's resting border: `#124752` (Neon over darkness, Juan
+/// 2026-12-24; it was `#1D5561`).
 pub fn dock_textbox_border() -> Hsla {
-    Hsla::from(rgb(0x1D5561))
+    Hsla::from(rgb(0x124752))
 }
 
 /// The text box's focused border: `#22E4F2`, the same value as
@@ -710,14 +751,29 @@ pub fn dock_textbox_focus() -> Hsla {
     Hsla::from(rgb(0x22E4F2))
 }
 
+/// The composer card's focused border (Neon over darkness, Juan
+/// 2026-12-24): `#22E4F2` at alpha `0xB3` — the session composer's card
+/// lights up while its text box has the focus.
+pub fn dock_card_focus_border() -> Hsla {
+    nn_hex(0x22E4F2, 0xB3)
+}
+
+/// The composer card's focused shadow (Neon over darkness, Juan
+/// 2026-12-24): `#22E4F2` at alpha `0x2E`, drawn as a 10 px blur with no
+/// offset (main.rs).
+pub fn dock_card_focus_glow() -> Hsla {
+    nn_hex(0x22E4F2, 0x2E)
+}
+
 // Window dock card task: the text box and its controls share one card —
-// `#030B10` background, a 1 px border (the text box's resting or focused
-// border) and radius 10. The controls are plain 15 px text on it, each with
-// a `#12303A` hover background at radius 6.
+// `#02060A` background (Neon over darkness, Juan 2026-12-24; it was
+// `#030B10`), a 1 px border (the text box's resting or focused border) and
+// radius 10. The controls are plain 15 px text on it, each with a
+// `#12303A` hover background at radius 6.
 /// The dock card's background — the one surface behind the text box and the
-/// controls row: `#030B10`.
+/// controls row: `#02060A` (Neon over darkness, Juan 2026-12-24).
 pub fn dock_card_bg() -> Hsla {
-    Hsla::from(rgb(0x030B10))
+    Hsla::from(rgb(0x02060A))
 }
 
 /// The dock controls' plain text — the folder: `#7FD6DE`.
@@ -750,20 +806,30 @@ pub fn dock_control_hover_bg() -> Hsla {
     Hsla::from(rgb(0x12303A))
 }
 
-/// Stop: solid `#FF2E88` — the same value as [`nn_magenta`] — with
+/// Stop (Neon over darkness, Juan 2026-12-24): fill `#16050E`, 1 px
+/// `#FF2E88` border, `#FF2E88` square. The fill was solid `#FF2E88` with
 /// `#2B0014` text.
 pub fn dock_stop_bg() -> Hsla {
-    Hsla::from(rgb(0xFF2E88))
+    Hsla::from(rgb(0x16050E))
 }
 
-/// Stop's text: `#2B0014`.
-pub fn dock_stop_text() -> Hsla {
-    Hsla::from(rgb(0x2B0014))
+/// Stop's hover fill (Neon over darkness, Juan 2026-12-24): its border
+/// colour `#FF2E88` at alpha `0x33`.
+pub fn dock_stop_hover_bg() -> Hsla {
+    nn_hex(0xFF2E88, 0x33)
 }
 
-/// Send: solid cyan — [`nn_cyan`], `#22E4F2` — with `#04141B` text.
-pub fn dock_send_text() -> Hsla {
-    Hsla::from(rgb(0x04141B))
+/// Send's fill (Neon over darkness, Juan 2026-12-24): `#03141B`, with a
+/// 1 px `#22E4F2` border and a `#22E4F2` arrow. The fill was solid cyan
+/// with `#04141B` text.
+pub fn dock_send_bg() -> Hsla {
+    Hsla::from(rgb(0x03141B))
+}
+
+/// Send's hover fill (Neon over darkness, Juan 2026-12-24): its border
+/// colour `#22E4F2` at alpha `0x33`.
+pub fn dock_send_hover_bg() -> Hsla {
+    nn_hex(0x22E4F2, 0x33)
 }
 
 /// The cells' 1 px separators: `#123039`.
@@ -783,9 +849,11 @@ pub fn dock_bar_track() -> Hsla {
     Hsla::from(rgb(0x12303A))
 }
 
-/// CONTEXT: tint `#1C1C3A`, label `#8FA8FF`.
+/// CONTEXT: tint `#0B0B16` — the same hue as `#1C1C3A`, darkened until its
+/// largest channel is `0x16` (Neon over darkness, Juan 2026-12-24) — label
+/// `#8FA8FF`.
 pub fn dock_cell_context_tint() -> Hsla {
-    Hsla::from(rgb(0x1C1C3A))
+    Hsla::from(rgb(0x0B0B16))
 }
 
 /// CONTEXT's label colour: `#8FA8FF`.
@@ -804,10 +872,11 @@ pub fn dock_context_bar_to() -> Hsla {
     Hsla::from(rgb(0xFF2E88))
 }
 
-/// TOKENS: tint `#321328`, label and read share `#FF7DB8`, written share
-/// `#B0205F`.
+/// TOKENS: tint `#160812` — the same hue as `#321328`, darkened until its
+/// largest channel is `0x16` (Neon over darkness, Juan 2026-12-24) — label
+/// and read share `#FF7DB8`, written share `#B0205F`.
 pub fn dock_cell_tokens_tint() -> Hsla {
-    Hsla::from(rgb(0x321328))
+    Hsla::from(rgb(0x160812))
 }
 
 /// TOKENS's label colour and read share: `#FF7DB8`.
@@ -820,10 +889,11 @@ pub fn dock_tokens_written() -> Hsla {
     Hsla::from(rgb(0xB0205F))
 }
 
-/// SPEED: tint `#241A3E`, label and newest column `#B9A8FF`; the older
-/// columns are `#7D63E0`.
+/// SPEED: tint `#0D0916` — the same hue as `#241A3E`, darkened until its
+/// largest channel is `0x16` (Neon over darkness, Juan 2026-12-24) — label
+/// and newest column `#B9A8FF`; the older columns are `#7D63E0`.
 pub fn dock_cell_speed_tint() -> Hsla {
-    Hsla::from(rgb(0x241A3E))
+    Hsla::from(rgb(0x0D0916))
 }
 
 /// SPEED's label colour and newest column: `#B9A8FF`.
@@ -870,10 +940,10 @@ mod tests {
     use super::{
         nn_accent, nn_accent_foreground, nn_amber, nn_bg, nn_card_solid, nn_cyan, nn_diff_add_bg,
         nn_diff_add_fg, nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink, nn_hud_label, nn_ink,
-        nn_table_head, register_embedded_fonts, dock_bg_top, dock_cell_context_color,
+        nn_magenta, nn_table_head, register_embedded_fonts, dock_bg_top, dock_cell_context_color,
         dock_cell_context_tint, dock_cell_muted, dock_cell_speed_color, dock_cell_speed_tint,
-        dock_cell_tokens_color, dock_cell_tokens_tint, dock_send_text, dock_stop_bg,
-        dock_stop_text, dock_tag_bg, dock_tag_text, dock_textbox_bg, DOSSIS_FAMILY, MONO,
+        dock_cell_tokens_color, dock_cell_tokens_tint, dock_send_bg, dock_stop_bg, dock_tag_bg,
+        dock_tag_text, dock_textbox_bg, DOSSIS_FAMILY, MONO,
     };
     use gpui::{font, px, FontWeight, Hsla, TextSystem};
     use std::sync::OnceLock;
@@ -1104,14 +1174,16 @@ mod tests {
     // Window dock task STEP 3: every text colour the dock draws must read at
     // the 4.5:1 floor on the surface it sits on. The cells' surfaces are the
     // tint at the top of each cell's gradient (the gradient only darkens
-    // towards #07131C, so the tint is the worst case); the amber TIME values
-    // sit on the TIME tint like any other value.
+    // towards #020609, so the tint is the worst case); the amber TIME values
+    // sit on the TIME tint like any other value. Neon over darkness (Juan
+    // 2026-12-24): Send and Stop inverted — the arrow and the square are
+    // the neon colours on the near-black fills.
     #[test]
     fn dock_text_reads_at_the_contrast_floor() {
         let pairs: &[(&str, Hsla, Hsla)] = &[
             ("step tag text on tag", dock_tag_text(), dock_tag_bg()),
-            ("Send text on Send", dock_send_text(), nn_cyan()),
-            ("Stop text on Stop", dock_stop_text(), dock_stop_bg()),
+            ("Send arrow on Send", nn_cyan(), dock_send_bg()),
+            ("Stop square on Stop", nn_magenta(), dock_stop_bg()),
             (
                 "text box text",
                 nn_ink(),
@@ -1180,7 +1252,7 @@ mod tests {
 
     /// dock-polish task STEP 1: the dock cells' detail line reads at 7:1 or
     /// better on every cell tint. The tint is the worst case — the cell's
-    /// gradient only darkens towards `#07131C` below it.
+    /// gradient only darkens towards `#020609` below it.
     #[test]
     fn dock_detail_line_clears_seven_to_one() {
         let pairs = [

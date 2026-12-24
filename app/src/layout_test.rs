@@ -6549,6 +6549,89 @@ async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
     check_cells(&capture, 960., 700.);
 }
 
+/// Neon over darkness point 4 (Juan 2026-12-24): at 1364x900 with a 357 px
+/// sidebar and a session whose last turn ended "completed", the end sign
+/// centres over the task cell — its centre within 1 px of the cell's centre
+/// on both axes — and the time and its detail end 14 px from the cell's
+/// right edge, 1 px of tolerance.
+#[gpui_kit::test]
+async fn end_sign_centres_and_time_sits_at_the_right_edge(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, 1364., 900., move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = Some(357.);
+            view.sidebar = true;
+            // The session's row: one finished turn, 8 s of worked time.
+            view.rows.push(SessionRow {
+                id: "sess-worked".into(),
+                label: "Session".into(),
+                cwd: CWD.into(),
+                updated: 0,
+                running: false,
+                waiting_approval: false,
+                last_end: "completed".into(),
+                worked_ms: 8_000,
+                turns: 1,
+                files_changed: None,
+                added: None,
+                removed: None,
+                archived: false,
+            });
+            view.open_session("sess-worked", cx);
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds for `{name}`; captured: {:?}", bounds.keys().collect::<Vec<_>>()))
+    };
+    let cell = get("task-cell");
+    let sign = get("end-sign");
+    let time = get("task-time");
+    assert!(
+        sign.size.width > px(0.) && sign.size.height > px(0.),
+        "the end sign collapsed: {sign:?}"
+    );
+    // The sign's centre is the whole cell's centre, 1 px of tolerance.
+    let cell_cx = f32::from(cell.origin.x) + f32::from(cell.size.width) / 2.;
+    let cell_cy = f32::from(cell.origin.y) + f32::from(cell.size.height) / 2.;
+    let sign_cx = f32::from(sign.origin.x) + f32::from(sign.size.width) / 2.;
+    let sign_cy = f32::from(sign.origin.y) + f32::from(sign.size.height) / 2.;
+    assert!(
+        (sign_cx - cell_cx).abs() <= 1. && (sign_cy - cell_cy).abs() <= 1.,
+        "the end sign does not centre over the task cell: sign ({sign_cx}, {sign_cy}) vs cell ({cell_cx}, {cell_cy})"
+    );
+    // The time ends 14 px from the cell's right edge.
+    let cell_right = f32::from(cell.origin.x) + f32::from(cell.size.width);
+    let time_right = f32::from(time.origin.x) + f32::from(time.size.width);
+    assert!(
+        (time_right - (cell_right - 14.)).abs() <= 1.,
+        "the time does not end 14 px from the cell's right edge: {time_right} vs {}",
+        cell_right - 14.
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Rustia redesign 2 (Juan 2026-12-24): the logo above New session and a
 // card per chat.
