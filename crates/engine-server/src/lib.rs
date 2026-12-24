@@ -423,14 +423,15 @@ impl Driver {
         bgen.push(b'\n');
         // The max_new the BGEN carries ("BGEN 0 <max><keys> #<handle>", every
         // key starting with a space, so the third word is the max alone): the
-        // ended-in-thinking check and the second pass's budget count against it.
+        // budget-clipping check counts against it.
         let bgen_max: i64 = String::from_utf8_lossy(&bgen)
             .split_whitespace()
             .nth(2)
             .and_then(|w| w.parse().ok())
             .unwrap_or(0);
         // The request's own max_new, before the thinking budget narrows it:
-        // the budget-wrap case checks the BGEN's max against it.
+        // the budget-wrap case checks the BGEN's max against it, and a reply
+        // that ends inside the thinking keeps its room against it.
         let req_max = request_max_tokens(request, &self.inner.cfg);
         self.write(&bgen)?;
 
@@ -499,10 +500,10 @@ impl Driver {
                 let cont: Option<(&str, i64)> = if finish == "stop"
                     && stream.bdone_stops_inside_thinking(&line)
                     && !token.is_cancelled()
-                    && bgen_max - tokens_made >= 2
+                    && req_max - tokens_made >= 2
                 {
                     eprintln!("engine-server: the model ended while thinking, closing it for an answer");
-                    Some(("</think>", bgen_max - tokens_made))
+                    Some(("</think>", req_max - tokens_made))
                 } else if finish == "length" && bgen_max < req_max && !token.is_cancelled() {
                     // The budget clipped the run: the reply goes on with the
                     // request's own room. Inside the reasoning with nothing

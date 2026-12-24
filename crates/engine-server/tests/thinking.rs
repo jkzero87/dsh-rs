@@ -7,6 +7,9 @@
 //! - a reply that ends in the thinking and then answers with a tool call:
 //!   the driver sends MORE with the closing text, the second pass answers
 //!   with the tool call, and the stream ends with tool_calls;
+//! - a request whose max_completion_tokens is over the budget that ends in
+//!   the thinking: the second BGEN carries the request's own room — the
+//!   request's max minus the first pass's tokens, not the budget's left;
 //! - a second ending in the thinking: the thinking is closed once per
 //!   request, so no third pass runs and the reply ends at the second
 //!   pass's BDONE;
@@ -130,6 +133,46 @@ fn more_lens(path: &Path) -> Vec<usize> {
     lens
 }
 
+/// The max word of every BGEN command in the stdin log, in order: the walk
+/// skips the bodies — PROMPT and MORE announce their size — so a body's bytes
+/// never read as a command (a MORE body has no trailing newline, so the line
+/// after it would otherwise fuse with it).
+fn bgen_maxes(path: &Path) -> Vec<i64> {
+    let data = fs::read(path).unwrap_or_default();
+    let mut maxes = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some(nl) = data[pos..].iter().position(|b| *b == b'\n') else {
+            break; // a partial line: not yet a command
+        };
+        let line = String::from_utf8_lossy(&data[pos..pos + nl]).into_owned();
+        let words: Vec<&str> = line.split(' ').collect();
+        let kind = words.first().copied().unwrap_or("");
+        let body_len: Option<usize> = match kind {
+            "PROMPT" => words.get(1).and_then(|w| w.parse().ok()),
+            "MORE" => words.get(2).and_then(|w| w.parse().ok()),
+            // "BGEN 0 <max><keys> #<handle>": every key starts with a space,
+            // so the third word is the max alone.
+            "BGEN" => {
+                maxes.push(words.get(2).and_then(|w| w.parse().ok()).unwrap_or(i64::MIN));
+                None
+            }
+            _ => None,
+        };
+        pos = match body_len {
+            Some(n) => {
+                let body_end = pos + nl + 1 + n;
+                if body_end > data.len() {
+                    break; // a partial body: the log stops here for now
+                }
+                body_end
+            }
+            None => pos + nl + 1,
+        };
+    }
+    maxes
+}
+
 /// The request of the thinking scenarios: a user message, a stream, a budget
 /// far above what the scripts emit.
 fn request(extra: serde_json::Value) -> serde_json::Value {
@@ -185,6 +228,56 @@ fn a_reply_that_ends_in_the_thinking_then_answers_with_a_tool_call() {
         kinds,
         vec!["PROMPT", "PMATCH", "BGEN", "MORE", "BGEN", "BSTOP", "PFREE"],
         "one MORE between the two passes, then the run closes"
+    );
+}
+
+/// A request whose max_completion_tokens is over the thinking budget and the
+/// model ends inside the thinking: the second pass keeps the request's own
+/// room — the request's max minus the first pass's tokens — as the budget
+/// case does, not what is left of the thinking budget.
+#[test]
+fn ending_inside_the_thinking_keeps_the_requests_room() {
+    let stdin_log = workspace("scratch/e5/thinking-stdin-room.log");
+    let mut driver = spawn_engine("tool_call", &stdin_log);
+    let req = request(json!({
+        "max_completion_tokens": 100,
+        "reasoning_budget": 20,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        }]
+    }));
+    let token = Arc::new(CancelToken::new());
+    let mut out: Vec<u8> = Vec::new();
+    let ran = driver
+        .chat_stream_token(&req, token, &mut |piece: &[u8]| {
+            out.extend_from_slice(piece);
+            true
+        })
+        .expect("the reply completes");
+    assert!(ran, "the reply completed");
+    let text = String::from_utf8_lossy(&out).into_owned();
+    assert!(
+        text.contains("\"finish_reason\": \"tool_calls\""),
+        "the reply ends with tool_calls: {text}"
+    );
+    assert!(text.contains("data: [DONE]"), "the stream ends: {text}");
+    let kinds = stdin_kinds(&stdin_log);
+    assert_eq!(
+        kinds,
+        vec!["PROMPT", "PMATCH", "BGEN", "MORE", "BGEN", "BSTOP", "PFREE"],
+        "one MORE between the two passes, then the run closes"
+    );
+    // The first pass: the 12 bytes of "let me think" and the stop — 13
+    // tokens. The BGEN's max was the budget (20), under the request's own
+    // max (100): the second BGEN carries the request's room, 100 - 13.
+    assert_eq!(
+        bgen_maxes(&stdin_log),
+        vec![20, 100 - 13],
+        "the second BGEN carries the request's max minus the first pass's tokens"
     );
 }
 
