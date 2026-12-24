@@ -77,11 +77,12 @@ pub struct ChatStream<'a> {
     /// Whether the reply may open a thinking block (see [`thinking_on`]).
     thinking: bool,
     /// The `</think>` control token id. The reply parser leaves the Reasoning
-    /// state only at this token (engine-reply lib.rs:364-372), which emits no
+    /// state only at this token (engine-reply lib.rs:356-367), which emits no
     /// event, and never returns: service.py:312 counts `thinking_n` before
     /// each feed, so reasoning_tokens (openai.py:158) is the index of the
-    /// first `</think>` T line, or n when none arrives. engine-reply has no
-    /// public state accessor — that is the gap this scans around.
+    /// first `</think>` T line, or n when none arrives. The parser now also
+    /// reports its state ([`ReplyParser::in_reasoning_holding_nothing`], the
+    /// ended_thinking check); this id stays for the reasoning_tokens scan.
     think_close_id: Option<u32>,
     /// len(ids): the prompt's token count (openai.py:152). The caller supplies
     /// it (with_prompt_info), or the block's "PROMPT <handle> <ntok>" reply
@@ -119,6 +120,23 @@ pub struct ChatStream<'a> {
     stop_ids: Vec<u32>,
     /// A stop id was seen: the reply ended, no token may follow.
     stopped: bool,
+    /// The first pass's figures when the reply continued after the model ended
+    /// inside the thinking ([`ChatStream::continue_after_thinking_end`]): the
+    /// last BDONE sums the tokens, ms, drafts and windows with them, and the
+    /// prompt figures stay the first pass's.
+    continued: Option<ContinuedFigures>,
+}
+
+/// The first pass's figures, kept when the reply continued after the model
+/// ended inside the thinking.
+struct ContinuedFigures {
+    /// The reply's count when the second pass began: the first pass's tokens
+    /// with the end token taken out and the added ids counted in.
+    tokens: i64,
+    decode_ms: f64,
+    drafts_accepted: i64,
+    drafts_offered: i64,
+    windows: i64,
 }
 
 impl<'a> ChatStream<'a> {
@@ -176,6 +194,7 @@ impl<'a> ChatStream<'a> {
             done_stats: None,
             stop_ids,
             stopped: false,
+            continued: None,
         }
     }
 
@@ -212,6 +231,11 @@ impl<'a> ChatStream<'a> {
             return out;
         }
         if let Some(rest) = engine_line.strip_prefix("DONE") {
+            // The second pass's DONE adds nothing: the prompt figures are the
+            // first pass's (the reply continued after an ended thinking).
+            if self.continued.is_some() {
+                return out;
+            }
             // The real slot protocol's prompt-phase DONE (generated == 0,
             // 17 words): the prompt figures the BDONE line's timings needs
             // (service_core.py:156-181); it yields no chunk — the service's
@@ -286,6 +310,11 @@ impl<'a> ChatStream<'a> {
             return out;
         }
         if let Some(rest) = engine_line.strip_prefix("RESUME ") {
+            // The second pass's RESUME adds nothing: the prompt figures are
+            // the first pass's (the reply continued after an ended thinking).
+            if self.continued.is_some() {
+                return out;
+            }
             // "RESUME <reused> <prompt> <cap>": the reused count is the first
             // word after the prefix.
             let reused: i64 = rest
@@ -319,6 +348,81 @@ impl<'a> ChatStream<'a> {
             return out;
         }
         panic!("engine-wire: unexpected engine line {engine_line:?}");
+    }
+
+    /// Whether this BDONE line says stop and the reply is still inside the
+    /// reasoning with nothing held back: the model ended its reply inside
+    /// `<think>` (service.py:297-300: the parser is in the reasoning state
+    /// with nothing in its buffer and nothing pending). The caller may then
+    /// close the thinking and let the model go on
+    /// ([`ChatStream::continue_after_thinking_end`]), once per request; the
+    /// driver makes that once decision.
+    pub fn bdone_stops_inside_thinking(&self, bdone: &str) -> bool {
+        // The whole line: BDONE <slot> <n> <finish> <ms> <drafts accepted> ...
+        let words: Vec<&str> = bdone.split_whitespace().collect();
+        words.len() >= 4
+            && words[3] == "stop"
+            && self.parser.in_reasoning_holding_nothing()
+    }
+
+    /// Continue the reply after [`ChatStream::bdone_stops_inside_thinking`]
+    /// said yes: the end token leaves the count (it is not part of the
+    /// reply), `ids` — the ids the engine's MORE line answered with, the
+    /// text added to the prompt, the closing `</think>` — are fed as reply
+    /// tokens, and the first pass's figures are kept for the sums the last
+    /// BDONE makes. Returns the SSE bytes the added ids produce. From here
+    /// the second pass's RESUME, DONE and BADM lines add nothing to the
+    /// stream, and the last BDONE's tokens, ms, drafts and windows are the
+    /// sums of both passes while the prompt figures stay the first pass's.
+    pub fn continue_after_thinking_end(&mut self, bdone: &str, ids: &[u32]) -> Vec<u8> {
+        assert!(
+            self.bdone_stops_inside_thinking(bdone),
+            "engine-wire: continued a reply whose BDONE did not stop inside the reasoning: {bdone:?}"
+        );
+        assert!(
+            self.continued.is_none(),
+            "engine-wire: a reply continued twice: {bdone:?}"
+        );
+        // The whole line: BDONE <slot> <n> <finish> <ms> <drafts accepted> <draft_n> <windows> ...
+        let words: Vec<&str> = bdone.split_whitespace().collect();
+        assert!(
+            words.len() >= 8,
+            "engine-wire: BDONE line without its figures: {bdone:?}"
+        );
+        let decode_ms: f64 = words[4]
+            .parse()
+            .unwrap_or_else(|e| panic!("engine-wire: BDONE ms {:?}: {e}", words[4]));
+        let drafts_accepted: i64 = words[5]
+            .parse()
+            .unwrap_or_else(|e| panic!("engine-wire: BDONE drafts_accepted {:?}: {e}", words[5]));
+        let drafts_offered: i64 = words[6]
+            .parse()
+            .unwrap_or_else(|e| panic!("engine-wire: BDONE draft_n {:?}: {e}", words[6]));
+        let windows: i64 = words[7]
+            .parse()
+            .unwrap_or_else(|e| panic!("engine-wire: BDONE decode_windows {:?}: {e}", words[7]));
+        // The end token was counted when its BT line came: it is not part of
+        // the reply, it leaves the count, and the stop flag leaves with it.
+        self.n = self.n.saturating_sub(1);
+        self.stopped = false;
+        // The added ids are reply tokens: the parser sees the closing
+        // </think> (which emits no event of its own) and every count moves
+        // with them.
+        let mut out: Vec<u8> = Vec::new();
+        for &id in ids {
+            let events = self.push_token(id).unwrap_or_default();
+            self.push_events(&events, &mut out);
+        }
+        let mut first = ContinuedFigures {
+            tokens: 0,
+            decode_ms,
+            drafts_accepted,
+            drafts_offered,
+            windows,
+        };
+        first.tokens = self.n as i64;
+        self.continued = Some(first);
+        out
     }
 
     /// One reply token: count it, scan for the `</think>` boundary, feed the
@@ -548,12 +652,32 @@ impl<'a> ChatStream<'a> {
         let windows: i64 = f[6]
             .parse()
             .unwrap_or_else(|e| panic!("engine-wire: BDONE decode_windows {:?}: {e}", f[6]));
-        if n != self.n as i64 {
+        // The count check: without a continuation the line's n is the reply's
+        // whole count; with one the line carries the second pass's count and
+        // the first pass's — kept when the reply continued — stands beside it.
+        let pass1 = self.continued.take();
+        let expected = match &pass1 {
+            Some(pass1) => self.n as i64 - pass1.tokens,
+            None => self.n as i64,
+        };
+        if n != expected {
             panic!(
-                "engine-wire: BDONE n={n} but {fed} reply tokens fed in the BT lines",
-                fed = self.n
+                "engine-wire: BDONE n={n} but {expected} reply tokens fed in the BT lines"
             );
         }
+        // The last BDONE's figures: the sums of both passes when the reply
+        // continued, this pass's alone otherwise. The prompt figures — the
+        // prompt-phase DONE's stats, prompt_reused and the prompt's token
+        // count — stay the first pass's (the second pass's lines add nothing).
+        let (decode_ms, drafts_accepted, drafts_offered, windows) = match &pass1 {
+            Some(pass1) => (
+                pass1.decode_ms + decode_ms,
+                pass1.drafts_accepted + drafts_accepted,
+                pass1.drafts_offered + drafts_offered,
+                pass1.windows + windows,
+            ),
+            None => (decode_ms, drafts_accepted, drafts_offered, windows),
+        };
         let stats = self.done_stats.take().unwrap_or_else(|| {
             panic!("engine-wire: BDONE line without the block's prompt-phase DONE line")
         });
@@ -577,9 +701,9 @@ impl<'a> ChatStream<'a> {
         // they span; the keys appear only when windows is nonzero, as in all
         // 129 oracle-2 pairs. prompt_ms/read_ms come from the block's
         // prompt-phase DONE line (service_core.py:163-165).
-        let win = if windows != 0 { Some((windows, n)) } else { None };
+        let win = if windows != 0 { Some((windows, self.n as i64)) } else { None };
         let timings = self.timings_json(
-            n,
+            self.n as i64,
             stats.prompt_ms,
             decode_ms,
             drafts,

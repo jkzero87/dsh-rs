@@ -344,7 +344,13 @@ impl Driver {
     ///   of a run the engine cancelled with STOP — is read, and by the guard
     ///   on every path that ends without one, so
     ///   [`cancel_run`](Self::cancel_run) can never write a stop line for
-    ///   another request's run.
+    ///   another request's run;
+    /// - when a BDONE says stop and the reply is still inside the thinking
+    ///   with nothing held back, and the token is not cancelled and the
+    ///   max_new left is at least 2, the thinking is closed once per request
+    ///   (service.py:297-300): MORE appends the run's tokens and the closing
+    ///   `</think>` to the held prompt, a BGEN with the max_new left goes on,
+    ///   and the last BDONE's figures are the sums of both passes.
     ///
     /// Returns true when the run happened, false when the job was skipped.
     pub fn chat_stream_token(
@@ -393,6 +399,14 @@ impl Driver {
         // (the engine reads stdin line by line and would block without one).
         let mut bgen = bgen_cmd(request, &self.inner.cfg, handle);
         bgen.push(b'\n');
+        // The max_new the BGEN carries ("BGEN 0 <max><keys> #<handle>", every
+        // key starting with a space, so the third word is the max alone): the
+        // ended-in-thinking check and the second pass's budget count against it.
+        let bgen_max: i64 = String::from_utf8_lossy(&bgen)
+            .split_whitespace()
+            .nth(2)
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(0);
         self.write(&bgen)?;
 
         // 2b. Activate the run under the run lock, right after the BGEN is
@@ -418,6 +432,10 @@ impl Driver {
         //    its purpose, so it is not fed again.
         let mut stream = ChatStream::with_tokenizer(&self.inner.tok, request, ntok, model);
         let mut first_bt = false;
+        // The thinking was closed once for this request (the model ended
+        // inside it and the reply went on): a second ending in the thinking
+        // closes the reply as any stop does.
+        let mut closed_thinking = false;
         loop {
             let line = self.read_protocol_line()?;
             // E5h: an ERR line ends the request where it lands: deactivate the
@@ -430,10 +448,89 @@ impl Driver {
                 let _ = self.write(format!("PFREE {handle}\n").as_bytes());
                 return Err(io::Error::other(line));
             }
-            let ev = stream.line(&line);
             if let Ok(mut last) = self.inner.last_engine_line.lock() {
                 *last = Some(line.clone());
             }
+            // The model ended inside the thinking (service.py:297-300, the
+            // ended_thinking check): close the thinking once per request and
+            // let the model go on — serve's MORE appends the run's tokens
+            // (without its end token) and the closing </think> to the held
+            // prompt, and a BGEN with the max_new left continues the run. The
+            // BDONE line that triggered it is not fed yet: the second pass
+            // follows, and the last BDONE closes the block.
+            if line.starts_with("BDONE ") && !closed_thinking && stream.bdone_stops_inside_thinking(&line) {
+                // The whole line: BDONE <slot> <n> <finish> ... — n is the
+                // tokens the pass made.
+                let tokens_made: i64 = line
+                    .split_whitespace()
+                    .nth(2)
+                    .and_then(|w| w.parse().ok())
+                    .unwrap_or(0);
+                if !token.is_cancelled() && bgen_max - tokens_made >= 2 {
+                    eprintln!("engine-server: the model ended while thinking, closing it for an answer");
+                    // MORE <handle> <len> followed by the text as the body.
+                    let text = "</think>";
+                    self.write(format!("MORE {handle} {}\n", text.len()).as_bytes())?;
+                    self.write(text.as_bytes())?;
+                    match self.read_more_reply(handle)? {
+                        Some(ids) => {
+                            // The ids feed the stream as reply tokens and the
+                            // first pass's figures stay for the sums the last
+                            // BDONE makes.
+                            let evs = stream.continue_after_thinking_end(&line, &ids);
+                            // The second pass: the same keys, the max_new left
+                            // after the first pass's tokens.
+                            let left = bgen_max - tokens_made;
+                            self.write(&bgen_with_max(&bgen, left))?;
+                            // Activate the second pass under the run lock —
+                            // the first pass's cancel shapes, again (2b): a
+                            // token cancelled before the activation gets its
+                            // STOP here.
+                            {
+                                let mut active = self.inner.active_run.lock().unwrap();
+                                *active = Some(ActiveRun {
+                                    token: Arc::clone(&token),
+                                    decoding: false,
+                                });
+                                if token.is_cancelled() {
+                                    self.write(b"STOP\n")?;
+                                }
+                            }
+                            closed_thinking = true;
+                            // The added ids' events (none for the closing
+                            // </think>) go to the client as any event does.
+                            if !evs.is_empty() && !sink(&evs) {
+                                // The client is gone between the passes:
+                                // close the run as the loop does. The second
+                                // pass runs, so the drain has its BDONE (an
+                                // ERR line ends it too, as anywhere).
+                                self.write(b"BSTOP 0\n")?;
+                                loop {
+                                    let line = self.read_protocol_line()?;
+                                    if let Ok(mut last) = self.inner.last_engine_line.lock() {
+                                        *last = Some(line.clone());
+                                    }
+                                    if line.starts_with("BDONE ") || line.starts_with("ERR") {
+                                        break;
+                                    }
+                                }
+                                self.write(format!("PFREE {handle}\n").as_bytes())?;
+                                if let Ok(mut active) = self.inner.active_run.lock() {
+                                    *active = None;
+                                }
+                                return Ok(true);
+                            }
+                            continue;
+                        }
+                        None => {
+                            // MORE answered ERR: end the reply as today —
+                            // the BDONE line is fed below and the block
+                            // closes as any stop closes it.
+                        }
+                    }
+                }
+            }
+            let ev = stream.line(&line);
             if line.starts_with("BT ") && !first_bt {
                 first_bt = true;
                 let waiters = std::mem::take(&mut *self.inner.first_bt_waiters.lock().unwrap());
@@ -697,6 +794,48 @@ impl Driver {
             }
         }
     }
+
+    /// The engine's answer to the MORE line: `MORE <handle> <n> <id> <id>...`
+    /// — the new prompt length and the ids of the added text — or the ERR
+    /// line that ends the reply as today (None). Any other line is a protocol
+    /// error. The lines are recorded as the loop records them.
+    fn read_more_reply(&self, handle: i64) -> io::Result<Option<Vec<u32>>> {
+        // The engine answers a MORE at once: one line, MORE or ERR.
+        let line = self.read_protocol_line()?;
+        if let Ok(mut last) = self.inner.last_engine_line.lock() {
+            *last = Some(line.clone());
+        }
+        if line.starts_with("MORE ") {
+            let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+            // MORE <handle> <n> <id> <id>...
+            let got: i64 = words
+                .first()
+                .and_then(|w| w.parse().ok())
+                .ok_or_else(|| {
+                    io::Error::other(format!("the MORE reply {line:?} carries no handle"))
+                })?;
+            if got != handle {
+                return Err(io::Error::other(format!(
+                    "the MORE reply {line:?} names handle {got}, asked for {handle}"
+                )));
+            }
+            let mut ids = Vec::new();
+            for word in words.iter().skip(2) {
+                let id: u32 = word.parse().map_err(|e| {
+                    io::Error::other(format!("the MORE reply {line:?}: {e}"))
+                })?;
+                ids.push(id);
+            }
+            return Ok(Some(ids));
+        }
+        if line.starts_with("ERR") {
+            // The engine refused: the caller ends the reply as today.
+            return Ok(None);
+        }
+        Err(io::Error::other(format!(
+            "the engine answered the MORE with {line:?}"
+        )))
+    }
 }
 
 /// The code of a `BADM <slot> <code>` line — the engine's answer when the
@@ -707,6 +846,29 @@ fn badm_code(line: &str) -> Option<u32> {
     let rest = line.strip_prefix("BADM ")?;
     let code = rest.split_whitespace().nth(1)?;
     code.parse().ok()
+}
+
+/// The BGEN line of the second pass: the same keys and the max_new left after
+/// the first pass's tokens. The first line is "BGEN 0 <max><keys> #<handle>"
+/// and every key starts with a space, so the keys and the handle follow the
+/// max word verbatim (the trailing newline included).
+fn bgen_with_max(bgen: &[u8], max: i64) -> Vec<u8> {
+    let line = String::from_utf8_lossy(bgen);
+    // "BGEN 0 <max> <keys...> #<handle>": drop "BGEN" and "0", then the old
+    // max word — the space that follows the max stays with the keys, so the
+    // line reads "BGEN 0 <max><keys...>" exactly as bgen_cmd writes it.
+    let mut rest: &str = &line;
+    for _ in 0..2 {
+        rest = match rest.split_once(' ') {
+            Some((_, r)) => r,
+            None => return line.into_owned().into_bytes(),
+        };
+    }
+    let tail = match rest.find(' ') {
+        Some(i) => &rest[i..],
+        None => "",
+    };
+    format!("BGEN 0 {max}{tail}").into_bytes()
 }
 
 impl Drop for Inner {

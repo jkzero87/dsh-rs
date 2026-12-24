@@ -2,7 +2,8 @@
 //!
 //! The protocol is the one `crates/engine-server`'s `Driver::chat_stream_token` speaks and `crates/engine-wire`'s
 //! sse.rs parses: `INFO` and `READY` at start, `PROMPT <len>` followed by exactly `<len>` bytes of body (not by
-//! a line), `PMATCH`, `PFREE`, `BGEN 0 <max> <keys> #<handle>`, `STOP`/`BSTOP` and `QUIT`. The calling thread is
+//! a line), `PMATCH`, `PFREE`, `MORE <handle> <len>` followed by `<len>` bytes of text, `BGEN 0 <max> <keys>
+//! #<handle>`, `STOP`/`BSTOP` and `QUIT`. The calling thread is
 //! the worker and the only one that touches the engine; a listener thread owns the reader, parses commands and
 //! sets the current cancel flag for `STOP` and `BSTOP` at once (they are never queued), sending everything else
 //! to the worker in arrival order. `QUIT` or end of input sets the current flag and closes the channel. A bad
@@ -40,8 +41,25 @@ enum Command {
         handle: u64,
         cancel: Arc<AtomicI32>,
     },
+    /// `MORE <handle> <len>` followed by `<len>` bytes of text: extend the handle's held prompt with the last
+    /// run's tokens (without its end token) and the text as a special segment. Valid only when the last run was
+    /// for that handle and ended with stop.
+    More {
+        handle: u64,
+        body: Vec<u8>,
+    },
     /// Anything else: the worker answers `ERR <text>`.
     Unknown(String),
+}
+
+/// The last run that ended, for the MORE command: the handle it ran for, its tokens (the end token included, as
+/// the engine counted them), why it ended and whether MORE already extended the handle's prompt with them. A run
+/// that failed to end (an engine error) clears it.
+struct LastRun {
+    handle: u64,
+    tokens: Vec<i32>,
+    finish: Finish,
+    more_done: bool,
 }
 
 /// Serves one request at a time: `engine` on slot 0 over `reader`/`writer`, `tokenizer` for the prompt bodies,
@@ -78,6 +96,8 @@ where
     let mut conversation = Conversation::new(0);
     let mut held: HashMap<u64, Vec<i32>> = HashMap::new();
     let mut next_handle: u64 = 1;
+    // The last run that ended, for MORE: it is cleared when a run fails to end.
+    let mut last_run: Option<LastRun> = None;
     let mut write_ok = true;
     // The keys already noticed on stderr: one notice per key per process.
     let mut noticed_keys: HashSet<String> = HashSet::new();
@@ -116,6 +136,75 @@ where
             },
             Command::Pfree(handle) => {
                 held.remove(&handle);
+            }
+            Command::More { handle, body } => {
+                // MORE extends the handle's held prompt with the last run's tokens (without its end token) and
+                // the text as a special segment. It is valid only when the last run was for that handle and
+                // ended with stop, once per run; otherwise the reply is the ERR line.
+                let why = match held.get(&handle) {
+                    None => Some("no prompt is held under that handle".to_string()),
+                    Some(_) => match &last_run {
+                        None => Some("no run has ended".to_string()),
+                        Some(last) => match (last.handle == handle, last.more_done, last.finish) {
+                            (false, _, _) => Some(format!("the last run was for handle {}", last.handle)),
+                            (_, true, _) => {
+                                Some("the run for that handle has already been extended".to_string())
+                            }
+                            (_, _, Finish::Stop) => None,
+                            (_, _, Finish::Length) => Some("the last run ended with length".to_string()),
+                            (_, _, Finish::Cancel) => Some("the last run ended with cancel".to_string()),
+                            (_, _, Finish::Error) => Some("the last run ended with error".to_string()),
+                        },
+                    },
+                };
+                match why {
+                    Some(why) => send(
+                        &mut writer,
+                        &mut write_ok,
+                        &format!("ERR MORE {handle}: {}", oneline(&why)),
+                    ),
+                    None => {
+                        let text = match std::str::from_utf8(&body) {
+                            Ok(text) => text,
+                            Err(_) => {
+                                send(
+                                    &mut writer,
+                                    &mut write_ok,
+                                    &format!("ERR MORE {handle}: the body is not UTF-8"),
+                                );
+                                continue;
+                            }
+                        };
+                        // The text encodes as a special segment, the way a prompt span does.
+                        let ids: Vec<i32> = tokenizer
+                            .encode([(text, true)].into_iter())
+                            .iter()
+                            .map(|&id| id as i32)
+                            .collect();
+                        // The new held prompt: the old one, the run's tokens without the final end token, and
+                        // the added text's ids. A BGEN on the handle then resumes at the end of live, which
+                        // holds the whole conversation.
+                        let last = last_run.as_ref().expect("MORE checked the last run");
+                        let kept = last.tokens.len().saturating_sub(1);
+                        let mut input = held
+                            .get(&handle)
+                            .expect("MORE checked the held prompt")
+                            .clone();
+                        input.extend_from_slice(&last.tokens[..kept]);
+                        input.extend_from_slice(&ids);
+                        let n = input.len();
+                        held.insert(handle, input);
+                        last_run.as_mut().expect("MORE checked the last run").more_done = true;
+                        // The reply: the new prompt length and the ids of the added text.
+                        let id_words: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+                        let mut line = format!("MORE {handle} {n}");
+                        if !id_words.is_empty() {
+                            line.push(' ');
+                            line.push_str(&id_words.join(" "));
+                        }
+                        send(&mut writer, &mut write_ok, &line);
+                    }
+                }
             }
             Command::Bgen {
                 max,
@@ -223,11 +312,20 @@ where
                             "{}",
                             run_line(&run, n, conversation.snapshots().len())
                         );
+                        // The run ended: MORE may extend its handle's prompt with its tokens.
+                        last_run = Some(LastRun {
+                            handle,
+                            tokens: run.tokens.clone(),
+                            finish: run.finish,
+                            more_done: false,
+                        });
                     }
                     Err(text) => {
                         send(&mut writer, &mut write_ok, &format!("ERR {}", oneline(&text)));
                         // E5h: an engine error is one line on stderr.
                         eprintln!("e5: error {}", oneline(&text));
+                        // The run never ended: MORE has no last run to extend.
+                        last_run = None;
                     }
                 }
                 // The Guard goes after every run, also after an error or a cancel.
@@ -311,6 +409,27 @@ fn listen<R: BufRead>(
             let command = match parse_handle(rest) {
                 Ok(handle) => Command::Pfree(handle),
                 Err(why) => Command::Unknown(why),
+            };
+            if tx.send(command).is_err() {
+                break;
+            }
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("MORE ") {
+            // MORE <handle> <len> followed by <len> bytes of text, not by a line.
+            let mut words = rest.split_whitespace();
+            let command = match (
+                words.next().and_then(|w| w.parse().ok()),
+                words.next().and_then(|w| w.parse().ok()),
+            ) {
+                (Some(handle), Some(len)) => {
+                    let mut body = vec![0u8; len];
+                    if reader.read_exact(&mut body).is_err() {
+                        break; // the body was cut short: end of input
+                    }
+                    Command::More { handle, body }
+                }
+                _ => Command::Unknown("MORE needs a handle and a length".to_string()),
             };
             if tx.send(command).is_err() {
                 break;

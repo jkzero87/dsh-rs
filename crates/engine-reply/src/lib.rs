@@ -208,6 +208,15 @@ impl ReplyParser<'_> {
         })
     }
 
+    /// Whether the parser is inside the reasoning with nothing held back: the state is
+    /// Reasoning, no incomplete UTF-8 tail is held and no pending `<tool_call>` rest. A
+    /// reply that ends in this state is one the model ended inside `<think>` with the
+    /// whole text decided — Basalt's ended_thinking check (service.py:297-300: state
+    /// "reasoning", nothing in the parser buffer, nothing pending in the detokenizer).
+    pub fn in_reasoning_holding_nothing(&self) -> bool {
+        self.state == State::Reasoning && self.held.is_empty() && self.pending.is_none()
+    }
+
     /// Feed one token id; return the events it produced. An unknown id (outside the
     /// vocabulary) produces nothing, like Basalt's detokenizer.
     pub fn push(&mut self, id: u32) -> Vec<Event> {
