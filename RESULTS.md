@@ -4227,3 +4227,39 @@ The rule, fixed before the run (report4.py header): ADOPT V3 when the median
 ratio is 1.03 or more and v3 is faster in at least 7 of the 10 requests; else
 KEEP V1. Both hold (median ratio 1.039, 7 of 10 faster), so the test gave
 ADOPT V3. The margin is small, reasoning and coding won 6 of 7, edits lost 2 of 3. (The 10 requests are the 7 reasoning/coding group T and the 3 edit group E of list.txt: T won 6 of 7 — req-06 lost — and E lost 2 of 3 — req-08 and req-10 lost.)
+
+## Own draft model, 1,000 steps (2026-12-24)
+
+Held-out tokens per round at steps 0, 500 and 1000: 3.736, 3.874, 3.889.
+A/B of the own-trained draft model against v3 on the same 13 requests, raw output in scratch/gpu/own-vs-v3/stdout:
+
+```
+13 MiB
+13 MiB
+request             v3       own   ratio v3 tok/win own tok/win own wins
+req-01.json      235.6     193.3   0.820        3.4        2.7       no
+req-02.json      172.6     180.1   1.043        2.1        2.1      yes
+req-03.json      193.3     195.1   1.009        2.4        2.4      yes
+req-04.json      181.1     187.2   1.034        2.1        2.2      yes
+req-05.json      208.1     220.7   1.061        2.6        2.7      yes
+req-06.json      208.4     194.0   0.931        2.9        2.4       no
+req-07.json      224.6     226.6   1.009        3.0        2.9      yes
+req-08.json      192.2     198.1   1.031        2.3        2.4      yes
+req-09.json      330.9     352.6   1.066        5.6        5.9      yes
+req-10.json      234.1     222.5   0.950        3.5        3.0       no
+req-11.json      164.1     151.0   0.920        1.9        1.7        -
+req-12.json      141.8     141.2   0.996        1.6        1.5        -
+req-13.json      205.2     209.2   1.019        2.6        2.6        -
+median ratio own/v3 (requests 01-10): 1.020
+own is faster in 7 of 10 requests
+VERDICT: KEEP V3 (1.020 < 1.03 or own faster in 7 < 7 requests)
+other median ratio own/v3 (requests 11-13): 0.996
+OTHER OK (0.996 >= 0.97)
+```
+
+The rule, fixed before the run: ADOPT the own model when the median ratio is
+1.03 or more and it is faster in at least 7 of the 10 requests; else KEEP V3.
+Only the second half holds (7 of 10 faster, but the median ratio is 1.020 <
+1.03), so the test gave KEEP V3.
+
+V3 stays. In practice it is a tie: the gain of the held-out exam (+4.1%) did not reach the real speed (+2.0% median), and repeats of one request vary more than that. No clear forgetting in the three other requests; the Spanish one was 8% slower, a single request. The trained weights are kept in scratch/drafter/hf-own1.
