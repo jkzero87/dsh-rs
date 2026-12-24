@@ -41,13 +41,18 @@ With --die-after N the process exits with code 3 when the Nth BGEN arrives.
 With --err-on-bgen N the Nth BGEN is answered with an "ERR ..." line instead
 of a reply (the E5h test: the driver ends that request and the next works).
 
+With --err-on-bstop N the Nth BSTOP is answered with an "ERR ..." line instead
+of the cancelled BDONE that would have closed the run (the drain test: the
+driver ends the drain after a client left on the engine's error, and the next
+request works).
+
 Unknown PROMPT body: prints "PROMPT ERR unknown" on stdout and logs it on
 stderr. Never prints anything else.
 
 Usage:
   replay_engine.py --oracle scratch/e4/oracle-2 [--stdin-log PATH]
                    [--drip-ms FLOAT] [--prefill-ms FLOAT] [--die-after N]
-                   [--err-on-bgen N]
+                   [--err-on-bgen N] [--err-on-bstop N]
 """
 
 import argparse
@@ -179,14 +184,16 @@ class Pair:
 
 class Engine:
     def __init__(self, pairs, stdin_log, drip_ms, prefill_ms=0.0, die_after=0,
-                 err_on_bgen=0):
+                 err_on_bgen=0, err_on_bstop=0):
         self.pairs = pairs
         self.stdin_log = stdin_log
         self.drip_ms = drip_ms
         self.prefill_ms = prefill_ms
         self.die_after = die_after
         self.err_on_bgen = err_on_bgen
+        self.err_on_bstop = err_on_bstop
         self.bgen_seen = 0
+        self.bstop_seen = 0
         self.next_handle = 1
         self.live = {}          # handle -> Pair
         self.lock = threading.Lock()
@@ -330,6 +337,7 @@ class Engine:
         # pending generation lines, close the run with a cancelled BDONE in
         # the recorded format and stop. A BSTOP during prefill does not end
         # the run (the request is not decoding: the driver sends STOP there).
+        self.bstop_seen += 1
         with self.lock:
             pair = next((p for p in self.live.values()
                          if p.running and p.badm_sent), None)
@@ -340,9 +348,17 @@ class Engine:
             pair.thread.join()
         with self.lock:
             if pair.pending:
-                ms = (time.monotonic() - pair.bgen_at) * 1000.0 if pair.bgen_at else 0.0
-                print("BDONE 0 %d cancelled %.1f 0 0 0 0 0 0 0"
-                      % (pair.tokens_printed, ms), flush=True)
+                if self.err_on_bstop and self.bstop_seen == self.err_on_bstop:
+                    # Test flag: the engine answers this BSTOP with an ERR
+                    # line instead of the cancelled BDONE — the driver's
+                    # drain after a client left must end on it too.
+                    log("replay engine: err-on-bstop %d reached, answering ERR"
+                        % self.err_on_bstop)
+                    print("ERR BSTOP: forced error for the test", flush=True)
+                else:
+                    ms = (time.monotonic() - pair.bgen_at) * 1000.0 if pair.bgen_at else 0.0
+                    print("BDONE 0 %d cancelled %.1f 0 0 0 0 0 0 0"
+                          % (pair.tokens_printed, ms), flush=True)
                 pair.pending = []
             pair.running = False
 
@@ -429,17 +445,23 @@ def main():
                     help="answer the Nth BGEN with an 'ERR ...' line instead "
                          "of a reply (0 = never): the E5h test of the driver "
                          "ending a request on an engine error")
+    ap.add_argument("--err-on-bstop", type=int, default=0,
+                    help="answer the Nth BSTOP with an 'ERR ...' line instead "
+                         "of the cancelled BDONE that would have closed the "
+                         "run (0 = never): the driver's drain after a client "
+                         "left ends on the engine's error")
     args = ap.parse_args()
 
     oracle = args.oracle.rstrip("/")
     run = live_run(oracle)
     pairs = load_pairs(oracle, run)
-    log("replay engine: %d pairs loaded, drip_ms=%g prefill_ms=%g die_after=%d err_on_bgen=%d"
-        % (len(pairs), args.drip_ms, args.prefill_ms, args.die_after, args.err_on_bgen))
+    log("replay engine: %d pairs loaded, drip_ms=%g prefill_ms=%g die_after=%d err_on_bgen=%d err_on_bstop=%d"
+        % (len(pairs), args.drip_ms, args.prefill_ms, args.die_after, args.err_on_bgen,
+           args.err_on_bstop))
 
     stdin_log = open(args.stdin_log, "wb") if args.stdin_log else None
     engine = Engine(pairs, stdin_log, args.drip_ms, args.prefill_ms,
-                    args.die_after, args.err_on_bgen)
+                    args.die_after, args.err_on_bgen, args.err_on_bstop)
     try:
         engine.run(run)
     finally:

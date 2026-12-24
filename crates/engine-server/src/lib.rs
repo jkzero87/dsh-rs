@@ -313,7 +313,8 @@ impl Driver {
     /// SSE piece is handed to `sink` as ChatStream produces it, instead of
     /// being collected. `sink` returns true to keep going; when it returns
     /// false (the client is gone) the driver closes the run itself: BSTOP,
-    /// drain the engine lines to the (cancelled) BDONE, PFREE, then return.
+    /// drain the engine lines to the (cancelled) BDONE — or to an ERR line
+    /// the engine answers instead — PFREE, then return.
     /// A BSTOP after a BDONE that already arrived is a no-op on the engine,
     /// and the drain is skipped because that BDONE was already consumed.
     ///
@@ -474,12 +475,17 @@ impl Driver {
                 // killed the sink was the BDONE itself, already consumed.
                 self.write(b"BSTOP 0\n")?;
                 if !is_bdone {
+                    // The drain ends on the cancelled BDONE — or on an ERR
+                    // line: the engine can answer the BSTOP (or the run it
+                    // ends) with an error instead of the BDONE, and waiting
+                    // for a BDONE that never comes would block every later
+                    // request.
                     loop {
                         let line = self.read_protocol_line()?;
                         if let Ok(mut last) = self.inner.last_engine_line.lock() {
                             *last = Some(line.clone());
                         }
-                        if line.starts_with("BDONE ") {
+                        if line.starts_with("BDONE ") || line.starts_with("ERR") {
                             break;
                         }
                     }

@@ -1144,3 +1144,122 @@ fn cancel_at_prefill_decode_boundary() {
     );
     println!("boundary cancel: {b1:?}; next request identical");
 }
+
+/// The client leaves while the reply is being written: the sink returns false
+/// on the first piece (the reply is under way, the client is gone), so the
+/// driver sends BSTOP and drains — and the engine answers that BSTOP with an
+/// ERR line instead of the cancelled BDONE (--err-on-bstop 1). The drain must
+/// end on the ERR line — waiting for the BDONE that never comes would block
+/// every later request — then PFREE, and the next request is served in full.
+///
+/// The chat runs on its own thread with a deadline: without the fix the drain
+/// never ends, and the test fails on the deadline instead of hanging the
+/// suite.
+#[test]
+#[ignore]
+fn err_ends_drain_after_client_leaves() {
+    set_tokenizer_env();
+    let oracle = oracle_dir();
+    let stdin_log = workspace("scratch/e4/replay-stdin-drain-err.log");
+    let _ = fs::remove_file(&stdin_log);
+    let cmd: Vec<String> = vec![
+        "python3".to_string(),
+        workspace("tools/replay_engine.py").display().to_string(),
+        "--oracle".to_string(),
+        oracle.display().to_string(),
+        "--drip-ms".to_string(),
+        "20".to_string(),
+        "--err-on-bstop".to_string(),
+        "1".to_string(),
+        "--stdin-log".to_string(),
+        stdin_log.display().to_string(),
+    ];
+    let mut driver =
+        Driver::spawn(&cmd).unwrap_or_else(|e| panic!("cannot spawn the replay engine: {e}"));
+    let pairs = load_pairs(&oracle);
+    assert!(pairs.len() >= 2, "need two complete pairs");
+    let (p1, p2) = (&pairs[0], &pairs[1]);
+    let req1 = load_request(&oracle, p1);
+    let req2 = load_request(&oracle, p2);
+
+    // The client leaves on the first piece of the reply: the sink returns
+    // false there and the driver closes the run itself (BSTOP + drain). The
+    // chat runs on its own thread so the deadline below can fail the test
+    // instead of hanging it when the drain never ends.
+    let mut d2 = driver.clone();
+    let token = Arc::new(CancelToken::new());
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out: Vec<u8> = Vec::new();
+        let mut first = true;
+        let ran = d2.chat_stream_token(&req1, token, &mut |piece: &[u8]| {
+            out.extend_from_slice(piece);
+            let keep = first;
+            first = false;
+            keep
+        });
+        done_tx.send((ran, out)).unwrap();
+    });
+    let (ran, out) = done_rx.recv_timeout(Duration::from_secs(15)).unwrap_or_else(|e| {
+        panic!(
+            "the chat never returned ({e}): the drain after the client left \
+             did not end on the engine's ERR line"
+        )
+    });
+    assert!(
+        ran.expect("chat returns when the drain ends on the ERR line"),
+        "the run happened"
+    );
+
+    // The reply was cut: the client left mid-reply, so the pieces handed to
+    // the sink carry no [DONE].
+    assert!(
+        !out.windows(12).any(|w| w == b"data: [DONE]"),
+        "the cut SSE must not carry [DONE]"
+    );
+    // The drain ended on the engine's ERR line: it is the last engine line.
+    let last = driver
+        .last_engine_line()
+        .expect("an engine line was read");
+    assert!(
+        last.starts_with("ERR"),
+        "the last engine line is not the engine's ERR: {last}"
+    );
+
+    // The drained request's stdin: the driver's BSTOP, then PFREE — exactly
+    // one BSTOP, and the slot is freed.
+    wait_stdin(&stdin_log, Duration::from_secs(8), |cmds| {
+        cmds.iter().filter(|c| c.kind == "PFREE").count() >= 1
+    });
+    let blocks = stdin_blocks(&stdin_log);
+    assert_eq!(blocks.len(), 1, "one request so far");
+    let kinds: Vec<&str> = blocks[0].iter().map(|c| c.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["PROMPT", "PMATCH", "BGEN", "BSTOP", "PFREE"],
+        "the drained request's stdin commands"
+    );
+
+    // The next request is served in full, byte-identical to the recording:
+    // the ended drain never broke it.
+    let sse2 = driver.chat(&req2).expect("the next request works");
+    let resp2 = fs::read(oracle.join("http").join(&p2.request_dir).join("resp.raw"))
+        .unwrap_or_else(|e| panic!("{}: {e}", p2.request_dir));
+    assert_eq!(
+        normalize(&sse2),
+        normalize(&resp2),
+        "the next request's SSE differs from the recording"
+    );
+    wait_stdin(&stdin_log, Duration::from_secs(8), |cmds| {
+        cmds.iter().filter(|c| c.kind == "PFREE").count() >= 2
+    });
+    let blocks = stdin_blocks(&stdin_log);
+    assert_eq!(blocks.len(), 2, "two requests so far");
+    let kinds: Vec<&str> = blocks[1].iter().map(|c| c.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["PROMPT", "PMATCH", "BGEN", "BSTOP", "PFREE"],
+        "the next request's stdin commands"
+    );
+    println!("client left mid-reply: drain ended on the ERR line; next request identical");
+}
