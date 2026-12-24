@@ -16,9 +16,10 @@ impl ChatView {
         // records the folder server-side — and becomes a plain label
         // after; the effort dropdown rides every prompt, so a change
         // applies from the next message on. Window task: both cards draw
-        // the same controls — folder `#7FD6DE`, effort `#F0A8C8`,
-        // permission `#8FD9A8` ("Ask") or `#E8C07A` ("Auto") — with a
-        // `#12303A` hover wash at radius 6.
+        // the same controls — folder `#7FD6DE`, effort in the colour of
+        // its value (Rustia, Juan 2026-12-24), permission `#8FD9A8`
+        // ("Ask") or `#E8C07A` ("Auto") — with a `#12303A` hover wash at
+        // radius 6.
         let folder_editable = self
             .active_chat()
             .is_some_and(|chat| chat.state.items.is_empty());
@@ -108,6 +109,11 @@ impl ChatView {
                 .into_any_element()
         };
         let weak_effort = weak.clone();
+        // Rustia: one colour per effort (Juan 2026-12-24) — the button's
+        // text and caret take the colour of the current effort and change
+        // as soon as it changes; the caret follows the variant's
+        // foreground at 0.75 opacity.
+        let effort_colour = theme::nn_effort_color(&effort_value);
         let mut effort = Button::new("effort-control")
             // Window task (Juan 2026-12-23): 15 px child div, like the
             // folder control — the button's own label ignores the size.
@@ -119,15 +125,15 @@ impl ChatView {
             .dropdown_caret(true)
             .flex_shrink_0();
         // The variant goes on the button before the dropdown wraps it.
-        // Window task: plain text, no background of its own — `#F0A8C8` as
-        // text, `#12303A` on hover.
+        // Window task: plain text, no background of its own — the colour
+        // of the current effort as text, `#12303A` on hover.
         effort = effort
             .custom(
                 ButtonCustomVariant::new(cx)
-                    .foreground(theme::dock_control_pink_text())
+                    .foreground(effort_colour)
                     .hover(theme::dock_control_hover_bg()),
             )
-            .text_color(theme::dock_control_pink_text())
+            .text_color(effort_colour)
             .rounded(px(6.))
             // Dock cells task STEP 2: the same 10 px inner padding as the
             // folder chip and Send/Stop.
@@ -138,16 +144,23 @@ impl ChatView {
                 let weak_item = weak_effort.clone();
                 let value = value.to_string();
                 let checked = value == effort_value;
+                // Rustia: each choice (Low, High, xHigh) is written in its
+                // own colour. The element keeps the check mark, the click
+                // and the accessible label of the plain item.
+                let colour = theme::nn_effort_color(&value);
                 menu = menu.item(
-                    PopupMenuItem::new(label)
-                        .checked(checked)
-                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                            if let Some(view) = weak_item.upgrade() {
-                                view.update(cx, |view, cx| {
-                                    view.set_effort(&value, cx);
-                                });
-                            }
-                        }),
+                    PopupMenuItem::element(move |_, _| {
+                        div().text_color(colour).child(label.to_string())
+                    })
+                    .accessibility_label(label)
+                    .checked(checked)
+                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        if let Some(view) = weak_item.upgrade() {
+                            view.update(cx, |view, cx| {
+                                view.set_effort(&value, cx);
+                            });
+                        }
+                    }),
                 );
             }
             menu
@@ -520,20 +533,23 @@ impl ChatView {
         // border, radius and shadow — the dock's card (main.rs) draws them
         // around the text box and its controls. Point 2 of the same task:
         // the textarea carries no placeholder of its own; the hint drawn
-        // over the wrapper below shows while the box is empty. The padding
-        // is the same above and below (`py_3`).
-        // Window task (Juan 2026-12-23): in the empty session's card the
-        // cursor starts in the centre and the text grows from the centre
-        // while Juan types. The kit cannot do it — `set_text_align` does
-        // nothing on a multi-line Textarea — so the centring is the
-        // textarea's left padding: half the box minus the text, never
-        // under 12 px; the right padding stays 12 px, so the text never
-        // wraps early. A value with a line break, or text wider than the
-        // box minus the two 12 px paddings, falls back to the 12 px left
-        // padding. The box width is the text box wrapper's last frame
-        // width (12 px before the first frame); the text is shaped with
-        // the window's text system in the font and size the textarea
-        // draws. The dock keeps today's padding.
+        // over the wrapper below shows while the box is empty.
+        // Rustia (Juan 2026-12-24): the empty card's text box keeps
+        // 20 px of padding left and right and 14 px above and below, and
+        // its hint starts where the first line of the text starts. The
+        // dock keeps today's padding — 12 px above and below — and the
+        // centred cursor below.
+        // Window task (Juan 2026-12-23): in the dock the cursor starts in
+        // the centre and the text grows from the centre while Juan types.
+        // The kit cannot do it — `set_text_align` does nothing on a
+        // multi-line Textarea — so the centring is the textarea's left
+        // padding: half the box minus the text, never under 12 px; the
+        // right padding stays 12 px, so the text never wraps early. A
+        // value with a line break, or text wider than the box minus the
+        // two 12 px paddings, falls back to the 12 px left padding. The
+        // box width is the text box wrapper's last frame width (12 px
+        // before the first frame); the text is shaped with the window's
+        // text system in the font and size the textarea draws.
         let textarea_value = self.textarea.read(cx).value().to_string();
         let composer_focused = self
             .textarea
@@ -577,9 +593,11 @@ impl ChatView {
         };
         let text_box = Textarea::new(&self.textarea)
             .appearance(false)
-            .px_3()
-            .py_3()
-            .pl(left_padding)
+            // Rustia: the empty card's text box keeps 20 px left and right
+            // and 14 px above and below; the dock keeps today's padding
+            // and the centred cursor's left padding.
+            .when(dock, |t| t.px_3().py_3().pl(left_padding))
+            .when(!dock, |t| t.px(px(20.)).py(px(14.)))
             .into_any_element();
         // Images task (Juan 2026-12-23): when the text box holds valid
         // `[image: <file>]` markers, a row of thumbnails draws above the box,
@@ -727,27 +745,34 @@ impl ChatView {
             .when_some(images_row, |this, row| this.child(row))
             .child(text_box)
             // Window dock card task point 2: while the box is empty the hint
-            // draws over it — absolute, filling the box, centred both ways,
-            // dim ink at 0.6, 15 px. No mouse listeners, so a click still
-            // focuses the text box; the first character makes it go away.
-            // Window task (Juan 2026-12-23): the hint draws in both cards
-            // while the box is empty and unfocused; with focus only the
-            // centred cursor shows.
+            // draws over it — dim ink at 0.6, 15 px. No mouse listeners, so
+            // a click still focuses the text box; the first character makes
+            // it go away. Window task (Juan 2026-12-23): the hint draws in
+            // both cards while the box is empty and unfocused; with focus
+            // the cursor shows instead.
+            // Rustia (Juan 2026-12-24): in the empty card the hint starts
+            // at the left, on the first line of the text — the text box's
+            // 20 px / 14 px padding; the dock keeps today's hint, centred
+            // both ways over the box.
             .when(textarea_value.is_empty() && !composer_focused, |this| {
-                this.child(
-                    div()
-                        .absolute()
+                let mut hint = div()
+                    .absolute()
+                    .text_size(px(15.))
+                    .text_color(theme::nn_dim_ink().alpha(0.6))
+                    .child("Ask something…  (Enter sends, Shift+Enter newline)");
+                if dock {
+                    hint = hint
                         .top_0()
                         .bottom_0()
                         .left_0()
                         .right_0()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .text_size(px(15.))
-                        .text_color(theme::nn_dim_ink().alpha(0.6))
-                        .child("Ask something…  (Enter sends, Shift+Enter newline)"),
-                )
+                        .justify_center();
+                } else {
+                    hint = hint.top(px(14.)).left(px(20.));
+                }
+                this.child(hint)
             })
             .children(self.popup_element(weak.clone()))
             .into_any_element();
@@ -923,15 +948,16 @@ impl ChatView {
     }
 
     pub(crate) fn composer_card(&self, window: &Window, cx: &mut Context<Self>, weak: WeakEntity<ChatView>, probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, _tokens: &SemanticThemeTokens) -> Div {
-        // Piece 10 step 6b: one composer card used in both states. The
-        // card carries the skin's surfaces — `#03090DEB` over the
-        // wallpaper (Neon over darkness, Juan 2026-12-24; it was
-        // `#081820E0`), a 10 px rounding, the `--nn-line` edge and the drop
-        // shadow (`0 8px 30px #00000066`) — and the edge turns
-        // `--nn-cyan` while the textarea has focus (the kit paints no
-        // focus band of its own once the appearance is off). Window dock
-        // task STEP 2: the empty session keeps this card as it is; the
-        // session with messages draws the same rows in the bottom dock.
+        // Piece 10 step 6b: one composer card used in both states. Rustia
+        // (Juan 2026-12-24): the empty session's card is the start card —
+        // `#02060A` at alpha `0xEB` over the wallpaper, radius 16 with no
+        // HUD corners, the `#124752` edge and the drop shadow
+        // (`0 8px 30px #00000066`); while the textarea has focus the edge
+        // turns `#22E4F2` at alpha `0xB3` and the card also carries a
+        // `#22E4F2` `0x2E` shadow of 14 px blur over the black one (the
+        // kit paints no focus band of its own once the appearance is
+        // off). Window dock task STEP 2: the session with messages draws
+        // the same rows in the bottom dock with its own card.
         let (task_line, text_box, controls_row) =
             self.composer_rows(window, cx, weak.clone(), probe.clone(), _tokens, false);
         let composer_focused = self
@@ -941,24 +967,32 @@ impl ChatView {
             .focus_handle()
             .is_focused(window);
         let composer_border = if composer_focused {
-            theme::nn_cyan()
+            theme::nn_start_card_focus_border()
         } else {
-            theme::nn_line()
+            theme::nn_start_card_border()
         };
+        let mut shadows = vec![BoxShadow::new(
+            px(0.),
+            px(8.),
+            Hsla::from(rgb(0x000000)).alpha(0.4),
+        )
+        .blur_radius(px(30.))];
+        if composer_focused {
+            shadows.push(
+                BoxShadow::new(px(0.), px(0.), theme::nn_start_card_focus_glow())
+                    .blur_radius(px(14.)),
+            );
+        }
         let composer_card = div()
             .flex()
             .flex_col()
             .w_full()
             .relative()
-            .bg(theme::nn_card())
+            .bg(theme::nn_start_card_bg())
             .border_1()
             .border_color(composer_border)
-            .shadow(vec![BoxShadow::new(
-                px(0.),
-                px(8.),
-                Hsla::from(rgb(0x000000)).alpha(0.4),
-            )
-            .blur_radius(px(30.))])
+            .shadow(shadows)
+            .rounded(px(16.))
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
@@ -967,10 +1001,7 @@ impl ChatView {
             })
             .when_some(task_line, |this, section| this.child(section))
             .child(text_box)
-            .child(controls_row)
-            // Design task step 5: square corners — the cyan HUD corners sit
-            // over the 1 px border instead of a rounded radius.
-            .child(theme::hud_corners());
+            .child(controls_row);
 
         composer_card
     }

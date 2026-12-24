@@ -543,8 +543,10 @@ impl ChatView {
                 // composer.rs draws the hint over the box while it is empty.
                 .submit_on_enter(true)
                 // Design task step 5: the composer is one line high and grows
-                // with the text up to 8, then scrolls inside.
-                .auto_grow(1, 8)
+                // with the text; Rustia (Juan 2026-12-24): up to 6 lines, then
+                // scrolls inside. The kit rounds the height to a whole number
+                // of lines, so no line is cut in half at the bottom.
+                .auto_grow(1, 6)
         });
         // Sessions task STEP 3: the sidebar's search field and the in-place
         // rename text box. Both are kit inputs; the search field's changes
@@ -2379,12 +2381,14 @@ impl Render for ChatView {
         };
 
         // Piece 10 step 6b: the empty session shows one centred block —
-        // the question line and the composer card 20 px below it — at
-        // most 640 px wide, with 16 px margins when the column is
-        // narrower; the session with messages shows the transcript and
-        // puts the same card at the bottom, full width with the current
-        // side margins. The same TextareaState backs both placements, so
-        // the draft, the focus and the cursor survive the move.
+        // the question line and the composer card 24 px below it — at
+        // most 1040 px wide, with 32 px of margin on each side of the
+        // column when it is narrower (Rustia, Juan 2026-12-24; it was
+        // 640 px with 16 px margins); the session with messages shows
+        // the transcript and puts the same card at the bottom, full
+        // width with the current side margins. The same TextareaState
+        // backs both placements, so the draft, the focus and the cursor
+        // survive the move.
         // Design task step 5: Juan's task list moved into the composer card —
         // its first line is built above as `task_section` ("TASK n/m", the
         // segment bar and the current task, collapsed by default). The
@@ -2477,7 +2481,10 @@ impl Render for ChatView {
                 .min_h_0()
                 .items_center()
                 .justify_center()
-                .px_4()
+                // Rustia: 32 px of margin on each side of the chat column.
+                .pl(px(32.))
+                .pr(px(32.))
+                .py_4()
                 .on_prepaint({
                     let probe = probe.clone();
                     move |bounds, _, _| {
@@ -2487,22 +2494,25 @@ impl Render for ChatView {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(640.))
+                        // Rustia: at most 1040 px wide (was 640).
+                        .max_w(px(1040.))
                         .flex()
                         .flex_col()
                         // 48 px title bar: skip the heading on short windows so the centred block clears the footer.
                         .when(window.viewport_size().height >= px(480.), |el| {
                             el.child(
+                                // Rustia: 34 px bold nn_ink, 24 px above the card.
                                 div()
                                     .w_full()
                                     .text_center()
-                                    .text_size(px(22.))
+                                    .text_size(px(34.))
+                                    .font_weight(FontWeight::BOLD)
                                     .text_color(theme::nn_ink())
                                     .child("What do you want to do?"),
                             )
                         })
                         .child(queue_slot)
-                        .child(div().mt(px(20.)).child(composer_card)),
+                        .child(div().mt(px(24.)).child(composer_card)),
                 )
                 .into_any_element();
             chat_column = chat_column.child(conversation);

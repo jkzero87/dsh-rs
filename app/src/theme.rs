@@ -920,6 +920,63 @@ pub fn dock_segment_bar(filled: usize, current: Option<usize>, total: usize) -> 
 }
 
 // ---------------------------------------------------------------------------
+// Effort colours and the start card
+// (Rustia: a wide start box and one colour per effort, Juan 2026-12-24)
+// ---------------------------------------------------------------------------
+
+/// Low effort: `#22E4F2` — the same cyan the focus ring wears.
+pub fn nn_effort_low() -> Hsla {
+    Hsla::from(rgb(0x22E4F2))
+}
+
+/// High effort: `#FF5FA2`.
+pub fn nn_effort_high() -> Hsla {
+    Hsla::from(rgb(0xFF5FA2))
+}
+
+/// xHigh effort: `#FF7A3D`.
+pub fn nn_effort_xhigh() -> Hsla {
+    Hsla::from(rgb(0xFF7A3D))
+}
+
+/// The colour an effort value draws in — the effort button's text and caret
+/// and its menu's choices. Each choice its own; any other value keeps the
+/// control's pink of today ([`dock_control_pink_text`]).
+pub fn nn_effort_color(effort: &str) -> Hsla {
+    match effort {
+        "low" => nn_effort_low(),
+        "high" => nn_effort_high(),
+        "xhigh" => nn_effort_xhigh(),
+        _ => dock_control_pink_text(),
+    }
+}
+
+/// The start card's fill (the empty session's composer card): `#02060A` at
+/// alpha `0xEB` — the same near-black the dock's text box wears. The start
+/// card keeps its own name so the two can drift apart.
+pub fn nn_start_card_bg() -> Hsla {
+    nn_hex(0x02060A, 0xEB)
+}
+
+/// The start card's resting border: `#124752`, the edge the dock's text box
+/// wears.
+pub fn nn_start_card_border() -> Hsla {
+    Hsla::from(rgb(0x124752))
+}
+
+/// The start card's focused border: `#22E4F2` at alpha `0xB3` — while the
+/// text box holds the focus.
+pub fn nn_start_card_focus_border() -> Hsla {
+    nn_hex(0x22E4F2, 0xB3)
+}
+
+/// The start card's focused shadow: `#22E4F2` at alpha `0x2E`, drawn as a
+/// 14 px blur with no offset (composer.rs), over the card's black shadow.
+pub fn nn_start_card_focus_glow() -> Hsla {
+    nn_hex(0x22E4F2, 0x2E)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -930,11 +987,12 @@ mod tests {
     // inside its own expansion (see the note at the top of layout_test.rs).
     use super::{
         nn_accent, nn_accent_foreground, nn_amber, nn_bg, nn_card_solid, nn_cyan, nn_diff_add_bg,
-        nn_diff_add_fg, nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink, nn_hud_label, nn_ink,
-        nn_magenta, nn_table_head, register_embedded_fonts, dock_bg_top, dock_cell_context_color,
-        dock_cell_context_tint, dock_cell_muted, dock_cell_speed_color, dock_cell_speed_tint,
-        dock_cell_tokens_color, dock_cell_tokens_tint, dock_send_bg, dock_stop_bg, dock_tag_bg,
-        dock_tag_text, dock_textbox_bg, DOSSIS_FAMILY, MONO,
+        nn_diff_add_fg, nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink, nn_effort_high, nn_effort_low,
+        nn_effort_xhigh, nn_hud_label, nn_ink, nn_magenta, nn_table_head, register_embedded_fonts,
+        dock_bg_top, dock_card_bg, dock_cell_context_color, dock_cell_context_tint, dock_cell_muted,
+        dock_cell_speed_color, dock_cell_speed_tint, dock_cell_tokens_color, dock_cell_tokens_tint,
+        dock_send_bg, dock_stop_bg, dock_tag_bg, dock_tag_text, dock_textbox_bg, DOSSIS_FAMILY,
+        MONO,
     };
     use gpui::{font, px, FontWeight, Hsla, TextSystem};
     use std::sync::OnceLock;
@@ -1256,6 +1314,34 @@ mod tests {
             assert!(
                 ratio >= 7.0,
                 "{name} is {:.2}:1 on its tint, below the 7:1 floor",
+                ratio
+            );
+        }
+    }
+
+    // Rustia: one colour per effort (Juan 2026-12-24). The three effort
+    // colours differ from each other, and each reads at the 4.5:1 floor on
+    // the near-black the cards wear (#02060A). Hsla has no PartialEq, so
+    // the distinctness compares the four channels.
+    #[test]
+    fn effort_colours_are_distinct_and_read_on_the_card() {
+        let card = dock_card_bg();
+        let key = |c: Hsla| (c.h, c.s, c.l, c.a);
+        let (low, high, xhigh) = (nn_effort_low(), nn_effort_high(), nn_effort_xhigh());
+        assert_ne!(key(low), key(high), "low and high effort colours are equal");
+        assert_ne!(
+            key(low), key(xhigh),
+            "low and xhigh effort colours are equal"
+        );
+        assert_ne!(
+            key(high), key(xhigh),
+            "high and xhigh effort colours are equal"
+        );
+        for (name, colour) in [("low", low), ("high", high), ("xhigh", xhigh)] {
+            let ratio = contrast(colour, card);
+            assert!(
+                ratio >= 4.5,
+                "{name} effort is {:.2}:1 on #02060A, below the 4.5:1 floor",
                 ratio
             );
         }

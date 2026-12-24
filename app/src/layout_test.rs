@@ -3070,12 +3070,17 @@ async fn two_hundred_rows_scroll_the_sidebar_in_a_900x600_window(cx: &mut TestAp
     );
 }
 
-/// Piece 10 step 6b: the empty session shows one centred block — the
-/// question line and the composer card, at most 640 px wide — inside the
-/// chat column; the card sits centred and fully inside the window, and an
-/// idle empty session hides the footer.
+/// Piece 10 step 6b (Rustia, Juan 2026-12-24): the empty session shows one
+/// centred block — the question line and the composer card, at most 1040 px
+/// wide with 32 px of margin on each side of the chat column — inside the
+/// chat column; the card sits centred within 1 px and fully inside the
+/// window, and at 1364x900 with a 357 px sidebar the card is at least 900 px
+/// wide. An idle empty session hides the footer.
 #[gpui_kit::test]
 async fn empty_session_centers_the_composer_card(cx: &mut TestAppContext) {
+    // Window 1: 960x700 — the card stays at most 1040 px wide, centred in
+    // the chat column, fully inside the window; an idle empty session hides
+    // the footer.
     let capture = probe();
     let cap = capture.clone();
     let (_view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
@@ -3092,38 +3097,69 @@ async fn empty_session_centers_the_composer_card(cx: &mut TestAppContext) {
         window.render_frame(cx);
     })
     .unwrap();
+    {
+        let bounds = capture.borrow();
+        let composer = bounds
+            .get("composer")
+            .cloned()
+            .expect("no composer bounds in the empty session");
+        let column = bounds
+            .get("chat-column")
+            .cloned()
+            .expect("no chat-column bounds");
+        assert!(
+            composer.size.width <= px(1040.),
+            "the composer card is wider than 1040 px: {}",
+            composer.size.width
+        );
+        let card_center = composer.origin.x + composer.size.width / 2.;
+        let column_center = column.origin.x + column.size.width / 2.;
+        assert!(
+            (card_center - column_center).abs() <= px(1.),
+            "the composer card is not centred in the chat column: card {composer:?}, \
+             column {column:?}"
+        );
+        assert!(
+            composer.origin.x >= px(0.)
+                && composer.origin.y >= px(0.)
+                && composer.origin.x + composer.size.width <= px(WIDTH)
+                && composer.origin.y + composer.size.height <= px(HEIGHT),
+            "the composer card is outside the window: {composer:?}"
+        );
+        assert!(
+            !bounds.contains_key("footer"),
+            "an idle empty session shows the footer: {:?}",
+            bounds.get("footer")
+        );
+    }
+    // Window 2: 1364x900 with a 357 px sidebar — the real window's room —
+    // the card is at least 900 px wide.
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, 1364., 900., move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.sidebar_width_pref = Some(357.);
+            view.sidebar = true;
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
     let bounds = capture.borrow();
     let composer = bounds
         .get("composer")
         .cloned()
-        .expect("no composer bounds in the empty session");
-    let column = bounds
-        .get("chat-column")
-        .cloned()
-        .expect("no chat-column bounds");
+        .expect("no composer bounds in the wide empty session");
     assert!(
-        composer.size.width <= px(640.),
-        "the composer card is wider than 640 px: {}",
+        composer.size.width >= px(900.),
+        "at 1364x900 with a 357 px sidebar the composer card is narrower \
+         than 900 px: {}",
         composer.size.width
-    );
-    let card_center = composer.origin.x + composer.size.width / 2.;
-    let column_center = column.origin.x + column.size.width / 2.;
-    assert!(
-        (card_center - column_center).abs() <= px(1.),
-        "the composer card is not centred in the chat column: card {composer:?}, \
-         column {column:?}"
-    );
-    assert!(
-        composer.origin.x >= px(0.)
-            && composer.origin.y >= px(0.)
-            && composer.origin.x + composer.size.width <= px(WIDTH)
-            && composer.origin.y + composer.size.height <= px(HEIGHT),
-        "the composer card is outside the window: {composer:?}"
-    );
-    assert!(
-        !bounds.contains_key("footer"),
-        "an idle empty session shows the footer: {:?}",
-        bounds.get("footer")
     );
 }
 
