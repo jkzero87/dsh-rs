@@ -23,10 +23,15 @@ enum Call {
     KvTrim { slot: i32, positions: i64 },
     TrimKv { slot: i32, keep: i64 },
     KvRoomTake { slot: i32 },
+    ImageEncode { slot: i32 },
+    ImageRows { cap: i64 },
+    ImagesDone { slot: i32 },
+    PrefillImage { slot: i32, pos: i64, n_rows: i32, width: i32, nx: i32, ny: i32 },
 }
 
 /// The fake engine: records every call, answers max_window with its own number, hands one token per row from
-/// `emit`, and can fail decode on purpose.
+/// `emit`, encodes two rows of three floats for the image calls, and can fail decode or the image encode on
+/// purpose.
 struct Fake {
     calls: Vec<Call>,
     error: String,
@@ -34,6 +39,8 @@ struct Fake {
     fail_decode: bool,
     emit: Vec<i32>,
     emit_next: usize,
+    encoded: Vec<f32>,
+    fail_image_encode: bool,
 }
 
 extern "C" fn fake_max_window(ctx: *mut c_void, slot: i32) -> i32 {
@@ -197,6 +204,86 @@ extern "C" fn fake_kv_room_take(ctx: *mut c_void, slot: i32) -> i32 {
     0
 }
 
+// The four image calls the bridge carries: the fake encodes two rows of three floats, image_rows copies them
+// out and frees them, images_done only records the call, and prefill_image records what it was given.
+extern "C" fn fake_image_encode(
+    ctx: *mut c_void,
+    slot: i32,
+    _bytes: *const u8,
+    _len: i64,
+    n_rows: *mut i32,
+    nx: *mut i32,
+    ny: *mut i32,
+    width: *mut i32,
+) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.calls.push(Call::ImageEncode { slot });
+    if fake.fail_image_encode {
+        fake.error = "fake encode blew up".to_string();
+        return 1;
+    }
+    // SAFETY: the four counts point at one live i32 each the caller owns for the call.
+    unsafe {
+        *n_rows = 2;
+        *nx = 1;
+        *ny = 2;
+        *width = 3;
+    }
+    fake.encoded = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    0
+}
+
+extern "C" fn fake_image_rows(ctx: *mut c_void, out: *mut f32, cap: i64) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.calls.push(Call::ImageRows { cap });
+    if cap < 0 || (cap > 0 && out.is_null()) {
+        fake.error = "fake image_rows: null buffer".to_string();
+        return 1;
+    }
+    if fake.encoded.len() as i64 > cap {
+        fake.error = "the buffer is smaller than the rows".to_string();
+        return 1;
+    }
+    // SAFETY: out points at cap live floats the caller owns for the call.
+    unsafe {
+        std::ptr::copy_nonoverlapping(fake.encoded.as_ptr(), out, fake.encoded.len());
+    }
+    fake.encoded.clear(); // the rows are out: the fake frees them
+    0
+}
+
+extern "C" fn fake_images_done(ctx: *mut c_void, slot: i32) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.calls.push(Call::ImagesDone { slot });
+    0
+}
+
+extern "C" fn fake_prefill_image(
+    ctx: *mut c_void,
+    slot: i32,
+    _rows: *const f32,
+    n_rows: i32,
+    width: i32,
+    pos: i64,
+    nx: i32,
+    ny: i32,
+) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.calls.push(Call::PrefillImage {
+        slot,
+        pos,
+        n_rows,
+        width,
+        nx,
+        ny,
+    });
+    0
+}
+
 // The three state calls the bridge carries: generate never makes them (a single run takes no snapshot), so the
 // stubs answer with nothing for the checks in this file; tests/conversation.rs gives them their own fake.
 extern "C" fn fake_state_bytes(_ctx: *mut c_void, _slot: i32) -> i64 {
@@ -254,6 +341,10 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         grammar_redraw: None,
         grammar_refine: None,
         round_begin: Some(fake_round_begin),
+        image_encode: Some(fake_image_encode),
+        image_rows: Some(fake_image_rows),
+        images_done: Some(fake_images_done),
+        prefill_image: Some(fake_prefill_image),
         last_error: Some(fake_last_error),
     };
     (api, ptr)
@@ -267,6 +358,8 @@ fn fake_with(emit: Vec<i32>, fail_decode: bool) -> Fake {
         fail_decode,
         emit,
         emit_next: 0,
+        encoded: Vec::new(),
+        fail_image_encode: false,
     }
 }
 
@@ -415,4 +508,47 @@ fn e5_main_writes_the_comparison_line_for_a_third_token_that_differs() {
     std::fs::remove_file(&requests).expect("the requests file goes");
     std::fs::remove_file(&out).expect("the output file goes");
     std::fs::remove_dir(&dir).expect("the temp dir goes");
+}
+
+#[test]
+fn encode_image_returns_the_rows_and_calls_images_done_once() {
+    let mut fake = fake_with(vec![], false);
+    let (api, ptr) = fake_api(&mut fake);
+    let engine = Engine::new(api);
+    let made = engine
+        .encode_image(0, &[0x01, 0x02, 0x03, 0x04])
+        .expect("the fake engine serves the image");
+    // SAFETY: ptr is the pointer to the Fake this test owns and keeps alive.
+    let calls = unsafe { &(*ptr).calls };
+    assert_eq!(
+        calls,
+        &vec![
+            Call::ImageEncode { slot: 0 },
+            Call::ImageRows { cap: 6 },
+            Call::ImagesDone { slot: 0 },
+        ]
+    );
+    assert_eq!(made.n_rows, 2);
+    assert_eq!(made.nx, 1);
+    assert_eq!(made.ny, 2);
+    assert_eq!(made.width, 3);
+    assert_eq!(made.rows, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+}
+
+#[test]
+fn when_image_encode_fails_images_done_is_still_called_and_the_error_is_its_text() {
+    let mut fake = fake_with(vec![], false);
+    fake.fail_image_encode = true;
+    let (api, ptr) = fake_api(&mut fake);
+    let engine = Engine::new(api);
+    let error = engine
+        .encode_image(0, &[0x01, 0x02])
+        .expect_err("the fake encode fails");
+    assert_eq!(error, "fake encode blew up");
+    // SAFETY: ptr is the pointer to the Fake this test owns and keeps alive.
+    let calls = unsafe { &(*ptr).calls };
+    assert_eq!(
+        calls,
+        &vec![Call::ImageEncode { slot: 0 }, Call::ImagesDone { slot: 0 }]
+    );
 }

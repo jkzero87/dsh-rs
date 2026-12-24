@@ -407,6 +407,10 @@ fn fake_api(fake: &mut Strict) -> (E5Api, *mut Strict) {
         grammar_redraw: None,
         grammar_refine: None,
         round_begin: Some(strict_round_begin),
+        image_encode: None,
+        image_rows: None,
+        images_done: None,
+        prefill_image: None,
         last_error: Some(strict_last_error),
     };
     (api, ptr)

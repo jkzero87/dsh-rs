@@ -298,6 +298,10 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         grammar_redraw: None,
         grammar_refine: None,
         round_begin: Some(fake_round_begin),
+        image_encode: None,
+        image_rows: None,
+        images_done: None,
+        prefill_image: None,
         last_error: Some(fake_last_error),
     };
     (api, ptr)

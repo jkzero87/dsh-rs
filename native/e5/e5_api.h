@@ -99,6 +99,19 @@ typedef struct E5Api {
                                                      ///< `running` slots about to run (this one among them): the
                                                      ///< experts take the VRAM and the expert cache its room back;
                                                      ///< a refusal is an error with its text
+    int32_t (*image_encode)(void*, int32_t slot, const uint8_t* bytes, int64_t len, int32_t* n_rows, int32_t* nx,
+                            int32_t* ny, int32_t* width);        ///< encodes the image of `bytes` (len bytes) on
+                                                     ///< `slot` into the engine's rows: *n_rows the embedding
+                                                     ///< rows, *nx and *ny the grid across and down, *width the
+                                                     ///< floats per row; zero rows is an error
+    int32_t (*image_rows)(void*, float* out, int64_t cap);      ///< copies the encoded rows into out (cap floats)
+                                                     ///< and frees them; an error when cap is smaller
+    int32_t (*images_done)(void*, int32_t slot);                ///< the request's pictures are encoded: the
+                                                     ///< encoder gives its memory back
+    int32_t (*prefill_image)(void*, int32_t slot, const float* rows, int32_t n_rows, int32_t width, int64_t pos,
+                             int32_t nx, int32_t ny);           ///< feeds the n_rows embedding rows of width
+                                                     ///< `width` at positions pos.. instead of token embeddings,
+                                                     ///< with the grid (nx, ny) encode_image gave them
     const char* (*last_error)(void*);               ///< the text of the last error, or null when none
 } E5Api;
 

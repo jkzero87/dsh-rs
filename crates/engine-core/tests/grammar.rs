@@ -497,6 +497,10 @@ fn fake_api(fake: &mut GFake) -> (E5Api, *mut GFake) {
         grammar_redraw: Some(gfake_grammar_redraw),
         grammar_refine: Some(gfake_grammar_refine),
         round_begin: Some(gfake_round_begin),
+        image_encode: None,
+        image_rows: None,
+        images_done: None,
+        prefill_image: None,
         last_error: Some(gfake_last_error),
     };
     (api, ptr)
@@ -816,6 +820,10 @@ fn sfake_api(fake: &mut SFake) -> (E5Api, *mut SFake) {
         grammar_redraw: None,
         grammar_refine: None,
         round_begin: Some(sfake_round_begin),
+        image_encode: None,
+        image_rows: None,
+        images_done: None,
+        prefill_image: None,
         last_error: Some(sfake_last_error),
     };
     (api, ptr)

@@ -23,12 +23,14 @@
 namespace {
 
 /// What the api's ctx points at: the started model with its sessions, the text of the last error, the vocabulary the
-/// grammar walks (built once at start when --grammar is on) and the request's Guard (grammar_begin makes one).
+/// grammar walks (built once at start when --grammar is on), the request's Guard (grammar_begin makes one) and the
+/// rows the last encode_image left (image_encode fills them, image_rows copies them out and frees them).
 struct ShimCtx {
     basalt::model::Started* started = nullptr;
     std::string error;
     std::optional<basalt::program::grammar::PackVocab> vocab;
     std::unique_ptr<basalt::program::grammar::Guard> guard;
+    std::vector<float> image_rows;
 };
 
 /// The session of `slot`, or null with the error text set when the slot is out of range.
@@ -457,6 +459,78 @@ int32_t shim_grammar_refine(void* vctx, int32_t* drafts, int32_t n, int32_t* kep
     return 1;
 }
 
+int32_t shim_image_encode(void* vctx, int32_t slot, const uint8_t* bytes, int64_t len, int32_t* n_rows, int32_t* nx,
+                          int32_t* ny, int32_t* width) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    if (len < 0 || (len > 0 && bytes == nullptr) || n_rows == nullptr || nx == nullptr || ny == nullptr ||
+        width == nullptr) {
+        ctx.error.clear();
+        ctx.error = "image_encode: null buffer";
+        return 1;
+    }
+    ctx.image_rows.clear();  // encode_image fills the rows: the ones the last image left go away
+    return on_session(ctx, slot, [bytes, len, n_rows, nx, ny, width, &ctx](basalt::model::ModelSession& s) {
+        int made = 0;
+        basalt::model::ImageGrid grid{};
+        if (const basalt::model::Result r = s.encode_image(bytes, static_cast<size_t>(len), ctx.image_rows, made, grid);
+            !r.ok()) {
+            return r;
+        }
+        if (made <= 0) {
+            return basalt::model::Result{basalt::model::Status::Error, "the image encoded no rows"};
+        }
+        *n_rows = made;
+        *nx = grid.nx;
+        *ny = grid.ny;
+        *width = static_cast<int32_t>(ctx.image_rows.size() / static_cast<size_t>(made));
+        return basalt::model::Result{};
+    });
+}
+
+int32_t shim_image_rows(void* vctx, float* out, int64_t cap) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    if (cap < 0 || (cap > 0 && out == nullptr)) {
+        ctx.error = "image_rows: null buffer";
+        return 1;
+    }
+    if (ctx.image_rows.size() > static_cast<size_t>(cap)) {
+        ctx.error = "image_rows: the buffer holds " + std::to_string(cap) + " floats, the rows " +
+                    std::to_string(ctx.image_rows.size());
+        return 1;
+    }
+    if (!ctx.image_rows.empty()) {
+        std::memcpy(out, ctx.image_rows.data(), ctx.image_rows.size() * sizeof(float));
+    }
+    ctx.image_rows.clear();  // the rows are out: the engine frees them
+    return 0;
+}
+
+int32_t shim_images_done(void* vctx, int32_t slot) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    return on_session(ctx, slot, [](basalt::model::ModelSession& s) {
+        s.images_done();
+        return basalt::model::Result{};
+    });
+}
+
+int32_t shim_prefill_image(void* vctx, int32_t slot, const float* rows, int32_t n_rows, int32_t width, int64_t pos,
+                           int32_t nx, int32_t ny) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    if (n_rows < 0 || width < 0 || (n_rows > 0 && rows == nullptr)) {
+        ctx.error.clear();
+        ctx.error = "prefill_image: null rows";
+        return 1;
+    }
+    (void) width;  // the session knows the width of its rows
+    return on_session(ctx, slot, [rows, n_rows, pos, nx, ny](basalt::model::ModelSession& s) {
+        basalt::model::ImageGrid grid{};
+        grid.nx = nx;
+        grid.ny = ny;
+        return s.prefill_embeddings(rows, n_rows, pos, grid);
+    });
+}
+
 const char* shim_last_error(void* vctx) {
     if (vctx == nullptr) return nullptr;
     ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
@@ -523,6 +597,10 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     api.grammar_redraw = &shim_grammar_redraw;
     api.grammar_refine = &shim_grammar_refine;
     api.round_begin = &shim_round_begin;
+    api.image_encode = &shim_image_encode;
+    api.image_rows = &shim_image_rows;
+    api.images_done = &shim_images_done;
+    api.prefill_image = &shim_prefill_image;
     api.last_error = &shim_last_error;
     return e5_main(&api);
 }

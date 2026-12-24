@@ -105,8 +105,36 @@ pub struct E5Api {
     /// The model's upkeep before a window on `slot`, with `running` slots about to run (this one among them):
     /// the experts take the VRAM and the expert cache its room back; a refusal is an error with its text.
     pub round_begin: Option<unsafe extern "C" fn(*mut c_void, i32, i32) -> i32>,
+    /// Encodes the image of `bytes` (len bytes) on `slot` into the engine's rows: `n_rows` the embedding rows,
+    /// `nx` and `ny` the grid across and down, `width` the floats per row; zero rows is an error.
+    pub image_encode: Option<
+        unsafe extern "C" fn(*mut c_void, i32, *const u8, i64, *mut i32, *mut i32, *mut i32, *mut i32) -> i32,
+    >,
+    /// Copies the encoded rows into out (cap floats) and frees them; an error when cap is smaller.
+    pub image_rows: Option<unsafe extern "C" fn(*mut c_void, *mut f32, i64) -> i32>,
+    /// The request's pictures are encoded: the encoder gives its memory back.
+    pub images_done: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32>,
+    /// Feeds the n_rows embedding rows of width `width` at positions pos.. instead of token embeddings, with
+    /// the grid (nx, ny) encode_image gave them.
+    pub prefill_image:
+        Option<unsafe extern "C" fn(*mut c_void, i32, *const f32, i32, i32, i64, i32, i32) -> i32>,
     /// The text of the last error, or null when none.
     pub last_error: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+}
+
+/// What one image's encoding produced: the embedding rows and the grid encode_image gave them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageRows {
+    /// The embedding rows the image took.
+    pub n_rows: i32,
+    /// The grid's cells across.
+    pub nx: i32,
+    /// The grid's cells down.
+    pub ny: i32,
+    /// The floats each row holds.
+    pub width: i32,
+    /// The rows themselves: n_rows * width floats.
+    pub rows: Vec<f32>,
 }
 
 /// The engine over one E5Api: every method returns `Result<_, String>`, the String the engine's `last_error`
@@ -635,6 +663,115 @@ impl Engine {
             .ok_or_else(|| "the engine carries no round_begin call".to_string())?;
         // SAFETY: the call checks the slot itself and catches every C++ exception; ctx stays alive for the call.
         let code = unsafe { round_begin(self.api.ctx, slot, running) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
+    }
+
+    /// Encodes the image of `bytes` on `slot`: image_encode writes the rows into the engine, image_rows copies
+    /// them out, and images_done runs always, also after an error - the first error is the one returned.
+    pub fn encode_image(&self, slot: i32, bytes: &[u8]) -> Result<ImageRows, String> {
+        let image_encode = self
+            .api
+            .image_encode
+            .ok_or_else(|| "the engine carries no image_encode call".to_string())?;
+        let image_rows = self
+            .api
+            .image_rows
+            .ok_or_else(|| "the engine carries no image_rows call".to_string())?;
+        let images_done = self
+            .api
+            .images_done
+            .ok_or_else(|| "the engine carries no images_done call".to_string())?;
+        if bytes.len() > i64::MAX as usize {
+            return Err("encode_image: more bytes than i64::MAX".to_string());
+        }
+        let mut n_rows: i32 = 0;
+        let mut nx: i32 = 0;
+        let mut ny: i32 = 0;
+        let mut width: i32 = 0;
+        // SAFETY: the call checks the slot itself and catches every C++ exception; ctx stays alive for the call,
+        // bytes is the caller's own slice for the call only, and the four counts are this frame's own.
+        let code = unsafe {
+            image_encode(
+                self.api.ctx,
+                slot,
+                bytes.as_ptr(),
+                bytes.len() as i64,
+                &mut n_rows,
+                &mut nx,
+                &mut ny,
+                &mut width,
+            )
+        };
+        let mut rows: Option<ImageRows> = None;
+        let mut first_error: Option<String> = None;
+        if code != 0 {
+            first_error = Some(self.error_text());
+        } else if n_rows <= 0 || width < 0 {
+            first_error = Some(format!(
+                "image_encode: the engine gave {} rows of width {}",
+                n_rows, width
+            ));
+        } else {
+            let cap = n_rows as i64 * width as i64;
+            let mut buffer = vec![0.0f32; cap as usize];
+            // SAFETY: buffer is this frame's own buffer of cap floats; the engine copies the rows into it for
+            // this call only.
+            let code = unsafe { image_rows(self.api.ctx, buffer.as_mut_ptr(), cap) };
+            if code != 0 {
+                first_error = Some(self.error_text());
+            } else {
+                rows = Some(ImageRows {
+                    n_rows,
+                    nx,
+                    ny,
+                    width,
+                    rows: buffer,
+                });
+            }
+        }
+        // images_done runs always, also after an error: the encoder gives its memory back.
+        // SAFETY: the call checks the slot itself and catches every C++ exception; ctx stays alive for the call.
+        if unsafe { images_done(self.api.ctx, slot) } != 0 && first_error.is_none() {
+            first_error = Some(self.error_text());
+        }
+        match (first_error, rows) {
+            (Some(error), _) => Err(error),
+            (None, Some(rows)) => Ok(rows),
+            (None, None) => Err("the engine left no rows".to_string()),
+        }
+    }
+
+    /// Feeds the image's rows at positions pos.. instead of token embeddings, with the grid encode_image gave
+    /// them.
+    pub fn prefill_image(&self, slot: i32, rows: &ImageRows, pos: i64) -> Result<(), String> {
+        let prefill_image = self
+            .api
+            .prefill_image
+            .ok_or_else(|| "the engine carries no prefill_image call".to_string())?;
+        if rows.rows.len() as i64 != rows.n_rows as i64 * rows.width as i64 {
+            return Err(format!(
+                "prefill_image: the rows hold {} floats, n_rows * width is {}",
+                rows.rows.len(),
+                rows.n_rows as i64 * rows.width as i64
+            ));
+        }
+        // SAFETY: the call checks the slot itself and catches every C++ exception; ctx stays alive for the call,
+        // and the rows are the caller's own buffer the engine reads for this call only.
+        let code = unsafe {
+            prefill_image(
+                self.api.ctx,
+                slot,
+                rows.rows.as_ptr(),
+                rows.n_rows,
+                rows.width,
+                pos,
+                rows.nx,
+                rows.ny,
+            )
+        };
         if code != 0 {
             return Err(self.error_text());
         }
