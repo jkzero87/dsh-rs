@@ -217,6 +217,11 @@ impl ReplyParser<'_> {
         self.state == State::Reasoning && self.held.is_empty() && self.pending.is_none()
     }
 
+    /// Whether the parser is inside the reasoning, whatever it holds back.
+    pub fn in_reasoning(&self) -> bool {
+        self.state == State::Reasoning
+    }
+
     /// Feed one token id; return the events it produced. An unknown id (outside the
     /// vocabulary) produces nothing, like Basalt's detokenizer.
     pub fn push(&mut self, id: u32) -> Vec<Event> {

@@ -990,7 +990,7 @@ fn serve_answers_a_refused_grammar_with_err_and_the_next_request_works() {
     let mut lines = Lines { rx: out_rx, acc: Vec::new() };
 
     // The start lines, then the prompt.
-    assert_eq!(lines.next(), "INFO context=4096 batch_slots=1 engine=dsh-e5");
+    assert_eq!(lines.next(), "INFO context=4096 batch_slots=1 engine=dsh-e5 more_grammar=1");
     assert_eq!(lines.next(), "READY 4096 stop");
     cmd_tx.send(prompt_cmd(body)).expect("the prompt goes through");
     assert_eq!(lines.next(), format!("PROMPT 1 {n}"));

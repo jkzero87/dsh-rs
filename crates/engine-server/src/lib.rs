@@ -28,10 +28,14 @@
 //! context size parsed from the engine's INFO line at spawn. The tokenizer
 //! loads from DSH_TOKENIZER_DIR at spawn.
 
+mod repeat;
+
 use engine_tokenizer::Tokenizer;
 use engine_wire::{
-    ChatStream, WireConfig, bgen_cmd, images, prompt_cmd, request_max_tokens, ORACLE_SERVER,
+    ChatStream, WireConfig, bgen_cmd, early_close_effort, images, prompt_cmd, request_max_tokens,
+    ORACLE_SERVER,
 };
+use repeat::Repeats;
 use serde_json::Value;
 use std::io::{self, BufRead, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -46,6 +50,13 @@ use std::thread;
 /// just goes on.
 const THINKING_WRAP_TEXT: &str =
     "\n\nI have thought about this long enough; time to give my answer.</think>";
+
+/// The tokens of a watched reply's first run: no thought is closed before
+/// 6,000 characters (repeat.rs), about this many tokens.
+const FIRST_SLICE: i64 = 1536;
+/// The tokens of every later run while the reply is inside the reasoning. A
+/// run costs a MORE and one window without drafts; a longer one closes later.
+const SLICE: i64 = 512;
 
 /// The driver handle. Cloning shares the engine process (the cancel test
 /// clones to cancel from another thread); the process is quit when the last
@@ -82,6 +93,11 @@ struct Inner {
     /// stdin failed): the server exits non-zero once the bodies in flight
     /// have ended.
     engine_gone: AtomicBool,
+    /// Close a thought that only repeats itself ([`Driver::set_think_stop`]).
+    think_stop: AtomicBool,
+    /// The engine's INFO line carries more_grammar=1: a run after a MORE goes
+    /// on with the grammar where the reply was. Without it no reply is sliced.
+    slices: bool,
 }
 
 /// E5: the state of the driver's active run, guarded by [`Inner::active_run`].
@@ -247,6 +263,7 @@ impl Driver {
         // Startup: the lines up to and including READY, and the context size
         // from the INFO lines (`INFO logit_bias=… context=131072 …`).
         let mut context: Option<u32> = None;
+        let mut slices = false;
         let lines = rx;
         loop {
             let line = match lines.recv() {
@@ -261,6 +278,7 @@ impl Driver {
             if line.starts_with("READY") {
                 break;
             }
+            slices |= line.starts_with("INFO ") && line.split_whitespace().any(|w| w == "more_grammar=1");
             if context.is_none() {
                 context = line
                     .split_whitespace()
@@ -300,8 +318,21 @@ impl Driver {
                 stderr: stderr_log,
                 active_run: Mutex::new(None),
                 engine_gone: AtomicBool::new(false),
+                think_stop: AtomicBool::new(false),
+                slices,
             }),
         })
+    }
+
+    /// Close a thought that only repeats itself, for the requests at effort
+    /// low or high (off until this is called). Such a reply runs in slices:
+    /// each BGEN carries a small max_new, and at every length BDONE the reply
+    /// goes on after an empty MORE or, when the thought repeats itself, after
+    /// one with the wrap text. Off, the engine gets the bytes it always got.
+    /// Returns whether the engine can do it.
+    pub fn set_think_stop(&self, on: bool) -> bool {
+        self.inner.think_stop.store(on, Ordering::SeqCst);
+        self.inner.slices
     }
 
     /// One chat request, start to finish, blocking: PROMPT -> reply -> PMATCH
@@ -359,7 +390,10 @@ impl Driver {
     ///   max_new left is at least 2, the thinking is closed once per request
     ///   (service.py:297-300): MORE appends the run's tokens and the closing
     ///   `</think>` to the held prompt, a BGEN with the max_new left goes on,
-    ///   and the last BDONE's figures are the sums of both passes.
+    ///   and the last BDONE's figures are the sums of both passes;
+    /// - with [`set_think_stop`](Self::set_think_stop) on, a reply at effort
+    ///   low or high runs in slices until it leaves the thinking, and a
+    ///   thought that repeats itself is closed at the end of one.
     ///
     /// Returns true when the run happened, false when the job was skipped.
     pub fn chat_stream_token(
@@ -433,7 +467,22 @@ impl Driver {
         // the budget-wrap case checks the BGEN's max against it, and a reply
         // that ends inside the thinking keeps its room against it.
         let req_max = request_max_tokens(request, &self.inner.cfg);
-        self.write(&bgen)?;
+        // The watch over the thought, for a reply that runs in slices. A seed
+        // rules it out: every run draws from the seed's start again.
+        let seeded = bgen.windows(6).any(|w| w == b" seed=");
+        let mut watch = early_close_effort(request, &self.inner.cfg)
+            .filter(|_| self.inner.slices && self.inner.think_stop.load(Ordering::SeqCst) && !seeded)
+            .map(|effort| (effort, Repeats::default()));
+        // The max_new of the run in flight, and the tokens the runs before it
+        // made.
+        let mut run_max = bgen_max;
+        if watch.is_some() && FIRST_SLICE < bgen_max {
+            run_max = FIRST_SLICE;
+            self.write(&bgen_with_max(&bgen, run_max))?;
+        } else {
+            self.write(&bgen)?;
+        }
+        let mut made: i64 = 0;
 
         // 2b. Activate the run under the run lock, right after the BGEN is
         //     written: from here on a cancel of this token writes its stop
@@ -457,11 +506,15 @@ impl Driver {
         //    block. Diagnostics are filtered; the PROMPT reply already served
         //    its purpose, so it is not fed again.
         let mut stream = ChatStream::with_tokenizer(&self.inner.tok, request, ntok, model);
+        if watch.is_some() {
+            stream.keep_reasoning();
+        }
         let mut first_bt = false;
-        // The thinking was closed once for this request (the model ended
-        // inside it, or the budget clipped the run, and the reply went on): a
-        // second closing closes the reply as any stop does.
-        let mut closed_thinking = false;
+        // The run in flight has all the room the request has left (the
+        // thinking was closed, by the model's end, the budget or the watch, or
+        // the reply was past it at the end of a slice): it is the last one, and
+        // a second closing closes the reply as any stop does.
+        let mut last_run = false;
         loop {
             let line = self.read_protocol_line()?;
             // E5h: an ERR line ends the request where it lands: deactivate the
@@ -477,16 +530,18 @@ impl Driver {
             if let Ok(mut last) = self.inner.last_engine_line.lock() {
                 *last = Some(line.clone());
             }
-            // The thinking closes once per request, by either rule: the model
+            // The thinking closes once per request, by three rules: the model
             // ended inside it (service.py:297-300, the ended_thinking check:
             // a stop BDONE with the reply inside the reasoning and nothing
             // held back), or the thinking budget clipped the run (a length
             // BDONE when the BGEN's max_new was the budget, under the
-            // request's own max_new — Basalt's wrap case). Both send MORE
-            // with the text and a BGEN with the room left, and the reply goes
-            // on. The BDONE line that triggered it is not fed yet: the second
-            // pass follows, and the last BDONE closes the block.
-            if line.starts_with("BDONE ") && !closed_thinking {
+            // request's own max_new — Basalt's wrap case), or the thought
+            // repeats itself at the end of a slice. All send MORE with the
+            // text and a BGEN with the room left, and the reply goes on. A
+            // slice that ends any other way sends MORE with no text, as often
+            // as it takes. The BDONE line that triggered it is not fed yet:
+            // another pass follows, and the last BDONE closes the block.
+            if line.starts_with("BDONE ") && !last_run {
                 // The whole line: BDONE <slot> <n> <finish> ... — n is the
                 // tokens the pass made.
                 let words: Vec<&str> = line.split_whitespace().collect();
@@ -495,16 +550,38 @@ impl Driver {
                     .and_then(|w| w.parse().ok())
                     .unwrap_or(0);
                 let finish = words.get(3).copied().unwrap_or("");
-                // The text and the room left for the second pass when this
-                // BDONE opens the continuation, by either rule.
-                let cont: Option<(&str, i64)> = if finish == "stop"
-                    && stream.bdone_stops_inside_thinking(&line)
-                    && !token.is_cancelled()
-                    && req_max - tokens_made >= 2
-                {
+                made += tokens_made;
+                let left = req_max - made;
+                // The end of a slice, and not of the thinking budget or (a run
+                // shorter than its max) of the context.
+                let slice_end = finish == "length" && made < bgen_max && tokens_made == run_max;
+                if let Some((_, repeats)) = watch.as_mut() {
+                    repeats.push(&stream.take_reasoning());
+                }
+                // The text, the max_new and whether the next run is the last
+                // one, when this BDONE opens a continuation.
+                let cont: Option<(&str, i64, bool)> = if token.is_cancelled() {
+                    None
+                } else if finish == "stop" && stream.bdone_stops_inside_thinking(&line) && left >= 2 {
                     eprintln!("engine-server: the model ended while thinking, closing it for an answer");
-                    Some(("</think>", req_max - tokens_made))
-                } else if finish == "length" && bgen_max < req_max && !token.is_cancelled() {
+                    Some(("</think>", left, true))
+                } else if slice_end {
+                    let repeated = watch.as_ref().and_then(|(effort, repeats)| Some((effort, repeats.found()?)));
+                    match repeated {
+                        Some((effort, shares)) if stream.in_reasoning_holding_nothing() => {
+                            let shares: Vec<String> = shares.iter().map(|s| format!("{:.0}%", s * 100.0)).collect();
+                            eprintln!(
+                                "engine-server: think-stop closed a thought: {made} tokens written, it repeats itself \
+                                 (new in the last windows: {}), effort {effort}",
+                                shares.join(", ")
+                            );
+                            Some((THINKING_WRAP_TEXT, left, true))
+                        }
+                        _ if stream.in_reasoning() => Some(("", SLICE.min(bgen_max - made), false)),
+                        // Past the thinking there is nothing to watch.
+                        _ => Some(("", left, true)),
+                    }
+                } else if finish == "length" && bgen_max < req_max {
                     // The budget clipped the run: the reply goes on with the
                     // request's own room. Inside the reasoning with nothing
                     // held back the wrap text closes the thinking; any other
@@ -512,27 +589,28 @@ impl Driver {
                     // every token of a length run: there is no end token.
                     if stream.in_reasoning_holding_nothing() {
                         eprintln!("engine-server: thinking budget reached, wrapping up");
-                        Some((THINKING_WRAP_TEXT, req_max - tokens_made))
+                        Some((THINKING_WRAP_TEXT, left, true))
                     } else {
-                        Some(("", req_max - tokens_made))
+                        Some(("", left, true))
                     }
                 } else {
                     None
                 };
-                if let Some((text, left)) = cont {
+                if let Some((text, next_max, last)) = cont {
                     // MORE <handle> <len> followed by the text as the body.
                     self.write(format!("MORE {handle} {}\n", text.len()).as_bytes())?;
                     self.write(text.as_bytes())?;
                     match self.read_more_reply(handle)? {
                         Some(ids) => {
-                            // The ids feed the stream as reply tokens and the
-                            // first pass's figures stay for the sums the last
-                            // BDONE makes.
+                            // The ids feed the stream as reply tokens and this
+                            // pass's figures join the sums the last BDONE
+                            // makes.
                             let evs = stream.continue_after_thinking_end(&line, &ids);
-                            // The second pass: the same keys, the max_new
-                            // left for the reply.
-                            self.write(&bgen_with_max(&bgen, left))?;
-                            // Activate the second pass under the run lock —
+                            // The next pass: the same keys, its own max_new.
+                            self.write(&bgen_with_max(&bgen, next_max))?;
+                            run_max = next_max;
+                            last_run = last;
+                            // Activate the next pass under the run lock —
                             // the first pass's cancel shapes, again (2b): a
                             // token cancelled before the activation gets its
                             // STOP here.
@@ -546,12 +624,11 @@ impl Driver {
                                     self.write(b"STOP\n")?;
                                 }
                             }
-                            closed_thinking = true;
                             // The added ids' events (none for the closing
                             // </think>) go to the client as any event does.
                             if !evs.is_empty() && !sink(&evs) {
                                 // The client is gone between the passes:
-                                // close the run as the loop does. The second
+                                // close the run as the loop does. The next
                                 // pass runs, so the drain has its BDONE (an
                                 // ERR line ends it too, as anywhere).
                                 self.write(b"BSTOP 0\n")?;
@@ -923,8 +1000,7 @@ fn badm_code(line: &str) -> Option<u32> {
     code.parse().ok()
 }
 
-/// The BGEN line of the second pass: the same keys and the max_new left after
-/// the first pass's tokens. The first line is "BGEN 0 <max><keys> #<handle>"
+/// The BGEN line of another pass: the same keys with its own max_new. The first line is "BGEN 0 <max><keys> #<handle>"
 /// and every key starts with a space, so the keys and the handle follow the
 /// max word verbatim (the trailing newline included).
 fn bgen_with_max(bgen: &[u8], max: i64) -> Vec<u8> {

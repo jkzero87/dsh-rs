@@ -25,6 +25,17 @@ scripts instead of recordings. --scenario picks the script:
                    the request's own); the run ends with length and no MORE
                    comes.
 
+The scenarios for replies that run in slices: one long script, and every BGEN
+goes on from where the run before it was clipped. A MORE with a text ends the
+script: the next run is a short answer.
+
+  repeats          a thought that says one sentence over and over.
+  adds             a thought of 12,000 characters, every word new, then an answer.
+  long_answer      a short thought, then an answer of 3,000 characters.
+  long_call        a short thought, then a tool call of 3,000 characters.
+  cancel_in_more   as adds, but the first MORE is answered only after the
+                   BSTOP of a cancel, and the BGEN after it only after a STOP.
+
 The commands:
 
   PROMPT <nbytes> ... + body   -> "PROMPT <handle> <ntok>" (ntok = nbytes:
@@ -104,9 +115,20 @@ CALL_CLOSE_TEXT = "</tool_call>"
 NL_TEXT = "\n"
 
 
+LONG = {
+    "repeats": ("Let me check the list again, once more. " * 400, ""),
+    "adds": ("".join("w%d " % i for i in range(4000))[:12000], "the answer is 42"),
+    "long_answer": ("let me think", "the answer is " + "".join("a%d " % i for i in range(700))[:3000]),
+    "long_call": ("let me think", None),
+}
+LONG["cancel_in_more"] = LONG["adds"]
+
+
 class Engine:
-    def __init__(self, scenario, vocab_dir, stdin_log):
+    def __init__(self, scenario, vocab_dir, stdin_log, more_grammar=False):
         self.scenario = scenario
+        self.more_grammar = more_grammar
+        self.script = None      # a long scenario's ids still to come
         with open(os.path.join(vocab_dir, "vocab.json"), encoding="utf-8") as f:
             self.vocab = json.load(f)
         for text in (STOP_TEXT, THINK_CLOSE_TEXT, CALL_OPEN_TEXT, CALL_CLOSE_TEXT):
@@ -176,7 +198,26 @@ class Engine:
             + [self.vocab[STOP_TEXT]]
         )
 
+    def long_ids(self):
+        thought, answer = LONG[self.scenario]
+        ids = self.encode_chars(thought) + [self.vocab[THINK_CLOSE_TEXT]]
+        if answer is None:
+            city = "".join("c%d " % i for i in range(700))[:3000]
+            ids += (
+                [self.vocab[CALL_OPEN_TEXT]]
+                + self.encode_chars("\n<function=get_weather>\n<parameter=city>\n%s\n</parameter>\n</function>\n" % city)
+                + [self.vocab[CALL_CLOSE_TEXT]]
+            )
+        else:
+            ids += self.encode_chars(answer)
+        return ids + [self.vocab[STOP_TEXT]]
+
     def pass_ids(self, pass_no, max_new):
+        if self.scenario in LONG:
+            if pass_no == 1:
+                self.script = self.long_ids()
+            now, self.script = self.script[:max_new], self.script[max_new:]
+            return now
         if self.scenario == "normal":
             return self.encode_chars("the answer is 42") + [self.vocab[STOP_TEXT]]
         # The budget scenarios' first pass: the run is clipped at the BGEN's
@@ -241,6 +282,12 @@ class Engine:
             log("BGEN for handle %d, live is %s" % (handle, self.handle))
             return
         self.pass_no += 1
+        if self.scenario == "cancel_in_more" and self.pass_no == 2:
+            self.expect(b"STOP")
+            print("RESUME 0 %d %d" % (self.ntok, max_new), flush=True)
+            print("DONE 0 %d 1.0 0.0 cancel 0 0 0 0 0 0 0 0.0 0 0 0 1.0" % self.ntok, flush=True)
+            print("BADM 0 0", flush=True)
+            return
         self.run_ids = self.pass_ids(self.pass_no, max_new)
         self.tokens_printed = 0
         # The run ends with stop when its last token is the stop token; a run
@@ -271,6 +318,10 @@ class Engine:
                   flush=True)
             return
         text = body.decode("utf-8")
+        if self.scenario == "cancel_in_more":
+            self.expect(b"BSTOP 0")
+        if text and self.scenario in LONG:
+            self.script = self.encode_chars("the answer is 42") + [self.vocab[STOP_TEXT]]
         ids = self.encode_special(text)
         # The new prompt length: the old one, the run's tokens and the added
         # text's ids — as serve computes it: a run that ended with stop loses
@@ -280,8 +331,16 @@ class Engine:
             len(self.run_ids) - 1 if self.last_finish == "stop" else len(self.run_ids)
         )
         n = self.ntok + kept + len(ids)
+        self.ntok = n
         id_words = " ".join(str(i) for i in ids)
         print("MORE %d %d %s" % (handle, n, id_words), flush=True)
+
+    def expect(self, command):
+        """The next command, which must be this one: the engine waits for it."""
+        line = sys.stdin.buffer.readline().rstrip(b"\n")
+        self.log_cmd(line, None)
+        if line != command:
+            raise SystemExit("thinking_engine: expected %r, got %r" % (command, line))
 
     def on_stop(self):
         # STOP: the E5 recording's cancel during prefill — "BADM 0 0", no
@@ -303,8 +362,11 @@ class Engine:
 
     # -- main loop ---------------------------------------------------------
     def run(self):
-        print("INFO context=4096 batch_slots=1 engine=dsh-e5", flush=True)
-        print("READY 4096 stop", flush=True)
+        # The long scripts need more room than the short ones say they have.
+        context = 131072 if self.scenario in LONG else 4096
+        more = " more_grammar=1" if self.more_grammar else ""
+        print("INFO context=%d batch_slots=1 engine=dsh-e5%s" % (context, more), flush=True)
+        print("READY %d stop" % context, flush=True)
         stdin = sys.stdin.buffer
         while True:
             line = stdin.readline()
@@ -355,7 +417,9 @@ def main():
     ap = argparse.ArgumentParser(description="E5 thinking engine")
     ap.add_argument("--scenario", required=True,
                     choices=["tool_call", "thinking_twice", "normal", "leaves",
-                             "budget_tool_call", "budget_answer", "budget_own_max"])
+                             "budget_tool_call", "budget_answer", "budget_own_max", *LONG])
+    ap.add_argument("--more-grammar", action="store_true",
+                    help="announce more_grammar=1: the driver may run a reply in slices")
     ap.add_argument("--stdin-log", default=None,
                     help="file receiving every stdin command in the recorded format")
     ap.add_argument("--vocab", default="scratch/e2/tok",
@@ -363,7 +427,7 @@ def main():
     args = ap.parse_args()
 
     stdin_log = open(args.stdin_log, "wb") if args.stdin_log else None
-    engine = Engine(args.scenario, args.vocab, stdin_log)
+    engine = Engine(args.scenario, args.vocab, stdin_log, args.more_grammar)
     log("thinking engine: scenario=%s" % args.scenario)
     try:
         engine.run()

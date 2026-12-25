@@ -125,12 +125,14 @@ pub struct ChatStream<'a> {
     /// sums the tokens, ms, drafts and windows with them, and the prompt
     /// figures stay the first pass's.
     continued: Option<ContinuedFigures>,
+    /// The reasoning since the last [`ChatStream::take_reasoning`], when the caller asked for it.
+    reasoning: Option<String>,
 }
 
-/// The first pass's figures, kept when the reply continued after the thinking
-/// closed.
+/// The figures of the passes before this one, added up, kept when the reply
+/// continued.
 struct ContinuedFigures {
-    /// The reply's count when the second pass began: the first pass's tokens
+    /// The reply's count when this pass began: the earlier passes' tokens
     /// with the end token taken out (a stop BDONE) or all of them (a length
     /// one), and the added ids counted in.
     tokens: i64,
@@ -196,6 +198,7 @@ impl<'a> ChatStream<'a> {
             stop_ids,
             stopped: false,
             continued: None,
+            reasoning: None,
         }
     }
 
@@ -328,6 +331,9 @@ impl<'a> ChatStream<'a> {
             return out;
         }
         if let Some(rest) = engine_line.strip_prefix("REUSED ") {
+            if self.continued.is_some() {
+                return out;
+            }
             let reused: i64 = rest
                 .split_whitespace()
                 .next()
@@ -375,6 +381,21 @@ impl<'a> ChatStream<'a> {
         self.parser.in_reasoning_holding_nothing()
     }
 
+    /// Whether the reply is inside the reasoning, whatever it holds back.
+    pub fn in_reasoning(&self) -> bool {
+        self.parser.in_reasoning()
+    }
+
+    /// Keep the reasoning's text from here on, for [`ChatStream::take_reasoning`].
+    pub fn keep_reasoning(&mut self) {
+        self.reasoning = Some(String::new());
+    }
+
+    /// The reasoning since the last call; empty when it is not kept.
+    pub fn take_reasoning(&mut self) -> String {
+        self.reasoning.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
     /// Continue the reply after the thinking closed: the end token leaves the
     /// count, `ids` — the ids the engine's MORE line answered with, the text
     /// added to the prompt, the closing `</think>` — are fed as reply tokens,
@@ -386,9 +407,10 @@ impl<'a> ChatStream<'a> {
     ///
     /// Two BDONEs open this: a stop inside the reasoning
     /// ([`ChatStream::bdone_stops_inside_thinking`]) and a length run the
-    /// thinking budget clipped (the driver checks the budget and the
-    /// once-per-request flag). The stop case drops the end token from the
-    /// count; the length case has no end token, so no token leaves it.
+    /// thinking budget or the end of a slice clipped (the driver decides which
+    /// and what to add). The stop case drops the end token from the count; the
+    /// length case has no end token, so no token leaves it. A reply may go on
+    /// any number of times: the figures of every pass add up.
     pub fn continue_after_thinking_end(&mut self, bdone: &str, ids: &[u32]) -> Vec<u8> {
         // The whole line: BDONE <slot> <n> <finish> <ms> <drafts accepted> <draft_n> <windows> ...
         let words: Vec<&str> = bdone.split_whitespace().collect();
@@ -401,10 +423,6 @@ impl<'a> ChatStream<'a> {
         assert!(
             words[3] == "stop" || words[3] == "length",
             "engine-wire: continued a reply whose BDONE is neither stop nor length: {bdone:?}"
-        );
-        assert!(
-            self.continued.is_none(),
-            "engine-wire: a reply continued twice: {bdone:?}"
         );
         if words[3] == "stop" {
             assert!(
@@ -440,15 +458,15 @@ impl<'a> ChatStream<'a> {
             let events = self.push_token(id).unwrap_or_default();
             self.push_events(&events, &mut out);
         }
-        let mut first = ContinuedFigures {
-            tokens: 0,
-            decode_ms,
-            drafts_accepted,
-            drafts_offered,
-            windows,
-        };
-        first.tokens = self.n as i64;
-        self.continued = Some(first);
+        let before = self.continued.take();
+        let sum = |of: fn(&ContinuedFigures) -> i64, now: i64| before.as_ref().map_or(0, of) + now;
+        self.continued = Some(ContinuedFigures {
+            tokens: self.n as i64,
+            decode_ms: before.as_ref().map_or(0.0, |b| b.decode_ms) + decode_ms,
+            drafts_accepted: sum(|b| b.drafts_accepted, drafts_accepted),
+            drafts_offered: sum(|b| b.drafts_offered, drafts_offered),
+            windows: sum(|b| b.windows, windows),
+        });
         out
     }
 
@@ -493,6 +511,9 @@ impl<'a> ChatStream<'a> {
             push_sse(out, &self.event_chunk("{\"role\": \"assistant\", \"content\": \"\"}"));
         }
         for ev in events {
+            if let (Event::Reasoning(t), Some(kept)) = (ev, self.reasoning.as_mut()) {
+                kept.push_str(t);
+            }
             match ev {
                 // openai.py:125-128: an empty text yields no chunk.
                 Event::Reasoning(t) if !t.is_empty() => {
