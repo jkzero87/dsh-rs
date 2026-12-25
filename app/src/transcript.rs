@@ -451,6 +451,43 @@ impl ChatView {
                     }
                     argument.push_str(&format!("— {note}"));
                 }
+                // File panel part 1: when the call names a file (`read`,
+                // `edit` or `write` with a `file_path`), the argument is
+                // clickable — pointer cursor, underlined and cyan on hover —
+                // and the click opens the file beside the chat at the
+                // call's first line. The other rows stay as they are.
+                let file = tool.file.clone();
+                let argument_row: AnyElement = match file {
+                    Some((file_path, line)) => div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(theme::nn_dim_ink())
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(argument)
+                        .id(format!("tool-file-{index}"))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(theme::nn_cyan()).underline())
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                if let Some(view) = weak.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        view.open_file(file_path.clone(), line, cx);
+                                    });
+                                }
+                            }
+                        })
+                        .into_any_element(),
+                    None => div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(theme::nn_dim_ink())
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(argument)
+                        .into_any_element(),
+                };
                 div()
                     .w_full()
                     .px_4()
@@ -480,15 +517,7 @@ impl ChatView {
                                     .flex_shrink_0()
                                     .child(format!("{} ", tool.name)),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(theme::nn_dim_ink())
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(argument),
-                            ),
+                            .child(argument_row),
                     )
             }
             ItemKind::Notice => div()

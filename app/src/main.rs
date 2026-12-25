@@ -70,6 +70,9 @@ mod model_control;
 // Settings task part 1 (Juan 2026-12-24): the new-session defaults, the look
 // preferences, and the settings panel over the chat column.
 mod settings;
+// File panel part 1 (Juan 2026-12-24): a click on a file in the chat opens
+// it, read only, at the right of the chat.
+mod file_panel;
 // Dock-polish task STEP 3: the row tooltip's card and data.
 use sidebar::{RowTooltip, row_tooltip_card};
 #[cfg(test)]
@@ -481,6 +484,11 @@ struct ChatView {
     /// CONTEXT cell toggles it; closed is the default, and then nothing
     /// looks different from today.
     context_detail_open: bool,
+    /// File panel part 1: the file open beside the chat — its path, first
+    /// line, content and scroll handle. `None` when the panel is closed;
+    /// [`ChatView::open_file`] is the only writer. The panel is not drawn
+    /// while the settings panel is open, and a session change closes it.
+    file_panel: Option<file_panel::FilePanel>,
     scroller: Entity<MessageScrollerState>,
     textarea: Entity<TextareaState>,
     /// The `@`/`/` popup floating above the composer's text box (mentions and
@@ -675,6 +683,8 @@ impl ChatView {
             settings_storage_pending: false,
             // The context detail task: the detail block starts closed.
             context_detail_open: false,
+            // File panel part 1: the panel starts closed.
+            file_panel: None,
             scroller,
             textarea: textarea.clone(),
             popup: popup::PopupState::new(),
@@ -1505,6 +1515,9 @@ impl ChatView {
         // The outgoing draft returns to its session before anything changes.
         if let Some(current) = self.active.clone() {
             if current != id {
+                // File panel part 1: the session change closes the panel —
+                // the file it showed belongs to the session left.
+                self.file_panel = None;
                 let draft = self.textarea.read(cx).value().to_string();
                 if let Some(chat) = self.sessions.get_mut(&current) {
                     chat.draft = draft;
@@ -2405,11 +2418,42 @@ impl Render for ChatView {
             self.settings_panel_open = false;
         }
 
+        // File panel part 1: the panel's place — a child of `body` after
+        // the chat column. Its room is the window width minus the sidebar
+        // (0 when the sidebar is hidden); the width is the smaller of 45%
+        // of the room and the room minus the chat's floor, and under 360 px
+        // the panel takes the whole room and the chat column is not drawn.
+        // While the settings panel is open the file panel is not drawn.
+        let window_width = f32::from(window.bounds().size.width);
+        let room = window_width - if self.sidebar { sidebar_width } else { 0. };
+        let panel_width = file_panel::panel_width(room);
+        let panel_takes_all = panel_width >= room;
+        let panel = if self.settings_open {
+            None
+        } else {
+            self.file_panel_element(&weak, panel_width)
+        };
+
         let mut body = div().flex().flex_row().flex_1().min_h_0();
         if let Some(sidebar) = sidebar {
             body = body.child(sidebar);
         }
-        let body = body.child(chat_column);
+        match panel {
+            // The panel takes the place of the chat: the chat column is not
+            // drawn. Focus the root, so Escape still arrives.
+            Some(panel) if panel_takes_all => {
+                if !self.root_focus.is_focused(window) {
+                    self.root_focus.focus(window, cx);
+                }
+                body = body.child(panel);
+            }
+            Some(panel) => {
+                body = body.child(chat_column).child(panel);
+            }
+            None => {
+                body = body.child(chat_column);
+            }
+        }
 
         // Piece 10 step 5: the wallpaper layer behind everything — the skin
         // paints the photo cover-fit under a rgba(3,9,13,.40) veil. GPUI has

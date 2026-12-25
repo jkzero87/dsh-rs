@@ -617,9 +617,9 @@ fn context_detail_block(
             .flex()
             .flex_col()
             .gap_2()
-            .child(context_detail_header(running, weak, probe))
+            .child(context_detail_header(running, weak.clone(), probe))
             .child(context_detail_chart(parts, history, probe))
-            .child(context_detail_columns(parts, largest, probe)),
+            .child(context_detail_columns(parts, largest, &weak, probe)),
         None => div().child(
             div()
                 .whitespace_nowrap()
@@ -831,6 +831,7 @@ fn context_detail_chart(
 fn context_detail_columns(
     parts: &ContextParts,
     largest: &[(String, u64)],
+    weak: &WeakEntity<ChatView>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Div {
     fn column(title: &'static str, rows: Div) -> Div {
@@ -858,7 +859,7 @@ fn context_detail_columns(
         .child(column("BY KIND", context_detail_rows(parts, probe)))
         .child(column(
             "LARGEST IN THE CONTEXT",
-            context_detail_largest(largest, parts.window, probe),
+            context_detail_largest(largest, parts.window, weak, probe),
         ))
 }
 
@@ -881,6 +882,7 @@ fn label_is_path(label: &str) -> bool {
 fn context_detail_largest(
     largest: &[(String, u64)],
     window: u64,
+    weak: &WeakEntity<ChatView>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Div {
     if largest.is_empty() {
@@ -922,20 +924,7 @@ fn context_detail_largest(
                 .gap_2()
                 // The label: it takes the free width; one that does not fit
                 // loses its beginning when it is a path, its end otherwise.
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .when(label_is_path(label), |this| this.text_ellipsis_start())
-                        .when(!label_is_path(label), |this| this.text_ellipsis())
-                        .font_family(theme::MONO)
-                        .font_weight(FontWeight::NORMAL)
-                        .text_size(theme::DOCK_LABEL_SIZE)
-                        .text_color(theme::nn_ink())
-                        .child(label.clone()),
-                )
+                .child(largest_label(label, index, weak))
                 // The tokens and the percent, in the kind rows' fixed
                 // widths, right-aligned.
                 .child(
@@ -969,6 +958,56 @@ fn context_detail_largest(
         );
     }
     rows
+}
+
+/// The "LARGEST IN THE CONTEXT" row's label (file panel part 1): the path
+/// look as today — free width, cut at its beginning when it is a path. A
+/// label that passes [`label_is_path`] is clickable in the same way as the
+/// transcript's argument — pointer cursor, underlined and cyan on hover —
+/// and the click opens the file beside the chat at line 1; a relative
+/// label joins the session's folder ([`ChatView::title_status_folder`]).
+fn largest_label(label: &str, index: usize, weak: &WeakEntity<ChatView>) -> AnyElement {
+    let base = || {
+        div()
+            .flex_1()
+            .min_w_0()
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .when(label_is_path(label), |this| this.text_ellipsis_start())
+            .when(!label_is_path(label), |this| this.text_ellipsis())
+            .font_family(theme::MONO)
+            .font_weight(FontWeight::NORMAL)
+            .text_size(theme::DOCK_LABEL_SIZE)
+            .text_color(theme::nn_ink())
+            .child(label.to_string())
+    };
+    if !label_is_path(label) {
+        return base().into_any_element();
+    }
+    let path = label.to_string();
+    let weak = weak.clone();
+    base()
+        .id(format!("context-largest-file-{index}"))
+        .cursor_pointer()
+        .hover(|style| style.text_color(theme::nn_cyan()).underline())
+        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            if let Some(view) = weak.upgrade() {
+                view.update(cx, |view, cx| {
+                    // A relative label joins the session's folder.
+                    let folder = view.title_status_folder();
+                    let full = if std::path::Path::new(&path).is_absolute() {
+                        path.clone()
+                    } else {
+                        std::path::Path::new(&folder)
+                            .join(&path)
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    view.open_file(full, 1, cx);
+                });
+            }
+        })
+        .into_any_element()
 }
 
 /// The context detail task's six kind rows ("BY KIND") — one per kind of

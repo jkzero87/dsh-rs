@@ -2414,6 +2414,7 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
                             result_note: None,
                             background: false,
                             job: None,
+                            file: None,
                         })
                     } else {
                         None
@@ -3848,6 +3849,76 @@ async fn ctrl_comma_opens_the_settings_and_escape_closes_it_without_stopping(
         })
     });
     assert!(!open, "Escape did not close the settings panel");
+    assert!(
+        running,
+        "the Escape that closed the panel stopped the running turn"
+    );
+    assert_eq!(
+        queue,
+        vec!["queued".to_string()],
+        "the Escape that closed the panel changed the queue"
+    );
+}
+
+/// File panel part 1: with the file panel open, Escape closes it and does
+/// NOT stop a running turn. The settings panel is checked first, as now;
+/// the file panel is next.
+#[gpui_kit::test]
+async fn escape_closes_the_file_panel_without_stopping_the_turn(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    // The session on screen runs with a message waiting in the queue, and
+    // the composer holds the focus, like in the running window, so the
+    // Escape travels the input's escape action.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            if let Some(chat) = v.sessions.get_mut(&id) {
+                chat.running = true;
+            }
+            v.send("queued", window, cx);
+            v.textarea.update(cx, |t, cx| t.focus(window, cx));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // A click on a file opens the panel beside the chat.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_file(format!("{CWD}/README.md"), 1, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        cx.update(|app| view.update(app, |v, _| v.file_panel.is_some())),
+        "open_file did not open the file panel"
+    );
+
+    // Escape closes the panel and does not stop the running turn.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let (open, running, queue) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v.active.clone().expect("an active session");
+            let chat = v.sessions.get(&id).expect("the chat");
+            (v.file_panel.is_some(), chat.running, chat.queue.clone())
+        })
+    });
+    assert!(!open, "Escape did not close the file panel");
     assert!(
         running,
         "the Escape that closed the panel stopped the running turn"

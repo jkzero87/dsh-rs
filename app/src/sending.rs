@@ -734,6 +734,13 @@ impl ChatView {
     }
 
     pub(crate) fn on_stop(&mut self, _action: &Stop, window: &mut Window, cx: &mut Context<Self>) {
+        // File panel part 1 (Juan 2026-12-24): Escape with the file panel
+        // open closes it and does NOT stop a running turn.
+        if self.file_panel.is_some() {
+            self.file_panel = None;
+            cx.notify();
+            return;
+        }
         self.stop(window, cx);
     }
 
@@ -749,6 +756,14 @@ impl ChatView {
         // panel open closes it and does NOT stop a running turn.
         if self.settings_open {
             self.settings_open = false;
+            cx.notify();
+            return;
+        }
+        // File panel part 1 (Juan 2026-12-24): the settings panel is
+        // checked first, as now; with the file panel open, Escape closes
+        // it and does NOT stop a running turn.
+        if self.file_panel.is_some() {
+            self.file_panel = None;
             cx.notify();
             return;
         }

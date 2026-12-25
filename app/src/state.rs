@@ -108,6 +108,12 @@ pub struct ToolInfo {
     /// "running" from the call — and on every row that is not a background
     /// job.
     pub job: Option<JobState>,
+    /// File panel part 1: the file this call names, as (full path, first
+    /// line, from 1). `Some` only for `read`, `edit` and `write` calls with
+    /// a `file_path`; a relative path joins the session's folder. The line
+    /// is the read's `offset`, or 1 when there is none, and 1 for `edit`
+    /// and `write`. The row's argument opens the file with it.
+    pub file: Option<(String, usize)>,
 }
 
 /// The state of a background job a tool row tracks (piece: background
@@ -1158,6 +1164,11 @@ impl ChatState {
                 let background = parse_args_object(data.get("arguments"))
                     .and_then(|args| args.get("run_in_background").and_then(Value::as_bool))
                     == Some(true);
+                // File panel part 1: the file the call names, for read,
+                // edit and write rows — the argument opens the file beside
+                // the chat with it.
+                let file = parse_args_object(data.get("arguments"))
+                    .and_then(|args| tool_call_file(&name, &args, &self.cwd));
                 // dsh's todo_write: the call's arguments carry the whole new
                 // list, so the task list is replaced here as the call arrives.
                 // A call whose arguments are not a `todos` array leaves the
@@ -1185,6 +1196,7 @@ impl ChatState {
                         result_note: None,
                         background,
                         job: None,
+                        file,
                     }),
                     open: false,
                     approval: None,
@@ -2135,6 +2147,37 @@ fn relativize(path: &str, cwd: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// File panel part 1: the file a tool call names — (full path, first line,
+/// from 1) — for a `read`, `edit` or `write` call that carries a
+/// `file_path`; `None` for every other call and one without it. A relative
+/// path joins the session's folder; the first line is the read's `offset`,
+/// 1 when there is none, and 1 for `edit` and `write`.
+fn tool_call_file(name: &str, args: &Value, cwd: &str) -> Option<(String, usize)> {
+    if !matches!(name, "read" | "edit" | "write") {
+        return None;
+    }
+    let path = args.get("file_path").and_then(Value::as_str)?;
+    let path = std::path::Path::new(path);
+    let full = if path.is_absolute() || cwd.is_empty() {
+        path.to_string_lossy().into_owned()
+    } else {
+        std::path::Path::new(cwd)
+            .join(path)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let line = if name == "read" {
+        args.get("offset")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .filter(|n| *n >= 1)
+            .unwrap_or(1)
+    } else {
+        1
+    };
+    Some((full, line))
+}
+
 /// The first top-level string value no longer than [`SHORT_VALUE_MAX`], for
 /// tools this UI does not know a field layout for. The row already shows the
 /// tool name, so this is the value alone; `""` means name only.
@@ -2863,6 +2906,32 @@ mod tests {
         // Text lands where the wire put it.
         assert_eq!(st.items[1].text, "Hello!");
         assert_eq!(st.items[4].text, "Done.");
+    }
+
+    /// File panel part 1: the row knows its file — a `read` call with a
+    /// relative path and offset 40 gives the full path (joined to the
+    /// session's folder) and 40; a `bash` call gives `None`.
+    #[test]
+    fn tool_call_file_joins_the_folder_and_keeps_the_offset() {
+        let mut st = ChatState::new("/home/jk/work");
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "c1", "name": "read",
+                    "arguments": { "file_path": "src/main.rs", "offset": 40 } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            "tool/call",
+            json!({ "turn": 1, "step": 1, "callId": "c2", "name": "bash",
+                    "arguments": { "command": "ls" } }),
+        )));
+        let read = st.items[0].tool.as_ref().expect("the read row");
+        assert_eq!(
+            read.file,
+            Some(("/home/jk/work/src/main.rs".to_string(), 40usize)),
+            "a read with a relative path and offset gives the full path and 40"
+        );
+        let bash = st.items[1].tool.as_ref().expect("the bash row");
+        assert_eq!(bash.file, None, "a bash call names no file");
     }
 
     #[test]
@@ -5087,6 +5156,7 @@ mod tests {
                 result_note: None,
                 background: false,
                 job: None,
+                file: None,
             }),
             open: false,
             approval: None,
