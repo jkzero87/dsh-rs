@@ -150,6 +150,9 @@ impl ChatView {
                     PendingRequest::Resume {
                         session: session_id.clone(),
                         text: text.clone(),
+                        // A prompt's text came from the text box: the resume
+                        // OK may clean the box and empty the draft with it.
+                        from_text_box: true,
                     },
                 );
             } else {
@@ -384,6 +387,11 @@ impl ChatView {
                     PendingRequest::Resume {
                         session: session_id.to_string(),
                         text: command,
+                        // The text box carried the command only when the user
+                        // typed it: the button's compact rides the resume
+                        // without writing the box, so the resume OK must not
+                        // touch it (or the draft) either.
+                        from_text_box: !from_button,
                     },
                 );
             } else {

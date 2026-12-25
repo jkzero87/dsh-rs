@@ -349,7 +349,16 @@ struct SessionRow {
 enum PendingRequest {
     Prompt { session: String },
     /// The resume of a `Loaded` session: on OK the carried text prompts.
-    Resume { session: String, text: String },
+    /// `from_text_box` says whether the carried text came from the text box:
+    /// true for a prompt and a typed `/compact`, false for the CONTEXT
+    /// detail's button. Only a box-carried resume may clean the box and
+    /// empty the draft, and only when the session is the active one — the
+    /// box is shared, so another session's text in it must survive.
+    Resume {
+        session: String,
+        text: String,
+        from_text_box: bool,
+    },
     Events { session: String },
     /// Interrupt acks need no handling: the server ends the turn with an
     /// `idle` status like any other end (piece 10 step 3).

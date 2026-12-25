@@ -6792,6 +6792,262 @@ async fn a_bare_compact_in_a_loaded_session_resumes_first(cx: &mut TestAppContex
     leak_client(cx, &view);
 }
 
+/// Waking a session must not erase what the user typed (case a): the CONTEXT
+/// detail's button on a `Loaded` session that is not resumed yet — the compact
+/// rides the resume. The typed text in the box is the user's, not the button's:
+/// when the resume answers OK the text stays in the box, the session's draft
+/// stays, and `session/compact` goes out.
+#[gpui_kit::test]
+async fn the_button_compact_keeps_the_typed_text_when_the_resume_answers_ok(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    // The fake server answers from its own thread; see open_bare_view.
+    cx.executor().allow_parking();
+    let rec = std::env::temp_dir().join(format!(
+        "dsh-rs-sidebar-{}-button-resume.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&rec);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None, true);
+
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let capture = probe();
+    let cap = capture.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(WIDTH), px(HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        ChatView::new(window, cx, Some(client), CWD.into(), cap.clone())
+                    });
+                    *s.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    let view = slot.borrow().as_ref().expect("the view was never built").clone();
+
+    // The startup list brings the row for sess-loaded.
+    pump_view_until(cx, &view, "the startup session/list answer", |v| {
+        v.rows.iter().any(|r| r.id == "sess-loaded")
+    });
+
+    // Click the row: the log loads, the session is Loaded but not resumed.
+    cx.update(|app| {
+        view.update(app, |v, cx| v.open_session("sess-loaded", cx));
+    });
+    pump_view_until(cx, &view, "the session/events answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.loaded)
+    });
+
+    // The user's text in the box, then the CONTEXT detail's button.
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("my draft", window, cx));
+            if let Some(chat) = v.sessions.get_mut("sess-loaded") {
+                chat.draft = "my draft".to_string();
+            }
+            let session_id = "sess-loaded".to_string();
+            v.send_compact(&session_id, None, true, window, cx);
+        });
+    })
+    .unwrap();
+
+    // The resume answers OK: the compact rides it and goes out; the text in
+    // the box is not the button's, so it stays.
+    pump_view_until(cx, &view, "the resume answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.resumed)
+    });
+    pump_view_until(cx, &view, "the compact answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| !c.running)
+    });
+
+    let (draft_text, chat_draft, frames) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            let draft = v
+                .sessions
+                .get("sess-loaded")
+                .map(|c| c.draft.clone())
+                .unwrap_or_default();
+            (text, draft, std::fs::read_to_string(&rec).expect("the record file"))
+        })
+    });
+    assert_eq!(
+        draft_text, "my draft",
+        "the resume OK erased the text the user typed"
+    );
+    assert_eq!(
+        chat_draft, "my draft",
+        "the resume OK emptied the session's draft"
+    );
+    assert!(
+        frames.contains("session/compact"),
+        "the compact did not go out with the resume: {frames}"
+    );
+    assert_eq!(
+        frames.matches("session/resume").count(),
+        1,
+        "the session resumed more than once"
+    );
+
+    leak_client(cx, &view);
+}
+
+/// Waking a session must not erase what the user typed (case b): the user
+/// sends in session A (a `Loaded` session whose resume is in flight), switches
+/// to session B and types there. The box is shared: when A's resume answers
+/// OK, B's text stays in the box, A's draft empties, and A's prompt goes out.
+#[gpui_kit::test]
+async fn another_sessions_text_survives_a_background_resume_ok(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    // The fake server answers from its own thread; see open_bare_view.
+    cx.executor().allow_parking();
+    let rec = std::env::temp_dir().join(format!(
+        "dsh-rs-sidebar-{}-switch-resume.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&rec);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None, true);
+
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let capture = probe();
+    let cap = capture.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(WIDTH), px(HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        ChatView::new(window, cx, Some(client), CWD.into(), cap.clone())
+                    });
+                    *s.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    let view = slot.borrow().as_ref().expect("the view was never built").clone();
+
+    // The startup list brings the row for sess-loaded.
+    pump_view_until(cx, &view, "the startup session/list answer", |v| {
+        v.rows.iter().any(|r| r.id == "sess-loaded")
+    });
+
+    // Click the row (session A): the log loads, not resumed yet.
+    cx.update(|app| {
+        view.update(app, |v, cx| v.open_session("sess-loaded", cx));
+    });
+    pump_view_until(cx, &view, "the session/events answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.loaded)
+    });
+
+    // The user sends in A: the resume goes out, the text stays in the box
+    // until the resume answers OK. Nothing drives the executor from here to
+    // the typing below, so the resume stays in flight — the fake server's
+    // answer is only read once a pump runs, and the first pump is after the
+    // text for B is in the box.
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("hola", window, cx));
+            v.send("hola", window, cx);
+        });
+    })
+    .unwrap();
+
+    // Switch to B: `activate` carries A's draft back and its deferred
+    // composer write lands within this update, so the box now holds B's
+    // (empty) draft and B is the active session. A's resume is still in
+    // flight — unanswered, because no pump has run since the send.
+    cx.update(|app| {
+        view.update(app, |v, cx| v.open_session("session-b", cx));
+    });
+
+    // The user types in B while A's resume is in flight.
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("text for B", window, cx));
+        });
+    })
+    .unwrap();
+
+    // A's resume answers OK: A's prompt goes out, the box keeps B's text.
+    pump_view_until(cx, &view, "the resume answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| c.resumed)
+    });
+    // The prompt's answer and the idle status close A's turn.
+    pump_view_until(cx, &view, "the prompt answer", |v| {
+        v.sessions
+            .get("sess-loaded")
+            .is_some_and(|c| !c.running)
+    });
+
+    let (box_text, a_draft, frames) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            let draft = v
+                .sessions
+                .get("sess-loaded")
+                .map(|c| c.draft.clone())
+                .unwrap_or_default();
+            (text, draft, std::fs::read_to_string(&rec).expect("the record file"))
+        })
+    });
+    assert_eq!(
+        box_text, "text for B",
+        "the resume of another session erased the text in the box"
+    );
+    assert_eq!(
+        a_draft, "",
+        "the resumed session kept a draft the resume already sent"
+    );
+    let prompt_line = frames
+        .lines()
+        .find(|l| l.contains("session/prompt"))
+        .expect("no session/prompt frame reached the server");
+    assert!(
+        prompt_line.contains("\"sessionId\":\"sess-loaded\"")
+            && prompt_line.contains("\"text\":\"hola\""),
+        "A's prompt did not go out with its text: {prompt_line}"
+    );
+
+    leak_client(cx, &view);
+}
+
 /// Dock-polish task STEP 3: every text of both tooltips carries an explicit
 /// colour that reads on the card — at least 4.5:1 against `nn_card_solid`,
 /// the surface both cards draw on. [`row_tooltip_lines`] and

@@ -140,8 +140,12 @@ impl ChatView {
                         PendingRequest::Prompt { session } => {
                             self.on_prompt_response(&session, result, error, cx)
                         }
-                        PendingRequest::Resume { session, text } => {
-                            self.on_resume_response(&session, text, error, cx)
+                        PendingRequest::Resume {
+                            session,
+                            text,
+                            from_text_box,
+                        } => {
+                            self.on_resume_response(&session, text, from_text_box, error, cx)
                         }
                         PendingRequest::Events { session } => {
                             self.on_events_response(&session, result, error, cx)
@@ -703,13 +707,21 @@ impl ChatView {
 
     /// The resume of a `Loaded` session answered (piece 10 step 4b). On OK
     /// the carried text goes out now — a prompt, or a `/compact` command (the
-    /// reopened-session compact) — and the textarea cleans with it; on error
-    /// the turn never starts: the draft stays exactly as typed and a muted
-    /// line explains why.
+    /// reopened-session compact); on error the turn never starts: the draft
+    /// stays exactly as typed and a muted line explains why.
+    ///
+    /// Waking a session must not erase what the user typed. The carried text
+    /// came from the text box only when `from_text_box` (a prompt, a typed
+    /// `/compact`): on OK that session's draft empties, and the textarea
+    /// cleans and focuses only when the session is the active one — the box
+    /// is shared, so another session's text in it survives. The CONTEXT
+    /// detail's button (`from_text_box` false) wrote neither: the OK branch
+    /// touches neither the box nor the draft.
     pub(crate) fn on_resume_response(
         &mut self,
         session: &str,
         text: String,
+        from_text_box: bool,
         error: Option<String>,
         cx: &mut Context<Self>,
     ) {
@@ -718,17 +730,23 @@ impl ChatView {
                 chat.resumed = true;
                 chat.notice = None;
             }
-            // The prompt goes out now: the input cleans with it.
-            let textarea = self.textarea.clone();
-            let window_handle = self.window_handle;
-            let _ = cx.update_window(window_handle, |_, window, cx| {
-                textarea.update(cx, |s, cx| {
-                    s.clean(window, cx);
-                    s.focus(window, cx);
-                });
-            });
-            if let Some(chat) = self.sessions.get_mut(session) {
-                chat.draft = String::new();
+            if from_text_box {
+                // The prompt goes out now: the input cleans with it — but
+                // only when the session is on screen; the box may carry
+                // another session's text meanwhile.
+                if self.active.as_deref() == Some(session) {
+                    let textarea = self.textarea.clone();
+                    let window_handle = self.window_handle;
+                    let _ = cx.update_window(window_handle, |_, window, cx| {
+                        textarea.update(cx, |s, cx| {
+                            s.clean(window, cx);
+                            s.focus(window, cx);
+                        });
+                    });
+                }
+                if let Some(chat) = self.sessions.get_mut(session) {
+                    chat.draft = String::new();
+                }
             }
             // ASK-resume bug fix: the draft an `answer_ask` stored for this
             // session goes back — to the text box when the session is on
