@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# gpu_check.sh: run one command on the GPU while production (Qwen4 on Basalt, :8094) is stopped,
-# then ALWAYS bring production back.
+# gpu_check.sh: run one command on the GPU while production (:8094) is stopped, then ALWAYS bring
+# back the engine that was running. Two engines can listen on :8094: the Rust one, started by
+# ~/bin/manifiestate_rust, and Qwen4 on Basalt, started by ~/bin/manifiestate_qwen4. Both starters
+# print a line that begins with "Qwen4 ready on", so the restore works with either.
 #
 #   tools/gpu_check.sh [--max-minutes N] NAME -- COMMAND...
 #   tools/gpu_check.sh --restore          # only make sure production is up (no command)
-#   tools/gpu_check.sh --status           # is a run active? is production up?
+#   tools/gpu_check.sh --status           # is a run active? is production up? which starter?
+#   tools/gpu_check.sh --starter-for CMDLINE  # which starter that command line needs
 #
-# Steps: take the lock (refuse if another run is active) -> ~/bin/chao -> wait until the GPU is
-# free -> run COMMAND in its own session -> restore production (~/bin/manifiestate_qwen4) and wait
-# until :8094 answers /v1/models.
+# Steps: take the lock (refuse if another run is active) -> write the starter of the engine that is
+# running to $GPU_ROOT/.starter -> ~/bin/chao -> wait until the GPU is free -> run COMMAND in its
+# own session -> restore production (the starter of the engine that was running: GPU_CHECK_START if
+# set, else $GPU_ROOT/.starter, else the default ~/bin/manifiestate_rust) and wait until :8094
+# answers /v1/models.
 #
 # Results in scratch/gpu/NAME/ (an older NAME/ is renamed NAME.<stamp>/):
 #   stdout, stderr      the command's output
@@ -16,7 +21,7 @@
 #                       (SIGHUP), 143 = SIGTERM
 #   duration_s          the command's wall time
 #   gpu_check.log       what this script did, with timestamps
-#   meta.json           all of the above plus the command line and the restore outcome
+#   meta.json           all of the above plus the command line, the starter used and the restore outcome
 # The command gets GPU_CHECK_DIR (the absolute results dir) in its environment.
 #
 # Restore runs on normal exit, on failure, on Ctrl+C, on timeout (default 30 minutes), on SIGTERM
@@ -33,7 +38,10 @@ GPU_ROOT=$REPO/scratch/gpu
 LOCK=$GPU_ROOT/.lock
 KEYFILE=${GPU_CHECK_KEYFILE:-/home/jkzero/.config/llama/api_key}
 CHAO=${GPU_CHECK_STOP:-/home/jkzero/bin/chao}
-START=${GPU_CHECK_START:-/home/jkzero/bin/manifiestate_qwen4}
+# the two production starters; the Rust engine is the default
+STARTER_RUST=$HOME/bin/manifiestate_rust
+STARTER_QWEN4=$HOME/bin/manifiestate_qwen4
+DEFAULT_STARTER=$STARTER_RUST
 PORT=8094
 mkdir -p "$GPU_ROOT"
 
@@ -51,10 +59,47 @@ port_pid() { ss -Htlnp "sport = :$1" | grep -oP 'pid=\K[0-9]+' | head -1; }
 vram_used() { nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1; }
 gpu_pids() { nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' '; }
 
-# restore: production up, or 1. Starts manifiestate_qwen4 detached, waits for its "Qwen4 ready"
+# starter_for CMDLINE: the starter that starts the engine this command line belongs to.
+# "engine-server" -> the Rust starter; "basalt" -> the Basalt starter; anything else or empty ->
+# the Rust starter, the default.
+starter_for() {
+  case ${1:-} in
+    *engine-server*) echo "$STARTER_RUST" ;;
+    *basalt*)        echo "$STARTER_QWEN4" ;;
+    *)               echo "$DEFAULT_STARTER" ;;
+  esac
+}
+
+# the command line of the process that listens on :8094, with its NUL bytes turned into spaces.
+# Fails (returns 1) if nothing listens or /proc/PID/cmdline cannot be read.
+engine_cmdline() {
+  local pid cl
+  pid=$(port_pid "$PORT")
+  [[ -n $pid ]] || return 1
+  cl=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || return 1
+  [[ -n $cl ]] || return 1
+  printf '%s' "$cl"
+}
+
+# resolve_start: the starter restore uses, in this order: GPU_CHECK_START if it is set, the path in
+# $GPU_ROOT/.starter if that file exists and points to something executable, the default. Read when
+# restore starts, not at the top of the script: the guardian is another process and must find it too.
+resolve_start() {
+  if [[ -n ${GPU_CHECK_START:-} ]]; then echo "$GPU_CHECK_START"; return; fi
+  local s
+  if [[ -f $GPU_ROOT/.starter ]]; then
+    s=$(cat "$GPU_ROOT/.starter" 2>/dev/null)
+    [[ -n $s && -x $s ]] && { echo "$s"; return; }
+  fi
+  echo "$DEFAULT_STARTER"
+}
+
+# restore: production up, or 1. Starts the chosen starter detached, waits for its "Qwen4 ready"
 # line (or /v1/models), then kills only the starter's `tail -f` (the server itself is setsid+nohup).
 restore() {
   if prod_up; then say "production already up"; return 0; fi
+  # the starter is chosen here, not at the top of the script: the guardian is another process
+  START=$(resolve_start)
   local try out pid sid i
   for try in 1 2; do
     out=$GPU_ROOT/.restore-$(date +%Y%m%d_%H%M%S).log
@@ -119,13 +164,21 @@ clear_gpu() {
   say "GPU still used by: $(gpu_pids | tr '\n' ' ')"
 }
 
-usage() { sed -n '2,10p' "$0" >&2; exit 91; }
+usage() { sed -n '2,16p' "$0" >&2; exit 91; }
 
-# ---- --restore / --status / --guardian -----------------------------------------------------------
+# ---- --starter-for / --restore / --status / --guardian -------------------------------------------
 case ${1:-} in
+  --starter-for)
+    starter_for "${2:-}"
+    exit 0 ;;
   --status)
     if flock -n "$LOCK" true 2>/dev/null; then echo "no run active"; else echo "a run is active ($(cat "$GPU_ROOT/.active" 2>/dev/null))"; fi
     if prod_up; then echo "production up"; else echo "production DOWN"; fi
+    if cl=$(engine_cmdline); then
+      echo "restore would use starter: $(starter_for "$cl")"
+    else
+      echo "restore would use starter: unknown (default: $DEFAULT_STARTER)"
+    fi
     exit 0 ;;
   --restore)
     exec 9>>"$LOCK"
@@ -189,6 +242,8 @@ T0=""
 DUR=""
 RESTORED=no
 FINISHED=0
+RUN_STARTER=""
+cl=""
 
 json_str() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
 
@@ -208,8 +263,8 @@ finish() {
   [[ -n $GUARD ]] && kill "$GUARD" 2>/dev/null
   {
     printf '{"name": %s, "command": %s, "max_seconds": %s, ' "$(json_str "$NAME")" "$(json_str "$*")" "$MAXSEC"
-    printf '"exit_code": %s, "reason": %s, "duration_s": %s, "production_restored": %s}\n' \
-      "${CMD_RC:-null}" "$(json_str "${REASON:-}")" "${DUR:-null}" "$([[ $RESTORED == yes ]] && echo true || echo false)"
+    printf '"exit_code": %s, "reason": %s, "duration_s": %s, "production_restored": %s, "starter": %s}\n' \
+      "${CMD_RC:-null}" "$(json_str "${REASON:-}")" "${DUR:-null}" "$([[ $RESTORED == yes ]] && echo true || echo false)" "$(json_str "${RUN_STARTER:-}")"
   } >"$OUT/meta.json"
   rm -f "$GPU_ROOT/.active" "$OUT/.sid"
 }
@@ -221,6 +276,18 @@ trap 'on_signal SIGHUP 129' HUP
 trap 'finish "$CMDLINE"' EXIT
 
 # ---- stop production, wait for the GPU -------------------------------------------------------------
+# remember which engine is running now, so the restore (and the guardian, another process) brings
+# back the same one: the starter of the :8094 process goes to $GPU_ROOT/.starter. It stays there
+# after this run: a later --restore uses it too.
+if cl=$(engine_cmdline); then
+  RUN_STARTER=$(starter_for "$cl")
+  say "running engine on :$PORT: $cl"
+else
+  RUN_STARTER=$DEFAULT_STARTER
+  say "no readable engine on :$PORT; the default starter will be used"
+fi
+echo "$RUN_STARTER" >"$GPU_ROOT/.starter"
+say "starter for the restore: $RUN_STARTER ($GPU_ROOT/.starter)"
 say "stopping production"
 "$CHAO" >>"$LOGF" 2>&1 9>&-
 for ((i = 0; i < 240; i++)); do
