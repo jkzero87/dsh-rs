@@ -403,6 +403,55 @@ impl ChatView {
                         }
                     }
                 }
+                // Fix task (Juan 2026-12-25): a review report — the last
+                // assistant text of a turn answering a review request —
+                // draws a small "Fix" button under the text while no turn
+                // runs. Its click opens a new session with the fix prompt
+                // of the report ready in the composer; it does not send
+                // it. The look is the ASK option buttons'.
+                if review::is_review_report(&chat.state.items, index)
+                    && !chat.state.turn_running()
+                {
+                    col = col.child(
+                        div()
+                            .mt(px(8.))
+                            .flex()
+                            .flex_row()
+                            .child(
+                                div()
+                                    .id(format!("fix-report-{index}"))
+                                    .max_w_full()
+                                    .whitespace_normal()
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(Hsla::from(rgb(0x1D5561)))
+                                    .bg(Hsla::from(rgb(0x0E2F38)))
+                                    .text_color(Hsla::from(rgb(0x7FD6DE)))
+                                    .text_size(px(15.))
+                                    .hover(|style| {
+                                        style.bg(Hsla::from(rgb(0x12303A)))
+                                    })
+                                    .on_click({
+                                        let weak = weak.clone();
+                                        move |_: &ClickEvent,
+                                              _: &mut Window,
+                                              cx: &mut App| {
+                                            if let Some(view) =
+                                                weak.upgrade()
+                                            {
+                                                view.update(cx, |view, cx| {
+                                                    view.start_fix(index, cx);
+                                                });
+                                            }
+                                        }
+                                    })
+                                    .child("Fix"),
+                            ),
+                    );
+                }
                 col
             }
             ItemKind::ToolCall => {

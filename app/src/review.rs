@@ -21,6 +21,55 @@ pub(crate) fn review_prompt(request: &str, diff_path: &str) -> String {
         .replace("{REQUEST}", request)
 }
 
+/// The fix request's template: the reviewer's report goes into
+/// `{REPORT}`.
+const FIX_PROMPT_TEMPLATE: &str = include_str!("fix_prompt.txt");
+
+/// The fix prompt for `report`: the template above with `{REPORT}`
+/// replaced, nothing else.
+pub(crate) fn fix_prompt(report: &str) -> String {
+    FIX_PROMPT_TEMPLATE.replace("{REPORT}", report)
+}
+
+/// Whether the item at `index` is a review report: the assistant text
+/// that ends a turn answering a review request. True when the item is an
+/// AssistantText with text, no AssistantText or ToolCall follows it
+/// before the next User item or the end, and the nearest User item before
+/// it starts with the first line of the review template. The line comes
+/// from the template itself, never written a second time. Pure: it runs
+/// each time the row is drawn, with no copies of texts and no file read.
+pub(crate) fn is_review_report(items: &[Item], index: usize) -> bool {
+    let Some(item) = items.get(index) else {
+        return false;
+    };
+    if item.kind != ItemKind::AssistantText || item.text.is_empty() {
+        return false;
+    }
+    // The nearest user item before it must start with the review
+    // template's first line.
+    let Some(request) = items[..index]
+        .iter()
+        .rev()
+        .find(|item| item.kind == ItemKind::User)
+        .map(|item| item.text.as_str())
+    else {
+        return false;
+    };
+    if !request.starts_with(PROMPT_TEMPLATE.lines().next().unwrap_or_default()) {
+        return false;
+    }
+    // Nothing after the text may be another assistant text or a tool call
+    // before the next user item or the end of the list.
+    let after = &items[index + 1..];
+    let window: &[Item] = match after.iter().position(|item| item.kind == ItemKind::User) {
+        Some(end) => &after[..end],
+        None => after,
+    };
+    !window
+        .iter()
+        .any(|item| matches!(item.kind, ItemKind::AssistantText | ItemKind::ToolCall))
+}
+
 /// One file's status in words — the wire strings the card parses with.
 fn status_word(status: FileChangeStatus) -> &'static str {
     match status {
@@ -183,6 +232,39 @@ impl ChatView {
             .and_then(|chat| chat.folder.clone());
         self.create_session(id, folder, "high".to_string(), prompt, cx);
     }
+
+    /// Fix task (Juan 2026-12-25): the "Fix" button under a review report.
+    /// `index` is the report's item in the session on screen: the new
+    /// session takes the reviewed session's folder, the default effort, and
+    /// the fix prompt of the report's text as its draft — ready in the
+    /// composer, never sent. When the item is not a review report or a turn
+    /// is still running, nothing happens.
+    pub(crate) fn start_fix(&mut self, index: usize, cx: &mut Context<Self>) {
+        // As `new_session`: a new session closes the settings panel.
+        self.settings_open = false;
+        let Some(session_id) = self.active.clone() else {
+            return;
+        };
+        // The report's text and the session's folder; a turn still running
+        // leaves the fix for later.
+        let (report, folder) = {
+            let Some(chat) = self.sessions.get(&session_id) else {
+                return;
+            };
+            if chat.state.turn_running() || !is_review_report(&chat.state.items, index) {
+                return;
+            }
+            let report = chat.state.items[index].text.clone();
+            (report, chat.folder.clone())
+        };
+        let prompt = fix_prompt(&report);
+        // The differences from `new_session`: the folder is the reviewed
+        // session's, the effort is the default one, and the draft is the
+        // fix prompt — set before `activate`, which puts it in the
+        // composer. The last folder stays as it was.
+        let id = new_session_id();
+        self.create_session(id, folder, self.default_effort.clone(), prompt, cx);
+    }
 }
 
 #[cfg(test)]
@@ -190,8 +272,8 @@ mod tests {
     // Explicit imports, not `use super::*`: the glob would import gpui's
     // `test` macro (layout_test.rs's header warns about it), which shadows
     // the built-in `#[test]` and re-expands without end.
-    use super::super::state::{FileChange, FileChangeStatus, TurnChanges};
-    use super::{review_diff, review_prompt};
+    use super::super::state::{FileChange, FileChangeStatus, Item, ItemKind, TurnChanges};
+    use super::{is_review_report, review_diff, review_prompt, PROMPT_TEMPLATE};
 
     /// One modified file with its diff cut and one binary file: the cut
     /// line follows the diff, the binary file says so instead.
@@ -266,6 +348,46 @@ mod tests {
         assert!(
             text.trim().ends_with("an empty list is a good answer."),
             "the text does not end well: {text}"
+        );
+    }
+
+    /// Fix task (Juan 2026-12-25): the report predicate. True for the last
+    /// assistant text of a turn answering a review request; false for an
+    /// earlier text of the same turn, and for the last text of a normal
+    /// session.
+    #[test]
+    fn is_review_report_finds_only_the_last_text_of_a_review() {
+        let item = |kind: ItemKind, text: &str| Item {
+            kind,
+            text: text.into(),
+            tool: None,
+            open: false,
+            approval: None,
+            changes: None,
+            time: None,
+        };
+        let review = vec![
+            item(ItemKind::User, PROMPT_TEMPLATE),
+            item(ItemKind::Reasoning, "reading the code"),
+            item(ItemKind::ToolCall, ""),
+            item(ItemKind::AssistantText, "fault one is real"),
+            item(ItemKind::AssistantText, "the report ends here"),
+        ];
+        assert!(
+            is_review_report(&review, 4),
+            "the last text of a review is the report"
+        );
+        assert!(
+            !is_review_report(&review, 3),
+            "an earlier text of the same turn is not the report"
+        );
+        let normal = vec![
+            item(ItemKind::User, "fix the bug"),
+            item(ItemKind::AssistantText, "done, the bug is fixed"),
+        ];
+        assert!(
+            !is_review_report(&normal, 1),
+            "the last text of a normal session is not a report"
         );
     }
 }

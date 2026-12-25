@@ -5483,6 +5483,100 @@ async fn start_review_opens_a_session_with_the_prompt_ready(cx: &mut TestAppCont
     let _ = std::fs::remove_dir_all(&check_dir);
 }
 
+/// Fix task (Juan 2026-12-25): the "Fix" button under a review report opens
+/// another session — the reviewed session's folder, the default effort —
+/// with the fix prompt of the report in the composer and no messages in the
+/// new session. The action runs inside `update_window`, as the button's
+/// click does; the composer is read in a later update.
+#[gpui_kit::test]
+async fn start_fix_opens_a_session_with_the_report_ready(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.default_effort = "low".to_string();
+            if let Some(chat) = view.active_chat_mut() {
+                chat.folder = Some(CWD.to_string());
+            }
+            let state = view.active_state_mut().unwrap();
+            state.items.push(Item {
+                kind: ItemKind::User,
+                text: super::review::review_prompt("fix the bug", "/tmp/x.diff"),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            state.items.push(Item {
+                kind: ItemKind::AssistantText,
+                text: "the report: fault one is real".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(2, cx));
+            view
+        })
+    })
+    .await;
+
+    let old_id = cx.update(|app| view.update(app, |v, _| v.active.clone()));
+    // A click runs inside `update_window`; the fix action is called there,
+    // as the button's handler does.
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| v.start_fix(1, cx))
+    })
+    .unwrap();
+
+    // The new session is on screen: another id, the default effort, the
+    // reviewed session's folder, and no messages.
+    let (new_id, effort, folder, count) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v.active.clone().expect("a session on screen");
+            let chat = v.sessions.get(&id).expect("the new session");
+            (
+                id,
+                chat.effort.clone(),
+                chat.folder.clone(),
+                chat.state.items.len(),
+            )
+        })
+    });
+    assert_ne!(
+        old_id,
+        Some(new_id.clone()),
+        "the fix did not open another session"
+    );
+    assert_eq!(
+        effort, "low",
+        "the fix session did not take the default effort"
+    );
+    assert_eq!(
+        folder,
+        Some(CWD.to_string()),
+        "the fix session lost the reviewed folder"
+    );
+    assert_eq!(count, 0, "the fix session has messages");
+
+    // The composer carries the fix prompt of the report, with no
+    // placeholder left.
+    let value = cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.textarea.update(cx, |t, _| t.value().to_string())
+        })
+    });
+    let expected = super::review::fix_prompt("the report: fault one is real");
+    assert_eq!(value, expected, "the composer does not carry the fix prompt");
+    assert!(
+        !value.contains("{REPORT}"),
+        "a placeholder is left: {value}"
+    );
+}
+
 /// Draft travel (Juan 2026-12-25): a click that changes the session puts that
 /// session's draft in the composer. A click runs inside `update_window`, so the
 /// activation is called there and the composer is read in a later update.
