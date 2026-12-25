@@ -143,8 +143,15 @@ Done today, each with its commit:
 **Tools**
 - gpu_check brings back the engine that was running — `d09bf57`.
 
+**2026-12-25**
+- Closing the file panel gives the focus back to the composer — `5ca7b2a`.
+- A Review button on the changes card: a new session with the request and the diff ready to send — `f9ee654`, `81162a7`.
+- A session opened by a click shows its own draft — `914b1b6`.
+- Go back on the first message keeps its text, folder and effort — `5bc7bdd`.
+- The graphics card's figures stay current while a turn runs — `838fa2e`.
+- Forget by use: 1.7% read again over the 10 sessions after `1b1aeef`, under the limit 10.6%, so it stays (RESULTS.md).
+
 **Still open**
-- Forget by use: 8 of the 10 sessions that pruned are done, and 2.4% was read again so far (limit 10.6%).
 - The own draft model waits for more data; v3 stays in use.
 - think-stop stays on; that it saves time is not shown yet.
 - Model choice (item 4 of "Order of work").

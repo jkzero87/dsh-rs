@@ -4412,6 +4412,21 @@ Not proven: that the model reads less, or that it works as well with its old lon
 
 The estimate bug and its fix (2026-12-24 19:02): `Compactor::estimate` counted the last reply twice — its bytes in the growth since the request, its tokens in `completion_tokens`. In a real session a reply of 16,374 tokens made the estimate 130,711 when the context was about 113,500. The loop now calls `reply_entered` where each reply enters the conversation (or is skipped), and the estimate counts the reply once. The 10 real sessions of the rule above count from this commit on.
 
+**The verdict (2026-12-25)**
+
+`python3 tools/reread.py -n 22 --until 2026-12-25T10:50`: the 22 logs last written before 2026-12-25 10:50, and of those the 10 with a `compaction/batch` are exactly the first 10 real sessions whose batch started after `1b1aeef` (2026-12-24 19:03). Its first lines:
+
+```
+read again after it was forgotten, files not edited in between:
+  prune by use    1.7% (10 sessions)   counting summaries only   0.0% (1 sessions)
+  before it          - (0 sessions)   counting summaries only      - (0 sessions)
+thinking tokens per step, sessions with a prune, before and after their first one:
+  prune by use     579 -> 955 (+65%), 10 sessions
+  before it          - (0 sessions)
+```
+
+1.7% was read again, over the 10 sessions: at the limit 10.6% or less it stays, and the baseline was 21.2% over 70 sessions. Above 15.9% the rule removes it; in between, 10 sessions more. It stays. The second number, 579 -> 955 (+65%), is no longer comparable (above): the engine closes long thoughts itself, so it is reported, not used.
+
 ## Close a thought that only repeats itself (2026-12-24)
 
 `python3 tools/think_stop.py --until 2026-12-24T19:40`, no model. Every policy gives a cut point, or none, for the replies with more than 6,000 characters of reasoning. `saved` is a share of all the model time. `code` is the cut replies that write code and lose an identifier, over the cut replies that write code; `ids` is the mean of such identifiers.
@@ -4508,3 +4523,10 @@ Not proven: that the answers are as good after an early close, and that the time
 | with | 10 | 757 | 4.75 s | 2564 | 5.8 | 1.0% (9/904) | 0.6% (1/163) |
 
 No share of failures grew, so it stays on. The time per step did not fall; more of these sessions ran at effort high, so the two rows are not equal work, and the saving is not shown. The two empty MOREs and the slices cost 2.4 s over 405 continuations. On the real engine `think_check.py` passed: a tool call crossed a slice and kept its grammar.
+
+## Review by the same model in a fresh session (2026-12-25)
+
+- Two commits with faults already known were reviewed by the local model, effort high, in a new session. In `2f8c2f6` it found 1 of 3, no false fault, and 1 real fault nobody had seen. In `45a97b1` it found 2 of 3, no false fault, with one question added to the prompt: where the size, the position and the value of each thing come from.
+- The rule fixed before the second one: 2 or 3 found, the button is built.
+- First real use, on `914b1b6`: 1 fault, real, a regression of that same commit (Go back on the first message left the composer empty), fixed in `5bc7bdd`. It took 7.8 minutes.
+- Limits: three reviews only; in both trials it called clean a part that had a fault; the reviewer is told to change nothing, but nothing blocks it.
