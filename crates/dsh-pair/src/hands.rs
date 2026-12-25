@@ -10,8 +10,8 @@
 //! its sandbox.
 //!
 //! An agent's *line* is its commits that are not joined yet: the last `open`
-//! commits of branch main in its copy; the caller counts them. The main repo
-//! is the user's repo, on branch main.
+//! commits of branch main in its copy, ending at the tip the caller counted;
+//! the caller counts them. The main repo is the user's repo, on branch main.
 //!
 //! [`Hands::update`] puts a line on top of what main has now before a write
 //! or a fix. [`Hands::work`] reports what a write or a fix did.
@@ -83,6 +83,8 @@ pub struct Work {
     pub files: Vec<String>,
     /// Paths changed or new but not committed.
     pub left: Vec<String>,
+    /// The hash of the line's last commit, the new tip of the line.
+    pub head: String,
 }
 
 /// The hands: the main repo and the folder that holds the three clones.
@@ -166,9 +168,23 @@ impl Hands {
     }
 
     /// After a write or a fix: what the line did since start_commit. Err
-    /// when start_commit is no longer an ancestor of the line.
+    /// when the copy is not on branch main, or when start_commit is no
+    /// longer an ancestor of the line.
     pub fn work(&self, agent: Agent, start_commit: &str) -> Result<Work, String> {
         let dir = self.copy(agent);
+        let branch = git(&dir, &["branch", "--show-current"])?;
+        if branch.trim() != "main" {
+            let where_ = if branch.trim().is_empty() {
+                "a detached HEAD".to_string()
+            } else {
+                format!("branch {}", branch.trim())
+            };
+            return Err(format!(
+                "the copy of {} is not on branch main: it is on {}",
+                agent_dir(agent),
+                where_
+            ));
+        }
         let ancestor = run(&dir, &["merge-base", "--is-ancestor", start_commit, "HEAD"])?;
         if !ancestor.status.success() {
             return Err(format!(
@@ -209,15 +225,27 @@ impl Hands {
                 left.push(path.to_string());
             }
         }
-        Ok(Work { commits, files, left })
+        Ok(Work {
+            commits,
+            files,
+            left,
+            head: head(&dir)?,
+        })
     }
 
-    /// Before a review: fetch branch main of the other agent's copy — never
-    /// its HEAD, that agent may be reviewing with its copy detached — check
-    /// out detached the commit that is `back` commits before its end, and
-    /// return the diff of the `commits` commits that end there. Err when
-    /// the reviewer's copy has uncommitted changes.
-    pub fn show(&self, reviewer: Agent, back: usize, commits: usize) -> Result<String, String> {
+    /// Before a review: fetch tip — the last commit the caller counted —
+    /// from the other agent's copy, never the end of its branch main, that
+    /// agent may have committed since the count. Check out detached the
+    /// commit that is `back` commits before tip, and return the diff of the
+    /// `commits` commits that end there. Err when the reviewer's copy has
+    /// uncommitted changes.
+    pub fn show(
+        &self,
+        reviewer: Agent,
+        tip: &str,
+        back: usize,
+        commits: usize,
+    ) -> Result<String, String> {
         let dir = self.copy(reviewer);
         let status = git(&dir, &["status", "--porcelain"])?;
         if !status.trim().is_empty() {
@@ -227,11 +255,8 @@ impl Hands {
             ));
         }
         let other = self.copy(reviewer.other());
-        git(
-            &dir,
-            &[OsStr::new("fetch"), other.as_os_str(), OsStr::new("main")],
-        )?;
-        let end = git(&dir, &["rev-parse", "FETCH_HEAD"])?.trim().to_string();
+        git(&dir, &[OsStr::new("fetch"), other.as_os_str(), OsStr::new(tip)])?;
+        let end = tip.to_string();
         let target = if back == 0 {
             end.clone()
         } else {
@@ -259,13 +284,35 @@ impl Hands {
         Ok(())
     }
 
+    /// After a session that died: abort a rebase or cherry-pick in
+    /// progress, forced checkout of main, `git reset --hard <commit>`,
+    /// `git clean -fd`. The line is left as it was at `commit`.
+    pub fn reset(&self, agent: Agent, commit: &str) -> Result<(), String> {
+        let dir = self.copy(agent);
+        if rebase_in_progress(&dir) {
+            let _ = run(&dir, &["rebase", "--abort"]);
+        }
+        if cherry_pick_in_progress(&dir) {
+            let _ = run(&dir, &["cherry-pick", "--abort"]);
+        }
+        git(&dir, &["checkout", "--force", "main"])?;
+        git(&dir, &["reset", "--hard", commit])?;
+        git(&dir, &["clean", "-fd"])?;
+        Ok(())
+    }
+
     /// Joins the first `count` of the `open` commits of one agent's line:
     ///
     /// 1. In the join copy: fetch origin main, forced detached checkout of
     ///    it, `git clean -fd`.
-    /// 2. Fetch branch main of the agent's copy and cherry-pick those
-    ///    `count` commits, oldest first. On a conflict note the files,
-    ///    abort and return [`Joined::Conflict`].
+    /// 2. Fetch tip — the last commit the caller counted — from the agent's
+    ///    copy and cherry-pick the first `count` of the `open` commits that
+    ///    end there, oldest first. The fetch works even after a rebase left
+    ///    tip off the branch. On a conflict note the files, abort and
+    ///    return [`Joined::Conflict`]; every failure path aborts the
+    ///    cherry-pick. `--allow-empty --keep-redundant-commits` keep a
+    ///    commit whose change is already in main from stopping the pick as
+    ///    empty.
     /// 3. Run each check in order, its output appended to home/join.log.
     ///    The first that fails stops with [`Joined::Red`], with the last
     ///    4000 characters. A check that passes `limit` is Red too: it runs
@@ -284,6 +331,7 @@ impl Hands {
         agent: Agent,
         count: usize,
         open: usize,
+        tip: &str,
         checks: &[Check],
         limit: Duration,
     ) -> Result<Joined, String> {
@@ -296,14 +344,16 @@ impl Hands {
             let base = git(&join_dir, &["rev-parse", "FETCH_HEAD"])?.trim().to_string();
             git(&join_dir, &["checkout", "--detach", "--force", &base])?;
             git(&join_dir, &["clean", "-fd"])?;
-            // 2. Cherry-pick the first `count` of the open commits, oldest
-            // first. The agent's branch main is read, never its HEAD.
+            // 2. Cherry-pick the first `count` of the open commits that
+            // end at the tip the caller counted, oldest first. The fetch
+            // reads the tip itself, never the end of the agent's branch
+            // main, that agent may have committed since the count.
             let agent_dir = self.copy(agent);
             git(
                 &join_dir,
-                &[OsStr::new("fetch"), agent_dir.as_os_str(), OsStr::new("main")],
+                &[OsStr::new("fetch"), agent_dir.as_os_str(), OsStr::new(tip)],
             )?;
-            let line_head = git(&join_dir, &["rev-parse", "FETCH_HEAD"])?.trim().to_string();
+            let line_head = tip.to_string();
             let mut picks: Vec<String> = Vec::new();
             if open > 0 && count > 0 {
                 let list = git(
@@ -324,7 +374,11 @@ impl Hands {
                     .collect();
             }
             if !picks.is_empty() {
-                let mut args: Vec<String> = vec!["cherry-pick".to_string()];
+                let mut args: Vec<String> = vec![
+                    "cherry-pick".to_string(),
+                    "--allow-empty".to_string(),
+                    "--keep-redundant-commits".to_string(),
+                ];
                 args.extend(picks.iter().cloned());
                 let out = run(&join_dir, &args)?;
                 if !out.status.success() {
@@ -335,10 +389,12 @@ impl Hands {
                         .map(|l| l.trim().to_string())
                         .filter(|l| !l.is_empty())
                         .collect();
+                    // Every failure path aborts the cherry-pick: no state
+                    // is left behind for the next join.
+                    let _ = run(&join_dir, &["cherry-pick", "--abort"]);
                     if files.is_empty() {
                         return Err(fail_text(&args, &out));
                     }
-                    let _ = run(&join_dir, &["cherry-pick", "--abort"]);
                     return Ok(Joined::Conflict(files));
                 }
             }
@@ -412,6 +468,18 @@ fn rebase_in_progress(dir: &Path) -> bool {
             let path = PathBuf::from(git_dir.trim());
             let path = if path.is_absolute() { path } else { dir.join(path) };
             path.join("rebase-merge").exists() || path.join("rebase-apply").exists()
+        }
+        Err(_) => false,
+    }
+}
+
+/// True while a cherry-pick is in progress in `dir`.
+fn cherry_pick_in_progress(dir: &Path) -> bool {
+    match git(dir, &["rev-parse", "--git-dir"]) {
+        Ok(git_dir) => {
+            let path = PathBuf::from(git_dir.trim());
+            let path = if path.is_absolute() { path } else { dir.join(path) };
+            path.join("CHERRY_PICK_HEAD").exists()
         }
         Err(_) => false,
     }
@@ -520,9 +588,12 @@ fn tail_of(log: &Path, from: u64) -> String {
     }
 }
 
-/// Runs git in `dir` with separate arguments, never through a shell.
+/// Runs git in `dir` with separate arguments, never through a shell. The
+/// hooks found in a copy never run — an agent can write there, and that
+/// would run outside its sandbox — and no fsmonitor daemon is started.
 fn run<A: AsRef<OsStr>>(dir: &Path, args: &[A]) -> Result<Output, String> {
     Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(dir)
         .output()

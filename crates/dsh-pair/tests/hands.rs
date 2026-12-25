@@ -138,10 +138,10 @@ fn update_drops_the_joined_commit_and_keeps_the_next_on_top_of_main() {
     commit(&a, "task two");
     write(&a, "f3", "3\n");
     add(&a, "f3");
-    commit(&a, "task three");
-    // The first commit of the line joins.
+    let c_three = commit(&a, "task three");
+    // The first commit of the line joins, counted at the tip of the line.
     let joined = hands
-        .join(Agent::A, 1, 3, &[], Duration::from_secs(60))
+        .join(Agent::A, 1, 3, &c_three, &[], Duration::from_secs(60))
         .unwrap();
     assert!(matches!(joined, Joined::Done));
     assert!(main_repo.join("f1").exists());
@@ -257,20 +257,21 @@ fn show_gives_the_commit_asked_for_and_only_its_diff() {
     let c_two = commit(&b, "task two");
     write(&b, "three.txt", "three\n");
     add(&b, "three.txt");
-    commit(&b, "task three");
-    // A reviews: back 1 gives the older commit, not the newest.
-    let diff = hands.show(Agent::A, 1, 1).unwrap();
+    let c_three = commit(&b, "task three");
+    // A reviews: back 1 gives the older commit, not the newest, counted
+    // from the tip A counted.
+    let diff = hands.show(Agent::A, &c_three, 1, 1).unwrap();
     assert!(diff.contains("two.txt"));
     assert!(diff.contains("+two"));
     assert!(!diff.contains("three"));
     assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), c_two);
     // back 0 gives the newest.
-    let diff = hands.show(Agent::A, 0, 1).unwrap();
+    let diff = hands.show(Agent::A, &c_three, 0, 1).unwrap();
     assert!(diff.contains("three.txt"));
     assert!(!diff.contains("two.txt"));
     // Err when the reviewer's copy has uncommitted changes.
     write(&a, "README.md", "dirty\n");
-    assert!(hands.show(Agent::A, 0, 1).is_err());
+    assert!(hands.show(Agent::A, &c_three, 0, 1).is_err());
     // hide brings A back to its own branch main, the edit thrown away.
     hands.hide(Agent::A).unwrap();
     assert_eq!(git(&a, &["branch", "--show-current"]).trim(), "main");
@@ -294,9 +295,9 @@ fn hide_brings_back_the_reviewers_own_line_and_removes_an_edit_and_a_new_file() 
     // B writes something for A to review.
     write(&b, "b1.txt", "b1\n");
     add(&b, "b1.txt");
-    commit(&b, "agent B");
+    let c_b = commit(&b, "agent B");
     // A reviews B's newest commit: detached on it.
-    hands.show(Agent::A, 0, 1).unwrap();
+    hands.show(Agent::A, &c_b, 0, 1).unwrap();
     assert_ne!(git(&a, &["rev-parse", "HEAD"]).trim(), c_a);
     // The reviewer changes things while detached.
     write(&a, "README.md", "edited\n");
@@ -340,9 +341,10 @@ fn join_reads_the_writers_branch_main_when_its_copy_is_detached() {
         .to_string();
     git(&b, &["checkout", "--detach", &c_a]);
     assert_eq!(git(&b, &["rev-parse", "HEAD"]).trim(), c_a);
-    // Join B's line: it is B's own commits that join, not A's.
+    // Join B's line: it is B's own commits that join, not A's, counted
+    // from the tip B's caller counted.
     let joined = hands
-        .join(Agent::B, 2, 2, &[], Duration::from_secs(60))
+        .join(Agent::B, 2, 2, &c_b_two, &[], Duration::from_secs(60))
         .unwrap();
     assert!(matches!(joined, Joined::Done));
     assert!(main_repo.join("b.txt").exists());
@@ -372,10 +374,10 @@ fn a_fix_committed_after_a_second_task_joins_with_it() {
     // The review finds a fault in task one; B fixes it after task two.
     write(&b, "f1.txt", "one fixed\n");
     add(&b, "f1.txt");
-    commit(&b, "fix task one");
+    let c_fix = commit(&b, "fix task one");
     // Joining all of them brings the fix too.
     let joined = hands
-        .join(Agent::B, 3, 3, &[], Duration::from_secs(60))
+        .join(Agent::B, 3, 3, &c_fix, &[], Duration::from_secs(60))
         .unwrap();
     assert!(matches!(joined, Joined::Done));
     assert_eq!(read(&main_repo.join("f1.txt")), "one fixed\n");
@@ -393,7 +395,7 @@ fn a_red_check_leaves_main_alone_and_the_tail_has_the_message() {
     let a = hands.copy(Agent::A);
     write(&a, "x.txt", "x\n");
     add(&a, "x.txt");
-    commit(&a, "task one");
+    let c_one = commit(&a, "task one");
     let before = git(&main_repo, &["rev-parse", "HEAD"])
         .trim()
         .to_string();
@@ -406,7 +408,7 @@ fn a_red_check_leaves_main_alone_and_the_tail_has_the_message() {
         ],
     };
     let joined = hands
-        .join(Agent::A, 1, 1, std::slice::from_ref(&check), Duration::from_secs(60))
+        .join(Agent::A, 1, 1, &c_one, std::slice::from_ref(&check), Duration::from_secs(60))
         .unwrap();
     match joined {
         Joined::Red { check: got, tail } => {
@@ -442,13 +444,13 @@ fn a_conflict_names_the_files_and_the_next_join_works() {
     // Both write the same line.
     write(&a, "shared.txt", "A\n");
     add(&a, "shared.txt");
-    commit(&a, "agent A");
+    let c_a = commit(&a, "agent A");
     write(&b, "shared.txt", "B\n");
     add(&b, "shared.txt");
-    commit(&b, "agent B");
+    let c_b = commit(&b, "agent B");
     // A joins first.
     let joined = hands
-        .join(Agent::A, 1, 1, &[], Duration::from_secs(60))
+        .join(Agent::A, 1, 1, &c_a, &[], Duration::from_secs(60))
         .unwrap();
     assert!(matches!(joined, Joined::Done));
     assert_eq!(read(&main_repo.join("shared.txt")), "A\n");
@@ -457,7 +459,7 @@ fn a_conflict_names_the_files_and_the_next_join_works() {
         .to_string();
     // B joins: the same line conflicts.
     let joined = hands
-        .join(Agent::B, 1, 1, &[], Duration::from_secs(60))
+        .join(Agent::B, 1, 1, &c_b, &[], Duration::from_secs(60))
         .unwrap();
     match joined {
         Joined::Conflict(files) => assert_eq!(files, vec!["shared.txt".to_string()]),
@@ -473,9 +475,9 @@ fn a_conflict_names_the_files_and_the_next_join_works() {
     git(&b, &["reset", "--hard", "HEAD~1"]);
     write(&b, "fix.txt", "fixed\n");
     add(&b, "fix.txt");
-    commit(&b, "agent B fixed");
+    let c_fixed = commit(&b, "agent B fixed");
     let joined = hands
-        .join(Agent::B, 1, 1, &[], Duration::from_secs(60))
+        .join(Agent::B, 1, 1, &c_fixed, &[], Duration::from_secs(60))
         .unwrap();
     assert!(matches!(joined, Joined::Done));
     assert_eq!(read(&main_repo.join("fix.txt")), "fixed\n");
@@ -493,14 +495,14 @@ fn an_uncommitted_edit_in_the_main_repo_blocks_and_the_edit_stays() {
     let a = hands.copy(Agent::A);
     write(&a, "x.txt", "x\n");
     add(&a, "x.txt");
-    commit(&a, "task one");
+    let c_one = commit(&a, "task one");
     let before = git(&main_repo, &["rev-parse", "HEAD"])
         .trim()
         .to_string();
     // An uncommitted edit in the main repo.
     write(&main_repo, "README.md", "edited\n");
     let joined = hands
-        .join(Agent::A, 1, 1, &[], Duration::from_secs(60))
+        .join(Agent::A, 1, 1, &c_one, &[], Duration::from_secs(60))
         .unwrap();
     match joined {
         Joined::Blocked(why) => assert!(why.contains("uncommitted"), "why was: {why}"),
@@ -527,7 +529,7 @@ fn main_moving_during_the_checks_restarts_once_and_ends_done() {
     let a = hands.copy(Agent::A);
     write(&a, "x.txt", "x\n");
     add(&a, "x.txt");
-    commit(&a, "task one");
+    let c_one = commit(&a, "task one");
     // Main moves while the first run of the checks is going.
     let mover = main_repo.clone();
     std::thread::spawn(move || {
@@ -541,7 +543,7 @@ fn main_moving_during_the_checks_restarts_once_and_ends_done() {
         args: vec!["/bin/sh".into(), "-c".into(), "sleep 1".into()],
     };
     let joined = hands
-        .join(Agent::A, 1, 1, &[check], Duration::from_secs(60))
+        .join(Agent::A, 1, 1, &c_one, &[check], Duration::from_secs(60))
         .unwrap();
     assert!(matches!(joined, Joined::Done));
     // Main has both changes.
@@ -560,7 +562,7 @@ fn a_check_past_its_limit_is_red_and_its_child_is_gone() {
     let a = hands.copy(Agent::A);
     write(&a, "x.txt", "x\n");
     add(&a, "x.txt");
-    commit(&a, "task one");
+    let c_one = commit(&a, "task one");
     let before = git(&main_repo, &["rev-parse", "HEAD"])
         .trim()
         .to_string();
@@ -576,7 +578,7 @@ fn a_check_past_its_limit_is_red_and_its_child_is_gone() {
     };
     let start = Instant::now();
     let joined = hands
-        .join(Agent::A, 1, 1, &[check], Duration::from_secs(1))
+        .join(Agent::A, 1, 1, &c_one, &[check], Duration::from_secs(1))
         .unwrap();
     assert!(matches!(joined, Joined::Red { .. }));
     // The kill came at the limit, not after the sleep's 30 seconds.
@@ -605,4 +607,166 @@ fn a_check_past_its_limit_is_red_and_its_child_is_gone() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(gone, "the sleep process {pid} is still there");
+}
+// Fault 1: join counted the commits from the end of the other copy's branch
+// main, so a commit the writer made while the join ran reached main. The
+// writer has t1, counted, and commits t2 without telling; the join with t1's
+// hash brings t1 only. Before the fix the join brings t2 and this fails.
+#[test]
+fn join_takes_the_counted_tip_and_ignores_what_the_writer_committed_after() {
+    let t = Temp::new("join-tip");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("a"));
+    identity(&home.join("join"));
+    let a = hands.copy(Agent::A);
+    // The writer has t1 and the caller counts it.
+    write(&a, "t1.txt", "one\n");
+    add(&a, "t1.txt");
+    let c_t1 = commit(&a, "task one");
+    // The writer commits t2 without telling the caller.
+    write(&a, "t2.txt", "two\n");
+    add(&a, "t2.txt");
+    commit(&a, "task two");
+    // The join counts from the tip it was given: only t1 joins.
+    let joined = hands
+        .join(Agent::A, 1, 1, &c_t1, &[], Duration::from_secs(60))
+        .unwrap();
+    assert!(matches!(joined, Joined::Done));
+    assert!(main_repo.join("t1.txt").exists(), "t1 did not join");
+    assert!(
+        !main_repo.join("t2.txt").exists(),
+        "t2 joined though the caller never counted it"
+    );
+}
+
+// Fault 2: a commit whose change is already in main stopped the cherry-pick
+// as empty and left the cherry-pick in progress, so every later join failed.
+// Both joins are Done here, and so is the next one. Before the fix B's join
+// is an Err and this fails.
+#[test]
+fn a_commit_already_in_main_joins_done_and_the_next_join_works() {
+    let t = Temp::new("join-empty");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    for name in ["a", "b", "join"] {
+        identity(&home.join(name));
+    }
+    let a = hands.copy(Agent::A);
+    let b = hands.copy(Agent::B);
+    // Both agents make the same change.
+    write(&a, "same.txt", "same\n");
+    add(&a, "same.txt");
+    let c_a = commit(&a, "same change");
+    write(&b, "same.txt", "same\n");
+    add(&b, "same.txt");
+    let c_b = commit(&b, "same change");
+    // A joins first: Done.
+    let joined = hands
+        .join(Agent::A, 1, 1, &c_a, &[], Duration::from_secs(60))
+        .unwrap();
+    assert!(matches!(joined, Joined::Done));
+    // B joins: its change is already in main, the cherry-pick is empty.
+    let joined = hands
+        .join(Agent::B, 1, 1, &c_b, &[], Duration::from_secs(60))
+        .unwrap();
+    assert!(matches!(joined, Joined::Done), "B's join was {joined:?}");
+    // The next join works too.
+    write(&b, "next.txt", "next\n");
+    add(&b, "next.txt");
+    let c_next = commit(&b, "next task");
+    let joined = hands
+        .join(Agent::B, 1, 1, &c_next, &[], Duration::from_secs(60))
+        .unwrap();
+    assert!(matches!(joined, Joined::Done), "the next join was {joined:?}");
+    assert!(main_repo.join("next.txt").exists());
+    assert_eq!(read(&main_repo.join("same.txt")), "same\n");
+}
+
+// Fault 3: git ran the hooks found in a copy, so a hook an agent wrote ran
+// outside its sandbox. With core.hooksPath=/dev/null the hook never runs.
+// Before the fix the marker exists and this fails.
+#[test]
+fn a_post_checkout_hook_in_a_copy_does_not_run_on_hide() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Temp::new("hide-hooks");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("a"));
+    let a = hands.copy(Agent::A);
+    // A is detached, as a review leaves it.
+    git(&a, &["checkout", "-q", "--detach", "HEAD"]);
+    // Then an agent writes a hook in its copy that marks a file outside
+    // the copy when it runs.
+    let marker = t.path("hook-ran");
+    let hooks = a.join(".git").join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(
+        hooks.join("post-checkout"),
+        format!("#!/bin/sh\necho ran > {}\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        hooks.join("post-checkout"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    // hide checks out main again: the hook must not run.
+    hands.hide(Agent::A).unwrap();
+    assert!(
+        !marker.exists(),
+        "the hook in the copy ran outside its sandbox"
+    );
+    assert_eq!(git(&a, &["branch", "--show-current"]).trim(), "main");
+}
+
+// Fault 4: a session that died left its copy half way through a commit and
+// with a new file; reset puts the line back as it was before. Before the fix
+// reset does not exist and this does not compile.
+#[test]
+fn reset_leaves_the_line_as_it_was_after_half_a_commit_and_a_new_file() {
+    let t = Temp::new("reset");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("a"));
+    let a = hands.copy(Agent::A);
+    // The line: one good commit.
+    write(&a, "line.txt", "one\n");
+    add(&a, "line.txt");
+    let c_line = commit(&a, "task one");
+    // Half a commit: README.md changed and staged, line.txt changed but not
+    // staged, and a new file untracked.
+    write(&a, "README.md", "# half\n");
+    add(&a, "README.md");
+    write(&a, "line.txt", "half\n");
+    write(&a, "new.txt", "new\n");
+    // reset leaves the line as it was before.
+    hands.reset(Agent::A, &c_line).unwrap();
+    assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), c_line);
+    assert_eq!(git(&a, &["branch", "--show-current"]).trim(), "main");
+    assert!(git(&a, &["status", "--porcelain"]).trim().is_empty());
+    assert_eq!(read(&a.join("README.md")), "# repo\n");
+    assert_eq!(read(&a.join("line.txt")), "one\n");
+    assert!(!a.join("new.txt").exists());
+}
+
+// Fault 4, part two: work is Err when the copy is not on branch main.
+// Before the fix work succeeds on a detached copy and this fails.
+#[test]
+fn work_is_err_when_the_copy_is_not_on_branch_main() {
+    let t = Temp::new("work-branch");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("a"));
+    let a = hands.copy(Agent::A);
+    let start = hands.update(Agent::A, 0).unwrap();
+    git(&a, &["checkout", "-q", "--detach", "HEAD"]);
+    assert!(hands.work(Agent::A, &start.commit).is_err());
+    git(&a, &["checkout", "-q", "main"]);
+    assert!(hands.work(Agent::A, &start.commit).is_ok());
 }
