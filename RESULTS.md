@@ -4409,3 +4409,74 @@ The rule that decides, fixed before any real use. After 10 real sessions that pr
 Not proven: that the model reads less, or that it works as well with its old long thoughts shortened. No model ran. A read counts as forgotten when any batch came in between, even if its text still stood, and by use there are more batches: the first number is harder on the new way than on the old.
 
 The estimate bug and its fix (2026-12-24 19:02): `Compactor::estimate` counted the last reply twice — its bytes in the growth since the request, its tokens in `completion_tokens`. In a real session a reply of 16,374 tokens made the estimate 130,711 when the context was about 113,500. The loop now calls `reply_entered` where each reply enters the conversation (or is skipped), and the estimate counts the reply once. The 10 real sessions of the rule above count from this commit on.
+
+## Close a thought that only repeats itself (2026-12-24)
+
+`python3 tools/think_stop.py --until 2026-12-24T19:40`, no model. Every policy gives a cut point, or none, for the replies with more than 6,000 characters of reasoning. `saved` is a share of all the model time. `code` is the cut replies that write code and lose an identifier, over the cut replies that write code; `ids` is the mean of such identifiers.
+
+```
+150 sessions, 15673 replies, 25.6 h of model time; 1679 replies with more than 6000 characters of reasoning: 47.3% of the time
+  low: 6621 replies, 600 long, 93 of them write code
+  high: 9052 replies, 1079 long, 161 of them write code
+  LOSS if the whole thought were cut: 13.2%; 112 control texts
+                           |              low              |             high              |             both             
+    policy                 | cuts  saved   LOSS    code  ids | cuts  saved   LOSS    code  ids | cuts  saved   LOSS    code  ids | length
+A   cap 8k                 |  452  22.4%   8.2%  13/69   0.5 |  831  22.8%   8.5%  25/137  0.6 | 1283  22.6%   8.4%  38/206  0.6 | 100.0%
+A   cap 10k                |  348  18.9%   7.8%  10/53   0.5 |  645  18.9%   9.5%  21/109  0.7 |  993  18.9%   8.9%  31/162  0.6 | 100.0%
+A   cap 12k                |  283  16.2%   7.1%   9/37   0.6 |  524  15.9%   9.7%  16/90   0.6 |  807  16.0%   8.8%  25/127  0.6 | 100.0%
+A   cap 15k                |  217  13.0%   7.8%   8/27   0.5 |  392  12.3%   9.9%  14/67   0.6 |  609  12.6%   9.2%  22/94   0.6 | 100.0%
+A   cap 20k                |  144   9.1%   4.9%   5/21   0.3 |  252   8.4%  11.9%   7/39   0.4 |  396   8.6%   9.3%  12/60   0.4 | 100.0%
+A   cap 25k                |  106   6.4%   5.7%   5/12   0.4 |  163   5.7%  12.9%   6/22   0.5 |  269   6.0%  10.0%  11/34   0.5 | 100.0%
+A   cap 30k                |   80   4.5%   5.0%   4/10   0.4 |  117   4.0%  11.1%   1/14   0.3 |  197   4.2%   8.6%   5/24   0.3 | 100.0%
+A   cap 40k                |   47   1.8%   0.0%   3/8    0.4 |   68   1.9%   4.4%   0/5    0.0 |  115   1.9%   2.6%   3/13   0.2 | 100.0%
+A   cap 50k                |   19   0.6%   0.0%   3/5    0.6 |   36   0.7%   2.8%   0/1    0.0 |   55   0.7%   1.8%   3/6    0.5 | 100.0%
+B   doubts 15              |  504  24.1%   7.3%  10/59   0.4 |  955  25.3%   8.9%  23/130  0.6 | 1459  24.9%   8.4%  33/189  0.5 |  96.5%
+B   doubts 20              |  459  22.5%   7.2%  10/50   0.4 |  854  23.5%   9.0%  22/113  0.6 | 1313  23.1%   8.4%  32/163  0.5 |  91.2%
+B   doubts 30              |  350  18.5%   6.6%   8/37   0.4 |  647  18.7%   9.6%  16/95   0.5 |  997  18.6%   8.5%  24/132  0.5 |  84.9%
+B   doubts 40              |  268  14.7%   7.1%   8/29   0.5 |  473  14.7%  10.4%  11/70   0.5 |  741  14.7%   9.2%  19/99   0.5 |  80.9%
+B   doubts 60              |  164   9.6%   7.3%   5/17   0.3 |  274   9.3%  12.0%   6/30   0.5 |  438   9.4%  10.3%  11/47   0.4 |  80.0%
+B   doubts 80              |  111   6.3%   5.4%   3/13   0.2 |  170   6.1%  15.3%   6/15   0.9 |  281   6.2%  11.4%   9/28   0.6 |  76.7%
+B   doubts 100             |   70   4.2%   1.4%   3/9    0.3 |  110   4.2%  16.4%   2/10   0.2 |  180   4.2%  10.6%   5/19   0.3 |  77.6%
+C   w100 n1 <0.35 x1       |  562  25.9%   7.1%  17/84   0.6 | 1010  26.6%   8.9%  31/154  0.6 | 1572  26.4%   8.3%  48/238  0.6 | 100.0%
+C   w200 n3 <0.75 x2       |  165   9.6%   8.5%   6/28   0.5 |  323   9.9%  10.2%  11/63   0.6 |  488   9.8%   9.6%  17/91   0.6 |  33.3%
+C   w100 n2 <0.50 x3       |  154   9.0%   7.1%   6/25   0.8 |  315   9.5%   9.5%   8/55   0.3 |  469   9.3%   8.7%  14/80   0.5 |  34.9%
+C   w100 n2 <0.60 x6       |  146   8.7%   6.8%   6/21   0.6 |  287   9.0%  10.5%   8/43   0.7 |  433   8.9%   9.2%  14/64   0.7 |  36.3%
+C   w200 n2 <0.50 x2       |  144   8.6%   6.9%   6/20   0.8 |  278   8.9%  10.8%   7/44   0.4 |  422   8.8%   9.5%  13/64   0.5 |  37.8%
+C   w300 n3 <0.70 x1       |  153   8.6%   7.2%   5/29   0.5 |  318   9.4%   9.7%  10/60   0.4 |  471   9.1%   8.9%  15/89   0.5 |  38.4%
+C   w100 n3 <0.85 x6       |  167   9.6%   9.0%   6/24   0.5 |  365  10.6%   9.3%   9/54   0.6 |  532  10.3%   9.2%  15/78   0.6 |  38.9%
+C   w200 n4 <0.90 x3       |  172  10.6%   7.6%   7/26   0.6 |  335  10.2%   9.9%  11/55   0.8 |  507  10.4%   9.1%  18/81   0.8 |  39.5%
+C   w200 n4 <0.85 x2       |  160   9.3%   8.1%   6/29   0.6 |  301   9.1%  10.3%  10/57   0.6 |  461   9.2%   9.5%  16/86   0.6 |  40.5%
+D   w300 n3 <0.70 x1 d2    |  133   7.8%   8.3%   4/22   0.3 |  295   8.7%  10.2%   9/55   0.4 |  428   8.4%   9.6%  13/77   0.4 |  36.0%
+D   w200 n4 <0.90 x3 d1    |  150   9.5%   8.0%   6/17   0.5 |  300   9.2%  11.0%  11/47   1.0 |  450   9.3%  10.0%  17/64   0.8 |  38.0%
+D   w300 n4 <0.90 x2 d2    |  176  10.3%   9.1%   8/26   0.6 |  344  10.5%  10.2%   9/57   0.5 |  520  10.4%   9.8%  17/83   0.6 |  39.2%
+D   w300 n3 <0.70 x1 d1    |  140   7.9%   7.9%   4/25   0.2 |  303   9.0%   9.9%  10/57   0.5 |  443   8.6%   9.3%  14/82   0.4 |  40.2%
+D   w200 n3 <0.80 x2 d2    |  205  11.2%   8.3%   5/27   0.3 |  362  11.2%  10.8%  10/61   0.5 |  567  11.2%   9.9%  15/88   0.5 |  41.5%
+D   w100 n2 <0.60 x4 d1    |  152   9.1%   5.9%   5/17   0.4 |  301   9.7%  11.0%   9/45   0.7 |  453   9.5%   9.3%  14/62   0.6 |  41.9%
+D   w300 n2 <0.50 x1 d2    |  161   9.4%   8.1%   5/22   0.5 |  324  10.1%  10.8%   9/55   0.4 |  485   9.8%   9.9%  14/77   0.4 |  42.0%
+D   w100 n2 <0.40 x1 d2    |  151   8.8%   6.6%   4/21   0.2 |  300   9.8%  11.7%   8/55   0.3 |  451   9.5%  10.0%  12/76   0.3 |  43.1%
+most time saved: C w100 n1 <0.35 x1
+winner: C w200 n3 <0.75 x2
+```
+
+`w200 n3 <0.75 x2`: windows of 200 words; a window is poor when less than 75% of its runs of three words are new against the reasoning before it; cut at the end of the second poor window in a row, never before 6,000 characters.
+
+The choice is not the one the rule asked for (the most time saved with a LOSS of 10% or less). LOSS cannot choose: cutting the whole thought would lose only 13.2%, and nearly every policy passes. The one it picks, `w100 n1 <0.35 x1`, cuts 1,572 of the 1,679 thoughts at a median of 6,351 characters: a plain cap. So there is a control, `length`: the share of the cuts that length alone explains, from texts that keep adding. Both limits asked for stay hard (LOSS 10%, 8% saved), and inside them the lowest `length` wins.
+
+Ten random cuts read by hand (`--read NAME`): with `w100 n1 <0.35 x1` 4 of 10 were right; with `w200 n3 <0.75 x2` 7 of 10. The three wrong ones were still designing or tracing a test by hand. The right ones are decisions taken again and loops of "Making the call. Let me run it."
+
+Chosen on the older half of the sessions, scored on the newer half (`--split`):
+
+```
+older half:
+  A cap 8k                 cuts  780  saved 20.8%  LOSS  9.6%  length 100.0%
+  B doubts 30              cuts  600  saved 16.7%  LOSS 10.0%  length 80.9%
+  C w300 n4 <0.80 x1       cuts  270  saved  8.1%  LOSS  9.6%  length 34.1%
+  D w100 n3 <0.60 x1 d1    cuts  298  saved  9.0%  LOSS  9.4%  length 44.0%
+newer half:
+  A cap 8k                 cuts  503  saved 25.8%  LOSS  6.6%  length 100.0%
+  B doubts 30              cuts  397  saved 21.8%  LOSS  6.3%  length 94.9%
+  C w300 n4 <0.80 x1       cuts  181  saved  9.2%  LOSS  5.5%  length 71.5%
+  D w100 n3 <0.60 x1 d1    cuts  193  saved 11.2%  LOSS  6.2%  length 87.9%
+```
+
+What this does not show: a third of the cuts are what length alone would give, so it still closes thoughts that add. On the older half alone the LOSS of the chosen policy is 11.4%, on the newer 6.9%. The time saved is an upper bound: the model may think again in the next step what it did not finish.
