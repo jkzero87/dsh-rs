@@ -108,6 +108,8 @@ type PromptImages = Vec<(usize, Rc<ImageRows>)>;
 #[derive(Clone)]
 struct HeldPrompt {
     ids: Vec<i32>,
+    /// Where the reply starts in `ids`: the length of the prompt as PROMPT gave it. MORE appends past it.
+    reply_from: usize,
     images: PromptImages,
 }
 
@@ -234,7 +236,9 @@ where
     W: Write,
 {
     engine.prepare(0)?;
-    reply(&mut writer, &format!("INFO context={context} batch_slots=1 engine=dsh-e5"))
+    // more_grammar=1: a run after a MORE carries the grammar on from where the reply was, so a caller may cut a
+    // reply anywhere and go on.
+    reply(&mut writer, &format!("INFO context={context} batch_slots=1 engine=dsh-e5 more_grammar=1"))
         .map_err(|e| format!("serve: cannot write stdout: {e}"))?;
     reply(&mut writer, &format!("READY {context} stop"))
         .map_err(|e| format!("serve: cannot write stdout: {e}"))?;
@@ -285,7 +289,7 @@ where
                 let prompt = match encode_prompt(tokenizer, &plain, &cuts, &body)
                     .and_then(|ids| with_images(ids, images.as_deref(), &mut cache, image_pad_id))
                 {
-                    Ok((ids, images)) => HeldPrompt { ids, images },
+                    Ok((ids, images)) => HeldPrompt { reply_from: ids.len(), ids, images },
                     // The driver reads a PROMPT reply or a PROMPT ERR; a plain ERR here would hang it.
                     Err(text) => {
                         send(
@@ -471,7 +475,7 @@ where
                     &gram_copy
                 };
                 let grammar_on = match grammar_json {
-                    Some(json) => match engine.grammar_begin(json.as_bytes(), gram_input) {
+                    Some(json) => match grammar_start(engine, json.as_bytes(), gram_input, prompt.reply_from) {
                         Ok(on) => on,
                         Err(why) => {
                             send(&mut writer, &mut write_ok, &format!("ERR grammar: {}", oneline(&why)));
@@ -1000,6 +1004,27 @@ pub fn im_start_stops(input: &[i32], ids: &StopIds, min_tokens: usize) -> Vec<i6
         }
     }
     stops
+}
+
+/// Starts the grammar for a run over `input`. After a MORE the input holds the start of the reply too, from
+/// `reply_from` on: grammar_begin sees the prompt alone and the reply is then fed to the guard token by token, so
+/// the run goes on in the state the reply had, inside a tool call too. grammar_begin over the whole input would
+/// only find the last think tag and start the grammar afresh. A token the guard refuses (none should: it let every
+/// one of them through before) falls back to that, with one line on stderr.
+fn grammar_start(engine: &Engine, json: &[u8], input: &[i32], reply_from: usize) -> Result<bool, String> {
+    let (prompt, reply) = input.split_at(reply_from.min(input.len()));
+    let on = engine.grammar_begin(json, prompt)?;
+    if !on || reply.is_empty() {
+        return Ok(on);
+    }
+    let rows = i32::try_from(reply.len()).map_err(|_| "more reply tokens than i32::MAX".to_string())?;
+    let miss = engine.grammar_scan(reply, rows, 0, false)?;
+    if miss < 0 {
+        return Ok(true);
+    }
+    eprintln!("e5: the grammar refused token {miss} of the {rows} the reply already has; it starts afresh");
+    engine.grammar_end()?;
+    engine.grammar_begin(json, input)
 }
 
 /// The value of the `grammar=` key as it came: the compact grammar json the BGEN carries, passed on to

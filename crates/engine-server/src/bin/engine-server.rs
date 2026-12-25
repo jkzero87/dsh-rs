@@ -30,7 +30,10 @@
 //!
 //! Usage:
 //!   engine-server --listen HOST:PORT --api-key-file PATH --model-name NAME
-//!                -- ENGINE_CMD [ENGINE_ARGS...]
+//!                [--think-stop on|off] -- ENGINE_CMD [ENGINE_ARGS...]
+//!
+//! --think-stop on (the default) closes a thought that only repeats itself,
+//! for the requests at effort low or high ([`Driver::set_think_stop`]).
 
 use engine_server::{CancelToken, Driver};
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
@@ -60,6 +63,7 @@ struct Config {
     listen: String,
     api_key_file: String,
     model_name: String,
+    think_stop: bool,
     engine_cmd: Vec<String>,
 }
 
@@ -240,7 +244,7 @@ fn main() {
     let (dead_tx, dead_rx) = tokio::sync::watch::channel(false);
     std::thread::Builder::new()
         .name("driver".to_string())
-        .spawn(move || driver_loop(config.engine_cmd, job_rx, ready_tx, dead_tx))
+        .spawn(move || driver_loop(config.engine_cmd, config.think_stop, job_rx, ready_tx, dead_tx))
         .expect("cannot spawn the driver thread");
     let driver = match ready_rx.recv() {
         Ok(Ok(driver)) => driver,
@@ -312,6 +316,7 @@ fn error_chunk(text: &str) -> Vec<u8> {
 /// chat_stream: BSTOP, drain to the cancelled BDONE, PFREE).
 fn driver_loop(
     engine_cmd: Vec<String>,
+    think_stop: bool,
     job_rx: mpsc::Receiver<Job>,
     ready: mpsc::Sender<io::Result<Driver>>,
     dead: tokio::sync::watch::Sender<bool>,
@@ -323,6 +328,12 @@ fn driver_loop(
             return;
         }
     };
+    // tools/think_trial.py looks for "think-stop on" in the server's logs.
+    eprintln!("engine-server: think-stop {}", match (think_stop, driver.set_think_stop(think_stop)) {
+        (true, true) => "on",
+        (true, false) => "is not possible: the engine does not say more_grammar=1",
+        (false, _) => "off",
+    });
     // The main thread gets a handle for the response bodies' cancels; this
     // thread keeps serving with its own clone (they share the engine).
     let _ = ready.send(Ok(driver.clone()));
@@ -591,7 +602,7 @@ fn json_response(status: StatusCode, body: &str) -> Response<RespBody> {
 fn usage() -> ! {
     eprintln!(
         "usage: engine-server --listen HOST:PORT --api-key-file PATH \
-         --model-name NAME -- ENGINE_CMD [ENGINE_ARGS...]"
+         --model-name NAME [--think-stop on|off] -- ENGINE_CMD [ENGINE_ARGS...]"
     );
     exit(2);
 }
@@ -600,11 +611,12 @@ fn parse_args(args: &[String]) -> Config {
     let mut listen: Option<String> = None;
     let mut api_key_file: Option<String> = None;
     let mut model_name: Option<String> = None;
+    let mut think_stop = true;
     let mut engine_cmd: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--listen" | "--api-key-file" | "--model-name" => {
+            "--listen" | "--api-key-file" | "--model-name" | "--think-stop" => {
                 if i + 1 >= args.len() {
                     eprintln!("engine-server: {} needs a value", args[i]);
                     usage();
@@ -613,6 +625,16 @@ fn parse_args(args: &[String]) -> Config {
                 match args[i].as_str() {
                     "--listen" => listen = Some(value),
                     "--api-key-file" => api_key_file = Some(value),
+                    "--think-stop" => {
+                        think_stop = match value.as_str() {
+                            "on" => true,
+                            "off" => false,
+                            _ => {
+                                eprintln!("engine-server: --think-stop is on or off, not {value}");
+                                usage();
+                            }
+                        }
+                    }
                     _ => model_name = Some(value),
                 }
                 i += 2;
@@ -635,6 +657,7 @@ fn parse_args(args: &[String]) -> Config {
         listen: listen.unwrap_or_else(|| usage()),
         api_key_file: api_key_file.unwrap_or_else(|| usage()),
         model_name: model_name.unwrap_or_else(|| usage()),
+        think_stop,
         engine_cmd,
     }
 }

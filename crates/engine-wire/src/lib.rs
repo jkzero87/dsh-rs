@@ -754,6 +754,26 @@ enum Effort {
     Thinks,
 }
 
+/// The effort of a request whose thought may be closed early: "low" or "high" when the request (or the server's
+/// default) names exactly that and the reply may think, else `None`. The fields are the ones [`thinking_on`]
+/// reads, in its order. `check_request` has passed, so nothing here panics.
+pub fn early_close_effort(request: &Value, cfg: &WireConfig) -> Option<&'static str> {
+    if !thinking_on(request, cfg) {
+        return None;
+    }
+    let named = [
+        request.get("chat_template_kwargs").and_then(|t| t.get("reasoning_effort")),
+        request.get("reasoning_effort"),
+        request.get("reasoning").and_then(|r| r.get("effort")),
+    ];
+    let named = named.into_iter().flatten().find(|v| !v.is_null() && v.as_str() != Some(""));
+    let named = match named {
+        Some(v) => v.as_str()?.trim().to_lowercase(),
+        None => cfg.default_reasoning_effort?.to_string(),
+    };
+    ["low", "high"].into_iter().find(|effort| *effort == named)
+}
+
 /// Whether the reply may open a thinking block, as the server decides it
 /// (service_prompt.py:133-153 `thinking_on`/`minimal_off`/`thinking_kwargs` +
 /// frontend.py:724-745): an off from any field wins; else the effort level
@@ -1372,6 +1392,20 @@ mod tests {
         assert!(!thinking_on(&json!({"enable_thinking": false}), &cfg));
         // No field: the server's default effort (medium) keeps thinking on.
         assert!(thinking_on(&json!({}), &cfg));
+    }
+
+    /// Only low and high, from whichever field names the effort, and only when the reply may think.
+    #[test]
+    fn early_close_efforts() {
+        let of = |v: Value| early_close_effort(&v, &ORACLE_SERVER);
+        assert_eq!(of(json!({"reasoning_effort": "low"})), Some("low"));
+        assert_eq!(of(json!({"reasoning": {"effort": " High "}})), Some("high"));
+        assert_eq!(of(json!({"reasoning_effort": "low", "chat_template_kwargs": {"reasoning_effort": "xhigh"}})), None);
+        for other in ["xhigh", "medium", "max", "none", "minimal"] {
+            assert_eq!(of(json!({"reasoning_effort": other})), None, "{other}");
+        }
+        assert_eq!(of(json!({"reasoning_effort": "low", "enable_thinking": false})), None);
+        assert_eq!(of(json!({})), None, "the server's default is medium");
     }
 
     // service_core.py:448-469: the budget fields and the server default.

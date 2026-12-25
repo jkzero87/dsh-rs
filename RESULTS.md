@@ -4406,6 +4406,8 @@ The rule that decides, fixed before any real use. After 10 real sessions that pr
 - Read again after it was forgotten, prunes counted, files not edited in between. Baseline: 21.2% over 70 sessions (15.1% over 56 when only summaries count). At 10.6% or less it stays. Above 15.9% it is removed. In between, 10 sessions more.
 - Thinking tokens per step after the first prune, against the steps before it and against the old sessions. The old sessions go from 690 to 782 on their own, +13%. If the new ones are more than 25% above both their own steps before and the 782, the model thinks again what it lost, and `--keep-thinking` becomes the default.
 
+From the commit "engine-server: close a thought that only repeats itself" on, once an engine-server with it runs, the second number is no longer comparable: the engine closes long thoughts itself, so the tokens per step fall for another reason. The first number stays valid.
+
 Not proven: that the model reads less, or that it works as well with its old long thoughts shortened. No model ran. A read counts as forgotten when any batch came in between, even if its text still stood, and by use there are more batches: the first number is harder on the new way than on the old.
 
 The estimate bug and its fix (2026-12-24 19:02): `Compactor::estimate` counted the last reply twice — its bytes in the growth since the request, its tokens in `completion_tokens`. In a real session a reply of 16,374 tokens made the estimate 130,711 when the context was about 113,500. The loop now calls `reply_entered` where each reply enters the conversation (or is skipped), and the estimate counts the reply once. The 10 real sessions of the rule above count from this commit on.
@@ -4464,7 +4466,7 @@ The choice is not the one the rule asked for (the most time saved with a LOSS of
 
 Ten random cuts read by hand (`--read NAME`): with `w100 n1 <0.35 x1` 4 of 10 were right; with `w200 n3 <0.75 x2` 7 of 10. The three wrong ones were still designing or tracing a test by hand. The right ones are decisions taken again and loops of "Making the call. Let me run it."
 
-Chosen on the older half of the sessions, scored on the newer half (`--split`):
+The same choice made on the older half of the sessions, scored on the newer half (`--split`; the older half alone chooses a neighbour):
 
 ```
 older half:
@@ -4479,4 +4481,21 @@ newer half:
   D w100 n3 <0.60 x1 d1    cuts  193  saved 11.2%  LOSS  6.2%  length 87.9%
 ```
 
-What this does not show: a third of the cuts are what length alone would give, so it still closes thoughts that add. On the older half alone the LOSS of the chosen policy is 11.4%, on the newer 6.9%. The time saved is an upper bound: the model may think again in the next step what it did not finish.
+What this does not show: a third of the cuts are what length alone would give, so it still closes thoughts that add. For `w200 n3 <0.75 x2` the LOSS is 11.4% on the older half, over the limit, and 6.9% on the newer. The control has only 26 texts in the newer half, so `length` is rough there. The time saved is an upper bound: the model may think again in the next step what it did not finish.
+
+### In engine-server
+
+`--think-stop on|off`, on by default (`crates/engine-server/src/repeat.rs` and `Driver::chat_stream_token`). A request at effort low or high runs in slices while it thinks: a BGEN of 1,536 tokens, then of 512. At each length BDONE the reply goes on after an empty MORE. When the thought repeats itself the MORE carries the wrap text and the last BGEN all the room left. Past the thinking there are no more slices. The 16K budget is still the last limit. xhigh, medium and requests with a seed are never sliced (every run draws from the seed's start again). Each early close is one line in the log: `engine-server: think-stop closed a thought: 3584 tokens written, it repeats itself (new in the last windows: 61%, 58%), effort low`.
+
+- BSTOP and then MORE is not possible: serve answers `ERR MORE: the last run ended with cancel`.
+- The grammar needed a change in serve (engine-core). A BGEN after a MORE started it afresh at the last think tag, so a reply cut inside a tool call went on without its grammar (the 16K budget could already do that). Now it starts on the prompt and the reply is fed to it. Serve says `more_grammar=1` in its INFO line, and without that word engine-server does not slice.
+- What a pass costs: the two empty MOREs in the old logs read their prompt in 1.4 and 0.2 ms, because nothing is read again. One window goes without drafts, and the grammar starts again: not measured. The 1,679 long thoughts would have taken about 8,400 extra passes; every 10 ms per pass is 0.09% of the model time. Closing at the end of a slice, not at the exact character, leaves 9.1% of the 9.8% saved.
+- `repeat.rs` and the tool cut at the same character in all the 1,886 long thoughts of the logs (541 cuts).
+
+One short check on the real engine, with the real cost of each pass: `tools/gpu_check.sh --max-minutes 10 think-stop -- python3 tools/think_check.py`. Not run yet; its dry run went through the fake engine.
+
+How it will be judged: `python3 tools/think_trial.py`. It finds the start by itself (the first server log that says `think-stop on`) and compares the first 10 real sessions after it with the 20 before: model time per step, tool calls that fail, edits that fail or are repeated. The tasks that had to be corrected are counted by hand; `--turns` prints the later messages. When either share of failures grows by more than a fifth, the default becomes off.
+
+The rule is weak on small counts: 20 sessions have about 390 edits and 13 bad ones, so a few more by chance pass the fifth. The command prints the counts beside the shares.
+
+Not proven: that it works on the real engine (no model ran, only the fakes), that the answers are as good after an early close, and that the time is saved and not spent again in the next step.

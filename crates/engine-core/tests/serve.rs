@@ -75,6 +75,11 @@ struct Fake {
     last_rows: (i32, i32),
     /// The prompt ids grammar_begin saw, in order.
     grammar_begins: Vec<Vec<i32>>,
+    /// When up, grammar_begin answers the guard on.
+    grammar_on: bool,
+    /// The picks every grammar_scan saw, in order, and the token the guard refuses.
+    grammar_scans: Vec<Vec<i32>>,
+    grammar_refuses: Option<i32>,
 }
 
 extern "C" fn fake_prepare(ctx: *mut c_void, _slot: i32) -> i32 {
@@ -369,7 +374,26 @@ extern "C" fn fake_grammar_begin(
     };
     fake.grammar_begins.push(seen.to_vec());
     // SAFETY: on is the caller's own output pointer.
-    unsafe { *on = 0 };
+    unsafe { *on = i32::from(fake.grammar_on) };
+    0
+}
+
+extern "C" fn fake_grammar_scan(
+    ctx: *mut c_void,
+    picks: *const i32,
+    rows: i32,
+    first: i32,
+    _count_window: i32,
+    miss: *mut i32,
+) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    // SAFETY: picks is the caller's own slice of rows ids for the call.
+    let seen = unsafe { std::slice::from_raw_parts(picks, rows as usize) }[first as usize..].to_vec();
+    let refused = seen.iter().position(|id| Some(*id) == fake.grammar_refuses);
+    fake.grammar_scans.push(seen);
+    // SAFETY: miss is the caller's own output pointer.
+    unsafe { *miss = refused.map_or(-1, |at| at as i32 + first) };
     0
 }
 
@@ -440,7 +464,7 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         state_restore: Some(fake_state_restore),
         grammar_begin: Some(fake_grammar_begin),
         grammar_end: Some(fake_grammar_end),
-        grammar_scan: None,
+        grammar_scan: Some(fake_grammar_scan),
         grammar_redraw: None,
         grammar_refine: None,
         round_begin: Some(fake_round_begin),
@@ -475,6 +499,9 @@ fn fake_with(emit: Vec<i32>) -> Fake {
         fail_image: AtomicBool::new(false),
         last_rows: (0, 0),
         grammar_begins: Vec::new(),
+        grammar_on: false,
+        grammar_scans: Vec::new(),
+        grammar_refuses: None,
     }
 }
 
@@ -635,7 +662,7 @@ fn spawn_serve(fake: &mut Fake) -> (mpsc::Sender<Vec<u8>>, Lines, std::thread::J
 fn check_start(lines: &mut Lines, context: &str) {
     check_line(
         &lines.next(),
-        &["INFO", &format!("context={context}"), "batch_slots=1", "engine=dsh-e5"],
+        &["INFO", &format!("context={context}"), "batch_slots=1", "engine=dsh-e5", "more_grammar=1"],
     );
     check_line(&lines.next(), &["READY", context, "stop"]);
 }
@@ -1293,6 +1320,52 @@ fn more_after_length_keeps_every_token() {
         .expect("the serve thread ends")
         .expect("serve ends well");
 }
+
+/// One request in two runs with a MORE of `text` between them, the grammar key only on the second: what
+/// grammar_begin and grammar_scan saw, with a guard that refuses the token `refuses`.
+fn grammar_after_more(text: &str, refuses: Option<i32>) -> (Vec<Vec<i32>>, Vec<Vec<i32>>) {
+    let mut fake = fake_with(vec![100, 101]);
+    fake.grammar_on = true;
+    fake.grammar_refuses = refuses;
+    let (cmd_tx, mut lines, serve_handle) = spawn_serve(&mut fake);
+    check_start(&mut lines, "4096");
+    cmd_tx.send(prompt_cmd("hello world")).expect("the command goes through");
+    lines.next();
+    cmd_tx.send(b"BGEN 0 2 #1\n".to_vec()).expect("the command goes through");
+    while !lines.next().starts_with("BDONE ") {}
+    cmd_tx.send(more_cmd(1, text)).expect("the command goes through");
+    lines.next();
+    cmd_tx.send(b"BGEN 0 1 grammar={} #1\n".to_vec()).expect("the command goes through");
+    while !lines.next().starts_with("BDONE ") {}
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    serve_handle.join().expect("the serve thread ends").expect("serve ends well");
+    (fake.grammar_begins, fake.grammar_scans)
+}
+
+/// After a MORE the grammar begins on the prompt alone and is then fed the reply so far, the added text included:
+/// it goes on in the state the reply had. The run's own window is scanned after that.
+#[test]
+fn the_grammar_goes_on_from_the_reply_after_a_more() {
+    let prompt = encode_body("hello world");
+    let think = encode_body("</think>");
+    let (begins, scans) = grammar_after_more("", None);
+    assert_eq!(begins, std::slice::from_ref(&prompt));
+    assert_eq!(scans, [vec![100, 101], vec![100]]);
+    let (begins, scans) = grammar_after_more("</think>", None);
+    assert_eq!(begins, std::slice::from_ref(&prompt));
+    assert_eq!(scans, [vec![100, 101, think[0]], vec![100]]);
+}
+
+/// A guard that refuses a token the reply already has starts afresh over the whole input, and the run goes on.
+#[test]
+fn a_refused_replay_starts_the_grammar_afresh() {
+    let prompt = encode_body("hello world");
+    let (begins, scans) = grammar_after_more("", Some(101));
+    assert_eq!(begins, [prompt.clone(), [prompt, vec![100, 101]].concat()]);
+    assert_eq!(scans, [vec![100, 101], vec![100]]);
+}
+
 /// The IMAGE command: the key is the FNV-1a 64 of the bytes as 16 hex digits and the rows the fake gives; the
 /// second time the same image the cache answers and the engine encoded once. A bad header answers IMAGE ERR and
 /// the loop goes on.

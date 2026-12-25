@@ -23,6 +23,8 @@
 //!   MORE carries the empty text and nothing is added to it;
 //! - a request whose own max_new is at or under the budget: the BGEN's max
 //!   is the request's own, the run ends with length and no MORE comes.
+//!
+//! And the replies that run in slices (`Driver::set_think_stop`), at the end.
 
 use engine_server::{CancelToken, Driver};
 use serde_json::json;
@@ -51,9 +53,13 @@ fn set_tokenizer_env() {
 
 /// Spawn the thinking engine with the scenario and the stdin log.
 fn spawn_engine(scenario: &str, stdin_log: &Path) -> Driver {
+    spawn_engine_with(scenario, stdin_log, &[])
+}
+
+fn spawn_engine_with(scenario: &str, stdin_log: &Path, extra: &[&str]) -> Driver {
     set_tokenizer_env();
     let _ = fs::remove_file(stdin_log);
-    let cmd: Vec<String> = vec![
+    let mut cmd: Vec<String> = vec![
         "python3".to_string(),
         workspace("tools/thinking_engine.py").display().to_string(),
         "--scenario".to_string(),
@@ -63,6 +69,7 @@ fn spawn_engine(scenario: &str, stdin_log: &Path) -> Driver {
         "--vocab".to_string(),
         workspace("scratch/e2/tok").display().to_string(),
     ];
+    cmd.extend(extra.iter().map(|word| word.to_string()));
     Driver::spawn(&cmd).unwrap_or_else(|e| panic!("cannot spawn the thinking engine: {e}"))
 }
 
@@ -510,4 +517,214 @@ fn a_request_at_or_under_the_budget_ends_with_length() {
         "no MORE: the BGEN's max was the request's own"
     );
     assert!(more_lens(&stdin_log).is_empty(), "no MORE came");
+}
+
+/// What the client gets of one reply, without the ids and the times.
+#[derive(Debug, PartialEq)]
+struct Reply {
+    reasoning: String,
+    content: String,
+    arguments: String,
+    finish: String,
+    usage: serde_json::Value,
+    windows: i64,
+    bgens: Vec<i64>,
+    mores: Vec<usize>,
+    stdin: Vec<u8>,
+}
+
+/// One reply of a long scenario. `think_stop` is the switch, `sliced` whether
+/// the engine announces more_grammar=1.
+fn long_reply(scenario: &str, name: &str, think_stop: bool, sliced: bool, extra: serde_json::Value) -> Reply {
+    let log = workspace(&format!("scratch/e5/thinking-stdin-{name}.log"));
+    let flags: &[&str] = if sliced { &["--more-grammar"] } else { &[] };
+    let mut driver = spawn_engine_with(scenario, &log, flags);
+    assert_eq!(driver.set_think_stop(think_stop), sliced);
+    let mut req = request(json!({
+        "max_tokens": 32768,
+        "reasoning_effort": "low",
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        }]
+    }));
+    for (k, v) in extra.as_object().expect("an object of extras") {
+        req[k] = v.clone();
+    }
+    let out = driver.chat(&req).expect("the reply completes");
+    let text = String::from_utf8(out).expect("the stream is UTF-8");
+    assert!(text.ends_with("data: [DONE]\n\n"), "the stream ends");
+    let mut reply = Reply {
+        reasoning: String::new(),
+        content: String::new(),
+        arguments: String::new(),
+        finish: String::new(),
+        usage: json!(null),
+        windows: 0,
+        bgens: Vec::new(),
+        mores: Vec::new(),
+        stdin: Vec::new(),
+    };
+    for data in text.split("\n\n").filter_map(|e| e.strip_prefix("data: ")).filter(|d| *d != "[DONE]") {
+        let chunk: serde_json::Value = serde_json::from_str(data).expect("a JSON chunk");
+        let choice = &chunk["choices"][0];
+        let delta = &choice["delta"];
+        reply.reasoning += delta["reasoning_content"].as_str().unwrap_or("");
+        reply.content += delta["content"].as_str().unwrap_or("");
+        reply.arguments += delta["tool_calls"][0]["function"]["arguments"].as_str().unwrap_or("");
+        reply.finish += choice["finish_reason"].as_str().unwrap_or("");
+        if !chunk["usage"].is_null() {
+            reply.usage = chunk["usage"].clone();
+            reply.windows = chunk["timings"]["decode_windows"].as_i64().expect("the windows");
+        }
+    }
+    assert_eq!(stdin_kinds(&log).last().map(String::as_str), Some("PFREE"));
+    reply.bgens = bgen_maxes(&log);
+    reply.mores = more_lens(&log);
+    reply.stdin = fs::read(&log).expect("the stdin log");
+    reply
+}
+
+/// A thought that repeats itself is closed with the wrap text at the end of a
+/// slice, keeps what it wrote, and the answer has all the room left. Effort
+/// high too; xhigh, medium, a seed and the switch off leave it to the budget.
+#[test]
+fn a_repeating_thought_is_closed_at_low_and_high_only() {
+    let budget_run = [16384, 32768 - 16384];
+    for (n, (extra, closed)) in [
+        (json!({}), true),
+        (json!({"reasoning_effort": "high"}), true),
+        (json!({"reasoning_effort": "xhigh"}), false),
+        (json!({"reasoning_effort": "medium"}), false),
+        (json!({"seed": 7}), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = long_reply("repeats", &format!("repeats-{n}"), true, true, extra.clone());
+        if !closed {
+            // The script is 16,000 characters, so it ends before the budget.
+            assert_eq!(r.bgens, budget_run[..1], "one run up to the budget: {extra}");
+            assert!(r.mores.is_empty(), "{extra}");
+            continue;
+        }
+        // One token is one character here: the first slices reach the 6,000
+        // characters, and the thought closes at the end of the one that has
+        // the second poor window past them.
+        let last = r.bgens.len() - 1;
+        assert_eq!(r.bgens[0], 1536, "{extra}");
+        assert!(r.bgens[1..last].iter().all(|max| *max == 512), "{:?}", r.bgens);
+        let made = 1536 + 512 * (last as i64 - 1);
+        assert!((6000..8000).contains(&made), "closed after {made} tokens: {extra}");
+        assert_eq!(r.bgens[last], 32768 - made, "the answer has the room left");
+        assert_eq!(r.mores[last - 1], WRAP_TEXT.len());
+        assert!(r.mores[..last - 1].iter().all(|len| *len == 0), "{:?}", r.mores);
+        assert_eq!(r.reasoning.len() as i64, made + (WRAP_TEXT.len() - "</think>".len()) as i64);
+        assert_eq!((r.content.as_str(), r.finish.as_str()), ("the answer is 42", "stop"));
+    }
+}
+
+/// A reply that does not repeat itself goes on through its slices exactly as
+/// without them, whatever they end in: a thought that keeps adding, the
+/// answer, a tool call. The usage adds up to the same, cached tokens included.
+#[test]
+fn slices_change_nothing_else() {
+    for (scenario, bgens) in [
+        // 12,000 characters of thought: the slices end with the thought.
+        ("adds", None),
+        ("long_answer", Some(vec![1536, 32768 - 1536])),
+        ("long_call", Some(vec![1536, 32768 - 1536])),
+    ] {
+        let whole = long_reply(scenario, &format!("{scenario}-off"), false, true, json!({}));
+        let sliced = long_reply(scenario, &format!("{scenario}-on"), true, true, json!({}));
+        assert_eq!(whole.bgens, [16384]);
+        match bgens {
+            Some(bgens) => assert_eq!(sliced.bgens, bgens, "{scenario}"),
+            None => assert_eq!(sliced.bgens.len(), 1 + (12018usize - 1536).div_ceil(512), "{:?}", sliced.bgens),
+        }
+        assert!(sliced.mores.iter().all(|len| *len == 0), "nothing is added: {:?}", sliced.mores);
+        let same = Reply { bgens: whole.bgens.clone(), mores: Vec::new(), stdin: whole.stdin.clone(), ..sliced };
+        assert_eq!(same, whole, "{scenario}");
+        assert_eq!(whole.usage["completion_tokens"], whole.windows, "the fake makes one token per window");
+        if scenario == "long_call" {
+            assert_eq!(whole.finish, "tool_calls");
+            assert!(whole.arguments.len() > 3000, "the call is whole: {}", whole.arguments.len());
+        }
+    }
+}
+
+/// The budget is still the last limit: slices never pass it, and it wraps up.
+#[test]
+fn the_budget_still_ends_a_sliced_thought() {
+    let r = long_reply("adds", "adds-budget", true, true, json!({"reasoning_budget": 2300}));
+    assert_eq!(r.bgens, [1536, 512, 2300 - 1536 - 512, 32768 - 2300]);
+    assert_eq!(r.mores, [0, 0, WRAP_TEXT.len()]);
+    assert_eq!(r.content, "the answer is 42");
+}
+
+/// With the switch off, or an engine that cannot carry the grammar on, the
+/// engine gets byte for byte what a driver that never heard of it sends.
+#[test]
+fn off_sends_the_same_bytes() {
+    for scenario in ["repeats", "adds"] {
+        let extra = json!({"reasoning_budget": 9000});
+        let today = long_reply(scenario, &format!("{scenario}-today"), false, false, extra.clone());
+        assert_eq!(today.mores, [WRAP_TEXT.len()]);
+        let off = long_reply(scenario, &format!("{scenario}-switch"), false, true, extra.clone());
+        let old = long_reply(scenario, &format!("{scenario}-old"), true, false, extra);
+        assert!(today.stdin == off.stdin && today.stdin == old.stdin, "{scenario}");
+    }
+}
+
+/// A cancel that lands as a slice ends: no MORE follows, the reply closes.
+#[test]
+fn a_cancel_at_the_end_of_a_slice_ends_the_reply() {
+    let log = workspace("scratch/e5/thinking-stdin-cancel-slice.log");
+    let mut driver = spawn_engine_with("adds", &log, &["--more-grammar"]);
+    driver.set_think_stop(true);
+    let token = Arc::new(CancelToken::new());
+    let (canceller, mine) = (driver.clone(), Arc::clone(&token));
+    let req = request(json!({"max_tokens": 32768, "reasoning_effort": "low"}));
+    // One character is one token and one piece: the slice's last one cancels.
+    let mut seen = 0;
+    let ran = driver.chat_stream_token(&req, token, &mut |piece: &[u8]| {
+        let now = String::from_utf8_lossy(piece).matches("reasoning_content").count();
+        seen += now;
+        if now > 0 && seen == 1536 {
+            canceller.cancel_run(&mine);
+        }
+        true
+    });
+    assert!(ran.expect("the reply ends"));
+    assert_eq!(seen, 1536);
+    assert_eq!(stdin_kinds(&log), ["PROMPT", "PMATCH", "BGEN", "BSTOP", "BSTOP", "PFREE"]);
+}
+
+/// A cancel between two slices, after the MORE went out: the next run gets its
+/// STOP as it starts and the reply closes; nothing hangs.
+#[test]
+fn a_cancel_between_two_slices_stops_the_next_run() {
+    let log = workspace("scratch/e5/thinking-stdin-cancel-more.log");
+    let mut driver = spawn_engine_with("cancel_in_more", &log, &["--more-grammar"]);
+    driver.set_think_stop(true);
+    let token = Arc::new(CancelToken::new());
+    let (canceller, mine, path) = (driver.clone(), Arc::clone(&token), log.clone());
+    // The engine answers the MORE only once it has the cancel's BSTOP.
+    let cancel = std::thread::spawn(move || {
+        for _ in 0..15_000 {
+            if parse_stdin(&fs::read(&path).unwrap_or_default()).iter().any(|k| k == "MORE") {
+                return canceller.cancel_run(&mine);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the engine never logged a MORE");
+    });
+    let req = request(json!({"max_tokens": 32768, "reasoning_effort": "low"}));
+    let ran = driver.chat_stream_token(&req, token, &mut |_: &[u8]| true);
+    assert!(ran.expect("the reply ends"));
+    assert!(cancel.join().expect("the cancel thread ends"), "the run was the active one");
+    assert_eq!(stdin_kinds(&log), ["PROMPT", "PMATCH", "BGEN", "MORE", "BSTOP", "BGEN", "STOP", "PFREE"]);
 }
