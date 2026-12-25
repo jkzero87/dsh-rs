@@ -501,9 +501,10 @@ struct ChatView {
     /// an idle app wakes on nothing but server messages (piece 10 step 3).
     tick_generation: u64,
     /// Title status task (Juan 2026-12-23): the last title-bar read — the
-    /// git text of the folder on screen and the graphics cards. `None`
-    /// until the first background read answers;
-    /// [`ChatView::start_title_status`] is the only writer.
+    /// git text of the folder on screen, the graphics cards and the state
+    /// of the model server (Juan 2026-12-24). `None` until the first
+    /// background read answers; [`ChatView::start_title_status`] is the
+    /// only writer.
     title_status: Option<title_status::TitleStatus>,
     /// ASK-resume bug fix (Juan 2026-12-23): the draft an [`answer_ask`]
     /// stored while its session's resume was in flight — `(session id,
@@ -848,11 +849,12 @@ impl ChatView {
     }
 
     /// Start the title status refresh (title status task): read the git
-    /// state of the folder on screen and the graphics cards every five
-    /// seconds, and once at once without the active check. Both commands
-    /// run on background threads via [`BackgroundExecutor::spawn`], never
-    /// on the main thread; the result is stored and `cx.notify()` fires
-    /// only when it changed. The loop exits when the view goes away.
+    /// state of the folder on screen, the graphics cards and the state of
+    /// the model server every five seconds, and once at once without the
+    /// active check. All three commands run on background threads via
+    /// [`BackgroundExecutor::spawn`], never on the main thread; the result
+    /// is stored and `cx.notify()` fires only when it changed. The loop
+    /// exits when the view goes away.
     fn start_title_status(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let mut last: Option<title_status::TitleStatus> = None;
@@ -886,7 +888,15 @@ impl ChatView {
                     .background_executor()
                     .spawn(async move { title_status::gpu_cards() })
                     .await;
-                let status = title_status::TitleStatus { git, gpus };
+                let model = cx
+                    .background_executor()
+                    .spawn(async move { title_status::model_state() })
+                    .await;
+                let status = title_status::TitleStatus {
+                    git,
+                    gpus,
+                    model,
+                };
                 if last.as_ref() == Some(&status) {
                     continue;
                 }

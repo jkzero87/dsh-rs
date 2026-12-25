@@ -1,9 +1,14 @@
 //! Title-bar status (Juan 2026-12-23): the git state of the active
-//! session's folder and the state of the graphics cards. Plain
-//! [`std::process::Command`] — no shell, no new crates. The refresh loop
-//! lives in `ChatView::start_title_status` (main.rs).
+//! session's folder, the state of the graphics cards and the state of the
+//! model server (Juan 2026-12-24). Plain [`std::process::Command`] for the
+//! first two and plain [`std::net::TcpStream`] for the model — no shell, no
+//! new crates. The refresh loop lives in `ChatView::start_title_status`
+//! (main.rs).
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// One graphics card: memory used and total in MiB and the GPU temperature
 /// in degrees Celsius, as `nvidia-smi` reports them.
@@ -14,13 +19,26 @@ pub struct GpuCard {
     pub temp_c: u32,
 }
 
+/// The model server's state (Juan 2026-12-24): the connection could not
+/// be made ([`ModelState::Off`]), the server answered with something that
+/// is not a model list ([`ModelState::NotAnswering`]), or it is up with a
+/// model and the engine that serves it ([`ModelState::Up`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ModelState {
+    Off,
+    NotAnswering,
+    Up { model: String, engine: String },
+}
+
 /// What the title bar reads for one refresh: the git text of the folder on
-/// screen (`None` when it is not a repo or the command fails) and the
-/// graphics cards (empty when `nvidia-smi` fails).
+/// screen (`None` when it is not a repo or the command fails), the
+/// graphics cards (empty when `nvidia-smi` fails) and the state of the
+/// model server.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct TitleStatus {
     pub git: Option<String>,
     pub gpus: Vec<GpuCard>,
+    pub model: ModelState,
 }
 
 const TIMEOUT: &str = "timeout";
@@ -116,4 +134,248 @@ pub fn gpu_cards() -> Vec<GpuCard> {
             })
         })
         .collect()
+}
+
+/// The model server's address (Juan 2026-12-24): engine-server and Basalt
+/// both listen there.
+const MODEL_ADDR: &str = "127.0.0.1:8094";
+/// The connection limit: a connect that takes longer answers [`ModelState::Off`].
+const CONNECT_LIMIT: Duration = Duration::from_millis(500);
+/// The read limit in total: the whole reply read has two seconds.
+const READ_LIMIT: Duration = Duration::from_secs(2);
+
+/// The api key both servers expect: the first line of
+/// `~/.config/llama/api_key`, empty when the file is missing or unreadable.
+/// The key only ever goes into the request's `Authorization` header —
+/// never into a log, an error text or a command line.
+fn api_key() -> String {
+    let path = match std::env::var_os("HOME") {
+        Some(home) => std::path::Path::new(&home).join(".config/llama/api_key"),
+        None => return String::new(),
+    };
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().next().unwrap_or("").trim().to_string())
+        .unwrap_or_default()
+}
+
+/// The state of the model server at [`MODEL_ADDR`], std only:
+///
+/// - the connect fails within [`CONNECT_LIMIT`]: [`ModelState::Off`],
+/// - else `GET /v1/models` goes out with the api key and the reply goes
+///   through [`parse_models`]. The read has [`READ_LIMIT`] in total; a
+///   timeout or a failed read answers with whatever arrived, and a failed
+///   write — the connection was live — answers [`ModelState::NotAnswering`].
+pub fn model_state() -> ModelState {
+    let addr: SocketAddr = match MODEL_ADDR.parse() {
+        Ok(addr) => addr,
+        Err(_) => return ModelState::Off,
+    };
+    let mut stream = match TcpStream::connect_timeout(&addr, CONNECT_LIMIT) {
+        Ok(stream) => stream,
+        Err(_) => return ModelState::Off,
+    };
+    let key = api_key();
+    let request = format!(
+        "GET /v1/models HTTP/1.1\r\n\
+         Host: {MODEL_ADDR}\r\n\
+         Authorization: Bearer {key}\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() || stream.flush().is_err() {
+        return ModelState::NotAnswering;
+    }
+    let deadline = Instant::now() + READ_LIMIT;
+    let mut reply = Vec::new();
+    let mut buffer = [0u8; 4096];
+    // The read stops at the total limit, at the server's close (Connection:
+    // close) or at a timeout or failed read — whatever arrived stays.
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if stream.set_read_timeout(Some(remaining)).is_err() {
+            break;
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => break, // the server closed the connection
+            Ok(count) => reply.extend_from_slice(&buffer[..count]),
+            Err(_) => break, // a timeout or a failed read: use what arrived
+        }
+    }
+    let reply = String::from_utf8_lossy(&reply);
+    parse_models(&reply)
+}
+
+/// The reply split into its header block and its body at the first empty
+/// line; `None` when the reply carries no header terminator.
+fn split_headers_body(reply: &str) -> Option<(&str, &str)> {
+    let index = reply.find("\r\n\r\n")?;
+    Some((&reply[..index], &reply[index + 4..]))
+}
+
+/// A chunked body as plain text: every chunk is `<hex size>\r\n<data>\r\n`
+/// and the body ends with a `0` chunk. A malformed chunk ends the decode
+/// there — what decoded before it stays.
+fn dechunk(body: &str) -> String {
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some(index) = rest.find("\r\n") {
+        let size_line = &rest[..index];
+        let data = &rest[index + 2..];
+        // A chunk extension (`;name=value`) never carries data; the size
+        // is what stands before it.
+        let size_text = size_line.trim().split(';').next().unwrap_or("");
+        let size = match usize::from_str_radix(size_text, 16) {
+            Ok(size) => size,
+            Err(_) => break,
+        };
+        if size == 0 {
+            break;
+        }
+        if data.len() < size {
+            // The body ended mid-chunk: keep what is there.
+            out.push_str(data);
+            break;
+        }
+        out.push_str(&data[..size]);
+        match data.get(size..).and_then(|after| after.strip_prefix("\r\n")) {
+            Some(next) => rest = next,
+            None => break,
+        }
+    }
+    out
+}
+
+/// The model state a `/v1/models` reply describes (Juan 2026-12-24):
+///
+/// - a status line that is not `200`, a body without a model or JSON that
+///   does not parse: [`ModelState::NotAnswering`],
+/// - else [`ModelState::Up`] with `model` from `data[0].id` and `engine`
+///   from `data[0].owned_by`: `"basalt"` is "Basalt", `"llamacpp"` is
+///   "llama.cpp", missing is "Rust engine" (our engine-server sends no
+///   owned_by), anything else is shown as it is.
+///
+/// The JSON comes from the first '{' to the last '}' of the body, so a
+/// chunked body also works: the body is decoded from its chunk framing
+/// first — framing between the braces would break the JSON.
+pub fn parse_models(reply: &str) -> ModelState {
+    let status_line = match reply.lines().next() {
+        Some(line) => line,
+        None => return ModelState::NotAnswering,
+    };
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok());
+    if code != Some(200) {
+        return ModelState::NotAnswering;
+    }
+    let (headers, body) = match split_headers_body(reply) {
+        Some(parts) => parts,
+        None => return ModelState::NotAnswering,
+    };
+    let chunked = headers.lines().any(|line| match line.split_once(':') {
+        Some((name, value)) => {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+        }
+        None => false,
+    });
+    let body = if chunked { dechunk(body) } else { body.to_string() };
+    let start = match body.find('{') {
+        Some(index) => index,
+        None => return ModelState::NotAnswering,
+    };
+    let end = match body.rfind('}') {
+        Some(index) if index > start => index,
+        _ => return ModelState::NotAnswering,
+    };
+    let value: serde_json::Value = match serde_json::from_str(&body[start..=end]) {
+        Ok(value) => value,
+        Err(_) => return ModelState::NotAnswering,
+    };
+    let first = value
+        .get("data")
+        .and_then(|data| data.as_array())
+        .and_then(|data| data.first());
+    let model = match first.and_then(|first| first.get("id")).and_then(|id| id.as_str()) {
+        Some(model) => model,
+        None => return ModelState::NotAnswering,
+    };
+    let engine =
+        match first.and_then(|first| first.get("owned_by")).and_then(|owned| owned.as_str()) {
+            Some("basalt") => "Basalt".to_string(),
+            Some("llamacpp") => "llama.cpp".to_string(),
+            None => "Rust engine".to_string(),
+            Some(other) => other.to_string(),
+        };
+    ModelState::Up {
+        model: model.to_string(),
+        engine,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModelState, parse_models};
+
+    /// The model-state parse (Juan 2026-12-24) with four replies: our
+    /// engine-server (no owned_by), Basalt, a 401 and a chunked body —
+    /// the JSON split over two chunks, as hyper frames a body it does not
+    /// size upfront.
+    #[test]
+    fn parse_models_reads_the_four_replies() {
+        // Our engine-server: 200, the model list without owned_by.
+        let ours = "HTTP/1.1 200 OK\r\n\
+                    content-type: application/json\r\n\
+                    \r\n\
+                    {\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b-a3b-nvfp4\",\"object\":\"model\"}]}";
+        assert_eq!(
+            parse_models(ours),
+            ModelState::Up {
+                model: "qwen4-35b-a3b-nvfp4".into(),
+                engine: "Rust engine".into(),
+            }
+        );
+        // Basalt: 200 with owned_by "basalt".
+        let basalt = "HTTP/1.1 200 OK\r\n\
+                      content-type: application/json\r\n\
+                      \r\n\
+                      {\"object\":\"list\",\"data\":[{\"id\":\"llama-3-8b\",\"object\":\"model\",\"created\":1766500000,\"owned_by\":\"basalt\"}]}";
+        assert_eq!(
+            parse_models(basalt),
+            ModelState::Up {
+                model: "llama-3-8b".into(),
+                engine: "Basalt".into(),
+            }
+        );
+        // A 401: the key is wrong or missing.
+        let unauthorized = "HTTP/1.1 401 Unauthorized\r\n\
+                            content-type: application/json\r\n\
+                            \r\n\
+                            {\"error\":{\"message\":\"invalid bearer token\"}}";
+        assert_eq!(parse_models(unauthorized), ModelState::NotAnswering);
+        // A chunked body: the JSON split over two chunks, owned_by
+        // "llamacpp".
+        let json = "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b\",\"owned_by\":\"llamacpp\"}]}";
+        let (first, second) = json.split_at(json.len() / 2);
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\n\
+             transfer-encoding: chunked\r\n\
+             \r\n\
+             {:x}\r\n\
+             {first}\r\n\
+             {:x}\r\n\
+             {second}\r\n\
+             0\r\n\
+             \r\n",
+            first.len(),
+            second.len()
+        );
+        assert_eq!(
+            parse_models(&chunked),
+            ModelState::Up {
+                model: "qwen4-35b".into(),
+                engine: "llama.cpp".into(),
+            }
+        );
+    }
 }

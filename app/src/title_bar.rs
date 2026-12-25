@@ -471,6 +471,12 @@ impl ChatView {
                     )
             })
             .collect();
+        // The model server's state (Juan 2026-12-24): `None` until the
+        // first title status answers — then the model-status cell draws.
+        let model_state: Option<title_status::ModelState> = self
+            .title_status
+            .as_ref()
+            .map(|status| status.model.clone());
         // Window task: the time and the steps leave the bottom dock for the
         // title bar. Big centred flames (Juan 2026-12-24): the time column
         // on the right, its width from the text it holds; the steps group
@@ -497,10 +503,38 @@ impl ChatView {
         });
         // The task cell's own width: the window width, the sidebar, the
         // project cell, 200 px per GPU card and 110 px for the window
-        // buttons.
-        let cell_w = window_w - sidebar_part - project_w
+        // buttons. The model-status cell takes its width out of this room
+        // (Juan 2026-12-24, same day corrected): 170 px when the task cell
+        // still has the width it needs in what is left (room - 170), and
+        // 34 px — the dot only — when it does not. Before the first check
+        // answers (no title status yet) the cell does not draw and takes
+        // nothing.
+        let room = window_w - sidebar_part - project_w
             - 200. * gpu_cards.len() as f32
             - 110.;
+        // The width the task cell needs: the two time reserves — each the
+        // 14 px padding, the time column and 12 px more; an end sign adds
+        // the sign's width; a step counter needs the flat 360 px; with no
+        // task it needs nothing.
+        let needed = match title_task.as_ref() {
+            None => 0.,
+            Some(task) => {
+                let reserves = 2. * (14. + time_w + 12.);
+                if let Some((_, sign_w)) = task.end_sign {
+                    sign_w + reserves
+                } else if task.counter.is_some() {
+                    360.
+                } else {
+                    reserves
+                }
+            }
+        };
+        let (model_w, cell_w) = if model_state.is_some() {
+            let w = model_cell_width(room, needed);
+            (w, room - w)
+        } else {
+            (0., room)
+        };
         // The free width the steps group has: the cell less the two time
         // reserves — each the 14 px padding, the time column and 12 px
         // more.
@@ -845,6 +879,109 @@ impl ChatView {
             }
             cell_el
             });
+        // The model-status cell (Juan 2026-12-24): one cell before the GPU
+        // cells, in their style — the bar's height, the same background and
+        // left border — with a round dot, the model's short name (up to its
+        // second '-') in bold nn_ink, and the engine under it in nn_dim_ink.
+        // The dot is nn_cyan when the model on screen is MODEL, nn_amber
+        // when it is another model or the server does not answer, and
+        // nn_gpu_hot when it is off; a soft glow of the same colour sits
+        // under it. When the room is under 360 px the cell keeps 34 px and
+        // shows the dot only. The tooltip carries the full name, the engine
+        // and the address; off, the line that says how to start the model.
+        let model_cell: Option<gpui::Stateful<Div>> = model_state.map(|state| {
+            let (dot_color, line1, line2, tooltip_lines) = match &state {
+                title_status::ModelState::Up { model, engine } => {
+                    let dot = if model == MODEL {
+                        theme::nn_cyan()
+                    } else {
+                        theme::nn_amber()
+                    };
+                    (
+                        dot,
+                        short_model_name(model),
+                        engine.clone(),
+                        vec![
+                            model.clone(),
+                            engine.clone(),
+                            "127.0.0.1:8094".to_string(),
+                        ],
+                    )
+                }
+                title_status::ModelState::NotAnswering => (
+                    theme::nn_amber(),
+                    "Not answering".to_string(),
+                    String::new(),
+                    vec!["Not answering".to_string(), "127.0.0.1:8094".to_string()],
+                ),
+                title_status::ModelState::Off => (
+                    theme::nn_gpu_hot(),
+                    "Model off".to_string(),
+                    String::new(),
+                    vec![
+                        "No model is running. Start it with manifiestate_rust.".to_string(),
+                    ],
+                ),
+            };
+            let dot = div()
+                .w(px(9.))
+                .h(px(9.))
+                .rounded_full()
+                .bg(dot_color)
+                .shadow(vec![BoxShadow::new(px(0.), px(0.), dot_color.alpha(0.4)).blur_radius(px(6.))]);
+            let compact = model_w < 100.;
+            let mut cell = div()
+                .id("model-status")
+                .flex_shrink_0()
+                .w(px(model_w))
+                .h(theme::TITLE_H)
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(5.))
+                .px(px(12.))
+                .bg(theme::nn_title_right())
+                .border_l_1()
+                .border_color(Hsla::from(rgb(0xFF2E88)))
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("model-status".into(), bounds);
+                    }
+                })
+                .tooltip(move |_: &mut Window, cx: &mut App| {
+                    let lines = tooltip_lines.clone();
+                    cx.new(|_| ModelTooltip { lines }).into()
+                });
+            cell = if compact {
+                cell.child(dot)
+            } else {
+                cell.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .whitespace_nowrap()
+                        .child(dot)
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::nn_ink())
+                                .child(line1),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(theme::nn_dim_ink())
+                        .whitespace_nowrap()
+                        .child(line2),
+                )
+            };
+            cell
+        });
         // Rustia redesign 1 point 2: the neon line along the bar's bottom
         // edge, over the full window width — the left half #22E4F2 to
         // #8A2BE2, the right half #8A2BE2 to #FF2E88. Neon over darkness
@@ -878,6 +1015,7 @@ impl ChatView {
                         this.child(working_badge)
                     })
                     .when(needs_you_count > 0, |this| this.child(needs_you_badge))
+                    .when_some(model_cell, |this, cell| this.child(cell))
                     .children(gpu_cells),
             )
             .child(
@@ -916,4 +1054,81 @@ fn neon_half(from: u32, to: u32, glow: u32, glow_alpha: u8) -> Div {
             Hsla::from(rgb(glow)).alpha(f32::from(glow_alpha) / 255.),
         )
         .blur_radius(px(8.))])
+}
+
+/// The model's short name (Juan 2026-12-24): the name up to its second
+/// '-': "qwen4-35b-a3b-nvfp4" is "qwen4-35b". A name with fewer than two
+/// '-' keeps all of it.
+fn short_model_name(name: &str) -> String {
+    let mut dashes = 0;
+    for (index, ch) in name.char_indices() {
+        if ch == '-' {
+            dashes += 1;
+            if dashes == 2 {
+                return name[..index].to_string();
+            }
+        }
+    }
+    name.to_string()
+}
+
+/// The model-status cell's tooltip (Juan 2026-12-24): one line per entry —
+/// the full model name, the engine and the address; off, the line that says
+/// how to start the model. The card's skin is the dock cells' tooltip's
+/// (strip.rs).
+struct ModelTooltip {
+    lines: Vec<String>,
+}
+
+impl Render for ModelTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(420.))
+            .px_3()
+            .py_2()
+            .bg(theme::nn_card_solid())
+            .border_1()
+            .border_color(theme::nn_line())
+            .rounded(px(6.))
+            .text_sm()
+            .font_family(theme::DOSSIS_FAMILY)
+            .children(
+                self.lines
+                    .iter()
+                    .map(|line| div().text_color(theme::nn_dim_ink()).child(line.clone())),
+            )
+    }
+}
+
+/// The model-status cell's width (Juan 2026-12-24): 170 px when the task
+/// cell, with what is left (`room - 170`), still has the width it needs,
+/// and 34 px — the dot only — when it does not.
+fn model_cell_width(room: f32, needed: f32) -> f32 {
+    if room - 170. >= needed {
+        170.
+    } else {
+        34.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_cell_width;
+
+    /// The model cell's width (Juan 2026-12-24): one case of each kind of
+    /// width the task cell needs — no task or a task with neither counter
+    /// nor end sign (the two time reserves only), an end sign (the sign's
+    /// width over the reserves), and a step counter (the flat 360 px, at
+    /// the exact boundary).
+    #[test]
+    fn model_cell_width_takes_170_or_34() {
+        // The reserves alone: with room to spare the cell takes 170 px.
+        assert_eq!(model_cell_width(600., 52.), 170.);
+        // An end sign: the room does not hold the sign over the reserves,
+        // so the cell takes 34 px — the dot only.
+        assert_eq!(model_cell_width(430., 284.), 34.);
+        // A step counter: the room left after the 170 px is exactly the
+        // 360 px the counter needs, so the cell takes 170 px.
+        assert_eq!(model_cell_width(530., 360.), 170.);
+    }
 }

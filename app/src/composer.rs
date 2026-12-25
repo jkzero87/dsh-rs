@@ -512,6 +512,23 @@ impl ChatView {
         // strip now, and the strip's SPEED cell carries the rates. Window
         // task: in both cards it is plain text — `#A99BE8`, `#12303A`
         // on hover, radius 6.
+        // The model server's state (Juan 2026-12-24): the name takes
+        // nn_gpu_hot when the model is off, nn_amber when it is not
+        // answering or it is another model; otherwise it keeps today's
+        // colour. Before the first check answers it keeps today's colour.
+        let model_text_color =
+            match self.title_status.as_ref().map(|status| &status.model) {
+                Some(title_status::ModelState::Off) => theme::nn_gpu_hot(),
+                Some(title_status::ModelState::NotAnswering) => theme::nn_amber(),
+                Some(title_status::ModelState::Up { model, .. }) => {
+                    if model == MODEL {
+                        theme::dock_control_model_text()
+                    } else {
+                        theme::nn_amber()
+                    }
+                }
+                None => theme::dock_control_model_text(),
+            };
         let model_name = div()
             .flex_shrink_0()
             .whitespace_nowrap()
@@ -526,7 +543,7 @@ impl ChatView {
             // same as the folder chip, High and Send/Stop, so the row's
             // chips all match.
             .px(theme::DOCK_CHIP_PAD_X)
-            .text_color(theme::dock_control_model_text())
+            .text_color(model_text_color)
             .hover(|style| style.bg(theme::dock_control_hover_bg()))
             .child(MODEL);
         // Window dock card task: the text box loses its own background,
