@@ -4587,3 +4587,27 @@ The hours are simulated, and the replay used code already written; they are not 
 | these rules, both engines 20% slower | 16.6 |
 
 Without reviews: one agent 13.7 h, two agents 11.6 h.
+
+## The pair loop on the real history (2026-12-25)
+
+`src/pair.rs` ties the Board and the hands: one thread for A, one for B and one that joins, under one Mutex and one Condvar, no sleeping and no polling. The first hands had four faults, each fixed with a test that failed before the fix:
+
+- `join` and `show` counted commits from the end of the other copy's branch main, so an agent that committed while a join ran shifted the count and unfinished work reached main. Both now take the tip the caller counted and fetch that hash from the copy. It shows as a join bringing the wrong commits: with the writer having t1 counted and then committing t2 without telling, the old join brought t2, not t1.
+- A commit whose change is already in main made the cherry-pick stop as empty and every later join fail. The cherry-pick now runs `--allow-empty --keep-redundant-commits` and aborts on every failure path. It shows as the second agent's join returning an error when both agents made the same change.
+- Git ran the hooks found in a copy, and an agent can write there, so a hook ran outside its sandbox. Every git call now passes `-c core.hooksPath=/dev/null -c core.fsmonitor=false`. It shows as a post-checkout hook planted in a copy running on hide.
+- A session that died left its copy mid-rebase or mid-cherry-pick. `reset(agent, commit)` now aborts that, forces main, hard-resets and cleans; `work` returns an error when the copy is not on branch main. It shows as a half-commit and a new file surviving a reset that should have removed them.
+
+`examples/pair_history.rs` replays the same 121 commits with real git: the worker's write applies the real change of each commit, review is clean, no checks. Three runs, the threads taking a different order each time; run one printed:
+
+```
+tasks 121
+joins 37
+reviews 108
+A wrote 118 tasks, B wrote 3 tasks
+seconds 15.4
+final code identical: yes
+```
+
+The three runs printed joins 37, 15 and 35, A writing 118, 112 and 118 tasks, in 15.4, 15.2 and 15.0 seconds; every run ended `final code identical: yes`.
+
+Known limit: the board serialises only the files a task declares. Two tasks that touch the same file without declaring it are not seen to collide; when their lines rebase onto main the rebase conflicts and the run stops for a person (`on_top` false), it does not guess.

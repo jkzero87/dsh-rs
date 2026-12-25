@@ -15,12 +15,14 @@
 //!
 //! Run it with `cargo run --release -p dsh-pair --example history`; add
 //! `--all` to print every event, or a git range as the first argument.
+//!
+//! The tasks and the excluded files are shared with `pair_history` through
+//! [`history_tasks`].
 
-use std::process::Command;
+mod history_tasks;
 
 use dsh_pair::replay::{self, Choices, ReplayTask};
-
-const DEFAULT_RANGE: &str = "6caccf1^..ef0e9d4";
+use std::path::Path;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,7 +31,7 @@ fn main() {
         .iter()
         .find(|a| !a.starts_with("--"))
         .cloned()
-        .unwrap_or_else(|| DEFAULT_RANGE.to_string());
+        .unwrap_or_else(|| history_tasks::DEFAULT_RANGE.to_string());
 
     let tasks = build_tasks(&range);
     let run = replay::run(&tasks, &Choices::quiet(tasks.len()));
@@ -59,36 +61,10 @@ fn main() {
     println!("one agent doing everything: {:.1} h", one_agent);
 }
 
-/// One commit of the range, with the files it keeps after the filter.
-struct Commit {
-    subject: String,
-    files: Vec<String>,
-    lines: u64,
-}
-
+/// The tasks of the range: the same files and lines as [`history_tasks`],
+/// with the minutes of the replay rules.
 fn build_tasks(range: &str) -> Vec<ReplayTask> {
-    let log = Command::new("git")
-        .args(["log", "--reverse", "--no-merges", "--format=%H\x1f%s"])
-        .arg(range)
-        .output()
-        .expect("git log runs");
-    let log = String::from_utf8_lossy(&log.stdout);
-
-    let mut commits = Vec::new();
-    for line in log.lines() {
-        let (hash, subject) = line.split_once('\x1f').expect("git log has subject");
-        let files = numstat(hash);
-        if !files.is_empty() {
-            let lines: u64 = files.iter().map(|f| f.1).sum();
-            commits.push(Commit {
-                subject: subject.to_string(),
-                files: files.into_iter().map(|f| f.0).collect(),
-                lines,
-            });
-        }
-    }
-
-    commits
+    history_tasks::commits(range, Path::new("."))
         .into_iter()
         .map(|c| {
             let write = write_min(c.lines);
@@ -107,46 +83,6 @@ fn build_tasks(range: &str) -> Vec<ReplayTask> {
             }
         })
         .collect()
-}
-
-/// The files a commit touches, with the lines added plus deleted; binary
-/// files count 0. Results, plans, guides, readmes, lockfiles, logs and the
-/// docs and scratch folders are left out.
-fn numstat(hash: &str) -> Vec<(String, u64)> {
-    let out = Command::new("git")
-        .args(["show", "--numstat", "--no-renames", "--format="])
-        .arg(hash)
-        .output()
-        .expect("git show runs");
-    let out = String::from_utf8_lossy(&out.stdout);
-
-    let mut files = Vec::new();
-    for line in out.lines() {
-        let mut parts = line.split('\t');
-        let (Some(add), Some(del), Some(path)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if excluded(path) {
-            continue;
-        }
-        let lines = if add == "-" || del == "-" {
-            0
-        } else {
-            add.parse().unwrap_or(0) + del.parse().unwrap_or(0)
-        };
-        files.push((path.to_string(), lines));
-    }
-    files
-}
-
-fn excluded(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    path.starts_with("docs/")
-        || path.starts_with("scratch/")
-        || matches!(name, "RESULTS.md" | "PLAN.md" | "AGENTS.md" | "README.md" | "Cargo.lock")
-        || name.ends_with(".log")
 }
 
 fn write_min(lines: u64) -> f64 {
