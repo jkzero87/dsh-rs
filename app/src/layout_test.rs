@@ -2416,6 +2416,7 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
                             background: false,
                             job: None,
                             file: None,
+                            edit: None,
                         })
                     } else {
                         None

@@ -489,6 +489,11 @@ struct ChatView {
     /// [`ChatView::open_file`] is the only writer. The panel is not drawn
     /// while the settings panel is open, and a session change closes it.
     file_panel: Option<file_panel::FilePanel>,
+    /// File panel part 2: the number of the last panel opening — every
+    /// `open_file` bumps it. The follow loop of an opening ends when the
+    /// panel is closed or its number is another, so one loop lives per
+    /// open file.
+    file_panel_token: usize,
     scroller: Entity<MessageScrollerState>,
     textarea: Entity<TextareaState>,
     /// The `@`/`/` popup floating above the composer's text box (mentions and
@@ -685,6 +690,8 @@ impl ChatView {
             context_detail_open: false,
             // File panel part 1: the panel starts closed.
             file_panel: None,
+            // File panel part 2: no opening has taken a number yet.
+            file_panel_token: 0,
             scroller,
             textarea: textarea.clone(),
             popup: popup::PopupState::new(),

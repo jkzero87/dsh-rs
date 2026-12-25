@@ -12,11 +12,19 @@
 //! a fixed width in the muted ink, the text in nn_ink on one line cut at the
 //! right. A message draws centred in the muted ink.
 //!
-//! Not in this part: marking changes, refreshing a file that changes,
-//! dragging the panel's width, comments, syntax colours, horizontal scroll.
+//! File panel part 2 (Juan 2026-12-24): the panel marks the lines the
+//! file's `edit` calls changed — a 3 px bar and a light fill on the
+//! changed rows, "N changes" with ‹ › arrows in the header — and follows
+//! the file: a loop checks its modified time, size and edit count once a
+//! second and reads it again when any of them changed.
+//!
+//! Not in this part: dragging the panel's width, comments, syntax
+//! colours, horizontal scroll, marks for `write` calls or for files
+//! changed by bash.
 
 use std::ops::Range;
 
+use super::state::FileEdit;
 use super::*;
 
 /// The panel reads up to this many bytes; a bigger file gets the "larger
@@ -34,6 +42,10 @@ const GUTTER_WIDTH: f32 = 52.;
 /// panel takes the whole room and the chat column is not drawn.
 const ROOM_FRACTION: f32 = 0.45;
 const MIN_PANEL_WIDTH: f32 = 360.;
+/// File panel part 2: how often the follow loop checks the open file —
+/// its modified time and size and the number of the session's edits of
+/// it.
+const FOLLOW_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What the panel shows: the read in flight, its lines, or one message.
 pub(crate) enum FileContent {
@@ -52,6 +64,24 @@ pub(crate) struct FilePanel {
     /// True from `open_file` until the render gives the root focus once, on
     /// the first frame after the panel opens.
     pub needs_focus: bool,
+    /// File panel part 2: the number of this opening — every `open_file`
+    /// takes a new one. The follow loop ends when the panel is closed or
+    /// its number is another, so one loop lives per open file.
+    pub token: usize,
+    /// File panel part 2: the lines the file's edits changed, line
+    /// indexes from 0, sorted and merged. Empty while the file shows no
+    /// lines or none of its edits has a mark.
+    pub ranges: Vec<Range<usize>>,
+    /// File panel part 2: the file's modified time and size at the last
+    /// read, `None` while the file is not there. The follow loop
+    /// compares them with the file's now to decide when to read again.
+    pub meta: Option<(SystemTime, u64)>,
+    /// File panel part 2: the number of the session's edits of the file
+    /// at the last read. The follow loop compares it with `edits_of`.
+    pub edit_count: usize,
+    /// File panel part 2: the range the header's arrows stand on, for
+    /// the previous and the next. `None` until the first arrow click.
+    pub current_range: Option<usize>,
 }
 
 /// The panel's width at a room of `room` px — the window width minus the
@@ -68,10 +98,29 @@ pub(crate) fn panel_width(room: f32) -> f32 {
     }
 }
 
-/// Read `path` for the panel: the lines with each tab as 4 spaces, or the
-/// one message the panel shows. The size is checked before reading; a NUL
-/// byte or invalid UTF-8 is not a text file.
-fn read_file_lines(path: &str) -> Result<Vec<String>, String> {
+/// File panel part 2: what one background read answers — the lines with
+/// each tab as 4 spaces, the changed ranges on the raw text (before the
+/// tabs become spaces) and the file's modified time and size, `None` for
+/// either when the file is not there.
+struct Measured {
+    lines: Vec<String>,
+    ranges: Vec<Range<usize>>,
+    meta: Option<(SystemTime, u64)>,
+}
+
+/// The file's modified time and size, `None` when it is not there or the
+/// metadata cannot be read — the follow loop compares it across checks.
+fn file_meta(path: &str) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// Read `path` for the panel, with the session's edits of it: the lines
+/// with each tab as 4 spaces, the changed ranges on the raw text before
+/// the tabs become spaces, and the file's modified time and size. The
+/// size is checked before reading; a NUL byte or invalid UTF-8 is not a
+/// text file.
+fn read_and_measure(path: &str, edits: &[FileEdit]) -> Result<Measured, String> {
     let meta = std::fs::metadata(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             "This file is not there any more.".to_string()
@@ -88,57 +137,278 @@ fn read_file_lines(path: &str) -> Result<Vec<String>, String> {
     }
     let text =
         String::from_utf8(bytes).map_err(|_| "This is not a text file.".to_string())?;
-    Ok(text
-        .lines()
-        .map(|line| line.replace('\t', "    "))
-        .collect())
+    Ok(Measured {
+        lines: text
+            .lines()
+            .map(|line| line.replace('\t', "    "))
+            .collect(),
+        ranges: changed_lines(&text, edits),
+        meta: Some((meta.modified().unwrap_or(UNIX_EPOCH), meta.len())),
+    })
+}
+
+/// File panel part 2: the lines the edits changed — line indexes from 0,
+/// sorted, with ranges that touch or overlap joined into one.
+///
+/// For each edit, the beginning and the end `new` shares with `old` are
+/// cut from `new`, by chars and never past the shorter of the two; an
+/// edit with nothing left — it only removed text — leaves no mark. The
+/// whole `new` is then found in the text: with `all`, every place;
+/// without it, the place only when `new` appears exactly once (a later
+/// edit may have replaced it, and then no mark is right). The mark
+/// covers the lines that hold the part left after the cut.
+pub(crate) fn changed_lines(text: &str, edits: &[FileEdit]) -> Vec<Range<usize>> {
+    let text_chars: Vec<char> = text.chars().collect();
+    let mut marks: Vec<Range<usize>> = Vec::new();
+    for edit in edits {
+        let old: Vec<char> = edit.old.chars().collect();
+        let new: Vec<char> = edit.new.chars().collect();
+        if new.is_empty() {
+            continue;
+        }
+        // The cut: what `new` shares with `old` at its beginning and end.
+        let limit = old.len().min(new.len());
+        let mut prefix = 0;
+        while prefix < limit && old[prefix] == new[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < limit - prefix && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let core = &new[prefix..new.len() - suffix];
+        if core.is_empty() {
+            // The edit only removed text: there is nothing to mark.
+            continue;
+        }
+        // The places the whole `new` holds in the text.
+        let mut places = Vec::new();
+        if text_chars.len() >= new.len() {
+            for start in 0..=(text_chars.len() - new.len()) {
+                if text_chars[start..start + new.len()] == new[..] {
+                    places.push(start);
+                }
+            }
+        }
+        // With `all`, every place; without it, the place only when
+        // `new` appears exactly once — zero places or more than one
+        // leave no mark, a later edit may have replaced it.
+        let places: &[usize] = if edit.all || places.len() == 1 {
+            &places
+        } else {
+            continue;
+        };
+        for &start in places {
+            let from = start + prefix;
+            let to = from + core.len();
+            let first = line_of(&text_chars, from);
+            let last = line_of(&text_chars, to - 1);
+            marks.push(first..last + 1);
+        }
+    }
+    // Sorted, with the touching or overlapping ranges joined into one.
+    marks.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in marks {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// The line a char position at `pos` holds: the count of the `\n` before
+/// it.
+fn line_of(chars: &[char], pos: usize) -> usize {
+    chars[..pos].iter().filter(|c| **c == '\n').count()
+}
+
+/// File panel part 2: the line an `edit` row opens its file at — the
+/// first line of the edit's own range, with 3 lines above it (from 1);
+/// `None` when the edit has no range in the file's text or the file
+/// cannot be read. The row then opens at its line, as now.
+pub(crate) fn edit_open_line(path: &str, edit: &FileEdit) -> Option<usize> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let ranges = changed_lines(&text, std::slice::from_ref(edit));
+    let start = ranges.first()?.start;
+    Some(start.saturating_sub(3) + 1)
 }
 
 impl ChatView {
     /// File panel part 1: open `path` at `line` (from 1) beside the chat.
     /// The panel goes to Loading and the read runs on the background
     /// executor; when the answer arrives it is dropped if the panel is
-    /// closed or shows another path, and otherwise the lines land with the
-    /// first line scrolled to the top. A click on the file already open
-    /// reads it again.
+    /// closed or shows another opening, and otherwise the lines land with
+    /// the first line scrolled to the top. A click on the file already
+    /// open reads it again.
+    ///
+    /// File panel part 2: the read also computes the changed ranges from
+    /// the session's edits of the file, and a follow loop checks once a
+    /// second — on the background executor — the file's modified time and
+    /// size and the number of the edits; when any of them changed the
+    /// file is read again, without passing through Loading and without
+    /// moving the scroll. One loop per opening: every `open_file` gives
+    /// the panel a new token, and the loop ends when the panel is closed
+    /// or its token is another.
     pub(crate) fn open_file(&mut self, path: String, line: usize, cx: &mut Context<Self>) {
+        self.file_panel_token += 1;
+        let token = self.file_panel_token;
+        let edits = self
+            .active_chat()
+            .map(|chat| chat.state.edits_of(&path))
+            .unwrap_or_default();
+        let edit_count = edits.len();
         self.file_panel = Some(FilePanel {
             path: path.clone(),
             line,
             content: FileContent::Loading,
             scroll: UniformListScrollHandle::new(),
             needs_focus: true,
+            token,
+            ranges: Vec::new(),
+            meta: None,
+            edit_count,
+            current_range: None,
         });
         cx.notify();
         let path_for_read = path.clone();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
-                .spawn(async move { read_file_lines(&path_for_read) })
+                .spawn(async move { read_and_measure(&path_for_read, &edits) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                // Drop the answer when the panel is closed or shows another
-                // path; the panel may have moved on while the read ran.
+                // Drop the answer when the panel is closed or shows
+                // another opening; the panel may have moved on while the
+                // read ran.
                 let Some(panel) = view.file_panel.as_mut() else {
                     return;
                 };
-                if panel.path != path {
+                if panel.path != path || panel.token != token {
                     return;
                 }
-                panel.content = match result {
-                    Ok(lines) => FileContent::Lines(lines),
-                    Err(message) => FileContent::Message(message),
-                };
-                if matches!(panel.content, FileContent::Lines(_)) {
-                    // The opened line goes to the top of the list.
-                    panel
-                        .scroll
-                        .scroll_to_item_strict(panel.line.saturating_sub(1), ScrollStrategy::Top);
+                match result {
+                    Ok(measured) => {
+                        panel.content = FileContent::Lines(measured.lines);
+                        panel.ranges = measured.ranges;
+                        panel.meta = measured.meta;
+                        // The opened line goes to the top of the list.
+                        panel
+                            .scroll
+                            .scroll_to_item_strict(
+                                panel.line.saturating_sub(1),
+                                ScrollStrategy::Top,
+                            );
+                    }
+                    Err(message) => {
+                        panel.content = FileContent::Message(message);
+                        panel.ranges = Vec::new();
+                        panel.meta = None;
+                    }
                 }
                 cx.notify();
             });
+            // File panel part 2: the follow loop. Once a second, the
+            // file's modified time and size and the number of the
+            // session's edits of it; when any of them changed, read the
+            // file again and replace the lines and ranges without going
+            // through Loading and without moving the scroll. The file
+            // gone shows its message, and the loop keeps checking in
+            // case it comes back. The loop ends when the panel is
+            // closed or its token is another.
+            loop {
+                cx.background_executor().timer(FOLLOW_INTERVAL).await;
+                let watched = match this.update(cx, |view, _| {
+                    view.file_panel
+                        .as_ref()
+                        .filter(|panel| panel.token == token)
+                        .map(|panel| (panel.path.clone(), panel.meta, panel.edit_count))
+                }) {
+                    Ok(Some(watched)) => watched,
+                    _ => return,
+                };
+                let (path, meta_before, edit_count_before) = watched;
+                let edits = match this.update(cx, |view, _| {
+                    view.active_chat().map(|chat| chat.state.edits_of(&path))
+                }) {
+                    Ok(Some(edits)) => edits,
+                    Ok(None) => Vec::new(),
+                    Err(_) => return,
+                };
+                if edits.len() == edit_count_before {
+                    let path_for_stat = path.clone();
+                    let meta_now = cx
+                        .background_executor()
+                        .spawn(async move { file_meta(&path_for_stat) })
+                        .await;
+                    if meta_now == meta_before {
+                        continue;
+                    }
+                }
+                // Something changed: read the file again with the
+                // session's edits as they are now.
+                let edit_count = edits.len();
+                let path_for_read = path.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { read_and_measure(&path_for_read, &edits) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let Some(panel) = view.file_panel.as_mut() else {
+                        return;
+                    };
+                    if panel.path != path || panel.token != token {
+                        return;
+                    }
+                    match result {
+                        Ok(measured) => {
+                            panel.content = FileContent::Lines(measured.lines);
+                            panel.ranges = measured.ranges;
+                            panel.meta = measured.meta;
+                        }
+                        Err(message) => {
+                            panel.content = FileContent::Message(message);
+                            panel.ranges = Vec::new();
+                            panel.meta = None;
+                        }
+                    }
+                    panel.edit_count = edit_count;
+                    panel.current_range = None;
+                    cx.notify();
+                });
+            }
         })
         .detach();
+    }
+
+    /// File panel part 2: the header's ‹ and › — scroll to the previous
+    /// or the next changed range, with 3 lines above it, and wrap: after
+    /// the last comes the first. The panel remembers the range they stand
+    /// on; from no range, › takes the first and ‹ the last.
+    fn step_changed_range(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(panel) = self.file_panel.as_mut() else {
+            return;
+        };
+        let count = panel.ranges.len();
+        if count == 0 {
+            return;
+        }
+        let current = panel.current_range.unwrap_or(if delta >= 0 {
+            0
+        } else {
+            count - 1
+        });
+        let next = (current as isize + delta).rem_euclid(count as isize) as usize;
+        panel.current_range = Some(next);
+        // The range's first line goes to the top, with 3 lines above it.
+        let target = panel.ranges[next].start.saturating_sub(3);
+        panel.line = target + 1;
+        panel
+            .scroll
+            .scroll_to_item_strict(target, ScrollStrategy::Top);
+        cx.notify();
     }
 
     /// The panel element: header over body, at `width` px, `None` when the
@@ -189,6 +459,60 @@ impl ChatView {
                     .text_color(theme::nn_dim_ink())
                     .child(folder),
             )
+            // File panel part 2: "N changes" in the up colour before the
+            // number of lines, then the ‹ › arrows that scroll to the
+            // previous and the next changed range — once the read found
+            // ranges.
+            .when(!panel.ranges.is_empty(), |header| {
+                header
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(theme::nn_model_up())
+                            .child(format!(
+                                "{} change{}",
+                                panel.ranges.len(),
+                                if panel.ranges.len() == 1 { "" } else { "s" }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("file-panel-prev-range")
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_color(theme::nn_dim_ink())
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                    if let Some(view) = weak.upgrade() {
+                                        view.update(cx, |view, cx| {
+                                            view.step_changed_range(-1, cx);
+                                        });
+                                    }
+                                }
+                            })
+                            .child("‹"),
+                    )
+                    .child(
+                        div()
+                            .id("file-panel-next-range")
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_color(theme::nn_dim_ink())
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                    if let Some(view) = weak.upgrade() {
+                                        view.update(cx, |view, cx| {
+                                            view.step_changed_range(1, cx);
+                                        });
+                                    }
+                                }
+                            })
+                            .child("›"),
+                    )
+            })
             // The number of lines, once the read answered.
             .when_some(line_count, |header, count| {
                 header.child(
@@ -300,12 +624,18 @@ pub(crate) fn row_number(ix: usize) -> usize {
 /// One body row: the line number right-aligned in a fixed width in the
 /// muted ink, the text in nn_ink on one line cut at the right, with 12 px
 /// between the number and the text.
+///
+/// File panel part 2: a changed row carries a 3 px bar in the up colour
+/// at its left edge and the same colour at alpha 0.10 as fill; the other
+/// rows keep the same 3 px empty, so the text does not move.
 fn file_row(ix: usize, panel: &FilePanel) -> Div {
     let number = row_number(ix);
     let text = match &panel.content {
         FileContent::Lines(lines) => lines.get(ix).cloned().unwrap_or_default(),
         _ => String::new(),
     };
+    let changed = panel.ranges.iter().any(|range| range.contains(&ix));
+    let up = theme::nn_model_up();
     div()
         .w_full()
         .h(px(ROW_HEIGHT))
@@ -314,6 +644,14 @@ fn file_row(ix: usize, panel: &FilePanel) -> Div {
         .items_center()
         .font_family(theme::MONO)
         .text_size(px(ROW_FONT_SIZE))
+        .when(changed, |row| row.bg(Hsla { a: 0.10, ..up }))
+        .child(
+            div()
+                .w(px(3.))
+                .h_full()
+                .flex_shrink_0()
+                .when(changed, |bar| bar.bg(up)),
+        )
         .child(
             div()
                 .w(px(GUTTER_WIDTH))
@@ -339,7 +677,9 @@ fn file_row(ix: usize, panel: &FilePanel) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::panel_width;
+    use std::ops::Range;
+
+    use super::{changed_lines, panel_width, FileEdit};
 
     /// File panel part 1: the panel's width — the smaller of 45% of the
     /// room and the room minus the chat's floor ([`theme::CHAT_MIN_WIDTH`]).
@@ -353,5 +693,53 @@ mod tests {
         assert_eq!(panel_width(1100.), 412.);
         // 900 - 688 = 212, under 360: the panel takes the whole room.
         assert_eq!(panel_width(900.), 900.);
+    }
+
+    /// File panel part 2: `changed_lines` — an edit that keeps its first
+    /// and last line and changes only the middle one marks that one line;
+    /// an edit whose `new` is not in the text marks none; with `all` and
+    /// two places, it marks both.
+    #[test]
+    fn changed_lines_marks_the_edit_places() {
+        // The edit keeps its first line ("one") and its last line
+        // ("three") and changes the middle one: the mark is the line
+        // "TWO" holds, index 2 from 0.
+        let text = "start\none\nTWO\nthree\nend\n";
+        let middle = FileEdit {
+            old: "one\ntwo\nthree".to_string(),
+            new: "one\nTWO\nthree".to_string(),
+            all: false,
+        };
+        assert_eq!(changed_lines(text, &[middle]), vec![2..3]);
+        // The edit's `new` is not in the text — a later edit may have
+        // replaced it: no mark.
+        let missing = FileEdit {
+            old: "one\ntwo\nthree".to_string(),
+            new: "one\nX\nthree".to_string(),
+            all: false,
+        };
+        assert_eq!(changed_lines(text, &[missing]), Vec::<Range<usize>>::new());
+        // With `all` and two places, both hold the mark: the file
+        // already holds `new` in both places.
+        let twice = "a\nKEEP\nb\nKEEP\nc\n";
+        let both = FileEdit {
+            old: "keep".to_string(),
+            new: "KEEP".to_string(),
+            all: true,
+        };
+        assert_eq!(changed_lines(twice, &[both]), vec![1..2, 3..4]);
+    }
+
+    /// File panel part 2: an edit that only removes text marks none —
+    /// the cut leaves nothing of `new`, whatever the text holds.
+    #[test]
+    fn a_removed_edit_marks_none() {
+        let text = "alpha\ngamma\n";
+        let removed = FileEdit {
+            old: "alpha\nbetagamma\n".to_string(),
+            new: "alpha\ngamma\n".to_string(),
+            all: false,
+        };
+        assert_eq!(changed_lines(text, &[removed]), Vec::<Range<usize>>::new());
     }
 }

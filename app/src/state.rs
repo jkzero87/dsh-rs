@@ -114,6 +114,20 @@ pub struct ToolInfo {
     /// is the read's `offset`, or 1 when there is none, and 1 for `edit`
     /// and `write`. The row's argument opens the file with it.
     pub file: Option<(String, usize)>,
+    /// File panel part 2: what an `edit` call changes — `old_string`,
+    /// `new_string` and `replace_all` (false when missing) from its
+    /// arguments. `Some` only for `edit` calls that carry both strings.
+    pub edit: Option<FileEdit>,
+}
+
+/// File panel part 2: what an `edit` call changes — the text it replaces
+/// (`old_string`), the text it puts in its place (`new_string`) and whether
+/// it replaces every place (`replace_all`, false when missing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEdit {
+    pub old: String,
+    pub new: String,
+    pub all: bool,
 }
 
 /// The state of a background job a tool row tracks (piece: background
@@ -649,6 +663,28 @@ impl ChatState {
         }
     }
 
+    /// File panel part 2: the edits of the rows whose `file` is `path` and
+    /// whose status is Ok, in order — the session's `edit` calls on the
+    /// file, oldest first. Rows of other statuses and without an edit
+    /// contribute nothing.
+    pub fn edits_of(&self, path: &str) -> Vec<FileEdit> {
+        self.items
+            .iter()
+            .filter_map(|item| {
+                let tool = item.tool.as_ref()?;
+                let named = tool
+                    .file
+                    .as_ref()
+                    .is_some_and(|(file_path, _)| file_path == path);
+                if named && tool.status == ToolStatus::Ok {
+                    tool.edit.clone()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Piece 10 step 6: the session's folder changed (the folder control
     /// picked one, or a sidebar row supplied it). Tool rows fold later
     /// events' paths relative to it from now on.
@@ -1169,6 +1205,11 @@ impl ChatState {
                 // the chat with it.
                 let file = parse_args_object(data.get("arguments"))
                     .and_then(|args| tool_call_file(&name, &args, &self.cwd));
+                // File panel part 2: an `edit` call carrying both
+                // `old_string` and `new_string` keeps what it changes, so
+                // the file panel can mark the lines it touched.
+                let edit = parse_args_object(data.get("arguments"))
+                    .and_then(|args| tool_call_edit(&name, &args));
                 // dsh's todo_write: the call's arguments carry the whole new
                 // list, so the task list is replaced here as the call arrives.
                 // A call whose arguments are not a `todos` array leaves the
@@ -1197,6 +1238,7 @@ impl ChatState {
                         background,
                         job: None,
                         file,
+                        edit,
                     }),
                     open: false,
                     approval: None,
@@ -2176,6 +2218,27 @@ fn tool_call_file(name: &str, args: &Value, cwd: &str) -> Option<(String, usize)
         1
     };
     Some((full, line))
+}
+
+/// File panel part 2: what an `edit` call changes — `old_string` and
+/// `new_string` from its arguments, with `replace_all` (false when
+/// missing). `None` for every other call and for an `edit` without both
+/// strings.
+fn tool_call_edit(name: &str, args: &Value) -> Option<FileEdit> {
+    if name != "edit" {
+        return None;
+    }
+    let old = args.get("old_string").and_then(Value::as_str)?;
+    let new = args.get("new_string").and_then(Value::as_str)?;
+    let all = args
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(FileEdit {
+        old: old.to_string(),
+        new: new.to_string(),
+        all,
+    })
 }
 
 /// The first top-level string value no longer than [`SHORT_VALUE_MAX`], for
@@ -5157,6 +5220,7 @@ mod tests {
                 background: false,
                 job: None,
                 file: None,
+                edit: None,
             }),
             open: false,
             approval: None,
