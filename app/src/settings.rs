@@ -392,6 +392,9 @@ pub enum SettingAction {
     Wallpaper(&'static str),
     /// Set one of the flag rows: the Agent and Notifications switches.
     Flag(Flag, bool),
+    /// The custom reading-width button: it only shows the dragged width,
+    /// a click does nothing.
+    None,
 }
 
 /// The flag rows of the Agent and Notifications sections.
@@ -424,12 +427,16 @@ impl Flag {
 
 /// The panel over the chat column: the sidebar and the title bar stay
 /// visible. Centred, at most 860 px wide, 32 px of margin around it; it
-/// scrolls when the window is short.
+/// scrolls when the window is short. The overlay is a `#02060A` wash at
+/// alpha 0.6 that takes the mouse away from what is behind it, and a click
+/// outside the card closes Settings, the way the ✕ does. The overlay and
+/// the card register for UI observation, the way the sidebar rows do, so
+/// the layout tests click them by id.
 pub fn panel(
     view: &ChatView,
     weak: &WeakEntity<ChatView>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-) -> gpui::Stateful<Div> {
+) -> gpui::AnyElement {
     div()
         .id("settings-overlay")
         .absolute()
@@ -442,17 +449,32 @@ pub fn panel(
         .items_center()
         .p(px(32.))
         .overflow_y_scroll()
+        .bg(Hsla::from(rgb(0x02060A)).alpha(0.6))
+        .occlude()
+        .on_click({
+            let weak = weak.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |view, cx| {
+                        view.settings_open = false;
+                        cx.notify();
+                    });
+                }
+            }
+        })
         .child(card(view, weak, probe))
+        .test_support()
+        .into_any_element()
 }
 
-/// The card: radius 16, `#02060A` at alpha `0xF2`, a 1 px `#124752` border,
+/// The card: radius 16, opaque `#02060A`, a 1 px `#124752` border,
 /// a `#22E4F2` alpha `0x2E` shadow with 14 px blur.
 fn card(
     view: &ChatView,
     weak: &WeakEntity<ChatView>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-) -> gpui::Stateful<Div> {
-    let fill = Hsla::from(rgb(0x02060A)).alpha(0xF2 as f32 / 255.);
+) -> gpui::AnyElement {
+    let fill = Hsla::from(rgb(0x02060A));
     let glow = theme::nn_start_card_focus_glow();
     // Settings task part 3: the Storage and Engine values. The sizes come
     // from the background read the panel's opening started ("…" until it
@@ -700,6 +722,13 @@ fn card(
             engine_value.0,
             engine_value.1,
         ))
+        // A click inside the card stops here: it must not reach the
+        // overlay's close handler.
+        .on_click(|_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+        })
+        .test_support()
+        .into_any_element()
 }
 
 /// The title row: "Settings" at 28 px bold and a close button at the right.
@@ -753,12 +782,14 @@ fn section_header(title: &'static str) -> Div {
 }
 
 /// One setting row: the name (17 px bold) and the explanation (15 px
-/// `nn_dim_ink`) at the left, the choices at the right.
+/// `nn_dim_ink`) at the left, the choices at the right. The choices are
+/// any elements — the reading-width row hands over observed buttons, the
+/// rest plain `Stateful<Div>`s.
 fn row(
     _weak: &WeakEntity<ChatView>,
     name: &'static str,
     explanation: &'static str,
-    choices: Vec<gpui::Stateful<Div>>,
+    choices: impl IntoIterator<Item = impl IntoElement>,
 ) -> Div {
     div()
         .flex()
@@ -856,6 +887,7 @@ fn choice(
                         SettingAction::Flag(flag, value) => {
                             view.settings_set_flag(flag, value, cx)
                         }
+                        SettingAction::None => {}
                     });
                 }
             }
@@ -1025,22 +1057,52 @@ fn text_size_choices(weak: &WeakEntity<ChatView>, view: &ChatView) -> Vec<gpui::
         .collect()
 }
 
-/// The reading width choices: Narrow 760, Medium 960, Wide 1200. A dragged
-/// width matches none, so none shows as chosen.
-fn reading_width_choices(weak: &WeakEntity<ChatView>, view: &ChatView) -> Vec<gpui::Stateful<Div>> {
-    [("Narrow", 760.0f32), ("Medium", 960.0), ("Wide", 1200.0)]
-        .iter()
-        .map(|(label, width)| {
-            choice(
-                weak,
-                format!("settings-reading-width-{width}"),
-                label,
-                view.reading_width_pref == Some(*width),
-                theme::nn_cyan(),
-                SettingAction::ReadingWidth(*width),
-            )
-        })
-        .collect()
+/// The reading width choices: Narrow 760, Medium 960, Wide 1200. No
+/// preference means the default, so Narrow shows as chosen. A dragged
+/// width matches none of the three: a fourth "Custom <rounded>" button
+/// takes the choice, lit, and a click on it does nothing. The buttons
+/// come back as `AnyElement` so the custom one can carry the observation
+/// node the layout test finds by id (transparent in production).
+fn reading_width_choices(
+    weak: &WeakEntity<ChatView>,
+    view: &ChatView,
+) -> Vec<gpui::AnyElement> {
+    let offered = [760.0f32, 960.0, 1200.0];
+    let mut choices: Vec<gpui::AnyElement> = [
+        ("Narrow", 760.0f32),
+        ("Medium", 960.0),
+        ("Wide", 1200.0),
+    ]
+    .iter()
+    .map(|(label, width)| {
+        choice(
+            weak,
+            format!("settings-reading-width-{width}"),
+            label,
+            view.reading_width_pref.is_none_or(|pref| pref == *width),
+            theme::nn_cyan(),
+            SettingAction::ReadingWidth(*width),
+        )
+        .into_any_element()
+    })
+    .collect();
+    if let Some(pref) = view.reading_width_pref {
+        if !offered.contains(&pref) {
+            choices.push(
+                choice(
+                    weak,
+                    "settings-reading-width-custom".into(),
+                    &format!("Custom {}", pref.round() as u32),
+                    true,
+                    theme::nn_cyan(),
+                    SettingAction::None,
+                )
+                .test_support()
+                .into_any_element(),
+            );
+        }
+    }
+    choices
 }
 
 /// The two buttons of a flag row: `value` says which is chosen, the labels

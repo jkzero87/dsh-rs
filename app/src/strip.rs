@@ -1645,11 +1645,17 @@ impl ChatView {
         // detail block above the row of cells; the tooltip only points at
         // it — the parts explanation lives in the block's rows. The `id`
         // wraps the cell in a Stateful, which is where the fluent tooltip
-        // and the click live (the sidebar rows do the same).
+        // and the click live (the sidebar rows do the same). With the
+        // detail open the cell has no tooltip — its own rows explain the
+        // parts; closed, the tooltip waits one second so a passing mouse
+        // does not flash it over the legend.
         .id("strip-context-parts")
-        .tooltip(move |_: &mut Window, cx: &mut App| {
-            let text = "What fills the context. Click for the detail.".to_string();
-            cx.new(|_| StripTooltip { text }).into()
+        .when(!self.context_detail_open, |this| {
+            this.tooltip(move |_: &mut Window, cx: &mut App| {
+                let text = "What fills the context. Click for the detail.".to_string();
+                cx.new(|_| StripTooltip { text }).into()
+            })
+            .tooltip_show_delay(Duration::from_secs(1))
         })
         .cursor_pointer()
         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {

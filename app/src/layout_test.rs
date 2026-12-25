@@ -3853,6 +3853,90 @@ async fn the_settings_panel_stays_inside_the_chat_column(cx: &mut TestAppContext
     }
 }
 
+/// Settings fix (Juan 2026-12-24): a dragged reading width matches none of
+/// the three buttons, so the row shows a fourth "Custom …" button, lit; a
+/// width among the three (960) shows no fourth button.
+#[gpui_kit::test]
+async fn a_dragged_reading_width_shows_the_custom_button_and_960_does_not(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    // The tall window keeps the whole card on screen, the Look row included.
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.settings_open = true;
+            view.reading_width_pref = Some(840.8);
+            view
+        })
+    })
+    .await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-reading-width-custom").is_some(),
+            "a dragged reading width must show the custom button"
+        );
+    })
+    .unwrap();
+
+    // 960 matches Medium: no fourth button.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| v.reading_width_pref = Some(960.0));
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-reading-width-custom").is_none(),
+            "960 matches Medium: the custom button must not show"
+        );
+    })
+    .unwrap();
+}
+
+/// Settings fix (Juan 2026-12-24): a click on the overlay outside the card
+/// closes Settings, the way the ✕ does; a click inside the card leaves it
+/// open.
+#[gpui_kit::test]
+async fn a_click_outside_the_settings_card_closes_it_and_inside_leaves_it_open(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.settings_open = true;
+            view
+        })
+    })
+    .await;
+
+    // The overlay's top-left corner is outside the centred card.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click_at("settings-overlay", gpui::point(px(8.), px(8.)), cx);
+    })
+    .unwrap();
+    assert!(
+        !cx.update(|app| view.update(app, |v, _| v.settings_open)),
+        "a click on the overlay outside the card did not close Settings"
+    );
+
+    // Open again; the click lands in the card's title row, past any button,
+    // and the card stops it before the overlay.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| v.settings_open = true);
+        window.render_frame(cx);
+        window.click_at("settings-panel", gpui::point(px(300.), px(30.)), cx);
+    })
+    .unwrap();
+    assert!(
+        cx.update(|app| view.update(app, |v, _| v.settings_open)),
+        "a click inside the card closed Settings"
+    );
+}
+
 /// Piece 10 step 6: a loaded session takes its folder from the sidebar row
 /// — the log's header carries it — and the folder locks once the session
 /// has messages, because the server records the folder on the first prompt.
