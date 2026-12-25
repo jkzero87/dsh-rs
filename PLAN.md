@@ -149,6 +149,11 @@ Done today, each with its commit:
 - A session opened by a click shows its own draft — `914b1b6`.
 - Go back on the first message keeps its text, folder and effort — `5bc7bdd`.
 - The graphics card's figures stay current while a turn runs — `838fa2e`.
+- A Fix button under a review report: a new session with the faults ready to send — `20fd417`.
+- Reviews and fixes have their own label in the list — `4adc60e`.
+- The file panel keeps its close button inside the window when its header is crowded — `290eff7`, `ef1d7d1`.
+- The model control recovers after a failed start or stop, and its menu follows the real state — `9adb4ab`.
+- The native runner starts its target with SIGPIPE and SIGXFSZ at their default action — `046db79`. Shipped in the Linux port as v0.3.0-rc.3-linux-port.3.
 - Forget by use: 1.7% read again over the 10 sessions after `1b1aeef`, under the limit 10.6%, so it stays (RESULTS.md).
 
 **Still open**

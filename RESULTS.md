@@ -4542,4 +4542,19 @@ No share of failures grew, so it stays on. The time per step did not fall; more 
 - Two commits with faults already known were reviewed by the local model, effort high, in a new session. In `2f8c2f6` it found 1 of 3, no false fault, and 1 real fault nobody had seen. In `45a97b1` it found 2 of 3, no false fault, with one question added to the prompt: where the size, the position and the value of each thing come from.
 - The rule fixed before the second one: 2 or 3 found, the button is built.
 - First real use, on `914b1b6`: 1 fault, real, a regression of that same commit (Go back on the first message left the composer empty), fixed in `5bc7bdd`. It took 7.8 minutes.
-- Limits: three reviews only; in both trials it called clean a part that had a fault; the reviewer is told to change nothing, but nothing blocks it.
+
+**Real uses so far**
+
+| commit reviewed | time | faults reported | real | fixed in |
+|---|---|---|---|---|
+| `914b1b6` | 7.8 min | 1 | 1 | `5bc7bdd` |
+| `4adc60e` | 3.0 min | 0 | - | - |
+| `51bc78e` | 11.0 min | 1 | 1 | `290eff7`, `ef1d7d1` |
+| `c7521ac` | 7.3 min | 2 | 1, and 1 marked doubtful by the reviewer and not fixed | `9adb4ab` |
+
+3 real faults, no false one, 1 doubtful.
+
+- Limits: two trials and four real uses; in both trials it called clean a part that had a fault; the reviewer is told to change nothing, but nothing blocks it.
+- In `c7521ac` it missed a second fault beside the one it found: a failed action hid the real state of the model. A person found it while checking the report.
+- The first fix for `51bc78e` covered only a file without changes; the crowded header needed a second one.
+- Do not use Fix on code that stops the model server: a test that acts as the user would stop the model that runs the agent. Write the task by hand and test it on screen.
