@@ -95,6 +95,46 @@ All done, each with its commit:
 - Title bar: session name, waiting badges, git state, graphics card, time and steps — `76dc258`, `8bdce8b`, `7d6add0`, `adcc3ea`, `b8e35e1`, `215b15c`, `4c756b5`, `97db44e`.
 - Small visual fixes: export and rename results shown, full-width chat, one card for the text box, controls in both cards, cursors, burning seals for the steps — `791c031`, `31f4a01`, `c6e290d`, `b0495c4`, `2f04dc7`, `e639a41`.
 
+## What 2026-12-24 closed
+
+Done today, each with its commit:
+
+**The look of Rustia**
+- One title bar with the brand, the project and the task, now in its own file — `2796e82`, `76ae6df`.
+- The logo above New session, a card per chat, a bigger New session button and Ctrl+N — `bfce7ac`, `a9f4942`.
+- Neon over darkness, the glass sign, big centred flames and a centred end sign — `4bd2430`, `1c8feba`.
+- A wide start box, one colour per effort, the new name and a menu button of its own — `ea993af`, `c9a2877`.
+
+**Settings (three parts)**
+- Part 1, settings for new sessions and look — `f08835f`.
+- Part 2, agent and notifications — `182fbc9`.
+- Part 3, storage and engine — `99345df`.
+
+**The context panel**
+- The engine counts what fills the context — `0f9fcc5`.
+- What fills the context in the bottom strip; the context detail with its history and Summarize now — `98204c0`, `93d735a`.
+- What weighs the most; the chart by kind, a real button and an uncut legend — `603ee04`, `022629d`.
+
+**The working memory of the agent (the notebook and forget by use)**
+- Notebook: a map of the files, delivered after each compaction and rebuilt on resume; the model's findings kept word for word outside the summary; symbols from the places last used and the rule on unedited files — `7b757bb`, `334be0e`, `8cd487d`.
+- Notebook: measure how much a session reads again — `ba55b1b`.
+- Forget by use: compare what to forget at a prune over the logs; a prune stops at its target and keeps what is in use — `8dd391f`, `bd911b9`.
+
+**Engine fixes**
+- A failed request tells the client why — `33f0876`.
+- The context estimate counted the last reply twice; it now counts it once — `1b1aeef`.
+- Own draft model: a capture mode for the training rows and the DFlash2 trainer with resume and weights by written tokens; trained and A/B tested against v3, a tie, so v3 stays — `39919bc`, `f865906`, `ba96334`, `52eb578`.
+- Where the time goes, a profile over the engine and the last sessions — `0042128`.
+
+**Tools**
+- gpu_check brings back the engine that was running — `d09bf57`.
+
+**Still open**
+- Forget by use is on trial: 10 real sessions counted from `1b1aeef`, then the rule in RESULTS.md decides. `python3 tools/reread.py` prints the figure.
+- gpu_check restores the engine that was running: not tested yet with a real GPU run.
+- The own draft model waits for more data; v3 stays in use.
+- Model choice (item 4 of "Order of work").
+
 ## Order of work
 
 1. [x] Files with @ and commands with /
