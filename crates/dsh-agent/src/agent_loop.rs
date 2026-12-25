@@ -929,6 +929,12 @@ fn run_logged_inner(
                         tool_calls: Vec::new(),
                     });
                 }
+                // The reply has entered (or been skipped): the basis moves
+                // past it, so its bytes leave the estimate's growth and its
+                // tokens count it once (2026-12-24). Before the notice below.
+                if let Some((compactor, _)) = compaction.as_mut() {
+                    compactor.reply_entered(conversation.messages_end(), !text.is_empty());
+                }
                 log.step_end(turn, step);
                 log.user_message(turn, &notice, "auto-continue");
                 conversation.push(&Message::User(notice));
@@ -943,6 +949,12 @@ fn run_logged_inner(
                     reasoning_content: reasoning,
                     tool_calls: Vec::new(),
                 });
+            }
+            // The reply has entered (or been skipped): the basis moves past
+            // it, so its bytes leave the estimate's growth and its tokens
+            // count it once (2026-12-24).
+            if let Some((compactor, _)) = compaction.as_mut() {
+                compactor.reply_entered(conversation.messages_end(), !text.is_empty());
             }
             log.step_end(turn, step);
             log.turn_end(turn, TurnEnd::MaxTokens);
@@ -968,6 +980,12 @@ fn run_logged_inner(
                     tool_calls: Vec::new(),
                 });
             }
+            // The reply has entered (or been skipped): the basis moves past
+            // it, so its bytes leave the estimate's growth and its tokens
+            // count it once (2026-12-24).
+            if let Some((compactor, _)) = compaction.as_mut() {
+                compactor.reply_entered(conversation.messages_end(), !text.is_empty());
+            }
             log.step_end(turn, step);
             log.turn_end(turn, TurnEnd::Completed);
             return Ok(Outcome {
@@ -989,6 +1007,13 @@ fn run_logged_inner(
             tool_calls: calls,
         };
         conversation.push(&assistant);
+        // The reply has entered (its tool calls are in, its text may be
+        // empty): the basis moves past it, so its bytes leave the estimate's
+        // growth and its tokens count it once (2026-12-24). Before the tool
+        // results below.
+        if let Some((compactor, _)) = compaction.as_mut() {
+            compactor.reply_entered(conversation.messages_end(), true);
+        }
         // The last repeat reminder this step's calls produce, for the point
         // after ALL the step's tool results (the 2026-12-23 task).
         let mut repeat_text: Option<String> = None;

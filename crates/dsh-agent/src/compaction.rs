@@ -491,16 +491,26 @@ pub struct Batch {
 }
 
 /// The estimate basis: the last response's usage and the request it
-/// answered. `None` until the first response.
+/// answered. `None` until the first response. The estimate counts the
+/// prompt, the reply's own tokens, and the bytes pushed after the reply
+/// entered the conversation — [`Compactor::reply_entered`] is what keeps
+/// the reply's bytes out of the growth once it is in.
 #[derive(Clone, Copy)]
 pub struct Basis {
     /// The full request's byte length, tail included.
     pub request_bytes: usize,
-    /// Where the messages ended when that request went out.
+    /// Where the messages ended when that request went out — before the
+    /// reply it asked for was pushed. [`Compactor::reply_entered`] moves
+    /// it past the reply once the reply enters (or is skipped), so the
+    /// reply's bytes leave the growth the estimate prices.
     pub messages_end: usize,
-    /// `inputTokens` + `cacheReadTokens` of that response.
+    /// `inputTokens` + `cacheReadTokens` of that response: the prompt,
+    /// counted whole.
     pub prompt_tokens: i64,
-    /// `outputTokens` of that response.
+    /// `outputTokens` of that response: the reply's own tokens, counted
+    /// once here — its bytes are out of the growth by then.
+    /// [`Compactor::reply_entered`] zeroes it when the reply was skipped
+    /// (empty text) and never entered the conversation.
     pub completion_tokens: i64,
 }
 
@@ -577,8 +587,13 @@ impl Compactor {
     }
 
     /// Records the estimate basis after one model response (piece 9): the
-    /// request's bytes and the messages offset it was built from, priced by
-    /// the response's usage.
+    /// request's bytes, the messages offset it was built from — where the
+    /// messages ended BEFORE the reply it asked for is pushed — and the
+    /// response's usage: the prompt (`inputTokens` + `cacheReadTokens`) and
+    /// the reply's own tokens (`outputTokens`). The loop must call
+    /// [`Compactor::reply_entered`] once the reply enters the conversation
+    /// (or is skipped), so the reply's bytes leave the growth and count
+    /// once, as its tokens.
     pub fn on_response(&mut self, request_bytes: usize, messages_end: usize, usage: &Value) {
         self.basis = Some(Basis {
             request_bytes,
@@ -586,6 +601,22 @@ impl Compactor {
             prompt_tokens: usage_field(usage, "inputTokens") + usage_field(usage, "cacheReadTokens"),
             completion_tokens: usage_field(usage, "outputTokens"),
         });
+    }
+
+    /// Records that the last priced reply entered the conversation (or was
+    /// skipped): moves the basis offset to `messages_end` — the offset after
+    /// the reply was pushed, or unchanged when it was skipped — so the
+    /// reply's bytes leave the growth and count once, as `completion_tokens`.
+    /// When `entered` is false the reply is not in the conversation, so its
+    /// tokens leave the estimate too: the basis counts the prompt alone.
+    /// Does nothing without a basis.
+    pub fn reply_entered(&mut self, messages_end: usize, entered: bool) {
+        if let Some(basis) = self.basis.as_mut() {
+            basis.messages_end = messages_end;
+            if !entered {
+                basis.completion_tokens = 0;
+            }
+        }
     }
 
     /// The basis the last priced response left, or `None` when no response
@@ -605,7 +636,12 @@ impl Compactor {
     }
 
     /// The estimated tokens of the next request, or `None` before the first
-    /// response (and while the basis is degenerate).
+    /// response (and while the basis is degenerate). What counts: the prompt
+    /// (`inputTokens` + `cacheReadTokens`), the last priced reply's own tokens
+    /// (`outputTokens`) — its bytes are out of the growth below, because
+    /// [`Compactor::reply_entered`] moved the offset past it — and the bytes
+    /// pushed since that offset, at the basis request's tokens-per-byte ratio.
+    /// A skipped reply (empty text, never pushed) leaves the prompt alone.
     pub fn estimate(&self, conversation: &Conversation) -> Option<f64> {
         let basis = self.basis.as_ref()?;
         if basis.request_bytes == 0 || basis.prompt_tokens <= 0 {

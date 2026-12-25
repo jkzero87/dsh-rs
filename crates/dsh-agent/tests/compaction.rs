@@ -2817,6 +2817,74 @@ fn a_masked_result_is_never_masked_again() {
     );
 }
 
+/// The estimate counts the last reply once (2026-12-24): the loop moves the
+/// basis offset past the reply with `reply_entered`, so the reply's bytes
+/// leave the growth and only its tokens remain; a skipped reply (empty text,
+/// never pushed) leaves neither — the prompt alone.
+#[test]
+fn estimate_counts_the_last_reply_once() {
+    let mut conversation = opened_conversation();
+    let bytes = conversation.request().len();
+    let messages_end = conversation.messages_end();
+    let prompt_tokens = 40_000i64;
+
+    let mut compactor = Compactor::new(3, 1);
+    compactor.on_response(bytes, messages_end, &usage(prompt_tokens, 1_000));
+
+    // The reply enters the conversation: its bytes leave the growth, so the
+    // estimate stays the prompt plus the reply's 1,000 tokens.
+    conversation.push(&Message::Assistant {
+        content: Some("the answer".to_string()),
+        reasoning_content: String::new(),
+        tool_calls: Vec::new(),
+    });
+    compactor.reply_entered(conversation.messages_end(), true);
+    let entered = compactor
+        .estimate(&conversation)
+        .expect("the basis prices the estimate");
+    let expected = prompt_tokens as f64 + 1_000.0;
+    assert!(
+        (entered - expected).abs() < 1e-9,
+        "the reply must count once, as its tokens: expected {expected}, got {entered}"
+    );
+
+    // A tool result after the reply grows the estimate only by its bytes.
+    let before = conversation.messages_end();
+    conversation.push(&Message::ToolResult {
+        content: "the result text".to_string(),
+        tool_call_id: "call-1".to_string(),
+    });
+    let after = conversation.messages_end();
+    let ratio = prompt_tokens as f64 / bytes as f64;
+    let grown = compactor
+        .estimate(&conversation)
+        .expect("the basis prices the estimate");
+    let expected = expected + (after - before) as f64 * ratio;
+    assert!(
+        (grown - expected).abs() < 1e-9,
+        "the tool result must grow the estimate only by its bytes: expected {expected}, got {grown}"
+    );
+
+    // A skipped reply (empty text, never pushed) leaves neither its bytes nor
+    // its tokens in the estimate: the prompt alone.
+    let mut skipped_conversation = opened_conversation();
+    let mut skipped = Compactor::new(3, 1);
+    skipped.on_response(
+        skipped_conversation.request().len(),
+        skipped_conversation.messages_end(),
+        &usage(prompt_tokens, 1_000),
+    );
+    skipped.reply_entered(skipped_conversation.messages_end(), false);
+    let alone = skipped
+        .estimate(&skipped_conversation)
+        .expect("the basis prices the estimate");
+    assert!(
+        (alone - prompt_tokens as f64).abs() < 1e-9,
+        "a skipped reply must leave the prompt alone: expected {}, got {alone}",
+        prompt_tokens as f64
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The on-demand compaction (the window's `/compact`): compact_now applies
 // the plan and runs the summary whatever the estimate — below the trigger,
