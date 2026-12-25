@@ -227,6 +227,148 @@ pub fn wants(settings: &Settings, event: &NotifyEvent) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Settings task part 3 (Juan 2026-12-24): the Storage and Engine sections
+// ---------------------------------------------------------------------------
+
+/// The sizes of the three data folders and the window log, in bytes.
+/// `None` when the folder or the file does not exist — the row shows "—"
+/// for it. Filled by [`storage_info`] when the settings panel opens.
+#[derive(Debug, Clone, Default)]
+pub struct StorageInfo {
+    /// `~/.local/share/dsh-rs/sessions`: every session, with its log.
+    pub sessions: Option<u64>,
+    /// `~/.local/share/dsh-rs/snapshots`: the per-turn git records.
+    pub snapshots: Option<u64>,
+    /// `~/.local/share/dsh-rs/images`: what was attached to messages.
+    pub images: Option<u64>,
+    /// `~/.local/state/dsh-app/serve.log`: the window's log file.
+    pub log: Option<u64>,
+}
+
+/// Fill [`StorageInfo`] from the data folder (`~/.local/share/dsh-rs`)
+/// and the log path. The folders are walked without following links; a
+/// missing folder is `None`.
+pub fn storage_info(data_dir: &Path, log_path: &Path) -> StorageInfo {
+    StorageInfo {
+        sessions: folder_bytes(&data_dir.join("sessions")),
+        snapshots: folder_bytes(&data_dir.join("snapshots")),
+        images: folder_bytes(&data_dir.join("images")),
+        log: file_bytes(log_path),
+    }
+}
+
+/// The real paths: the data folder `~/.local/share/dsh-rs` and the window
+/// log `~/.local/state/dsh-app/serve.log` — the folders the engine
+/// ([`super::client`]'s log, the session writer) already uses. `None`
+/// without HOME.
+pub fn real_paths() -> Option<(PathBuf, PathBuf)> {
+    let home = std::env::var_os("HOME")?;
+    let home = Path::new(&home);
+    Some((
+        home.join(".local/share/dsh-rs"),
+        home.join(".local/state/dsh-app/serve.log"),
+    ))
+}
+
+/// The bytes of a folder, walking it without following links: a
+/// symlinked folder is not entered and a symlinked file is not counted.
+/// `None` when the folder does not exist; an unreadable subfolder is
+/// skipped, never a failure.
+fn folder_bytes(dir: &Path) -> Option<u64> {
+    std::fs::metadata(dir).ok()?;
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            // `file_type` reads the entry itself (lstat), so a link is
+            // neither a directory to enter nor a file to count.
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total += meta.len();
+                }
+            }
+        }
+    }
+    Some(total)
+}
+
+/// The bytes of one file; `None` when it does not exist.
+fn file_bytes(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|meta| meta.len())
+}
+
+/// Bytes to a readable size: "340 KB", "149 MB", "1.2 GB"; the plain
+/// count with "B" under 1000. The largest unit the number fits, one
+/// decimal under ten and whole from ten on ("1 MB", "1.2 GB", "340 KB").
+/// `None` is the dash "—".
+pub fn format_bytes(bytes: Option<u64>) -> String {
+    let Some(bytes) = bytes else {
+        return "—".to_string();
+    };
+    if bytes < 1_000 {
+        return format!("{bytes} B");
+    }
+    let (divisor, unit) = if bytes < 1_000_000 {
+        (1_000u64, "KB")
+    } else if bytes < 1_000_000_000 {
+        (1_000_000, "MB")
+    } else if bytes < 1_000_000_000_000 {
+        (1_000_000_000, "GB")
+    } else {
+        (1_000_000_000_000, "TB")
+    };
+    let tenths = (bytes.saturating_mul(10) + divisor / 2) / divisor;
+    if tenths >= 100 || tenths % 10 == 0 {
+        format!("{} {unit}", tenths / 10)
+    } else {
+        format!("{}.{} {unit}", tenths / 10, tenths % 10)
+    }
+}
+
+/// The Engine row's value. `started` is when the running engine started
+/// and `built` the engine file's modification time. When the file is
+/// newer than the running engine, the text is the restart reminder and
+/// the flag is true — the row draws it amber. Otherwise the two local
+/// times: "running since 19:03 · built 19:01".
+pub fn engine_line(started: SystemTime, built: SystemTime) -> (String, bool) {
+    if built > started {
+        return (
+            "A newer engine is built. Restart Rustia to use it.".to_string(),
+            true,
+        );
+    }
+    (
+        format!(
+            "running since {} · built {}",
+            local_hhmm(started),
+            local_hhmm(built)
+        ),
+        false,
+    )
+}
+
+/// An instant as the local `HH:MM`, with the machine's UTC offset — the
+/// same read [`super::clock`] uses for the sidebar's row clocks.
+fn local_hhmm(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let local = secs + super::clock::local_utc_offset_secs();
+    let hour = local.div_euclid(3_600).rem_euclid(24);
+    let minute = local.div_euclid(60).rem_euclid(60);
+    format!("{hour:02}:{minute:02}")
+}
+
+// ---------------------------------------------------------------------------
 // The settings panel (settings.rs, as the task requires)
 // ---------------------------------------------------------------------------
 
@@ -312,6 +454,41 @@ fn card(
 ) -> gpui::Stateful<Div> {
     let fill = Hsla::from(rgb(0x02060A)).alpha(0xF2 as f32 / 255.);
     let glow = theme::nn_start_card_focus_glow();
+    // Settings task part 3: the Storage and Engine values. The sizes come
+    // from the background read the panel's opening started ("…" until it
+    // answers); the engine line from the start `main` recorded and the
+    // engine file's time the read brought back.
+    let paths = real_paths();
+    let storage_size = |get: fn(&StorageInfo) -> Option<u64>| -> String {
+        match &view.settings_storage {
+            Some(storage) => format_bytes(get(storage)),
+            None => "…".to_string(),
+        }
+    };
+    // The context figures from the session on screen's last
+    // `context/parts`; without one, the window alone.
+    let context_value = view
+        .active
+        .as_deref()
+        .and_then(|id| view.sessions.get(id))
+        .and_then(|chat| chat.state.context_parts)
+        .map(|parts| {
+            format!(
+                "{}, summarizes at {}",
+                state::short_number(parts.window),
+                state::short_number(parts.compact_at)
+            )
+        })
+        .unwrap_or_else(|| state::short_number(CONTEXT_WINDOW));
+    let engine_value = match (
+        view.settings_storage.is_some(),
+        view.engine_started.as_ref(),
+        view.settings_engine_built.as_ref(),
+    ) {
+        (true, Some(started), Some(built)) => engine_line(*started, *built),
+        (true, Some(started), None) => (format!("running since {}", local_hhmm(*started)), false),
+        _ => ("…".to_string(), false),
+    };
     let mut card = div()
         .id("settings-panel")
         .max_w(px(860.))
@@ -455,6 +632,73 @@ fn card(
                 view.settings.notify_problems,
                 [("On", true), ("Off", false)],
             ),
+        ))
+        // Settings task part 3: the Storage section — the sizes the
+        // background read brought back, each with a button that opens the
+        // folder or the file outside the window. Nothing here changes a
+        // file.
+        .child(section_header("Storage"))
+        .child(storage_row(
+            weak,
+            "Conversations",
+            "Every session, with its full log.",
+            storage_size(|s| s.sessions),
+            "settings-open-sessions",
+            "Open folder",
+            paths.as_ref().map(|(data, _)| data.join("sessions")),
+        ))
+        .child(storage_row(
+            weak,
+            "Snapshots",
+            "Git copies of the files, to go back in time.",
+            storage_size(|s| s.snapshots),
+            "settings-open-snapshots",
+            "Open folder",
+            paths.as_ref().map(|(data, _)| data.join("snapshots")),
+        ))
+        .child(storage_row(
+            weak,
+            "Images",
+            "What you attached to a message.",
+            storage_size(|s| s.images),
+            "settings-open-images",
+            "Open folder",
+            paths.as_ref().map(|(data, _)| data.join("images")),
+        ))
+        .child(storage_row(
+            weak,
+            "Window log",
+            "What the engine and the window wrote.",
+            storage_size(|s| s.log),
+            "settings-open-log",
+            "Open file",
+            paths.as_ref().map(|(_, log)| log.clone()),
+        ))
+        // Settings task part 3: the Engine section — the model the start
+        // named, the context the session on screen fills, and the engine
+        // this window started (amber when a newer engine file waits for
+        // the next start).
+        .child(section_header("Engine"))
+        .child(engine_row(
+            weak,
+            "Model",
+            "settings-engine-model",
+            MODEL.to_string(),
+            false,
+        ))
+        .child(engine_row(
+            weak,
+            "Context",
+            "settings-engine-context",
+            context_value,
+            false,
+        ))
+        .child(engine_row(
+            weak,
+            "Engine",
+            "settings-engine-value",
+            engine_value.0,
+            engine_value.1,
         ))
 }
 
@@ -619,6 +863,84 @@ fn choice(
         .child(label.to_string())
 }
 
+/// One Storage row: the name and explanation at the left, the size in
+/// `nn_ink` and the open button at the right. The size is the formatted
+/// bytes ("…" while the read is in flight, "—" for a missing folder);
+/// `path` `None` (no HOME) drops the button.
+fn storage_row(
+    weak: &WeakEntity<ChatView>,
+    name: &'static str,
+    explanation: &'static str,
+    size: String,
+    id: &'static str,
+    label: &'static str,
+    path: Option<PathBuf>,
+) -> Div {
+    let mut choices: Vec<gpui::Stateful<Div>> = vec![div()
+        .id(format!("{id}-size"))
+        .text_size(px(15.))
+        .text_color(theme::nn_ink())
+        .whitespace_nowrap()
+        .child(size)];
+    if let Some(path) = path {
+        choices.push(open_button(id, label, path));
+    }
+    row(weak, name, explanation, choices)
+}
+
+/// The Storage rows' open button: the `choice` style without a chosen
+/// state — `#02060A` fill, `#124752` border, `nn_dim_ink` text. The click
+/// runs `xdg-open` on the path in a fresh thread and does not wait for
+/// it: a missing path or opener does nothing and never fails the window.
+fn open_button(id: &'static str, label: &'static str, path: PathBuf) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme::nn_start_card_border())
+        .bg(Hsla::from(rgb(0x02060A)))
+        .px(px(12.))
+        .py(px(6.))
+        .text_size(px(14.))
+        .text_color(theme::nn_dim_ink())
+        .whitespace_nowrap()
+        .on_click(move |_: &ClickEvent, _: &mut Window, _: &mut App| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let _ = std::process::Command::new("xdg-open").arg(&path).status();
+            });
+        })
+        .child(label)
+}
+
+/// One Engine row: the name at the left — no explanation, the value
+/// carries it — and the value at the right in 15 px `nn_ink`, or
+/// `nn_amber` when `amber`: the newer-engine line.
+fn engine_row(
+    weak: &WeakEntity<ChatView>,
+    name: &'static str,
+    value_id: &'static str,
+    value: String,
+    amber: bool,
+) -> Div {
+    row(
+        weak,
+        name,
+        "",
+        vec![div()
+            .id(value_id)
+            .text_size(px(15.))
+            .text_color(if amber {
+                theme::nn_amber()
+            } else {
+                theme::nn_ink()
+            })
+            .whitespace_nowrap()
+            .child(value)],
+    )
+}
+
 /// The effort choices: Low, High, xHigh. The chosen one wears the effort's
 /// own colour.
 fn effort_choices(weak: &WeakEntity<ChatView>, view: &ChatView) -> Vec<gpui::Stateful<Div>> {
@@ -770,7 +1092,9 @@ fn wallpaper_choices(weak: &WeakEntity<ChatView>, view: &ChatView) -> Vec<gpui::
 
 #[cfg(test)]
 mod tests {
-    use super::{engine_args, wants, Settings, load_in, save_in};
+    use super::{
+        engine_args, engine_line, format_bytes, storage_info, wants, Settings, load_in, save_in,
+    };
 
     use crate::notify::NotifyEvent;
 
@@ -913,5 +1237,57 @@ mod tests {
         assert!(!wants(&settings, &error));
         assert!(!wants(&settings, &died));
         assert!(wants(&settings, &finished));
+    }
+
+    /// Settings task part 3: the sizes walk the folders — the nested file
+    /// counts too — and a missing folder is `None`, the row's dash. Two
+    /// files in one folder, two folders missing, the log file counted.
+    #[test]
+    fn storage_sizes_walk_the_folders_and_miss_the_absent() {
+        let dir = temp_dir("storage");
+        std::fs::create_dir_all(dir.join("sessions/nested")).unwrap();
+        std::fs::write(dir.join("sessions/one.log"), vec![0u8; 1000]).unwrap();
+        std::fs::write(dir.join("sessions/nested/two.log"), vec![0u8; 250]).unwrap();
+        let log = dir.join("serve.log");
+        std::fs::write(&log, vec![0u8; 7]).unwrap();
+
+        let info = storage_info(&dir, &log);
+        assert_eq!(info.sessions, Some(1250), "both files count, nested too");
+        assert_eq!(info.snapshots, None, "the missing folder is None");
+        assert_eq!(info.images, None, "the missing folder is None");
+        assert_eq!(info.log, Some(7));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Settings task part 3: the byte text — the plain count under 1000,
+    /// whole from ten and one decimal under ten ("1 MB", "1.2 GB"), the
+    /// dash for a missing value.
+    #[test]
+    fn format_bytes_reads_like_the_rows_show() {
+        assert_eq!(format_bytes(None), "—");
+        assert_eq!(format_bytes(Some(0)), "0 B");
+        assert_eq!(format_bytes(Some(999)), "999 B");
+        assert_eq!(format_bytes(Some(1_000)), "1 KB");
+        assert_eq!(format_bytes(Some(340_000)), "340 KB");
+        assert_eq!(format_bytes(Some(1_012_206)), "1 MB");
+        assert_eq!(format_bytes(Some(149_000_000)), "149 MB");
+        assert_eq!(format_bytes(Some(1_234_567_890)), "1.2 GB");
+    }
+
+    /// Settings task part 3: the engine line — the built time newer than
+    /// the start is the amber restart reminder; older, the two local
+    /// times on one line.
+    #[test]
+    fn engine_line_flags_a_newer_engine_file() {
+        let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let older = started - std::time::Duration::from_secs(120);
+        let (text, newer) = engine_line(started, older);
+        assert!(!newer, "an older file is no reminder");
+        assert!(text.starts_with("running since "), "{text}");
+        assert!(text.contains(" · built "), "{text}");
+        let newer_time = started + std::time::Duration::from_secs(120);
+        let (text, newer) = engine_line(started, newer_time);
+        assert!(newer, "a newer file waits for the restart");
+        assert_eq!(text, "A newer engine is built. Restart Rustia to use it.");
     }
 }

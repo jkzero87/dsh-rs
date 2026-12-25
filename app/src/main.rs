@@ -437,6 +437,25 @@ struct ChatView {
     /// Settings task part 1: whether the settings panel is open over the
     /// chat column. Escape, opening a session and New session close it.
     settings_open: bool,
+    /// Settings task part 3: the engine file this view started and the
+    /// moment it started it — the Engine section reads the file's time
+    /// against the start to say when a newer engine waits. `None` in the
+    /// layout tests, which never start an engine.
+    engine_path: Option<PathBuf>,
+    engine_started: Option<SystemTime>,
+    /// Settings task part 3: whether the settings panel was open at the
+    /// last render. The closed → open transition starts the size read and
+    /// clears the old values, the open → closed one forgets them.
+    settings_panel_open: bool,
+    /// Settings task part 3: the folder and log sizes read when the panel
+    /// opened, on the background executor. `None` shows "…" until the read
+    /// answers; [`ChatView::start_settings_read`] is the only writer.
+    settings_storage: Option<settings::StorageInfo>,
+    /// Settings task part 3: the engine file's modification time, read
+    /// with the sizes — the Engine row compares it with `engine_started`.
+    settings_engine_built: Option<SystemTime>,
+    /// Settings task part 3: a size read is in flight.
+    settings_storage_pending: bool,
     /// The context detail task: whether the CONTEXT cell's detail block is
     /// open, inside the dock directly above the two cells. A click on the
     /// CONTEXT cell toggles it; closed is the default, and then nothing
@@ -620,6 +639,14 @@ impl ChatView {
             default_effort: settings.effort.clone(),
             settings,
             settings_open: false,
+            // Settings task part 3: no engine started in this view (the
+            // layout tests build it without one) and no sizes read yet.
+            engine_path: None,
+            engine_started: None,
+            settings_panel_open: false,
+            settings_storage: None,
+            settings_engine_built: None,
+            settings_storage_pending: false,
             // The context detail task: the detail block starts closed.
             context_detail_open: false,
             scroller,
@@ -869,6 +896,45 @@ impl ChatView {
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Settings task part 3: read the data folder sizes and the engine
+    /// file's time on the background executor — never on the UI thread.
+    /// When the read answers the view stores it and redraws; until then
+    /// the panel shows "…". Only the real app calls it: the layout tests
+    /// never start an engine and keep the "…".
+    fn start_settings_read(&mut self, cx: &mut Context<Self>) {
+        if self.settings_storage_pending {
+            return;
+        }
+        self.settings_storage_pending = true;
+        let engine_path = self.engine_path.clone();
+        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
+            let (storage, built) = cx
+                .background_executor()
+                .spawn(async move {
+                    let storage = match settings::real_paths() {
+                        Some((data_dir, log_path)) => {
+                            settings::storage_info(&data_dir, &log_path)
+                        }
+                        None => settings::StorageInfo::default(),
+                    };
+                    let built = engine_path.and_then(|path| {
+                        std::fs::metadata(&path)
+                            .ok()
+                            .and_then(|meta| meta.modified().ok())
+                    });
+                    (storage, built)
+                })
+                .await;
+            let _ = weak.update(cx, |view, cx| {
+                view.settings_storage_pending = false;
+                view.settings_storage = Some(storage);
+                view.settings_engine_built = built;
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -2163,7 +2229,21 @@ impl Render for ChatView {
         // Settings task part 1: the settings panel, absolute over the chat
         // column — the sidebar and the title bar stay visible.
         if self.settings_open {
+            // Settings task part 3: the panel just opened — read the
+            // folder sizes and the engine file's time on the background
+            // executor, not here. The layout tests never start an engine,
+            // so they keep the "…".
+            if !self.settings_panel_open {
+                self.settings_panel_open = true;
+                self.settings_storage = None;
+                self.settings_engine_built = None;
+                if self.client.is_some() {
+                    self.start_settings_read(cx);
+                }
+            }
             chat_column = chat_column.child(settings::panel(self, &weak, &probe));
+        } else if self.settings_panel_open {
+            self.settings_panel_open = false;
         }
 
         let mut body = div().flex().flex_row().flex_1().min_h_0();
@@ -2393,6 +2473,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Settings task part 3: when the engine started and from which file —
+    // the Engine section shows both and flags a newer engine file.
+    let engine_started = SystemTime::now();
 
     let folder = folder_name(&cwd);
     gpui_kit::application()
@@ -2450,6 +2533,11 @@ fn main() {
                             cwd.clone(),
                             Rc::new(RefCell::new(HashMap::new())),
                         );
+                        // Settings task part 3: the engine file and the
+                        // moment it started — the Engine section reads the
+                        // file's time against the start.
+                        view.engine_path = Some(server_path.into());
+                        view.engine_started = Some(engine_started);
                         // Piece 10 step 6: `--effort` sets the new-session
                         // effort (the first session included); without it
                         // new sessions start at DEFAULT_NEW_SESSION_EFFORT.
