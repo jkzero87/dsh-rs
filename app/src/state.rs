@@ -379,6 +379,125 @@ pub fn parse_turn_changes(params: &Value) -> Option<TurnChanges> {
     })
 }
 
+/// File panel task (Juan 2026-12-24): the edits a unified diff holds, for
+/// the file panel's marks. Git's format, three lines of context. Everything
+/// before the first `@@` line is skipped; inside a hunk a run is a group of
+/// consecutive `+` and `-` lines, and each run with at least one `+` line
+/// gives one [`FileEdit`] (`all` false): `new` is up to three context lines
+/// just before the run, its `+` lines and up to three context lines just
+/// after it, joined with `"\n"`; `old` is the same context lines with the
+/// `-` lines in place of the `+` ones. Context lines are the lines of the
+/// same hunk that begin with a space, and the walk stops at the next run;
+/// every line loses its first character. A run of only `-` lines gives
+/// nothing, and lines that begin with `\ No newline` are skipped without
+/// breaking a run.
+pub fn edits_from_diff(diff: &str) -> Vec<FileEdit> {
+    let lines: Vec<&str> = diff.lines().collect();
+    // Skip everything before the first `@@` line.
+    let Some(first_hunk) = lines.iter().position(|line| line.starts_with("@@")) else {
+        return Vec::new();
+    };
+    let mut edits = Vec::new();
+    let mut hunk_start = first_hunk;
+    let mut i = first_hunk;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with("@@") {
+            // A hunk header: the runs below it read their own hunk only.
+            hunk_start = i;
+            i += 1;
+            continue;
+        }
+        if !line.starts_with('+') && !line.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        // The run: consecutive `+` and `-` lines. A `\ No newline` line is
+        // skipped without breaking it.
+        let run_start = i;
+        let mut adds: Vec<String> = Vec::new();
+        let mut dels: Vec<String> = Vec::new();
+        while i < lines.len() {
+            let line = lines[i];
+            if let Some(stripped) = line.strip_prefix('+') {
+                adds.push(stripped.to_string());
+                i += 1;
+            } else if let Some(stripped) = line.strip_prefix('-') {
+                dels.push(stripped.to_string());
+                i += 1;
+            } else if line.starts_with("\\ No newline") {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if adds.is_empty() {
+            // A run of only `-` lines gives nothing.
+            continue;
+        }
+        // Up to three context lines just before the run: backwards,
+        // stopping at the previous run or the hunk's first line.
+        let mut before: Vec<String> = Vec::new();
+        let mut j = run_start;
+        while j > hunk_start && before.len() < 3 {
+            j -= 1;
+            let line = lines[j];
+            if let Some(stripped) = line.strip_prefix(' ') {
+                before.push(stripped.to_string());
+            } else if line.starts_with('+') || line.starts_with('-') {
+                break;
+            }
+            // Anything else (a `\ No newline` line, say) is not context:
+            // the walk goes on.
+        }
+        before.reverse();
+        // Up to three context lines just after the run: forwards, stopping
+        // at the next run or the next hunk.
+        let mut after: Vec<String> = Vec::new();
+        while i < lines.len() && after.len() < 3 {
+            let line = lines[i];
+            if let Some(stripped) = line.strip_prefix(' ') {
+                after.push(stripped.to_string());
+                i += 1;
+            } else if line.starts_with('+')
+                || line.starts_with('-')
+                || line.starts_with("@@")
+            {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        let mut new_lines = before.clone();
+        new_lines.extend(adds);
+        new_lines.extend(after.iter().cloned());
+        let mut old_lines = before;
+        old_lines.extend(dels);
+        old_lines.extend(after);
+        edits.push(FileEdit {
+            old: old_lines.join("\n"),
+            new: new_lines.join("\n"),
+            all: false,
+        });
+    }
+    edits
+}
+
+/// File panel task (Juan 2026-12-24): `path` joined to the session folder —
+/// a relative path joins `cwd`, an absolute one (or an empty folder) stays
+/// as given, the rule a tool row's file path follows (file panel part 1).
+pub fn join_with_cwd(cwd: &str, path: &str) -> String {
+    let path = std::path::Path::new(path);
+    if path.is_absolute() || cwd.is_empty() {
+        path.to_string_lossy().into_owned()
+    } else {
+        std::path::Path::new(cwd)
+            .join(path)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Item {
     pub kind: ItemKind,
@@ -667,8 +786,16 @@ impl ChatState {
     /// whose status is Ok, in order — the session's `edit` calls on the
     /// file, oldest first. Rows of other statuses and without an edit
     /// contribute nothing.
+    ///
+    /// File panel task (Juan 2026-12-24): the FileChanges cards count too —
+    /// for each file of each card whose path, joined to the session folder,
+    /// is `path`, the edits of its diff. Added files (the whole file is
+    /// new), Deleted files and binary ones contribute nothing. The panel's
+    /// marks join the ranges that overlap, so the same change found twice
+    /// gives one mark.
     pub fn edits_of(&self, path: &str) -> Vec<FileEdit> {
-        self.items
+        let mut edits: Vec<FileEdit> = self
+            .items
             .iter()
             .filter_map(|item| {
                 let tool = item.tool.as_ref()?;
@@ -682,7 +809,26 @@ impl ChatState {
                     None
                 }
             })
-            .collect()
+            .collect();
+        for item in &self.items {
+            let Some(changes) = item.changes.as_ref() else {
+                continue;
+            };
+            for file in &changes.files {
+                if file.binary
+                    || matches!(
+                        file.status,
+                        FileChangeStatus::Added | FileChangeStatus::Deleted
+                    )
+                {
+                    continue;
+                }
+                if join_with_cwd(&self.cwd, &file.path) == path {
+                    edits.extend(edits_from_diff(&file.diff));
+                }
+            }
+        }
+        edits
     }
 
     /// Piece 10 step 6: the session's folder changed (the folder control
@@ -5203,6 +5349,85 @@ mod tests {
         assert_eq!(
             st.items.last().and_then(|i| i.changes.as_ref()),
             Some(&live)
+        );
+    }
+
+    // ---- File panel task (Juan 2026-12-24): the diff as edits ---------
+
+    /// One hunk changes one line and, after two context lines, adds
+    /// another: two edits, each holding the context lines around its run.
+    /// A second hunk with only a removed line adds nothing.
+    #[test]
+    fn edits_from_diff_reads_each_run() {
+        let diff = [
+            "@@ -1,6 +1,7 @@",
+            " ctx0",
+            " ctx1",
+            "-old line",
+            "+new line",
+            " ctx2",
+            " ctx3",
+            "+another line",
+            " ctx4",
+            "@@ -10,3 +10,2 @@",
+            " keep",
+            "-gone",
+            " stay",
+        ]
+        .join("\n");
+        let edits = edits_from_diff(&diff);
+        assert_eq!(edits.len(), 2, "the second hunk adds nothing");
+        assert_eq!(
+            edits[0],
+            FileEdit {
+                old: "ctx0\nctx1\nold line\nctx2\nctx3".to_string(),
+                new: "ctx0\nctx1\nnew line\nctx2\nctx3".to_string(),
+                all: false,
+            }
+        );
+        assert_eq!(
+            edits[1],
+            FileEdit {
+                old: "ctx2\nctx3\nctx4".to_string(),
+                new: "ctx2\nctx3\nanother line\nctx4".to_string(),
+                all: false,
+            }
+        );
+    }
+
+    /// `edits_of` reads the FileChanges cards too: a modified file's
+    /// relative path, joined to the session folder, gives the edits of its
+    /// diff; an Added file contributes nothing.
+    #[test]
+    fn edits_of_reads_the_cards_files() {
+        let mut st = ChatState::new("/home/jk/work");
+        st.apply(AppMsg::SessionChanges(json!({
+            "turn": 1,
+            "files": [
+                { "path": "src/a.rs", "oldPath": null, "status": "modified",
+                  "added": 1, "removed": 1, "binary": false,
+                  "diff": "@@ -1 +1 @@\n-old\n+new\n", "diffCut": false },
+                { "path": "src/new.rs", "oldPath": null, "status": "added",
+                  "added": 2, "removed": 0, "binary": false,
+                  "diff": "@@ -0 +1,2 @@\n+one\n+two\n", "diffCut": false },
+            ],
+            "added": 3,
+            "removed": 1,
+            "filesCut": false,
+            "totalCut": false,
+        })));
+        assert_eq!(
+            st.edits_of("/home/jk/work/src/a.rs"),
+            vec![FileEdit {
+                old: "old".to_string(),
+                new: "new".to_string(),
+                all: false,
+            }],
+            "the card's diff gives its edit, the path joined to the folder"
+        );
+        assert!(
+            st.edits_of("/home/jk/work/src/new.rs").is_empty(),
+            "an Added file contributes nothing"
         );
     }
 

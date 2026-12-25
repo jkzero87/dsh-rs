@@ -887,6 +887,76 @@ impl ChatView {
                                     }
                                     _ => file.path.clone(),
                                 };
+                                // File panel task (Juan 2026-12-24): the
+                                // file's path gets its own click — pointer
+                                // cursor, underlined and cyan on hover — and
+                                // opens the file beside the chat at line 1,
+                                // joined to the session's folder, with the
+                                // first edit of the card's diff as `at`
+                                // (None for an Added file), found inside the
+                                // click and never while the row is drawn.
+                                // The click stops here, so the row does not
+                                // also unfold the diff. A Deleted file keeps
+                                // the plain path; a renamed file opens its
+                                // new path.
+                                let path_el: AnyElement =
+                                    if file.status == state::FileChangeStatus::Deleted {
+                                        div()
+                                            .font_family(theme::MONO)
+                                            .text_color(theme::nn_ink())
+                                            .child(path)
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .id(format!(
+                                                "changes-file-{index}-{file_index}-open"
+                                            ))
+                                            .font_family(theme::MONO)
+                                            .text_color(theme::nn_ink())
+                                            .cursor_pointer()
+                                            .hover(|style| {
+                                                style
+                                                    .text_color(theme::nn_cyan())
+                                                    .underline()
+                                            })
+                                            .on_click({
+                                                let weak = weak.clone();
+                                                let file_path = file.path.clone();
+                                                let file_diff = file.diff.clone();
+                                                let is_added =
+                                                    file.status == state::FileChangeStatus::Added;
+                                                move |_: &ClickEvent,
+                                                      _: &mut Window,
+                                                      cx: &mut App| {
+                                                    cx.stop_propagation();
+                                                    if let Some(view) = weak.upgrade() {
+                                                        view.update(cx, |view, cx| {
+                                                            let cwd = view
+                                                                .active_chat()
+                                                                .map(|chat| chat.state.cwd.clone())
+                                                                .unwrap_or_default();
+                                                            let at = if is_added {
+                                                                None
+                                                            } else {
+                                                                state::edits_from_diff(&file_diff)
+                                                                    .into_iter()
+                                                                    .next()
+                                                            };
+                                                            view.open_file(
+                                                                state::join_with_cwd(
+                                                                    &cwd, &file_path,
+                                                                ),
+                                                                1,
+                                                                at,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }
+                                            })
+                                            .child(path)
+                                            .into_any_element()
+                                    };
                                 let row = div()
                                     .id(format!("changes-file-{index}-{file_index}"))
                                     .flex()
@@ -894,6 +964,10 @@ impl ChatView {
                                     .items_center()
                                     .gap_2()
                                     .text_sm()
+                                    // The row takes the full width, so the
+                                    // empty space at its right also unfolds
+                                    // the diff.
+                                    .w_full()
                                     .cursor_pointer()
                                     .on_click({
                                         let weak = weak.clone();
@@ -910,12 +984,7 @@ impl ChatView {
                                             .text_color(status_color)
                                             .child(file.status.marker().to_string()),
                                     )
-                                    .child(
-                                        div()
-                                            .font_family(theme::MONO)
-                                            .text_color(theme::nn_ink())
-                                            .child(path),
-                                    )
+                                    .child(path_el)
                                     .child(
                                         div()
                                             .flex()
