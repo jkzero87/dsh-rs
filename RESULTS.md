@@ -438,6 +438,19 @@ Measured in the installed desktop app via its .desktop entry, same session type,
 | bash | 251 ms | 77 ms |
 | grep | 243 ms | 52 ms |
 
+### Signal dispositions at execve (2026-12-25)
+
+The runner started its target with the dispositions it inherited: the Rust runtime starts every program with SIGPIPE ignored, and this machine's shell chain ignores SIGXFSZ (measured: a plain Rust program shows `SigIgn 0x1001000`, and with SIGXFSZ reset to default in the parent it shows `0x1000` — only SIGPIPE is Rust's). Ignored dispositions survive execve, so every command inherited both ignored (early-closing pipelines print "Broken pipe"). Fix: `execve_prepared` (crates/dsh-runner/src/io.rs) sets SIGPIPE and SIGXFSZ to SIG_DFL immediately before execve. The rc.3 JS runner changes nothing — its target reports `SigIgn 0x1001000` on this machine — so the difference is deliberate and is now in docs/runner-contract.md §3.
+
+Test: crates/dsh-runner/tests/signals.rs starts the real binary with a valid launch request; the target `/bin/grep SigIgn /proc/self/status` reports the mask the runner handed across execve (bit 0x1000 = SIGPIPE, bit 0x1000000 = SIGXFSZ).
+
+| case | SigIgn before | SigIgn after |
+|---|---|---|
+| a. normal parent | 0x1001000 | 0x0 |
+| b. runner started with both ignored (pre_exec SIG_IGN) | 0x1001000 | 0x0 |
+
+Checks after the fix (2026-12-25, rustc 1.100.1, node v22.22.1): dsh-runner suite 20 unit + 2 signal tests passed; `cargo clippy --release -p dsh-runner --all-targets -- -D warnings` clean; 19/19 differential cases still match the oracle (scratch/runner4b/rust-signals.json vs oracle.json → comparison-signals.md; the saved oracle.json/rust.json/comparison.md/timing-results.json untouched). rg --version benchmark, 30 runs (timing-signals.mjs → timing-results-signals.json): Rust runner median 2.79 ms, p90 3.37 ms, +0.49 ms over direct rg (baseline 2.30 ms; JS oracle 146.41 ms). The whole machine ran slower than the 2026-12-17 run (direct rg 1.43 ms, JS 127.53 ms, Rust median 2.10 ms that day), so the comparable figure is the overhead over baseline: 0.67 ms then, 0.49 ms now. New binaries: glibc (x86_64-unknown-linux-gnu) 366,616 B, musl static (x86_64-unknown-linux-musl) 463,576 B — both smaller than the recorded 382,568 / 471,608 B; the recorded builds predate this toolchain (unverified cause).
+
 ## 3c parts 2-3 — 1v1 with JS, allocations, wasm size
 
 | variant | ns/decision (median, 45,276 real cases, raw args, 1 thread) | peak RSS | heap allocs/decision | mismatches |

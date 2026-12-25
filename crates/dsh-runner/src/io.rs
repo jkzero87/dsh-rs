@@ -169,6 +169,15 @@ pub fn execve_prepared(
     let mut envp_ptrs: Vec<*const libc::c_char> =
         env_c.iter().map(|c| c.as_ptr()).collect();
     envp_ptrs.push(std::ptr::null());
+    // Start the target at the default disposition for SIGPIPE and SIGXFSZ.
+    // Ignored dispositions survive execve: the Rust runtime starts every
+    // program with SIGPIPE ignored, and SIGXFSZ can be inherited ignored
+    // from the parent, so without this reset every command would inherit
+    // them ignored (early-closing pipelines print "Broken pipe").
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+    }
     // execve replaces the image; on return it failed (linux-execve.ts:89).
     if unsafe { libc::execve(file_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) } != 0 {
         return Err(errno());

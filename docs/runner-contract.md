@@ -132,6 +132,24 @@ validated target env, `pipeFds` = the fds among 0,1,2 whose stdio is `'pipe'`,
 with `code`, `errno` (negative), `syscall`, optional `path`. Example:
 `ENOENT: no such file or directory, execve '/nope'`.
 
+### Signal dispositions at execve (Rust-only rule, deliberate difference)
+
+The Rust runner sets SIGPIPE (13) and SIGXFSZ (25) to `SIG_DFL` immediately
+before `execve` (`crates/dsh-runner/src/io.rs`, `execve_prepared`; test
+`crates/dsh-runner/tests/signals.rs`). An ignored disposition survives
+`execve`: the Rust runtime starts every program with SIGPIPE ignored, and
+SIGXFSZ can arrive ignored from the runner's parent. Without the reset every
+command the runner starts would inherit both ignored, and an early-closing
+pipeline would print "Broken pipe" instead of seeing EPIPE.
+
+This differs on purpose from the rc.3 JS runner (dsh-desktop-linux
+v0.3.0-rc.3-linux-port.2), which changes nothing: measured 2026-12-25, the
+JS runner's target reports `SigIgn 0x1001000` on this machine (Node ignores
+SIGPIPE from startup; the shell chain ignores SIGXFSZ), while the Rust
+runner's target reports `0x0` from both a normal and an ignored-signals
+parent. The JS behaviour is a Node-runtime artefact, not part of the
+contract; the Rust runner makes the target's disposition explicit.
+
 ## 4. Failure output: startup-error.json
 
 Written by `writeLinuxStartupError` (`src/runner-protocol.ts:163-165`):

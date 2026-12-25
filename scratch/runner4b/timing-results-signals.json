@@ -1,0 +1,37 @@
+{
+  "target": "/usr/share/code/resources/app/node_modules.asar.unpacked/@vscode/ripgrep-universal/bin/linux-x64/rg",
+  "repeat": 30,
+  "nodeVersion": "v22.22.1",
+  "rows": [
+    {
+      "name": "JS oracle",
+      "kind": "runner",
+      "median": 146.41298500000016,
+      "p90": 163.171742,
+      "min": 133.87632799999983,
+      "max": 174.34856100000002,
+      "out": "ripgrep 15.0.0 (rev 3a612f88b8)\n\nfeatures:+pcre2\nsimd(compile):+SSE2,-SSSE3,-AVX2\nsimd(runtime):+SSE2,+SSSE3,+AVX2\n\nPCRE2 10.45 is available (JIT is available)\n",
+      "code": 0
+    },
+    {
+      "name": "Rust runner",
+      "kind": "runner",
+      "median": 2.790896500000599,
+      "p90": 3.3690950000000157,
+      "min": 2.497867000000042,
+      "max": 4.379576999999699,
+      "out": "ripgrep 15.0.0 (rev 3a612f88b8)\n\nfeatures:+pcre2\nsimd(compile):+SSE2,-SSSE3,-AVX2\nsimd(runtime):+SSE2,+SSSE3,+AVX2\n\nPCRE2 10.45 is available (JIT is available)\n",
+      "code": 0
+    },
+    {
+      "name": "rg --version direct (baseline, no runner)",
+      "kind": "baseline",
+      "median": 2.2968610000002627,
+      "p90": 2.526100000000042,
+      "min": 1.8420249999999214,
+      "max": 2.799185999999281,
+      "out": "ripgrep 15.0.0 (rev 3a612f88b8)\n\nfeatures:+pcre2\nsimd(compile):+SSE2,-SSSE3,-AVX2\nsimd(runtime):+SSE2,+SSSE3,+AVX2\n\nPCRE2 10.45 is available (JIT is available)\n",
+      "code": 0
+    }
+  ]
+}
