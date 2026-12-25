@@ -107,8 +107,9 @@ const CHAT_CONTEXT: &str = "Chat";
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Title status task: how often the title bar re-reads the git state and
-/// the graphics cards while the window is active.
+/// Title status task: the interval between two title-bar reads while the
+/// window is active or a session runs (Juan 2026-12-25); the loop wakes
+/// every second and [`title_status::should_read`] decides when to read.
 const TITLE_STATUS_INTERVAL: Duration = Duration::from_secs(5);
 
 const PROVIDER: &str = "basalt-local";
@@ -912,31 +913,53 @@ impl ChatView {
 
     /// Start the title status refresh (title status task): read the git
     /// state of the folder on screen, the graphics cards and the state of
-    /// the model server every five seconds, and once at once without the
-    /// active check. All three commands run on background threads via
-    /// [`BackgroundExecutor::spawn`], never on the main thread; the result
-    /// is stored and `cx.notify()` fires only when it changed. The loop
-    /// exits when the view goes away.
+    /// the model server, and once at once. The loop wakes every second
+    /// (TICK_INTERVAL) and asks [`title_status::should_read`] whether to
+    /// read: at once when the window just became active, else when
+    /// TITLE_STATUS_INTERVAL passed since the end of the last read and
+    /// the window is active or any session runs — so the graphics card's
+    /// figures stay current while a turn runs, also with another window
+    /// active (Juan 2026-12-25). All three commands run on background
+    /// threads via [`BackgroundExecutor::spawn`], never on the main
+    /// thread; the result is stored and `cx.notify()` fires only when it
+    /// changed. The loop exits when the view goes away.
     fn start_title_status(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let mut last: Option<title_status::TitleStatus> = None;
+            let mut last_read = Instant::now();
+            let mut was_active = false;
             let mut first = true;
             loop {
-                if first {
-                    // The first read runs at once, without the active check.
-                    first = false;
-                } else {
-                    cx.background_executor().timer(TITLE_STATUS_INTERVAL).await;
-                    let handle = match this.update(cx, |view, _| view.window_handle) {
-                        Ok(handle) => handle,
-                        Err(_) => return,
-                    };
-                    let active = cx
-                        .update_window(handle, |_, window, _| window.is_window_active())
-                        .unwrap_or(false);
-                    if !active {
-                        continue;
-                    }
+                if !first {
+                    cx.background_executor().timer(TICK_INTERVAL).await;
+                }
+                let handle = match this.update(cx, |view, _| view.window_handle) {
+                    Ok(handle) => handle,
+                    Err(_) => return,
+                };
+                let active = cx
+                    .update_window(handle, |_, window, _| window.is_window_active())
+                    .unwrap_or(false);
+                let running = match this.update(cx, |view, _| {
+                    view.sessions.values().any(|chat| chat.running)
+                }) {
+                    Ok(running) => running,
+                    Err(_) => return,
+                };
+                // The first read runs at once, without the active check.
+                let read = first
+                    || title_status::should_read(
+                        active,
+                        was_active,
+                        running,
+                        last_read.elapsed(),
+                        TITLE_STATUS_INTERVAL,
+                    );
+                was_active = active;
+                first = false;
+                if !read {
+                    // No read: nothing more, no notify.
+                    continue;
                 }
                 let folder = match this.update(cx, |view, _| view.title_status_folder()) {
                     Ok(folder) => folder,
@@ -954,6 +977,8 @@ impl ChatView {
                     .background_executor()
                     .spawn(async move { title_status::model_state() })
                     .await;
+                // The read ends here: since_last counts from this end.
+                last_read = Instant::now();
                 let status = title_status::TitleStatus {
                     git,
                     gpus,

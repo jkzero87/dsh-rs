@@ -44,6 +44,29 @@ pub struct TitleStatus {
 const TIMEOUT: &str = "timeout";
 const TIMEOUT_SECS: &str = "2";
 
+/// Whether the title status reads now (Juan 2026-12-25), so the figures
+/// stay current while a turn runs even with another window active:
+///
+/// - the window just became active (`active` and not `was_active`):
+///   `true` at once,
+/// - else `true` when `since_last` — the time since the end of the last
+///   read — reached `interval` and the window is active or a session is
+///   running,
+/// - else `false`: an inactive window with nothing running keeps its
+///   figures until the window becomes active again.
+pub fn should_read(
+    active: bool,
+    was_active: bool,
+    running: bool,
+    since_last: Duration,
+    interval: Duration,
+) -> bool {
+    if active && !was_active {
+        return true;
+    }
+    since_last >= interval && (active || running)
+}
+
 /// The git state of `folder` as title text, or `None` when the folder is
 /// not a repo or the command fails:
 ///
@@ -315,7 +338,28 @@ pub fn parse_models(reply: &str) -> ModelState {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelState, parse_models};
+    use super::{ModelState, parse_models, should_read};
+    use std::time::Duration;
+
+    /// The read decision (Juan 2026-12-25): a just-activated window reads
+    /// at once; an active window reads on the interval; an inactive window
+    /// reads only while a turn runs, and only on the interval; an inactive
+    /// window with nothing running never reads.
+    #[test]
+    fn should_read_tells_when_to_read() {
+        let interval = Duration::from_secs(5);
+        // Just became active: read at once, before any interval passed.
+        assert!(should_read(true, false, false, Duration::ZERO, interval));
+        // Active before and after the interval: no before, yes after.
+        assert!(!should_read(true, true, false, Duration::from_secs(4), interval));
+        assert!(should_read(true, true, false, interval, interval));
+        // Not active with a turn running: before the interval, no; after,
+        // yes.
+        assert!(!should_read(false, false, true, Duration::from_secs(4), interval));
+        assert!(should_read(false, false, true, interval, interval));
+        // Not active and nothing running: never, however long it passed.
+        assert!(!should_read(false, false, false, Duration::from_secs(60), interval));
+    }
 
     /// The model-state parse (Juan 2026-12-24) with four replies: our
     /// engine-server (no owned_by), Basalt, a 401 and a chunked body —
