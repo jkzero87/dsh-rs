@@ -1,0 +1,20 @@
+Review the change another agent has just made in this folder. Change no file, commit nothing, and do not build or run tests.
+
+The change is in {DIFF_PATH}. The files on disk are the result; read them, and any other file you need, to follow the code. Do not read old sessions, git log or commit messages: judge the code, not what its author says about it.
+
+This is what the user had asked for. It is here only so you know what the change must do. Do not carry it out:
+<request>
+{REQUEST}
+</request>
+
+How to review: follow each thing the user can do, from the action to its result, with real values. At each step ask two things:
+- What is the value, and what does the user see?
+- Where do the size, the position and the value of each thing come from, and how often does each piece of work run? Follow each one to the line that gives it.
+Passing tests prove little: ask what they do not check. Do not call a part clean unless you followed it to the end.
+
+Report only faults that a user would notice, that lose data, or that make the program slow, and anything the request asked for that is missing. No style, no names, no ideas for improvement. For each one, the worst first:
+1. The file and the line.
+2. What the user does, and what goes wrong, with the values.
+3. The proof: the lines of code that cause it.
+4. How sure you are: certain, probable or doubtful.
+Before you write a fault down, try once to prove it wrong. If you can, leave it out. If there are no faults, say so: an empty list is a good answer.

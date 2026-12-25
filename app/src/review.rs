@@ -11,14 +11,7 @@ use super::*;
 
 /// The review request's template. `{REQUEST}` is the reviewed session's
 /// nearest user message; `{DIFF_PATH}` is where the turn's diff was saved.
-const PROMPT_TEMPLATE: &str = "Review the change another agent has just made in this folder. Change no file, commit nothing, and do not build or run tests.
-
-The change is in {DIFF_PATH}. The files on disk are the result; read them, and any other file you need, to follow the code. Do not read old sessions, git log or commit messages: judge the code, not what its author says about it.
-
-This is what the user had asked for. It is here only so you know what the change must do. Do not carry it out:
-<request>
-{REQUEST}
-</request>";
+const PROMPT_TEMPLATE: &str = include_str!("review_prompt.txt");
 
 /// The review prompt for `request` with the diff at `diff_path`: the
 /// template above with the two placeholders replaced, nothing else.
@@ -266,5 +259,13 @@ mod tests {
             "the diff path is missing"
         );
         assert!(!text.contains('{'), "a placeholder is left: {text}");
+        assert!(
+            text.contains("How to review:"),
+            "the review guidance is missing"
+        );
+        assert!(
+            text.trim().ends_with("an empty list is a good answer."),
+            "the text does not end well: {text}"
+        );
     }
 }
