@@ -5535,6 +5535,92 @@ async fn activating_a_session_restores_its_draft_in_the_composer(cx: &mut TestAp
     assert_eq!(value, "draft A", "activating A did not return its draft");
 }
 
+/// Go back on the first message (Juan 2026-12-25): the copy keeps the
+/// source's folder and effort — not the settings' — and the message's text
+/// lands in the composer, not erased by the empty draft `activate` queues.
+/// The click runs inside `update_window`, as the button's handler does; the
+/// composer is read in a later update, when the deferred write has run.
+#[gpui_kit::test]
+async fn go_back_on_the_first_message_keeps_its_text_in_the_composer(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // The session on screen: the folder CWD, the effort "xhigh", one
+            // user message "fix the bug" in turn 1, no turn running.
+            {
+                let chat = view.active_chat_mut().expect("the session");
+                chat.folder = Some(CWD.to_string());
+                chat.effort = "xhigh".to_string();
+            }
+            let state = view.active_state_mut().unwrap();
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/start", "seq": 1, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1 }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "user/message", "seq": 2, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1, "step": 1, "source": { "kind": "user" },
+                          "content": [ { "type": "text", "text": "fix the bug" } ] }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/end", "seq": 3, "time": "2026-12-25T00:00:00Z",
+                "data": {}
+            })));
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            // The defaults point elsewhere: another effort and another folder.
+            view.default_effort = "low".to_string();
+            view.settings.folder = Some("/tmp/dsh-go-back-other".to_string());
+            view
+        })
+    })
+    .await;
+    let old_id = cx.update(|app| view.update(app, |v, _| v.active.clone()));
+
+    // The click runs inside `update_window`, as the button's handler does.
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| v.go_back(0, cx))
+    })
+    .unwrap();
+
+    // A later update: another session on screen, the composer carries
+    // "fix the bug", the copy keeps the source's folder and effort, and it
+    // has no messages.
+    let (new_id, value, folder, effort, count) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let id = v.active.clone().expect("a session on screen");
+            let chat = v.sessions.get(&id).expect("the new session");
+            let value = v.textarea.update(cx, |t, _| t.value().to_string());
+            (
+                id,
+                value,
+                chat.folder.clone(),
+                chat.effort.clone(),
+                chat.state.items.len(),
+            )
+        })
+    });
+    assert_ne!(
+        old_id,
+        Some(new_id.clone()),
+        "go back did not open another session"
+    );
+    assert_eq!(
+        value, "fix the bug",
+        "the composer did not keep the message's text"
+    );
+    assert_eq!(
+        folder,
+        Some(CWD.to_string()),
+        "the copy lost the source's folder"
+    );
+    assert_eq!(effort, "xhigh", "the copy did not keep the source's effort");
+    assert_eq!(count, 0, "the copy has messages");
+}
+
 /// The last muted Notice in a transcript, if any.
 fn last_notice_of(items: &[Item]) -> Option<String> {
     items

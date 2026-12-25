@@ -186,10 +186,10 @@ impl ChatView {
                             .invisible()
                             .on_click({
                                 let weak = weak.clone();
-                                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {
                                     if let Some(view) = weak.upgrade() {
                                         view.update(cx, |view, cx| {
-                                            view.go_back(index, window, cx);
+                                            view.go_back(index, cx);
                                         });
                                     }
                                 }

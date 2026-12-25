@@ -222,16 +222,11 @@ impl ChatView {
     /// bubble. Turn 1 needs no engine round trip — a fresh session is the
     /// copy. Turn 2 and up: `session/fork` with the turn; the answer builds
     /// the copy (server_events.rs).
-    pub(crate) fn go_back(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn go_back(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(session_id) = self.active.clone() else {
             return;
         };
-        let (turn, text) = {
+        let (turn, text, folder, effort) = {
             let Some(chat) = self.sessions.get(&session_id) else {
                 return;
             };
@@ -244,7 +239,12 @@ impl ChatView {
             let Some(item) = chat.state.items.get(index) else {
                 return;
             };
-            (turn, item.text.clone())
+            (
+                turn,
+                item.text.clone(),
+                chat.folder.clone(),
+                chat.effort.clone(),
+            )
         };
         if turn >= 2 {
             // Turn 2 and up: the engine forks the session at the turn —
@@ -264,14 +264,12 @@ impl ChatView {
                 );
             }
         } else {
-            // Turn 1: the copy is a fresh session — the source's folder
-            // and effort ride along through `new_session` — and the
-            // message's text goes back in the text box, not sent.
-            self.new_session(cx);
-            self.textarea.update(cx, |s, cx| {
-                s.set_value(&text, window, cx);
-                s.focus(window, cx);
-            });
+            // Turn 1: the copy is a fresh session — like the review button
+            // (`start_review`), one `create_session` call gives it the
+            // source's folder and effort and the message's text as its
+            // draft, so `activate` puts the text in the text box and no
+            // empty draft erases it. Not sent.
+            self.create_session(new_session_id(), folder, effort, text, cx);
         }
         cx.notify();
     }
