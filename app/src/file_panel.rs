@@ -619,13 +619,18 @@ impl ChatView {
             .gap_2()
             .px_3()
             .flex_shrink_0()
-            // The file name, bold nn_ink.
+            // The file name, bold nn_ink. Cut at its end when the header is
+            // tighter than the name — a long name, or a selection's "Ask
+            // about" button — so the ✕ at the right stays inside the window
+            // instead of being pushed past it (review 2026-12-25).
             .child(
                 div()
-                    .flex_shrink_0()
+                    .min_w_0()
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme::nn_ink())
                     .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
                     .child(name),
             )
             // Its folder in the muted ink, cut at its beginning: the file
@@ -752,7 +757,11 @@ impl ChatView {
                             }
                         }
                     })
-                    .child("✕"),
+                    .child("✕")
+                    // Observed like the sidebar rows: the layout tests click
+                    // the ✕ and read its bounds to check it stays inside the
+                    // window. Transparent in production.
+                    .test_support(),
             );
 
         let body: AnyElement = match &panel.content {
@@ -906,7 +915,10 @@ fn file_row(ix: usize, panel: &FilePanel, weak: &WeakEntity<ChatView>) -> Div {
                         }
                     }
                 })
-                .child(number.to_string()),
+                .child(number.to_string())
+                // Observed like the sidebar rows: the layout tests click a
+                // line number to select its line. Transparent in production.
+                .test_support(),
         )
         .child(
             div()

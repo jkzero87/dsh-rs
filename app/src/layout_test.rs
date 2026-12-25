@@ -4054,6 +4054,83 @@ async fn closing_the_file_panel_gives_the_focus_back_to_the_composer(
     );
 }
 
+/// File panel part 4, review 2026-12-25: the user drags the panel to its
+/// drag floor (360 px), opens a file with a long name, clicks a line
+/// number — the header grows the "Ask about line 40" button — and the ✕
+/// at the header's right stays inside the window. The panel sits flush
+/// against the window's right edge, so a header wider than the panel
+/// pushes the ✕ past the edge, invisible and unclickable: before the fix
+/// the name and the button refused to shrink and nothing in the chain
+/// clipped.
+#[gpui_kit::test]
+async fn a_selection_keeps_the_close_button_inside_the_window(cx: &mut TestAppContext) {
+    let cap = probe();
+    // A 1600x700 window, sidebar closed: the panel takes the drag floor,
+    // 360 px, flush against the window's right edge.
+    let (view, handle) = open_bare_view(cx, 1600., HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view.sidebar = false;
+            // As if the user dragged the panel's handle to its floor.
+            view.file_panel_width_pref = Some(super::file_panel::MIN_PANEL_WIDTH);
+            view
+        })
+    })
+    .await;
+
+    // A file with a long name: 120 lines, opened at line 40.
+    std::fs::create_dir_all(CWD).expect("create the test dir");
+    let file = format!("{CWD}/2026-12-24-quarterly-review-notes.md");
+    let content: String = (1..=120).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(&file, content).expect("write the file-panel fixture");
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_file(file.clone(), 40, None, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    // Let the read land, then draw the lines.
+    pump_view_until(cx, &view, "the file panel to read its lines", |v| {
+        v.file_panel
+            .as_ref()
+            .is_some_and(|p| matches!(p.content, FileContent::Lines(_)))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // The user clicks the line number of line 40: the header grows the
+    // "Ask about line 40" button.
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("file-panel-line-number", 39usize), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let selected = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.file_panel
+                .as_ref()
+                .and_then(|panel| panel.selected)
+        })
+    });
+    assert_eq!(selected, Some((39, 39)), "the click did not select line 40");
+
+    // The ✕ at the header's right stays inside the window.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let close = window.find("file-panel-close");
+        let b = close.bounds();
+        assert!(
+            b.origin.x + b.size.width <= px(1600.),
+            "the ✕ lies outside the window with a selection: {b:?}"
+        );
+    })
+    .unwrap();
+}
+
 /// Settings task part 1: the settings panel stays inside the chat column at
 /// a 1364x900 window and at a 960x700 window.
 #[gpui_kit::test]
