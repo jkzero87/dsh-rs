@@ -22,13 +22,16 @@ pub(crate) fn review_prompt(request: &str, diff_path: &str) -> String {
 }
 
 /// The fix request's template: the reviewer's report goes into
-/// `{REPORT}`.
+/// `{REPORT}`, and the reviewed change's label into `{CHANGE}`.
 const FIX_PROMPT_TEMPLATE: &str = include_str!("fix_prompt.txt");
 
-/// The fix prompt for `report`: the template above with `{REPORT}`
-/// replaced, nothing else.
-pub(crate) fn fix_prompt(report: &str) -> String {
-    FIX_PROMPT_TEMPLATE.replace("{REPORT}", report)
+/// The fix prompt for `report` with the reviewed change in `change`: the
+/// template above with `{CHANGE}` replaced before `{REPORT}`, so a report
+/// that carries the text `{CHANGE}` is not touched, nothing else.
+pub(crate) fn fix_prompt(report: &str, change: &str) -> String {
+    FIX_PROMPT_TEMPLATE
+        .replace("{CHANGE}", change)
+        .replace("{REPORT}", report)
 }
 
 /// Whether the item at `index` is a review report: the assistant text
@@ -257,7 +260,19 @@ impl ChatView {
             let report = chat.state.items[index].text.clone();
             (report, chat.folder.clone())
         };
-        let prompt = fix_prompt(&report);
+        // The reviewed change's label: the review session's own row in the
+        // sidebar, without its leading "Review — ". Without the row or its
+        // label, the fix prompt says "not known".
+        let change = self
+            .rows
+            .iter()
+            .find(|row| row.id == session_id)
+            .and_then(|row| {
+                let label = row.label.strip_prefix("Review — ").unwrap_or(&row.label);
+                (!label.is_empty()).then(|| label.to_string())
+            })
+            .unwrap_or_else(|| "not known".to_string());
+        let prompt = fix_prompt(&report, &change);
         // The differences from `new_session`: the folder is the reviewed
         // session's, the effort is the default one, and the draft is the
         // fix prompt — set before `activate`, which puts it in the

@@ -5562,17 +5562,19 @@ async fn start_fix_opens_a_session_with_the_report_ready(cx: &mut TestAppContext
     );
     assert_eq!(count, 0, "the fix session has messages");
 
-    // The composer carries the fix prompt of the report, with no
-    // placeholder left.
+    // The composer carries the fix prompt of the report, with the reviewed
+    // change "not known" (the session has no sidebar row) and no placeholder
+    // left.
     let value = cx.update(|app| {
         view.update(app, |v, cx| {
             v.textarea.update(cx, |t, _| t.value().to_string())
         })
     });
-    let expected = super::review::fix_prompt("the report: fault one is real");
+    let expected =
+        super::review::fix_prompt("the report: fault one is real", "not known");
     assert_eq!(value, expected, "the composer does not carry the fix prompt");
     assert!(
-        !value.contains("{REPORT}"),
+        !value.contains("{REPORT}") && !value.contains("{CHANGE}"),
         "a placeholder is left: {value}"
     );
 }

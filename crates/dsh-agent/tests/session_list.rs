@@ -406,6 +406,81 @@ fn label_ignores_producer_prompts_and_missing_sources_count() {
 }
 
 // ---------------------------------------------------------------------------
+// The review and fix labels (the reviews-and-fixes task)
+// ---------------------------------------------------------------------------
+
+/// The first lines of the app's review and fix prompt templates: the tests
+/// build their prompts from the files themselves, so a change of a text
+/// breaks them.
+const REVIEW_PROMPT_TEXT: &str = include_str!("../../../app/src/review_prompt.txt");
+const FIX_PROMPT_TEXT: &str = include_str!("../../../app/src/fix_prompt.txt");
+
+#[test]
+fn a_review_prompt_gets_its_own_label() {
+    let dir = workspace("list-label-review");
+    let root = dir.join("sessions");
+    // The reviewed session's request ends with the message "Rustia: a new
+    // thing": without the rule the review would carry the reviewed
+    // session's own label. The short prefix comes out and the first letter
+    // of the rest goes upper case.
+    let request = "Repo: ~/dsh-rs.\n\
+                   GOAL: a new thing\n\
+                   Commit as \"Rustia: a new thing\" and push.";
+    let prompt = REVIEW_PROMPT_TEXT
+        .replace("{REQUEST}", request)
+        .replace("{DIFF_PATH}", "/tmp/x/session-a-turn-1.diff");
+    write_log(
+        &root,
+        "one",
+        &[header_line("s-one"), user_msg(1, 1, &prompt, Some("user"))],
+    );
+    let entries = list_by_id(&root);
+    assert_eq!(entries["s-one"].label, "Review — A new thing");
+}
+
+#[test]
+fn a_fix_prompt_takes_the_reviewed_change_from_its_line() {
+    let dir = workspace("list-label-fix");
+    let root = dir.join("sessions");
+    // The "The reviewed change:" line carries the reviewed change; the
+    // short prefix comes out and the first letter goes upper case.
+    let prompt = FIX_PROMPT_TEXT
+        .replace("{REPORT}", "fault one is real")
+        .replace("{CHANGE}", "Rustia: a new thing");
+    write_log(
+        &root,
+        "one",
+        &[header_line("s-one"), user_msg(1, 1, &prompt, Some("user"))],
+    );
+    let entries = list_by_id(&root);
+    assert_eq!(entries["s-one"].label, "Fix — A new thing");
+}
+
+#[test]
+fn a_fix_prompt_without_the_line_reports_the_faults() {
+    let dir = workspace("list-label-fix-no-line");
+    let root = dir.join("sessions");
+    // A fix prompt whose "The reviewed change:" line is missing (an old
+    // template): the label says the faults were reported, not which change
+    // was reviewed.
+    let filled = FIX_PROMPT_TEXT
+        .replace("{REPORT}", "fault one is real")
+        .replace("{CHANGE}", "A new thing");
+    let prompt = filled.replace("The reviewed change: A new thing\n", "");
+    assert!(
+        !prompt.contains("The reviewed change:"),
+        "the line is still in the prompt"
+    );
+    write_log(
+        &root,
+        "one",
+        &[header_line("s-one"), user_msg(1, 1, &prompt, Some("user"))],
+    );
+    let entries = list_by_id(&root);
+    assert_eq!(entries["s-one"].label, "Fix — reported faults");
+}
+
+// ---------------------------------------------------------------------------
 // The turn figures
 // ---------------------------------------------------------------------------
 

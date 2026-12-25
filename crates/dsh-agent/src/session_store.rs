@@ -487,11 +487,22 @@ fn change_stats(log_path: &Path) -> Option<ChangeStats> {
 ///    "STEP"; of a prompt's lines, the last valid name wins;
 /// 2. the text after "GOAL:" up to the end of its line.
 ///
+/// The FIRST prompt goes first through [`review_or_fix_label`]: a review
+/// carries the reviewed session's request, so it would take the reviewed
+/// session's own label; a review or a fix prompt gets its own instead
+/// ("Review — ..." / "Fix — ..."). Any other first prompt: nothing changes.
+///
 /// When no prompt carries either, the first sentence of the FIRST
 /// non-boilerplate prompt (oldest first, [`TITLE_SKIP_PREFIXES`] skipped).
 /// The last fallback is the session's title. The result is one line of at
 /// most [`LABEL_MAX_CHARS`] characters, cut at a word.
 fn session_label(prompts: &[String], title: &str) -> String {
+    // The first prompt only: a review or a fix prompt gets its own label.
+    if let Some(first) = prompts.first()
+        && let Some(label) = review_or_fix_label(first)
+    {
+        return truncate_words(&label, LABEL_MAX_CHARS);
+    }
     for prompt in prompts.iter().rev() {
         // Rule 1: a commit name — the last valid one in the prompt.
         if let Some(name) = commit_name(prompt) {
@@ -508,6 +519,90 @@ fn session_label(prompts: &[String], title: &str) -> String {
         return truncate_words(&prompt, LABEL_MAX_CHARS);
     }
     title.to_string()
+}
+
+/// The openings of the review and the fix prompts: the first lines of
+/// app/src/review_prompt.txt and app/src/fix_prompt.txt. A prompt that
+/// starts with one of them is a review or a fix. The em dash in the labels
+/// below is not ": ": the sidebar moves a short prefix before ": " to the
+/// details line.
+const REVIEW_OPENING: &str = "Review the change another agent has just made";
+const FIX_OPENING: &str = "A reviewer read the last change in this folder";
+
+/// The label of a review or a fix prompt, or `None` for any other prompt.
+///
+/// A review prompt carries the reviewed session's request between its
+/// `<request>` tags (the first one to the last one): its label is
+/// "Review — " plus the request's own label — [`session_label`] on that
+/// text alone — run through [`own_label`]. A fix prompt carries the
+/// reviewed change in its "The reviewed change:" line: its label is "Fix — "
+/// plus that text, or "Fix — reported faults" when the line is missing or
+/// says "not known".
+fn review_or_fix_label(prompt: &str) -> Option<String> {
+    if let Some(rest) = prompt.strip_prefix(REVIEW_OPENING) {
+        // The reviewed request: between the first "<request>" and the last
+        // "</request>". Without either, the old rules serve the prompt.
+        let open = "<request>";
+        let close = "</request>";
+        let start = rest.find(open)? + open.len();
+        let end = rest.rfind(close)?;
+        if end < start {
+            return None;
+        }
+        let inner = session_label(&[rest[start..end].to_string()], "");
+        return Some(format!("Review — {}", own_label(&inner)));
+    }
+    if prompt.starts_with(FIX_OPENING) {
+        let marker = "The reviewed change:";
+        let text = prompt
+            .lines()
+            .find_map(|line| line.strip_prefix(marker).map(str::trim));
+        return Some(match text {
+            None | Some("") | Some("not known") => "Fix — reported faults".to_string(),
+            Some(text) => format!("Fix — {}", own_label(text)),
+        });
+    }
+    None
+}
+
+/// The reviewed change's own label inside a "Review — " or "Fix — " label:
+/// a short prefix such as "Rustia: " comes out and the first letter of the
+/// rest goes upper case; an inner "Review — " or "Fix — " stays as it is.
+fn own_label(inner: &str) -> String {
+    if inner.starts_with("Review — ") || inner.starts_with("Fix — ") {
+        return inner.to_string();
+    }
+    match split_short_prefix(inner) {
+        Some(rest) => capitalize_first(rest),
+        None => inner.to_string(),
+    }
+}
+
+/// The short-prefix split of a label: a small copy of `split_label_prefix`
+/// in app/src/sidebar.rs. The text before the first ": " is a short prefix
+/// when it is not empty, at most 16 characters, has no spaces and does not
+/// start with "/" (a path is never a prefix). `Some` carries the rest.
+fn split_short_prefix(label: &str) -> Option<&str> {
+    let (prefix, rest) = label.split_once(": ")?;
+    if prefix.is_empty()
+        || prefix.chars().count() > 16
+        || prefix.contains(' ')
+        || prefix.starts_with('/')
+        || rest.is_empty()
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Capitalise `text`'s first letter (a small copy of the same name in
+/// app/src/sidebar.rs).
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 /// The last quoted name after the word "commit" in one prompt, across all
