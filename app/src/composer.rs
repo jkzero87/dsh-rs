@@ -567,7 +567,7 @@ impl ChatView {
                         engine
                     ),
                     if model == MODEL {
-                        theme::nn_cyan()
+                        theme::dock_control_model_text()
                     } else {
                         theme::nn_amber()
                     },
