@@ -466,6 +466,21 @@ impl ChatView {
         .detach();
     }
 
+    /// Close the file panel and give the focus back to the composer: when
+    /// the panel took the place of the chat, the root focus took it; on
+    /// closing, if the root focus still holds it, the text box takes it
+    /// back. If another field (the session search, for one) holds the
+    /// focus, it stays there.
+    pub(crate) fn close_file_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_panel = None;
+        if self.root_focus.is_focused(window) {
+            self.textarea.update(cx, |textarea, cx| {
+                textarea.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
     /// File panel part 2: the header's ‹ and › — scroll to the previous
     /// or the next changed range, with 3 lines above it, and wrap: after
     /// the last comes the first. The panel remembers the range they stand
@@ -729,11 +744,10 @@ impl ChatView {
                     .text_color(theme::nn_dim_ink())
                     .on_click({
                         let weak = weak.clone();
-                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                             if let Some(view) = weak.upgrade() {
                                 view.update(cx, |view, cx| {
-                                    view.file_panel = None;
-                                    cx.notify();
+                                    view.close_file_panel(window, cx);
                                 });
                             }
                         }

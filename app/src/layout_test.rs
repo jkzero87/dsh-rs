@@ -3976,6 +3976,84 @@ async fn escape_closes_the_file_panel_without_stopping_the_turn(cx: &mut TestApp
     );
 }
 
+/// File panel focus: closing the panel gives the focus back to the
+/// composer. At 960x700 with the sidebar open the panel takes the place of
+/// the chat and the root takes the focus; Escape closes the panel and the
+/// text box takes the focus back.
+#[gpui_kit::test]
+async fn closing_the_file_panel_gives_the_focus_back_to_the_composer(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view.sidebar = true;
+            view
+        })
+    })
+    .await;
+
+    // The composer holds the focus.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.focus(window, cx));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // A click on a real text file opens the panel.
+    std::fs::create_dir_all(CWD).expect("create the test dir");
+    let file = format!("{CWD}/file-panel-focus.txt");
+    std::fs::write(&file, "line 1\nline 2\n").expect("write the file-panel fixture");
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_file(file.clone(), 1, None, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    // The panel takes the whole room at 960x700: the root holds the focus.
+    let root_focused = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |v, _| v.root_focus.is_focused(window))
+        })
+        .unwrap();
+    assert!(
+        root_focused,
+        "after opening the file panel the root does not hold the focus"
+    );
+
+    // Escape closes the panel and gives the focus back to the composer.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let (open, composer_focused) = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let open = v.file_panel.is_some();
+                let focused = v
+                    .textarea
+                    .read(cx)
+                    .presentation()
+                    .focus_handle()
+                    .is_focused(window);
+                (open, focused)
+            })
+        })
+        .unwrap();
+    assert!(!open, "Escape did not close the file panel");
+    assert!(
+        composer_focused,
+        "closing the file panel did not give the focus back to the composer"
+    );
+}
+
 /// Settings task part 1: the settings panel stays inside the chat column at
 /// a 1364x900 window and at a 960x700 window.
 #[gpui_kit::test]

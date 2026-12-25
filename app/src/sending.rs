@@ -737,8 +737,7 @@ impl ChatView {
         // File panel part 1 (Juan 2026-12-24): Escape with the file panel
         // open closes it and does NOT stop a running turn.
         if self.file_panel.is_some() {
-            self.file_panel = None;
-            cx.notify();
+            self.close_file_panel(window, cx);
             return;
         }
         self.stop(window, cx);
@@ -763,8 +762,7 @@ impl ChatView {
         // checked first, as now; with the file panel open, Escape closes
         // it and does NOT stop a running turn.
         if self.file_panel.is_some() {
-            self.file_panel = None;
-            cx.notify();
+            self.close_file_panel(window, cx);
             return;
         }
         self.stop(window, cx);
