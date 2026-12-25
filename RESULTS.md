@@ -4555,6 +4555,6 @@ No share of failures grew, so it stays on. The time per step did not fall; more 
 3 real faults, no false one, 1 doubtful.
 
 - Limits: two trials and four real uses; in both trials it called clean a part that had a fault; the reviewer is told to change nothing, but nothing blocks it.
-- In `c7521ac` it missed a second fault beside the one it found: a failed action hid the real state of the model. A person found it while checking the report.
+- In `c7521ac` it missed a second fault beside the one it found: a failed action hid the real state of the model. Claude found it while checking the report.
 - The first fix for `51bc78e` covered only a file without changes; the crowded header needed a second one.
 - Do not use Fix on code that stops the model server: a test that acts as the user would stop the model that runs the agent. Write the task by hand and test it on screen.

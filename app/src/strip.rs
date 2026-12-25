@@ -601,7 +601,7 @@ fn strip_separator() -> Div {
 /// tint as background, the cells' 18 px of padding, and a 1 px
 /// `dock_cell_sep` line under it. With the session's `context_parts`: the
 /// chart of the history, the two columns of rows (the six kinds and what
-/// weighs the most in the context now) and the "Summarize now" button.
+/// weighs the most in the context now) and the "Compact now" button.
 /// Without them: one muted line — the count appears after the next reply.
 /// Probed as `context-detail`.
 ///
@@ -660,9 +660,9 @@ fn context_detail_block(
 }
 
 /// The context detail task's header row: the "CONTEXT PER STEP" title and,
-/// at the right, the "Summarize now" button — the look of the dock's other
+/// at the right, the "Compact now" button — the look of the dock's other
 /// controls (`DOCK_CONTROL_H` high), which calls `send_compact` with
-/// `from_button` true. While a turn runs its text is "Summarize after this
+/// `from_button` true. While a turn runs its text is "Compact after this
 /// turn", because the engine queues it. Probed as `context-detail-button`.
 /// The 2026-12-24 visual fix: the button carries a 1 px border in the
 /// context colour at alpha 0.5 and its fill at alpha 0.10 (0.20 on hover) —
@@ -673,9 +673,9 @@ fn context_detail_header(
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Div {
     let label = if running {
-        "Summarize after this turn"
+        "Compact after this turn"
     } else {
-        "Summarize now"
+        "Compact now"
     };
     let context = theme::dock_cell_context_color();
     let weak_btn = weak;
@@ -1573,7 +1573,7 @@ impl ChatView {
                     chat.state.tokens_cached,
                     chat.state.step_rates.clone(),
                     // The context detail task: the turn's running flag
-                    // tells the "Summarize now" button what to say, and
+                    // tells the "Compact now" button what to say, and
                     // the history feeds its chart.
                     chat.running,
                     chat.state.context_history.clone(),
@@ -1609,8 +1609,8 @@ impl ChatView {
         };
         // CONTEXT, dock cells task STEP 2 and the 2026-12-24 task: the
         // muted text right after the label — the tokens over the window and
-        // the tokens left until the engine summarizes ("46K of 131K · 61K
-        // until it summarizes"); row 3 is the legend of the parts bar.
+        // the tokens left until the engine compacts ("46K of 131K · 61K
+        // until it compacts"); row 3 is the legend of the parts bar.
         let context_muted = state::context_use(
             context_tokens,
             CONTEXT_WINDOW,

@@ -2481,7 +2481,7 @@ pub fn speed_detail(avg: Option<u32>, cache: Option<u8>, written: u64) -> (Strin
 /// The 2026-12-24 task: the CONTEXT cell's muted line, after the label —
 /// the tokens over the window and, when the engine's summarize point is
 /// known, how many tokens remain until it: "46K of 131K · 61K until it
-/// summarizes". At or over the summarize point the line ends "· summarizes
+/// compacts". At or over the summarize point the line ends "· compacts
 /// next". Without a usage sample the first figure is the dash.
 pub fn context_use(tokens: Option<u64>, window: u64, compact_at: Option<u64>) -> String {
     let used = match tokens {
@@ -2490,10 +2490,10 @@ pub fn context_use(tokens: Option<u64>, window: u64, compact_at: Option<u64>) ->
     };
     let tail = match (tokens, compact_at) {
         (Some(tokens), Some(compact_at)) if tokens >= compact_at => {
-            " · summarizes next".to_string()
+            " · compacts next".to_string()
         }
         (Some(tokens), Some(compact_at)) => {
-            format!(" · {} until it summarizes", short_number(compact_at - tokens))
+            format!(" · {} until it compacts", short_number(compact_at - tokens))
         }
         _ => String::new(),
     };
@@ -4222,18 +4222,17 @@ mod tests {
     }
 
     /// The 2026-12-24 task: the CONTEXT cell's muted line — the tokens over
-    /// the window and the tokens left until the engine summarizes; "sum-
-    /// marizes next" at or over the summarize point; the dash without a
-    /// usage sample.
+    /// the window and the tokens left until the engine compacts; "compacts
+    /// next" at or over the summarize point; the dash without a usage sample.
     #[test]
     fn context_use_reports_tokens_and_summarize_point() {
         assert_eq!(
             context_use(Some(46_000), 131_072, Some(107_520)),
-            "46K of 131K · 61K until it summarizes"
+            "46K of 131K · 61K until it compacts"
         );
         assert_eq!(
             context_use(Some(110_000), 131_072, Some(107_520)),
-            "110K of 131K · summarizes next"
+            "110K of 131K · compacts next"
         );
         assert_eq!(context_use(Some(46_000), 131_072, None), "46K of 131K");
         assert_eq!(context_use(None, 131_072, None), "— of 131K");

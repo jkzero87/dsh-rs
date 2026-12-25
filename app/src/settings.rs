@@ -498,7 +498,7 @@ fn card(
         .and_then(|chat| chat.state.context_parts)
         .map(|parts| {
             format!(
-                "{}, summarizes at {}",
+                "{}, compacts at {}",
                 state::short_number(parts.window),
                 state::short_number(parts.compact_at)
             )

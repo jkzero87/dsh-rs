@@ -93,7 +93,7 @@ pub(crate) struct PopupItem {
 /// The command list, in the order the task names it, each with the short
 /// description the popup shows beside it.
 pub(crate) const COMMANDS: &[(&str, &str)] = &[
-    ("/compact", "summarize the session, keeping <what>"),
+    ("/compact", "compact the session, keeping <what>"),
     ("/new", "start a new session"),
     ("/stop", "stop the running turn"),
     ("/folder", "choose the session folder"),

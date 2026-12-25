@@ -336,7 +336,7 @@ impl ChatView {
     /// not have the session open, and a compact that beats the resume would
     /// answer the not-open error.
     ///
-    /// `from_button`: the CONTEXT detail's "Summarize now" button calls it
+    /// `from_button`: the CONTEXT detail's "Compact now" button calls it
     /// with true. Then the text box is not cleaned or focused and
     /// `chat.draft` is not touched — whatever is typed there stays, since
     /// the button never wrote it. Everything else stays: the resume, the

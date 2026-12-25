@@ -1268,7 +1268,7 @@ async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
     // Row 1 — CONTEXT: label + muted text + value; SPEED: label + value.
     // The longest muted text is the one with the summarize point.
     let context_row1 = label_at("CONTEXT")
-        + detail_at("46K of 131K · 61K until it summarizes")
+        + detail_at("46K of 131K · 61K until it compacts")
         + value_at("100%");
     assert!(
         context_row1 + gap <= context,
@@ -6152,7 +6152,7 @@ async fn a_compact_in_a_session_with_no_messages_says_there_is_nothing_to_compac
     );
 }
 
-/// The context detail task: the "Summarize now" button calls `send_compact`
+/// The context detail task: the "Compact now" button calls `send_compact`
 /// with `from_button` true — the text box keeps its text (no clean, no focus
 /// steal) and the draft stays the user's; the ordinary compact still cleans
 /// the text box and clears the draft.
