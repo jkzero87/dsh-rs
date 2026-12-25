@@ -1415,8 +1415,22 @@ async fn context_detail_at_1700px(cx: &mut TestAppContext) {
                 compact_at: 107_520,
                 window: 131_072,
             });
-            // A few steps of history for the chart, the newest at the right.
-            state.context_history = vec![12_000, 24_000, 38_000, 46_000];
+            // A few steps of history for the chart, the newest at the
+            // right — the 2026-12-24 chart task: the parts of each step,
+            // not its total. The newest step is the session's split; the
+            // older ones carry less files.
+            let step = |files: u64| ContextParts {
+                files,
+                thinking: 9_000,
+                actions: 3_000,
+                yours: 1_000,
+                notes: 0,
+                rules: 5_000,
+                compact_at: 107_520,
+                window: 131_072,
+            };
+            state.context_history =
+                vec![step(4_000), step(12_000), step(24_000), step(28_000)];
             // The largest list: three entries, largest first — the detail
             // draws the two columns side by side.
             state.context_largest = vec![
@@ -1552,6 +1566,23 @@ async fn context_detail_at_1700px(cx: &mut TestAppContext) {
         near(mark_from_bottom, 107_520. / 131_072. * 72.),
         "the mark is not at the summarize point of the chart: {mark_from_bottom} px of {chart_h}"
     );
+
+    // The 2026-12-24 visual fix: the legend row's texts are not taller
+    // than the row — the 15 px texts carry the row's line height, so the
+    // "g" of "Thinking" keeps its tail. Each legend item is probed as
+    // `cell-context-legend-item-{key}`; notes, at zero tokens, draws no
+    // item.
+    let legend_row = get("cell-context-detail");
+    let row_h = f32::from(legend_row.size.height);
+    for key in ["files", "thinking", "actions", "yours", "rules"] {
+        let item = get(&format!("cell-context-legend-item-{key}"));
+        assert!(
+            f32::from(item.size.height) <= row_h + 1.,
+            "the {key} legend item is taller than the row: {:?} vs {:?}",
+            item,
+            legend_row
+        );
+    }
 
     // The dock still ends at the window's bottom edge: the block pushed the
     // transcript up, it did not float over it.

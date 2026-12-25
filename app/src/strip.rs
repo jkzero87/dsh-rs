@@ -268,6 +268,7 @@ fn strip_cell(
                         .font_family(theme::DOSSIS_FAMILY)
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(theme::DOCK_DETAIL_SIZE)
+                        .line_height(theme::DOCK_CELL_ROW3_H)
                         .text_color(theme::dock_cell_muted())
                         .child(detail_left),
                 )
@@ -279,6 +280,7 @@ fn strip_cell(
                         .font_family(theme::DOSSIS_FAMILY)
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(theme::DOCK_DETAIL_SIZE)
+                        .line_height(theme::DOCK_CELL_ROW3_H)
                         .text_color(theme::dock_cell_muted())
                         .child(detail_right),
                 ),
@@ -451,8 +453,15 @@ fn strip_parts_bar(
 /// radius 2 in the kind's colour, the name and the tokens of the kind.
 /// 6 px inside an item, 14 px between items; the items wrap inside the
 /// fixed row height with overflow hidden, so an item that does not fit
-/// disappears whole and is never cut in half.
-fn strip_legend(parts: &ContextParts) -> Div {
+/// disappears whole and is never cut in half. The 2026-12-24 visual fix:
+/// the two texts of each item carry the row's line height
+/// (`DOCK_CELL_ROW3_H`), so the 15 px texts sit in the 19 px row and the
+/// "g" of "Thinking" keeps its tail. Each item is probed as
+/// `cell-context-legend-item-{key}` for the layout test.
+fn strip_legend(
+    parts: &ContextParts,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
     let kinds = strip_kinds(parts);
     let mut legend = div()
         .flex()
@@ -460,13 +469,17 @@ fn strip_legend(parts: &ContextParts) -> Div {
         .items_center()
         .flex_wrap()
         .gap_3p5();
-    for (_key, name, _explanation, color, tokens) in kinds {
+    for (key, name, _explanation, color, tokens) in kinds {
         if tokens == 0 {
             continue;
         }
         let tokens = state::short_number(tokens);
         legend = legend.child(
             div()
+                .on_prepaint(probe_hook(
+                    probe,
+                    format!("cell-context-legend-item-{key}"),
+                ))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -485,6 +498,7 @@ fn strip_legend(parts: &ContextParts) -> Div {
                         .font_family(theme::DOSSIS_FAMILY)
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(theme::DOCK_DETAIL_SIZE)
+                        .line_height(theme::DOCK_CELL_ROW3_H)
                         .text_color(theme::dock_cell_muted())
                         .child(name),
                 )
@@ -494,6 +508,7 @@ fn strip_legend(parts: &ContextParts) -> Div {
                         .font_family(theme::DOSSIS_FAMILY)
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(theme::DOCK_DETAIL_SIZE)
+                        .line_height(theme::DOCK_CELL_ROW3_H)
                         .text_color(theme::dock_cell_muted())
                         .child(tokens),
                 ),
@@ -591,7 +606,7 @@ fn strip_separator() -> Div {
 /// Probed as `context-detail`.
 fn context_detail_block(
     parts: Option<&ContextParts>,
-    history: &[u64],
+    history: &[ContextParts],
     largest: &[(String, u64)],
     running: bool,
     weak: WeakEntity<ChatView>,
@@ -638,6 +653,9 @@ fn context_detail_block(
 /// controls (`DOCK_CONTROL_H` high), which calls `send_compact` with
 /// `from_button` true. While a turn runs its text is "Summarize after this
 /// turn", because the engine queues it. Probed as `context-detail-button`.
+/// The 2026-12-24 visual fix: the button carries a 1 px border in the
+/// context colour at alpha 0.5 and its fill at alpha 0.10 (0.20 on hover) —
+/// before it had no border and no fill, so it did not look like a button.
 fn context_detail_header(
     running: bool,
     weak: WeakEntity<ChatView>,
@@ -648,6 +666,7 @@ fn context_detail_header(
     } else {
         "Summarize now"
     };
+    let context = theme::dock_cell_context_color();
     let weak_btn = weak;
     div()
         .flex()
@@ -676,8 +695,11 @@ fn context_detail_header(
                 .text_size(px(15.))
                 .rounded(px(6.))
                 .px(theme::DOCK_CHIP_PAD_X)
+                .border_1()
+                .border_color(context.alpha(0.5))
+                .bg(context.alpha(0.10))
                 .text_color(theme::dock_cell_context_color())
-                .hover(|style| style.bg(theme::dock_control_hover_bg()))
+                .hover(move |style| style.bg(context.alpha(0.20)))
                 .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                     if let Some(view) = weak_btn.upgrade() {
                         view.update(cx, |view, cx| {
@@ -691,24 +713,43 @@ fn context_detail_header(
         )
 }
 
-/// The context detail task's chart: one column per step — the session's
-/// `context_history` totals, the newest at the right edge — on 120 equal
-/// slots filled from the right, like [`strip_columns_chart`], on the
-/// `dock_bar_track` colour. A column's height is the total / window of the
-/// 72 px, in `dock_part_files`; the newest one in `nn_ink`. The amber line
-/// is 1 px high, absolutely placed at compact_at / window from the bottom —
-/// where the engine summarizes. Probed as `context-detail-chart` and
+/// The context detail task's chart, the 2026-12-24 chart task: one column
+/// per step — the session's `context_history` parts, the newest at the
+/// right edge — on 120 equal slots filled from the right, like
+/// [`strip_columns_chart`], on the `dock_bar_track` colour. Each column is
+/// a stack of its kinds, from the bottom up in the order of [`strip_kinds`]
+/// — files, thinking, actions, yours, notes, rules — each piece its tokens
+/// / window of the 72 px, in the kind's colour; a kind at zero draws no
+/// piece. The newest column keeps its colours at full strength, the older
+/// ones at opacity 0.75. A column 4 px wide or more leaves 1 px of the
+/// track visible between columns, so the steps can be told apart; below
+/// that, no gap. The amber line is 2 px high, in front of the columns,
+/// absolutely placed at compact_at / window from the bottom — where the
+/// engine summarizes. Probed as `context-detail-chart` and
 /// `context-detail-mark`.
 fn context_detail_chart(
     parts: &ContextParts,
-    history: &[u64],
+    history: &[ContextParts],
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Div {
     const SLOTS: usize = 120;
     const CHART_H: f32 = 72.;
     // The engine guarantees a window above zero (`context_parts_from`
-    // rejects it), so the division never divides by zero.
+    // rejects it), so the divisions never divide by zero.
     let window = parts.window.max(1) as f64;
+    // The gap decision: the 120 slots share the chart's width — the chat
+    // column's width (the dock spans it edge to edge) minus the detail
+    // block's two 18 px paddings — read from the previous frame's probe,
+    // like `current_reading_width` reads the chat column; a missing probe
+    // (the first frame) means roomy. A column 4 px wide or more leaves
+    // 1 px of the track visible between columns; below that, no gap.
+    let chart_w = probe
+        .borrow()
+        .get("chat-column")
+        .map(|b| f32::from(b.size.width))
+        .unwrap_or(f32::MAX)
+        - 2. * f32::from(theme::DOCK_CELL_PADDING);
+    let gap = if chart_w / SLOTS as f32 >= 4. { 1. } else { 0. };
     let mut chart = div()
         .on_prepaint(probe_hook(probe, "context-detail-chart".into()))
         .w_full()
@@ -719,29 +760,42 @@ fn context_detail_chart(
         .overflow_hidden()
         .flex()
         .flex_row()
-        .items_end();
-    // The history shows the last 120 totals; the newest sits at the right
+        .items_end()
+        .when(gap > 0., |this| this.gap(px(gap)));
+    // The history shows the last 120 steps; the newest sits at the right
     // edge, like the SPEED chart's columns.
     let shown = &history[history.len().saturating_sub(SLOTS)..];
     for slot in 0..SLOTS {
-        // Counting from the right, slot `SLOTS - 1` is the newest total:
-        // the total for this slot sits `SLOTS - 1 - slot` slots from the
-        // right edge, when the history holds that many totals.
+        // Counting from the right, slot `SLOTS - 1` is the newest step:
+        // its parts sit `SLOTS - 1 - slot` slots from the right edge, when
+        // the history holds that many steps.
         let offset = (SLOTS - 1 - slot) as isize;
         let child = if offset < shown.len() as isize {
-            let total = shown[shown.len() - 1 - offset as usize];
-            let height = (total as f64 / window).clamp(0.0, 1.0) as f32 * CHART_H;
-            let color = if offset == 0 {
-                theme::nn_ink()
-            } else {
-                theme::dock_part_files()
-            };
-            Some(div().w_full().h(px(height)).bg(color))
+            let step = shown[shown.len() - 1 - offset as usize];
+            // The step's own window: the engine's window at that step.
+            let step_window = step.window.max(1) as f64;
+            // The stack, bottom up in the order of `strip_kinds`: the
+            // flex column lays its children top down, so the kinds go in
+            // reverse — files at the bottom, rules at the top. The newest
+            // column keeps its colours at full strength; the older ones
+            // take opacity 0.75.
+            let opacity = if offset == 0 { 1.0 } else { 0.75 };
+            let mut column = div().w_full().flex().flex_col();
+            for (_key, _name, _explanation, color, tokens) in
+                strip_kinds(&step).into_iter().rev()
+            {
+                if tokens == 0 {
+                    continue;
+                }
+                let height = (tokens as f64 / step_window).clamp(0.0, 1.0) as f32 * CHART_H;
+                column = column.child(div().w_full().h(px(height)).bg(color.alpha(opacity)));
+            }
+            Some(column)
         } else {
             None
         };
         // One of the 120 slots: equal width, the column (when the slot
-        // holds a total) filling it from the bottom. Empty slots stay
+        // holds a step) filling it from the bottom. Empty slots stay
         // empty.
         chart = chart.child(
             div()
@@ -753,7 +807,8 @@ fn context_detail_chart(
                 .children(child),
         );
     }
-    // The amber line: where the engine summarizes, from the bottom.
+    // The amber line: where the engine summarizes, from the bottom — in
+    // front of the columns, 2 px high.
     let mark = (parts.compact_at as f64 / window).clamp(0.0, 1.0) as f32;
     chart = chart.child(
         div()
@@ -761,7 +816,7 @@ fn context_detail_chart(
             .absolute()
             .left_0()
             .w_full()
-            .h(px(1.))
+            .h(px(2.))
             .bottom(px(mark * CHART_H))
             .bg(theme::nn_amber()),
     );
@@ -1538,7 +1593,7 @@ impl ChatView {
                 },
             ),
         };
-        let context_legend = context_parts.map(|parts| strip_legend(&parts));
+        let context_legend = context_parts.map(|parts| strip_legend(&parts, &probe));
 
         // SPEED, dock cells task STEP 2 and the 2026-12-24 task: the detail
         // in two parts — "avg 180 · cache 97%" at the left edge, the tokens

@@ -546,11 +546,13 @@ pub struct ChatState {
     /// `context/parts` split, sent after each assistant/message. `None`
     /// until the first event; `compaction/end` clears it.
     pub context_parts: Option<ContextParts>,
-    /// The context detail task: the `total` of the last valid `context/parts`
-    /// events, newest last — the detail block's chart. `compaction/end` does
-    /// not clear it: the drop after a compaction is what the chart shows.
-    /// At most the last 120 totals.
-    pub context_history: Vec<u64>,
+    /// The context detail task: the parts of the last valid `context/parts`
+    /// events, newest last — the detail block's chart. The 2026-12-24 chart
+    /// task: the history keeps the parts, not the `total`, so the chart can
+    /// draw each step as a stack of its kinds. `compaction/end` does not
+    /// clear it: the drop after a compaction is what the chart shows. At
+    /// most the last 120 steps.
+    pub context_history: Vec<ContextParts>,
     /// The context detail task: what weighs the most in the context now —
     /// the `context/parts` event's `largest` list, label and tokens, largest
     /// first, a path inside the session's folder shown relative to it.
@@ -1100,14 +1102,15 @@ impl ChatState {
             "context/parts" => {
                 if let Some(parts) = self.context_parts_from(&data) {
                     self.context_parts = Some(parts);
-                    // The context detail task: the event's `total` joins the
-                    // history the detail chart draws. At most the last 120.
-                    if let Some(total) = data.get("total").and_then(Value::as_u64) {
-                        self.context_history.push(total);
-                        if self.context_history.len() > 120 {
-                            let excess = self.context_history.len() - 120;
-                            self.context_history.drain(..excess);
-                        }
+                    // The context detail task: the event's parts join the
+                    // history the detail chart draws — the 2026-12-24 chart
+                    // task draws each step as a stack of its kinds, so the
+                    // history keeps the parts, not the `total`. At most the
+                    // last 120 steps.
+                    self.context_history.push(parts);
+                    if self.context_history.len() > 120 {
+                        let excess = self.context_history.len() - 120;
+                        self.context_history.drain(..excess);
                     }
                     // The context detail task: what weighs the most, the
                     // event's `largest` list — label and tokens, largest
@@ -4044,14 +4047,15 @@ mod tests {
         assert_eq!(st.context_parts, None);
     }
 
-    /// The context detail task: the history keeps the last 120 valid
-    /// `context/parts` totals — newest last — and `compaction/end` does not
-    /// clear it: the drop after a compaction is what the detail chart shows.
+    /// The context detail task, the 2026-12-24 chart task: the history
+    /// keeps the last 120 valid `context/parts` steps — their parts, not
+    /// their totals — newest last, and `compaction/end` does not clear it:
+    /// the drop after a compaction is what the detail chart shows.
     #[test]
     fn context_history_keeps_the_last_120_and_survives_compaction() {
         let mut st = ChatState::new("");
         assert!(st.context_history.is_empty());
-        // 125 valid events: only the last 120 totals stay, newest last.
+        // 125 valid events: only the last 120 steps stay, newest last.
         for total in 1..=125 {
             st.apply(AppMsg::Event(env(
                 "context/parts",
@@ -4062,20 +4066,20 @@ mod tests {
             )));
         }
         assert_eq!(st.context_history.len(), 120);
-        assert_eq!(st.context_history.first(), Some(&6));
-        assert_eq!(st.context_history.last(), Some(&125));
+        assert_eq!(st.context_history.first().map(|p| p.files), Some(6));
+        assert_eq!(st.context_history.last().map(|p| p.files), Some(125));
         // An invalid event (a zero window) adds nothing.
         st.apply(AppMsg::Event(env(
             "context/parts",
             json!({ "total": 999, "compactAt": 0, "window": 0,
                     "parts": { "files": 1 } }),
         )));
-        assert_eq!(st.context_history.last(), Some(&125));
+        assert_eq!(st.context_history.last().map(|p| p.files), Some(125));
         // The compaction ends: the split is cleared, the history stays.
         st.apply(AppMsg::Event(env("compaction/end", json!({ "turn": 1 }))));
         assert_eq!(st.context_parts, None);
         assert_eq!(st.context_history.len(), 120);
-        assert_eq!(st.context_history.last(), Some(&125));
+        assert_eq!(st.context_history.last().map(|p| p.files), Some(125));
     }
 
     /// Status strip (STEP 3): the token totals fold through the real event
