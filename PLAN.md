@@ -104,6 +104,9 @@ Done today, each with its commit:
 - The logo above New session, a card per chat, a bigger New session button and Ctrl+N — `bfce7ac`, `a9f4942`.
 - Neon over darkness, the glass sign, big centred flames and a centred end sign — `4bd2430`, `1c8feba`.
 - A wide start box, one colour per effort, the new name and a menu button of its own — `ea993af`, `c9a2877`.
+- Opaque settings, a custom reading width and a quieter tooltip — `d708bb6`.
+- The wallpaper centred on the chat — `dfa2ff3`.
+- A green folder, the model's name in purple with a lit LED, and low by default for new sessions — `02a7cfb`, `08ff369`, `60e8918`, `d1f5fd0`.
 
 **Settings (three parts)**
 - Part 1, settings for new sessions and look — `f08835f`.
@@ -125,14 +128,25 @@ Done today, each with its commit:
 - The context estimate counted the last reply twice; it now counts it once — `1b1aeef`.
 - Own draft model: a capture mode for the training rows and the DFlash2 trainer with resume and weights by written tokens; trained and A/B tested against v3, a tie, so v3 stays — `39919bc`, `f865906`, `ba96334`, `52eb578`.
 - Where the time goes, a profile over the engine and the last sessions — `0042128`.
+- Close a thought that only repeats itself — `899baf8`, merged in `debf1ca`.
+
+**The model from the text box**
+- Which model and engine are up — `a2a1959`.
+- Start and stop them from the text box — `c7521ac`.
+
+**The file panel**
+- Open a file beside the chat — `2f8c2f6`, `9222619`.
+- Marks on the changes, and it follows the file — `45a97b1`, `3f3e0a0`.
+- The changed files of a turn open in it — `5f6e21b`.
+- Drag its width and ask about its lines — `51bc78e`.
 
 **Tools**
 - gpu_check brings back the engine that was running — `d09bf57`.
 
 **Still open**
-- Forget by use is on trial: 10 real sessions counted from `1b1aeef`, then the rule in RESULTS.md decides. `python3 tools/reread.py` prints the figure.
-- gpu_check restores the engine that was running: not tested yet with a real GPU run.
+- Forget by use: 8 of the 10 sessions that pruned are done, and 2.4% was read again so far (limit 10.6%).
 - The own draft model waits for more data; v3 stays in use.
+- think-stop stays on; that it saves time is not shown yet.
 - Model choice (item 4 of "Order of work").
 
 ## Order of work

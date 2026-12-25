@@ -4492,10 +4492,19 @@ What this does not show: a third of the cuts are what length alone would give, s
 - What a pass costs: the two empty MOREs in the old logs read their prompt in 1.4 and 0.2 ms, because nothing is read again. One window goes without drafts, and the grammar starts again: not measured. The 1,679 long thoughts would have taken about 8,400 extra passes; every 10 ms per pass is 0.09% of the model time. Closing at the end of a slice, not at the exact character, leaves 9.1% of the 9.8% saved.
 - `repeat.rs` and the tool cut at the same character in all the 1,886 long thoughts of the logs (541 cuts).
 
-One short check on the real engine, with the real cost of each pass: `tools/gpu_check.sh --max-minutes 10 think-stop -- python3 tools/think_check.py`. Not run yet; its dry run went through the fake engine.
+One short check on the real engine, with the real cost of each pass: `tools/gpu_check.sh --max-minutes 10 think-stop -- python3 tools/think_check.py`. Run on the real engine and it passed: a tool call crossed a slice and kept its grammar.
 
 How it will be judged: `python3 tools/think_trial.py`. It finds the start by itself (the first server log that says `think-stop on`) and compares the first 10 real sessions after it with the 20 before: model time per step, tool calls that fail, edits that fail or are repeated. The tasks that had to be corrected are counted by hand; `--turns` prints the later messages. When either share of failures grows by more than a fifth, the default becomes off.
 
 The rule is weak on small counts: 20 sessions have about 390 edits and 13 bad ones, so a few more by chance pass the fifth. The command prints the counts beside the shares.
 
-Not proven: that it works on the real engine (no model ran, only the fakes), that the answers are as good after an early close, and that the time is saved and not spent again in the next step.
+Not proven: that the answers are as good after an early close, and that the time is saved and not spent again in the next step.
+
+**The verdict (2026-12-24)**
+
+| | sessions | steps | time/step | thought (chars) | closed per 100 | failed | edits bad |
+|---|---|---|---|---|---|---|---|
+| before | 20 | 2499 | 4.68 s | 2278 | 0.5 | 1.2% (34/2834) | 2.6% (10/385) |
+| with | 10 | 757 | 4.75 s | 2564 | 5.8 | 1.0% (9/904) | 0.6% (1/163) |
+
+No share of failures grew, so it stays on. The time per step did not fall; more of these sessions ran at effort high, so the two rows are not equal work, and the saving is not shown. The two empty MOREs and the slices cost 2.4 s over 405 continuations. On the real engine `think_check.py` passed: a tool call crossed a slice and kept its grammar.

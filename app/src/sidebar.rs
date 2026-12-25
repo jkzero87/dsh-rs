@@ -520,9 +520,10 @@ impl ChatView {
                 // photo and the wash are both absolute, so the wash covers
                 // the photo instead of being laid out below it and clipped
                 // away at the window edge (Juan 2026-12-19). The photo is
-                // window-sized and pulled up by the title bar height, so
-                // the blurred picture lines up with the wallpaper behind
-                // the chat; the sidebar's overflow-hidden clips it (and it
+                // window-sized and pulled up by the title bar height. The
+                // blurred picture does not line up with the wallpaper any
+                // more: since `dfa2ff3` the wallpaper is centred on the
+                // chat. The sidebar's overflow-hidden clips it (and it
                 // follows window resizes, read from `window.bounds()` every
                 // frame). GPUI has no object-position, so the crop is
                 // centred instead of the skin's `center 55%` (RESULTS.md,
