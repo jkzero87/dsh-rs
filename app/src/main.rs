@@ -2257,7 +2257,14 @@ impl Render for ChatView {
         // no object-position, so the crop is centred instead of the skin's
         // `center 55%` (RESULTS.md). A missing or failing file leaves the
         // base colour and the veil; the layout test covers that.
+        // Wallpaper centred on the chat (Juan 2026-12-24): with the sidebar
+        // open the layer starts at the sidebar's right edge and takes the
+        // rest of the window, so the cover-fit picture is centred on the
+        // chat column instead of the whole window. The sidebar keeps its
+        // own blurred photo (sidebar.rs) — the two pictures no longer line
+        // up — and the veil below stays over the whole window.
         let wallpaper = self.theme_dir.join("wallpaper.jpg");
+        let sidebar_shown = self.sidebar;
         div()
             .key_context(CHAT_CONTEXT)
             .track_focus(&self.root_focus)
@@ -2292,14 +2299,21 @@ impl Render for ChatView {
             .font_weight(FontWeight::MEDIUM)
             .flex()
             .flex_col()
-            .child(
-                div()
+            .child({
+                // Wallpaper centred on the chat (Juan 2026-12-24): with the
+                // sidebar open the layer starts at the sidebar's right edge
+                // (`sidebar_width`) and reaches the window's right edge, at
+                // the window's full height; the cover-fit picture then sits
+                // centred on the chat column by itself. Hidden sidebar: the
+                // whole window, as before. The layer clips its own overflow.
+                let mut layer = div()
                     .absolute()
                     .top_0()
-                    .left_0()
-                    .size_full()
-                    // Layout test: the sidebar photo must line up with this
-                    // layer, so both bounds are captured and compared.
+                    .bottom_0()
+                    .overflow_hidden()
+                    // Layout test: the wallpaper is centred on the chat, so
+                    // its bounds are captured and compared with the sidebar's
+                    // right edge and the chat column's middle.
                     .on_prepaint({
                         let probe = probe.clone();
                         move |bounds, _, _| {
@@ -2311,8 +2325,14 @@ impl Render for ChatView {
                             .size_full()
                             .object_fit(ObjectFit::Cover)
                             .with_fallback(|| div().into_any_element()),
-                    ),
-            )
+                    );
+                if sidebar_shown {
+                    layer = layer.left(px(sidebar_width)).right_0();
+                } else {
+                    layer = layer.left_0().right_0();
+                }
+                layer
+            })
             .child(
                 div()
                     .absolute()

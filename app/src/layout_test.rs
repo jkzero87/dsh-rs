@@ -197,22 +197,29 @@ async fn missing_theme_files_keep_the_layout(cx: &mut TestAppContext) {
     }
 }
 
+/// Wallpaper centred on the chat (Juan 2026-12-24): the wash still covers
+/// the sidebar exactly, but the wallpaper layer no longer covers the whole
+/// window — with the sidebar open it starts at the sidebar's right edge and
+/// reaches the window's right edge, so its middle is the chat column's
+/// middle. With the sidebar hidden it covers the whole window again.
 #[gpui_kit::test]
-async fn wash_covers_sidebar_and_photo_lines_up_with_wallpaper(
+async fn wash_covers_sidebar_and_wallpaper_is_centred_on_the_chat(
     cx: &mut TestAppContext,
 ) {
-    // Piece 10 step 5 fixes (Juan 2026-12-19): the wash must sit over the
-    // photo (both absolute now) and cover exactly the sidebar; the photo is
-    // window-sized and lifted by the title bar height, so its bounds equal
-    // the main wallpaper's — the sidebar clips the overflow.
     let capture = probe();
     let cap = capture.clone();
-    open_draw_and_check(cx, move |window, cx| {
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
         cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
     })
     .await;
+
+    // Frame 1: the sidebar open — the wallpaper spans the chat area.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
     let bounds = capture.borrow();
-    for name in ["sidebar", "wash", "photo", "wallpaper"] {
+    for name in ["sidebar", "wash", "wallpaper", "chat-column"] {
         assert!(
             bounds.contains_key(name),
             "no bounds captured for `{name}`; captured: {:?}",
@@ -225,12 +232,49 @@ async fn wash_covers_sidebar_and_photo_lines_up_with_wallpaper(
         wash, sidebar,
         "the wash does not cover the sidebar: wash {wash:?}, sidebar {sidebar:?}"
     );
-    let photo = bounds["photo"];
     let wallpaper = bounds["wallpaper"];
-    assert_eq!(
-        photo, wallpaper,
-        "the sidebar photo does not line up with the main wallpaper: \
-         photo {photo:?}, wallpaper {wallpaper:?}"
+    let column = bounds["chat-column"];
+    let sidebar_right = sidebar.origin.x + sidebar.size.width;
+    assert!(
+        (f32::from(wallpaper.origin.x) - f32::from(sidebar_right)).abs() <= 1.,
+        "the wallpaper does not start at the sidebar's right edge: \
+         wallpaper {wallpaper:?}, sidebar {sidebar:?}"
+    );
+    assert!(
+        (f32::from(wallpaper.origin.x) + f32::from(wallpaper.size.width) - WIDTH).abs() <= 1.,
+        "the wallpaper does not reach the window's right edge: {wallpaper:?}"
+    );
+    let wallpaper_middle = f32::from(wallpaper.origin.x) + f32::from(wallpaper.size.width) / 2.;
+    let column_middle = f32::from(column.origin.x) + f32::from(column.size.width) / 2.;
+    assert!(
+        (wallpaper_middle - column_middle).abs() <= 1.,
+        "the wallpaper is not centred on the chat column: \
+         wallpaper {wallpaper:?}, column {column:?}"
+    );
+    drop(bounds);
+
+    // Frame 2: the sidebar hidden — the wallpaper covers the whole window.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.sidebar = false;
+            cx.notify();
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let wallpaper = bounds["wallpaper"];
+    assert!(
+        f32::from(wallpaper.origin.x) <= 1. && f32::from(wallpaper.origin.y) <= 1.,
+        "the wallpaper does not start at the window's top-left without the sidebar: {wallpaper:?}"
+    );
+    assert!(
+        (f32::from(wallpaper.origin.x) + f32::from(wallpaper.size.width) - WIDTH).abs() <= 1.
+            && (f32::from(wallpaper.origin.y) + f32::from(wallpaper.size.height) - HEIGHT).abs()
+                <= 1.,
+        "the wallpaper does not cover the whole window without the sidebar: {wallpaper:?}"
     );
 }
 
