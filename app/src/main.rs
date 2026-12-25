@@ -1584,11 +1584,18 @@ impl ChatView {
             .unwrap_or_default();
         let textarea = self.textarea.clone();
         let window_handle = self.window_handle;
-        let _ = cx.update_window(window_handle, |_, window, cx| {
-            textarea.update(cx, |s, cx| {
-                s.set_value(draft, window, cx);
-                s.focus(window, cx);
-            });
+        // A click runs inside `update_window`, so the window is already being
+        // updated and a second `update_window` on it fails; defer the composer
+        // write to when the click has ended and the window is free.
+        cx.defer(move |cx| {
+            if let Err(error) = cx.update_window(window_handle, |_, window, cx| {
+                textarea.update(cx, |s, cx| {
+                    s.set_value(draft, window, cx);
+                    s.focus(window, cx);
+                });
+            }) {
+                eprintln!("activate: the composer write failed: {error}");
+            }
         });
         cx.notify();
     }

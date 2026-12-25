@@ -5397,7 +5397,7 @@ async fn start_review_opens_a_session_with_the_prompt_ready(cx: &mut TestAppCont
     let check_dir = temp.clone();
     let capture = probe();
     let cap = capture.clone();
-    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
         cx.new(|cx| {
             let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
             view.reviews_dir = temp.clone();
@@ -5430,7 +5430,12 @@ async fn start_review_opens_a_session_with_the_prompt_ready(cx: &mut TestAppCont
     .await;
 
     let old_id = cx.update(|app| view.update(app, |v, _| v.active.clone()));
-    cx.update(|app| view.update(app, |v, cx| v.start_review(1, cx)));
+    // A click runs inside `update_window`; the review action is called there,
+    // as the button's handler does.
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| v.start_review(1, cx))
+    })
+    .unwrap();
 
     // The new session is on screen: another id, the effort "high", the
     // reviewed session's folder, and no messages.
@@ -5476,6 +5481,58 @@ async fn start_review_opens_a_session_with_the_prompt_ready(cx: &mut TestAppCont
         diff_path.display()
     );
     let _ = std::fs::remove_dir_all(&check_dir);
+}
+
+/// Draft travel (Juan 2026-12-25): a click that changes the session puts that
+/// session's draft in the composer. A click runs inside `update_window`, so the
+/// activation is called there and the composer is read in a later update.
+#[gpui_kit::test]
+async fn activating_a_session_restores_its_draft_in_the_composer(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+    let a_id = cx.update(|app| {
+        view.update(app, |v, _| v.active.clone().expect("the first session"))
+    });
+
+    // Session A has "draft A" typed in the composer.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea
+                .update(cx, |t, cx| t.set_value("draft A", window, cx));
+        });
+    })
+    .unwrap();
+
+    // Session B exists with no draft.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            v.ensure_session("session-b");
+        })
+    });
+
+    // A click activates B: the composer empties.
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| v.activate("session-b", cx));
+    })
+    .unwrap();
+    let value = cx.update(|app| {
+        view.update(app, |v, cx| v.textarea.update(cx, |t, _| t.value().to_string()))
+    });
+    assert_eq!(value, "", "activating B did not empty the composer");
+
+    // A click activates A again: "draft A" returns.
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| v.activate(&a_id, cx));
+    })
+    .unwrap();
+    let value = cx.update(|app| {
+        view.update(app, |v, cx| v.textarea.update(cx, |t, _| t.value().to_string()))
+    });
+    assert_eq!(value, "draft A", "activating A did not return its draft");
 }
 
 /// The last muted Notice in a transcript, if any.
