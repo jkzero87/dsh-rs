@@ -4551,10 +4551,37 @@ No share of failures grew, so it stays on. The time per step did not fall; more 
 | `4adc60e` | 3.0 min | 0 | - | - |
 | `51bc78e` | 11.0 min | 1 | 1 | `290eff7`, `ef1d7d1` |
 | `c7521ac` | 7.3 min | 2 | 1, and 1 marked doubtful by the reviewer and not fixed | `9adb4ab` |
+| `93d735a` | 8.3 min | 2 | 2 | `0a303f0`, `ed411fb` |
 
-3 real faults, no false one, 1 doubtful.
+5 real faults, no false one, 1 doubtful.
 
-- Limits: two trials and four real uses; in both trials it called clean a part that had a fault; the reviewer is told to change nothing, but nothing blocks it.
+- Limits: two trials and five real uses; in both trials it called clean a part that had a fault; the reviewer is told to change nothing, but nothing blocks it.
 - In `c7521ac` it missed a second fault beside the one it found: a failed action hid the real state of the model. Claude found it while checking the report.
 - The first fix for `51bc78e` covered only a file without changes; the crowded header needed a second one.
 - Do not use Fix on code that stops the model server: a test that acts as the user would stop the model that runs the agent. Write the task by hand and test it on screen.
+
+## Two agents: the rules on the real history (2026-12-25)
+
+`crates/dsh-pair` holds the rules two agents share while they split, review and join their work, each in its own copy of the repo. The board only decides: no git, no model, no files, no threads, no clock.
+
+`examples/history.rs` replays the repo's real history on them. Claude measured it with a Python prototype of the same rules: the 121 code commits from `6caccf1` to `ef0e9d4`, each task knowing only the files it touched, were replayed on two branches with no shared clock. The result: 0 conflicts, the final code identical, and the 19 intermediate states that had never existed all compile.
+
+What the example prints:
+
+```
+121 tasks
+two agents: 11.3 h
+one agent doing everything: 19.1 h
+```
+
+The hours are simulated, and the replay used code already written; they are not wall-clock measurements of two live agents. Simulated hours with every task reviewed (52 durations measured, 69 by size):
+
+| way of working | hours |
+|---|---|
+| as we work today | 28.2 |
+| one agent, the next task ready | 21.6 |
+| two agents that wait when a file is shared | 19.6 |
+| these rules | 13.2 |
+| these rules, both engines 20% slower | 16.6 |
+
+Without reviews: one agent 13.7 h, two agents 11.6 h.
