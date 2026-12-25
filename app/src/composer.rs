@@ -2,31 +2,11 @@ use super::*;
 use gpui_kit::component::SemanticThemeTokens;
 use gpui_kit::component::input::Paste as InputPaste;
 
-/// The model pill's shared parts (Rustia, Juan 2026-12-24): the two forms
-/// — the dropdown and the plain one of Starting and Stopping — draw the
-/// same content: an 11 px dot with 9 px of space after it (no dot before
-/// the first check), then the text at 17 px bold in the state's colour.
-fn model_pill_contents(colour: Hsla, text: &str, dot: bool) -> Div {
-    let mut contents = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(9.))
-        .text_size(px(17.))
-        .font_weight(FontWeight::BOLD)
-        .text_color(colour);
-    if dot {
-        contents = contents.child(div().w(px(11.)).h(px(11.)).rounded_full().bg(colour));
-    }
-    contents.child(text.to_string())
-}
-
 impl ChatView {
 
     pub(crate) fn folder_and_effort_controls(
         &self,
         weak: WeakEntity<ChatView>,
-        probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
         cx: &mut Context<Self>,
     ) -> (AnyElement, impl IntoElement, AnyElement) {
         // Piece 10 step 6b: the folder and effort controls move into the
@@ -215,14 +195,7 @@ impl ChatView {
             )
             .text_color(perm_text)
             .rounded(px(6.))
-            .px(theme::DOCK_CHIP_PAD_X)
-            // Rustia (Juan 2026-12-24): the layout tests read the
-            // permission control's bounds to check the model pill's place.
-            .on_prepaint(move |bounds, _, _| {
-                probe
-                    .borrow_mut()
-                    .insert("permission-control".into(), bounds);
-            });
+            .px(theme::DOCK_CHIP_PAD_X);
         let permission = permission.dropdown_menu(move |menu, _, _| {
             let mut menu = menu;
             for (label, auto) in [("Ask", false), ("Auto", true)] {
@@ -532,12 +505,12 @@ impl ChatView {
         });
 
         let (folder_control, effort_control, permission_control) =
-            self.folder_and_effort_controls(weak.clone(), probe.clone(), cx);
+            self.folder_and_effort_controls(weak.clone(), cx);
         let task_line = self.task_section(weak.clone(), probe.clone(), dock);
         // Model control task (Juan 2026-12-24): the model's state and its
         // control live in the text box's row. The plain model name becomes a
         // dropdown like effort and permission — the same height, padding and
-        // chevron, a round dot of 9 px, then the text — from which the model
+        // chevron, a round dot of 13 px, then the text — from which the model
         // is started and stopped. The menu offers the two engines while the
         // model is down or a start failed, and the stop while it is up; the
         // tooltip carries the full name, the engine and the address when the
@@ -594,7 +567,7 @@ impl ChatView {
                         engine
                     ),
                     if model == MODEL {
-                        theme::nn_model_up()
+                        theme::nn_cyan()
                     } else {
                         theme::nn_amber()
                     },
@@ -603,90 +576,68 @@ impl ChatView {
                 ),
             },
         };
+        // The dot's own colour: `nn_model_up` when the right model is up;
+        // in every other state it is the colour of the text.
+        let model_dot_colour = if self.model_action.is_none()
+            && matches!(
+                model_state,
+                Some(title_status::ModelState::Up { model, .. }) if model == MODEL
+            ) {
+            theme::nn_model_up()
+        } else {
+            model_colour
+        };
         let model_name: AnyElement = if matches!(
             self.model_action,
             Some(ModelAction::Starting(..)) | Some(ModelAction::Stopping)
         ) {
-            // Starting or stopping: no menu — the control is just the
-            // state. The pill (Rustia, Juan 2026-12-24): 38 px high, fully
-            // round ends, 16 px of side padding, the state's colour in the
-            // dot, text, caret, 1.5 px border (alpha 0.7), fill (alpha 0.10,
-            // 0.20 on hover) and a 10 px glow at 0.25.
-            let control = div()
+            // Starting or stopping: no menu — the control is just the state.
+            let mut control = div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .flex()
                 .items_center()
-                .h(px(38.))
-                .px(px(16.))
-                .rounded_full()
+                .h(theme::DOCK_CONTROL_H)
+                .text_size(px(15.))
+                .rounded(px(6.))
+                .px(theme::DOCK_CHIP_PAD_X)
                 .text_color(model_colour)
-                .border(px(1.5))
-                .border_color(model_colour.alpha(0.7))
-                .bg(model_colour.alpha(0.10))
-                .hover(|style| style.bg(model_colour.alpha(0.20)))
-                .shadow(vec![BoxShadow::new(
-                    px(0.),
-                    px(0.),
-                    model_colour.alpha(0.25),
-                )
-                .blur_radius(px(10.))])
-                .on_prepaint({
-                    let probe = probe.clone();
-                    move |bounds, _, _| {
-                        probe
-                            .borrow_mut()
-                            .insert("model-pill".into(), bounds);
-                    }
-                });
-            control
-                .child(model_pill_contents(model_colour, &model_text, model_dot))
-                .into_any_element()
+                .hover(|style| style.bg(theme::dock_control_hover_bg()));
+            control = control.when(model_dot, |this| {
+                this.child(model_status_dot(model_dot_colour))
+            });
+            control.child(model_text).into_any_element()
         } else {
-            // The dropdown: start or stop the model. The pill (Rustia,
-            // Juan 2026-12-24) is the same in both forms: 38 px high, fully
-            // round ends, 16 px of side padding, 17 px bold text, the
-            // state's colour in the dot, text, caret, 1.5 px border (alpha
-            // 0.7), fill (alpha 0.10, 0.20 on hover) and a 10 px glow at
-            // 0.25.
+            // The dropdown: start or stop the model.
             let weak_menu = weak.clone();
             let menu_stop = self.model_action.is_none()
                 && matches!(model_state, Some(title_status::ModelState::Up { .. }));
             let stop_disabled = any_session_running;
-            let probe = probe.clone();
             let mut model_button = Button::new("model-control")
                 .accessibility_label(model_text.clone())
-                .child(model_pill_contents(model_colour, &model_text, model_dot))
-                .with_size(px(17. / 0.875))
-                .h(px(38.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .text_size(px(15.))
+                        .when(model_dot, |this| {
+                            this.child(model_status_dot(model_dot_colour))
+                        })
+                        .child(model_text),
+                )
+                .with_size(px(15. / 0.875))
+                .h(theme::DOCK_CONTROL_H)
                 .dropdown_caret(true)
-                .flex_shrink_0()
-                .on_prepaint(move |bounds, _, _| {
-                    probe
-                        .borrow_mut()
-                        .insert("model-pill".into(), bounds);
-                });
+                .flex_shrink_0();
             model_button = model_button
                 .custom(
                     ButtonCustomVariant::new(cx)
                         .foreground(model_colour)
-                        .hover(model_colour.alpha(0.20)),
+                        .hover(theme::dock_control_hover_bg()),
                 )
                 .text_color(model_colour)
-                .bg(model_colour.alpha(0.10))
-                // The 1.5 px edge: the kit's numbered border methods take
-                // whole pixels, this one takes any (sidebar.rs).
-                .border(px(1.5))
-                .border_color(model_colour.alpha(0.7))
-                // Radius 19 px on the 38 px height: fully round ends.
-                .rounded(px(19.))
-                .px(px(16.))
-                .shadow(vec![BoxShadow::new(
-                    px(0.),
-                    px(0.),
-                    model_colour.alpha(0.25),
-                )
-                .blur_radius(px(10.))]);
+                .rounded(px(6.))
+                .px(theme::DOCK_CHIP_PAD_X);
             let model_button = match model_tooltip {
                 Some(tip) => model_button.tooltip(tip),
                 None => model_button,
@@ -998,65 +949,44 @@ impl ChatView {
             // row; every control sits at the same height, vertically
             // centred by the row's `items_center`.
             .py(theme::DOCK_CONTROL_GAP)
-            // Rustia (Juan 2026-12-24): the row is three parts — folder,
-            // effort and permission at the left, the model pill in the
-            // middle, Send at the right. The left and the right part both
-            // get flex_1 with min_w_0 (the right one with its content at
-            // the end) and the pill flex_shrink_0, so the pill sits in the
-            // exact middle while the left part is shorter than half, and
-            // moves right, without overlapping, when it is not.
+            // Window task (Juan 2026-12-23): the chips live in one inner div
+            // that wraps on its own; the Send/Stop button is the row's second
+            // child, fixed at the right end of the same line.
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(14.))
+                    .flex_wrap()
                     .flex_1()
                     .min_w_0()
                     .child(folder_control)
                     .child(effort_control)
-                    .child(permission_control),
+                    .child(permission_control)
+                    .child(model_name),
             )
-            .child(model_name)
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        send_button
-                            .disabled(send_disabled)
-                            .flex_shrink_0()
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                    let Some(view) = weak.upgrade() else {
-                                        return;
-                                    };
-                                    view.update(cx, |view, cx| {
-                                        if view.active_running() {
-                                            view.stop(window, cx);
-                                        } else {
-                                            let text =
-                                                view.textarea.read(cx).value().to_string();
-                                            view.send(&text, window, cx);
-                                        }
-                                    });
+                send_button
+                    .disabled(send_disabled)
+                    .flex_shrink_0()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                            let Some(view) = weak.upgrade() else {
+                                return;
+                            };
+                            view.update(cx, |view, cx| {
+                                if view.active_running() {
+                                    view.stop(window, cx);
+                                } else {
+                                    let text = view.textarea.read(cx).value().to_string();
+                                    view.send(&text, window, cx);
                                 }
-                            }),
-                    ),
+                            });
+                        }
+                    }),
             )
-            .on_prepaint({
-                let probe = probe.clone();
-                move |bounds, _, _| {
-                    probe
-                        .borrow_mut()
-                        .insert("controls-row".into(), bounds);
-                }
-            })
             .into_any_element();
         (task_line, text_box, controls_row)
     }
@@ -1344,6 +1274,22 @@ impl ChatView {
         queue_slot
     }
 
+}
+
+/// The model control's state dot, shared by the dropdown and the plain
+/// (Starting/Stopping) form: 13 px, no shrink, 8 px of space after it,
+/// and 1 px down so its middle is the middle of the lowercase letters.
+fn model_status_dot(colour: Hsla) -> AnyElement {
+    div()
+        .w(px(13.))
+        .h(px(13.))
+        .rounded_full()
+        .bg(colour)
+        .flex_shrink_0()
+        .mr(px(8.))
+        .relative()
+        .top(px(1.))
+        .into_any_element()
 }
 
 /// Images: the local date-time stamp of a pasted image's file name,

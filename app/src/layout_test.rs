@@ -501,39 +501,6 @@ async fn reading_layout_holds_at_width(cx: &mut TestAppContext, width: f32) {
          conversation {conversation:?}, composer {composer:?}"
     );
 
-    // Rustia (Juan 2026-12-24): the model pill sits in the middle of the
-    // controls row. At 1700 px its middle is the row's middle within 2 px;
-    // at 1000 px it overlaps neither the permission control nor Send.
-    if width == 1700. {
-        let row = get("controls-row");
-        let pill = get("model-pill");
-        let row_middle = f32::from(row.origin.x) + f32::from(row.size.width) / 2.;
-        let pill_middle = f32::from(pill.origin.x) + f32::from(pill.size.width) / 2.;
-        assert!(
-            (row_middle - pill_middle).abs() <= 2.,
-            "the model pill is not in the middle of the row at 1700 px: \
-             pill middle {pill_middle}, row middle {row_middle}"
-        );
-    }
-    if width == 1000. {
-        let pill = get("model-pill");
-        let overlaps = |a: Bounds<Pixels>, b: Bounds<Pixels>| {
-            f32::from(a.origin.x) < f32::from(b.origin.x) + f32::from(b.size.width)
-                && f32::from(b.origin.x) < f32::from(a.origin.x) + f32::from(a.size.width)
-        };
-        let permission = get("permission-control");
-        assert!(
-            !overlaps(pill, permission),
-            "the model pill overlaps the permission control at 1000 px: \
-             pill {pill:?}, permission {permission:?}"
-        );
-        let send = get("send");
-        assert!(
-            !overlaps(pill, send),
-            "the model pill overlaps Send at 1000 px: pill {pill:?}, send {send:?}"
-        );
-    }
-
     // The reading column is centred in the chat column at every width; when
     // the window is too narrow the panel fills the column instead of being
     // stretched past it.

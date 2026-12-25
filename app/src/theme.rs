@@ -118,8 +118,8 @@ pub fn nn_amber() -> Hsla {
 }
 
 /// The model control's state "up with the right model" (Rustia, Juan
-/// 2026-12-24): `#39E58C`. The pill's dot, text, caret, border, fill and
-/// glow all take the state's colour (composer.rs).
+/// 2026-12-24): `#39E58C`. The colour of the control's dot only
+/// (composer.rs); the text and caret keep their own colours.
 pub fn nn_model_up() -> Hsla {
     Hsla::from(rgb(0x39E58C))
 }
