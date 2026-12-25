@@ -1277,18 +1277,80 @@ impl ChatView {
 }
 
 /// The model control's state dot, shared by the dropdown and the plain
-/// (Starting/Stopping) form: 13 px, no shrink, 8 px of space after it,
-/// and 1 px down so its middle is the middle of the lowercase letters.
+/// (Starting/Stopping) form: a lit LED — 15 px, fully round, no shrink,
+/// 9 px of space after it, and 1 px down. The body carries a near and a
+/// far glow outside it and two inset dark rims (all round, plus one on
+/// the bottom only); a bright 5 px centre sits inside at left 5, top 4.
+/// Every shade keeps `colour`'s hue and saturation and sets only the
+/// lightness `l` and the alpha `a`. The blurs are GPUI's, where the
+/// radius is the sigma — they are not doubled.
 fn model_status_dot(colour: Hsla) -> AnyElement {
+    // The dark rim shade: `colour`'s hue and saturation at l 0.10, opaque.
+    let dark = Hsla {
+        h: colour.h,
+        s: colour.s,
+        l: 0.10,
+        a: 1.0,
+    };
     div()
-        .w(px(13.))
-        .h(px(13.))
+        .w(px(15.))
+        .h(px(15.))
         .rounded_full()
-        .bg(colour)
+        .bg(Hsla {
+            h: colour.h,
+            s: colour.s,
+            l: 0.50,
+            a: colour.a,
+        })
         .flex_shrink_0()
-        .mr(px(8.))
+        .mr(px(9.))
         .relative()
         .top(px(1.))
+        .shadow(vec![
+            // The near glow.
+            BoxShadow::new(px(0.), px(0.), colour.alpha(0.60)).blur_radius(px(2.)),
+            // The far glow.
+            BoxShadow::new(px(0.), px(0.), colour.alpha(0.35))
+                .blur_radius(px(6.))
+                .spread_radius(px(1.)),
+            // The dark rim, inset.
+            BoxShadow::new(px(0.), px(0.), dark)
+                .blur_radius(px(2.5))
+                .spread_radius(px(2.))
+                .inset(),
+            // The dark bottom, inset: the -2 px y offset puts the shade on the bottom.
+            BoxShadow::new(px(0.), px(-2.), dark)
+                .blur_radius(px(2.))
+                .inset(),
+        ])
+        .child(
+            // The bright centre.
+            div()
+                .absolute()
+                .left(px(5.))
+                .top(px(4.))
+                .w(px(5.))
+                .h(px(5.))
+                .rounded_full()
+                .bg(Hsla {
+                    h: colour.h,
+                    s: colour.s,
+                    l: 0.96,
+                    a: colour.a,
+                })
+                .shadow(vec![BoxShadow::new(
+                    px(0.),
+                    px(0.),
+                    Hsla {
+                        h: colour.h,
+                        s: colour.s,
+                        l: 0.83,
+                        a: 1.0,
+                    },
+                )
+                .blur_radius(px(1.5))
+                .spread_radius(px(0.5))]),
+        )
         .into_any_element()
 }
 
