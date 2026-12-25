@@ -4564,7 +4564,9 @@ No share of failures grew, so it stays on. The time per step did not fall; more 
 
 `crates/dsh-pair` holds the rules two agents share while they split, review and join their work, each in its own copy of the repo. The board only decides: no git, no model, no files, no threads, no clock.
 
-`examples/history.rs` replays the repo's real history on them. Claude measured it with a Python prototype of the same rules: the 121 code commits from `6caccf1` to `ef0e9d4`, each task knowing only the files it touched, were replayed on two branches with no shared clock. The result: 0 conflicts, the final code identical, and the 19 intermediate states that had never existed all compile.
+`examples/history.rs` replays the repo's real history on them. Claude measured it with a Python prototype of the same rules: the 121 code commits from `6caccf1` to `ef0e9d4`, each task knowing only the files it touched, were replayed on two branches. The result: 0 conflicts, the final code identical, and the 19 intermediate states that had never existed all compile.
+
+The hands are full clones, not worktrees: a worktree commits into the main repo's .git, outside the folder the sandbox lets a session write. Claude ran these git steps in a Python prototype on the 121 commits, 113 joins, and again with 49 fixes added after reviews: no conflict, nothing lost, final code identical.
 
 What the example prints:
 
