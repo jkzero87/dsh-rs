@@ -3,8 +3,13 @@
 // explicit imports keep the test target building.
 use std::time::Instant;
 
-use super::{format_count, WidthDrag, WidthHandle};
+use super::{
+    action_under_way, failed_is_out_of_date, format_count, FailedKind, ModelAction, WidthDrag,
+    WidthHandle,
+};
 use crate::cli::find_server_above;
+use crate::model_control::Engine;
+use crate::title_status::ModelState;
 use crate::clock::{
     civil_from_days, clock_label, elapsed_label, idle_worked_label, local_day_number,
     local_utc_offset_secs, worked_label,
@@ -561,4 +566,80 @@ fn width_handle_limits_and_defaults() {
     assert!(WidthHandle::ReadingLeft.doubled_travel());
     assert!(WidthHandle::ReadingRight.doubled_travel());
     assert!(!WidthHandle::Sidebar.doubled_travel());
+}
+
+// ------------------------------------------------------------------
+// Model control recovery (Juan 2026-12-25): the two pure functions
+// behind the control's guard and the clearing of an out-of-date
+// failure. They never run the scripts — the tests build the states
+// directly.
+// ------------------------------------------------------------------
+
+/// Whether an action is under way (fault A): `Starting` and `Stopping`
+/// are; `None` and `Failed` are not — a new action replaces the old
+/// failure. Under the old rule — `model_action.is_some()` — a failed
+/// start or stop blocked every click until the app restarted.
+#[test]
+fn action_under_way_holds_only_starting_and_stopping() {
+    assert!(action_under_way(&Some(ModelAction::Starting(
+        Engine::Rust,
+        Instant::now(),
+    ))));
+    assert!(action_under_way(&Some(ModelAction::Stopping)));
+    assert!(!action_under_way(&None));
+    // A failed start or stop never blocks the next click.
+    assert!(!action_under_way(&Some(ModelAction::Failed {
+        kind: FailedKind::Start,
+        error: "port 8094 is already in use".into(),
+        state: ModelState::Off,
+    })));
+    assert!(!action_under_way(&Some(ModelAction::Failed {
+        kind: FailedKind::Stop,
+        error: "chao did not finish within 2 minutes".into(),
+        state: ModelState::Up {
+            model: "qwen4-35b-a3b-nvfp4".into(),
+            engine: "Rust engine".into(),
+        },
+    })));
+}
+
+/// Whether a failure is out of date: only a `Failed` can be, and only
+/// when the fresh [`ModelState`] differs from the one it keeps — a
+/// different state means the model moved on since it failed.
+#[test]
+fn failed_is_out_of_date_only_when_the_state_moved() {
+    let off = ModelState::Off;
+    let up = ModelState::Up {
+        model: "qwen4-35b-a3b-nvfp4".into(),
+        engine: "Rust engine".into(),
+    };
+    let failed = |state: ModelState| {
+        Some(ModelAction::Failed {
+            kind: FailedKind::Start,
+            error: "boom".into(),
+            state,
+        })
+    };
+    // No failure: never out of date.
+    assert!(!failed_is_out_of_date(&None, &up));
+    assert!(!failed_is_out_of_date(
+        &Some(ModelAction::Starting(Engine::Rust, Instant::now())),
+        &up
+    ));
+    assert!(!failed_is_out_of_date(&Some(ModelAction::Stopping), &off));
+    // A failure whose kept state still stands is not out of date.
+    assert!(!failed_is_out_of_date(&failed(off.clone()), &off));
+    assert!(!failed_is_out_of_date(&failed(up.clone()), &up));
+    // A different fresh state makes it out of date.
+    assert!(failed_is_out_of_date(&failed(off.clone()), &up));
+    assert!(failed_is_out_of_date(&failed(up.clone()), &off));
+    assert!(failed_is_out_of_date(&failed(ModelState::NotAnswering), &up));
+    // Up under another model or engine is still a different state.
+    assert!(failed_is_out_of_date(
+        &failed(up.clone()),
+        &ModelState::Up {
+            model: "llama-3-8b".into(),
+            engine: "Basalt".into(),
+        }
+    ));
 }

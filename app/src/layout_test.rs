@@ -45,7 +45,7 @@ use super::theme::{
 };
 use super::sidebar::{RowTooltip, home_tilde, row_tooltip_lines};
 use super::strip::strip_tooltip_lines;
-use super::{ChatView, SessionRow};
+use super::{ChatView, FailedKind, ModelAction, SessionRow};
 
 const CWD: &str = "/tmp/dsh-layout-test";
 const WIDTH: f32 = 960.;
@@ -3689,6 +3689,88 @@ async fn the_folder_label_shows_the_default_folder_name(cx: &mut TestAppContext)
     assert_eq!(
         label, "dsh-layout-test",
         "the folder control did not show the default folder's name"
+    );
+}
+
+/// Model control recovery (Juan 2026-12-25): the control says which
+/// action failed — a failed start draws "Could not start" and a failed
+/// stop draws "Could not stop" (fault B: the failure used to hide the
+/// real state and always say "Could not start"). The view carries the
+/// failure and the model state directly — the test never runs the
+/// scripts.
+#[gpui_kit::test]
+async fn the_model_control_says_which_action_failed(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let text_out: Rc<RefCell<Option<TextProbe>>> = Rc::new(RefCell::new(None));
+    let out = text_out.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            *out.borrow_mut() = Some(view.text_probe.clone());
+            view
+        })
+    })
+    .await;
+    let texts = text_out
+        .borrow()
+        .clone()
+        .expect("the view was never built");
+
+    // A failed start: the model stayed off, and the control says so.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            v.model_action = Some(ModelAction::Failed {
+                kind: FailedKind::Start,
+                error: "port 8094 is already in use".into(),
+                state: super::title_status::ModelState::Off,
+            });
+            v.title_status = Some(super::title_status::TitleStatus {
+                git: None,
+                gpus: vec![],
+                model: super::title_status::ModelState::Off,
+            });
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(
+        texts.borrow().get("model-label").map(String::as_str),
+        Some("Could not start"),
+        "a failed start must say \"Could not start\""
+    );
+
+    // A failed stop: the model is up — it came up from a terminal — and
+    // the control says the stop failed, not the start.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            v.model_action = Some(ModelAction::Failed {
+                kind: FailedKind::Stop,
+                error: "chao did not finish within 2 minutes".into(),
+                state: super::title_status::ModelState::Up {
+                    model: "qwen4-35b-a3b-nvfp4".into(),
+                    engine: "Rust engine".into(),
+                },
+            });
+            if let Some(status) = &mut v.title_status {
+                status.model = super::title_status::ModelState::Up {
+                    model: "qwen4-35b-a3b-nvfp4".into(),
+                    engine: "Rust engine".into(),
+                };
+            }
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(
+        texts.borrow().get("model-label").map(String::as_str),
+        Some("Could not stop"),
+        "a failed stop must say \"Could not stop\", never \"Could not start\""
     );
 }
 

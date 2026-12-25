@@ -511,10 +511,12 @@ impl ChatView {
         // control live in the text box's row. The plain model name becomes a
         // dropdown like effort and permission — the same height, padding and
         // chevron, a round dot of 13 px, then the text — from which the model
-        // is started and stopped. The menu offers the two engines while the
-        // model is down or a start failed, and the stop while it is up; the
-        // tooltip carries the full name, the engine and the address when the
-        // model is up, or the error when a start failed. While a start or a
+        // is started and stopped. The menu follows the real model state,
+        // also with a failure (Juan 2026-12-25): the stop while the model
+        // is up, the two engines otherwise — a failed start or stop no
+        // longer locks the menu into the two starts. The tooltip carries
+        // the full name, the engine and the address when the model is up,
+        // or the error when the last action failed. While a start or a
         // stop is under way there is no menu — the control is just the state.
         let model_state = self.title_status.as_ref().map(|status| &status.model);
         let any_session_running = self
@@ -535,8 +537,14 @@ impl ChatView {
                 true,
                 None,
             ),
-            Some(ModelAction::Failed(error)) => (
-                "Could not start".to_string(),
+            // A failure says which action failed (Juan 2026-12-25); the
+            // tooltip keeps the error.
+            Some(ModelAction::Failed { kind, error, .. }) => (
+                match kind {
+                    FailedKind::Start => "Could not start",
+                    FailedKind::Stop => "Could not stop",
+                }
+                .to_string(),
                 theme::nn_gpu_hot(),
                 true,
                 Some(error.clone()),
@@ -610,9 +618,15 @@ impl ChatView {
         } else {
             // The dropdown: start or stop the model.
             let weak_menu = weak.clone();
-            let menu_stop = self.model_action.is_none()
-                && matches!(model_state, Some(title_status::ModelState::Up { .. }));
+            // The menu follows the real state, also with a failure (Juan
+            // 2026-12-25): up offers the stop — with today's disabled
+            // rule — anything else offers the two starts.
+            let menu_stop = matches!(model_state, Some(title_status::ModelState::Up { .. }));
             let stop_disabled = any_session_running;
+            // The layout tests read the control's text from here, like
+            // the folder control's label (Juan 2026-12-25).
+            let text_probe = self.text_probe.clone();
+            let probe_text = model_text.clone();
             let mut model_button = Button::new("model-control")
                 .accessibility_label(model_text.clone())
                 .child(
@@ -622,6 +636,14 @@ impl ChatView {
                         .text_size(px(15.))
                         .when(model_dot, |this| {
                             this.child(model_status_dot(model_dot_colour))
+                        })
+                        .on_prepaint({
+                            let text_probe = text_probe.clone();
+                            move |_, _, _| {
+                                text_probe
+                                    .borrow_mut()
+                                    .insert("model-label".into(), probe_text.clone());
+                            }
                         })
                         .child(model_text),
                 )

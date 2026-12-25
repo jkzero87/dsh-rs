@@ -406,8 +406,46 @@ enum ModelAction {
     Starting(Engine, Instant),
     /// The stop script (`chao`) runs ("Stopping…").
     Stopping,
-    /// The last start failed; the text is the error the control shows.
-    Failed(String),
+    /// The last start or stop failed. It keeps the error — the tooltip's
+    /// text — and whether it was a start or a stop: the control says
+    /// "Could not start" or "Could not stop". It also keeps the model
+    /// state read when it failed, which tells the title status loop when
+    /// the failure is out of date (Juan 2026-12-25).
+    Failed {
+        kind: FailedKind,
+        error: String,
+        state: title_status::ModelState,
+    },
+}
+
+/// Whether a [`ModelAction::Failed`] was a start or a stop (Juan
+/// 2026-12-25).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FailedKind {
+    Start,
+    Stop,
+}
+
+/// Whether an action is under way (Juan 2026-12-25): `Starting` and
+/// `Stopping` are; `None` and `Failed` are not — a failure never blocks
+/// the next click, which replaces it. The guards of `start_model` and
+/// `stop_model` use it.
+fn action_under_way(action: &Option<ModelAction>) -> bool {
+    match action {
+        Some(ModelAction::Starting(..)) | Some(ModelAction::Stopping) => true,
+        None | Some(ModelAction::Failed { .. }) => false,
+    }
+}
+
+/// Whether a [`ModelAction::Failed`] is out of date (Juan 2026-12-25):
+/// the fresh [`title_status::ModelState`] differs from the one the
+/// failure keeps — the model moved on since it failed, so the error no
+/// longer stands. Any other action is never out of date.
+fn failed_is_out_of_date(action: &Option<ModelAction>, fresh: &title_status::ModelState) -> bool {
+    match action {
+        Some(ModelAction::Failed { state, .. }) => state != fresh,
+        _ => false,
+    }
 }
 
 struct ChatView {
@@ -548,9 +586,10 @@ struct ChatView {
     /// only writer.
     title_status: Option<title_status::TitleStatus>,
     /// Model control task (Juan 2026-12-24): what the model control in the
-    /// text box is doing — starting, stopping, or the last start's failure.
-    /// `None` when idle; [`ChatView::start_model`] and
-    /// [`ChatView::stop_model`] are the only writers.
+    /// text box is doing — starting, stopping, or the last start's or
+    /// stop's failure. `None` when idle; [`ChatView::start_model`] and
+    /// [`ChatView::stop_model`] are the only writers, and the title status
+    /// loop clears an out-of-date failure (Juan 2026-12-25).
     model_action: Option<ModelAction>,
     /// ASK-resume bug fix (Juan 2026-12-23): the draft an [`answer_ask`]
     /// stored while its session's resume was in flight — `(session id,
@@ -922,7 +961,9 @@ impl ChatView {
     /// active (Juan 2026-12-25). All three commands run on background
     /// threads via [`BackgroundExecutor::spawn`], never on the main
     /// thread; the result is stored and `cx.notify()` fires only when it
-    /// changed. The loop exits when the view goes away.
+    /// changed. After every read of the model a [`ModelAction::Failed`]
+    /// whose kept state moved on is cleared and the view notifies
+    /// (Juan 2026-12-25). The loop exits when the view goes away.
     fn start_title_status(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let mut last: Option<title_status::TitleStatus> = None;
@@ -984,6 +1025,19 @@ impl ChatView {
                     gpus,
                     model,
                 };
+                // A failure out of date is cleared after every read of
+                // the model (Juan 2026-12-25): the fresh state differs
+                // from the one the failure keeps, so the error no longer
+                // stands and the control follows reality. This comes
+                // before the `last == status` check below, which would
+                // skip the rest — the failure can be out of date while
+                // nothing else moved.
+                let _ = this.update(cx, |view, cx| {
+                    if failed_is_out_of_date(&view.model_action, &status.model) {
+                        view.model_action = None;
+                        cx.notify();
+                    }
+                });
                 if last.as_ref() == Some(&status) {
                     continue;
                 }
@@ -998,15 +1052,17 @@ impl ChatView {
     }
 
     /// Model control task (Juan 2026-12-24): start the model with
-    /// `engine`. Does nothing while an action is already under way. The
-    /// blocking [`model_control::start`] runs on the background executor,
-    /// never on the main thread; when it ends the view asks
+    /// `engine`. Does nothing while an action is already under way; a
+    /// [`ModelAction::Failed`] never blocks — the new action replaces it
+    /// (Juan 2026-12-25). The blocking [`model_control::start`] runs on
+    /// the background executor, never on the main thread; when it ends
+    /// the view asks
     /// [`title_status::model_state`] once at once, stores it, clears the
     /// action or keeps it as [`ModelAction::Failed`], and notifies. While
     /// the action is [`ModelAction::Starting`] a 1 Hz tick moves the
     /// seconds.
     fn start_model(&mut self, engine: Engine, cx: &mut Context<Self>) {
-        if self.model_action.is_some() {
+        if action_under_way(&self.model_action) {
             return;
         }
         self.model_action = Some(ModelAction::Starting(engine, Instant::now()));
@@ -1026,10 +1082,15 @@ impl ChatView {
                 .spawn(async move { title_status::model_state() })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                let state = model.clone();
                 view.store_model_state(model);
                 view.model_action = match result {
                     Ok(()) => None,
-                    Err(error) => Some(ModelAction::Failed(error)),
+                    Err(error) => Some(ModelAction::Failed {
+                        kind: FailedKind::Start,
+                        error,
+                        state,
+                    }),
                 };
                 cx.notify();
             });
@@ -1038,14 +1099,15 @@ impl ChatView {
     }
 
     /// Model control task: stop the model with `$HOME/bin/chao`. Does
-    /// nothing while an action is under way, or while any session is
-    /// running or waiting for an approval — the model serves those. The
+    /// nothing while an action is under way — a [`ModelAction::Failed`]
+    /// never blocks — or while any session is running or waiting for an
+    /// approval: the model serves those. The
     /// blocking [`model_control::stop`] runs on the background executor;
     /// when it ends the view asks [`title_status::model_state`] once at
     /// once, stores it, clears the action or keeps it as
     /// [`ModelAction::Failed`], and notifies.
     fn stop_model(&mut self, cx: &mut Context<Self>) {
-        if self.model_action.is_some() {
+        if action_under_way(&self.model_action) {
             return;
         }
         if self
@@ -1068,10 +1130,15 @@ impl ChatView {
                 .spawn(async move { title_status::model_state() })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                let state = model.clone();
                 view.store_model_state(model);
                 view.model_action = match result {
                     Ok(()) => None,
-                    Err(error) => Some(ModelAction::Failed(error)),
+                    Err(error) => Some(ModelAction::Failed {
+                        kind: FailedKind::Stop,
+                        error,
+                        state,
+                    }),
                 };
                 cx.notify();
             });
