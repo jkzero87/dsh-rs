@@ -30,6 +30,7 @@
 //! Wait.
 
 pub mod hands;
+pub mod pair;
 pub mod replay;
 
 /// One of the two agents.
