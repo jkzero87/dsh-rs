@@ -572,6 +572,10 @@ struct ChatView {
     /// The sidebar width preference, in px (sidebar task step 3); `None`
     /// means the default 300. Saved with the reading preference on release.
     sidebar_width_pref: Option<f32>,
+    /// The file panel's width preference, in px (file panel part 3);
+    /// `None` means the default 45% share of the room. Saved with the
+    /// other two preferences when a drag ends or a double click resets it.
+    file_panel_width_pref: Option<f32>,
     /// The width drag in flight, if any (sidebar task step 3). While it is
     /// set, the root's mouse listeners advance the width and the mouse up
     /// saves it.
@@ -724,6 +728,7 @@ impl ChatView {
             // layout; a missing or corrupt file leaves the defaults.
             reading_width_pref: layout.reading_width,
             sidebar_width_pref: layout.sidebar_width,
+            file_panel_width_pref: layout.file_panel_width,
             width_drag: None,
             width_hover: None,
             // Sentinel: the first frame always "changes" the width so the
@@ -1305,12 +1310,13 @@ impl ChatView {
     }
 
     /// The reading width choice: written to the layout exactly as a drag
-    /// ends, so the sidebar width is kept.
+    /// ends, so the sidebar and file panel widths are kept.
     fn settings_set_reading_width(&mut self, width: f32, cx: &mut Context<Self>) {
         self.reading_width_pref = Some(width);
         layout::save(&layout::Layout {
             reading_width: self.reading_width_pref,
             sidebar_width: self.sidebar_width_pref,
+            file_panel_width: self.file_panel_width_pref,
         });
         cx.notify();
     }
@@ -2433,12 +2439,12 @@ impl Render for ChatView {
         // While the settings panel is open the file panel is not drawn.
         let window_width = f32::from(window.bounds().size.width);
         let room = window_width - if self.sidebar { sidebar_width } else { 0. };
-        let panel_width = file_panel::panel_width(room);
+        let panel_width = file_panel::panel_width(room, self.file_panel_width_pref);
         let panel_takes_all = panel_width >= room;
         let panel = if self.settings_open {
             None
         } else {
-            self.file_panel_element(&weak, panel_width)
+            self.file_panel_element(&weak, panel_width, panel_takes_all)
         };
 
         let mut body = div().flex().flex_row().flex_1().min_h_0();

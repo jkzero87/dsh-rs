@@ -1,6 +1,6 @@
 //! The window layout preferences (sidebar task step 3): the reading
-//! column's text width and the sidebar width, saved in
-//! `~/.local/state/dsh-app/layout.json` when a drag ends. Written
+//! column's text width, the sidebar width and the file panel's width, saved
+//! in `~/.local/state/dsh-app/layout.json` when a drag ends. Written
 //! atomically — a temporary file renamed into place, the way
 //! [`super::last_folder`] does it — so a crash mid-write leaves the old
 //! memory in place. A missing or corrupt file means defaults: the app never
@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The saved layout: the reading column's text width and the sidebar width,
-/// in pixels. `None` means no saved preference — the default shows.
+/// The saved layout: the reading column's text width, the sidebar width and
+/// the file panel's width, in pixels. `None` means no saved preference — the
+/// default shows.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct Layout {
     #[serde(
@@ -27,6 +28,12 @@ pub struct Layout {
         skip_serializing_if = "Option::is_none"
     )]
     pub sidebar_width: Option<f32>,
+    #[serde(
+        default,
+        rename = "filePanelWidth",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub file_panel_width: Option<f32>,
 }
 
 /// The state directory: `~/.local/state/dsh-app`. `None` when HOME is not
@@ -53,6 +60,7 @@ pub fn load_in(dir: &Path) -> Layout {
     Layout {
         reading_width: sane_width(value.get("readingWidth")),
         sidebar_width: sane_width(value.get("sidebarWidth")),
+        file_panel_width: sane_width(value.get("filePanelWidth")),
     }
 }
 
@@ -121,6 +129,7 @@ mod tests {
         let layout = Layout {
             reading_width: Some(812.5),
             sidebar_width: Some(320.0),
+            file_panel_width: Some(500.0),
         };
         save_in(&dir, &layout).unwrap();
         assert_eq!(load_in(&dir), layout);

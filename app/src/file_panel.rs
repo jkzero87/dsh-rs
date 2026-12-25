@@ -41,7 +41,7 @@ const GUTTER_WIDTH: f32 = 52.;
 /// The panel's share of the room and its floor, px: under the floor the
 /// panel takes the whole room and the chat column is not drawn.
 const ROOM_FRACTION: f32 = 0.45;
-const MIN_PANEL_WIDTH: f32 = 360.;
+pub(crate) const MIN_PANEL_WIDTH: f32 = 360.;
 /// File panel part 2: how often the follow loop checks the open file —
 /// its modified time and size and the number of the session's edits of
 /// it.
@@ -82,6 +82,11 @@ pub(crate) struct FilePanel {
     /// File panel part 2: the range the header's arrows stand on, for
     /// the previous and the next. `None` until the first arrow click.
     pub current_range: Option<usize>,
+    /// File panel part 3: the selected lines — the line where the
+    /// selection began and the line where it ends, indexes from 0, in any
+    /// order. `None` when no line is selected; the follow loop clears it
+    /// when it replaces the lines.
+    pub selected: Option<(usize, usize)>,
 }
 
 /// The panel's width at a room of `room` px — the window width minus the
@@ -89,12 +94,18 @@ pub(crate) struct FilePanel {
 /// room minus [`theme::CHAT_MIN_WIDTH`]. Under 360 px the panel takes the
 /// whole room and the chat column is not drawn, so the width is the room
 /// itself.
-pub(crate) fn panel_width(room: f32) -> f32 {
-    let width = (room * ROOM_FRACTION).min(room - theme::CHAT_MIN_WIDTH);
-    if width < MIN_PANEL_WIDTH {
-        room
-    } else {
-        width
+///
+/// File panel part 3: a saved preference replaces the 45% share — it is
+/// clamped to 360..=the room minus the chat's floor. Under the floor the
+/// panel takes the whole room whatever the preference says.
+pub(crate) fn panel_width(room: f32, preference: Option<f32>) -> f32 {
+    let max = room - theme::CHAT_MIN_WIDTH;
+    if max < MIN_PANEL_WIDTH {
+        return room;
+    }
+    match preference {
+        None => (room * ROOM_FRACTION).min(max),
+        Some(preference) => preference.clamp(MIN_PANEL_WIDTH, max),
     }
 }
 
@@ -294,6 +305,7 @@ impl ChatView {
             meta: None,
             edit_count,
             current_range: None,
+            selected: None,
         });
         cx.notify();
         let path_for_read = path.clone();
@@ -444,6 +456,9 @@ impl ChatView {
                     }
                     panel.edit_count = edit_count;
                     panel.current_range = None;
+                    // File panel part 3: the lines went under the
+                    // selection — it clears with them.
+                    panel.selected = None;
                     cx.notify();
                 });
             }
@@ -474,10 +489,98 @@ impl ChatView {
         cx.notify();
     }
 
+    /// File panel part 3: a click on the line number cell of the line at
+    /// index `ix` (from 0), `shift` saying whether the shift key was held.
+    /// A plain click selects that line; a click on the only selected line
+    /// clears the selection; shift + click extends the selection from the
+    /// line where it began, and without a selection it is a plain click.
+    fn click_line_number(&mut self, ix: usize, shift: bool, cx: &mut Context<Self>) {
+        let Some(panel) = self.file_panel.as_mut() else {
+            return;
+        };
+        panel.selected = match (panel.selected, shift) {
+            // Extending from the line the selection began at.
+            (Some((begin, _)), true) => Some((begin, ix)),
+            // The only selected line clicked again: clear.
+            (Some((begin, end)), false) if begin == end && begin == ix => None,
+            // A plain click on any other line: select it alone.
+            _ => Some((ix, ix)),
+        };
+        cx.notify();
+    }
+
+    /// File panel part 4: the header's "Ask about" click. Builds the
+    /// reference text for the selection ([`line_reference`]), puts a line
+    /// break before it when the text box is not empty and does not end in
+    /// one, inserts it at the text box's cursor, gives the text box the
+    /// focus and clears the selection. When the panel takes the whole room
+    /// the text box is not drawn behind it, so the panel closes too.
+    fn ask_about_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((begin, end)) = self
+            .file_panel
+            .as_ref()
+            .and_then(|panel| panel.selected)
+        else {
+            return;
+        };
+        // Everything the text needs, taken while the panel is borrowed.
+        let mut text = match self.file_panel.as_ref() {
+            Some(panel) => {
+                let lines = match &panel.content {
+                    FileContent::Lines(lines) => lines.as_slice(),
+                    _ => &[],
+                };
+                line_reference(
+                    &panel.path,
+                    &self.files_cwd(),
+                    begin.min(end) + 1,
+                    begin.max(end) + 1,
+                    lines,
+                )
+            }
+            None => return,
+        };
+        // A line break before the text when the box is not empty and does
+        // not end in one.
+        let current = self.textarea.read(cx).value().to_string();
+        if !current.is_empty() && !current.ends_with('\n') {
+            text.insert(0, '\n');
+        }
+        // The panel takes the whole room: the text box is not visible behind
+        // it, so the panel closes and the text box shows.
+        let window_width = f32::from(window.bounds().size.width);
+        let room = window_width
+            - if self.sidebar {
+                self.current_sidebar_width(window)
+            } else {
+                0.
+            };
+        let takes_all = panel_width(room, self.file_panel_width_pref) >= room;
+        // The borrow of the panel ends here; now mutate.
+        self.textarea.update(cx, |textarea, cx| {
+            textarea.insert(text, window, cx);
+            textarea.focus(window, cx);
+        });
+        if let Some(panel) = self.file_panel.as_mut() {
+            panel.selected = None;
+        }
+        if takes_all {
+            self.file_panel = None;
+        }
+        cx.notify();
+    }
+
     /// The panel element: header over body, at `width` px, `None` when the
-    /// panel is closed. The caller places it in `body`, after the chat
-    /// column, and keeps it out while the settings panel is open.
-    pub(crate) fn file_panel_element(&self, weak: &WeakEntity<ChatView>, width: f32) -> Option<Div> {
+    /// panel is closed. `takes_all` says the panel takes the whole room —
+    /// then it carries no drag handle, for there is nothing to drag. The
+    /// caller places it in `body`, after the chat column, and keeps it out
+    /// while the settings panel is open.
+    pub(crate) fn file_panel_element(
+        &self,
+        weak: &WeakEntity<ChatView>,
+        width: f32,
+        takes_all: bool,
+    ) -> Option<Div> {
         let panel = self.file_panel.as_ref()?;
         let path = std::path::Path::new(&panel.path);
         let name = path
@@ -522,6 +625,37 @@ impl ChatView {
                     .text_color(theme::nn_dim_ink())
                     .child(folder),
             )
+            // File panel part 4: with a selection, a small clickable text in
+            // nn_cyan before "N changes" — "Ask about line 40" or "Ask about
+            // lines 40–52". Its click inserts the reference text into the
+            // text box, focuses it and clears the selection.
+            .when_some(panel.selected, |header, (begin, end)| {
+                let (first, last) = (begin.min(end) + 1, begin.max(end) + 1);
+                let label = if begin == end {
+                    format!("Ask about line {first}")
+                } else {
+                    format!("Ask about lines {first}–{last}")
+                };
+                header.child(
+                    div()
+                        .id("file-panel-ask")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .text_color(theme::nn_cyan())
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                if let Some(view) = weak.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        view.ask_about_selected(window, cx);
+                                    });
+                                }
+                            }
+                        })
+                        .child(label),
+                )
+            })
             // File panel part 2: "N changes" in the up colour before the
             // number of lines, then the ‹ › arrows that scroll to the
             // previous and the next changed range — once the read found
@@ -640,7 +774,7 @@ impl ChatView {
                             let Some(panel) = view.file_panel.as_ref() else {
                                 return Vec::new();
                             };
-                            range.map(|ix| file_row(ix, panel)).collect::<Vec<_>>()
+                            range.map(|ix| file_row(ix, panel, &weak_rows)).collect::<Vec<_>>()
                         })
                     },
                 )
@@ -671,8 +805,17 @@ impl ChatView {
                 .bg(theme::nn_card_solid())
                 .border_l_1()
                 .border_color(theme::nn_line())
+                // File panel part 3: a positioned parent, so the drag
+                // handle's absolute strip sits on the panel's left edge.
+                .relative()
                 .child(header)
-                .child(body),
+                .child(body)
+                // File panel part 3: the drag handle on the panel's left
+                // edge, last child so topmost — absent when the panel takes
+                // the whole room.
+                .when(!takes_all, |panel| {
+                    panel.child(self.width_handle(WidthHandle::FilePanel, weak))
+                }),
         )
     }
 }
@@ -691,14 +834,24 @@ pub(crate) fn row_number(ix: usize) -> usize {
 /// File panel part 2: a changed row carries a 3 px bar in the up colour
 /// at its left edge and the same colour at alpha 0.10 as fill; the other
 /// rows keep the same 3 px empty, so the text does not move.
-fn file_row(ix: usize, panel: &FilePanel) -> Div {
+///
+/// File panel part 3: a selected row fills nn_cyan at alpha 0.14 and shows
+/// its number in nn_cyan — the changed row's green bar stays visible
+/// whatever the selection. The number cell is clickable: pointer cursor,
+/// nn_cyan on hover, and a click selects its line.
+fn file_row(ix: usize, panel: &FilePanel, weak: &WeakEntity<ChatView>) -> Div {
     let number = row_number(ix);
     let text = match &panel.content {
         FileContent::Lines(lines) => lines.get(ix).cloned().unwrap_or_default(),
         _ => String::new(),
     };
     let changed = panel.ranges.iter().any(|range| range.contains(&ix));
+    let selected =
+        panel
+            .selected
+            .is_some_and(|(begin, end)| ix >= begin.min(end) && ix <= begin.max(end));
     let up = theme::nn_model_up();
+    let click_weak = weak.clone();
     div()
         .w_full()
         .h(px(ROW_HEIGHT))
@@ -707,7 +860,8 @@ fn file_row(ix: usize, panel: &FilePanel) -> Div {
         .items_center()
         .font_family(theme::MONO)
         .text_size(px(ROW_FONT_SIZE))
-        .when(changed, |row| row.bg(Hsla { a: 0.10, ..up }))
+        .when(selected, |row| row.bg(Hsla { a: 0.14, ..theme::nn_cyan() }))
+        .when(!selected && changed, |row| row.bg(Hsla { a: 0.10, ..up }))
         .child(
             div()
                 .w(px(3.))
@@ -717,13 +871,27 @@ fn file_row(ix: usize, panel: &FilePanel) -> Div {
         )
         .child(
             div()
+                .id(("file-panel-line-number", ix))
                 .w(px(GUTTER_WIDTH))
                 .mr(px(12.))
                 .flex_shrink_0()
                 .flex()
                 .justify_end()
                 .whitespace_nowrap()
-                .text_color(theme::nn_dim_ink())
+                .cursor_pointer()
+                .when(selected, |cell| cell.text_color(theme::nn_cyan()))
+                .when(!selected, |cell| cell.text_color(theme::nn_dim_ink()))
+                .hover(|cell| cell.text_color(theme::nn_cyan()))
+                .on_click({
+                    move |event: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        let shift = event.modifiers().shift;
+                        if let Some(view) = click_weak.upgrade() {
+                            view.update(cx, |view, cx| {
+                                view.click_line_number(ix, shift, cx);
+                            });
+                        }
+                    }
+                })
                 .child(number.to_string()),
         )
         .child(
@@ -738,24 +906,84 @@ fn file_row(ix: usize, panel: &FilePanel) -> Div {
         )
 }
 
+/// File panel part 4: the text the header's "Ask about" inserts into the
+/// text box. `first` and `last` are the selection's line numbers from 1, in
+/// either order; `lines` is the file's lines.
+///
+/// The first line is the reference — `path:40` for one line, `path:40-52`
+/// for a range — with the path relative to the session's folder `cwd` when
+/// it is inside it. Then, for a selection of up to 10 lines, each selected
+/// line with "> " before it; for more than 10, only the first. One empty
+/// line closes the text, so the comment is written below.
+fn line_reference(path: &str, cwd: &str, first: usize, last: usize, lines: &[String]) -> String {
+    // The path relative to the session's folder when it is inside it.
+    let path = std::path::Path::new(path);
+    let relative = if !cwd.is_empty() {
+        path.strip_prefix(cwd).unwrap_or(path)
+    } else {
+        path
+    };
+    let relative = relative.to_string_lossy();
+    let (first, last) = (first.min(last), first.max(last));
+
+    let mut out = String::new();
+    if first == last {
+        out.push_str(&format!("{relative}:{first}"));
+    } else {
+        out.push_str(&format!("{relative}:{first}-{last}"));
+    }
+    out.push('\n');
+
+    // Up to 10 lines quoted; more than 10, only the first.
+    let quoted = if last - first < 10 {
+        first..=last
+    } else {
+        first..=first
+    };
+    for ix in quoted {
+        let text = lines.get(ix - 1).map(String::as_str).unwrap_or("");
+        out.push_str("> ");
+        out.push_str(text);
+        out.push('\n');
+    }
+
+    // One empty line, so the comment is written below.
+    out.push('\n');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
 
-    use super::{changed_lines, next_range, panel_width, FileEdit};
+    use super::{changed_lines, line_reference, next_range, panel_width, FileEdit};
 
     /// File panel part 1: the panel's width — the smaller of 45% of the
     /// room and the room minus the chat's floor ([`theme::CHAT_MIN_WIDTH`]).
     /// Under 360 px the panel takes the whole room and the chat column is
     /// not drawn.
+    ///
+    /// File panel part 3: a saved preference replaces the 45% share —
+    /// clamped to 360..=the room minus the floor; under the floor the panel
+    /// takes the whole room whatever the preference says.
     #[test]
     fn panel_width_takes_45_percent_until_the_floor() {
         // 45% of 1600 = 720, under 1600 - 688 = 912: 720.
-        assert_eq!(panel_width(1600.), 720.);
+        assert_eq!(panel_width(1600., None), 720.);
         // 45% of 1100 = 495, over 1100 - 688 = 412: 412.
-        assert_eq!(panel_width(1100.), 412.);
+        assert_eq!(panel_width(1100., None), 412.);
         // 900 - 688 = 212, under 360: the panel takes the whole room.
-        assert_eq!(panel_width(900.), 900.);
+        assert_eq!(panel_width(900., None), 900.);
+        // A preference within 360..=912 stays as it is.
+        assert_eq!(panel_width(1600., Some(500.)), 500.);
+        // Over the maximum: clamped to 1600 - 688 = 912.
+        assert_eq!(panel_width(1600., Some(2000.)), 912.);
+        // Under the floor: lifted to 360.
+        assert_eq!(panel_width(1600., Some(100.)), 360.);
+        // A room of 900: any preference, the panel takes the whole room.
+        assert_eq!(panel_width(900., Some(500.)), 900.);
+        assert_eq!(panel_width(900., Some(2000.)), 900.);
+        assert_eq!(panel_width(900., Some(100.)), 900.);
     }
 
     /// File panel part 2: `changed_lines` — an edit that keeps its first
@@ -815,5 +1043,29 @@ mod tests {
         assert_eq!(next_range(None, 3, -1), 2);
         assert_eq!(next_range(Some(2), 3, 1), 0);
         assert_eq!(next_range(Some(0), 3, -1), 2);
+    }
+
+    /// File panel part 4: the reference text — one line, a range of 3 lines,
+    /// and a range of 11 lines (over ten, only the first line quoted).
+    #[test]
+    fn line_reference_quotes_up_to_ten_lines() {
+        let cwd = "/home/user/project";
+        let path = "/home/user/project/src/main.rs";
+        let lines: Vec<String> = (1..=50).map(|n| format!("line {n}")).collect();
+        // One line: the path relative to the session folder, then the line.
+        assert_eq!(
+            line_reference(path, cwd, 40, 40, &lines),
+            "src/main.rs:40\n> line 40\n\n"
+        );
+        // A range of 3 lines: all three quoted.
+        assert_eq!(
+            line_reference(path, cwd, 40, 42, &lines),
+            "src/main.rs:40-42\n> line 40\n> line 41\n> line 42\n\n"
+        );
+        // A range of 11 lines: over ten, only the first quoted.
+        assert_eq!(
+            line_reference(path, cwd, 40, 50, &lines),
+            "src/main.rs:40-50\n> line 40\n\n"
+        );
     }
 }

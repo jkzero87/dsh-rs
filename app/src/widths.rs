@@ -8,6 +8,9 @@ pub(crate) enum WidthHandle {
     ReadingLeft,
     ReadingRight,
     Sidebar,
+    /// File panel part 3: the file panel's left edge — one to one, and it
+    /// grows when the pointer moves left.
+    FilePanel,
 }
 
 impl WidthHandle {
@@ -15,6 +18,7 @@ impl WidthHandle {
     pub(crate) fn min_width(self) -> f32 {
         match self {
             WidthHandle::Sidebar => theme::SIDEBAR_WIDTH_MIN,
+            WidthHandle::FilePanel => file_panel::MIN_PANEL_WIDTH,
             WidthHandle::ReadingLeft | WidthHandle::ReadingRight => theme::READING_WIDTH_MIN,
         }
     }
@@ -26,13 +30,17 @@ impl WidthHandle {
             WidthHandle::ReadingLeft | WidthHandle::ReadingRight => {
                 theme::READING_WIDTH_DEFAULT
             }
+            // Not a fixed width: the file panel's default is its 45% share
+            // of the room, so `restore_width_default` clears the preference
+            // instead of saving a number.
+            WidthHandle::FilePanel => 0.,
         }
     }
 
     /// Whether this handle moves the width by twice the pointer travel: the
     /// reading column is centred, so both edges move outward together.
     pub(crate) fn doubled_travel(self) -> bool {
-        !matches!(self, WidthHandle::Sidebar)
+        matches!(self, WidthHandle::ReadingLeft | WidthHandle::ReadingRight)
     }
 }
 
@@ -89,8 +97,9 @@ pub(crate) fn resolve_sidebar_width(window_width: f32, preference: Option<f32>) 
 /// `[min_width, drag.max_width]`.
 pub(crate) fn apply_width_drag(drag: &WidthDrag, x: f32, min_width: f32) -> (f32, f32) {
     let outward = match drag.handle {
-        // The left handle grows the centred column by moving left.
-        WidthHandle::ReadingLeft => drag.origin_x - x,
+        // The left handle grows the centred column by moving left; the file
+        // panel's handle — on the panel's left edge — grows it the same way.
+        WidthHandle::ReadingLeft | WidthHandle::FilePanel => drag.origin_x - x,
         WidthHandle::ReadingRight | WidthHandle::Sidebar => x - drag.origin_x,
     };
     let factor = if drag.handle.doubled_travel() {
@@ -177,6 +186,22 @@ impl ChatView {
                 };
                 (self.current_sidebar_width(window), max)
             }
+            WidthHandle::FilePanel => {
+                // File panel part 3: the drag starts from the width drawn
+                // now — the panel's room is the window width minus the
+                // sidebar — and its maximum leaves the chat its floor.
+                let window_width = f32::from(window.bounds().size.width);
+                let room = window_width
+                    - if self.sidebar {
+                        self.current_sidebar_width(window)
+                    } else {
+                        0.
+                    };
+                (
+                    file_panel::panel_width(room, self.file_panel_width_pref),
+                    room - theme::CHAT_MIN_WIDTH,
+                )
+            }
         };
         self.width_drag = Some(WidthDrag {
             handle,
@@ -208,6 +233,7 @@ impl ChatView {
                 self.reading_width_pref = Some(width)
             }
             WidthHandle::Sidebar => self.sidebar_width_pref = Some(width),
+            WidthHandle::FilePanel => self.file_panel_width_pref = Some(width),
         }
         cx.notify();
     }
@@ -222,6 +248,7 @@ impl ChatView {
             layout::save(&layout::Layout {
                 reading_width: self.reading_width_pref,
                 sidebar_width: self.sidebar_width_pref,
+                file_panel_width: self.file_panel_width_pref,
             });
         }
         cx.notify();
@@ -229,18 +256,22 @@ impl ChatView {
 
     /// Double click on a handle (sidebar task step 3): restore that width's
     /// default and save it, ending any drag in flight without saving it.
+    /// File panel part 3: the file panel's default is no preference — its
+    /// width is the 45% share of the room — so a double click clears the
+    /// saved preference instead.
     pub(crate) fn restore_width_default(&mut self, handle: WidthHandle, cx: &mut Context<Self>) {
         self.width_drag = None;
-        let width = handle.default_width();
         match handle {
             WidthHandle::ReadingLeft | WidthHandle::ReadingRight => {
-                self.reading_width_pref = Some(width)
+                self.reading_width_pref = Some(handle.default_width())
             }
-            WidthHandle::Sidebar => self.sidebar_width_pref = Some(width),
+            WidthHandle::Sidebar => self.sidebar_width_pref = Some(handle.default_width()),
+            WidthHandle::FilePanel => self.file_panel_width_pref = None,
         }
         layout::save(&layout::Layout {
             reading_width: self.reading_width_pref,
             sidebar_width: self.sidebar_width_pref,
+            file_panel_width: self.file_panel_width_pref,
         });
         cx.notify();
     }
@@ -293,16 +324,23 @@ impl ChatView {
     /// the column-resize cursor on the edge it resizes, showing a thin cyan
     /// line on that edge while hovered or dragged. The reading column's left
     /// handle sits on the left and lights its right side; the right handle
-    /// and the sidebar's sit on the right and light their left side. A
-    /// press starts the drag, a double click restores the default; the
-    /// press stops propagation so the root's own mouse down listener does
-    /// not end the drag it just started.
+    /// and the sidebar's sit on the right and light their left side; the
+    /// file panel's (file panel part 3) sits on the panel's left edge and
+    /// lights that same edge. A press starts the drag, a double click
+    /// restores the default; the press stops propagation so the root's own
+    /// mouse down listener does not end the drag it just started.
     pub(crate) fn width_handle(&self, handle: WidthHandle, weak: &WeakEntity<ChatView>) -> Div {
         let active = self.width_drag.is_some_and(|d| d.handle == handle)
             || self.width_hover == Some(handle);
         let strip_weak = weak.clone();
         let hover_weak = weak.clone();
         let line_on_right = handle == WidthHandle::ReadingLeft;
+        // File panel part 3: the strip sits on the edge the handle resizes —
+        // the reading column's left handle and the file panel's on their
+        // left, the others on their right. The cyan line lights the edge:
+        // the reading column's left handle on its inner (right) edge, every
+        // other handle — the file panel's too — on its own edge.
+        let strip_on_left = matches!(handle, WidthHandle::ReadingLeft | WidthHandle::FilePanel);
         let line: AnyElement = if active {
             div()
                 .absolute()
@@ -326,8 +364,8 @@ impl ChatView {
             .top_0()
             .bottom_0()
             .w(px(10.))
-            .when(line_on_right, |d| d.left_0())
-            .when(!line_on_right, |d| d.right_0())
+            .when(strip_on_left, |d| d.left_0())
+            .when(!strip_on_left, |d| d.right_0())
             .cursor(CursorStyle::ResizeLeftRight);
         strip.interactivity().on_hover(move |hovered, _window, cx| {
             if let Some(view) = hover_weak.upgrade() {

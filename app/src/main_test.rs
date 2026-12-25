@@ -531,6 +531,24 @@ fn sidebar_drag_is_one_to_one() {
     assert_eq!(width, 240.);
 }
 
+/// The file panel drag (file panel part 3): one to one with the pointer
+/// travel, and it grows when the pointer moves left — its handle is on the
+/// panel's left edge.
+#[test]
+fn file_panel_drag_grows_left() {
+    let drag = WidthDrag {
+        handle: WidthHandle::FilePanel,
+        start_width: 720.,
+        origin_x: 880.,
+        applied_x: 880.,
+        max_width: 912.,
+        moved: false,
+    };
+    // 50 px left grows the panel by 50.
+    let (width, _) = apply_width_drag(&drag, 830., 360.);
+    assert_eq!(width, 770.);
+}
+
 /// The handle limits and defaults.
 #[test]
 fn width_handle_limits_and_defaults() {
