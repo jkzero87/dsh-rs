@@ -524,7 +524,7 @@ impl ChatView {
         cx.notify();
     }
 
-    /// File panel part 4: the header's "Ask about" click. Builds the
+    /// File panel part 4: the header's "Ask" click. Builds the
     /// reference text for the selection ([`line_reference`]), puts a line
     /// break before it when the text box is not empty and does not end in
     /// one, inserts it at the text box's cursor, gives the text box the
@@ -620,9 +620,9 @@ impl ChatView {
             .px_3()
             .flex_shrink_0()
             // The file name, bold nn_ink. Cut at its end when the header is
-            // tighter than the name — a long name, or a selection's "Ask
-            // about" button — so the ✕ at the right stays inside the window
-            // instead of being pushed past it (review 2026-12-25).
+            // tighter than the name — a long name, or a selection's "Ask"
+            // button — so the ✕ at the right stays inside the window instead
+            // of being pushed past it (review 2026-12-25).
             .child(
                 div()
                     .min_w_0()
@@ -646,15 +646,16 @@ impl ChatView {
                     .child(folder),
             )
             // File panel part 4: with a selection, a small clickable text in
-            // nn_cyan before "N changes" — "Ask about line 40" or "Ask about
-            // lines 40–52". Its click inserts the reference text into the
-            // text box, focuses it and clears the selection.
+            // nn_cyan before "N changes" — "Ask 40" for one line, "Ask 40–52"
+            // for several. Short, so a crowded header keeps the ✕ inside the
+            // window (review 2026-12-25). Its click inserts the reference text
+            // into the text box, focuses it and clears the selection.
             .when_some(panel.selected, |header, (begin, end)| {
                 let (first, last) = (begin.min(end) + 1, begin.max(end) + 1);
                 let label = if begin == end {
-                    format!("Ask about line {first}")
+                    format!("Ask {first}")
                 } else {
-                    format!("Ask about lines {first}–{last}")
+                    format!("Ask {first}–{last}")
                 };
                 header.child(
                     div()
@@ -673,7 +674,12 @@ impl ChatView {
                                 }
                             }
                         })
-                        .child(label),
+                        .child(label)
+                        // Observed like the ✕: the layout tests read the
+                        // button's bounds to check it keeps its full text
+                        // width and does not overlap its neighbours.
+                        // Transparent in production.
+                        .test_support(),
                 )
             })
             // File panel part 2: "N changes" in the up colour before the
@@ -730,15 +736,20 @@ impl ChatView {
                             .child("›"),
                     )
             })
-            // The number of lines, once the read answered.
-            .when_some(line_count, |header, count| {
-                header.child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_color(theme::nn_dim_ink())
-                        .child(format!("{count} lines")),
-                )
+            // The number of lines, once the read answered. It waits while a
+            // selection is up: the header then carries the ask button and the
+            // changed ranges, and the ✕ needs the room (review 2026-12-25).
+            .when(panel.selected.is_none(), |header| {
+                match line_count {
+                    Some(count) => header.child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(theme::nn_dim_ink())
+                            .child(format!("{count} lines")),
+                    ),
+                    None => header,
+                }
             })
             // The ✕ at the right: it closes the panel.
             .child(
@@ -932,7 +943,7 @@ fn file_row(ix: usize, panel: &FilePanel, weak: &WeakEntity<ChatView>) -> Div {
         )
 }
 
-/// File panel part 4: the text the header's "Ask about" inserts into the
+/// File panel part 4: the text the header's "Ask" inserts into the
 /// text box. `first` and `last` are the selection's line numbers from 1, in
 /// either order; `lines` is the file's lines.
 ///

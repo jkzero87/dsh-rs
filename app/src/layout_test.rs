@@ -36,8 +36,8 @@ use super::client::{Client, ClientOpts, ServerMsg};
 use super::clock::elapsed_label;
 use super::file_panel::{row_number, FileContent};
 use super::state::{
-    ContextParts, FileChange, FileChangeStatus, Item, ItemKind, TodoEntry, TodoStatus, ToolInfo,
-    ToolStatus, TurnChanges, step_count,
+    ContextParts, FileChange, FileChangeStatus, FileEdit, Item, ItemKind, TodoEntry, TodoStatus,
+    ToolInfo, ToolStatus, TurnChanges, step_count,
 };
 use super::theme::{
     register_embedded_fonts, DOCK_BAR_ROW_H, DOCK_CELL_PADDING, DOCK_CELL_ROW1_L,
@@ -4054,14 +4054,15 @@ async fn closing_the_file_panel_gives_the_focus_back_to_the_composer(
     );
 }
 
-/// File panel part 4, review 2026-12-25: the user drags the panel to its
-/// drag floor (360 px), opens a file with a long name, clicks a line
-/// number — the header grows the "Ask about line 40" button — and the ✕
-/// at the header's right stays inside the window. The panel sits flush
-/// against the window's right edge, so a header wider than the panel
-/// pushes the ✕ past the edge, invisible and unclickable: before the fix
-/// the name and the button refused to shrink and nothing in the chain
-/// clipped.
+/// File panel part 4, review 2026-12-25: the crowding case. The user drags
+/// the panel to its drag floor (360 px), opens a long-named file the agent
+/// edited in three places — so the header also carries "3 changes" and the
+/// ‹ › arrows — and selects lines 1204–1318, so the header carries the ask
+/// button. The file has more than 1300 lines. The ✕ at the header's right
+/// must stay inside the window and the ask button must keep its full text
+/// width without overlapping its neighbours. The panel sits flush against
+/// the window's right edge, so a header wider than the panel pushes the ✕
+/// past the edge, invisible and unclickable.
 #[gpui_kit::test]
 async fn a_selection_keeps_the_close_button_inside_the_window(cx: &mut TestAppContext) {
     let cap = probe();
@@ -4079,14 +4080,59 @@ async fn a_selection_keeps_the_close_button_inside_the_window(cx: &mut TestAppCo
     })
     .await;
 
-    // A file with a long name: 120 lines, opened at line 40.
+    // A long-named file with more than 1300 lines. Three of its lines hold
+    // the `new` text of three edits, so the read marks three changed ranges
+    // and the header shows "3 changes" and the arrows.
     std::fs::create_dir_all(CWD).expect("create the test dir");
     let file = format!("{CWD}/2026-12-24-quarterly-review-notes.md");
-    let content: String = (1..=120).map(|n| format!("line {n}\n")).collect();
+    let edits = [("line 100", "ALPHA"), ("line 700", "BETA"), ("line 1200", "GAMMA")];
+    let content: String = (1..=1400)
+        .map(|n| {
+            let line = match n {
+                100 => "ALPHA".to_string(),
+                700 => "BETA".to_string(),
+                1200 => "GAMMA".to_string(),
+                _ => format!("line {n}"),
+            };
+            format!("{line}\n")
+        })
+        .collect();
     std::fs::write(&file, content).expect("write the file-panel fixture");
+
+    // Record the three edits in the session so `open_file` reads them.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let state = v.active_state_mut().expect("an active session");
+            for (old, new) in edits {
+                state.items.push(Item {
+                    kind: ItemKind::ToolCall,
+                    text: String::new(),
+                    tool: Some(ToolInfo {
+                        name: "edit".into(),
+                        args: String::new(),
+                        status: ToolStatus::Ok,
+                        result_note: None,
+                        background: false,
+                        job: None,
+                        file: Some((file.clone(), 1)),
+                        edit: Some(FileEdit {
+                            old: old.to_string(),
+                            new: new.to_string(),
+                            all: false,
+                        }),
+                    }),
+                    open: false,
+                    approval: None,
+                    changes: None,
+                    time: None,
+                });
+            }
+        })
+    });
+
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
-            v.open_file(file.clone(), 40, None, cx);
+            v.open_file(file.clone(), 1, None, cx);
         });
         window.render_frame(cx);
     })
@@ -4097,15 +4143,29 @@ async fn a_selection_keeps_the_close_button_inside_the_window(cx: &mut TestAppCo
             .as_ref()
             .is_some_and(|p| matches!(p.content, FileContent::Lines(_)))
     });
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-    })
-    .unwrap();
 
-    // The user clicks the line number of line 40: the header grows the
-    // "Ask about line 40" button.
+    // The three edits mark three well-separated changed ranges.
+    let ranges = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.file_panel.as_ref().map(|p| p.ranges.clone())
+        })
+    });
+    assert_eq!(
+        ranges.as_deref(),
+        Some(&[99..100, 699..700, 1199..1200][..]),
+        "the three edits did not mark three changed ranges"
+    );
+
+    // The user selects lines 1204–1318: click line 1204, then shift+click
+    // line 1318. The list is virtualised and the two ends do not fit one
+    // viewport, so set the selection the clicks leave behind (indexes from
+    // 0). The header then carries the ask button.
     cx.update_window(handle, |_, window, cx| {
-        window.click(("file-panel-line-number", 39usize), cx);
+        view.update(cx, |v, _| {
+            if let Some(panel) = v.file_panel.as_mut() {
+                panel.selected = Some((1203, 1317));
+            }
+        });
         window.render_frame(cx);
     })
     .unwrap();
@@ -4116,16 +4176,33 @@ async fn a_selection_keeps_the_close_button_inside_the_window(cx: &mut TestAppCo
                 .and_then(|panel| panel.selected)
         })
     });
-    assert_eq!(selected, Some((39, 39)), "the click did not select line 40");
+    assert_eq!(
+        selected,
+        Some((1203, 1317)),
+        "lines 1204–1318 are not selected"
+    );
 
-    // The ✕ at the header's right stays inside the window.
+    // The ✕ at the header's right stays inside the window, and the ask
+    // button keeps its full width without overlapping the ✕.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let close = window.find("file-panel-close");
-        let b = close.bounds();
+        let ask = window.find("file-panel-ask");
+        let cb = close.bounds();
+        let ab = ask.bounds();
         assert!(
-            b.origin.x + b.size.width <= px(1600.),
-            "the ✕ lies outside the window with a selection: {b:?}"
+            cb.origin.x + cb.size.width <= px(1600.),
+            "the ✕ lies outside the window with 3 changes, a range selection and 1400 lines: {cb:?}"
+        );
+        // "Ask 1204–1318" lays out at about 125 px; a truncated or shrunk
+        // button would be far narrower.
+        assert!(
+            ab.size.width >= px(100.),
+            "the ask button lost its full text width: {ab:?}"
+        );
+        assert!(
+            ab.origin.x + ab.size.width <= cb.origin.x,
+            "the ask button overlaps the ✕: ask {ab:?}, close {cb:?}"
         );
     })
     .unwrap();
