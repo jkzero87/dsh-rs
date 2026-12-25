@@ -49,6 +49,9 @@ pub(crate) struct FilePanel {
     pub line: usize,
     pub content: FileContent,
     pub scroll: UniformListScrollHandle,
+    /// True from `open_file` until the render gives the root focus once, on
+    /// the first frame after the panel opens.
+    pub needs_focus: bool,
 }
 
 /// The panel's width at a room of `room` px — the window width minus the
@@ -104,6 +107,7 @@ impl ChatView {
             line,
             content: FileContent::Loading,
             scroll: UniformListScrollHandle::new(),
+            needs_focus: true,
         });
         cx.notify();
         let path_for_read = path.clone();
@@ -126,10 +130,10 @@ impl ChatView {
                     Err(message) => FileContent::Message(message),
                 };
                 if matches!(panel.content, FileContent::Lines(_)) {
-                    // The first line goes to the top of the list.
+                    // The opened line goes to the top of the list.
                     panel
                         .scroll
-                        .scroll_to_item_strict(line.saturating_sub(1), ScrollStrategy::Top);
+                        .scroll_to_item_strict(panel.line.saturating_sub(1), ScrollStrategy::Top);
                 }
                 cx.notify();
             });
@@ -253,8 +257,20 @@ impl ChatView {
                         })
                     },
                 )
-                .track_scroll(&panel.scroll);
-                div().flex_1().min_h_0().child(list).into_any_element()
+                .track_scroll(&panel.scroll)
+                // The list has no height of its own: without size_full it
+                // is 0 px high inside the plain div and nothing is drawn.
+                .size_full();
+                let probe = self.bounds_probe.clone();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list)
+                    .on_prepaint(move |bounds, _, _| {
+                        probe.borrow_mut().insert("file-panel-lines".into(), bounds);
+                    })
+                    .into_any_element()
             }
         };
 
@@ -262,6 +278,7 @@ impl ChatView {
             div()
                 .w(px(width))
                 .h_full()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .bg(theme::nn_card_solid())
@@ -273,10 +290,18 @@ impl ChatView {
     }
 }
 
+/// The number a row at index `ix` shows: the list holds the whole file from
+/// its first line, so the number is `ix + 1`; `panel.line` is only for the
+/// scroll.
+pub(crate) fn row_number(ix: usize) -> usize {
+    ix + 1
+}
+
 /// One body row: the line number right-aligned in a fixed width in the
-/// muted ink, the text in nn_ink on one line cut at the right.
+/// muted ink, the text in nn_ink on one line cut at the right, with 12 px
+/// between the number and the text.
 fn file_row(ix: usize, panel: &FilePanel) -> Div {
-    let number = panel.line + ix;
+    let number = row_number(ix);
     let text = match &panel.content {
         FileContent::Lines(lines) => lines.get(ix).cloned().unwrap_or_default(),
         _ => String::new(),
@@ -292,6 +317,7 @@ fn file_row(ix: usize, panel: &FilePanel) -> Div {
         .child(
             div()
                 .w(px(GUTTER_WIDTH))
+                .mr(px(12.))
                 .flex_shrink_0()
                 .flex()
                 .justify_end()

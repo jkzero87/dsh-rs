@@ -2440,10 +2440,15 @@ impl Render for ChatView {
         }
         match panel {
             // The panel takes the place of the chat: the chat column is not
-            // drawn. Focus the root, so Escape still arrives.
+            // drawn. Focus the root once, on the first frame after the panel
+            // opens, so Escape still arrives; after that another field may
+            // keep the focus.
             Some(panel) if panel_takes_all => {
-                if !self.root_focus.is_focused(window) {
-                    self.root_focus.focus(window, cx);
+                if let Some(file_panel) = self.file_panel.as_mut() {
+                    if file_panel.needs_focus {
+                        file_panel.needs_focus = false;
+                        self.root_focus.focus(window, cx);
+                    }
                 }
                 body = body.child(panel);
             }

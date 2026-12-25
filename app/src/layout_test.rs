@@ -34,6 +34,7 @@ use gpui_kit::{
 
 use super::client::{Client, ClientOpts, ServerMsg};
 use super::clock::elapsed_label;
+use super::file_panel::{row_number, FileContent};
 use super::state::{
     ContextParts, FileChange, FileChangeStatus, Item, ItemKind, TodoEntry, TodoStatus, ToolInfo,
     ToolStatus, TurnChanges, step_count,
@@ -3862,7 +3863,8 @@ async fn ctrl_comma_opens_the_settings_and_escape_closes_it_without_stopping(
 
 /// File panel part 1: with the file panel open, Escape closes it and does
 /// NOT stop a running turn. The settings panel is checked first, as now;
-/// the file panel is next.
+/// the file panel is next. Before the Escape, the list has a height of its
+/// own (over 200 px) and the row's number is `ix + 1`.
 #[gpui_kit::test]
 async fn escape_closes_the_file_panel_without_stopping_the_turn(cx: &mut TestAppContext) {
     let capture = probe();
@@ -3892,10 +3894,15 @@ async fn escape_closes_the_file_panel_without_stopping_the_turn(cx: &mut TestApp
     })
     .unwrap();
 
-    // A click on a file opens the panel beside the chat.
+    // A click on a file opens the panel: a real text file of 120 lines,
+    // opened at line 40.
+    std::fs::create_dir_all(CWD).expect("create the test dir");
+    let file = format!("{CWD}/file-panel-lines.txt");
+    let content: String = (1..=120).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(&file, content).expect("write the file-panel fixture");
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
-            v.open_file(format!("{CWD}/README.md"), 1, cx);
+            v.open_file(file.clone(), 40, cx);
         });
         window.render_frame(cx);
     })
@@ -3904,6 +3911,44 @@ async fn escape_closes_the_file_panel_without_stopping_the_turn(cx: &mut TestApp
         cx.update(|app| view.update(app, |v, _| v.file_panel.is_some())),
         "open_file did not open the file panel"
     );
+
+    // Let the read land, then draw the lines.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        let loaded = cx.update(|app| {
+            view.update(app, |v, _| {
+                v.file_panel
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.content, FileContent::Lines(_)))
+            })
+        });
+        if loaded || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // The list has a height of its own: more than 200 px high.
+    let list = {
+        let bounds = capture.borrow();
+        bounds
+            .get("file-panel-lines")
+            .cloned()
+            .expect("no file-panel-lines bounds")
+    };
+    assert!(
+        f32::from(list.size.height) > 200.,
+        "the file panel list is not more than 200 px high: {list:?}"
+    );
+
+    // The row's number: index 39 is line 40, though the panel opened at
+    // line 40.
+    assert_eq!(row_number(39), 40, "the row's number is not ix + 1");
 
     // Escape closes the panel and does not stop the running turn.
     cx.update_window(handle, |_, window, cx| {
