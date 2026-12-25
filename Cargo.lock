@@ -234,6 +234,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsh-pair"
+version = "0.1.0"
+
+[[package]]
 name = "dsh-protocol"
 version = "0.1.0"
 dependencies = [

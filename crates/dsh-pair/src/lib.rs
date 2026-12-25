@@ -1,0 +1,520 @@
+//! dsh-pair — piece 12a: the rules two agents share while they work at the
+//! same time, each in its own copy of the repo. The board only decides: no
+//! git, no model, no files, no threads, no clock. The hands (piece 12b) obey
+//! it.
+//!
+//! An *agent* is A or B. A *task* has an id (its place in the queue, from 0),
+//! a title, the files it will touch, the lower ids it needs (usually none),
+//! and whether it is reviewed. The *state* of a task runs Ready, Writing,
+//! ToReview, Reviewing, ToFix, Fixing, ToJoin, Joined, Stuck. From Writing on
+//! the task has a writer that does not change; it is *open* from Writing to
+//! ToJoin. Two tasks are *tied* when they share a file or one needs the
+//! other. Each agent has a *line*: the ids it finished writing, in order; a
+//! fix adds the id again at the end. The line mirrors that agent's commits
+//! that are not joined yet.
+//!
+//! [`Board::next`] gives one order per agent, the first rule that applies and
+//! within a rule the lowest id:
+//!
+//! 1. Fix(id): a task this agent wrote is ToFix.
+//! 2. Review(id): a task the other agent wrote is ToReview.
+//! 3. Write(id): a Ready task tied to open tasks, all of them written by this
+//!    agent.
+//! 4. Write(id): a Ready task tied to no open task.
+//! 5. Wait.
+//!
+//! In 3 and 4 a Ready task is skipped when something it needs is Ready or
+//! Stuck, or when an older task that is Ready or Stuck shares a file with it:
+//! tasks on the same file keep their order. The writer of a Stuck task gets
+//! only Review or Wait. An agent that is writing, reviewing or fixing gets
+//! Wait.
+
+/// One of the two agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Agent {
+    A,
+    B,
+}
+
+impl Agent {
+    /// The other agent.
+    pub fn other(self) -> Agent {
+        match self {
+            Agent::A => Agent::B,
+            Agent::B => Agent::A,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Agent::A => 0,
+            Agent::B => 1,
+        }
+    }
+}
+
+/// The state of a task. From Writing on it has a writer that does not
+/// change; it is open from Writing to ToJoin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum State {
+    Ready,
+    Writing,
+    ToReview,
+    Reviewing,
+    ToFix,
+    Fixing,
+    ToJoin,
+    Joined,
+    Stuck,
+}
+
+impl State {
+    /// True from Writing to ToJoin.
+    pub fn is_open(self) -> bool {
+        matches!(
+            self,
+            State::Writing
+                | State::ToReview
+                | State::Reviewing
+                | State::ToFix
+                | State::Fixing
+                | State::ToJoin
+        )
+    }
+}
+
+/// The order [`Board::next`] gives an agent. Wait means nothing to do now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Fix(usize),
+    Review(usize),
+    Write(usize),
+    Wait,
+}
+
+impl Order {
+    /// The task the order is about, if any.
+    pub fn task(self) -> Option<usize> {
+        match self {
+            Order::Fix(id) | Order::Review(id) | Order::Write(id) => Some(id),
+            Order::Wait => None,
+        }
+    }
+}
+
+/// One task of the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub id: usize,
+    pub title: String,
+    /// The files the task will touch. [`Board::written`] adds what it really
+    /// touched.
+    pub files: Vec<String>,
+    /// Lower ids that must exist before this task.
+    pub needs: Vec<usize>,
+    /// Whether the other agent reviews it after it is written.
+    pub review: bool,
+}
+
+/// A join: the first `count` entries of one agent's line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Join {
+    pub agent: Agent,
+    pub count: usize,
+}
+
+/// Why a call did not fit the board; it carries the task id and its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardError {
+    /// add: the need is not a lower id.
+    Need(usize),
+    /// The task is in this state and the call does not fit it.
+    State { id: usize, state: State },
+    /// start was given Wait, which cannot be started.
+    Wait,
+}
+
+/// The board: every task with its state and writer, and one line per agent.
+#[derive(Debug, Clone, Default)]
+pub struct Board {
+    tasks: Vec<Task>,
+    states: Vec<State>,
+    writers: Vec<Option<Agent>>,
+    lines: [Vec<usize>; 2],
+    /// How many times each task failed a join.
+    join_fails: Vec<usize>,
+}
+
+impl Board {
+    /// An empty board.
+    pub fn new() -> Board {
+        Board::default()
+    }
+
+    /// Adds a task with the next id. Err when a need is not a lower id.
+    pub fn add(
+        &mut self,
+        title: &str,
+        files: Vec<String>,
+        needs: Vec<usize>,
+        review: bool,
+    ) -> Result<usize, BoardError> {
+        let id = self.tasks.len();
+        if let Some(&bad) = needs.iter().find(|n| **n >= id) {
+            return Err(BoardError::Need(bad));
+        }
+        self.tasks.push(Task {
+            id,
+            title: title.to_string(),
+            files,
+            needs,
+            review,
+        });
+        self.states.push(State::Ready);
+        self.writers.push(None);
+        self.join_fails.push(0);
+        Ok(id)
+    }
+
+    pub fn task(&self, id: usize) -> &Task {
+        &self.tasks[id]
+    }
+
+    pub fn state(&self, id: usize) -> State {
+        self.states[id]
+    }
+
+    pub fn writer(&self, id: usize) -> Option<Agent> {
+        self.writers[id]
+    }
+
+    pub fn len(&self) -> usize {
+        self.tasks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    /// The line of one agent: the ids it finished writing, in order.
+    pub fn line(&self, agent: Agent) -> &[usize] {
+        &self.lines[agent.index()]
+    }
+
+    /// The order `agent` takes now: the first rule that applies, and within a
+    /// rule the lowest id. Wait when nothing applies.
+    pub fn next(&self, agent: Agent) -> Order {
+        // An agent that is writing, reviewing or fixing gets Wait.
+        if self.busy(agent) {
+            return Order::Wait;
+        }
+        // The writer of a Stuck task gets only Review or Wait.
+        let stuck = (0..self.tasks.len()).any(|t| {
+            self.states[t] == State::Stuck && self.writers[t] == Some(agent)
+        });
+        // 1. Fix: a task this agent wrote is ToFix.
+        if !stuck
+            && let Some(id) = self.lowest(|t| {
+                self.states[t] == State::ToFix && self.writers[t] == Some(agent)
+            })
+        {
+            return Order::Fix(id);
+        }
+        // 2. Review: a task the other agent wrote is ToReview.
+        if let Some(id) = self.lowest(|t| {
+            self.states[t] == State::ToReview && self.writers[t] == Some(agent.other())
+        }) {
+            return Order::Review(id);
+        }
+        if stuck {
+            return Order::Wait;
+        }
+        // 3 then 4 over the Ready tasks in id order: Write a task tied to
+        // open tasks, all written by this agent; else Write a task tied to no
+        // open task.
+        let mut tied = None;
+        let mut free = None;
+        for t in 0..self.tasks.len() {
+            if self.states[t] != State::Ready || self.blocked(t) {
+                continue;
+            }
+            let open: Vec<usize> = self
+                .tied(t)
+                .into_iter()
+                .filter(|u| self.states[*u].is_open())
+                .collect();
+            if open.is_empty() {
+                free.get_or_insert(t);
+            } else if open.iter().all(|u| self.writers[*u] == Some(agent)) {
+                tied.get_or_insert(t);
+            }
+        }
+        if let Some(id) = tied {
+            return Order::Write(id);
+        }
+        if let Some(id) = free {
+            return Order::Write(id);
+        }
+        Order::Wait
+    }
+
+    /// Starts the order when `next` gives that same order now, and nothing
+    /// else. Write makes this agent the writer of the task; Review and Fix
+    /// keep the writer that is.
+    pub fn start(&mut self, agent: Agent, order: Order) -> Result<(), BoardError> {
+        let id = match order.task() {
+            Some(id) => id,
+            None => return Err(BoardError::Wait),
+        };
+        if self.next(agent) != order {
+            return Err(BoardError::State {
+                id,
+                state: self.states[id],
+            });
+        }
+        match order {
+            Order::Write(id) => {
+                self.states[id] = State::Writing;
+                self.writers[id] = Some(agent);
+            }
+            Order::Review(id) => self.states[id] = State::Reviewing,
+            Order::Fix(id) => self.states[id] = State::Fixing,
+            Order::Wait => {}
+        }
+        Ok(())
+    }
+
+    /// Closes a writing: the files also get what it really touched, the id
+    /// goes to the end of its writer's line, and the task is ToReview, or
+    /// ToJoin when review is false.
+    pub fn written(&mut self, id: usize, touched: Vec<String>) -> Result<(), BoardError> {
+        if self.states[id] != State::Writing {
+            return Err(BoardError::State {
+                id,
+                state: self.states[id],
+            });
+        }
+        for file in touched {
+            if !self.tasks[id].files.contains(&file) {
+                self.tasks[id].files.push(file);
+            }
+        }
+        self.push_to_line(id);
+        self.states[id] = if self.tasks[id].review {
+            State::ToReview
+        } else {
+            State::ToJoin
+        };
+        Ok(())
+    }
+
+    /// Closes a review that ran: ToFix when it found faults, else ToJoin.
+    pub fn reviewed(&mut self, id: usize, faults: bool) -> Result<(), BoardError> {
+        if self.states[id] != State::Reviewing {
+            return Err(BoardError::State {
+                id,
+                state: self.states[id],
+            });
+        }
+        self.states[id] = if faults { State::ToFix } else { State::ToJoin };
+        Ok(())
+    }
+
+    /// Closes a fix: the id goes again to the end of its writer's line, and
+    /// the task is ToJoin. There is no second review: the join runs every
+    /// test.
+    pub fn fixed(&mut self, id: usize) -> Result<(), BoardError> {
+        if self.states[id] != State::Fixing {
+            return Err(BoardError::State {
+                id,
+                state: self.states[id],
+            });
+        }
+        self.push_to_line(id);
+        self.states[id] = State::ToJoin;
+        Ok(())
+    }
+
+    /// The join to run now: for each line, the longest start where every
+    /// task is ToJoin and no id appears again after it; of the two lines, the
+    /// one whose first id is lower. None when no line has such a start.
+    pub fn next_join(&self) -> Option<Join> {
+        let starts = [
+            longest_start(&self.lines[0], &self.states),
+            longest_start(&self.lines[1], &self.states),
+        ];
+        match starts {
+            [0, 0] => None,
+            [ka, 0] => Some(Join {
+                agent: Agent::A,
+                count: ka,
+            }),
+            [0, kb] => Some(Join {
+                agent: Agent::B,
+                count: kb,
+            }),
+            [ka, kb] => {
+                let agent = if self.lines[0][0] <= self.lines[1][0] {
+                    Agent::A
+                } else {
+                    Agent::B
+                };
+                Some(Join {
+                    agent,
+                    count: if agent == Agent::A { ka } else { kb },
+                })
+            }
+        }
+    }
+
+    /// Joins the tasks of the join and takes their entries off the line,
+    /// which may have grown since. Err when a task of the start is no longer
+    /// ToJoin.
+    pub fn joined(&mut self, join: Join) -> Result<(), BoardError> {
+        // The line can only have grown since the join was taken, so its
+        // first `count` entries are still the tasks of the join.
+        debug_assert!(join.count <= self.lines[join.agent.index()].len());
+        let mut ids = Vec::with_capacity(join.count);
+        for i in 0..join.count {
+            let id = self.lines[join.agent.index()][i];
+            if self.states[id] != State::ToJoin {
+                return Err(BoardError::State {
+                    id,
+                    state: self.states[id],
+                });
+            }
+            ids.push(id);
+        }
+        self.lines[join.agent.index()].drain(..join.count);
+        for id in ids {
+            self.states[id] = State::Joined;
+        }
+        Ok(())
+    }
+
+    /// A join failed: the last task of that start goes to ToFix, or to
+    /// Stuck on its second failure. The other tasks of the start stay ToJoin.
+    pub fn join_failed(&mut self, join: Join) -> Result<(), BoardError> {
+        debug_assert!(join.count >= 1);
+        let last = self.lines[join.agent.index()][join.count - 1];
+        if self.states[last] != State::ToJoin {
+            return Err(BoardError::State {
+                id: last,
+                state: self.states[last],
+            });
+        }
+        self.join_fails[last] += 1;
+        self.states[last] = if self.join_fails[last] == 1 {
+            State::ToFix
+        } else {
+            State::Stuck
+        };
+        Ok(())
+    }
+
+    /// A person fixed a Stuck task in its writer's copy: the same as
+    /// [`Board::fixed`].
+    pub fn resolved(&mut self, id: usize) -> Result<(), BoardError> {
+        if self.states[id] != State::Stuck {
+            return Err(BoardError::State {
+                id,
+                state: self.states[id],
+            });
+        }
+        self.push_to_line(id);
+        self.states[id] = State::ToJoin;
+        Ok(())
+    }
+
+    /// The session of `agent` died: its Writing goes back to Ready without
+    /// writer, its Reviewing to ToReview, its Fixing to ToFix.
+    pub fn dropped(&mut self, agent: Agent) {
+        for t in 0..self.tasks.len() {
+            match self.states[t] {
+                State::Writing if self.writers[t] == Some(agent) => {
+                    self.states[t] = State::Ready;
+                    self.writers[t] = None;
+                }
+                // The reviewer of a task is the agent that did not write it.
+                State::Reviewing if self.writers[t] == Some(agent.other()) => {
+                    self.states[t] = State::ToReview;
+                }
+                State::Fixing if self.writers[t] == Some(agent) => {
+                    self.states[t] = State::ToFix;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// True when this agent is writing, reviewing or fixing now.
+    fn busy(&self, agent: Agent) -> bool {
+        (0..self.tasks.len()).any(|t| match self.states[t] {
+            State::Writing | State::Fixing => self.writers[t] == Some(agent),
+            State::Reviewing => self.writers[t] == Some(agent.other()),
+            _ => false,
+        })
+    }
+
+    /// The lowest task id whose predicate holds.
+    fn lowest(&self, pred: impl Fn(usize) -> bool) -> Option<usize> {
+        (0..self.tasks.len()).find(|t| pred(*t))
+    }
+
+    /// True when a Ready task must wait: something it needs is Ready or
+    /// Stuck, or an older task that is Ready or Stuck shares a file with it,
+    /// so tasks on the same file keep their order.
+    fn blocked(&self, id: usize) -> bool {
+        let task = &self.tasks[id];
+        if task
+            .needs
+            .iter()
+            .any(|n| matches!(self.states[*n], State::Ready | State::Stuck))
+        {
+            return true;
+        }
+        (0..id).any(|u| {
+            matches!(self.states[u], State::Ready | State::Stuck)
+                && self.tasks[u]
+                    .files
+                    .iter()
+                    .any(|f| task.files.contains(f))
+        })
+    }
+
+    /// The tasks tied to `id`: they share a file or one needs the other.
+    fn tied(&self, id: usize) -> Vec<usize> {
+        (0..self.tasks.len())
+            .filter(|u| {
+                *u != id
+                    && (self.tasks[*u]
+                        .files
+                        .iter()
+                        .any(|f| self.tasks[id].files.contains(f))
+                        || self.tasks[id].needs.contains(u)
+                        || self.tasks[*u].needs.contains(&id))
+            })
+            .collect()
+    }
+
+    fn push_to_line(&mut self, id: usize) {
+        let writer = self.writers[id].expect("a written task has a writer");
+        self.lines[writer.index()].push(id);
+    }
+}
+
+/// The longest start of the line where every task is ToJoin and no id
+/// appears again after the start.
+fn longest_start(line: &[usize], states: &[State]) -> usize {
+    (0..=line.len())
+        .filter(|&count| {
+            line[..count]
+                .iter()
+                .all(|id| states[*id] == State::ToJoin)
+                && !line[count..]
+                    .iter()
+                    .any(|id| line[..count].contains(id))
+        })
+        .max()
+        .unwrap_or(0)
+}

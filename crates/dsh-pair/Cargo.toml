@@ -1,0 +1,5 @@
+[package]
+name = "dsh-pair"
+version = "0.1.0"
+edition = "2024"
+description = "The rules two agents share to split, review and join their work (piece 12a)"
