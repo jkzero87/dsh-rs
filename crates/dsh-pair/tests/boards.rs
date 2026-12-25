@@ -1,0 +1,292 @@
+//! The rules on whole boards: the file-order and tie scenarios, the fault on
+//! top of a second writing, two failed joins, the three states of a dropped
+//! session, and one random run of 10,000 boards with a fixed seed.
+
+use dsh_pair::replay::{self, Choices, ReplayTask};
+use dsh_pair::{Agent, Board, Join, Order, State};
+
+fn files(names: &[&str]) -> Vec<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+fn add(b: &mut Board, f: &[&str], needs: Vec<usize>, review: bool) -> usize {
+    b.add("task", files(f), needs, review).unwrap()
+}
+
+#[test]
+fn a_task_on_a_file_a_has_open_goes_to_a_and_never_to_b() {
+    let mut b = Board::new();
+    add(&mut b, &["shared.rs"], vec![], false); // 0
+    add(&mut b, &["shared.rs"], vec![], false); // 1, the same file
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    b.written(0, vec![]).unwrap(); // 0 open on A's line
+    // A keeps the file order: 1 is tied to the open 0, which A wrote.
+    assert_eq!(b.next(Agent::A), Order::Write(1));
+    // B never takes it: the open tie is by A, so neither rule 3 nor 4 fits.
+    assert_eq!(b.next(Agent::B), Order::Wait);
+    b.start(Agent::A, Order::Write(1)).unwrap();
+    b.written(1, vec![]).unwrap();
+    assert_eq!(b.line(Agent::A), &[0, 1]);
+    assert_eq!(b.line(Agent::B), &[]);
+}
+
+#[test]
+fn a_task_tied_to_open_tasks_of_both_agents_waits_until_one_side_joins() {
+    let mut b = Board::new();
+    add(&mut b, &["x.rs"], vec![], false); // 0, A writes it
+    add(&mut b, &["y.rs"], vec![], false); // 1, B writes it
+    add(&mut b, &["x.rs", "y.rs"], vec![], false); // 2, tied to both
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    b.written(0, vec![]).unwrap(); // 0 open, written by A
+    b.start(Agent::B, Order::Write(1)).unwrap();
+    b.written(1, vec![]).unwrap(); // 1 open, written by B
+    // 2 is tied to open tasks of both agents: nobody may write it yet.
+    assert_eq!(b.next(Agent::A), Order::Wait);
+    assert_eq!(b.next(Agent::B), Order::Wait);
+    // A's side joins first (its first id is lower), then B may write 2.
+    let join = b.next_join().unwrap();
+    assert_eq!(join, Join { agent: Agent::A, count: 1 });
+    b.joined(join).unwrap();
+    assert_eq!(b.state(0), State::Joined);
+    assert_eq!(b.next(Agent::A), Order::Wait);
+    assert_eq!(b.next(Agent::B), Order::Write(2));
+}
+
+#[test]
+fn a_fault_found_after_a_second_task_was_written_on_top_joins_both_together() {
+    let mut b = Board::new();
+    add(&mut b, &["a.rs"], vec![], true); // 0
+    add(&mut b, &["b.rs"], vec![], true); // 1, written on top of 0
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    b.written(0, vec![]).unwrap(); // 0 ToReview, line A [0]
+    b.start(Agent::A, Order::Write(1)).unwrap();
+    b.written(1, vec![]).unwrap(); // 1 ToReview, line A [0, 1]
+    // B reviews 0 and finds faults; 1 is clean.
+    b.start(Agent::B, Order::Review(0)).unwrap();
+    b.reviewed(0, true).unwrap(); // 0 ToFix
+    b.start(Agent::B, Order::Review(1)).unwrap();
+    b.reviewed(1, false).unwrap(); // 1 ToJoin
+    // 0 is ToFix: the start of the line stops before it, nothing joins.
+    assert_eq!(b.next_join(), None);
+    // A fixes 0: the id goes again to the end of the line; both are ToJoin.
+    b.start(Agent::A, Order::Fix(0)).unwrap();
+    b.fixed(0).unwrap();
+    // One join now carries the whole line: both tasks leave together.
+    let join = b.next_join().unwrap();
+    assert_eq!(join, Join { agent: Agent::A, count: 3 });
+    b.joined(join).unwrap();
+    assert_eq!(b.state(0), State::Joined);
+    assert_eq!(b.state(1), State::Joined);
+    assert_eq!(b.line(Agent::A), &[]);
+}
+
+#[test]
+fn two_failed_joins_stuck_the_writer_and_the_other_agent_goes_on() {
+    let mut b = Board::new();
+    add(&mut b, &["a.rs"], vec![], false); // 0, A writes it
+    add(&mut b, &["b.rs"], vec![], true); // 1, B writes it, A reviews it
+    add(&mut b, &["c.rs"], vec![], false); // 2, the other agent goes on with it
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    b.written(0, vec![]).unwrap(); // 0 ToJoin, line A [0]
+    b.start(Agent::B, Order::Write(1)).unwrap();
+    b.written(1, vec![]).unwrap(); // 1 ToReview, line B [1]
+    // 0 fails its join twice: ToFix, fixed, and Stuck on the second fail.
+    let first = b.next_join().unwrap();
+    assert_eq!(first, Join { agent: Agent::A, count: 1 });
+    b.join_failed(first).unwrap();
+    b.start(Agent::A, Order::Fix(0)).unwrap();
+    b.fixed(0).unwrap(); // line A [0, 0]
+    let second = b.next_join().unwrap();
+    assert_eq!(second, Join { agent: Agent::A, count: 2 });
+    b.join_failed(second).unwrap();
+    assert_eq!(b.state(0), State::Stuck);
+    // The writer of the Stuck task only reviews: task 1, written by B.
+    assert_eq!(b.next(Agent::A), Order::Review(1));
+    // The other agent goes on: task 2 is tied to no open task.
+    assert_eq!(b.next(Agent::B), Order::Write(2));
+}
+
+#[test]
+fn dropped_puts_its_writing_reviewing_and_fixing_back() {
+    // Writing goes back to Ready without writer.
+    let mut b = Board::new();
+    add(&mut b, &["a.rs"], vec![], true); // 0
+    b.start(Agent::A, Order::Write(0)).unwrap(); // A is Writing 0
+    assert_eq!(b.state(0), State::Writing);
+    b.dropped(Agent::A);
+    assert_eq!(b.state(0), State::Ready);
+    assert_eq!(b.writer(0), None);
+
+    // Reviewing goes back to ToReview: B was reviewing A's task.
+    let mut b = Board::new();
+    add(&mut b, &["a.rs"], vec![], true); // 0, writer A
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    b.written(0, vec![]).unwrap(); // 0 ToReview
+    b.start(Agent::B, Order::Review(0)).unwrap(); // B is Reviewing 0
+    assert_eq!(b.state(0), State::Reviewing);
+    b.dropped(Agent::B);
+    assert_eq!(b.state(0), State::ToReview);
+
+    // Fixing goes back to ToFix: A was fixing its own task.
+    let mut b = Board::new();
+    add(&mut b, &["a.rs"], vec![], true); // 0, writer A
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    b.written(0, vec![]).unwrap(); // 0 ToReview
+    b.start(Agent::B, Order::Review(0)).unwrap();
+    b.reviewed(0, true).unwrap(); // 0 ToFix
+    b.start(Agent::A, Order::Fix(0)).unwrap(); // A is Fixing 0
+    assert_eq!(b.state(0), State::Fixing);
+    b.dropped(Agent::A);
+    assert_eq!(b.state(0), State::ToFix);
+}
+
+// The random run: a small generator, a fixed seed, and the four invariants
+// on every one of the 10,000 boards.
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed ^ 0x5DEECE66D)
+    }
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+}
+
+#[test]
+fn ten_thousand_random_boards_hold_the_invariants() {
+    let mut rng = Rng::new(0x2026_1225);
+    for run in 0..10_000 {
+        let count = 1 + rng.below(14) as usize; // 1 to 14 tasks
+        let mut tasks: Vec<ReplayTask> = Vec::new();
+        let mut faults = Vec::new();
+        let mut extra_files = Vec::new();
+        for id in 0..count {
+            // One or two files among the six.
+            let want = 1 + rng.below(2) as usize;
+            let mut fs: Vec<String> = Vec::new();
+            while fs.len() < want {
+                let f = format!("f{}", rng.below(6));
+                if !fs.contains(&f) {
+                    fs.push(f);
+                }
+            }
+            // Needs among the four ids before this one.
+            let mut needs: Vec<usize> = Vec::new();
+            if id > 0 && rng.chance(40) {
+                let lo = id.saturating_sub(4);
+                let span = id - lo;
+                // At most `span` distinct needs are available below this id.
+                let want = (1 + rng.below(2) as usize).min(span);
+                while needs.len() < want {
+                    let c = lo + rng.below(span as u64) as usize;
+                    if !needs.contains(&c) {
+                        needs.push(c);
+                    }
+                }
+            }
+            tasks.push(ReplayTask {
+                title: format!("task {id}"),
+                files: fs.clone(),
+                needs,
+                review: true,
+                write_min: 1.0 + rng.below(4) as f64,
+                review_min: 1.0 + rng.below(3) as f64,
+            });
+            // 40% of the reviews find faults.
+            faults.push(rng.chance(40));
+            // 30% of the tasks also touch a file they did not declare.
+            if rng.chance(30) {
+                let mut extra = Vec::new();
+                loop {
+                    let f = format!("f{}", rng.below(6));
+                    if !fs.contains(&f) {
+                        extra.push(f);
+                        break;
+                    }
+                }
+                extra_files.push(extra);
+            } else {
+                extra_files.push(Vec::new());
+            }
+        }
+        // 10% of the joins fail; 5% of the sessions die.
+        let join_fails: Vec<bool> =
+            (0..50).map(|_| rng.chance(10)).collect();
+        let mut deaths = Vec::new();
+        for agent in [Agent::A, Agent::B] {
+            if rng.chance(5) {
+                deaths.push((agent, rng.below(80) as f64));
+            }
+        }
+        let choices = Choices {
+            faults,
+            extra_files,
+            join_fails,
+            deaths,
+        };
+        let result = replay::run(&tasks, &choices);
+        let board = &result.board;
+
+        // Every task ends Joined.
+        for id in 0..count {
+            assert_eq!(
+                board.state(id),
+                State::Joined,
+                "run {run}: task {id} did not join"
+            );
+        }
+        // Nobody reviews its own work, and a task joins once, after what it
+        // needs: record where each task joined.
+        let mut joined_at: Vec<Option<(usize, usize)>> = vec![None; count];
+        for (ei, event) in result.events.iter().enumerate() {
+            if event.kind != replay::Kind::Join {
+                if event.kind == replay::Kind::Review {
+                    let id = event.ids[0];
+                    assert_ne!(
+                        board.writer(id),
+                        Some(event.agent),
+                        "run {run}: {id:?} reviewed its own work"
+                    );
+                }
+                continue;
+            }
+            for (pos, id) in event.ids.iter().enumerate() {
+                // A fix adds the id again, so one join may carry it twice;
+                // it must never join in two different events.
+                if let Some(previous) = joined_at[*id] {
+                    assert_eq!(
+                        previous.0, ei,
+                        "run {run}: task {id} joined twice"
+                    );
+                } else {
+                    joined_at[*id] = Some((ei, pos));
+                }
+            }
+        }
+        for id in 0..count {
+            assert!(joined_at[id].is_some(), "run {run}: task {id} never joined");
+            for need in &tasks[id].needs {
+                let before = joined_at[*need].expect("the need joined");
+                let own = joined_at[id].expect("the task joined");
+                assert!(
+                    before < own,
+                    "run {run}: task {id} joined before its need {need}"
+                );
+            }
+        }
+    }
+}
