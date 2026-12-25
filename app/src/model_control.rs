@@ -180,7 +180,7 @@ fn end_group(pid: u32) {
 /// A span as whole minutes, else as seconds.
 fn span(limit: Duration) -> String {
     let secs = limit.as_secs();
-    if secs >= 60 && secs % 60 == 0 {
+    if secs >= 60 && secs.is_multiple_of(60) {
         format!("{} minutes", secs / 60)
     } else {
         format!("{} seconds", secs)

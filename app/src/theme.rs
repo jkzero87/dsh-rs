@@ -117,6 +117,13 @@ pub fn nn_amber() -> Hsla {
     Hsla::from(rgb(0xFFB347))
 }
 
+/// The model control's state "up with the right model" (Rustia, Juan
+/// 2026-12-24): `#39E58C`. The pill's dot, text, caret, border, fill and
+/// glow all take the state's colour (composer.rs).
+pub fn nn_model_up() -> Hsla {
+    Hsla::from(rgb(0x39E58C))
+}
+
 /// The veil over the body wallpaper: `rgba(3,9,13,.40)` (skin.css body
 /// layer stack).
 pub fn nn_veil() -> Hsla {
@@ -800,9 +807,11 @@ pub fn dock_card_bg() -> Hsla {
     Hsla::from(rgb(0x02060A))
 }
 
-/// The dock controls' plain text — the folder: `#7FD6DE`.
+/// The dock controls' plain text — the folder: `#39E58C` (Rustia, Juan
+/// 2026-12-24; it was `#7FD6DE`). The folder control is the only user —
+/// its text and caret (composer.rs).
 pub fn dock_control_folder_text() -> Hsla {
-    Hsla::from(rgb(0x7FD6DE))
+    Hsla::from(rgb(0x39E58C))
 }
 
 /// The dock controls' plain text — effort and permission: `#F0A8C8`.

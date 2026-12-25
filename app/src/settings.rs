@@ -116,12 +116,14 @@ pub fn load_in(dir: &Path) -> Settings {
     }
 }
 
-/// An effort value the selector offers. Anything else is the default.
+/// An effort value the selector offers. Anything else is the default —
+/// [`super::DEFAULT_NEW_SESSION_EFFORT`], not a "high" written by hand
+/// (Rustia, Juan 2026-12-24).
 fn sane_effort(value: Option<&Value>) -> String {
     value
         .and_then(Value::as_str)
         .filter(|s| matches!(*s, "low" | "high" | "xhigh"))
-        .unwrap_or("high")
+        .unwrap_or(super::DEFAULT_NEW_SESSION_EFFORT)
         .to_string()
 }
 
@@ -1213,7 +1215,11 @@ mod tests {
         )
         .unwrap();
         let settings = load_in(&dir);
-        assert_eq!(settings.effort, "high", "an unknown effort is the default");
+        assert_eq!(
+            settings.effort,
+            crate::DEFAULT_NEW_SESSION_EFFORT,
+            "an unknown effort is the default"
+        );
         assert!(settings.auto_approve, "a good value still reads");
         assert_eq!(settings.text_size, 17, "19 is not on the row");
         assert_eq!(settings.wallpaper, "medium", "neon is not on the row");

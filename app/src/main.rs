@@ -117,7 +117,8 @@ const CONTEXT_WINDOW: u64 = 131_072;
 /// Piece 10 step 6: the effort a new session starts with when `--effort`
 /// was not given. `--effort` overrides it (and the route the server was
 /// initialized with); the selector offers the three visible choices.
-const DEFAULT_NEW_SESSION_EFFORT: &str = "high";
+/// Rustia (Juan 2026-12-24): new sessions start at low (it was "high").
+const DEFAULT_NEW_SESSION_EFFORT: &str = "low";
 const EFFORT_CHOICES: [(&str, &str); 3] = [("Low", "low"), ("High", "high"), ("xHigh", "xhigh")];
 
 /// Piece 10 step 7 (queue card): one row's height in pixels — py_1 around
