@@ -64,6 +64,9 @@ mod strip;
 // Title status task (Juan 2026-12-23): the title-bar git and GPU reads.
 mod title_bar;
 mod title_status;
+// Model control task (Juan 2026-12-24): the model's state in the text box;
+// from there the model starts and stops.
+mod model_control;
 // Settings task part 1 (Juan 2026-12-24): the new-session defaults, the look
 // preferences, and the settings panel over the chat column.
 mod settings;
@@ -85,6 +88,7 @@ use clock::{
     local_utc_offset_secs, worked_label,
 };
 use commands::{classify_send, repo_warning, SendKind};
+use model_control::Engine;
 use widths::{WidthDrag, WidthHandle};
 use transcript::{first_line_preview, row_gap, RowMark};
 
@@ -383,6 +387,21 @@ enum PendingRequest {
 /// refresh plus the `step/start` retries.
 const MAX_TURN_LIST_ASKS: u8 = 3;
 
+/// Model control task (Juan 2026-12-24): what the model control in the text
+/// box is doing. `None` when nothing is under way and nothing has failed.
+enum ModelAction {
+    /// The start script runs; the [`Instant`] is when it began, so the
+    /// control counts the seconds up ("Starting… N s"). The engine is the
+    /// one being started — kept as state (Juan 2026-12-24), though the text
+    /// box draws the seconds only, so the field is not read yet.
+    #[allow(dead_code)]
+    Starting(Engine, Instant),
+    /// The stop script (`chao`) runs ("Stopping…").
+    Stopping,
+    /// The last start failed; the text is the error the control shows.
+    Failed(String),
+}
+
 struct ChatView {
     /// Every session the view knows about, keyed by session id. The first
     /// session is created at startup; sidebar rows open more (piece 10 step
@@ -506,6 +525,11 @@ struct ChatView {
     /// background read answers; [`ChatView::start_title_status`] is the
     /// only writer.
     title_status: Option<title_status::TitleStatus>,
+    /// Model control task (Juan 2026-12-24): what the model control in the
+    /// text box is doing — starting, stopping, or the last start's failure.
+    /// `None` when idle; [`ChatView::start_model`] and
+    /// [`ChatView::stop_model`] are the only writers.
+    model_action: Option<ModelAction>,
     /// ASK-resume bug fix (Juan 2026-12-23): the draft an [`answer_ask`]
     /// stored while its session's resume was in flight — `(session id,
     /// draft)`. `on_resume_response` takes it when the session matches: on
@@ -671,6 +695,8 @@ impl ChatView {
             // tests never start the reads (only `main` calls
             // `start_title_status`).
             title_status: None,
+            // Model control task: idle until the user starts or stops.
+            model_action: None,
             // ASK-resume bug fix: no draft stored for a resume yet.
             ask_draft: None,
             bounds_probe,
@@ -905,6 +931,128 @@ impl ChatView {
                     view.title_status = Some(status);
                     cx.notify();
                 });
+            }
+        })
+        .detach();
+    }
+
+    /// Model control task (Juan 2026-12-24): start the model with
+    /// `engine`. Does nothing while an action is already under way. The
+    /// blocking [`model_control::start`] runs on the background executor,
+    /// never on the main thread; when it ends the view asks
+    /// [`title_status::model_state`] once at once, stores it, clears the
+    /// action or keeps it as [`ModelAction::Failed`], and notifies. While
+    /// the action is [`ModelAction::Starting`] a 1 Hz tick moves the
+    /// seconds.
+    fn start_model(&mut self, engine: Engine, cx: &mut Context<Self>) {
+        if self.model_action.is_some() {
+            return;
+        }
+        self.model_action = Some(ModelAction::Starting(engine, Instant::now()));
+        cx.notify();
+        self.ensure_model_tick(cx);
+        let script = engine.script();
+        let log = model_control::start_log();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    model_control::start(&script, &log, model_control::START_LIMIT)
+                })
+                .await;
+            let model = cx
+                .background_executor()
+                .spawn(async move { title_status::model_state() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.store_model_state(model);
+                view.model_action = match result {
+                    Ok(()) => None,
+                    Err(error) => Some(ModelAction::Failed(error)),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Model control task: stop the model with `$HOME/bin/chao`. Does
+    /// nothing while an action is under way, or while any session is
+    /// running or waiting for an approval — the model serves those. The
+    /// blocking [`model_control::stop`] runs on the background executor;
+    /// when it ends the view asks [`title_status::model_state`] once at
+    /// once, stores it, clears the action or keeps it as
+    /// [`ModelAction::Failed`], and notifies.
+    fn stop_model(&mut self, cx: &mut Context<Self>) {
+        if self.model_action.is_some() {
+            return;
+        }
+        if self
+            .sessions
+            .values()
+            .any(|chat| chat.running || chat.state.waiting_for_approval())
+        {
+            return;
+        }
+        self.model_action = Some(ModelAction::Stopping);
+        cx.notify();
+        let script = model_control::chao_script();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { model_control::stop(&script) })
+                .await;
+            let model = cx
+                .background_executor()
+                .spawn(async move { title_status::model_state() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.store_model_state(model);
+                view.model_action = match result {
+                    Ok(()) => None,
+                    Err(error) => Some(ModelAction::Failed(error)),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Store a fresh [`title_status::ModelState`] from a start's or stop's
+    /// end. The title status loop also writes `title_status.model` every
+    /// five seconds; this writes it at once, so the control reflects the
+    /// change without waiting for the next loop.
+    fn store_model_state(&mut self, model: title_status::ModelState) {
+        if let Some(status) = &mut self.title_status {
+            status.model = model;
+        }
+    }
+
+    /// Model control task: the 1 Hz tick that moves the "Starting… N s"
+    /// seconds. It exists only while the action is
+    /// [`ModelAction::Starting`]; at its next wake a tick whose action is
+    /// no longer Starting — or whose view is gone — exits, so at most one
+    /// tick is ever notifying.
+    fn ensure_model_tick(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.model_action, Some(ModelAction::Starting(..))) {
+            return;
+        }
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor().timer(TICK_INTERVAL).await;
+                let keep = this
+                    .update(cx, |view, cx| {
+                        if matches!(view.model_action, Some(ModelAction::Starting(..))) {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    return;
+                }
             }
         })
         .detach();

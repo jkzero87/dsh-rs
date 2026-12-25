@@ -507,45 +507,184 @@ impl ChatView {
         let (folder_control, effort_control, permission_control) =
             self.folder_and_effort_controls(weak.clone(), cx);
         let task_line = self.task_section(weak.clone(), probe.clone(), dock);
-        // Status strip task STEP 3: the model name moves next to the effort
-        // control ("High"), muted — the context figure lives in the status
-        // strip now, and the strip's SPEED cell carries the rates. Window
-        // task: in both cards it is plain text — `#A99BE8`, `#12303A`
-        // on hover, radius 6.
-        // The model server's state (Juan 2026-12-24): the name takes
-        // nn_gpu_hot when the model is off, nn_amber when it is not
-        // answering or it is another model; otherwise it keeps today's
-        // colour. Before the first check answers it keeps today's colour.
-        let model_text_color =
-            match self.title_status.as_ref().map(|status| &status.model) {
-                Some(title_status::ModelState::Off) => theme::nn_gpu_hot(),
-                Some(title_status::ModelState::NotAnswering) => theme::nn_amber(),
-                Some(title_status::ModelState::Up { model, .. }) => {
+        // Model control task (Juan 2026-12-24): the model's state and its
+        // control live in the text box's row. The plain model name becomes a
+        // dropdown like effort and permission — the same height, padding and
+        // chevron, a round dot of 9 px, then the text — from which the model
+        // is started and stopped. The menu offers the two engines while the
+        // model is down or a start failed, and the stop while it is up; the
+        // tooltip carries the full name, the engine and the address when the
+        // model is up, or the error when a start failed. While a start or a
+        // stop is under way there is no menu — the control is just the state.
+        let model_state = self.title_status.as_ref().map(|status| &status.model);
+        let any_session_running = self
+            .sessions
+            .values()
+            .any(|chat| chat.running);
+        // The control's text, colour and dot, for every state.
+        let (model_text, model_colour, model_dot, model_tooltip) = match &self.model_action {
+            Some(ModelAction::Starting(_, started)) => (
+                format!("Starting… {} s", started.elapsed().as_secs()),
+                theme::nn_amber(),
+                true,
+                None,
+            ),
+            Some(ModelAction::Stopping) => (
+                "Stopping…".to_string(),
+                theme::nn_amber(),
+                true,
+                None,
+            ),
+            Some(ModelAction::Failed(error)) => (
+                "Could not start".to_string(),
+                theme::nn_gpu_hot(),
+                true,
+                Some(error.clone()),
+            ),
+            None => match model_state {
+                None => (
+                    model_control::short_model_name(MODEL),
+                    theme::dock_control_model_text(),
+                    false,
+                    None,
+                ),
+                Some(title_status::ModelState::Off) => (
+                    "Model off".to_string(),
+                    theme::nn_gpu_hot(),
+                    true,
+                    None,
+                ),
+                Some(title_status::ModelState::NotAnswering) => (
+                    "Not answering".to_string(),
+                    theme::nn_amber(),
+                    true,
+                    None,
+                ),
+                Some(title_status::ModelState::Up { model, engine }) => (
+                    format!(
+                        "{} · {}",
+                        model_control::short_model_name(model),
+                        engine
+                    ),
                     if model == MODEL {
-                        theme::dock_control_model_text()
+                        theme::nn_cyan()
                     } else {
                         theme::nn_amber()
-                    }
-                }
-                None => theme::dock_control_model_text(),
+                    },
+                    true,
+                    Some(format!("{model}\n{engine}\n127.0.0.1:8094")),
+                ),
+            },
+        };
+        let model_name: AnyElement = if matches!(
+            self.model_action,
+            Some(ModelAction::Starting(..)) | Some(ModelAction::Stopping)
+        ) {
+            // Starting or stopping: no menu — the control is just the state.
+            let mut control = div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(theme::DOCK_CONTROL_H)
+                .text_size(px(15.))
+                .rounded(px(6.))
+                .px(theme::DOCK_CHIP_PAD_X)
+                .text_color(model_colour)
+                .hover(|style| style.bg(theme::dock_control_hover_bg()));
+            control = control.when(model_dot, |this| {
+                this.child(div().w(px(9.)).h(px(9.)).rounded_full().bg(model_colour))
+            });
+            control.child(model_text).into_any_element()
+        } else {
+            // The dropdown: start or stop the model.
+            let weak_menu = weak.clone();
+            let menu_stop = self.model_action.is_none()
+                && matches!(model_state, Some(title_status::ModelState::Up { .. }));
+            let stop_disabled = any_session_running;
+            let mut model_button = Button::new("model-control")
+                .accessibility_label(model_text.clone())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(15.))
+                        .when(model_dot, |this| {
+                            this.child(
+                                div()
+                                    .w(px(9.))
+                                    .h(px(9.))
+                                    .rounded_full()
+                                    .bg(model_colour),
+                            )
+                        })
+                        .child(model_text),
+                )
+                .with_size(px(15. / 0.875))
+                .h(theme::DOCK_CONTROL_H)
+                .dropdown_caret(true)
+                .flex_shrink_0();
+            model_button = model_button
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .foreground(model_colour)
+                        .hover(theme::dock_control_hover_bg()),
+                )
+                .text_color(model_colour)
+                .rounded(px(6.))
+                .px(theme::DOCK_CHIP_PAD_X);
+            let model_button = match model_tooltip {
+                Some(tip) => model_button.tooltip(tip),
+                None => model_button,
             };
-        let model_name = div()
-            .flex_shrink_0()
-            .whitespace_nowrap()
-            // Dock-polish task STEP 1: chip text 15 px, the row's one
-            // control height.
-            .flex()
-            .items_center()
-            .h(theme::DOCK_CONTROL_H)
-            .text_size(px(15.))
-            .rounded(px(6.))
-            // Dock cells task STEP 2: 10 px inner padding each side, the
-            // same as the folder chip, High and Send/Stop, so the row's
-            // chips all match.
-            .px(theme::DOCK_CHIP_PAD_X)
-            .text_color(model_text_color)
-            .hover(|style| style.bg(theme::dock_control_hover_bg()))
-            .child(MODEL);
+            model_button
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu;
+                    if menu_stop {
+                        let label = if stop_disabled {
+                            "Stop the model (a task is running)"
+                        } else {
+                            "Stop the model"
+                        };
+                        let weak_item = weak_menu.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .disabled(stop_disabled)
+                                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                    if let Some(view) = weak_item.upgrade() {
+                                        view.update(cx, |view, cx| {
+                                            view.stop_model(cx);
+                                        });
+                                    }
+                                }),
+                        );
+                    } else {
+                        for engine in [
+                            model_control::Engine::Rust,
+                            model_control::Engine::Basalt,
+                        ] {
+                            let label = format!("Start {}", engine.label());
+                            let weak_item = weak_menu.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .on_click(
+                                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                            if let Some(view) = weak_item.upgrade() {
+                                                view.update(cx, |view, cx| {
+                                                    view.start_model(engine, cx);
+                                                });
+                                            }
+                                        },
+                                    ),
+                            );
+                        }
+                    }
+                    menu
+                })
+                .into_any_element()
+        };
         // Window dock card task: the text box loses its own background,
         // border, radius and shadow — the dock's card (main.rs) draws them
         // around the text box and its controls. Point 2 of the same task:

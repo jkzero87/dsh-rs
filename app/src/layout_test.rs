@@ -7205,7 +7205,6 @@ async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
             ("brand-cell", get("brand-cell")),
             ("project-cell", get("project-cell")),
             ("task-cell", get("task-cell")),
-            ("model-status", get("model-status")),
             ("gpu-card-0", get("gpu-card-0")),
         ];
         for (i, (name_a, a)) in cells.iter().enumerate() {
@@ -7228,16 +7227,6 @@ async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
                 "`{name_a}` does not end inside the {width}x{height} window: {a:?}"
             );
         }
-        // The model cell sits just before the GPU cells (Juan 2026-12-24):
-        // its right edge is the first GPU card's left edge.
-        let model = get("model-status");
-        let gpu = get("gpu-card-0");
-        let model_right = f32::from(model.origin.x) + f32::from(model.size.width);
-        let gpu_left = f32::from(gpu.origin.x);
-        assert!(
-            (model_right - gpu_left).abs() <= 1.,
-            "the model cell does not sit just before the GPU cell: model right {model_right}, GPU left {gpu_left}"
-        );
     }
     // Scenario A: 1364x900 — the brand cell ends exactly at the sidebar's
     // right edge and the seals draw.
@@ -7464,12 +7453,9 @@ async fn the_steps_group_centres_and_keeps_clear_of_the_time(cx: &mut TestAppCon
     let group = get("steps-group");
     let seals = get("title-seals");
     let time = get("task-time");
-    // The seals are at least 28 px high. The floor was 30 px until the
-    // model-status cell joined the title bar (Juan 2026-12-24): at this
-    // 1364x900 window the task cell keeps 495 px and the largest even
-    // seal that fits is 28 px — Juan settled that 28 px is fine.
+    // The seals are at least 30 px high.
     assert!(
-        f32::from(seals.size.height) >= 28.,
+        f32::from(seals.size.height) >= 30.,
         "the seals are too small: {:?}",
         seals.size
     );
