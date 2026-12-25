@@ -19,6 +19,12 @@
 //! become the report for the fix of the last task of that join; Blocked
 //! stops the run.
 //!
+//! A write or a fix updates the line and a join replays it, so the two never
+//! run on the same line at once: an agent marks itself busy when it takes a
+//! write or a fix order and waits for the joins of its line to finish and
+//! leave the line; the join thread waits for the agent to be idle before it
+//! takes a join. An update never replays a commit that main already took.
+//!
 //! Stop means: no new orders, let running work end, and return with the
 //! reason. The run also ends when nothing runs and nothing can start: every
 //! task Joined, or some Stuck.
@@ -111,6 +117,10 @@ struct Shared {
     /// Per agent: the tip of its line and its line entries, (id, commits).
     tips: [Option<String>; 2],
     entries: [Vec<(usize, usize)>; 2],
+    /// Per agent: how many joins of its line run now.
+    joins_running: [usize; 2],
+    /// Per agent: true while its thread is in a write or a fix step.
+    busy: [bool; 2],
     /// Per task: how many times its worker failed.
     fails: Vec<usize>,
     /// Per task: the report a fix starts from, left by a review or a join.
@@ -131,6 +141,8 @@ impl Shared {
             board,
             tips: [None, None],
             entries: [Vec::new(), Vec::new()],
+            joins_running: [0, 0],
+            busy: [false, false],
             fails: vec![0; n],
             reports: vec![None; n],
             running: 0,
@@ -169,12 +181,10 @@ enum Step {
     Write {
         id: usize,
         task: Task,
-        open: usize,
     },
     Fix {
         id: usize,
         task: Task,
-        open: usize,
         report: String,
     },
     Review {
@@ -283,11 +293,13 @@ fn agent_thread<E>(
                             .start(agent, Order::Write(id))
                             .expect("next gave this order");
                         st.running += 1;
+                        // The step updates the line: no join of this line
+                        // runs while the step does.
+                        st.busy[agent.index()] = true;
                         cv.notify_all();
                         break Step::Write {
                             id,
                             task: st.board.task(id).clone(),
-                            open: st.open_commits(agent),
                         };
                     }
                     Order::Fix(id) => {
@@ -295,11 +307,13 @@ fn agent_thread<E>(
                             .start(agent, Order::Fix(id))
                             .expect("next gave this order");
                         st.running += 1;
+                        // The step updates the line: no join of this line
+                        // runs while the step does.
+                        st.busy[agent.index()] = true;
                         cv.notify_all();
                         break Step::Fix {
                             id,
                             task: st.board.task(id).clone(),
-                            open: st.open_commits(agent),
                             report: st.reports[id].clone().unwrap_or_default(),
                         };
                     }
@@ -337,7 +351,7 @@ fn agent_thread<E>(
         };
         // The step runs with the lock released.
         match step {
-            Step::Write { id, task, open } => {
+            Step::Write { id, task } => {
                 on_event(&Event {
                     agent,
                     what: What::Write,
@@ -345,10 +359,24 @@ fn agent_thread<E>(
                     id,
                     title: task.title.clone(),
                 });
+                // A join of this line runs to its end and leaves the line
+                // before the update: the update must not replay a commit
+                // that main already took. The count is read after the wait:
+                // a join that ended during it has left the line.
+                let open = {
+                    let mut st = lock.lock().unwrap();
+                    while st.joins_running[agent.index()] > 0 {
+                        st = cv
+                            .wait_while(st, |st| st.joins_running[agent.index()] > 0)
+                            .expect("a thread panicked while holding the lock");
+                    }
+                    st.open_commits(agent)
+                };
                 let outcome = write_or_fix(agent, hands, worker, &task, open, None);
                 {
                     let mut st = lock.lock().unwrap();
                     st.running -= 1;
+                    st.busy[agent.index()] = false;
                     match outcome {
                         Outcome::Ok {
                             commits,
@@ -377,7 +405,6 @@ fn agent_thread<E>(
             Step::Fix {
                 id,
                 task,
-                open,
                 report,
             } => {
                 on_event(&Event {
@@ -387,10 +414,24 @@ fn agent_thread<E>(
                     id,
                     title: task.title.clone(),
                 });
+                // A join of this line runs to its end and leaves the line
+                // before the update: the update must not replay a commit
+                // that main already took. The count is read after the wait:
+                // a join that ended during it has left the line.
+                let open = {
+                    let mut st = lock.lock().unwrap();
+                    while st.joins_running[agent.index()] > 0 {
+                        st = cv
+                            .wait_while(st, |st| st.joins_running[agent.index()] > 0)
+                            .expect("a thread panicked while holding the lock");
+                    }
+                    st.open_commits(agent)
+                };
                 let outcome = write_or_fix(agent, hands, worker, &task, open, Some(&report));
                 {
                     let mut st = lock.lock().unwrap();
                     st.running -= 1;
+                    st.busy[agent.index()] = false;
                     match outcome {
                         Outcome::Ok { commits, head, .. } => {
                             st.entries[agent.index()].push((id, commits));
@@ -587,8 +628,18 @@ fn join_thread<E>(
                 match st.board.next_join() {
                     // next_join gives count >= 1, and the entries mirror the
                     // board's line, so both ends of the start are there.
+                    Some(join) if st.busy[join.agent.index()] => {
+                        // The agent is in a write or a fix step on this
+                        // line: wait for it to end, then look again.
+                        st = cv
+                            .wait_while(st, |st| {
+                                st.stop.is_none() && st.busy[join.agent.index()]
+                            })
+                            .expect("a thread panicked while holding the lock");
+                    }
                     Some(join) => {
                         st.running += 1;
+                        st.joins_running[join.agent.index()] += 1;
                         cv.notify_all();
                         let entries = &st.entries[join.agent.index()];
                         let (head, _) = entries[0];
@@ -636,6 +687,7 @@ fn join_thread<E>(
         {
             let mut st = lock.lock().unwrap();
             st.running -= 1;
+            st.joins_running[job.join.agent.index()] -= 1;
             match result {
                 Ok(Joined::Done) => {
                     st.board
