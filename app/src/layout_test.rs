@@ -5386,6 +5386,98 @@ async fn an_unfolded_file_changes_card_with_a_long_diff_keeps_the_layout(
     assert_regions_inside_window(&capture);
 }
 
+/// Review task (Juan 2026-12-25): the changes card's "Review" action opens
+/// another session — the reviewed session's folder, the effort "high" —
+/// with the review prompt in the composer and no messages in the new
+/// session. The view's review folder points at a temp directory, so the
+/// test never writes in the real home.
+#[gpui_kit::test]
+async fn start_review_opens_a_session_with_the_prompt_ready(cx: &mut TestAppContext) {
+    let temp = std::env::temp_dir().join(format!("dsh-review-test-{}", uuid::Uuid::new_v4()));
+    let check_dir = temp.clone();
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reviews_dir = temp.clone();
+            if let Some(chat) = view.active_chat_mut() {
+                chat.folder = Some(CWD.to_string());
+            }
+            let state = view.active_state_mut().unwrap();
+            state.items.push(Item {
+                kind: ItemKind::User,
+                text: "fix the bug".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            state.items.push(Item {
+                kind: ItemKind::FileChanges,
+                text: String::new(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: Some(changes_card_files()),
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(2, cx));
+            view
+        })
+    })
+    .await;
+
+    let old_id = cx.update(|app| view.update(app, |v, _| v.active.clone()));
+    cx.update(|app| view.update(app, |v, cx| v.start_review(1, cx)));
+
+    // The new session is on screen: another id, the effort "high", the
+    // reviewed session's folder, and no messages.
+    let (new_id, effort, folder, count) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v.active.clone().expect("a session on screen");
+            let chat = v.sessions.get(&id).expect("the new session");
+            (
+                id,
+                chat.effort.clone(),
+                chat.folder.clone(),
+                chat.state.items.len(),
+            )
+        })
+    });
+    assert_ne!(
+        old_id,
+        Some(new_id.clone()),
+        "the review did not open another session"
+    );
+    assert_eq!(effort, "high", "the review session's effort is not high");
+    assert_eq!(
+        folder,
+        Some(CWD.to_string()),
+        "the review session lost the reviewed folder"
+    );
+    assert_eq!(count, 0, "the review session has messages");
+
+    // The composer carries the review prompt, and the diff file is in the
+    // temp folder — the real home stays untouched.
+    let value = cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.textarea.update(cx, |t, _| t.value().to_string())
+        })
+    });
+    let diff_path = check_dir.join(format!("{new_id}-turn-1.diff"));
+    let expected =
+        super::review::review_prompt("fix the bug", &diff_path.to_string_lossy());
+    assert_eq!(value, expected, "the composer does not carry the prompt");
+    assert!(
+        diff_path.is_file(),
+        "the diff file was not written: {}",
+        diff_path.display()
+    );
+    let _ = std::fs::remove_dir_all(&check_dir);
+}
+
 /// The last muted Notice in a transcript, if any.
 fn last_notice_of(items: &[Item]) -> Option<String> {
     items

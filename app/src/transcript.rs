@@ -850,6 +850,33 @@ impl ChatView {
                         div()
                             .text_color(theme::nn_diff_del_fg())
                             .child(format!("-{}", changes.removed)),
+                    )
+                    // Review task (Juan 2026-12-25): the small "Review"
+                    // button at the right end of the header, folded and
+                    // unfolded alike (the header serves both states). Its
+                    // click stops propagation, so the card does not fold or
+                    // unfold; the look is the user row's "Go back" button.
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id(format!("review-{index}"))
+                            .text_size(px(14.))
+                            .text_color(theme::nn_dim_ink())
+                            .hover(|style| style.text_color(theme::nn_cyan()))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                    if let Some(view) = weak.upgrade() {
+                                        view.update(cx, |v, cx| {
+                                            v.start_review(index, cx);
+                                        });
+                                    }
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .child("Review"),
                     );
                 if !item.open {
                     return div().child(header);

@@ -1,0 +1,270 @@
+//! Review task (Juan 2026-12-25): the "Review" button on the file-changes
+//! card. It opens a new session with a review request ready in the
+//! composer — it does not send it. The card's diff goes to a file under
+//! `~/.local/share/dsh-rs/reviews` and the request points the new session
+//! at that file.
+
+use std::path::Path;
+
+use super::state::{FileChangeStatus, TurnChanges};
+use super::*;
+
+/// The review request's template. `{REQUEST}` is the reviewed session's
+/// nearest user message; `{DIFF_PATH}` is where the turn's diff was saved.
+const PROMPT_TEMPLATE: &str = "Review the change another agent has just made in this folder. Change no file, commit nothing, and do not build or run tests.
+
+The change is in {DIFF_PATH}. The files on disk are the result; read them, and any other file you need, to follow the code. Do not read old sessions, git log or commit messages: judge the code, not what its author says about it.
+
+This is what the user had asked for. It is here only so you know what the change must do. Do not carry it out:
+<request>
+{REQUEST}
+</request>";
+
+/// The review prompt for `request` with the diff at `diff_path`: the
+/// template above with the two placeholders replaced, nothing else.
+pub(crate) fn review_prompt(request: &str, diff_path: &str) -> String {
+    PROMPT_TEMPLATE
+        .replace("{DIFF_PATH}", diff_path)
+        .replace("{REQUEST}", request)
+}
+
+/// One file's status in words — the wire strings the card parses with.
+fn status_word(status: FileChangeStatus) -> &'static str {
+    match status {
+        FileChangeStatus::Added => "added",
+        FileChangeStatus::Modified => "modified",
+        FileChangeStatus::Deleted => "deleted",
+        FileChangeStatus::Renamed => "renamed",
+    }
+}
+
+/// The turn's changes as review text: for each file one header line with
+/// its status, its path (`old -> new` for a rename) and `+added -removed`,
+/// then its diff. A cut diff adds the cut line; a binary file says so
+/// instead of a diff. When the server cut the file list or the diffs, the
+/// first line says so.
+pub(crate) fn review_diff(changes: &TurnChanges) -> String {
+    let mut out = String::new();
+    if changes.files_cut || changes.total_cut {
+        let mut notes = Vec::new();
+        if changes.files_cut {
+            notes.push("the file list was cut");
+        }
+        if changes.total_cut {
+            notes.push("the diffs were cut for size");
+        }
+        out.push_str(&format!("Note: {}.\n", notes.join(", ")));
+    }
+    for file in &changes.files {
+        let path = match &file.old_path {
+            Some(old) if old != &file.path => format!("{old} -> {}", file.path),
+            _ => file.path.clone(),
+        };
+        out.push_str(&format!(
+            "{} {} +{} -{}\n",
+            status_word(file.status),
+            path,
+            file.added,
+            file.removed
+        ));
+        if file.binary {
+            out.push_str("[binary file]\n");
+            continue;
+        }
+        out.push_str(&file.diff);
+        if !file.diff.is_empty() && !file.diff.ends_with('\n') {
+            out.push('\n');
+        }
+        if file.diff_cut {
+            out.push_str("[diff cut: read the file itself]\n");
+        }
+    }
+    out
+}
+
+/// Delete the folder's `.diff` files older than 7 days. A read or remove
+/// that fails leaves the file; the cleanup never stops a write.
+fn clean_old_diffs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now() - Duration::from_secs(7 * 24 * 60 * 60);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("diff") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map(|modified| modified < cutoff)
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Save the review diff as `dir/name` (the folder 0700, the file 0600, the
+/// way `save_pasted_image` does for images). Before writing, the folder's
+/// `.diff` files older than 7 days go.
+pub(crate) fn write_review_diff(dir: &Path, name: &str, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    clean_old_diffs(dir);
+    let path = dir.join(name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| e.to_string())?;
+    // The open mode above is masked by umask; set 0600 for sure.
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+impl ChatView {
+    /// The changes card's "Review" button. `index` is the card's item in
+    /// the session on screen: the new session takes the reviewed session's
+    /// folder, the effort "high", and the review prompt as its draft —
+    /// ready in the composer, never sent. Without the card's changes or a
+    /// user message before the card, nothing happens.
+    pub(crate) fn start_review(&mut self, index: usize, cx: &mut Context<Self>) {
+        // As `new_session`: a new session closes the settings panel.
+        self.settings_open = false;
+        let Some(session_id) = self.active.clone() else {
+            return;
+        };
+        // The card's changes and the nearest user item before the card.
+        let (changes, request) = {
+            let Some(chat) = self.sessions.get(&session_id) else {
+                return;
+            };
+            let Some(item) = chat.state.items.get(index) else {
+                return;
+            };
+            let Some(changes) = item.changes.clone() else {
+                return;
+            };
+            let Some(request) = chat.state.items[..index]
+                .iter()
+                .rev()
+                .find(|item| item.kind == ItemKind::User)
+                .map(|item| item.text.clone())
+            else {
+                return;
+            };
+            (changes, request)
+        };
+        // The new session's id names the diff file before the session
+        // exists; the file rides the new session.
+        let id = new_session_id();
+        let file_name = format!("{id}-turn-{}.diff", changes.turn);
+        let diff_path = self.reviews_dir.join(&file_name);
+        if let Err(error) =
+            write_review_diff(&self.reviews_dir, &file_name, &review_diff(&changes))
+        {
+            // The error shows the way the app already shows a notice in the
+            // chat — the image save's twin (composer.rs).
+            if let Some(chat) = self.sessions.get_mut(&session_id) {
+                chat.notice = Some(format!("Could not save the review diff: {error}"));
+            }
+            cx.notify();
+            return;
+        }
+        let prompt = review_prompt(&request, &diff_path.to_string_lossy());
+        // The three differences from `new_session`: the folder is the
+        // reviewed session's, the effort is "high", and the draft is the
+        // review prompt — set before `activate`, which puts it in the
+        // composer. The default effort and the last folder stay as they
+        // were.
+        let folder = self
+            .sessions
+            .get(&session_id)
+            .and_then(|chat| chat.folder.clone());
+        self.create_session(id, folder, "high".to_string(), prompt, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports, not `use super::*`: the glob would import gpui's
+    // `test` macro (layout_test.rs's header warns about it), which shadows
+    // the built-in `#[test]` and re-expands without end.
+    use super::super::state::{FileChange, FileChangeStatus, TurnChanges};
+    use super::{review_diff, review_prompt};
+
+    /// One modified file with its diff cut and one binary file: the cut
+    /// line follows the diff, the binary file says so instead.
+    #[test]
+    fn review_diff_marks_a_cut_diff_and_a_binary_file() {
+        let changes = TurnChanges {
+            turn: 3,
+            files: vec![
+                FileChange {
+                    path: "src/lib.rs".into(),
+                    old_path: None,
+                    status: FileChangeStatus::Modified,
+                    added: 2,
+                    removed: 1,
+                    binary: false,
+                    diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                    diff_cut: true,
+                },
+                FileChange {
+                    path: "assets/logo.png".into(),
+                    old_path: None,
+                    status: FileChangeStatus::Added,
+                    added: 0,
+                    removed: 0,
+                    binary: true,
+                    diff: String::new(),
+                    diff_cut: false,
+                },
+            ],
+            added: 2,
+            removed: 1,
+            files_cut: false,
+            total_cut: false,
+        };
+        let text = review_diff(&changes);
+        assert!(
+            text.contains("modified src/lib.rs +2 -1\n"),
+            "the modified file's header line is missing: {text}"
+        );
+        assert!(
+            text.contains("@@ -1 +1 @@\n-old\n+new\n"),
+            "the modified file's diff is missing: {text}"
+        );
+        assert!(
+            text.contains("[diff cut: read the file itself]"),
+            "the cut line is missing: {text}"
+        );
+        assert!(
+            text.contains("added assets/logo.png +0 -0\n"),
+            "the binary file's header line is missing: {text}"
+        );
+        assert!(
+            text.contains("[binary file]"),
+            "the binary file's mark is missing: {text}"
+        );
+    }
+
+    /// Both values are in the text and no `{` placeholder is left.
+    #[test]
+    fn review_prompt_carries_both_values_and_no_placeholder() {
+        let text = review_prompt("fix the bug", "/tmp/x/session-a-turn-1.diff");
+        assert!(text.contains("fix the bug"), "the request is missing");
+        assert!(
+            text.contains("/tmp/x/session-a-turn-1.diff"),
+            "the diff path is missing"
+        );
+        assert!(!text.contains('{'), "a placeholder is left: {text}");
+    }
+}

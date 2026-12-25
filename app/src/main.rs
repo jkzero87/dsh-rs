@@ -73,6 +73,9 @@ mod settings;
 // File panel part 1 (Juan 2026-12-24): a click on a file in the chat opens
 // it, read only, at the right of the chat.
 mod file_panel;
+// Review task (Juan 2026-12-25): the changes card's "Review" button opens a
+// new session with the review request ready in the composer.
+mod review;
 // Dock-polish task STEP 3: the row tooltip's card and data.
 use sidebar::{RowTooltip, row_tooltip_card};
 #[cfg(test)]
@@ -450,6 +453,10 @@ struct ChatView {
     /// Session cwd, shown in the footer (folder basename) and the default
     /// for sessions that never pick a folder.
     cwd: String,
+    /// Review task (Juan 2026-12-25): where the review diffs are written —
+    /// `~/.local/share/dsh-rs/reviews`. The layout tests point it at a temp
+    /// folder so a test never writes in the real home.
+    reviews_dir: PathBuf,
     /// Settings task part 1: the effort new sessions take. It starts from
     /// the saved settings and `main` overrides it with `--effort` when that
     /// was given; the default is [`DEFAULT_NEW_SESSION_EFFORT`].
@@ -648,6 +655,11 @@ impl ChatView {
         // 4b). Its id has the UUID form the server adopts as the log id.
         let first_id = new_session_id();
         let mut sessions = HashMap::new();
+        // Review task: the review diffs' folder; the layout tests override
+        // it so a test never writes in the real home.
+        let reviews_dir = std::env::home_dir()
+            .map(|home| home.join(".local/share/dsh-rs/reviews"))
+            .unwrap_or_default();
         // Settings task part 1: the first session takes the effort and the
         // permission from the settings; `main` overrides the effort with
         // `--effort` when it was given.
@@ -677,6 +689,7 @@ impl ChatView {
             pending_requests: HashMap::new(),
             client,
             cwd,
+            reviews_dir,
             // Settings task part 1: the new-session effort comes from the
             // settings; `main` overrides it with `--effort` when given.
             default_effort: settings.effort.clone(),
@@ -1147,6 +1160,22 @@ impl ChatView {
         if let Some(folder) = folder.as_deref() {
             last_folder::remember(folder);
         }
+        // Review task: the creation half is shared with `start_review`.
+        self.create_session(id, folder, effort, String::new(), cx);
+    }
+
+    /// Review task: create a `Created` session with `folder`, `effort` and
+    /// `draft`, put it on screen and refresh the list. `new_session` and
+    /// `start_review` share it; the draft lands in the composer through
+    /// `activate` (piece 10 step 4b).
+    fn create_session(
+        &mut self,
+        id: String,
+        folder: Option<String>,
+        effort: String,
+        draft: String,
+        cx: &mut Context<Self>,
+    ) {
         let mut chat = SessionChat::new(
             ChatState::new(self.cwd.clone()),
             SessionKind::Created,
@@ -1154,6 +1183,7 @@ impl ChatView {
             effort,
         );
         chat.auto_approve = self.settings.auto_approve;
+        chat.draft = draft;
         self.sessions.insert(id.clone(), chat);
         self.activate(&id, cx);
         // Refresh rule (piece 10 step 4b): a new session refreshes the list.
