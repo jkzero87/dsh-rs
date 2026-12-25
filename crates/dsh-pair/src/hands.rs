@@ -1,0 +1,558 @@
+//! hands — the hands of the pair (piece 12b): the git that moves the work.
+//! The Board decides; the hands move the work with git. No Board, no model
+//! and no window live here.
+//!
+//! Three clones sit under `home`: `a` and `b` for the two agents, and
+//! `join`, a third clone that runs every test before the main repo moves.
+//! Each is a full clone made with `git clone`, not a worktree: a worktree
+//! commits into the main repo's .git, outside the folder the sandbox lets a
+//! session write. Each agent has its own full clone, so it can commit inside
+//! its sandbox.
+//!
+//! An agent's *line* is its commits that are not joined yet: the last `open`
+//! commits of branch main in its copy; the caller counts them. The main repo
+//! is the user's repo, on branch main.
+//!
+//! [`Hands::update`] puts a line on top of what main has now before a write
+//! or a fix. [`Hands::work`] reports what a write or a fix did.
+//! [`Hands::show`] and [`Hands::hide`] are a review: the reviewer checks out
+//! the other agent's commit detached, reads its diff, then goes back to its
+//! own branch main. [`Hands::join`] cherry-picks the first commits of a line
+//! into the join clone on top of what main has now, runs every check there,
+//! and only then fast-forwards the main repo's branch main.
+//!
+//! Always the other copy's branch main is read, never its HEAD: that agent
+//! may be reviewing, with its copy detached on another commit.
+//!
+//! Git runs with [`std::process::Command`] and separate arguments, never
+//! through a shell. Errors are String and carry git's own text. Only std.
+//! The main repo changes only in the last step of a join; nothing is pushed.
+
+use crate::Agent;
+use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// One check a join runs, in order, inside the join copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    /// Where the check runs; inside the join copy.
+    pub dir: PathBuf,
+    /// args[0] is the program, the rest its arguments.
+    pub args: Vec<String>,
+}
+
+/// How a join ends.
+#[derive(Debug)]
+pub enum Joined {
+    /// A cherry-pick conflicted: the files it named, the cherry-pick
+    /// aborted, the line left as it was.
+    Conflict(Vec<String>),
+    /// A check failed, or passed its limit: which check, and the last 4000
+    /// characters of its output from the join log.
+    Red { check: Check, tail: String },
+    /// The main repo could not take the join: why.
+    Blocked(String),
+    /// The main repo took the join.
+    Done,
+}
+
+/// The head of a line after [`Hands::update`].
+#[derive(Debug)]
+pub struct Start {
+    /// The head of the line after this.
+    pub commit: String,
+    /// True when the open commits sit on top of what main has now; false
+    /// when the rebase conflicted and the line was left as it was.
+    pub on_top: bool,
+}
+
+/// What [`Hands::work`] reports after a write or a fix.
+#[derive(Debug)]
+pub struct Work {
+    /// How many commits since start_commit.
+    pub commits: usize,
+    /// The paths those commits changed, with --no-renames.
+    pub files: Vec<String>,
+    /// Paths changed or new but not committed.
+    pub left: Vec<String>,
+}
+
+/// The hands: the main repo and the folder that holds the three clones.
+pub struct Hands {
+    main_repo: PathBuf,
+    home: PathBuf,
+}
+
+impl Hands {
+    /// The hands of the pair: makes the copies that are missing under `home`
+    /// — `a`, `b` and `join`, clones of the main repo — and reuses the
+    /// others. Err when the main repo is not on branch main.
+    pub fn open(main_repo: impl AsRef<Path>, home: impl AsRef<Path>) -> Result<Hands, String> {
+        let main_repo = absolute(main_repo.as_ref())?;
+        let home = absolute(home.as_ref())?;
+        let branch = git(&main_repo, &["branch", "--show-current"])?;
+        if branch.trim() != "main" {
+            return Err(format!(
+                "the main repo is not on branch main: it is on {}",
+                branch.trim()
+            ));
+        }
+        std::fs::create_dir_all(&home)
+            .map_err(|e| format!("cannot make {}: {e}", home.display()))?;
+        for name in ["a", "b", "join"] {
+            let dir = home.join(name);
+            if dir.join(".git").exists() {
+                continue; // reused
+            }
+            if dir.exists() {
+                return Err(format!(
+                    "{} exists but is not a git clone",
+                    dir.display()
+                ));
+            }
+            git(
+                &home,
+                &[
+                    OsStr::new("clone"),
+                    main_repo.as_os_str(),
+                    dir.as_os_str(),
+                ],
+            )?;
+        }
+        Ok(Hands { main_repo, home })
+    }
+
+    /// The copy of one agent: home/a or home/b.
+    pub fn copy(&self, agent: Agent) -> PathBuf {
+        self.home.join(agent_dir(agent))
+    }
+
+    /// Before a write or a fix: fetch origin main, then rebase the open
+    /// commits onto what main has now, so the commits already joined drop
+    /// out and the open ones sit on top. On a conflict the rebase is
+    /// aborted, the line is left as it was, and on_top is false. commit is
+    /// the head of the line after this.
+    pub fn update(&self, agent: Agent, open: usize) -> Result<Start, String> {
+        let dir = self.copy(agent);
+        git(&dir, &["fetch", "origin", "main"])?;
+        let onto = format!("HEAD~{open}");
+        let args = ["rebase", "--onto", "origin/main", onto.as_str()];
+        let out = run(&dir, &args)?;
+        if !out.status.success() {
+            if rebase_in_progress(&dir) {
+                // A conflict: abort it and leave the line as it was.
+                let _ = run(&dir, &["rebase", "--abort"]);
+                let commit = head(&dir)?;
+                return Ok(Start {
+                    commit,
+                    on_top: false,
+                });
+            }
+            return Err(fail_text(&args, &out));
+        }
+        let commit = head(&dir)?;
+        Ok(Start {
+            commit,
+            on_top: true,
+        })
+    }
+
+    /// After a write or a fix: what the line did since start_commit. Err
+    /// when start_commit is no longer an ancestor of the line.
+    pub fn work(&self, agent: Agent, start_commit: &str) -> Result<Work, String> {
+        let dir = self.copy(agent);
+        let ancestor = run(&dir, &["merge-base", "--is-ancestor", start_commit, "HEAD"])?;
+        if !ancestor.status.success() {
+            return Err(format!(
+                "start_commit {start_commit} is not an ancestor of the line in {}",
+                dir.display()
+            ));
+        }
+        let range = format!("{start_commit}..HEAD");
+        let count = git(&dir, &["rev-list", "--count", &range])?;
+        let commits = count
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("git rev-list --count: {e}"))?;
+        let log = git(
+            &dir,
+            &["log", "--no-renames", "--name-only", "--pretty=format:", &range],
+        )?;
+        let mut files = Vec::new();
+        for line in log.lines() {
+            let file = line.trim();
+            if !file.is_empty() && !files.iter().any(|f: &String| f == file) {
+                files.push(file.to_string());
+            }
+        }
+        let status = git(&dir, &["status", "--porcelain"])?;
+        let mut left = Vec::new();
+        for line in status.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let path = &line[3..];
+            // A rename reads "old -> new"; the new path is what is left.
+            let path = match path.rfind(" -> ") {
+                Some(i) => &path[i + 4..],
+                None => path,
+            };
+            if !left.iter().any(|p: &String| p == path) {
+                left.push(path.to_string());
+            }
+        }
+        Ok(Work { commits, files, left })
+    }
+
+    /// Before a review: fetch branch main of the other agent's copy — never
+    /// its HEAD, that agent may be reviewing with its copy detached — check
+    /// out detached the commit that is `back` commits before its end, and
+    /// return the diff of the `commits` commits that end there. Err when
+    /// the reviewer's copy has uncommitted changes.
+    pub fn show(&self, reviewer: Agent, back: usize, commits: usize) -> Result<String, String> {
+        let dir = self.copy(reviewer);
+        let status = git(&dir, &["status", "--porcelain"])?;
+        if !status.trim().is_empty() {
+            return Err(format!(
+                "the reviewer's copy has uncommitted changes:\n{}",
+                status.trim_end()
+            ));
+        }
+        let other = self.copy(reviewer.other());
+        git(
+            &dir,
+            &[OsStr::new("fetch"), other.as_os_str(), OsStr::new("main")],
+        )?;
+        let end = git(&dir, &["rev-parse", "FETCH_HEAD"])?.trim().to_string();
+        let target = if back == 0 {
+            end.clone()
+        } else {
+            git(&dir, &["rev-parse", &format!("{end}~{back}")])?
+                .trim()
+                .to_string()
+        };
+        git(&dir, &["checkout", "--detach", &target])?;
+        if commits == 0 {
+            return Ok(String::new());
+        }
+        let from = git(&dir, &["rev-parse", &format!("{target}~{commits}")])?
+            .trim()
+            .to_string();
+        git(&dir, &["diff", &from, &target])
+    }
+
+    /// After a review: back to branch main with a forced checkout and
+    /// `git clean -fd`. Whatever the reviewer changed is thrown away;
+    /// ignored files such as target/ stay.
+    pub fn hide(&self, reviewer: Agent) -> Result<(), String> {
+        let dir = self.copy(reviewer);
+        git(&dir, &["checkout", "--force", "main"])?;
+        git(&dir, &["clean", "-fd"])?;
+        Ok(())
+    }
+
+    /// Joins the first `count` of the `open` commits of one agent's line:
+    ///
+    /// 1. In the join copy: fetch origin main, forced detached checkout of
+    ///    it, `git clean -fd`.
+    /// 2. Fetch branch main of the agent's copy and cherry-pick those
+    ///    `count` commits, oldest first. On a conflict note the files,
+    ///    abort and return [`Joined::Conflict`].
+    /// 3. Run each check in order, its output appended to home/join.log.
+    ///    The first that fails stops with [`Joined::Red`], with the last
+    ///    4000 characters. A check that passes `limit` is Red too: it runs
+    ///    in its own process group, which is killed with
+    ///    `kill -KILL -- -<pid>`.
+    /// 4. The main repo must be on branch main with no uncommitted changes
+    ///    in tracked files, else [`Joined::Blocked`]. Then fetch the joined
+    ///    commit from the join copy and `git merge --ff-only`. If main
+    ///    moved while the checks ran, start again from step 1 once; the
+    ///    second time, Blocked.
+    /// 5. [`Joined::Done`].
+    ///
+    /// The main repo changes only in step 4. Nothing is pushed.
+    pub fn join(
+        &self,
+        agent: Agent,
+        count: usize,
+        open: usize,
+        checks: &[Check],
+        limit: Duration,
+    ) -> Result<Joined, String> {
+        let join_dir = self.home.join("join");
+        let log = self.home.join("join.log");
+        let mut attempt = 0;
+        loop {
+            // 1. The join copy sits on what origin main has now.
+            git(&join_dir, &["fetch", "origin", "main"])?;
+            let base = git(&join_dir, &["rev-parse", "FETCH_HEAD"])?.trim().to_string();
+            git(&join_dir, &["checkout", "--detach", "--force", &base])?;
+            git(&join_dir, &["clean", "-fd"])?;
+            // 2. Cherry-pick the first `count` of the open commits, oldest
+            // first. The agent's branch main is read, never its HEAD.
+            let agent_dir = self.copy(agent);
+            git(
+                &join_dir,
+                &[OsStr::new("fetch"), agent_dir.as_os_str(), OsStr::new("main")],
+            )?;
+            let line_head = git(&join_dir, &["rev-parse", "FETCH_HEAD"])?.trim().to_string();
+            let mut picks: Vec<String> = Vec::new();
+            if open > 0 && count > 0 {
+                let list = git(
+                    &join_dir,
+                    &[
+                        "rev-list",
+                        "--reverse",
+                        "--max-count",
+                        &open.to_string(),
+                        &line_head,
+                    ],
+                )?;
+                picks = list
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .take(count)
+                    .collect();
+            }
+            if !picks.is_empty() {
+                let mut args: Vec<String> = vec!["cherry-pick".to_string()];
+                args.extend(picks.iter().cloned());
+                let out = run(&join_dir, &args)?;
+                if !out.status.success() {
+                    let files =
+                        git(&join_dir, &["diff", "--name-only", "--diff-filter=U"])?;
+                    let files: Vec<String> = files
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    if files.is_empty() {
+                        return Err(fail_text(&args, &out));
+                    }
+                    let _ = run(&join_dir, &["cherry-pick", "--abort"]);
+                    return Ok(Joined::Conflict(files));
+                }
+            }
+            let joined = head(&join_dir)?;
+            // 3. The checks, in order; the first that fails stops.
+            for check in checks {
+                if check.args.is_empty() {
+                    return Err("a check needs at least its program in args[0]".to_string());
+                }
+                let from = log_len(&log);
+                let passed = run_check(&join_dir, &log, check, limit)?;
+                if !passed {
+                    let tail = tail_of(&log, from);
+                    return Ok(Joined::Red {
+                        check: check.clone(),
+                        tail,
+                    });
+                }
+            }
+            // 4. The main repo takes the join, and only now.
+            if let Some(why) = main_repo_blocked(&self.main_repo)? {
+                return Ok(Joined::Blocked(why));
+            }
+            let now = git(&self.main_repo, &["rev-parse", "main"])?.trim().to_string();
+            if now != base {
+                if attempt == 0 {
+                    // Main moved while the checks ran: start again once.
+                    attempt += 1;
+                    continue;
+                }
+                return Ok(Joined::Blocked(
+                    "main moved while the checks ran, and again".to_string(),
+                ));
+            }
+            git(
+                &self.main_repo,
+                &[
+                    OsStr::new("fetch"),
+                    join_dir.as_os_str(),
+                    OsStr::new(&joined),
+                ],
+            )?;
+            git(&self.main_repo, &["merge", "--ff-only", "FETCH_HEAD"])?;
+            return Ok(Joined::Done);
+        }
+    }
+}
+
+/// The folder of one agent inside home.
+fn agent_dir(agent: Agent) -> &'static str {
+    match agent {
+        Agent::A => "a",
+        Agent::B => "b",
+    }
+}
+
+/// A normalized absolute path, so git args never depend on the cwd.
+fn absolute(path: &Path) -> Result<PathBuf, String> {
+    std::path::absolute(path).map_err(|e| format!("cannot make {} absolute: {e}", path.display()))
+}
+
+/// The head commit of a repository.
+fn head(dir: &Path) -> Result<String, String> {
+    git(dir, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string())
+}
+
+/// True while a rebase is in progress in `dir`.
+fn rebase_in_progress(dir: &Path) -> bool {
+    match git(dir, &["rev-parse", "--git-dir"]) {
+        Ok(git_dir) => {
+            let path = PathBuf::from(git_dir.trim());
+            let path = if path.is_absolute() { path } else { dir.join(path) };
+            path.join("rebase-merge").exists() || path.join("rebase-apply").exists()
+        }
+        Err(_) => false,
+    }
+}
+
+/// Why the main repo cannot take a join now, if it cannot.
+fn main_repo_blocked(main_repo: &Path) -> Result<Option<String>, String> {
+    let branch = git(main_repo, &["branch", "--show-current"])?;
+    if branch.trim() != "main" {
+        return Ok(Some(format!(
+            "the main repo is not on branch main: it is on {}",
+            branch.trim()
+        )));
+    }
+    let status = git(main_repo, &["status", "--porcelain"])?;
+    let changes: Vec<&str> = status
+        .lines()
+        .filter(|line| !line.starts_with("??"))
+        .map(|line| line.trim())
+        .collect();
+    if !changes.is_empty() {
+        return Ok(Some(format!(
+            "the main repo has uncommitted changes in tracked files: {}",
+            changes.join(", ")
+        )));
+    }
+    Ok(None)
+}
+
+/// Runs one check in the join copy, its output appended to `log`. Ok(true)
+/// when it passed, Ok(false) when it failed or was killed past `limit`.
+/// The check runs in its own process group, so a check that passes `limit`
+/// is killed with the whole group: `kill -KILL -- -<pid>`.
+fn run_check(join_dir: &Path, log: &Path, check: &Check, limit: Duration) -> Result<bool, String> {
+    let dir = join_dir.join(&check.dir);
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .map_err(|e| format!("cannot open {}: {e}", log.display()))?;
+    let out = file
+        .try_clone()
+        .map_err(|e| format!("cannot clone the log file: {e}"))?;
+    let err = file
+        .try_clone()
+        .map_err(|e| format!("cannot clone the log file: {e}"))?;
+    let mut child = Command::new(&check.args[0])
+        .args(&check.args[1..])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err))
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("cannot run {}: {e}", check.args[0]))?;
+    let pid = child.id();
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher_done = done.clone();
+    let killer = thread::spawn(move || {
+        let start = Instant::now();
+        loop {
+            if watcher_done.load(Ordering::Acquire) {
+                return;
+            }
+            let left = limit.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            thread::sleep(left.min(Duration::from_millis(10)));
+        }
+        if !watcher_done.load(Ordering::Acquire) {
+            // The check passed its limit: kill its whole process group.
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .status();
+        }
+    });
+    let status = child.wait();
+    done.store(true, Ordering::Release);
+    let _ = killer.join();
+    match status {
+        Ok(status) => Ok(status.success()),
+        Err(e) => Err(format!("cannot wait for the check: {e}")),
+    }
+}
+
+/// The length of the join log, 0 when it does not exist yet.
+fn log_len(log: &Path) -> u64 {
+    std::fs::metadata(log).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The last 4000 characters of the join log written since `from`.
+fn tail_of(log: &Path, from: u64) -> String {
+    let mut buf = Vec::new();
+    if let Ok(mut file) = std::fs::File::open(log)
+        && file.seek(SeekFrom::Start(from)).is_ok()
+    {
+        let _ = file.read_to_end(&mut buf);
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let chars = text.chars().count();
+    if chars <= 4000 {
+        text
+    } else {
+        text.chars().skip(chars - 4000).collect()
+    }
+}
+
+/// Runs git in `dir` with separate arguments, never through a shell.
+fn run<A: AsRef<OsStr>>(dir: &Path, args: &[A]) -> Result<Output, String> {
+    Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("cannot run git in {}: {e}", dir.display()))
+}
+
+/// Runs git in `dir`; Ok carries git's stdout, Err carries git's own text.
+fn git<A: AsRef<OsStr>>(dir: &Path, args: &[A]) -> Result<String, String> {
+    let out = run(dir, args)?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(fail_text(args, &out))
+    }
+}
+
+/// The error text of a failed git run: git's own text, with the command.
+fn fail_text<A: AsRef<OsStr>>(args: &[A], out: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let text = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("exited with {}", out.status)
+    };
+    let command: Vec<String> = args
+        .iter()
+        .map(|a| a.as_ref().to_string_lossy().into_owned())
+        .collect();
+    format!("git {}: {}", command.join(" "), text)
+}

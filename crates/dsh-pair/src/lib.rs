@@ -29,6 +29,7 @@
 //! only Review or Wait. An agent that is writing, reviewing or fixing gets
 //! Wait.
 
+pub mod hands;
 pub mod replay;
 
 /// One of the two agents.
