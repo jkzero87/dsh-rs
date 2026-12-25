@@ -1003,7 +1003,7 @@ fn largest_label(label: &str, index: usize, weak: &WeakEntity<ChatView>) -> AnyE
                             .to_string_lossy()
                             .into_owned()
                     };
-                    view.open_file(full, 1, cx);
+                    view.open_file(full, 1, None, cx);
                 });
             }
         })

@@ -102,10 +102,14 @@ pub(crate) fn panel_width(room: f32) -> f32 {
 /// each tab as 4 spaces, the changed ranges on the raw text (before the
 /// tabs become spaces) and the file's modified time and size, `None` for
 /// either when the file is not there.
+///
+/// File panel part 3: the raw text itself, so an opening with one edit
+/// can find its line without a second read.
 struct Measured {
     lines: Vec<String>,
     ranges: Vec<Range<usize>>,
     meta: Option<(SystemTime, u64)>,
+    text: String,
 }
 
 /// The file's modified time and size, `None` when it is not there or the
@@ -144,6 +148,7 @@ fn read_and_measure(path: &str, edits: &[FileEdit]) -> Result<Measured, String> 
             .collect(),
         ranges: changed_lines(&text, edits),
         meta: Some((meta.modified().unwrap_or(UNIX_EPOCH), meta.len())),
+        text,
     })
 }
 
@@ -225,15 +230,21 @@ fn line_of(chars: &[char], pos: usize) -> usize {
     chars[..pos].iter().filter(|c| **c == '\n').count()
 }
 
-/// File panel part 2: the line an `edit` row opens its file at — the
-/// first line of the edit's own range, with 3 lines above it (from 1);
-/// `None` when the edit has no range in the file's text or the file
-/// cannot be read. The row then opens at its line, as now.
-pub(crate) fn edit_open_line(path: &str, edit: &FileEdit) -> Option<usize> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let ranges = changed_lines(&text, std::slice::from_ref(edit));
-    let start = ranges.first()?.start;
-    Some(start.saturating_sub(3) + 1)
+/// File panel part 3: the range the header's arrows land on — with no
+/// current range, › (delta ≥ 0) takes the first and ‹ the last; with
+/// one, the step wraps. `count` is never 0: the caller returns before
+/// calling it when the file shows no ranges.
+fn next_range(current: Option<usize>, count: usize, delta: isize) -> usize {
+    match current {
+        Some(current) => (current as isize + delta).rem_euclid(count as isize) as usize,
+        None => {
+            if delta >= 0 {
+                0
+            } else {
+                count - 1
+            }
+        }
+    }
 }
 
 impl ChatView {
@@ -252,7 +263,19 @@ impl ChatView {
     /// moving the scroll. One loop per opening: every `open_file` gives
     /// the panel a new token, and the loop ends when the panel is closed
     /// or its token is another.
-    pub(crate) fn open_file(&mut self, path: String, line: usize, cx: &mut Context<Self>) {
+    ///
+    /// File panel part 3: `at` — what an `edit` row carries — and the
+    /// read, on the background executor, finds the line to open at: with
+    /// `at`, the first line of that edit's own range with 3 lines above
+    /// it; without a range it opens at `line`, as before. No file is read
+    /// while a row is drawn.
+    pub(crate) fn open_file(
+        &mut self,
+        path: String,
+        line: usize,
+        at: Option<FileEdit>,
+        cx: &mut Context<Self>,
+    ) {
         self.file_panel_token += 1;
         let token = self.file_panel_token;
         let edits = self
@@ -277,8 +300,36 @@ impl ChatView {
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
-                .spawn(async move { read_and_measure(&path_for_read, &edits) })
+                .spawn(async move {
+                    let measured = read_and_measure(&path_for_read, &edits);
+                    // File panel part 3: the line to open at, found here
+                    // on the background executor: with `at`, the first
+                    // line of that edit's own range with 3 lines above
+                    // it; otherwise the row's line.
+                    let open_line = match (&measured, &at) {
+                        (Ok(measured), Some(edit)) => changed_lines(
+                            &measured.text,
+                            std::slice::from_ref(edit),
+                        )
+                        .first()
+                        .map_or(line, |range| range.start.saturating_sub(3) + 1),
+                        _ => line,
+                    };
+                    // File panel part 3: the meta to keep — the read's
+                    // own when it answered, `file_meta`'s when it ended
+                    // in a message — taken here, on the background
+                    // executor, in the same task as the read, so the
+                    // follow loop does not read the same file again every
+                    // second. A file that is not there still gives None,
+                    // and is read again when it comes back.
+                    let meta = match &measured {
+                        Ok(measured) => measured.meta,
+                        Err(_) => file_meta(&path_for_read),
+                    };
+                    (measured, open_line, meta)
+                })
                 .await;
+            let (result, open_line, meta) = result;
             let _ = this.update(cx, |view, cx| {
                 // Drop the answer when the panel is closed or shows
                 // another opening; the panel may have moved on while the
@@ -293,19 +344,20 @@ impl ChatView {
                     Ok(measured) => {
                         panel.content = FileContent::Lines(measured.lines);
                         panel.ranges = measured.ranges;
-                        panel.meta = measured.meta;
+                        panel.meta = meta;
                         // The opened line goes to the top of the list.
+                        panel.line = open_line;
                         panel
                             .scroll
                             .scroll_to_item_strict(
-                                panel.line.saturating_sub(1),
+                                open_line.saturating_sub(1),
                                 ScrollStrategy::Top,
                             );
                     }
                     Err(message) => {
                         panel.content = FileContent::Message(message);
                         panel.ranges = Vec::new();
-                        panel.meta = None;
+                        panel.meta = meta;
                     }
                 }
                 cx.notify();
@@ -353,8 +405,24 @@ impl ChatView {
                 let path_for_read = path.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move { read_and_measure(&path_for_read, &edits) })
+                    .spawn(async move {
+                        let measured = read_and_measure(&path_for_read, &edits);
+                        // File panel part 3: the meta to keep — the
+                        // read's own when it answered, `file_meta`'s when
+                        // it ended in a message — taken here, on the
+                        // background executor, in the same task as the
+                        // read, so the loop does not read the same file
+                        // again every second. A file that is not there
+                        // still gives None, and is read again when it
+                        // comes back.
+                        let meta = match &measured {
+                            Ok(measured) => measured.meta,
+                            Err(_) => file_meta(&path_for_read),
+                        };
+                        (measured, meta)
+                    })
                     .await;
+                let (result, meta) = result;
                 let _ = this.update(cx, |view, cx| {
                     let Some(panel) = view.file_panel.as_mut() else {
                         return;
@@ -366,12 +434,12 @@ impl ChatView {
                         Ok(measured) => {
                             panel.content = FileContent::Lines(measured.lines);
                             panel.ranges = measured.ranges;
-                            panel.meta = measured.meta;
+                            panel.meta = meta;
                         }
                         Err(message) => {
                             panel.content = FileContent::Message(message);
                             panel.ranges = Vec::new();
-                            panel.meta = None;
+                            panel.meta = meta;
                         }
                     }
                     panel.edit_count = edit_count;
@@ -395,12 +463,7 @@ impl ChatView {
         if count == 0 {
             return;
         }
-        let current = panel.current_range.unwrap_or(if delta >= 0 {
-            0
-        } else {
-            count - 1
-        });
-        let next = (current as isize + delta).rem_euclid(count as isize) as usize;
+        let next = next_range(panel.current_range, count, delta);
         panel.current_range = Some(next);
         // The range's first line goes to the top, with 3 lines above it.
         let target = panel.ranges[next].start.saturating_sub(3);
@@ -679,7 +742,7 @@ fn file_row(ix: usize, panel: &FilePanel) -> Div {
 mod tests {
     use std::ops::Range;
 
-    use super::{changed_lines, panel_width, FileEdit};
+    use super::{changed_lines, next_range, panel_width, FileEdit};
 
     /// File panel part 1: the panel's width — the smaller of 45% of the
     /// room and the room minus the chat's floor ([`theme::CHAT_MIN_WIDTH`]).
@@ -741,5 +804,16 @@ mod tests {
             all: false,
         };
         assert_eq!(changed_lines(text, &[removed]), Vec::<Range<usize>>::new());
+    }
+
+    /// File panel part 3: `next_range` — with no current range, › (delta
+    /// ≥ 0) takes the first and ‹ the last; with one, the step wraps.
+    #[test]
+    fn next_range_takes_the_ends_from_none_and_wraps() {
+        // 3 ranges: 0, 1, 2.
+        assert_eq!(next_range(None, 3, 1), 0);
+        assert_eq!(next_range(None, 3, -1), 2);
+        assert_eq!(next_range(Some(2), 3, 1), 0);
+        assert_eq!(next_range(Some(0), 3, -1), 2);
     }
 }

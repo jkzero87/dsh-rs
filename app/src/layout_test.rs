@@ -3903,7 +3903,7 @@ async fn escape_closes_the_file_panel_without_stopping_the_turn(cx: &mut TestApp
     std::fs::write(&file, content).expect("write the file-panel fixture");
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
-            v.open_file(file.clone(), 40, cx);
+            v.open_file(file.clone(), 40, None, cx);
         });
         window.render_frame(cx);
     })

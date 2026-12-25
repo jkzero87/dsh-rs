@@ -457,21 +457,15 @@ impl ChatView {
                 // and the click opens the file beside the chat at the
                 // call's first line. The other rows stay as they are.
                 let file = tool.file.clone();
-                // File panel part 2: an `edit` row opens its file at the
-                // first line of that edit's own range, with 3 lines above
-                // it; without a range it opens at line 1, as now. `read`
-                // and `write` rows stay as they are.
-                let open_line = match &file {
-                    Some((_, line)) if tool.name != "edit" => *line,
-                    Some((file_path, line)) => tool
-                        .edit
-                        .as_ref()
-                        .and_then(|edit| file_panel::edit_open_line(file_path, edit))
-                        .unwrap_or(*line),
-                    None => 1,
-                };
+                // File panel part 3: an `edit` row passes a clone of its
+                // edit with the click; the background read finds the line
+                // to open at — the first line of that edit's own range,
+                // with 3 lines above it, or the row's line without a
+                // range. No file is read while the row is drawn. Rows
+                // without an edit carry None, as every other caller does.
+                let edit = tool.edit.clone();
                 let argument_row: AnyElement = match file {
-                    Some((file_path, _)) => div()
+                    Some((file_path, line)) => div()
                         .flex_1()
                         .min_w_0()
                         .text_color(theme::nn_dim_ink())
@@ -486,7 +480,7 @@ impl ChatView {
                             move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                                 if let Some(view) = weak.upgrade() {
                                     view.update(cx, |view, cx| {
-                                        view.open_file(file_path.clone(), open_line, cx);
+                                        view.open_file(file_path.clone(), line, edit.clone(), cx);
                                     });
                                 }
                             }
