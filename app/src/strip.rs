@@ -604,6 +604,11 @@ fn strip_separator() -> Div {
 /// weighs the most in the context now) and the "Summarize now" button.
 /// Without them: one muted line — the count appears after the next reply.
 /// Probed as `context-detail`.
+///
+/// The open block must not push the cells out of a short window: it carries
+/// `max_height` — 40% of the window height, from the caller — and scrolls
+/// vertically inside itself when its content is taller. In a window tall
+/// enough the cap never bites and the block looks as it always did.
 fn context_detail_block(
     parts: Option<&ContextParts>,
     history: &[ContextParts],
@@ -611,7 +616,8 @@ fn context_detail_block(
     running: bool,
     weak: WeakEntity<ChatView>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-) -> Div {
+    max_height: Pixels,
+) -> AnyElement {
     let content: Div = match parts {
         Some(parts) => div()
             .flex()
@@ -635,6 +641,10 @@ fn context_detail_block(
         .flex()
         .flex_col()
         .w_full()
+        // The short-window fix: the block never grows past its share of the
+        // window; the content taller than that scrolls inside it.
+        .max_h(max_height)
+        .overflow_y_scrollbar()
         .child(
             div()
                 .w_full()
@@ -646,6 +656,7 @@ fn context_detail_block(
                 .child(content),
         )
         .child(div().w_full().h(px(1.)).bg(theme::dock_cell_sep()))
+        .into_any_element()
 }
 
 /// The context detail task's header row: the "CONTEXT PER STEP" title and,
@@ -1751,8 +1762,11 @@ impl ChatView {
                 }
             });
         // The context detail task: the open detail block is the strip's
-        // first child — above the row of cells, full width.
+        // first child — above the row of cells, full width. The short-window
+        // fix caps it at 40% of the window height so the cells below are
+        // never pushed out; the content taller than that scrolls inside.
         if detail_open {
+            let window_h = f32::from(window.bounds().size.height);
             strip = strip.child(context_detail_block(
                 context_parts.as_ref(),
                 &context_history,
@@ -1760,6 +1774,7 @@ impl ChatView {
                 running,
                 weak.clone(),
                 &probe,
+                px(0.4 * window_h),
             ));
         }
         // The 2026-12-24 task: two cells and the one separator between

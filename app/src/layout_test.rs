@@ -1638,6 +1638,102 @@ async fn context_detail_at_1700px(cx: &mut TestAppContext) {
     );
 }
 
+/// The open context detail must not push the cells out of a short window:
+/// 1364x560 with the detail open, the row of cells ends inside the window.
+/// The detail block carries a maximum height with vertical scroll inside it,
+/// so the cells keep their place at the window's bottom edge.
+#[gpui_kit::test]
+async fn the_open_detail_keeps_the_cells_inside_a_short_window(cx: &mut TestAppContext) {
+    const W: f32 = 1364.;
+    const H: f32 = 560.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            // The engine's count: 46K of 131K tokens, compacts at 107520.
+            let state = view.active_state_mut().unwrap();
+            state.context_parts = Some(ContextParts {
+                files: 28_000,
+                thinking: 9_000,
+                actions: 3_000,
+                yours: 1_000,
+                notes: 0,
+                rules: 5_000,
+                compact_at: 107_520,
+                window: 131_072,
+            });
+            let step = |files: u64| ContextParts {
+                files,
+                thinking: 9_000,
+                actions: 3_000,
+                yours: 1_000,
+                notes: 0,
+                rules: 5_000,
+                compact_at: 107_520,
+                window: 131_072,
+            };
+            state.context_history =
+                vec![step(4_000), step(12_000), step(24_000), step(28_000)];
+            state.context_largest = vec![
+                ("crates/dsh-agent/src/agent_loop.rs".to_string(), 14_000),
+                ("cargo test --release -p dsh-agent".to_string(), 6_000),
+                ("crates/dsh-agent/src/conversation.rs".to_string(), 3_000),
+            ];
+            state.items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+
+    // A click on the CONTEXT cell opens the detail.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.context_detail_open = true;
+            cx.notify();
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+
+    // The detail block is drawn.
+    assert!(
+        bounds.get("context-detail").is_some(),
+        "the detail block was not drawn"
+    );
+    // The row of cells ends inside the window: the detail block does not
+    // push the cells past the bottom edge.
+    for cell in ["cell-context", "cell-speed"] {
+        let b = get(cell);
+        let bottom = f32::from(b.origin.y) + f32::from(b.size.height);
+        assert!(
+            bottom <= H + 0.5,
+            "the {cell} cell ends outside the {H} px window: bottom at {bottom} px ({b:?})"
+        );
+    }
+}
+
 /// Window dock task STEP 2: the bottom dock is static — it spans from the
 /// sidebar's right edge (or the window's left edge when the sidebar is
 /// hidden) to the window's right edge, pinned to the window's bottom edge,
