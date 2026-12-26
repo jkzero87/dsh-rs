@@ -4,6 +4,18 @@ Rustia is a local coding agent written in Rust: its own desktop window, its own 
 
 ![Rustia working: a session in the Rustia window](docs/img/rustia-working.png)
 
+## In short
+
+| What was measured | Before | Rustia |
+|---|---|---|
+| Time per step outside the model, same real task, 3 runs each side (median) | 705.5 ms | **315.6 ms** |
+| A bash call in the desktop app, only the command runner changed (median) | 251 ms | **77 ms** |
+| Tokenizer, cold start, identical ids on 2,628,560 real tokens | 41.5 ms | **5.4 ms** |
+
+- **Used every day:** Rustia is the agent that writes most of its own code, on one RTX 5060 Ti.
+- **Tested:** 1290 automated tests pass on this machine.
+- **Honest:** a Rust piece stays only if it gives the same results and is equal or better when measured. What lost is in the [full table](#results) too.
+
 ## What it does today
 
 - Agent loop with `read`, `edit`, `write`, `grep`, `glob` and `bash` tools.
@@ -66,7 +78,7 @@ The rule: a Rust piece replaces the TypeScript one only if it makes the same dec
 | draft model v3 | A/B of two draft packs on the same picked requests | median ratio v3/v1 1.039; v3 faster in 7 of 10 — 10 requests | v1 pack | v3 pack | **ADOPT V3** (the rule, fixed before: 1.03 or more and 7 of 10) |
 | own draft model | the own-trained draft model against v3 | median ratio own/v3 1.020 and own faster in 7 of 10 on the first 10 requests; on 3 separate requests, kept apart to check for forgetting, median ratio 0.996 | v3 | own model | **KEEP V3**: a tie in practice; v3 stays |
 
-4b in the installed desktop app, same session type, only the runner changed: **bash p50 251 -> 77 ms, grep p50 243 -> 52 ms.** It ships by default in the Linux port: [dsh-desktop-linux v0.3.0-rc.3-linux-port.2](https://github.com/jkzero87/dsh-desktop-linux/releases/tag/v0.3.0-rc.3-linux-port.2). Upstream report: [deepseek-harness discussion #15978](https://github.com/deepseek-ai/deepseek-harness/discussions/15978).
+4b in the installed desktop app, same session type, only the runner changed: **bash p50 251 -> 77 ms, grep p50 243 -> 52 ms.** It ships by default in the Linux port: [dsh-desktop-linux v0.3.0-rc.3-linux-port.3](https://github.com/jkzero87/dsh-desktop-linux/releases/tag/v0.3.0-rc.3-linux-port.3). Upstream report: [deepseek-harness discussion #15978](https://github.com/deepseek-ai/deepseek-harness/discussions/15978).
 
 Full method, raw numbers and caveats: [RESULTS.md](RESULTS.md). Plan and piece status: [PLAN.md](PLAN.md).
 
