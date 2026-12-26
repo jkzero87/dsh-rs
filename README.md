@@ -36,7 +36,7 @@ window (app/) -> dsh-rs serve (JSON-RPC) -> model server -> engine
 
 - window (app/): the GPUI desktop client; it spawns the engine and speaks JSON-RPC over stdio.
 - dsh-rs serve: the agent engine: session loop, tools, approvals, compaction, notebook, forget by use and session logs.
-- model server: this repo's own Rust server. `engine-server` serves the OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/models`) and drives the engine; `engine-core` and `native/e5` are the Rust side of the engine — Basalt loads the model and calls this Rust code (the E5 bridge). Credit where credit is due: the GPU work itself is Basalt's CUDA code, and this project stands on it; Basalt is the engine the Rust code drives.
+- model server: this repo's own Rust server. `engine-server` serves the OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/models`) and drives the engine; `engine-core` and `native/e5` are the Rust side of the engine — [Basalt](https://github.com/jesdga95/basalt) loads the model and calls this Rust code (the E5 bridge). Credit where credit is due: the GPU work itself is Basalt's CUDA code, and this project stands on it; Basalt is the engine the Rust code drives.
 - Any OpenAI-compatible endpoint still works: the agent takes one with `--base-url`.
 
 ## Results
@@ -64,7 +64,7 @@ The rule: a Rust piece replaces the TypeScript one only if it makes the same dec
 | forget by use | the compaction keeps what is in use; the old long thoughts go first | replay over the last 150 session logs, no model; verdict over 10 real sessions: 1.7% read again after it was forgotten (baseline: 21.2% over 70 sessions) | default compaction | forget by use | **stays** (the rule, fixed before: 10.6% or less) |
 | review in a fresh session | the Review button: the same model reviews a commit in a new session | 2 trials with known faults: found 1 of 3 and 2 of 3, no false fault; 5 real uses: 5 real faults, no false one, 1 doubtful | - | - | the button is built (the rule, fixed before: 2 or 3 found) |
 | draft model v3 | A/B of two draft packs on the same picked requests | median ratio v3/v1 1.039; v3 faster in 7 of 10 — 10 requests | v1 pack | v3 pack | **ADOPT V3** (the rule, fixed before: 1.03 or more and 7 of 10) |
-| own draft model | the own-trained draft model against v3 | median ratio own/v3 1.020 over the first 10 requests; own faster in 7 of 10; the other 3 at 0.996 — 13 requests | v3 | own model | **KEEP V3**: a tie in practice; v3 stays |
+| own draft model | the own-trained draft model against v3 | median ratio own/v3 1.020 and own faster in 7 of 10 on the first 10 requests; on 3 separate requests, kept apart to check for forgetting, median ratio 0.996 | v3 | own model | **KEEP V3**: a tie in practice; v3 stays |
 
 4b in the installed desktop app, same session type, only the runner changed: **bash p50 251 -> 77 ms, grep p50 243 -> 52 ms.** It ships by default in the Linux port: [dsh-desktop-linux v0.3.0-rc.3-linux-port.2](https://github.com/jkzero87/dsh-desktop-linux/releases/tag/v0.3.0-rc.3-linux-port.2). Upstream report: [deepseek-harness discussion #15978](https://github.com/deepseek-ai/deepseek-harness/discussions/15978).
 
@@ -145,4 +145,4 @@ Juan sets the goals and tests the app daily; he accepts or rejects changes based
 
 ## License
 
-MIT. DeepSeek Harness is MIT (Copyright 2026 DeepSeek); code rewritten after it keeps its notices — see [NOTICE](NOTICE). Independent project, not affiliated with DeepSeek.
+MIT. DeepSeek Harness is MIT (Copyright 2026 DeepSeek); code rewritten after it keeps its notices. Parts of the engine are ports of Basalt's code (MIT, Copyright (c) 2026 Jesús Gulfo); see [NOTICE](NOTICE) for every notice this project carries. Independent project, not affiliated with DeepSeek.
