@@ -4,6 +4,15 @@ use gpui_kit::component::input::Paste as InputPaste;
 
 impl ChatView {
 
+    /// Attachments task (Juan 2026-12-25): the ✕ of one attachment card
+    /// removes only that one — the rest stay, in their order.
+    pub(crate) fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.attachments.len() {
+            self.attachments.remove(index);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn folder_and_effort_controls(
         &self,
         weak: WeakEntity<ChatView>,
@@ -788,25 +797,37 @@ impl ChatView {
             .when(dock, |t| t.px_3().py_3().pl(left_padding))
             .when(!dock, |t| t.px(px(20.)).py(px(14.)).pl(left_padding))
             .into_any_element();
-        // Images task (Juan 2026-12-23): when the text box holds valid
-        // `[image: <file>]` markers, a row of thumbnails draws above the box,
-        // inside the same wrapper; the markers stay in the text box. A body
-        // without a marker never touches the disk and nothing changes.
-        let (_text, composer_images) = crate::images::split_images(&textarea_value);
-        let images_row = if composer_images.is_empty() {
+        // Attachments task (Juan 2026-12-25): the text box's attachments
+        // draw as cards above the text, inside the box, at the left —
+        // 20 px of space to the left and right and 14 px on top. An image
+        // is a 64 px thumbnail, a file a chip with its name and the full
+        // path in the tooltip; each has a ✕ that removes only that one.
+        // They wrap when they do not fit. The hint and the text stay
+        // centred in the space below the cards. The row's bounds go in
+        // the probe as `attachments-row` so the layout tests can check
+        // the cards stay inside the box.
+        let attachments_row = if self.attachments.is_empty() {
             None
         } else {
-            Some(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.))
-                    .mb(px(8.))
-                    .children(composer_images.into_iter().map(|path| {
-                        img(path).h(px(64.)).max_w(px(120.)).rounded(px(6.))
-                    }))
-                    .into_any_element(),
-            )
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .px(px(20.))
+                .pt(px(14.))
+                .pb(px(8.))
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("attachments-row".into(), bounds);
+                    }
+                });
+            for (index, attachment) in self.attachments.iter().enumerate() {
+                row = row.child(attachment_card(index, attachment, weak.clone()));
+            }
+            Some(row.into_any_element())
         };
         // "@" file mentions and "/" commands (window task STEP 3/4): a
         // relative wrapper around the text box. The popup is drawn above it.
@@ -892,13 +913,14 @@ impl ChatView {
                     }
                 }
             })
-            // Images: Ctrl+V of a clipboard image saves its bytes to the
-            // images folder and inserts the `[image: <file>]` marker at the
-            // cursor; any other paste falls through untouched, so text
-            // pastes as before.
+            // Attachments task (Juan 2026-12-25): Ctrl+V of a clipboard
+            // image saves its bytes to the images folder and the image
+            // becomes an attachment card beside the text — the text box
+            // stays clean, no marker in it; any other paste falls through
+            // untouched, so text pastes as before.
             .capture_action({
                 let weak = weak.clone();
-                move |_: &InputPaste, window: &mut Window, cx: &mut App| {
+                move |_: &InputPaste, _window: &mut Window, cx: &mut App| {
                     let Some(view) = weak.upgrade() else {
                         return;
                     };
@@ -920,11 +942,21 @@ impl ChatView {
                     };
                     match save_pasted_image(&image.bytes, ext) {
                         Ok(name) => {
-                            let marker = format!("[image: {name}] ");
-                            view.update(cx, |view, cx| {
-                                view.textarea.update(cx, |textarea, cx| {
-                                    textarea.insert(marker, window, cx);
+                            let Some(dir) = crate::images::images_dir() else {
+                                view.update(cx, |view, cx| {
+                                    if let Some(chat) = view.active_chat_mut() {
+                                        chat.notice = Some(
+                                            "Could not save the image: no images folder".into(),
+                                        );
+                                    }
+                                    cx.notify();
                                 });
+                                cx.stop_propagation();
+                                return;
+                            };
+                            view.update(cx, |view, cx| {
+                                view.attachments
+                                    .push(attachments::Attachment::Image(dir.join(name)));
                                 cx.notify();
                             });
                         }
@@ -941,8 +973,10 @@ impl ChatView {
                     cx.stop_propagation();
                 }
             })
-            .when_some(images_row, |this, row| this.child(row))
-            .child(text_box)
+            .when_some(attachments_row, |this, row| this.child(row))
+            // Attachments task: the hint centres over the text box only —
+            // the space below the attachment cards — so it lives in an
+            // inner relative div that wraps the text box.
             // Window dock card task point 2: while the box is empty the hint
             // draws over it — dim ink at 0.6, 15 px. No mouse listeners, so
             // a click still focuses the text box; the first character makes
@@ -954,30 +988,36 @@ impl ChatView {
             // longer starts at the left; the dock keeps the centred hint
             // it always had. The hint's text bounds go in the probe as
             // `hint` so the layout tests can measure the centring.
-            .when(textarea_value.is_empty() && !composer_focused, |this| {
-                let probe_hint = probe.clone();
-                let hint = div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .on_prepaint(move |bounds, _, _| {
-                                probe_hint
-                                    .borrow_mut()
-                                    .insert("hint".into(), bounds);
-                            })
-                            .text_size(px(15.))
-                            .text_color(theme::nn_dim_ink().alpha(0.6))
-                            .child("Ask something…  (Enter sends, Shift+Enter newline)"),
-                    );
-                this.child(hint)
-            })
+            .child(
+                div()
+                    .relative()
+                    .child(text_box)
+                    .when(textarea_value.is_empty() && !composer_focused, |this| {
+                        let probe_hint = probe.clone();
+                        let hint = div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .on_prepaint(move |bounds, _, _| {
+                                        probe_hint
+                                            .borrow_mut()
+                                            .insert("hint".into(), bounds);
+                                    })
+                                    .text_size(px(15.))
+                                    .text_color(theme::nn_dim_ink().alpha(0.6))
+                                    .child("Ask something…  (Enter sends, Shift+Enter newline)"),
+                            );
+                        this.child(hint)
+                    })
+                    .into_any_element(),
+            )
             .children(self.popup_element(weak.clone()))
             .into_any_element();
         let controls_row = div()
@@ -1025,7 +1065,10 @@ impl ChatView {
                                 if view.active_running() {
                                     view.stop(window, cx);
                                 } else {
-                                    let text = view.textarea.read(cx).value().to_string();
+                                    // Attachments task: the button sends the
+                                    // box's text with the attachments'
+                                    // markers — the stored form.
+                                    let text = view.composer_stored(cx);
                                     view.send(&text, window, cx);
                                 }
                             });
@@ -1247,11 +1290,15 @@ impl ChatView {
                 let mut rows = div()
                     .max_h(QUEUE_ROW_H * 3.)
                     .overflow_y_scrollbar();
-                for (index, text) in queue.into_iter().enumerate() {
+                for (index, stored) in queue.into_iter().enumerate() {
                     let weak_send = weak.clone();
                     let weak_drop = weak.clone();
                     let text_probe = self.text_probe.clone();
-                    let row_text = first_line_preview(&text, 80);
+                    // Attachments task (Juan 2026-12-25): the queued text
+                    // splits — the preview shows the text, the attachments
+                    // draw as cards beside it; the markers never show.
+                    let (row_body, row_attachments) = attachments::split(&stored);
+                    let row_text = first_line_preview(&row_body, 80);
                     let row_text_probe = row_text.clone();
                     rows = rows.child(
                         div()
@@ -1283,6 +1330,19 @@ impl ChatView {
                                     .text_color(tokens.colors.foreground)
                                     .child(row_text.clone()),
                             )
+                            .when(!row_attachments.is_empty(), |this| {
+                                let mut cards = div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.));
+                                for attachment in &row_attachments {
+                                    cards = cards
+                                        .child(attachment_thumb(attachment, px(28.), px(60.)));
+                                }
+                                this.child(cards)
+                            })
                             .child(
                                 Button::new(format!("queue-send-now-{index}"))
                                     .label("Send now")
@@ -1446,4 +1506,100 @@ fn save_pasted_image(bytes: &[u8], ext: &str) -> Result<String, String> {
         return Ok(name);
     }
     Err("no free image name".to_string())
+}
+
+/// Attachments task (Juan 2026-12-25): one attachment card of the composer
+/// — the look of [`attachment_thumb`] with a ✕ that removes only that one.
+fn attachment_card(
+    index: usize,
+    attachment: &attachments::Attachment,
+    weak: WeakEntity<ChatView>,
+) -> AnyElement {
+    let mut card = div()
+        .relative()
+        .child(attachment_thumb(attachment, px(64.), px(120.)));
+    card = card.child(
+        div()
+            .absolute()
+            .top(px(-4.))
+            .right(px(-4.))
+            .child(
+                Button::new(format!("attachment-remove-{index}"))
+                    .label("✕")
+                    .ghost()
+                    .xsmall()
+                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |view, cx| view.remove_attachment(index, cx));
+                        }
+                    }),
+            ),
+    );
+    card.into_any_element()
+}
+
+/// Attachments task: the look the transcript, the queue card and the
+/// composer's cards share — an image is a thumbnail of `h` px, a file a
+/// chip with its name and the full path in the tooltip.
+fn attachment_thumb(attachment: &attachments::Attachment, h: Pixels, max_w: Pixels) -> AnyElement {
+    match attachment {
+        attachments::Attachment::Image(path) => {
+            img(path.as_path()).h(h).max_w(max_w).rounded(px(6.)).into_any_element()
+        }
+        attachments::Attachment::File(path) => file_chip(path),
+    }
+}
+
+/// Attachments task: the file chip — the name inside, the full path in the
+/// tooltip. The transcript's user bubbles and the queue card share it.
+pub(crate) fn file_chip(path: &std::path::Path) -> AnyElement {
+    let full = path.to_string_lossy().to_string();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or(full.clone());
+    div()
+        .id(format!("attachment-file-{full}"))
+        .tooltip(move |_: &mut Window, cx: &mut App| {
+            let text = full.clone();
+            cx.new(|_| PathTooltip { text }).into()
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(6.))
+        .bg(theme::nn_card())
+        .border_1()
+        .border_color(theme::nn_line())
+        .max_w(px(160.))
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme::nn_ink())
+                .child(name),
+        )
+        .into_any_element()
+}
+
+/// Attachments task: the file chip's tooltip — the full path, one line.
+struct PathTooltip {
+    text: String,
+}
+
+impl Render for PathTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(420.))
+            .px_3()
+            .py_2()
+            .bg(theme::nn_card_solid())
+            .border_1()
+            .border_color(theme::nn_line())
+            .rounded(px(6.))
+            .text_sm()
+            .font_family(theme::DOSSIS_FAMILY)
+            .child(self.text.clone())
+    }
 }

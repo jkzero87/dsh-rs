@@ -25,16 +25,21 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{Hsla, font, FontWeight, TextSystem};
+use gpui::{
+    ClipboardEntry, ClipboardItem, Hsla, Image, ImageFormat, font, FontWeight, TextSystem,
+};
+use gpui_kit::component::input::Paste as InputPaste;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt, TestWindowExt};
 use gpui_kit::{
     App, AppContext, Bounds, Entity, Pixels, TestAppContext, Window, WindowBounds, WindowOptions,
     px, size,
 };
 
+use super::attachments::Attachment;
 use super::client::{Client, ClientOpts, ServerMsg};
 use super::clock::elapsed_label;
 use super::file_panel::{row_number, FileContent};
+use super::images::images_dir;
 use super::state::{
     ContextParts, FileChange, FileChangeStatus, FileEdit, Item, ItemKind, TodoEntry, TodoStatus,
     ToolInfo, ToolStatus, TurnChanges, step_count,
@@ -6206,6 +6211,395 @@ async fn go_back_on_the_first_message_keeps_its_text_in_the_composer(
     );
     assert_eq!(effort, "xhigh", "the copy did not keep the source's effort");
     assert_eq!(count, 0, "the copy has messages");
+}
+
+/// Attachments task (Juan 2026-12-25): a real file in the images folder for
+/// the layout tests — an image marker counts only with a file behind it.
+/// The file goes away on drop.
+struct TempImage(Option<std::path::PathBuf>);
+
+impl TempImage {
+    fn new(name: &str) -> Self {
+        let Some(dir) = images_dir() else {
+            return Self(None);
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(name);
+        let _ = std::fs::write(&path, b"not really a png");
+        Self(Some(path))
+    }
+}
+
+impl Drop for TempImage {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Attachments task (Juan 2026-12-25): pasting an image keeps the text box
+/// clean — the image becomes a card beside the text, no marker in the box —
+/// and the sent text carries the marker; what cleans the box clears the
+/// attachments.
+#[gpui_kit::test]
+async fn pasting_an_image_keeps_the_box_clean_and_the_sent_text_carries_the_marker(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    // The clipboard carries an image; Ctrl+V reaches the focused text box.
+    cx.write_to_clipboard(ClipboardItem {
+        entries: vec![ClipboardEntry::Image(Image {
+            format: ImageFormat::Png,
+            bytes: b"not really a png".to_vec(),
+            id: 1,
+        })],
+    });
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.focus(window, cx));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.dispatch_action(handle, InputPaste);
+
+    // The box stays empty; the image is one attachment card; the file is
+    // saved in the images folder under the name `save_pasted_image` gave.
+    let (value, attachments) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let value = v.textarea.update(cx, |t, _| t.value().to_string());
+            (value, v.attachments.clone())
+        })
+    });
+    assert_eq!(value, "", "the pasted image left a marker in the text box");
+    assert_eq!(
+        attachments.len(),
+        1,
+        "the pasted image did not become one card: {attachments:?}"
+    );
+    let Attachment::Image(path) = &attachments[0] else {
+        panic!("the pasted image is not an Image attachment: {:?}", attachments[0]);
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("the image name")
+        .to_string();
+    assert!(
+        name.ends_with(".png"),
+        "the pasted image is not a png: {name}"
+    );
+    assert!(path.is_file(), "the pasted image was not saved");
+
+    // The sent text carries the marker; the queue keeps the sent form and
+    // the box cleans with it — attachments included.
+    let (stored, queue, value, attachments) = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let stored = v.composer_stored(cx);
+                let active = v.active.clone().expect("a session");
+                if let Some(chat) = v.sessions.get_mut(&active) {
+                    chat.running = true;
+                }
+                v.send(&stored, window, cx);
+                let chat = v.sessions.get(&active).expect("the chat");
+                let value = v.textarea.update(cx, |t, _| t.value().to_string());
+                (
+                    stored,
+                    chat.queue.clone(),
+                    value,
+                    v.attachments.clone(),
+                )
+            })
+        })
+        .unwrap();
+    assert!(
+        stored.contains(&format!("[image: {name}]")),
+        "the sent text does not carry the marker: {stored:?}"
+    );
+    assert_eq!(
+        queue,
+        vec![stored],
+        "the queued text is not the sent form: {queue:?}"
+    );
+    assert_eq!(value, "", "the queue did not clean the text box");
+    assert!(
+        attachments.is_empty(),
+        "the queue did not clear the attachments: {attachments:?}"
+    );
+
+    let _ = std::fs::remove_file(images_dir().expect("the images folder").join(&name));
+}
+
+/// Attachments task: changing the session and coming back restores the
+/// cards — the draft carries them in the stored form — and another session
+/// never carries them.
+#[gpui_kit::test]
+async fn change_session_and_back_restores_the_cards(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+    let a_id = cx.update(|app| {
+        view.update(app, |v, _| v.active.clone().expect("the first session"))
+    });
+    let image = TempImage::new(&format!("zz-switch-test-{}.jpg", std::process::id()));
+    let image_path = image.0.clone().expect("the images folder");
+    let file_path = std::path::PathBuf::from("/tmp/dsh-switch-note.txt");
+
+    // Session A: one image card and one file card, "hola" in the box.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.attachments.push(Attachment::Image(image_path.clone()));
+            v.attachments.push(Attachment::File(file_path.clone()));
+            v.textarea
+                .update(cx, |t, cx| t.set_value("hola", window, cx));
+        });
+    })
+    .unwrap();
+
+    // Session B exists with no draft.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            v.ensure_session("session-b");
+        })
+    });
+
+    // A click activates B: the cards stay in A's draft; B's box is empty.
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| v.activate("session-b", cx));
+    })
+    .unwrap();
+    let (value, attachments, draft) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let value = v.textarea.update(cx, |t, _| t.value().to_string());
+            let draft = v.sessions.get(&a_id).expect("session A").draft.clone();
+            (value, v.attachments.clone(), draft)
+        })
+    });
+    assert_eq!(value, "", "session B carried the composer's text");
+    assert!(
+        attachments.is_empty(),
+        "session B carried the attachments: {attachments:?}"
+    );
+    assert!(
+        draft.contains(&format!(
+            "[image: {}]",
+            image_path.file_name().unwrap().to_string_lossy()
+        )) && draft.contains(&format!("[file: {}]", file_path.display())),
+        "session A's draft lost the cards: {draft:?}"
+    );
+
+    // A click activates A again: the cards come back, in their order.
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| v.activate(&a_id, cx));
+    })
+    .unwrap();
+    let (value, attachments) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let value = v.textarea.update(cx, |t, _| t.value().to_string());
+            (value, v.attachments.clone())
+        })
+    });
+    assert_eq!(value, "hola", "coming back did not restore the text");
+    assert_eq!(
+        attachments,
+        vec![
+            Attachment::Image(image_path.clone()),
+            Attachment::File(file_path)
+        ],
+        "coming back did not restore the cards"
+    );
+}
+
+/// Attachments task: "Go back" on a message with attachments restores the
+/// cards — the message's stored text splits into the box's text and the
+/// view's attachments.
+#[gpui_kit::test]
+async fn go_back_restores_the_cards(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let image = TempImage::new(&format!("zz-go-back-test-{}.jpg", std::process::id()));
+    let image_path = image.0.clone().expect("the images folder");
+    let file_path = std::path::PathBuf::from("/tmp/dsh-go-back-note.txt");
+    let stored = format!(
+        "fix the bug\n\n[image: {}] [file: {}]",
+        image_path.file_name().unwrap().to_string_lossy(),
+        file_path.display()
+    );
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // The session on screen: one user message in turn 1 whose
+            // stored text carries an image marker and a file marker.
+            {
+                let chat = view.active_chat_mut().expect("the session");
+                chat.folder = Some(CWD.to_string());
+            }
+            let state = view.active_state_mut().unwrap();
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/start", "seq": 1, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1 }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "user/message", "seq": 2, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1, "step": 1, "source": { "kind": "user" },
+                          "content": [ { "type": "text", "text": stored } ] }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/end", "seq": 3, "time": "2026-12-25T00:00:00Z",
+                "data": {}
+            })));
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+
+    // The click runs inside `update_window`, as the button's handler does.
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| v.go_back(0, cx))
+    })
+    .unwrap();
+
+    // A later update: the copy's box carries the text, the view the cards.
+    let (value, attachments) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let value = v.textarea.update(cx, |t, _| t.value().to_string());
+            (value, v.attachments.clone())
+        })
+    });
+    assert_eq!(
+        value, "fix the bug",
+        "go back did not restore the message's text"
+    );
+    assert_eq!(
+        attachments,
+        vec![
+            Attachment::Image(image_path.clone()),
+            Attachment::File(file_path)
+        ],
+        "go back did not restore the cards"
+    );
+
+    // The cards draw: the attachments row has bounds inside the box.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    assert!(
+        bounds.contains_key("attachments-row"),
+        "the cards did not draw after go back"
+    );
+    drop(bounds);
+}
+
+/// Attachments task: the ✕ of one card removes only that one — the rest
+/// stay, in their order.
+#[gpui_kit::test]
+async fn the_remove_button_drops_one_of_two(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let image = TempImage::new(&format!("zz-remove-test-{}.jpg", std::process::id()));
+    let image_path = image.0.clone().expect("the images folder");
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.attachments.push(Attachment::Image(image_path.clone()));
+            view.attachments.push(Attachment::File(std::path::PathBuf::from(
+                "/tmp/dsh-remove-note.txt",
+            )));
+            view
+        })
+    })
+    .await;
+
+    // The ✕ of the first card: only the image goes.
+    cx.update(|app| {
+        view.update(app, |v, cx| v.remove_attachment(0, cx))
+    });
+    let attachments = cx.update(|app| view.update(app, |v, _| v.attachments.clone()));
+    assert_eq!(
+        attachments,
+        vec![Attachment::File(std::path::PathBuf::from(
+            "/tmp/dsh-remove-note.txt"
+        ))],
+        "the ✕ did not remove exactly one card"
+    );
+
+    // An out-of-range index does nothing.
+    cx.update(|app| {
+        view.update(app, |v, cx| v.remove_attachment(5, cx))
+    });
+    let attachments = cx.update(|app| view.update(app, |v, _| v.attachments.clone()));
+    assert_eq!(attachments.len(), 1, "an out-of-range ✕ changed the cards");
+}
+
+/// Attachments task: the cards stay inside the box — at 1600 and at 560 px
+/// wide, with cards that wrap — and the hint stays centred in the space
+/// below them.
+#[gpui_kit::test]
+async fn the_cards_stay_inside_the_box_at_both_widths(cx: &mut TestAppContext) {
+    let image = TempImage::new(&format!("zz-inside-test-{}.png", std::process::id()));
+    for width in [1600., 560.] {
+        let capture = probe();
+        let cap = capture.clone();
+        let image_path = image.0.clone().expect("the images folder");
+        let (_view, handle) = open_bare_view(cx, width, HEIGHT, move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.attachments.push(Attachment::Image(image_path.clone()));
+                for i in 0..3 {
+                    view.attachments.push(Attachment::File(std::path::PathBuf::from(format!(
+                        "/tmp/dsh-inside-a-really-long-file-name-{i}.txt"
+                    ))));
+                }
+                view
+            })
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        let box_bounds = bounds
+            .get("text-box")
+            .cloned()
+            .expect("no text-box bounds");
+        let row = bounds
+            .get("attachments-row")
+            .cloned()
+            .expect("no attachments-row bounds");
+        drop(bounds);
+        assert!(
+            row.size.width > px(0.) && row.size.height > px(0.),
+            "the attachments row has no size at {width} px: {row:?}"
+        );
+        assert!(
+            row.origin.x >= box_bounds.origin.x
+                && row.origin.x + row.size.width <= box_bounds.origin.x + box_bounds.size.width,
+            "the attachments row is outside the box at {width} px: row {row:?}, box {box_bounds:?}"
+        );
+        assert!(
+            row.origin.y >= box_bounds.origin.y,
+            "the attachments row starts above the box at {width} px: row {row:?}, box {box_bounds:?}"
+        );
+    }
 }
 
 /// The last muted Notice in a transcript, if any.

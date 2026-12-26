@@ -58,6 +58,10 @@ mod composer;
 mod eta;
 // Images task (Juan 2026-12-23): thumbnails for the pasted image markers.
 mod images;
+// Attachments task (Juan 2026-12-25): attachments live beside the text,
+// never in the text box; the stored form of a message or a draft carries
+// one marker per attachment.
+mod attachments;
 mod sidebar;
 mod session_actions;
 mod strip;
@@ -89,6 +93,7 @@ use state::{
     Item, ItemKind, Status, StepRun, TodoStatus,
 };
 use cli::{parse_args, resolve_server, send_test_notification};
+use attachments::Attachment;
 use clock::{
     civil_from_days, clock_label, elapsed_label, idle_worked_label, local_day_number,
     local_utc_offset_secs, worked_label,
@@ -551,6 +556,12 @@ struct ChatView {
     file_panel_token: usize,
     scroller: Entity<MessageScrollerState>,
     textarea: Entity<TextareaState>,
+    /// Attachments task (Juan 2026-12-25): the text box's attachments —
+    /// images and files that live beside the text, never in it. They ride
+    /// the drafts in the stored form (text, blank line, one marker per
+    /// attachment), so a session change carries them and another session
+    /// never sees them. What clears the text box clears them.
+    attachments: Vec<Attachment>,
     /// The `@`/`/` popup floating above the composer's text box (mentions and
     /// commands share it). `None` kind means closed.
     popup: popup::PopupState,
@@ -760,6 +771,8 @@ impl ChatView {
             file_panel_token: 0,
             scroller,
             textarea: textarea.clone(),
+            // Attachments task: the box starts without attachments.
+            attachments: Vec::new(),
             popup: popup::PopupState::new(),
             // Sessions task STEP 3: the sidebar's search field and the
             // in-place rename text box start empty; no filter, no hits, no
@@ -802,7 +815,6 @@ impl ChatView {
         // emits PressEnter without inserting a newline; Shift+Enter inserts
         // one and emits with shift: true), any change re-renders the button.
         cx.subscribe_in(&textarea, window, {
-            let textarea = textarea.clone();
             move |this: &mut ChatView, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { shift, .. } if !shift => {
                     // Window task STEP 3/4: while the `@`/`/` popup is open,
@@ -813,7 +825,10 @@ impl ChatView {
                     if this.popup.is_open() && !this.popup.items.is_empty() {
                         this.accept_popup(window, cx);
                     } else {
-                        let text = textarea.read(cx).value().to_string();
+                        // Attachments task (Juan 2026-12-25): Enter reads
+                        // the box's text with the attachments' markers —
+                        // the stored form; the markers ride the message.
+                        let text = this.composer_stored(cx);
                         this.send(&text, window, cx);
                     }
                 }
@@ -1662,7 +1677,9 @@ impl ChatView {
                 // File panel part 1: the session change closes the panel —
                 // the file it showed belongs to the session left.
                 self.file_panel = None;
-                let draft = self.textarea.read(cx).value().to_string();
+                // Attachments task: the draft goes back in the stored form
+                // — text and markers — so the attachments ride with it.
+                let draft = self.composer_stored(cx);
                 if let Some(chat) = self.sessions.get_mut(&current) {
                     chat.draft = draft;
                 }
@@ -1683,6 +1700,11 @@ impl ChatView {
             .get(id)
             .map(|chat| chat.draft.clone())
             .unwrap_or_default();
+        // Attachments task: the incoming draft splits here — the text goes
+        // to the box, the attachments to the view — so another session
+        // never carries them.
+        let (text, attachments) = attachments::split(&draft);
+        self.attachments = attachments;
         let textarea = self.textarea.clone();
         let window_handle = self.window_handle;
         // A click runs inside `update_window`, so the window is already being
@@ -1691,7 +1713,7 @@ impl ChatView {
         cx.defer(move |cx| {
             if let Err(error) = cx.update_window(window_handle, |_, window, cx| {
                 textarea.update(cx, |s, cx| {
-                    s.set_value(draft, window, cx);
+                    s.set_value(text, window, cx);
                     s.focus(window, cx);
                 });
             }) {
@@ -1856,6 +1878,31 @@ impl ChatView {
                 && self
                     .active_chat()
                     .is_none_or(|chat| chat.state.error.is_none()))
+    }
+
+    /// Attachments task (Juan 2026-12-25), the view's first of the two
+    /// helpers that join and split: the stored form of what the text box
+    /// holds now — the box's text, then the attachments' markers after a
+    /// blank line. Send, the queue and the drafts read it; the markers
+    /// never show in the box.
+    pub(crate) fn composer_stored(&self, cx: &App) -> String {
+        attachments::join(&self.textarea.read(cx).value(), &self.attachments)
+    }
+
+    /// Attachments task: the stored form into the text box — the box's
+    /// text and the view's attachments. A session change and every path
+    /// that puts stored text in the box read it; what the text loses to
+    /// the markers, the attachments carry.
+    pub(crate) fn set_composer_stored(
+        &mut self,
+        stored: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, attachments) = attachments::split(stored);
+        self.textarea
+            .update(cx, |s, cx| s.set_value(&text, window, cx));
+        self.attachments = attachments;
     }
 
 }

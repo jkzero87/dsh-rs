@@ -3,6 +3,10 @@ use super::*;
 impl ChatView {
 
     pub(crate) fn send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Attachments task (Juan 2026-12-25): the text arrives in the
+        // stored form — the box's text with the attachments' markers —
+        // from [`ChatView::composer_stored`]; a message with attachments
+        // and no text carries the markers alone and sends.
         let text = text.trim().to_string();
         if text.is_empty() || !self.initialized {
             return;
@@ -15,9 +19,13 @@ impl ChatView {
         // never sent. The local commands (`/new`, `/stop`, `/folder`,
         // `/effort`, `/help`) run here too — before the queue check — so they
         // work while a turn runs and never enter the queue.
-        match classify_send(&text) {
+        // The stored form's text part is what the commands see: a command
+        // with attachments in the box still runs as the command, and the
+        // markers never leak into a command's argument or its notice.
+        let body = attachments::split(&text).0;
+        match classify_send(&body) {
             SendKind::UnknownCommand => {
-                self.reject_unknown_command(&session_id, &text, cx);
+                self.reject_unknown_command(&session_id, &body, cx);
                 return;
             }
             SendKind::Compact(instructions) => {
@@ -112,11 +120,14 @@ impl ChatView {
                     chat.queue.push(text.clone());
                 }
                 // The input cleans with the queue: the text now waits above
-                // the composer, not in it.
+                // the composer, not in it. The attachments go with the text
+                // — the queue holds the stored form — and the view's clear
+                // with the box.
                 self.textarea.update(cx, |s, cx| {
                     s.clean(window, cx);
                     s.focus(window, cx);
                 });
+                self.attachments.clear();
                 if let Some(chat) = self.sessions.get_mut(&session_id) {
                     chat.draft = String::new();
                 }
@@ -173,6 +184,10 @@ impl ChatView {
                 chat.draft = String::new();
             }
             self.dispatch_prompt(&session_id, &text, cx);
+            // Attachments task: the prompt went out with its markers; what
+            // cleaned the text box clears the attachments too.
+            self.attachments.clear();
+            cx.notify();
         }
         cx.notify();
     }
@@ -197,7 +212,10 @@ impl ChatView {
         {
             return;
         }
-        let draft = self.textarea.read(cx).value().to_string();
+        // Attachments task (Juan 2026-12-25): the draft the answer restores
+        // is the box's text with the attachments' markers — the stored form
+        // — so an empty box with attachments still carries them.
+        let draft = self.composer_stored(cx);
         // ASK-resume bug fix: a session that needs a resume carries the
         // answer until the resume answers OK, and the OK branch cleans the
         // text box — so a non-empty draft waits in `ask_draft` and
@@ -212,8 +230,7 @@ impl ChatView {
         }
         self.send(option, window, cx);
         if !draft.is_empty() && !needs_resume {
-            let textarea = self.textarea.clone();
-            textarea.update(cx, |s, cx| s.set_value(&draft, window, cx));
+            self.set_composer_stored(&draft, window, cx);
         }
         cx.notify();
     }
@@ -412,6 +429,9 @@ impl ChatView {
                 s.clean(window, cx);
                 s.focus(window, cx);
             });
+            // Attachments task (Juan 2026-12-25): what cleans the box
+            // clears the attachments.
+            self.attachments.clear();
         }
         if let Some(chat) = self.sessions.get_mut(session_id) {
             if !from_button {
@@ -529,6 +549,9 @@ impl ChatView {
             s.clean(window, cx);
             s.focus(window, cx);
         });
+        // Attachments task (Juan 2026-12-25): what clears the box clears
+        // the attachments.
+        self.attachments.clear();
         if let Some(chat) = self.active_chat_mut() {
             chat.draft = String::new();
         }
@@ -628,7 +651,10 @@ impl ChatView {
         // hidden it lives in the chat.
         let mut parts = queued;
         let draft = if is_active {
-            self.textarea.read(cx).value().to_string()
+            // Attachments task (Juan 2026-12-25): the active draft goes
+            // back in the stored form — text and markers — so the view's
+            // attachments ride with it.
+            self.composer_stored(cx)
         } else {
             self.sessions
                 .get_mut(session_id)
@@ -642,17 +668,21 @@ impl ChatView {
             .collect::<Vec<_>>()
             .join("\n\n");
         if is_active {
+            // Attachments task: the combined text splits — the text goes
+            // to the box, the attachments to the view.
+            let (text, attachments) = attachments::split(&text);
+            self.attachments = attachments;
             let textarea = self.textarea.clone();
             if let Some(window) = window {
                 textarea.update(cx, |s, cx| {
-                    s.set_value(text, window, cx);
+                    s.set_value(&text, window, cx);
                     s.focus(window, cx);
                 });
             } else {
                 let window_handle = self.window_handle;
                 let _ = cx.update_window(window_handle, |_, window, cx| {
                     textarea.update(cx, |s, cx| {
-                        s.set_value(text, window, cx);
+                        s.set_value(&text, window, cx);
                         s.focus(window, cx);
                     });
                 });

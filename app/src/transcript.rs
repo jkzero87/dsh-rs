@@ -129,12 +129,13 @@ impl ChatView {
             // User message: a bubble that fits its text up to 620 px and sits
             // right-aligned (Juan 2026-12-18). The outer row is a flex
             // container so `justify_end` right-aligns the shrink-to-fit
-            // bubble. Images task (Juan 2026-12-23): the valid
-            // `[image: <file>]` markers draw as thumbnails above the
-            // remaining text; the stored item text does not change.
+            // bubble. Attachments task (Juan 2026-12-25): the item's stored
+            // text splits — the attachments draw as cards above the
+            // remaining text (an image a thumbnail, a file a chip); the
+            // markers never show and the stored item text does not change.
             ItemKind::User => {
-                let (text, images) = crate::images::split_images(&item.text);
-                let content: AnyElement = if images.is_empty() {
+                let (text, attachments) = attachments::split(&item.text);
+                let content: AnyElement = if attachments.is_empty() {
                     user_message_text(&item.text)
                 } else {
                     let mut col = div().flex().flex_col().gap(px(8.));
@@ -142,13 +143,20 @@ impl ChatView {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap(px(8.))
-                            .children(images.into_iter().map(|path| {
-                                img(path)
-                                    .max_w(px(360.))
-                                    .max_h(px(240.))
-                                    .object_fit(ObjectFit::Contain)
-                                    .rounded(px(6.))
+                            .children(attachments.into_iter().map(|attachment| {
+                                match attachment {
+                                    attachments::Attachment::Image(path) => img(path)
+                                        .max_w(px(360.))
+                                        .max_h(px(240.))
+                                        .object_fit(ObjectFit::Contain)
+                                        .rounded(px(6.))
+                                        .into_any_element(),
+                                    attachments::Attachment::File(path) => {
+                                        crate::composer::file_chip(&path)
+                                    }
+                                }
                             })),
                     );
                     if !text.is_empty() {

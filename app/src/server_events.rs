@@ -743,6 +743,10 @@ impl ChatView {
                             s.focus(window, cx);
                         });
                     });
+                    // Attachments task (Juan 2026-12-25): what cleans the
+                    // box clears the attachments; an ask_draft restored
+                    // below puts its own back.
+                    self.attachments.clear();
                 }
                 if let Some(chat) = self.sessions.get_mut(session) {
                     chat.draft = String::new();
@@ -754,11 +758,16 @@ impl ChatView {
             if self.ask_draft.as_ref().is_some_and(|(id, _)| id == session) {
                 if let Some((_, draft)) = self.ask_draft.take() {
                     if self.active.as_deref() == Some(session) {
+                        // Attachments task: the stored draft splits — the
+                        // text goes to the box, the attachments to the
+                        // view.
+                        let (text, attachments) = attachments::split(&draft);
+                        self.attachments = attachments;
                         let textarea = self.textarea.clone();
                         let window_handle = self.window_handle;
                         let _ = cx.update_window(window_handle, |_, window, cx| {
                             textarea.update(cx, |s, cx| {
-                                s.set_value(&draft, window, cx);
+                                s.set_value(&text, window, cx);
                             });
                         });
                     } else if let Some(chat) = self.sessions.get_mut(session) {
