@@ -1,6 +1,8 @@
-# dsh-rs
+# Rustia (dsh-rs)
 
-A coding agent for local models, written in Rust: an agent engine, a desktop window called Rustia, and an inference server in progress. It started as a rewrite of [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh), piece by piece, measured against the original.
+Rustia is a local coding agent written in Rust: its own desktop window, its own agent engine and its own model server, running a 35B model on one 16 GB GPU. It began as a rewrite of parts of [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh), piece by piece, measured against the original.
+
+![Rustia working: a session in the Rustia window](docs/img/rustia-working.png)
 
 ## What it does today
 
@@ -10,10 +12,19 @@ A coding agent for local models, written in Rust: an agent engine, a desktop win
 - Task list: the model keeps a `todo_write` list; the window shows progress and steps.
 - Approvals: a safety judge decides every escalation; a covered ask can be granted with "Allow for this task" for the rest of the turn.
 - Permission per session: Ask or Auto.
-- Pasted images the model can see: Ctrl+V a screenshot into the message.
+- Files and images attached: Ctrl+V pastes an image; files drop on the chat area or come from an "Attach files" button; they draw as cards beside the text, and the model sees the images.
+- File panel: a click on a file in the chat opens it, read only, at the right of the chat; it marks the changes and follows the file.
+
+![Rustia file panel: a file open beside the chat](docs/img/rustia-files.png)
+
+- Notebook: after a compaction the model gets a map of the files it has touched, with their line ranges, and its own findings kept word for word.
+- Forget by use: a prune keeps what is in use and lets go of the old long thoughts first, oldest first.
+- Review and Fix: the Review button on the file-changes card opens a new session with the diff ready to send; a Fix button under a review report opens a session with the faults ready.
+- Go back: an earlier message forks a copy of the session that keeps the message's text, folder and effort.
+- Settings: the new-session defaults, the agent and notification choices, the look and the storage, saved the moment a choice is clicked.
 - Session search, rename, archive and export.
 - Sandboxed commands: every bash call runs inside a systemd-run scope under bwrap.
-- Compaction that keeps the user's messages word for word and the workspace rules (AGENTS.md) out of the summary range.
+- Compaction that keeps the user's messages word for word and the workspace rules (AGENTS.md) out of the summary range; `/compact` compacts a session on demand.
 - Session resume: a killed session reopens from its log.
 - The Rustia window: a GPUI window with parallel sessions, a message queue while a turn runs, file changes per turn in colour, desktop notifications, a time-left estimate, and a title bar with steps, time, git state and graphics card.
 
@@ -24,9 +35,9 @@ window (app/) -> dsh-rs serve (JSON-RPC) -> model server -> engine
 ```
 
 - window (app/): the GPUI desktop client; it spawns the engine and speaks JSON-RPC over stdio.
-- dsh-rs serve: the agent engine: session loop, tools, approvals, compaction and session logs.
-- model server: any OpenAI-compatible endpoint, given with `--base-url`; on this machine it is Basalt's server.
-- engine: the inference itself: today Basalt's engine process; `engine-server` (E4) is the Rust server in front of it, and E5 will replace it.
+- dsh-rs serve: the agent engine: session loop, tools, approvals, compaction, notebook, forget by use and session logs.
+- model server: this repo's own Rust server. `engine-server` serves the OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/models`) and drives the engine; `engine-core` and `native/e5` are the Rust side of the engine — Basalt loads the model and calls this Rust code (the E5 bridge). Credit where credit is due: the GPU work itself is Basalt's CUDA code, and this project stands on it; Basalt is the engine the Rust code drives.
+- Any OpenAI-compatible endpoint still works: the agent takes one with `--base-url`.
 
 ## Results
 
@@ -48,6 +59,12 @@ The rule: a Rust piece replaces the TypeScript one only if it makes the same dec
 | E2 | tokenizer | 2,628,560 real-prompt tokens and 1,895,054 fuzz tokens identical | 41.5 ms cold, 25.3 ms warm, 248,876 kB peak | 5.4 ms cold, 2.7 ms warm, 67,188 kB (7.7x / 9.2x) | **Rust** |
 | E3 | reply parser | 223 real replies, 187,550 tokens identical | 3.008 us/token (Python) | 1.381 us/token | **Rust** |
 | E4 | HTTP server over the real engine | prompt and cached tokens equal for all 20 requests, all 7 passes; PROMPT/BGEN bytes identical 20/20 | first token 3.52 s, decode 148.5 tok/s (median) | 3.53 s, 147.2 tok/s | tie: no measurable difference (Basalt is not identical to itself) |
+| E5b | the bridge: Rust drives Basalt's loaded model (`engine-core`, `native/e5`) | 128/128 tokens equal, no first difference, at 500, 4k and 32k prompt tokens — one run per length, 3 runs | Basalt's own run | this Rust side | equal at all three lengths (BRIDGE OK) |
+| E5h | daily speed: the window's daily workload on the Rust server | 7 steps, every step ends `stop`, every step's calls equal — one run each side | Basalt: 2949 tokens in 16.0 s | Rust server: 2929 tokens in 15.5 s | the Rust server is faster in this run (the token counts differ) |
+| forget by use | the compaction keeps what is in use; the old long thoughts go first | replay over the last 150 session logs, no model; verdict over 10 real sessions: 1.7% read again after it was forgotten (baseline: 21.2% over 70 sessions) | default compaction | forget by use | **stays** (the rule, fixed before: 10.6% or less) |
+| review in a fresh session | the Review button: the same model reviews a commit in a new session | 2 trials with known faults: found 1 of 3 and 2 of 3, no false fault; 5 real uses: 5 real faults, no false one, 1 doubtful | - | - | the button is built (the rule, fixed before: 2 or 3 found) |
+| draft model v3 | A/B of two draft packs on the same picked requests | median ratio v3/v1 1.039; v3 faster in 7 of 10 — 10 requests | v1 pack | v3 pack | **ADOPT V3** (the rule, fixed before: 1.03 or more and 7 of 10) |
+| own draft model | the own-trained draft model against v3 | median ratio own/v3 1.020 over the first 10 requests; own faster in 7 of 10; the other 3 at 0.996 — 13 requests | v3 | own model | **KEEP V3**: a tie in practice; v3 stays |
 
 4b in the installed desktop app, same session type, only the runner changed: **bash p50 251 -> 77 ms, grep p50 243 -> 52 ms.** It ships by default in the Linux port: [dsh-desktop-linux v0.3.0-rc.3-linux-port.2](https://github.com/jkzero87/dsh-desktop-linux/releases/tag/v0.3.0-rc.3-linux-port.2). Upstream report: [deepseek-harness discussion #15978](https://github.com/deepseek-ai/deepseek-harness/discussions/15978).
 
@@ -62,41 +79,47 @@ Full method, raw numbers and caveats: [RESULTS.md](RESULTS.md). Plan and piece s
 
 ## The engine
 
-Done E1 to E4, next E5:
+The model server is this repo's Rust code on top of Basalt's CUDA code — the GPU work stays in Basalt, and credit goes to it; the Rust side grows around it:
 
 - E1 done - `engine-prompt`: chat request to Qwen4 prompt segments; 131/131 oracle cases identical.
 - E2 done - `engine-tokenizer`: the Qwen4 tokenizer; ids identical to Basalt's on 2,628,560 real-prompt tokens.
 - E3 done - `engine-reply`: the reply parser with streaming tool arguments; 223 real replies identical.
-- E4 done - `engine-server`: an OpenAI-compatible HTTP server in front of Basalt's engine process, with cancel; as fast as Basalt's own server.
-- E5 next - the engine core: GPU recordings and CPU checks ready, see [docs/e5-recordings.md](docs/e5-recordings.md).
+- E4 done - `engine-server`: the OpenAI-compatible HTTP server (`/v1/chat/completions`, `/v1/models`) in front of Basalt's engine process, with cancel; think-stop closes a thought that only repeats itself, on by default.
+- E5 done as far as it goes - `engine-core` + `native/e5`: the Rust side of the engine. Basalt loads the model and calls this Rust code (the bridge): 128/128 tokens equal at 500, 4k and 32k prompt tokens. In Rust: conversation memory (state snapshots), cancel, sampling, tool grammar, draft windows, images (E6) and the daily speed check (E5h). See [docs/e5-recordings.md](docs/e5-recordings.md).
 
 ## Crates
 
-- [dsh-agent](crates/dsh-agent): the agent: loop, tools, approvals, compaction, session logs, and the `dsh-rs exec` / `dsh-rs serve` binary.
+- [dsh-agent](crates/dsh-agent): the agent: loop, tools, approvals, compaction, notebook, forget by use, session logs, and the `dsh-rs exec` / `dsh-rs serve` binary.
 - [dsh-driver](crates/dsh-driver): the A/B driver (`dsh-drive`): runs the same task through dsh's SDK protocol.
 - [dsh-exec](crates/dsh-exec): sandboxed command execution: systemd-run scope + bwrap, no runner process.
 - [dsh-guard](crates/dsh-guard): the auto-approve judge: literal port and `judge_fast`, diffed against the JS plugin.
 - [dsh-llm](crates/dsh-llm): the model client: Basalt stream parser and live client, with retries.
 - [dsh-logs](crates/dsh-logs): fast reader and token-usage reports over dsh session logs.
+- [dsh-pair](crates/dsh-pair): two agents working at the same time, each in its own copy of the repo: the rules they share, the hands, and the loop.
 - [dsh-protocol](crates/dsh-protocol): typed session events, lossless and borrowed fast paths.
 - [dsh-runner](crates/dsh-runner): the Linux subprocess runner; contract in [docs/runner-contract.md](docs/runner-contract.md).
 - [dsh-web](crates/dsh-web): `dsh-web fetch` and `dsh-web search`, the web commands the agent uses.
+- [engine-core](crates/engine-core): E5, the Rust side of the engine: the bridge to Basalt's loaded model, conversation memory, sampling and the tool grammar.
 - [engine-prompt](crates/engine-prompt): E1, chat request to Qwen4 prompt segments.
 - [engine-tokenizer](crates/engine-tokenizer): E2, the Qwen4 tokenizer.
 - [engine-reply](crates/engine-reply): E3, Qwen4 reply events: thinking, text and tool calls.
 - [engine-wire](crates/engine-wire): E4a, the Basalt engine request bytes (GENT line + body).
-- [engine-server](crates/engine-server): E4, the HTTP server in front of Basalt's engine process.
+- [engine-server](crates/engine-server): E4, the OpenAI-compatible HTTP server in front of the engine.
 - [app](app): dsh-app, the GPUI desktop window; its own workspace, pins Rust 1.100.0.
 
 ## Build and run
 
-It needs Linux (the sandbox uses systemd-run and bwrap) and an OpenAI-compatible server for the model.
+It needs Linux (the sandbox uses systemd-run and bwrap) and a model server: this repo's `engine-server`, or any OpenAI-compatible endpoint.
 
 ```sh
 # Engine: build, then run against your server
 cargo build --release                          # target/release/dsh-rs
 target/release/dsh-rs exec --base-url http://127.0.0.1:8094/v1 "TASK"
 target/release/dsh-rs serve --base-url http://127.0.0.1:8094/v1
+
+# Model server: this repo's own (needs an engine command to drive)
+cargo build --release -p engine-server         # target/release/engine-server
+target/release/engine-server --listen HOST:PORT --api-key-file PATH --model-name NAME -- ENGINE_CMD [ARGS...]
 
 # Window: its own workspace (pins Rust 1.100.0)
 ( cd app && cargo build --release )      # app/target/release/dsh-app
@@ -113,7 +136,12 @@ Desktop icon: `tools/install_desktop.sh` installs the `dsh-rs` desktop entry and
 
 - The turn-grant scan reads the command text, not what a script it runs does: a covered call is covered only for what its text shows.
 - One machine and one model tested: the A/B and the live runs above are this machine, model qwen4-35b-a3b-nvfp4.
-- The engine still uses Basalt's CUDA process: `engine-server` drives it today; E5 will replace it.
+- The GPU work is Basalt's CUDA code: `engine-core` drives the loaded model through the bridge, and `engine-server` can still drive Basalt's engine process.
+- Two agents (`dsh-pair`): the rules, the hands and the loop are done and the loop was tested on the repo's real history (three replay runs, the final code identical every time), but it has never run with a real model and it is paused.
+
+## How it is made
+
+Juan sets the goals and tests the app daily; he accepts or rejects changes based on measurements — the tables above are that record. AI tools help with the design and write most of the code. Juan is learning Rust through it.
 
 ## License
 
