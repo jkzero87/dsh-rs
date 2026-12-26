@@ -360,6 +360,15 @@ pub trait SessionLog {
         _lines: &[(usize, usize)],
     ) {
     }
+    /// The fold of applied edits (2026-12-26): a `compaction/prune` that
+    /// carries the whole folded range — `first` and `last` in the
+    /// `shadowedRange`, and the note's text in `note` — because one user note
+    /// replaces the range and no budget rebuilds it. `mode` is `applied`. The
+    /// log keeps the full original assistant messages and tool results, so a
+    /// resumed session rebuilds the fold from the range and the note. Default:
+    /// records nothing.
+    fn compaction_fold(&mut self, _first: u64, _last: u64, _shadowed_token_count: u64, _note: &str) {
+    }
     /// Forget by use: what one prune batch did, after its events. Default:
     /// records nothing.
     fn compaction_batch(&mut self, _batch: &compaction::Batch) {}

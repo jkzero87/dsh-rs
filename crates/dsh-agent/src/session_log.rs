@@ -65,6 +65,7 @@ use crate::agent_loop::{ApprovalRecord, DecidedBy, RetryRecord, SessionLog, Turn
 use crate::conversation::{split_tokens, ContextParts};
 use crate::ToolCall;
 use crate::compaction::Batch;
+use crate::forget::APPLIED_MODE;
 use crate::notebook::{FINDINGS_EVENT, Notebook};
 use dsh_llm::{Block, Turn};
 
@@ -984,11 +985,36 @@ impl SessionLog for SessionWriter {
         self.event("compaction/prune", EventData::CompactionPrune(data), keys);
     }
 
+    fn compaction_fold(&mut self, first: u64, last: u64, shadowed_token_count: u64, note: &str) {
+        // The fold of applied edits (2026-12-26): a `compaction/prune` that
+        // carries the whole folded range — `first` and `last` in the
+        // `shadowedRange` — and the note's text, because one user note
+        // replaces the range and no budget rebuilds it. The log keeps the full
+        // original assistant messages and tool results, so a resumed session
+        // rebuilds the fold from the range and the note.
+        let mut extra = Extra::new();
+        extra.insert("mode".to_string(), json!(APPLIED_MODE));
+        extra.insert("note".to_string(), json!(note));
+        let keys: Vec<String> =
+            ["shadowedRange", "shadowedSeqs", "shadowedTokenCount", "mode", "note"]
+                .map(String::from)
+                .to_vec();
+        let data = CompactionPruneData {
+            shadowed_range: json!({"start": first, "end": last}),
+            shadowed_seqs: json!((first..=last).collect::<Vec<u64>>()),
+            shadowed_token_count,
+            extra,
+            keys: keys.clone(),
+        };
+        self.event("compaction/prune", EventData::CompactionPrune(data), keys);
+    }
+
     fn compaction_batch(&mut self, batch: &Batch) {
         let fields = [
             ("targetShare", json!(batch.target_share)),
             ("thoughts", json!(batch.thoughts)),
             ("results", json!(batch.results)),
+            ("folded", json!(batch.folded)),
             ("usedLetGo", json!(batch.used_let_go)),
             ("pinnedLetGo", json!(batch.pinned_let_go)),
             ("stepsSinceLast", json!(batch.steps_since_last)),

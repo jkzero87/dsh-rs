@@ -88,6 +88,7 @@
 //! failure path are the same.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use dsh_llm::{Block, Turn};
@@ -95,7 +96,10 @@ use serde_json::Value;
 
 use crate::agent_loop::SessionLog;
 use crate::conversation::{Conversation, MessageKind, MessageSpan};
-use crate::forget::{CARD_MODE, Candidate, HARNESS_NOTE_LINE, Lines, NOTES_MODE, Rewrite, THINKING_MODE};
+use crate::forget::{
+    APPLIED_MODE, CARD_MODE, Candidate, HARNESS_NOTE_LINE, Ledger, Lines, NOTES_MODE, Rewrite,
+    THINKING_MODE,
+};
 use crate::notebook::{FINDINGS_INSTRUCTION, NOTEBOOK_HEAD, Notebook, split_findings};
 use crate::session_log::uuid_v4;
 use crate::{Message, ToolCall, json_string};
@@ -431,6 +435,10 @@ enum PruneMode {
     /// Forget by use (the 2026-12-25 audit): an engine message a newer one
     /// replaces, kept as one short line.
     Notes,
+    /// The fold of applied edits (2026-12-26): a whole range of old edit and
+    /// write calls — their assistant messages and tool results — replaced by
+    /// one short user note. The range is the item's `index..=end_index`.
+    Applied,
 }
 
 impl PruneMode {
@@ -442,6 +450,7 @@ impl PruneMode {
             PruneMode::Card(_) => CARD_MODE,
             PruneMode::Thinking => THINKING_MODE,
             PruneMode::Notes => NOTES_MODE,
+            PruneMode::Applied => APPLIED_MODE,
         }
     }
 }
@@ -452,6 +461,9 @@ impl PruneMode {
 /// the replacement content with the call id it keeps.
 struct PruneItem {
     index: usize,
+    /// The last message index of the item: `index` for a single message, the
+    /// range's last for the fold of applied edits (2026-12-26).
+    end_index: usize,
     start: usize,
     end: usize,
     mode: PruneMode,
@@ -473,6 +485,7 @@ impl PruneItem {
     ) -> Self {
         PruneItem {
             index,
+            end_index: index,
             start: span.start,
             end: span.end,
             mode,
@@ -487,6 +500,7 @@ impl PruneItem {
     fn user(index: usize, span: &MessageSpan, line: String) -> Self {
         PruneItem {
             index,
+            end_index: index,
             start: span.start,
             end: span.end,
             mode: PruneMode::Notes,
@@ -495,6 +509,18 @@ impl PruneItem {
             message: Message::User(line),
         }
     }
+}
+
+/// A range of the fold of applied edits (2026-12-26): one or more neighbouring
+/// steps whose edit and write calls all applied. `first` is the step's
+/// assistant message, `last` its last tool result, `steps` how many steps the
+/// range holds, and `files` one entry per call — the file it changed and the
+/// tool's name.
+struct FoldRange {
+    first: usize,
+    last: usize,
+    steps: usize,
+    files: Vec<(String, &'static str)>,
 }
 
 /// What one pass would rewrite, and what a `compaction/batch` says of it.
@@ -514,6 +540,9 @@ pub struct Batch {
     pub results: usize,
     /// Engine messages a newer one replaced (the 2026-12-25 audit).
     pub notes: usize,
+    /// Steps whose applied edit and write calls the fold took away
+    /// (2026-12-26): the assistant messages behind the folded ranges.
+    pub folded: usize,
     pub used_let_go: usize,
     pub pinned_let_go: usize,
     /// The steps since the batch before, when there was one.
@@ -576,6 +605,10 @@ pub struct Compactor {
     notebook: Option<Rc<RefCell<Notebook>>>,
     /// `--keep-thinking`: no old thought is shortened.
     keep_thinking: bool,
+    /// `--fold-edits`: old edit and write calls that already applied leave the
+    /// context, call and result together, and one short note takes their
+    /// place. Off by default.
+    fold_edits: bool,
 }
 
 impl Compactor {
@@ -588,12 +621,19 @@ impl Compactor {
             changed: false,
             notebook: None,
             keep_thinking: false,
+            fold_edits: false,
         }
     }
 
     /// Turns the thinking rule of the prune off.
     pub fn with_keep_thinking(mut self, keep_thinking: bool) -> Self {
         self.keep_thinking = keep_thinking;
+        self
+    }
+
+    /// Turns the fold of applied edits on for this compactor (`--fold-edits`).
+    pub fn with_fold_edits(mut self, fold_edits: bool) -> Self {
+        self.fold_edits = fold_edits;
         self
     }
 
@@ -1068,12 +1108,66 @@ impl Compactor {
             items.push(PruneItem::user(index, span, HARNESS_NOTE_LINE.to_string()));
             notes += 1;
         }
+        // The fold of applied edits (2026-12-26): old edit and write calls
+        // that already applied leave the context, call and result together,
+        // and one short note takes their place. Only with `--fold-edits`. A
+        // step goes when it sits between the opening and the tail, is older
+        // than the last [`THINKING_STEPS`] steps, all its calls are `edit` or
+        // `write` that applied, and their results follow it at once.
+        // Neighbouring steps that go become one range, and the whole range —
+        // assistant messages and results — is replaced by one user note. A
+        // failed edit is never touched. The ranges are identified first so
+        // the thinking and tool-result rules never rewrite one of them.
+        let mut fold_skip: HashSet<usize> = HashSet::new();
+        let mut fold_ranges: Vec<FoldRange> = Vec::new();
+        if self.fold_edits {
+            let boundary = last_steps(THINKING_STEPS);
+            let ledger = notebook.ledger();
+            let mut index = opening;
+            while index < tail_start {
+                let calls = match spans[index].kind {
+                    MessageKind::Assistant { tool_calls } => tool_calls,
+                    _ => {
+                        index += 1;
+                        continue;
+                    }
+                };
+                let files = if calls == 0 || index >= boundary || index + calls >= tail_start {
+                    None
+                } else {
+                    foldable_step(ledger, index, calls)
+                };
+                match files {
+                    Some(files) => {
+                        let last = index + calls;
+                        match fold_ranges.last_mut() {
+                            Some(prev) if prev.last + 1 == index => {
+                                prev.last = last;
+                                prev.steps += 1;
+                                prev.files.extend(files);
+                            }
+                            _ => {
+                                fold_ranges.push(FoldRange { first: index, last, steps: 1, files })
+                            }
+                        }
+                        index = last + 1;
+                    }
+                    None => index += 1,
+                }
+            }
+            for range in &fold_ranges {
+                fold_skip.extend(range.first..=range.last);
+            }
+        }
         let mut thoughts = 0;
         if !self.keep_thinking {
             let end = tail_start.min(last_steps(THINKING_STEPS));
             for (index, span) in spans.iter().enumerate().take(end).skip(opening) {
                 if need <= 0.0 {
                     break;
+                }
+                if fold_skip.contains(&index) {
+                    continue;
                 }
                 // Fewer bytes than the limit has characters: a short one.
                 if span.thinking <= SHORT_THOUGHT_CHARS {
@@ -1087,9 +1181,41 @@ impl Compactor {
                 thoughts += 1;
             }
         }
+        // After the old thoughts and before the tool results, oldest first,
+        // only while the need stands: each range that can go becomes one
+        // note, and the note must be smaller than what it replaces.
+        let mut folded = 0;
+        if self.fold_edits {
+            for range in &fold_ranges {
+                if need <= 0.0 {
+                    break;
+                }
+                let note = fold_note(&range.files);
+                let new_bytes = user_message(&note).len();
+                let old_bytes = spans[range.last].end - spans[range.first].start;
+                if new_bytes >= old_bytes {
+                    continue;
+                }
+                need -= (old_bytes - new_bytes) as f64;
+                items.push(PruneItem {
+                    index: range.first,
+                    end_index: range.last,
+                    start: spans[range.first].start,
+                    end: spans[range.last].end,
+                    mode: PruneMode::Applied,
+                    new_content: note.clone(),
+                    message: Message::User(note),
+                    new_bytes,
+                });
+                folded += range.steps;
+            }
+        }
         let mut old = Vec::new();
         if need > 0.0 {
             for (index, span) in spans.iter().enumerate().take(tail_start).skip(opening) {
+                if fold_skip.contains(&index) {
+                    continue;
+                }
                 if span.kind == MessageKind::ToolResult
                     && let Some((content, call_id)) = result_parts(&text[span.start..span.end])
                 {
@@ -1118,6 +1244,7 @@ impl Compactor {
             thoughts,
             results,
             notes,
+            folded,
             used_let_go: choice.used_let_go,
             pinned_let_go: choice.pinned_let_go,
             steps_since_last: notebook.steps_since_prune(),
@@ -1204,10 +1331,22 @@ impl Compactor {
         for item in plan.items.iter().rev() {
             conversation.splice(item.start, item.end, &item.message);
             let tokens = ((item.end - item.start) as f64 * ratio).round().max(0.0) as u64;
+            // The fold of applied edits (2026-12-26): the whole range leaves
+            // and one user note takes its place. It is logged as a
+            // `compaction/prune` with the real range and the note's text.
+            if let PruneMode::Applied = item.mode {
+                log.compaction_fold(
+                    item.index as u64,
+                    item.end_index as u64,
+                    tokens,
+                    &item.new_content,
+                );
+                continue;
+            }
             let kept = match &item.mode {
                 PruneMode::Card(kept) => Some(kept.as_slice()),
                 PruneMode::Thinking | PruneMode::Notes => Some(&[][..]),
-                PruneMode::Trim | PruneMode::Mask => None,
+                PruneMode::Trim | PruneMode::Mask | PruneMode::Applied => None,
             };
             if let Some(kept) = kept {
                 let mode = item.mode.as_str();
@@ -1672,6 +1811,58 @@ fn result_parts(message: &str) -> Option<(String, String)> {
     Some((text("content")?, text("tool_call_id")?))
 }
 
+/// The file each call of the step at `index` changed, when every call is an
+/// `edit` or `write` that applied (the fold of applied edits, 2026-12-26). The
+/// step's `calls` results follow the assistant message at once, at `index + 1`
+/// through `index + calls`; the ledger learned each applied call by its id.
+/// `None` when any call is something else or did not apply.
+fn foldable_step(ledger: &Ledger, index: usize, calls: usize) -> Option<Vec<(String, &'static str)>> {
+    let mut files = Vec::with_capacity(calls);
+    for offset in 1..=calls {
+        let (path, tool) = ledger.applied(index + offset)?;
+        let tool: &'static str = if tool == "write" { "write" } else { "edit" };
+        files.push((path.to_string(), tool));
+    }
+    Some(files)
+}
+
+/// The one short note that takes the place of a folded range (2026-12-26):
+/// one entry per file, in the order the calls first changed it, each counted
+/// with the tool's name.
+fn fold_note(files: &[(String, &'static str)]) -> String {
+    // One entry per file, kept in the order the calls first changed it.
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, (usize, bool)> = HashMap::new();
+    for (path, tool) in files {
+        if !counts.contains_key(path) {
+            order.push(path.clone());
+            counts.insert(path.clone(), (0, true));
+        }
+        let entry = counts.get_mut(path).expect("the file was just counted");
+        entry.0 += 1;
+        if *tool != "write" {
+            entry.1 = false;
+        }
+    }
+    let parts = order
+        .iter()
+        .map(|path| {
+            let (count, all_write) = counts.get(path).expect("the file was just counted");
+            let name = match (*count, *all_write) {
+                (1, true) => "write",
+                (1, false) => "edit",
+                (_, true) => "writes",
+                (_, false) => "edits",
+            };
+            format!("{path} ({count} {name})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "<system-reminder>\nAlready applied, removed to save context: {parts}. The files on disk have these changes; read a file if you need its text.\n</system-reminder>"
+    )
+}
+
 /// A result cut by its size: trimmed or masked.
 fn cut_result(content: &str) -> (PruneMode, String) {
     let trim = char_count(content) > PRUNE_THRESHOLD_CHARS;
@@ -1703,6 +1894,7 @@ fn shortened(index: usize, span: &MessageSpan, message: &str) -> Option<PruneIte
     let old_bytes = json_string(&thought).len();
     Some(PruneItem {
         index,
+        end_index: index,
         start: span.start,
         end: span.end,
         mode: PruneMode::Thinking,

@@ -4612,3 +4612,29 @@ Known limit: the board serialises only the files a task declares. Two tasks that
 ## The attachment marker no longer shows in the box (2026-12-25)
 
 Pasting an image wrote `[image: <file>]` into the text box, so the user saw the marker text; the engine finds images by that marker, so it could not just be hidden. Now attachments live beside the text: the box holds the text only, images and dropped or picked files draw as cards above it, and the stored form stays one string — the text, a blank line, then one marker per attachment — which the app joins and splits wherever it sends, queues, keeps a draft or puts stored text back.
+
+## Fold applied edits (2026-12-26)
+
+`--fold-edits` (off by default) lets old `edit` and `write` calls that already applied leave the context, call and result together, and one short user note takes their place. Measured with `examples/forget_replay.rs` on the 150 newest session logs, no model, both runs on the same `scratch/replay-sessions` copy; each run keeps the check that a resumed session rebuilds the same bytes.
+
+Rule, fixed before the run: `--fold-edits` ships only if it has at least 25% fewer summaries.
+
+Without `--fold-edits`:
+
+```
+58 sessions that pass the trigger; every resume rebuilt the same bytes
+batches 340 (5.9 per session), within 10 steps of the last 32, to 65% 106, median freed 31149 tokens
+summaries 70, cards 2457, cut results 3388, shortened thoughts 3237, replaced notes 169, folded edit steps 0
+functions in use let go 7178 (in 194 batches), pinned ones 4349 (in 122); largest message after a prune 1961 characters; slowest prune 4 ms
+```
+
+With `--fold-edits`:
+
+```
+58 sessions that pass the trigger; every resume rebuilt the same bytes
+batches 379 (6.5 per session), within 10 steps of the last 32, to 65% 111, median freed 30999 tokens
+summaries 52, cards 2661, cut results 3483, shortened thoughts 2961, replaced notes 184, folded edit steps 1406
+functions in use let go 7370 (in 210 batches), pinned ones 4474 (in 125); largest message after a prune 1975 characters; slowest prune 4 ms
+```
+
+18 of 70 summaries avoided = 25.71%, at or above the 25% rule, so the flag ships. What a replay cannot show: whether the model, seeing the note instead of the old calls, reads the file more often or makes more failed edits — that needs a live model, not a log.

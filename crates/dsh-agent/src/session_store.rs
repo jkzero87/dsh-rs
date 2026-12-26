@@ -79,7 +79,7 @@ use serde_json::Value;
 
 use crate::agent_loop::{INTERRUPTED_NOT_STARTED, INTERRUPTED_STARTED};
 use crate::compaction::{CHECKPOINT_PREAMBLE, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG, UserLedger};
-use crate::forget::{CARD_MODE, NOTES_MODE, THINKING_MODE};
+use crate::forget::{APPLIED_MODE, CARD_MODE, NOTES_MODE, THINKING_MODE};
 use crate::notebook::Notebook;
 use crate::session_log::{FILE_NAME, encode_segment, ensure_dir_0700, now_ms, uuid_v4};
 use crate::{Message, ToolCall};
@@ -1241,7 +1241,7 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
                         )?;
                     }
                     EventData::CompactionPrune(data) => {
-                        apply_prune(&mut messages, data, event.seq, path)?;
+                        apply_prune(&mut messages, &mut kinds, data, event.seq, path)?;
                     }
                     _ => {}
                 }
@@ -1380,7 +1380,8 @@ fn apply_checkpoint(
 /// [`apply_checkpoint`] does. The `tool_call_id` stays as logged: the
 /// rewritten message keeps the call id.
 fn apply_prune(
-    messages: &mut [Message],
+    messages: &mut Vec<Message>,
+    kinds: &mut Vec<String>,
     data: &dsh_protocol::CompactionPruneData,
     seq: u64,
     path: &Path,
@@ -1398,6 +1399,40 @@ fn apply_prune(
             ));
         }
     };
+    // The mode: "trim" prunes, "mask" masks. A log written before masking
+    // existed carries no mode and rebuilds as a trim. Forget by use has three
+    // more, and their events carry the text itself. The fold of applied edits
+    // (2026-12-26) is a fourth: the only prune that shadows more than one
+    // message, because one user note replaces a whole range.
+    let mode = data.extra.get("mode").and_then(Value::as_str).unwrap_or("trim");
+    if mode == APPLIED_MODE {
+        // The fold of applied edits: the whole range leaves and one user note
+        // takes its place. The note is not a message the user typed, so it
+        // carries its own kind and never reaches the user ledger.
+        let note = data
+            .extra
+            .get("note")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!(
+                    "{}: compaction/prune at seq {seq} carries no note — the log does not \
+                     say what the range became",
+                    path.display()
+                )
+            })?;
+        if end >= messages.len() {
+            return Err(format!(
+                "{}: compaction/prune at seq {seq}: message {end} is past the log's {} \
+                 messages — the log does not carry the folded range",
+                path.display(),
+                messages.len()
+            ));
+        }
+        messages.splice(start..=end, [Message::User(note.to_string())]);
+        kinds.drain(start..=end);
+        kinds.insert(start, APPLIED_MODE.to_string());
+        return Ok(());
+    }
     if start != end {
         return Err(format!(
             "{}: compaction/prune at seq {seq}: shadowedRange {start}..={end} shadows \
@@ -1413,10 +1448,6 @@ fn apply_prune(
             messages.len()
         ));
     }
-    // The mode: "trim" prunes, "mask" masks. A log written before masking
-    // existed carries no mode and rebuilds as a trim. Forget by use has three
-    // more, and their events carry the text itself.
-    let mode = data.extra.get("mode").and_then(Value::as_str).unwrap_or("trim");
     if matches!(mode, CARD_MODE | THINKING_MODE | NOTES_MODE) {
         let text = data.extra.get("content").and_then(Value::as_str);
         let old = match &mut messages[start] {

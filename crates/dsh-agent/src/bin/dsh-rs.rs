@@ -73,6 +73,10 @@ struct Args {
     notebook: bool,
     /// `--keep-thinking`: a prune never shortens an old thought.
     keep_thinking: bool,
+    /// `--fold-edits`: old edit and write calls that already applied leave the
+    /// context, call and result together, and one short note takes their
+    /// place. Off by default.
+    fold_edits: bool,
     task: String,
 }
 
@@ -135,6 +139,7 @@ fn run_serve(args: &Args) -> Result<(), String> {
         keep_user_messages: args.keep_user_messages,
         notebook: args.notebook,
         keep_thinking: args.keep_thinking,
+        fold_edits: args.fold_edits,
         // Piece 9d: the default retry waits (0.5, 1, 2, 4 and 8 seconds).
         retry_delays: live::default_retry_delays(),
         // Piece B3: the binary decides where the library is and passes it
@@ -225,7 +230,8 @@ fn run_exec(args: &Args) -> Result<(), String> {
     log.set_notebook(notebook.clone());
     let mut compactor = Compactor::new(opening_user_messages.len(), args.compact_at)
         .with_notebook(notebook)
-        .with_keep_thinking(args.keep_thinking);
+        .with_keep_thinking(args.keep_thinking)
+        .with_fold_edits(args.fold_edits);
     let mut summarizer = LiveSummarizer::new(args.base_url.clone(), Arc::clone(&interrupted));
     // Piece 9b: the run's ledger of user-typed messages. A single-message
     // exec run keeps one entry — the task — which the block skips as the
@@ -333,6 +339,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
         keep_user_messages: true,
         notebook: true,
         keep_thinking: false,
+        fold_edits: false,
         task: String::new(),
     };
     let mut task_given = false;
@@ -344,6 +351,9 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
             }
             "--keep-thinking" => {
                 parsed.keep_thinking = true;
+            }
+            "--fold-edits" => {
+                parsed.fold_edits = true;
             }
             "--no-notebook" => {
                 parsed.notebook = false;
@@ -396,10 +406,11 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
 fn usage() -> String {
     "usage: dsh-rs exec [--cwd DIR] [--effort low] [--max-steps 50] \
      [--base-url http://127.0.0.1:8094/v1] [--sessions-dir DIR] \
-     [--compact-at 107520] [--no-keep-user-messages] [--no-notebook] [--keep-thinking] \"TASK\"\n\
+     [--compact-at 107520] [--no-keep-user-messages] [--no-notebook] [--keep-thinking] \
+     [--fold-edits] \"TASK\"\n\
      \x20      dsh-rs serve [--base-url http://127.0.0.1:8094/v1] \
      [--max-steps 1000] [--sessions-dir DIR] [--compact-at 107520] \
-     [--no-keep-user-messages] [--no-notebook] [--keep-thinking]"
+     [--no-keep-user-messages] [--no-notebook] [--keep-thinking] [--fold-edits]"
         .to_string()
 }
 

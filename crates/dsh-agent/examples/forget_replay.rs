@@ -3,7 +3,7 @@
 //! it logs rebuilds the same bytes. The logs are only read.
 //!
 //! Usage: cargo run --release -p dsh-agent --example forget_replay -- \
-//!     [--root DIR] [-n 150] [--keep-thinking] [--no-notebook]
+//!     [--root DIR] [-n 150] [--keep-thinking] [--no-notebook] [--fold-edits]
 //!
 //! The logged messages are appended in order. A request is priced at the
 //! tokens per byte the session's own last usage gives, and a summary is a text
@@ -46,6 +46,8 @@ struct Totals {
     thoughts: usize,
     /// Engine notes a newer one replaced.
     notes: usize,
+    /// Edit and write calls the fold of applied edits took away.
+    folded: usize,
     /// Largest prune message, in characters.
     message: usize,
     freed: Vec<f64>,
@@ -130,7 +132,14 @@ impl SessionLog for Fold {
         self.prune(index, json!({"mode": mode, "kept": kept}));
         match &mut self.mirror[index as usize] {
             Message::ToolResult { content, .. } => {
-                assert!(text.len() < content.len(), "a card is never larger");
+                // The card decision weighs the request, and the request JSON-
+                // encodes each content, so the replay compares the encoded
+                // sizes the decision itself used.
+                assert!(
+                    serde_json::to_string(text).unwrap().len()
+                        < serde_json::to_string(&*content).unwrap().len(),
+                    "a card is never larger"
+                );
                 self.totals.cards += 1;
                 *content = text.to_string();
             }
@@ -147,10 +156,23 @@ impl SessionLog for Fold {
             Message::User(_) => panic!("a user message is never rewritten"),
         }
     }
+    fn compaction_fold(&mut self, first: u64, last: u64, shadowed_token_count: u64, note: &str) {
+        // The fold of applied edits: one user note replaces the whole range, so
+        // the mirror splices the range and the notebook folds the event, as a
+        // resume does. The note is not a message the user typed.
+        let data: CompactionPruneData = serde_json::from_value(json!({
+            "shadowedRange": {"start": first, "end": last}, "shadowedSeqs": [],
+            "shadowedTokenCount": shadowed_token_count, "mode": "applied", "note": note,
+        }))
+        .expect("a fold event");
+        self.notebook.borrow_mut().fold("compaction/prune", &EventData::CompactionPrune(data));
+        self.mirror.splice(first as usize..=last as usize, [Message::User(note.to_string())]);
+    }
     fn compaction_batch(&mut self, batch: &Batch) {
         self.batches += 1;
         let totals = &mut self.totals;
         totals.batches += 1;
+        totals.folded += batch.folded;
         totals.close += usize::from(batch.steps_since_last.is_some_and(|steps| steps <= 10));
         totals.deep += usize::from(batch.target_share < 0.7);
         totals.used_let_go += batch.used_let_go;
@@ -174,7 +196,8 @@ impl Summarizer for FixedSummary {
 }
 
 fn main() {
-    let (mut root, mut count, mut keep_thinking, mut notebook) = (None, 150, false, true);
+    let (mut root, mut count, mut keep_thinking, mut notebook, mut fold_edits) =
+        (None, 150, false, true, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -182,6 +205,7 @@ fn main() {
             "-n" => count = args.next().and_then(|n| n.parse().ok()).expect("-n takes a number"),
             "--keep-thinking" => keep_thinking = true,
             "--no-notebook" => notebook = false,
+            "--fold-edits" => fold_edits = true,
             other => panic!("unknown argument: {other}"),
         }
     }
@@ -206,7 +230,8 @@ fn main() {
                 let logs = &logs;
                 scope.spawn(move || {
                     let part = logs.iter().skip(index).step_by(THREADS);
-                    part.filter_map(|(_, log)| replay(log, keep_thinking, notebook)).collect::<Vec<_>>()
+                    part.filter_map(|(_, log)| replay(log, keep_thinking, notebook, fold_edits))
+                        .collect::<Vec<_>>()
                 })
             })
             .collect();
@@ -226,12 +251,13 @@ fn main() {
         freed.get(freed.len() / 2).copied().unwrap_or(0.0)
     );
     println!(
-        "summaries {}, cards {}, cut results {}, shortened thoughts {}, replaced notes {}",
+        "summaries {}, cards {}, cut results {}, shortened thoughts {}, replaced notes {}, folded edit steps {}",
         sum(|part| part.summaries),
         sum(|part| part.cards),
         sum(|part| part.cuts),
         sum(|part| part.thoughts),
-        sum(|part| part.notes)
+        sum(|part| part.notes),
+        sum(|part| part.folded)
     );
     println!(
         "functions in use let go {} (in {} batches), pinned ones {} (in {}); largest message after a prune {} characters; slowest prune {} ms",
@@ -244,7 +270,7 @@ fn main() {
     );
 }
 
-fn replay(log: &Path, keep_thinking: bool, with_notebook: bool) -> Option<Totals> {
+fn replay(log: &Path, keep_thinking: bool, with_notebook: bool, fold_edits: bool) -> Option<Totals> {
     let content = std::fs::read_to_string(log).ok()?;
     if !content.contains("\"type\":\"compaction/") {
         return None;
@@ -319,6 +345,7 @@ fn replay(log: &Path, keep_thinking: bool, with_notebook: bool) -> Option<Totals
                     Compactor::new(opening, DEFAULT_COMPACT_AT)
                         .with_notebook(with_notebook.then(|| Rc::clone(&fold.notebook)))
                         .with_keep_thinking(keep_thinking)
+                        .with_fold_edits(fold_edits)
                 });
                 // The request goes out now: first the check the loop makes.
                 let batches = fold.batches;

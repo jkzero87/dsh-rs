@@ -163,6 +163,50 @@ impl Session {
         self.log.user_message(1, text, kind);
         self.live.push(&Message::User(text.to_string()));
     }
+
+    /// One reply with several calls and their results, in order: the
+    /// assistant message goes into the conversation first, then each result
+    /// as its call runs. Each entry is `(name, arguments, result, is_error)`.
+    fn calls(&mut self, thought: &str, calls: &[(&str, Value, &str, bool)]) {
+        self.steps += 1;
+        let step = self.steps;
+        let mut blocks = vec![Block::Reasoning(thought.to_string())];
+        let mut ids = Vec::new();
+        let mut tool_calls = Vec::new();
+        for (index, (name, arguments, _, _)) in calls.iter().enumerate() {
+            let id = format!("call-{step}-{index}");
+            blocks.push(Block::ToolCall {
+                id: id.clone(),
+                name: (*name).to_string(),
+                arguments: arguments.to_string(),
+            });
+            ids.push(id);
+            tool_calls.push(ToolCall {
+                id: format!("call-{step}-{index}"),
+                name: (*name).to_string(),
+                arguments: arguments.to_string(),
+            });
+        }
+        let reply = Turn { content: blocks, stop_reason: "tool_calls".to_string(), usage: Value::Null };
+        self.log.step_start(1, step);
+        self.log.assistant_message(1, step, &reply);
+        self.live.push(&Message::Assistant {
+            content: None,
+            reasoning_content: thought.to_string(),
+            tool_calls,
+        });
+        for (id, (name, arguments, result, is_error)) in ids.iter().zip(calls) {
+            let logged = ToolCall {
+                id: id.clone(),
+                name: (*name).to_string(),
+                arguments: arguments.to_string(),
+            };
+            self.log.tool_call(1, step, &logged);
+            self.log.tool_result(1, step, id, result, *is_error);
+            self.live
+                .push(&Message::ToolResult { content: result.to_string(), tool_call_id: id.clone() });
+        }
+    }
 }
 
 /// `count` functions of ten lines, `fn {prefix}_NN`.
@@ -505,4 +549,213 @@ fn older_engine_notes_give_way_to_the_newest_and_a_resume_rebuilds_them() {
         resumed.push(message);
     }
     assert_eq!(resumed.request(), session.live.request());
+}
+
+/// The fold of applied edits (2026-12-26): old `edit` and `write` calls that
+/// already applied leave the context, call and result together, and one short
+/// note takes their place. Off by default behind `--fold-edits`.
+fn has_fold_note(message: &Value) -> bool {
+    message["role"] == "user"
+        && message["content"].as_str().is_some_and(|content| content.contains("Already applied"))
+}
+
+fn fold_note_text(messages: &[Value]) -> String {
+    messages
+        .iter()
+        .find(|message| has_fold_note(message))
+        .and_then(|message| message["content"].as_str().map(str::to_string))
+        .expect("a note replaced the range")
+}
+
+fn has_reasoning(messages: &[Value], marker: &str) -> bool {
+    messages.iter().any(|message| message["reasoning_content"].as_str() == Some(marker))
+}
+
+fn applied_events(session: &Session) -> Vec<Value> {
+    session
+        .events("compaction/prune")
+        .into_iter()
+        .filter(|event| event["mode"].as_str() == Some("applied"))
+        .collect()
+}
+
+#[test]
+fn two_neighbouring_applied_edits_become_one_note() {
+    let mut session = Session::new("fold-neighbour");
+    session.write("a.rs", &functions("alpha", 30));
+    session.write("b.rs", &functions("beta", 30));
+    // Two neighbouring steps, one edit and one write, both applied. The results
+    // are long enough that folding the pair is what makes the prune stand alone.
+    let result_a = "applied-a ".repeat(300);
+    let result_b = "applied-b ".repeat(300);
+    session.calls("", &[("edit", json!({"file_path": "a.rs"}), result_a.as_str(), false)]);
+    session.calls("", &[("write", json!({"file_path": "b.rs"}), result_b.as_str(), false)]);
+    session.quiet_steps();
+    let notebook = Rc::clone(&session.notebook);
+    session.prune_with(|compactor| {
+        compactor.with_notebook(Some(Rc::clone(&notebook))).with_fold_edits(true)
+    });
+    let after = session.messages();
+    // The whole range — both assistant messages and both results — became one
+    // user note.
+    let notes = after.iter().filter(|message| has_fold_note(message)).count();
+    assert_eq!(notes, 1, "one note replaced the two steps");
+    let note = fold_note_text(&after);
+    assert!(note.contains("a.rs (1 edit)"), "{note}");
+    assert!(note.contains("b.rs (1 write)"), "{note}");
+    // Neither call nor result is left in the context.
+    for gone in ["applied-a ", "applied-b "] {
+        assert!(
+            !after.iter().any(|message| message["role"] == "tool"
+                && message["content"].as_str().is_some_and(|content| content.contains(gone))),
+            "{gone} left the context"
+        );
+    }
+    // Logged as one `compaction/prune` in mode applied, with the real range
+    // and the note's text.
+    let applied = applied_events(&session);
+    assert_eq!(applied.len(), 1, "one applied event for the range");
+    assert_eq!(applied[0]["note"].as_str(), Some(note.as_str()), "the event carries the note");
+    let range = &applied[0]["shadowedRange"];
+    let start = range["start"].as_u64().expect("a start");
+    let end = range["end"].as_u64().expect("an end");
+    assert!(start < end, "a real range {start}..={end}");
+    // The batch counts the folded steps.
+    let batch = session.events("compaction/batch");
+    assert_eq!(batch.len(), 1, "one batch");
+    assert_eq!(batch[0]["folded"].as_u64(), Some(2), "two steps folded");
+}
+
+#[test]
+fn a_failed_edit_stays() {
+    let mut session = Session::new("fold-failed");
+    session.write("a.rs", &functions("alpha", 30));
+    session.write("b.rs", &functions("beta", 30));
+    // A successful edit that folds, so the prune has enough to stand alone.
+    let applied = "applied ".repeat(1000);
+    session.calls("applied-edit-marker", &[("edit", json!({"file_path": "a.rs"}), applied.as_str(), false)]);
+    // One edit that did not apply: the fold never takes a failed edit away.
+    session
+        .calls("failed-edit-marker", &[("edit", json!({"file_path": "b.rs"}), "the edit did not apply", true)]);
+    session.quiet_steps();
+    let notebook = Rc::clone(&session.notebook);
+    session.prune_with(|compactor| {
+        compactor.with_notebook(Some(Rc::clone(&notebook))).with_fold_edits(true)
+    });
+    let after = session.messages();
+    assert!(has_reasoning(&after, "failed-edit-marker"), "the failed edit stays");
+    assert!(!has_reasoning(&after, "applied-edit-marker"), "the applied edit folded away");
+    // The note is for the applied file, not the failed one.
+    let note = fold_note_text(&after);
+    assert!(note.contains("a.rs"), "{note}");
+    assert!(!note.contains("b.rs"), "{note}");
+}
+
+#[test]
+fn an_edit_in_the_last_ten_steps_stays() {
+    let mut session = Session::new("fold-recent");
+    session.write("a.rs", &functions("alpha", 30));
+    // An old edit, older than the last ten steps: it can go. Its result is long
+    // enough that folding it is what makes the prune stand alone.
+    let old_result = "old-edit ".repeat(900);
+    session.calls("old-edit-marker", &[("edit", json!({"file_path": "a.rs"}), old_result.as_str(), false)]);
+    session.quiet_steps();
+    // A recent edit, inside the last ten steps: it stays.
+    let recent_result = "recent-edit ".repeat(30);
+    session
+        .calls("recent-edit-marker", &[("edit", json!({"file_path": "a.rs"}), recent_result.as_str(), false)]);
+    let notebook = Rc::clone(&session.notebook);
+    session.prune_with(|compactor| {
+        compactor.with_notebook(Some(Rc::clone(&notebook))).with_fold_edits(true)
+    });
+    let after = session.messages();
+    assert!(has_reasoning(&after, "recent-edit-marker"), "the recent edit stays");
+    assert!(after.iter().any(has_fold_note), "the old edit folded into a note");
+}
+
+#[test]
+fn a_step_that_mixes_edit_and_read_stays() {
+    let mut session = Session::new("fold-mixed");
+    session.write("a.rs", &functions("alpha", 30));
+    session.write("b.rs", &functions("beta", 30));
+    // A successful edit that folds, so the prune has enough to stand alone.
+    let applied = "applied ".repeat(1000);
+    session.calls("applied-edit-marker", &[("edit", json!({"file_path": "a.rs"}), applied.as_str(), false)]);
+    // One step whose calls are not all edit or write: the fold never takes it.
+    let edit_result = "mixed-edit ".repeat(30);
+    let read_result = "mixed-read ".repeat(30);
+    session.calls(
+        "mixed-step-marker",
+        &[
+            ("edit", json!({"file_path": "b.rs"}), edit_result.as_str(), false),
+            ("read", json!({"file_path": "b.rs"}), read_result.as_str(), false),
+        ],
+    );
+    session.quiet_steps();
+    let notebook = Rc::clone(&session.notebook);
+    session.prune_with(|compactor| {
+        compactor.with_notebook(Some(Rc::clone(&notebook))).with_fold_edits(true)
+    });
+    let after = session.messages();
+    assert!(has_reasoning(&after, "mixed-step-marker"), "the mixed step stays");
+    // The mixed step is not folded; the note is for the applied edit only.
+    let note = fold_note_text(&after);
+    assert!(note.contains("a.rs"), "{note}");
+    assert!(!note.contains("b.rs"), "{note}");
+}
+
+#[test]
+fn with_the_flag_off_the_request_is_byte_identical() {
+    let mut session = Session::new("fold-off");
+    session.write("a.rs", &functions("alpha", 30));
+    session.write("b.rs", &functions("beta", 30));
+    // The same two edits the fold would take away with the flag on.
+    let result_a = "applied-a ".repeat(300);
+    let result_b = "applied-b ".repeat(300);
+    session.calls("edit-a-marker", &[("edit", json!({"file_path": "a.rs"}), result_a.as_str(), false)]);
+    session.calls("edit-b-marker", &[("write", json!({"file_path": "b.rs"}), result_b.as_str(), false)]);
+    session.quiet_steps();
+    // The flag is off: the prune is the one of today.
+    session.prune();
+    let after = session.messages();
+    assert!(!after.iter().any(has_fold_note), "no note with the flag off");
+    assert!(applied_events(&session).is_empty(), "no applied event with the flag off");
+    assert!(has_reasoning(&after, "edit-a-marker"), "the first edit stands");
+    assert!(has_reasoning(&after, "edit-b-marker"), "the second edit stands");
+    let batch = session.events("compaction/batch");
+    assert!(batch.iter().all(|batch| batch["folded"].as_u64() == Some(0)), "no folded steps");
+}
+
+#[test]
+fn a_resume_after_a_fold_has_the_same_bytes() {
+    let mut session = Session::new("fold-resume");
+    session.write("a.rs", &functions("alpha", 30));
+    session.write("b.rs", &functions("beta", 30));
+    let result_a = "applied-a ".repeat(300);
+    let result_b = "applied-b ".repeat(300);
+    session.calls("", &[("edit", json!({"file_path": "a.rs"}), result_a.as_str(), false)]);
+    session.calls("", &[("write", json!({"file_path": "b.rs"}), result_b.as_str(), false)]);
+    session.quiet_steps();
+    let notebook = Rc::clone(&session.notebook);
+    session.prune_with(|compactor| {
+        compactor.with_notebook(Some(Rc::clone(&notebook))).with_fold_edits(true)
+    });
+    assert!(!applied_events(&session).is_empty(), "a fold happened");
+    // A resume rebuilds the conversation byte for byte, the note included.
+    let replay = replay_log(session.log.path().expect("the log is open")).expect("it replays");
+    let mut resumed = Conversation::new(&head());
+    for message in &replay.messages {
+        resumed.push(message);
+    }
+    assert_eq!(resumed.request(), session.live.request(), "the resume rebuilds every byte");
+    // The ledger replaced the range the same way: the rebuilt notebook reads
+    // the same as the live one.
+    assert_eq!(replay.notebook.delivery(), session.notebook.borrow().delivery());
+    // The note is not a message the user typed: it never entered the user
+    // ledger, which holds only the task.
+    assert_eq!(replay.user_ledger.entries().len(), 1, "the note is not in the user ledger");
+    assert!(
+        replay.user_ledger.entries().iter().all(|entry| !entry.text.contains("Already applied")),
+        "the note is not a user message"
+    );
 }

@@ -681,6 +681,9 @@ fn spawn_with_factory(
         keep_user_messages: true,
         notebook: true,
         keep_thinking: false,
+        // Fold applied edits stays off in these tests: the requests stay
+        // byte-identical to before the piece.
+        fold_edits: false,
         retry_delays,
         // Piece B3: the library the test sets; `None` keeps the requests
         // byte-identical to before the piece.

@@ -98,6 +98,10 @@ pub struct Ledger {
     /// one replaces and never rewrites one twice.
     users: Vec<UserState>,
     calls: HashMap<String, (String, String)>,
+    /// The fold of applied edits (2026-12-26): by call id, the file path of
+    /// every `edit` or `write` call whose tool result came back without an
+    /// error. A call id in this map is one the fold may take away.
+    applied: HashMap<String, String>,
     /// The order of the last message in which the model wrote each word.
     words: HashMap<String, u64>,
     /// What the user typed.
@@ -199,6 +203,16 @@ impl Ledger {
                     .unwrap_or_default();
                 let call = self.calls.remove(call_id).unwrap_or_default();
                 let failed = result.message.get("isError").and_then(Value::as_bool) == Some(true);
+                // The fold of applied edits (2026-12-26): learn, by call id,
+                // every `edit` or `write` call that applied, with the file it
+                // changed. A failed edit is never learned, so the fold never
+                // takes it away.
+                if !failed
+                    && matches!(call.0.as_str(), "edit" | "write")
+                    && let Some(path) = file_argument(&call.1)
+                {
+                    self.applied.insert(call_id.to_string(), path);
+                }
                 let read = if call.0 == "read" && !failed {
                     let text = block_text(result.message.get("content").unwrap_or(&Value::Null));
                     self.read(&text)
@@ -229,6 +243,26 @@ impl Ledger {
                     {
                         state.replaced = true;
                     }
+                    return;
+                }
+                if mode == APPLIED_MODE {
+                    // The fold of applied edits (2026-12-26): the range of old
+                    // edit and write calls leaves the context and one user note
+                    // takes its place. The ledger keeps its two vectors parallel
+                    // to the conversation, and the note is not a message the
+                    // user typed, so it never reaches `asked`.
+                    let (Some(start), Some(end)) = (
+                        prune.shadowed_range.get("start").and_then(Value::as_u64),
+                        prune.shadowed_range.get("end").and_then(Value::as_u64),
+                    ) else {
+                        return;
+                    };
+                    let (start, end) = (start as usize, end as usize);
+                    if start > end || end >= self.slots.len() {
+                        return;
+                    }
+                    self.users.splice(start..=end, [UserState::default()]);
+                    self.slots.splice(start..=end, [None]);
                     return;
                 }
                 let slot = index.and_then(|index| self.slots.get_mut(index as usize));
@@ -298,6 +332,16 @@ impl Ledger {
             }
         }
         Some(name.clone())
+    }
+
+    /// The file an `edit` or `write` call applied at the message `index`,
+    /// with the tool's name, when the call succeeded (the fold of applied
+    /// edits, 2026-12-26). `None` when the message is not a tool result, or
+    /// the call it carries was not an `edit` or `write` that applied.
+    pub fn applied(&self, index: usize) -> Option<(&str, &str)> {
+        let note = self.slots.get(index)?.as_ref()?;
+        let path = self.applied.get(&note.call_id)?;
+        Some((path, &note.call.0))
     }
 
     /// One successful `read`, with the lines it brought back.
@@ -610,6 +654,10 @@ pub const THINKING_MODE: &str = "thinking";
 /// The mode of an engine message a newer one replaces (the 2026-12-25
 /// audit).
 pub const NOTES_MODE: &str = "notes";
+/// The mode of the fold of applied edits (2026-12-26): a whole range of old
+/// edit and write calls — their assistant messages and tool results — replaced
+/// by one short user note.
+pub const APPLIED_MODE: &str = "applied";
 /// The one short line an engine message a newer one replaces becomes.
 pub const HARNESS_NOTE_LINE: &str = "[older notes from the harness, replaced by newer ones]";
 /// The `source.kind` of the task-list reminder, as the loop logs it.
@@ -727,6 +775,16 @@ pub fn cut_text(content: &str) -> String {
     } else {
         mask_text(content, MASK_HEAD_CHARS)
     }
+}
+
+/// The `file_path` argument of a tool call's JSON arguments, when there is
+/// one (the fold of applied edits, 2026-12-26).
+fn file_argument(arguments: &str) -> Option<String> {
+    serde_json::from_str::<Value>(arguments)
+        .ok()?
+        .get("file_path")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 fn short_line(line: &str) -> String {
