@@ -372,7 +372,7 @@ fn agent_thread<E>(
                     }
                     st.open_commits(agent)
                 };
-                let outcome = write_or_fix(agent, hands, worker, &task, open, None);
+                let outcome = write_or_fix(agent, hands, worker, &task, open, None, lock, cv);
                 {
                     let mut st = lock.lock().unwrap();
                     st.running -= 1;
@@ -427,7 +427,7 @@ fn agent_thread<E>(
                     }
                     st.open_commits(agent)
                 };
-                let outcome = write_or_fix(agent, hands, worker, &task, open, Some(&report));
+                let outcome = write_or_fix(agent, hands, worker, &task, open, Some(&report), lock, cv);
                 {
                     let mut st = lock.lock().unwrap();
                     st.running -= 1;
@@ -524,6 +524,13 @@ fn agent_thread<E>(
 /// A write or a fix, with the lock released: update the line, call the
 /// worker, count the work. A step that failed is reset to the commit it
 /// started from, here, before the lock is taken again.
+///
+/// The lock and the condvar come in so the busy flag can be lifted the
+/// moment the update leaves the line on top of main, before the worker runs:
+/// a join of this line may then run while the worker works. That is safe,
+/// the join works from the tip, count and open it copied under the lock,
+/// not from the end of the branch.
+#[allow(clippy::too_many_arguments)]
 fn write_or_fix(
     agent: Agent,
     hands: &Hands,
@@ -531,6 +538,8 @@ fn write_or_fix(
     task: &Task,
     open: usize,
     report: Option<&str>,
+    lock: &Mutex<Shared>,
+    cv: &Condvar,
 ) -> Outcome {
     let start = match hands.update(agent, open) {
         Ok(start) => start,
@@ -542,6 +551,13 @@ fn write_or_fix(
             "the line of {} needs a person: the rebase conflicted",
             word(agent)
         ));
+    }
+    // The line is on top of main: a join of it no longer has to wait for
+    // this write or fix to finish. Lift busy and wake the join thread.
+    {
+        let mut st = lock.lock().unwrap();
+        st.busy[agent.index()] = false;
+        cv.notify_all();
     }
     let copy = hands.copy(agent);
     let written = match report {

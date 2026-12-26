@@ -6,8 +6,8 @@ use dsh_pair::hands::{Check, Hands};
 use dsh_pair::pair::{Event, What, Worker, run};
 use dsh_pair::{Agent, Board, State, Task};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 /// A temp folder, removed when the test ends.
 struct Temp {
@@ -386,4 +386,143 @@ fn a_worker_that_fails_twice_on_a_task_stops_the_run_without_hanging() {
         stopped.contains("failed twice on task 0"),
         "reason was: {stopped}"
     );
+}
+
+/// A gate that opens once: waiters block on the event, never on time; the
+/// limit only keeps a broken run from hanging the test.
+struct Gate {
+    mu: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Gate {
+    fn new() -> Gate {
+        Gate {
+            mu: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+    fn open(&self) {
+        *self.mu.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+    /// Waits until the gate is open; false when the limit came first.
+    fn wait(&self, limit: Duration) -> bool {
+        let mut g = self.mu.lock().unwrap();
+        let deadline = Instant::now() + limit;
+        while !*g {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (g2, res) = self.cv.wait_timeout(g, deadline - now).unwrap();
+            g = g2;
+            if res.timed_out() && !*g {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The worker of the join-window test. The two tasks share one file, so the
+/// board keeps them on the same agent's line. The review of task 0 waits for
+/// the write of task 1 to start, so task 0 turns ToJoin only once the agent
+/// is busy. The write of task 1 waits for the join of task 0 to end.
+struct JoinWindow {
+    review_gate: Arc<Gate>,
+    join_done: Arc<Gate>,
+    /// The outcome of the first write of task 1: Some(true) when the join of
+    /// task 0 ended before the 10s limit.
+    first: Mutex<Option<bool>>,
+}
+
+impl Worker for JoinWindow {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<(), String> {
+        if task.id == 1 {
+            let first = self.first.lock().unwrap().is_none();
+            if first {
+                let got = self.join_done.wait(Duration::from_secs(10));
+                *self.first.lock().unwrap() = Some(got);
+                if !got {
+                    return Err("the join of task 0 did not end in time".into());
+                }
+            }
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        if task.id == 0 {
+            self.review_gate.wait(Duration::from_secs(60));
+        }
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_join_of_an_approved_task_does_not_wait_for_the_workers_next_task() {
+    let t = Temp::new("join-window");
+    let (main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    // Task 0 is reviewed by the other agent; task 1 shares its file, so the
+    // board keeps both on one agent's line.
+    board.add("approved", vec!["shared.txt".into()], vec![], true).unwrap();
+    board.add("next", vec!["shared.txt".into()], vec![], false).unwrap();
+    let review_gate = Arc::new(Gate::new());
+    let join_done = Arc::new(Gate::new());
+    let worker = JoinWindow {
+        review_gate: Arc::clone(&review_gate),
+        join_done: Arc::clone(&join_done),
+        first: Mutex::new(None),
+    };
+    let on_event = {
+        let review_gate = Arc::clone(&review_gate);
+        let join_done = Arc::clone(&join_done);
+        move |e: &Event| match (e.what, e.started, e.id) {
+            (What::Write, true, 1) => review_gate.open(),
+            (What::Join, false, 0) => join_done.open(),
+            _ => {}
+        }
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        &[],
+        Duration::from_secs(60),
+        on_event,
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    let first = *worker.first.lock().unwrap();
+    assert_eq!(
+        first,
+        Some(true),
+        "the write of the next task waited for the join instead of the other way"
+    );
+    // Main really took both commits: the base and the two task writes, in
+    // order. Which agent wrote them is a race, so it is not checked here.
+    let log = git(&main_repo, &["log", "--format=%s", "--reverse"]);
+    let msgs: Vec<&str> = log.lines().collect();
+    assert_eq!(msgs.len(), 3, "main log was:\n{log}");
+    assert!(msgs[1].starts_with("0 written by "), "log: {log}");
+    assert!(msgs[2].starts_with("1 written by "), "log: {log}");
 }

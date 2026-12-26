@@ -4568,26 +4568,6 @@ No share of failures grew, so it stays on. The time per step did not fall; more 
 
 The hands are full clones, not worktrees: a worktree commits into the main repo's .git, outside the folder the sandbox lets a session write. Claude ran these git steps in a Python prototype on the 121 commits, 113 joins, and again with 49 fixes added after reviews: no conflict, nothing lost, final code identical.
 
-What the example prints:
-
-```
-121 tasks
-two agents: 11.3 h
-one agent doing everything: 19.1 h
-```
-
-The hours are simulated, and the replay used code already written; they are not wall-clock measurements of two live agents. Simulated hours with every task reviewed (52 durations measured, 69 by size):
-
-| way of working | hours |
-|---|---|
-| as we work today | 28.2 |
-| one agent, the next task ready | 21.6 |
-| two agents that wait when a file is shared | 19.6 |
-| these rules | 13.2 |
-| these rules, both engines 20% slower | 16.6 |
-
-Without reviews: one agent 13.7 h, two agents 11.6 h.
-
 ## The pair loop on the real history (2026-12-25)
 
 `src/pair.rs` ties the Board and the hands: one thread for A, one for B and one that joins, under one Mutex and one Condvar, no sleeping and no polling. The first hands had four faults, each fixed with a test that failed before the fix:
@@ -4596,6 +4576,8 @@ Without reviews: one agent 13.7 h, two agents 11.6 h.
 - A commit whose change is already in main made the cherry-pick stop as empty and every later join fail. The cherry-pick now runs `--allow-empty --keep-redundant-commits` and aborts on every failure path. It shows as the second agent's join returning an error when both agents made the same change.
 - Git ran the hooks found in a copy, and an agent can write there, so a hook ran outside its sandbox. Every git call now passes `-c core.hooksPath=/dev/null -c core.fsmonitor=false`. It shows as a post-checkout hook planted in a copy running on hide.
 - A session that died left its copy mid-rebase or mid-cherry-pick. `reset(agent, commit)` now aborts that, forces main, hard-resets and cleans; `work` returns an error when the copy is not on branch main. It shows as a half-commit and a new file surviving a reset that should have removed them.
+
+The loop had a fault of its own: a join of a line waited for the agent's whole write or fix, because the busy flag stayed true until the worker returned; with a real model that is minutes, and approved work should not wait for it. The race is only between a join and the update, so the busy flag now lifts, and the others wake, the moment the update leaves the line on top of main, before the worker runs. The join is safe then, because it works from the tip, count and open it copied under the lock, not from the end of the branch. It shows as a join of an approved task waiting for the whole write of the agent's next task.
 
 `examples/pair_history.rs` replays the same 121 commits with real git: the worker's write applies the real change of each commit, review is clean, no checks. Three runs, the threads taking a different order each time; run one printed:
 
