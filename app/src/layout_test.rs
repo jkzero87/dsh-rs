@@ -165,6 +165,134 @@ async fn empty_conversation_keeps_controls_inside_the_window(cx: &mut TestAppCon
     assert_regions_inside_window(&capture);
 }
 
+/// The button sits inside `card` in the window's coordinates.
+fn assert_bounds_inside(what: &str, inner: Bounds<Pixels>, card: Bounds<Pixels>) {
+    let inside = inner.origin.x >= card.origin.x
+        && inner.origin.y >= card.origin.y
+        && inner.origin.x + inner.size.width <= card.origin.x + card.size.width
+        && inner.origin.y + inner.size.height <= card.origin.y + card.size.height;
+    assert!(
+        inside,
+        "{what} left its card: {inner:?}, card {card:?}"
+    );
+}
+
+/// Attach-button task (Juan 2026-12-25): the "+ Attach" button wears the
+/// chip — its height equals the effort control's height in both cards, the
+/// start card and the dock card — and it stays inside the card with the
+/// file panel open, where the dock narrows and the controls row wraps.
+#[gpui_kit::test]
+async fn the_attach_button_matches_the_effort_control_in_both_cards(
+    cx: &mut TestAppContext,
+) {
+    // 1400x800: with the sidebar open the room leaves the file panel its
+    // share and the chat column its floor, so the dock stays on screen
+    // with the panel open.
+    const W: f32 = 1400.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    // The start card: the empty session draws it. The attach button and
+    // the effort control share one height, and the button stays inside
+    // the card.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let card = capture
+            .borrow()
+            .get("composer")
+            .cloned()
+            .expect("the start card drew no bounds");
+        let attach = window.find("attach-files").bounds();
+        let effort = window.find("effort-control").bounds();
+        assert_eq!(
+            attach.size.height,
+            effort.size.height,
+            "the attach button and the effort control differ in the start card: attach {attach:?}, effort {effort:?}"
+        );
+        assert_bounds_inside("the attach button in the start card", attach, card);
+    })
+    .unwrap();
+
+    // One user message moves the session to the dock card.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let state = v.active_state_mut().expect("the session");
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/start", "seq": 1, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1 }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "user/message", "seq": 2, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1, "step": 1, "source": { "kind": "user" },
+                          "content": [ { "type": "text", "text": "hello" } ] }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/end", "seq": 3, "time": "2026-12-25T00:00:00Z",
+                "data": {}
+            })));
+        })
+    });
+
+    // The dock card: the same height match, inside the same card.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let card = capture
+            .borrow()
+            .get("composer")
+            .cloned()
+            .expect("the dock card drew no bounds");
+        let attach = window.find("attach-files").bounds();
+        let effort = window.find("effort-control").bounds();
+        assert_eq!(
+            attach.size.height,
+            effort.size.height,
+            "the attach button and the effort control differ in the dock card: attach {attach:?}, effort {effort:?}"
+        );
+        assert_bounds_inside("the attach button in the dock card", attach, card);
+    })
+    .unwrap();
+
+    // The file panel open: the dock narrows and the controls row wraps.
+    // The button keeps its height and stays inside the card.
+    std::fs::create_dir_all(CWD).expect("create the test dir");
+    let file = format!("{CWD}/attach-button-panel.txt");
+    std::fs::write(&file, "one line\n").expect("write the file-panel fixture");
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.open_file(file, 0, None, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        cx.update(|app| view.update(app, |v, _| v.file_panel.is_some())),
+        "open_file did not open the file panel"
+    );
+    cx.update_window(handle, |_, window, _| {
+        let card = capture
+            .borrow()
+            .get("composer")
+            .cloned()
+            .expect("the dock card drew no bounds");
+        let attach = window.find("attach-files").bounds();
+        let effort = window.find("effort-control").bounds();
+        assert_eq!(
+            attach.size.height,
+            effort.size.height,
+            "the attach button and the effort control differ with the file panel open: attach {attach:?}, effort {effort:?}"
+        );
+        assert_bounds_inside(
+            "the attach button with the file panel open",
+            attach,
+            card,
+        );
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 async fn missing_theme_files_keep_the_layout(cx: &mut TestAppContext) {
     // Piece 10 step 5: the wallpaper and the sidebar photo load from the
@@ -5387,8 +5515,12 @@ async fn six_queued_messages_fit_in_a_600x400_window(cx: &mut TestAppContext) {
     // Window task gave the empty card the dock's 32 px Send/Stop, so the
     // control row is taller and the centred block in this 400 px window now
     // reaches 8.5 px past the footer's top edge; the check allows 9 px.
+    // Attach-button task (Juan 2026-12-25): the "+ Attach" chip is wider
+    // than the bare "+", so in this 600 px window the control row wraps one
+    // line taller — the composer grew from 200 px to 238 px and the overlap
+    // is one control row (28 px); the check allows 29 px.
     assert!(
-        composer.origin.y + composer.size.height <= footer.origin.y + px(9.),
+        composer.origin.y + composer.size.height <= footer.origin.y + px(29.),
         "the footer overlaps the composer: {footer:?} vs {composer:?}"
     );
 

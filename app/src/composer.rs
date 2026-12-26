@@ -1021,6 +1021,36 @@ impl ChatView {
             .children(self.popup_element(weak.clone()))
             .into_any_element();
         let weak_attach = weak.clone();
+        // Attach-button task (Juan 2026-12-25): the button that opens the
+        // file picker wears the same chip as the folder and effort
+        // controls — "+ Attach" text at 15 px in a child div (the button's
+        // own label ignores the size, so the text is the child div and the
+        // button keeps the name as its accessibility label), one height
+        // (`DOCK_CONTROL_H`), the same `#12303A` hover wash at radius 6 and
+        // `nn_cyan` text. The click does what it always did.
+        let mut attach = Button::new("attach-files")
+            .accessibility_label("Attach files")
+            .child(div().text_size(px(15.)).child("+ Attach"))
+            .with_size(px(15. / 0.875))
+            .h(theme::DOCK_CONTROL_H)
+            .flex_shrink_0()
+            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                if let Some(view) = weak_attach.upgrade() {
+                    view.update(cx, |view, cx| {
+                        view.attach_files_prompt(cx);
+                    });
+                }
+            });
+        attach = attach
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(theme::nn_cyan())
+                    .hover(theme::dock_control_hover_bg()),
+            )
+            .text_color(theme::nn_cyan())
+            .rounded(px(6.))
+            .px(theme::DOCK_CHIP_PAD_X)
+            .tooltip("Attach files or images for the agent to read. You can also drop them on the chat, or paste an image with Ctrl+V.");
         let controls_row = div()
             .flex()
             .flex_row()
@@ -1047,22 +1077,11 @@ impl ChatView {
                     .flex_wrap()
                     .flex_1()
                     .min_w_0()
-                    // Attachments task part 2 (Juan 2026-12-25): the "+"
+                    // Attachments task part 2 (Juan 2026-12-25): the attach
                     // button at the start of the controls row opens the file
-                    // picker — files only, several allowed.
-                    .child(
-                        Button::new("attach-files")
-                            .label("+")
-                            .ghost()
-                            .tooltip("Attach files")
-                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                if let Some(view) = weak_attach.upgrade() {
-                                    view.update(cx, |view, cx| {
-                                        view.attach_files_prompt(cx);
-                                    });
-                                }
-                            }),
-                    )
+                    // picker — files only, several allowed. Attach-button
+                    // task: it wears the chip style built above.
+                    .child(attach.into_any_element())
                     .child(folder_control)
                     .child(effort_control)
                     .child(permission_control)
