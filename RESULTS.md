@@ -4654,3 +4654,67 @@ Phases, by the wall clock of the session: sleep 15:32:15-15:32:45 (30 s of nothi
 | writing | 145 | 56.4% | 96.0% | 4.70% | 8.00% |
 
 The verdict: the rule fires — the sleep phase averages 92.8% and the writing phase 56.4%, both over the 36% of one thread, so the needle loop goes from 16 ms to 33 ms. No code was changed in this task; the finding stands for the next one.
+
+## The cost of one frame (2026-12-26)
+
+One redraw of the window costs about 15 ms of CPU (see "The moving gauge"
+above). The suspect was the sidebar: `sidebar_block` built every session
+row on every frame. This task measured it, and the measurement confirmed
+it, so the rows are now a virtualized list.
+
+### The CPU of the real window (STEP 1)
+
+`top -b -d 2 -H -p 452749` on the running window (12 logical CPUs), one
+sample every 2 s, the first iteration of each phase dropped (it is the
+cumulative average since process start):
+
+| Phase | Samples | Main thread (render) average %CPU | Main thread highest | Process sum average |
+|---|---|---|---|---|
+| idle (`sleep 30`) | 15 | 4.8% | 19.4% | 4.9% |
+| working (agent at the keyboard) | 42 | 84.2% | 98.5% | 84.5% |
+
+Every other thread stays under 0.2%. The render thread alone carries the
+redraws: while work happens it sits at 84% of one core, which is the
+15 ms-per-frame figure arriving at the loop's rate.
+
+### The cost by part (STEP 2, `frame_cost`, before the fix)
+
+`app/src/layout_test.rs`, `#[ignore]` test `frame_cost`: a 1700x800
+window, a session with 60 transcript items, 200 frames with `cx.notify()`
+before each one, median of the last 180 after 20 frames of warm-up.
+
+| Case | Median frame |
+|---|---|
+| 0 sidebar rows | 0.93 ms |
+| 50 sidebar rows | 1.62 ms |
+| 263 sidebar rows | 6.04 ms |
+| 263 sidebar rows, sidebar hidden | 0.80 ms |
+
+The rule, fixed before measuring: the sidebar is confirmed if hiding it
+with 263 rows removes at least half of the frame's time. Hiding it
+removes 5.24 ms of the 6.04 ms frame — 86.7%. Confirmed. The 263-row
+frame costs 6.49 times the 0-row frame.
+
+### After the fix (STEP 3)
+
+The rows are a gpui `list()` with a `ListState` kept in `ChatView`: the
+item model is the group labels and the rows in today's order (plus the
+"In conversations" heading, its hits and the "Archived (n)" toggle), and
+only the visible items and a 40 px overdraw are built. A change to the
+rows splices the ListState (the scroll anchor keeps the position); a
+change of the sidebar width remeasures it. The look, the search, the
+rename, the archive, the row menus, the selected row, the scrollbar and
+the scroll position are unchanged; no layout test needed a new
+expectation (the one test that reads row bounds has both rows in view).
+
+| Case | Median frame |
+|---|---|
+| 0 sidebar rows | 0.93 ms |
+| 50 sidebar rows | 1.08 ms |
+| 263 sidebar rows | 1.10 ms |
+| 263 sidebar rows, sidebar hidden | 0.83 ms |
+
+The goal: with 263 rows, a frame costs at most 1.3 times what it costs
+with 0 rows. It costs 1.18 times. Met — the 263-row frame went from
+6.49 times to 1.18 times the 0-row frame, and hiding the sidebar now
+removes 25.1% of a 263-row frame instead of 86.7%.

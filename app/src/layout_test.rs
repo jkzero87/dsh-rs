@@ -11274,3 +11274,118 @@ async fn the_new_session_button_is_56_px_high_and_ctrl_n_opens_a_session(
         );
     }
 }
+
+/// The 2026-12-26 task STEP 2: the cost of one frame, by part. A 1700x800
+/// window, a session with 60 transcript items, and the sidebar at 0, 50 and
+/// 263 rows: 20 frames of warm-up, then 200 frames with `cx.notify()` before
+/// each one, and the median frame time prints in ms. Then the same at 263
+/// rows with the sidebar hidden. The rule, fixed before the run: the sidebar
+/// is confirmed if hiding it with 263 rows removes at least half of the
+/// frame's time.
+#[ignore]
+#[gpui_kit::test]
+async fn frame_cost(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // 60 transcript items — the same empty rows the 50-item test
+            // uses: no markdown text system needed.
+            for i in 0..60 {
+                view.active_state_mut().unwrap().items.push(Item {
+                    kind: if i % 2 == 0 {
+                        ItemKind::AssistantText
+                    } else {
+                        ItemKind::User
+                    },
+                    text: format!("message {i}"),
+                    tool: None,
+                    open: false,
+                    approval: None,
+                    changes: None,
+                    time: None,
+                });
+            }
+            view.scroller.update(cx, |s, cx| s.append(60, cx));
+            view
+        })
+    })
+    .await;
+
+    fn set_rows(cx: &mut TestAppContext, view: &Entity<ChatView>, n: usize) {
+        cx.update(|app| {
+            view.update(app, |v, _| {
+                v.rows = (0..n)
+                    .map(|i| SessionRow {
+                        id: format!("session-{i}"),
+                        label: format!("Session {i}"),
+                        cwd: CWD.into(),
+                        updated: i as u64,
+                        running: false,
+                        waiting_approval: false,
+                        last_end: "completed".into(),
+                        worked_ms: 0,
+                        turns: 1,
+                        files_changed: None,
+                        added: None,
+                        removed: None,
+                        archived: false,
+                    })
+                    .collect();
+            });
+        });
+    }
+
+    // One configuration: 20 frames of warm-up, then 200 frames, each
+    // preceded by a notify; the median frame time in ms.
+    fn measure(cx: &mut TestAppContext, view: &Entity<ChatView>, handle: gpui_kit::AnyWindowHandle, label: &str) -> f64 {
+        let mut times: Vec<f64> = Vec::new();
+        for _ in 0..20 {
+            cx.update(|app| {
+                view.update(app, |_, cx| cx.notify());
+            });
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+        for _ in 0..200 {
+            cx.update(|app| {
+                view.update(app, |_, cx| cx.notify());
+            });
+            let elapsed = cx
+                .update_window(handle, |_, window, cx| {
+                    let start = Instant::now();
+                    window.render_frame(cx);
+                    start.elapsed()
+                })
+                .unwrap();
+            times.push(elapsed.as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        let median = times[times.len() / 2];
+        println!("frame_cost {label}: median frame {median:.2} ms");
+        median
+    }
+
+    set_rows(cx, &view, 0);
+    measure(cx, &view, handle, "0 rows");
+    set_rows(cx, &view, 50);
+    measure(cx, &view, handle, "50 rows");
+    set_rows(cx, &view, 263);
+    let full = measure(cx, &view, handle, "263 rows");
+    cx.update(|app| {
+        view.update(app, |v, _| v.sidebar = false);
+    });
+    let hidden = measure(cx, &view, handle, "263 rows, sidebar hidden");
+
+    let removed = full - hidden;
+    println!(
+        "frame_cost verdict: hiding the sidebar removes {removed:.2} ms of the \
+         {full:.2} ms frame ({:.1}%)",
+        removed / full * 100.0
+    );
+}

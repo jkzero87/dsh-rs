@@ -84,7 +84,7 @@ mod file_panel;
 // new session with the review request ready in the composer.
 mod review;
 // Dock-polish task STEP 3: the row tooltip's card and data.
-use sidebar::{RowTooltip, row_tooltip_card};
+use sidebar::{RowTooltip, SIDEBAR_LIST_OVERDRAW, SidebarItem, row_tooltip_card};
 #[cfg(test)]
 mod layout_test;
 
@@ -532,6 +532,13 @@ struct ChatView {
     /// The sidebar rows from the last `session/list` response, plus the live
     /// dots (piece 10 step 4b).
     rows: Vec<SessionRow>,
+    /// The 2026-12-26 task: the sidebar's rows are a virtualized list —
+    /// gpui's list state (the rows have different heights), the item
+    /// model it builds from, and the sidebar width of the last frame (a
+    /// change remeasures the list).
+    sidebar_list_state: ListState,
+    sidebar_items: Vec<SidebarItem>,
+    rendered_sidebar_width: f32,
     /// Dock-polish task STEP 3: the row tooltip's hover state. `row_hover`
     /// is the row under the pointer; hovering it schedules the show task,
     /// which draws the card 500 ms later — beside the sidebar, never over
@@ -831,6 +838,13 @@ impl ChatView {
             active: Some(first_id),
             root_focus: cx.focus_handle(),
             rows: Vec::new(),
+            // The 2026-12-26 task: the virtualized sidebar list — empty
+            // until the first `session/list` fills it. The sentinel width
+            // makes the first frame remeasure once, like the transcript's
+            // reading width.
+            sidebar_list_state: ListState::new(0, ListAlignment::Top, SIDEBAR_LIST_OVERDRAW),
+            sidebar_items: Vec::new(),
+            rendered_sidebar_width: -1.,
             // Dock-polish task STEP 3: no row hovered, no card shown.
             row_hover: None,
             row_tooltip_generation: 0,

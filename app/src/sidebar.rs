@@ -33,8 +33,6 @@ impl ChatView {
                 .unwrap_or(0);
             let tz_offset = local_utc_offset_secs();
             let today = local_day_number(now_ms, tz_offset);
-            let mut rows: Vec<AnyElement> = Vec::new();
-            let mut last_group: Option<SidebarGroup> = None;
             // Correction 1b: the time-left estimate of every running row,
             // computed before the row loop — the loop borrows `self.rows`
             // and the estimate needs `&mut self` (it writes the session's
@@ -51,440 +49,86 @@ impl ChatView {
                 let eta = self.session_eta_text(&id);
                 etas.insert(id, eta);
             }
-            for row in self.rows.iter() {
-                // Sessions task STEP 3: archived rows leave the list unless
-                // the "Archived (n)" toggle shows them, and the search
-                // field's filter hides the rest — label and folder at once.
-                if !self.row_visible(row) {
-                    continue;
-                }
-                let group = sidebar_group(local_day_number(row.updated, tz_offset), today);
-                if last_group != Some(group) {
-                    rows.push(group_header(group));
-                    last_group = Some(group);
-                }
-                let active = self.active.as_deref() == Some(row.id.as_str());
-                // Sidebar task step 2: the row's clock time, folder and kind.
-                let clock = clock_label(row.updated, tz_offset, today);
-                let folder = folder_display(&row.cwd);
-                let is_task = row.files_changed.is_some()
-                    || row.worked_ms >= TASK_ROW_MIN_WORKED_MS
-                    || row.running
-                    || row.waiting_approval;
-                // Sidebar task step 2: the live data a running row reads —
-                // the task list (done/total and the current item) and the
-                // turn's elapsed time — from the session this view knows.
-                let live = if row.running {
-                    self.sessions.get(&row.id).map(|chat| {
-                        let todos = chat.state.todos.clone().unwrap_or_default();
-                        // STEP 1 of the status strip task: the same pure
-                        // count as the composer's task line — the word and
-                        // the current position ("STEP 3/4"), not the
-                        // finished count.
-                        let count = step_count(&todos, chat.state.todos_stale);
-                        let elapsed = elapsed_label(chat.started);
-                        RunningLive {
-                            step_text: count
-                                .as_ref()
-                                .map(|c| format!("{} {}/{}", c.word, c.current, c.total)),
-                            // Rustia redesign 2 (Juan 2026-12-24): the same
-                            // fraction the title bar's steps use —
-                            // `StepCount::progress` — for the running card's
-                            // progress bar. None with no task list: the bar
-                            // does not draw.
-                            progress: count.as_ref().map(|c| c.progress as f32),
-                            // Window dock task STEP 2: the step text next to
-                            // the counter already says "STEP 3/4" — the item
-                            // text does not repeat it (display only).
-                            current: count
-                                .and_then(|c| c.current_content)
-                                .map(|text| strip_step_prefix(&text)),
-                            elapsed,
-                            // Correction 1b: filled below, from the row's
-                            // own session.
-                            eta: None,
-                        }
-                    })
-                } else {
-                    None
-                };
-                // Correction 1b: the row's own time-left estimate, read from
-                // the table computed above.
-                let mut live = live;
-                if let Some(l) = live.as_mut() {
-                    l.eta = etas.get(&row.id).cloned().flatten();
-                }
-                let weak_row = weak.clone();
-                let session_id = row.id.clone();
-                // Rustia redesign 2 (Juan 2026-12-24): every row is a card —
-                // radius 10, a 1 px edge, 12 px by 10 px of padding. The open
-                // session and the running one carry the lit colours; the card
-                // waiting for approval wears the amber edge. The 3 px bar on
-                // the active row's left edge goes away. Neon over darkness
-                // point 3 (Juan 2026-12-24): the waiting card keeps the
-                // normal fill and shadows — only its edge goes amber.
-                let card_open = active || row.running;
-                let card_bg = if card_open && !row.waiting_approval {
-                    theme::nn_row_open_bg()
-                } else {
-                    theme::nn_row_card_bg()
-                };
-                let card_border = if row.waiting_approval {
-                    theme::nn_amber()
-                } else if card_open {
-                    theme::nn_cyan()
-                } else {
-                    theme::nn_row_card_border()
-                };
-                // Neon over darkness point 3 (Juan 2026-12-24): the title's
-                // colour reads the state — the open, running and waiting
-                // cards keep today's pale pink, the normal card's title goes
-                // #D8BCC9.
-                let title_color = if active || row.running || row.waiting_approval {
-                    theme::nn_new_session_text()
-                } else {
-                    theme::nn_row_title()
-                };
-                // Sidebar task step 2, dock-polish task STEP 3: the hover
-                // tooltip — full label, full path, turns, worked time,
-                // finish clock and change reports. The hover opens the card
-                // beside the sidebar after 500 ms (the show task in
-                // ChatView); the row's bounds feed its placement.
-                //
-                // The tooltip bug (Juan 2026-12-24): GPUI keeps the last
-                // pointer position, so once the pointer leaves the window the
-                // next redraw would count the row under the old position as
-                // hovered again and the tooltip card would come back. The
-                // hover listener and the hover style attach only while the
-                // pointer is inside the window; without the listener the
-                // row's hover state stays false, and the tooltip works again
-                // when the pointer returns.
-                let pointer_in = pointer_inside(window);
-                let tooltip_data = RowTooltip {
-                    id: row.id.clone(),
-                    label: row.label.clone(),
-                    path: row.cwd.clone(),
-                    turns: row.turns,
-                    worked_ms: row.worked_ms,
-                    clock: clock.clone(),
-                    files_changed: row.files_changed,
-                    added: row.added,
-                    removed: row.removed,
-                };
-                let mut row_el = div()
-                    .id(format!("session-row-{}", row.id))
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(card_border)
-                    .bg(card_bg)
-                    .cursor_pointer()
-                    .on_prepaint({
-                        let probe = probe.clone();
-                        let key = format!("session-row-{}", row.id);
-                        move |bounds, _, _| {
-                            probe.borrow_mut().insert(key.clone(), bounds);
-                        }
-                    });
-                if pointer_in {
-                    let weak_hover = weak.clone();
-                    let hover_id = row.id.clone();
-                    row_el = row_el.on_hover(move |hovered: &bool, _: &mut Window, cx: &mut App| {
-                        let Some(view) = weak_hover.upgrade() else {
-                            return;
-                        };
-                        let data = tooltip_data.clone();
-                        let id = hover_id.clone();
-                        view.update(cx, move |v, cx| {
-                            if *hovered {
-                                v.row_hover = Some(id.clone());
-                                v.show_row_tooltip_after_delay(data, cx);
-                                // Sessions task STEP 3: the hover "⋯" button
-                                // reads `row_hover` — the repaint it needs
-                                // comes from here.
-                                cx.notify();
-                            } else {
-                                v.row_hover_leave(&id, cx);
-                                cx.notify();
+            // The 2026-12-26 task: the rows are a virtualized list —
+            // gpui's `list` builds only the visible rows (plus a little
+            // overdraw), so a frame pays for a dozen cards, not for every
+            // session in the list. The item model — the group labels and
+            // the rows, in today's order — drives the ListState.
+            let items = self.build_sidebar_items(tz_offset, today);
+            self.sync_sidebar_list(&items);
+            // The 2026-12-26 task: a sidebar width change remeasures the
+            // list — the rows' heights depend on the width (a task row's
+            // title wraps) and the scroll position stays proportional.
+            // The sentinel (-1) makes the first frame "change" the
+            // width, like the transcript's reading width.
+            if (sidebar_width - self.rendered_sidebar_width).abs() > 0.5 {
+                self.rendered_sidebar_width = sidebar_width;
+                self.sidebar_list_state.remeasure();
+            }
+            // The list element: one item per model entry, built only
+            // while visible. The render closure reads the view through
+            // the weak handle — it runs after this frame's borrow of
+            // `self` is over, like the row menus. The wrapper carries
+            // the 8 px of side padding and the 10 px of spacing the flex
+            // column's gap used to carry: gpui's list lays rows out at
+            // the full width and offsets only vertically, so the
+            // horizontal part rides on every row.
+            let item_count = self.sidebar_items.len();
+            let weak_row = weak.clone();
+            let probe_row = probe.clone();
+            let etas = Rc::new(RefCell::new(etas));
+            let rows_list = list(
+                self.sidebar_list_state.clone(),
+                move |index: usize, window: &mut Window, cx: &mut App| {
+                    let Some(view) = weak_row.upgrade() else {
+                        return div().into_any_element();
+                    };
+                    view.read_with(cx, |view, _cx| {
+                        let pointer_in = pointer_inside(window);
+                        let content = match view.sidebar_items.get(index) {
+                            Some(SidebarItem::Group(group)) => group_header(*group),
+                            Some(SidebarItem::Row { ix, .. }) => {
+                                let Some(row) = view.rows.get(*ix) else {
+                                    return div().into_any_element();
+                                };
+                                let live = view.sidebar_live(row, &etas);
+                                let clock = clock_label(row.updated, tz_offset, today);
+                                view.sidebar_row_element(
+                                    row,
+                                    live,
+                                    pointer_in,
+                                    &probe_row,
+                                    &weak_row,
+                                    &clock,
+                                )
                             }
-                        });
-                    });
-                    // Hover: the card's edge goes cyan (the open session is
-                    // already cyan, so it does not change there).
-                    row_el = row_el.hover(|style| style.border_color(theme::nn_cyan()));
-                }
-                row_el = row_el.on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    if let Some(view) = weak_row.upgrade() {
-                        view.update(cx, |v, cx| v.open_session(&session_id, cx));
-                    }
-                });
-                // Neon over darkness point 3 (Juan 2026-12-24): every card
-                // carries two shadows — a soft glow and a black drop — and
-                // the glow's colour and size read the state: the normal
-                // card's #22E4F2 at 0x1A with 10 px blur, the open session's
-                // at 0x55 with 14 px, the running one at 0x80 with 16 px;
-                // the waiting card keeps the normal glow. The black one —
-                // #000000 at 0xBF, 12 px blur, 4 px down — stays on all of
-                // them.
-                let (glow, glow_blur) = if row.waiting_approval {
-                    (theme::nn_row_card_glow(), 10.)
-                } else if row.running {
-                    (theme::nn_row_running_glow(), 16.)
-                } else if card_open {
-                    (theme::nn_row_open_glow(), 14.)
-                } else {
-                    (theme::nn_row_card_glow(), 10.)
-                };
-                row_el = row_el.shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), glow).blur_radius(px(glow_blur)),
-                    BoxShadow::new(px(0.), px(4.), theme::nn_row_card_shadow())
-                        .blur_radius(px(12.)),
-                ]);
-                // Sidebar task step 2: the row's content by kind. Sessions
-                // task STEP 3: a renamed row's content is the rename text
-                // box instead — the label edits in place.
-                let renaming_row = self.renaming.as_deref() == Some(row.id.as_str());
-                if renaming_row {
-                    row_el = row_el.child(
+                            Some(SidebarItem::HitsHeader) => hits_header(),
+                            Some(SidebarItem::Hit { id }) => {
+                                let Some(hit) =
+                                    view.search_hits.iter().find(|h| &h.session_id == id)
+                                else {
+                                    return div().into_any_element();
+                                };
+                                view.sidebar_hit_element(hit, &weak_row)
+                            }
+                            Some(SidebarItem::ArchivedToggle) => {
+                                view.sidebar_archived_toggle(&weak_row)
+                            }
+                            None => div().into_any_element(),
+                        };
+                        // The last row keeps the list's bottom edge, like
+                        // the flex column's gap left the last child.
                         div()
                             .w_full()
-                            .child(
-                                Input::new(&self.rename_input)
-                                    .appearance(false)
-                                    .w_full(),
-                            ),
-                    );
-                } else if row.running {
-                    row_el = row_el.children(running_row_children(row, live.as_ref(), &clock, title_color));
-                } else if is_task {
-                    row_el = row_el.children(task_row_children(row, &clock, &folder, title_color));
-                } else {
-                    row_el = row_el.children(quick_row_children(row, &clock));
-                }
-                // Rustia redesign 2 (Juan 2026-12-24): the running card
-                // carries a 5 px rounded progress bar at its bottom — track
-                // #17474D, fill #FFB347 — with the same fraction the title
-                // bar uses for its steps. No bar when the session has no
-                // steps. The bar sits inside the card's 10 px corner radius
-                // on each side so it stays within the card's straight bottom
-                // edge.
-                if row.running {
-                    if let Some(fraction) = live.as_ref().and_then(|live| live.progress) {
-                        row_el = row_el.child(
-                            div()
-                                .absolute()
-                                .left(px(10.))
-                                .right(px(10.))
-                                .bottom_0()
-                                .h(px(5.))
-                                .rounded_full()
-                                .bg(theme::nn_progress_track())
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(fraction))
-                                        .rounded_full()
-                                        .bg(theme::nn_progress_fill()),
-                                ),
-                        );
-                    }
-                }
-                // Sessions task STEP 3: rename edits the label in place —
-                // Enter saves, Esc cancels, and an empty text brings back
-                // the automatic label (the engine's empty title removes the
-                // custom one). The keys are captured on the row wrapper,
-                // like the composer captures them for the "@" popup: while
-                // the row renames they act and stop; otherwise they pass.
-                let weak_rename_enter = weak.clone();
-                let weak_rename_escape = weak.clone();
-                row_el = row_el
-                    .capture_action(move |_: &InputEnter, window: &mut Window, cx: &mut App| {
-                        let Some(view) = weak_rename_enter.upgrade() else {
-                            return;
-                        };
-                        if view.read(cx).renaming.is_some() {
-                            view.update(cx, |view, cx| view.save_rename(window, cx));
-                            cx.stop_propagation();
-                        }
+                            .px(px(8.))
+                            .when(index + 1 < item_count, |this| this.pb(px(10.)))
+                            .child(content)
+                            .into_any_element()
                     })
-                    .capture_action(move |_: &InputEscape, window: &mut Window, cx: &mut App| {
-                        let Some(view) = weak_rename_escape.upgrade() else {
-                            return;
-                        };
-                        if view.read(cx).renaming.is_some() {
-                            view.update(cx, |view, cx| view.cancel_rename(window, cx));
-                            cx.stop_propagation();
-                        }
-                    });
-                // Sessions task STEP 3: the "⋯" button appears on hover and
-                // opens the row's menu — the same builder the right click
-                // uses. The wrapper stops the press from reaching the row:
-                // a ⋯ press must not open the session.
-                if !renaming_row && self.row_hover.as_deref() == Some(row.id.as_str()) {
-                    let weak_more = weak.clone();
-                    let more_id = row.id.clone();
-                    let more_archived = row.archived;
-                    let more_can_archive = !row.running && !row.waiting_approval;
-                    row_el = row_el.child(
-                        div()
-                            // The id makes the wrapper stateful, which is
-                            // what carries the fluent `on_click` in this
-                            // gpui; the stop keeps a ⋯ press from opening
-                            // the session underneath.
-                            .id(format!("row-more-wrap-{}", row.id))
-                            .absolute()
-                            .right(px(6.))
-                            .top_0()
-                            .bottom_0()
-                            .flex()
-                            .items_center()
-                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                cx.stop_propagation();
-                            })
-                            .child(
-                                Button::new(format!("row-more-{}", row.id))
-                                    .label("⋯")
-                                    .text()
-                                    .text_color(theme::nn_dim_ink())
-                                    .dropdown_menu(move |menu, window, cx| {
-                                        ChatView::row_menu(
-                                            menu,
-                                            &weak_more,
-                                            &more_id,
-                                            more_archived,
-                                            more_can_archive,
-                                            window,
-                                            cx,
-                                        )
-                                    }),
-                            )
-                            // Observed like the row: the layout test
-                            // clicks the wrapper by id and checks the
-                            // press never opened the session.
-                            .test_support(),
-                    );
-                }
-                // Sessions task STEP 3: the right click opens the row's
-                // menu — the same builder the hover "⋯" button uses.
-                let weak_menu = weak.clone();
-                let menu_id = row.id.clone();
-                let menu_archived = row.archived;
-                let menu_can_archive = !row.running && !row.waiting_approval;
-                // context_menu wraps the row, so it shadows the binding
-                // instead of reassigning it. The row registers for UI
-                // observation (`.test_support()` — transparent in
-                // production, an observation node under test): the layout
-                // tests right click it by id.
-                let row_el = row_el
-                    .test_support()
-                    .context_menu(move |menu, window, cx| {
-                    ChatView::row_menu(
-                        menu,
-                        &weak_menu,
-                        &menu_id,
-                        menu_archived,
-                        menu_can_archive,
-                        window,
-                        cx,
-                    )
-                });
-                rows.push(row_el.into_any_element());
-            }
-            // Sessions task STEP 3: the "In conversations" section — the
-            // `session/search` hits the live filter does not already show
-            // (they were found by their content alone), under the group
-            // heading, each with its snippet: muted text, the match in
-            // cyan. Rustia redesign 2 (Juan 2026-12-24): the heading takes
-            // the group-heading style — 16 px bold, nn_dim_ink.
-            let hits = self.conversation_hits();
-            if !hits.is_empty() {
-                rows.push(
-                    div()
-                        .id("in-conversations")
-                        .px_3()
-                        .pt_3()
-                        .pb_1()
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::nn_dim_ink())
-                        .child("In conversations")
-                        .test_support()
-                        .into_any_element(),
-                );
-                for hit in hits {
-                    let weak_hit = weak.clone();
-                    let hit_id = hit.session_id.clone();
-                    let hit_label = if hit.label.is_empty() {
-                        "untitled".to_string()
-                    } else {
-                        hit.label.clone()
-                    };
-                    let snippet = hit.snippet.clone();
-                    let query = self.session_filter.clone();
-                    let mut hit_el = div()
-                        .id(format!("in-conversation-{}", hit.session_id))
-                        .px_3()
-                        .py_1()
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                            if let Some(view) = weak_hit.upgrade() {
-                                view.update(cx, |v, cx| v.open_session(&hit_id, cx));
-                            }
-                        });
-                    hit_el = hit_el.child(
-                        div()
-                            .text_size(px(13.))
-                            .child(row_muted(hit_label)),
-                    );
-                    hit_el = hit_el.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .text_size(px(12.))
-                            .children(
-                                session_actions::snippet_spans(&snippet, &query)
-                                    .into_iter()
-                                    .map(|(text, is_match)| {
-                                        let color = if is_match {
-                                            theme::nn_cyan()
-                                        } else {
-                                            theme::nn_dim_ink()
-                                        };
-                                        div().text_color(color).child(text).into_any_element()
-                                    }),
-                            ),
-                    );
-                    rows.push(hit_el.test_support().into_any_element());
-                }
-            }
-            // Sessions task STEP 3: the "Archived (n)" toggle at the bottom
-            // of the list — muted; a click shows or hides the archived rows.
-            let archived_count = self.archived_count();
-            if archived_count > 0 {
-                let weak_toggle = weak.clone();
-                rows.push(
-                    div()
-                        .id("archived-toggle")
-                        .px_3()
-                        .py_1()
-                        .cursor_pointer()
-                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                            if let Some(view) = weak_toggle.upgrade() {
-                                view.update(cx, |view, cx| view.toggle_show_archived(cx));
-                            }
-                        })
-                        .child(row_muted(format!("Archived ({archived_count})")))
-                        .test_support()
-                        .into_any_element(),
-                );
-            }
+                },
+            )
+            .size_full()
+            .min_h_0();
             // Piece 10 step 5: the frosted sidebar of skin.css — the
             // pre-blurred wallpaper under a `#040E14C7` wash, and the neon
             // edge where the skin draws a cyan→magenta border-image. The
@@ -743,17 +387,18 @@ impl ChatView {
                             }
                         })
                         .child(
-                            // Rustia redesign 2 (Juan 2026-12-24): the list
-                            // keeps 8 px of side padding, and the cards sit
-                            // 10 px apart.
+                            // The 2026-12-26 task: the virtualized list —
+                            // the viewport carries the scrollbar; the rows
+                            // carry their own 8 px of side padding and the
+                            // 10 px of spacing (the wrapper of the render
+                            // closure above). Rustia redesign 2 (Juan
+                            // 2026-12-24): the list keeps 8 px of side
+                            // padding, and the cards sit 10 px apart.
                             div()
                                 .size_full()
-                                .overflow_y_scrollbar()
-                                .px(px(8.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(10.))
-                                .children(rows),
+                                .min_w_0()
+                                .child(rows_list)
+                                .vertical_scrollbar(&self.sidebar_list_state),
                         ),
                 )
                 // Sidebar task step 3: the drag handle on the right edge,
@@ -764,6 +409,546 @@ impl ChatView {
         });
 
         sidebar
+    }
+
+    /// The 2026-12-26 task: the sidebar list's item model — the group
+    /// labels and the rows, in today's order, then the "In conversations"
+    /// heading with its hits and the "Archived (n)" toggle. The list
+    /// builds only the visible items (plus a little overdraw); this model
+    /// drives the splice: a row's entry carries its index in `rows` and
+    /// its height key, so a change to either splices the list and the row
+    /// is measured again.
+    fn build_sidebar_items(&self, tz_offset: i64, today: i64) -> Vec<SidebarItem> {
+        let mut items: Vec<SidebarItem> = Vec::new();
+        let mut last_group: Option<SidebarGroup> = None;
+        for (ix, row) in self.rows.iter().enumerate() {
+            // Sessions task STEP 3: archived rows leave the list unless
+            // the "Archived (n)" toggle shows them, and the search
+            // field's filter hides the rest — label and folder at once.
+            if !self.row_visible(row) {
+                continue;
+            }
+            let group = sidebar_group(local_day_number(row.updated, tz_offset), today);
+            if last_group != Some(group) {
+                items.push(SidebarItem::Group(group));
+                last_group = Some(group);
+            }
+            items.push(SidebarItem::Row {
+                ix,
+                key: self.row_height_key(row),
+            });
+        }
+        // Sessions task STEP 3: the "In conversations" section — the
+        // `session/search` hits the live filter does not already show
+        // (they were found by their content alone), under the group
+        // heading, each with its snippet: muted text, the match in
+        // cyan. Rustia redesign 2 (Juan 2026-12-24): the heading takes
+        // the group-heading style — 16 px bold, nn_dim_ink.
+        let hits = self.conversation_hits();
+        if !hits.is_empty() {
+            items.push(SidebarItem::HitsHeader);
+            for hit in hits {
+                items.push(SidebarItem::Hit {
+                    id: hit.session_id.clone(),
+                });
+            }
+        }
+        // Sessions task STEP 3: the "Archived (n)" toggle at the bottom
+        // of the list — muted; a click shows or hides the archived rows.
+        if self.archived_count() > 0 {
+            items.push(SidebarItem::ArchivedToggle);
+        }
+        items
+    }
+
+    /// The 2026-12-26 task: sync the ListState with the item model. An
+    /// empty model resets (there is nothing to scroll); a filled one
+    /// splices the first-to-last differing range — gpui's splice keeps
+    /// the scroll anchor (proportional below the range, at its start
+    /// inside), so a refresh that reorders rows keeps the position.
+    fn sync_sidebar_list(&mut self, items: &[SidebarItem]) {
+        if items == self.sidebar_items.as_slice() {
+            return;
+        }
+        let old_len = self.sidebar_items.len();
+        if old_len == 0 {
+            self.sidebar_list_state.reset(items.len());
+        } else if items.is_empty() {
+            self.sidebar_list_state.splice(0..old_len, 0);
+        } else {
+            let mut first: Option<usize> = None;
+            let mut last: Option<usize> = None;
+            for ix in 0..old_len.max(items.len()) {
+                if self.sidebar_items.get(ix) != items.get(ix) {
+                    first.get_or_insert(ix);
+                    last = Some(ix);
+                }
+            }
+            if let (Some(first), Some(last)) = (first, last) {
+                self.sidebar_list_state
+                    .splice(first..last + 1, items.len() - first);
+            }
+        }
+        self.sidebar_items = items.to_vec();
+    }
+
+    /// The 2026-12-26 task: the height-relevant facts of a row — the
+    /// shape (quick / task / running), whether a running row carries its
+    /// current task item, and the label's length (a task row's title
+    /// wraps to two lines). The item model carries it, so a change
+    /// splices the list and the row is measured again — the cached
+    /// height of a row that changed shape off screen would clip it.
+    fn row_height_key(&self, row: &SessionRow) -> RowHeightKey {
+        let kind = if row.running {
+            RowKind::Running
+        } else if row.files_changed.is_some()
+            || row.worked_ms >= TASK_ROW_MIN_WORKED_MS
+            || row.waiting_approval
+        {
+            RowKind::Task
+        } else {
+            RowKind::Quick
+        };
+        let has_current = kind == RowKind::Running
+            && self
+                .sessions
+                .get(&row.id)
+                .and_then(|chat| {
+                    step_count(
+                        chat.state.todos.as_deref().unwrap_or_default(),
+                        chat.state.todos_stale,
+                    )
+                })
+                .is_some_and(|count| count.current_content.is_some());
+        RowHeightKey {
+            kind,
+            has_current,
+            title_len: row.label.len(),
+        }
+    }
+
+    /// The live data a running row reads (sidebar task step 2,
+    /// correction 1b): the task list (done/total and the current item),
+    /// the turn's elapsed time and the row's own time-left estimate —
+    /// from the session this view knows and the table
+    /// [`ChatView::sidebar_block`] computed.
+    fn sidebar_live(
+        &self,
+        row: &SessionRow,
+        etas: &Rc<RefCell<HashMap<String, Option<String>>>>,
+    ) -> Option<RunningLive> {
+        if !row.running {
+            return None;
+        }
+        let mut live = self.sessions.get(&row.id).map(|chat| {
+            let todos = chat.state.todos.clone().unwrap_or_default();
+            // STEP 1 of the status strip task: the same pure
+            // count as the composer's task line — the word and
+            // the current position ("STEP 3/4"), not the
+            // finished count.
+            let count = step_count(&todos, chat.state.todos_stale);
+            let elapsed = elapsed_label(chat.started);
+            RunningLive {
+                step_text: count
+                    .as_ref()
+                    .map(|c| format!("{} {}/{}", c.word, c.current, c.total)),
+                // Rustia redesign 2 (Juan 2026-12-24): the same
+                // fraction the title bar's steps use —
+                // `StepCount::progress` — for the running card's
+                // progress bar. None with no task list: the bar
+                // does not draw.
+                progress: count.as_ref().map(|c| c.progress as f32),
+                // Window dock task STEP 2: the step text next to
+                // the counter already says "STEP 3/4" — the item
+                // text does not repeat it (display only).
+                current: count
+                    .and_then(|c| c.current_content)
+                    .map(|text| strip_step_prefix(&text)),
+                elapsed,
+                // Correction 1b: filled below, from the row's
+                // own session.
+                eta: None,
+            }
+        })?;
+        // Correction 1b: the row's own time-left estimate, read from
+        // the table computed above.
+        live.eta = etas.borrow().get(&row.id).cloned().flatten();
+        Some(live)
+    }
+
+    /// One sidebar row's card (Rustia redesign 2, Juan 2026-12-24) — the
+    /// three kinds and the rename box exactly as the list drew them
+    /// before virtualization (the 2026-12-26 task): the list builds only
+    /// the visible rows, and this builds one.
+    fn sidebar_row_element(
+        &self,
+        row: &SessionRow,
+        live: Option<RunningLive>,
+        pointer_in: bool,
+        probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+        weak: &WeakEntity<ChatView>,
+        clock: &str,
+    ) -> AnyElement {
+        let active = self.active.as_deref() == Some(row.id.as_str());
+        // Sidebar task step 2: the row's folder and kind.
+        let folder = folder_display(&row.cwd);
+        let is_task = row.files_changed.is_some()
+            || row.worked_ms >= TASK_ROW_MIN_WORKED_MS
+            || row.running
+            || row.waiting_approval;
+        let weak_row = weak.clone();
+        let session_id = row.id.clone();
+        // Rustia redesign 2 (Juan 2026-12-24): every row is a card —
+        // radius 10, a 1 px edge, 12 px by 10 px of padding. The open
+        // session and the running one carry the lit colours; the card
+        // waiting for approval wears the amber edge. The 3 px bar on
+        // the active row's left edge goes away. Neon over darkness
+        // point 3 (Juan 2026-12-24): the waiting card keeps the
+        // normal fill and shadows — only its edge goes amber.
+        let card_open = active || row.running;
+        let card_bg = if card_open && !row.waiting_approval {
+            theme::nn_row_open_bg()
+        } else {
+            theme::nn_row_card_bg()
+        };
+        let card_border = if row.waiting_approval {
+            theme::nn_amber()
+        } else if card_open {
+            theme::nn_cyan()
+        } else {
+            theme::nn_row_card_border()
+        };
+        // Neon over darkness point 3 (Juan 2026-12-24): the title's
+        // colour reads the state — the open, running and waiting
+        // cards keep today's pale pink, the normal card's title goes
+        // #D8BCC9.
+        let title_color = if active || row.running || row.waiting_approval {
+            theme::nn_new_session_text()
+        } else {
+            theme::nn_row_title()
+        };
+        // Sidebar task step 2, dock-polish task STEP 3: the hover
+        // tooltip — full label, full path, turns, worked time,
+        // finish clock and change reports. The hover opens the card
+        // beside the sidebar after 500 ms (the show task in
+        // ChatView); the row's bounds feed its placement.
+        //
+        // The tooltip bug (Juan 2026-12-24): GPUI keeps the last
+        // pointer position, so once the pointer leaves the window the
+        // next redraw would count the row under the old position as
+        // hovered again and the tooltip card would come back. The
+        // hover listener and the hover style attach only while the
+        // pointer is inside the window; without the listener the
+        // row's hover state stays false, and the tooltip works again
+        // when the pointer returns.
+        let tooltip_data = RowTooltip {
+            id: row.id.clone(),
+            label: row.label.clone(),
+            path: row.cwd.clone(),
+            turns: row.turns,
+            worked_ms: row.worked_ms,
+            clock: clock.to_string(),
+            files_changed: row.files_changed,
+            added: row.added,
+            removed: row.removed,
+        };
+        let mut row_el = div()
+            .id(format!("session-row-{}", row.id))
+            .relative()
+            .flex()
+            .flex_col()
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(card_border)
+            .bg(card_bg)
+            .cursor_pointer()
+            .on_prepaint({
+                let probe = probe.clone();
+                let key = format!("session-row-{}", row.id);
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert(key.clone(), bounds);
+                }
+            });
+        if pointer_in {
+            let weak_hover = weak.clone();
+            let hover_id = row.id.clone();
+            row_el = row_el.on_hover(move |hovered: &bool, _: &mut Window, cx: &mut App| {
+                let Some(view) = weak_hover.upgrade() else {
+                    return;
+                };
+                let data = tooltip_data.clone();
+                let id = hover_id.clone();
+                view.update(cx, move |v, cx| {
+                    if *hovered {
+                        v.row_hover = Some(id.clone());
+                        v.show_row_tooltip_after_delay(data, cx);
+                        // Sessions task STEP 3: the hover "⋯" button
+                        // reads `row_hover` — the repaint it needs
+                        // comes from here.
+                        cx.notify();
+                    } else {
+                        v.row_hover_leave(&id, cx);
+                        cx.notify();
+                    }
+                });
+            });
+            // Hover: the card's edge goes cyan (the open session is
+            // already cyan, so it does not change there).
+            row_el = row_el.hover(|style| style.border_color(theme::nn_cyan()));
+        }
+        row_el = row_el.on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            if let Some(view) = weak_row.upgrade() {
+                view.update(cx, |v, cx| v.open_session(&session_id, cx));
+            }
+        });
+        // Neon over darkness point 3 (Juan 2026-12-24): every card
+        // carries two shadows — a soft glow and a black drop — and
+        // the glow's colour and size read the state: the normal
+        // card's #22E4F2 at 0x1A with 10 px blur, the open session's
+        // at 0x55 with 14 px, the running one at 0x80 with 16 px;
+        // the waiting card keeps the normal glow. The black one —
+        // #000000 at 0xBF, 12 px blur, 4 px down — stays on all of
+        // them.
+        let (glow, glow_blur) = if row.waiting_approval {
+            (theme::nn_row_card_glow(), 10.)
+        } else if row.running {
+            (theme::nn_row_running_glow(), 16.)
+        } else if card_open {
+            (theme::nn_row_open_glow(), 14.)
+        } else {
+            (theme::nn_row_card_glow(), 10.)
+        };
+        row_el = row_el.shadow(vec![
+            BoxShadow::new(px(0.), px(0.), glow).blur_radius(px(glow_blur)),
+            BoxShadow::new(px(0.), px(4.), theme::nn_row_card_shadow())
+                .blur_radius(px(12.)),
+        ]);
+        // Sidebar task step 2: the row's content by kind. Sessions
+        // task STEP 3: a renamed row's content is the rename text
+        // box instead — the label edits in place.
+        let renaming_row = self.renaming.as_deref() == Some(row.id.as_str());
+        if renaming_row {
+            row_el = row_el.child(
+                div()
+                    .w_full()
+                    .child(
+                        Input::new(&self.rename_input)
+                            .appearance(false)
+                            .w_full(),
+                    ),
+            );
+        } else if row.running {
+            row_el = row_el.children(running_row_children(row, live.as_ref(), clock, title_color));
+        } else if is_task {
+            row_el = row_el.children(task_row_children(row, clock, &folder, title_color));
+        } else {
+            row_el = row_el.children(quick_row_children(row, clock));
+        }
+        // Rustia redesign 2 (Juan 2026-12-24): the running card
+        // carries a 5 px rounded progress bar at its bottom — track
+        // #17474D, fill #FFB347 — with the same fraction the title
+        // bar uses for its steps. No bar when the session has no
+        // steps. The bar sits inside the card's 10 px corner radius
+        // on each side so it stays within the card's straight bottom
+        // edge.
+        if row.running {
+            if let Some(fraction) = live.as_ref().and_then(|live| live.progress) {
+                row_el = row_el.child(
+                    div()
+                        .absolute()
+                        .left(px(10.))
+                        .right(px(10.))
+                        .bottom_0()
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(theme::nn_progress_track())
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(fraction))
+                                .rounded_full()
+                                .bg(theme::nn_progress_fill()),
+                        ),
+                );
+            }
+        }
+        // Sessions task STEP 3: rename edits the label in place —
+        // Enter saves, Esc cancels, and an empty text brings back
+        // the automatic label (the engine's empty title removes the
+        // custom one). The keys are captured on the row wrapper,
+        // like the composer captures them for the "@" popup: while
+        // the row renames they act and stop; otherwise they pass.
+        let weak_rename_enter = weak.clone();
+        let weak_rename_escape = weak.clone();
+        row_el = row_el
+            .capture_action(move |_: &InputEnter, window: &mut Window, cx: &mut App| {
+                let Some(view) = weak_rename_enter.upgrade() else {
+                    return;
+                };
+                if view.read(cx).renaming.is_some() {
+                    view.update(cx, |view, cx| view.save_rename(window, cx));
+                    cx.stop_propagation();
+                }
+            })
+            .capture_action(move |_: &InputEscape, window: &mut Window, cx: &mut App| {
+                let Some(view) = weak_rename_escape.upgrade() else {
+                    return;
+                };
+                if view.read(cx).renaming.is_some() {
+                    view.update(cx, |view, cx| view.cancel_rename(window, cx));
+                    cx.stop_propagation();
+                }
+            });
+        // Sessions task STEP 3: the "⋯" button appears on hover and
+        // opens the row's menu — the same builder the right click
+        // uses. The wrapper stops the press from reaching the row:
+        // a ⋯ press must not open the session.
+        if !renaming_row && self.row_hover.as_deref() == Some(row.id.as_str()) {
+            let weak_more = weak.clone();
+            let more_id = row.id.clone();
+            let more_archived = row.archived;
+            let more_can_archive = !row.running && !row.waiting_approval;
+            row_el = row_el.child(
+                div()
+                    // The id makes the wrapper stateful, which is
+                    // what carries the fluent `on_click` in this
+                    // gpui; the stop keeps a ⋯ press from opening
+                    // the session underneath.
+                    .id(format!("row-more-wrap-{}", row.id))
+                    .absolute()
+                    .right(px(6.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        Button::new(format!("row-more-{}", row.id))
+                            .label("⋯")
+                            .text()
+                            .text_color(theme::nn_dim_ink())
+                            .dropdown_menu(move |menu, window, cx| {
+                                ChatView::row_menu(
+                                    menu,
+                                    &weak_more,
+                                    &more_id,
+                                    more_archived,
+                                    more_can_archive,
+                                    window,
+                                    cx,
+                                )
+                            }),
+                    )
+                    // Observed like the row: the layout test
+                    // clicks the wrapper by id and checks the
+                    // press never opened the session.
+                    .test_support(),
+            );
+        }
+        // Sessions task STEP 3: the right click opens the row's
+        // menu — the same builder the hover "⋯" button uses.
+        let weak_menu = weak.clone();
+        let menu_id = row.id.clone();
+        let menu_archived = row.archived;
+        let menu_can_archive = !row.running && !row.waiting_approval;
+        // context_menu wraps the row, so it shadows the binding
+        // instead of reassigning it. The row registers for UI
+        // observation (`.test_support()` — transparent in
+        // production, an observation node under test): the layout
+        // tests right click it by id.
+        let row_el = row_el
+            .test_support()
+            .context_menu(move |menu, window, cx| {
+            ChatView::row_menu(
+                menu,
+                &weak_menu,
+                &menu_id,
+                menu_archived,
+                menu_can_archive,
+                window,
+                cx,
+            )
+        });
+        row_el.into_any_element()
+    }
+
+    /// One "In conversations" hit (Sessions task STEP 3): the label (or
+    /// "untitled") over the snippet — muted text, the match in cyan.
+    fn sidebar_hit_element(
+        &self,
+        hit: &session_actions::SearchHit,
+        weak: &WeakEntity<ChatView>,
+    ) -> AnyElement {
+        let weak_hit = weak.clone();
+        let hit_id = hit.session_id.clone();
+        let hit_label = if hit.label.is_empty() {
+            "untitled".to_string()
+        } else {
+            hit.label.clone()
+        };
+        let snippet = hit.snippet.clone();
+        let query = self.session_filter.clone();
+        let mut hit_el = div()
+            .id(format!("in-conversation-{}", hit.session_id))
+            .px_3()
+            .py_1()
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                if let Some(view) = weak_hit.upgrade() {
+                    view.update(cx, |v, cx| v.open_session(&hit_id, cx));
+                }
+            });
+        hit_el = hit_el.child(
+            div()
+                .text_size(px(13.))
+                .child(row_muted(hit_label)),
+        );
+        hit_el = hit_el.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .text_size(px(12.))
+                .children(
+                    session_actions::snippet_spans(&snippet, &query)
+                        .into_iter()
+                        .map(|(text, is_match)| {
+                            let color = if is_match {
+                                theme::nn_cyan()
+                            } else {
+                                theme::nn_dim_ink()
+                            };
+                            div().text_color(color).child(text).into_any_element()
+                        }),
+                ),
+        );
+        hit_el.test_support().into_any_element()
+    }
+
+    /// The "Archived (n)" toggle at the bottom of the list (Sessions
+    /// task STEP 3) — muted; a click shows or hides the archived rows.
+    fn sidebar_archived_toggle(&self, weak: &WeakEntity<ChatView>) -> AnyElement {
+        let archived_count = self.archived_count();
+        let weak_toggle = weak.clone();
+        div()
+            .id("archived-toggle")
+            .px_3()
+            .py_1()
+            .cursor_pointer()
+            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                if let Some(view) = weak_toggle.upgrade() {
+                    view.update(cx, |view, cx| view.toggle_show_archived(cx));
+                }
+            })
+            .child(row_muted(format!("Archived ({archived_count})")))
+            .test_support()
+            .into_any_element()
     }
 
     /// Sessions task STEP 3: the sidebar's search field — the text box's
@@ -1380,6 +1565,62 @@ fn group_header(group: SidebarGroup) -> AnyElement {
         .font_weight(FontWeight::BOLD)
         .text_color(theme::nn_dim_ink())
         .child(group.label())
+        .into_any_element()
+}
+
+/// The 2026-12-26 task: one item of the virtualized sidebar list — a
+/// group label, a session row, the "In conversations" heading, a search
+/// hit or the "Archived (n)" toggle, in today's order. The list builds
+/// only the visible items (plus a little overdraw); the model drives
+/// the splice.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SidebarItem {
+    Group(SidebarGroup),
+    /// A session row: its index in `ChatView::rows` — the model is
+    /// rebuilt every frame before the list lays out, so the index is
+    /// valid while the row is built — and its height key.
+    Row { ix: usize, key: RowHeightKey },
+    HitsHeader,
+    Hit { id: String },
+    ArchivedToggle,
+}
+
+/// The height-relevant facts of a sidebar row (the 2026-12-26 task):
+/// the shape (quick / task / running), whether a running row carries
+/// its current task item, and the label's length — a task row's title
+/// wraps to two lines. The item model carries it, so a change splices
+/// the list and the row is measured again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowHeightKey {
+    kind: RowKind,
+    has_current: bool,
+    title_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowKind {
+    Quick,
+    Task,
+    Running,
+}
+
+/// The 2026-12-26 task: the list's overdraw — 40 px past the visible
+/// area ("a little"), so scrolling does not pop cards in.
+pub(crate) const SIDEBAR_LIST_OVERDRAW: Pixels = px(40.);
+
+/// The "In conversations" heading (Sessions task STEP 3) — the
+/// group-heading style: 16 px bold, nn_dim_ink.
+fn hits_header() -> AnyElement {
+    div()
+        .id("in-conversations")
+        .px_3()
+        .pt_3()
+        .pb_1()
+        .text_size(px(16.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme::nn_dim_ink())
+        .child("In conversations")
+        .test_support()
         .into_any_element()
 }
 
