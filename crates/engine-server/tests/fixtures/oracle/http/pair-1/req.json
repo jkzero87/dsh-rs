@@ -1,0 +1,1 @@
+{"model": "qwen4-35b-a3b-nvfp4", "stream": true, "messages": [{"role": "user", "content": "Say hello."}], "reasoning_effort": "off"}

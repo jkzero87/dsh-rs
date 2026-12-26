@@ -62,6 +62,13 @@ fn oracle_dir() -> PathBuf {
     workspace("scratch/e4/oracle-2")
 }
 
+/// The small invented recording the three daily-use (E5h) tests run on: the
+/// layout replay_engine.py reads, one pair, no private data — so those tests
+/// run in public. The ignored tests keep [`oracle_dir`].
+fn fixtures_oracle_dir() -> PathBuf {
+    workspace("crates/engine-server/tests/fixtures/oracle")
+}
+
 fn key_file() -> PathBuf {
     Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-key-e4c2")
 }
@@ -100,6 +107,17 @@ impl Server {
     /// Like [`start`](Self::start), with extra arguments handed to the replay
     /// engine (tests d and f: --prefill-ms, --die-after).
     fn start_with(drip_ms: Option<f64>, engine_extra: &[&str], tag: &str) -> Server {
+        Server::start_with_oracle(drip_ms, engine_extra, tag, &oracle_dir())
+    }
+
+    /// Like [`start_with`](Self::start_with), with the replay engine on the
+    /// recording `oracle` names instead of the oracle-2 folder.
+    fn start_with_oracle(
+        drip_ms: Option<f64>,
+        engine_extra: &[&str],
+        tag: &str,
+        oracle: &Path,
+    ) -> Server {
         fs::write(key_file(), format!("{TEST_KEY}\n"))
             .unwrap_or_else(|e| panic!("cannot write {}: {e}", key_file().display()));
         let stdin_log =
@@ -114,7 +132,7 @@ impl Server {
             .arg("python3")
             .arg(workspace("tools/replay_engine.py"))
             .arg("--oracle")
-            .arg(oracle_dir())
+            .arg(oracle)
             .arg("--stdin-log")
             .arg(&stdin_log);
         if let Some(ms) = drip_ms {
@@ -1380,7 +1398,7 @@ fn http_engine_death_exits() {
 #[test]
 fn http_image_request_400() {
     let _lock = port_lock();
-    let server = Server::start(None, "img");
+    let server = Server::start_with_oracle(None, &[], "img", &fixtures_oracle_dir());
     let image = serde_json::json!({
         "model": MODEL_NAME,
         "stream": true,
@@ -1407,9 +1425,9 @@ fn http_image_request_400() {
         "the 400 message must say why the image was rejected: {message}"
     );
     // The next request is served: the first recorded pair.
-    let pairs = load_pairs(&oracle_dir());
+    let pairs = load_pairs(&fixtures_oracle_dir());
     let p = &pairs[0];
-    let http_dir = oracle_dir().join("http").join(&p.request_dir);
+    let http_dir = fixtures_oracle_dir().join("http").join(&p.request_dir);
     let body = fs::read(http_dir.join("req.json"))
         .unwrap_or_else(|e| panic!("{}: {e}", http_dir.display()));
     let resp = post_dsh_style(&body);
@@ -1433,10 +1451,11 @@ fn http_image_request_400() {
 #[test]
 fn http_err_line_ends_request() {
     let _lock = port_lock();
-    let server = Server::start_with(None, &["--err-on-bgen", "1"], "errbgen");
-    let pairs = load_pairs(&oracle_dir());
+    let server =
+        Server::start_with_oracle(None, &["--err-on-bgen", "1"], "errbgen", &fixtures_oracle_dir());
+    let pairs = load_pairs(&fixtures_oracle_dir());
     let p = &pairs[0];
-    let http_dir = oracle_dir().join("http").join(&p.request_dir);
+    let http_dir = fixtures_oracle_dir().join("http").join(&p.request_dir);
     let body = fs::read(http_dir.join("req.json"))
         .unwrap_or_else(|e| panic!("{}: {e}", http_dir.display()));
     // 1. The request whose BGEN the engine answered with ERR: the body ends
@@ -1536,7 +1555,7 @@ fn get_models(with_key: bool) -> Resp {
 #[test]
 fn http_models_endpoint() {
     let _lock = port_lock();
-    let server = Server::start(None, "models");
+    let server = Server::start_with_oracle(None, &[], "models", &fixtures_oracle_dir());
     // Without the key: 401.
     let resp = get_models(false);
     assert_eq!(

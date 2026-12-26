@@ -1,0 +1,16 @@
+data: {"id": "chatcmpl-2bd8a096832e20b8dc72f232", "object": "chat.completion.chunk", "created": 1798303240, "model": "qwen4-35b-a3b-nvfp4", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-2bd8a096832e20b8dc72f232", "object": "chat.completion.chunk", "created": 1798303240, "model": "qwen4-35b-a3b-nvfp4", "choices": [{"index": 0, "delta": {"content": "Hello"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-2bd8a096832e20b8dc72f232", "object": "chat.completion.chunk", "created": 1798303240, "model": "qwen4-35b-a3b-nvfp4", "choices": [{"index": 0, "delta": {"content": " from"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-2bd8a096832e20b8dc72f232", "object": "chat.completion.chunk", "created": 1798303240, "model": "qwen4-35b-a3b-nvfp4", "choices": [{"index": 0, "delta": {"content": " the"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-2bd8a096832e20b8dc72f232", "object": "chat.completion.chunk", "created": 1798303240, "model": "qwen4-35b-a3b-nvfp4", "choices": [{"index": 0, "delta": {"content": " test"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-2bd8a096832e20b8dc72f232", "object": "chat.completion.chunk", "created": 1798303240, "model": "qwen4-35b-a3b-nvfp4", "choices": [{"index": 0, "delta": {"content": "."}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-2bd8a096832e20b8dc72f232", "object": "chat.completion.chunk", "created": 1798303240, "model": "qwen4-35b-a3b-nvfp4", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 16, "completion_tokens": 6, "total_tokens": 22, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "timings": {"cache_n": 0, "prompt_n": 16, "prompt_ms": 4.2, "prompt_per_token_ms": 0.263, "prompt_per_second": 3809.5, "predicted_n": 6, "predicted_ms": 26.4, "predicted_per_token_ms": 4.4, "predicted_per_second": 227.3, "read_ms": 4.0, "read_per_second": 4000.0, "decode_windows": 1, "decode_window_tokens": 6, "draft_n": 5, "draft_n_accepted": 4}}
+
+data: [DONE]
+

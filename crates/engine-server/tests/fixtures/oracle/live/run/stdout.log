@@ -1,0 +1,10 @@
+auto flags: resident 16.3 GB, pool-affinity auto, pool-workers 5
+INFO spill_experts=0 spill_total=10240 spill_bytes=0
+INFO elastic_kv_ceiling=131072
+INFO logit_bias=248320 context=131072 spec=8 mtp_max=8 lookup=3 batch_slots=1 slot_cache=1 slot0_solo=1 solo_any_slot=1 continuous=1 slot_bias=1 engine=0.9.0
+INFO eos_ids=248044,248046
+INFO text_prompt=1
+INFO commit=0000000000 cpu_l3=0-7
+INFO quant=NVFP4 gpus=0000:00:00.0 kv=int8 kv_resident=0 expert_slots=6928 expert_cache_mib=11692
+READY 131072 stop
+PROMPT 1 16
