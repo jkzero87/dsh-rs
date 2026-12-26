@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel><title>Bing: invented query</title><link>http://www.bing.com:80/search?q=invented+query</link><description>Search results</description>
+<item><title>First invented page</title><link>https://example.com/first/?a=1&amp;b=2</link><description>Text of the first page.</description></item>
+<item><title>Salt &amp; Pepper - Example</title><link>https://example.org/salt</link><description>A &quot;quoted&quot; word.</description></item>
+<item><title>Third page</title><link>https://example.net/third</link><description>Text of the third page.</description></item>
+</channel></rss>

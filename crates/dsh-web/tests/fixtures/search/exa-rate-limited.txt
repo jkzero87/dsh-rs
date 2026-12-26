@@ -1,0 +1,3 @@
+event: message
+data: {"result": {"_meta": {"ai.exa/rateLimited": true}, "content": [{"type": "text", "text": "Invented notice: the free limit of this search is used up.\n\nFix: wait a while, or make an account to get a limit of your own."}], "isError": true}, "jsonrpc": "2.0", "id": 1}
+

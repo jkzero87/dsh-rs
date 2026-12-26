@@ -1,0 +1,3 @@
+event: message
+data: {"result": {"content": [{"type": "text", "text": "Title: First invented page\nURL: https://example.com/first\nPublished: N/A\nAuthor: N/A\nHighlights:\nText of the first page.\n\nTitle: Second invented page\nURL: https://example.org/second\nPublished: N/A\nAuthor: N/A\nHighlights:\nText of the second page.\n"}]}, "jsonrpc": "2.0", "id": 1}
+

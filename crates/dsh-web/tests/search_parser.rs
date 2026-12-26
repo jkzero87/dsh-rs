@@ -1,5 +1,5 @@
-//! Unit tests of the W2 search parsers, fully offline, on the raw responses saved under
-//! scratch/web/search/ (STEP 2/3 of the W2 task).
+//! Unit tests of the W2 search parsers, fully offline, on small answers in the format of each
+//! engine, with invented text (tests/fixtures/search/).
 
 use std::path::PathBuf;
 
@@ -8,83 +8,54 @@ use dsh_web::search::{
     WebResult,
 };
 
-fn saved(name: &str, i: usize) -> String {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    std::fs::read_to_string(root.join("scratch/web/search").join(name).join(format!("{i:02}.txt")))
-        .unwrap_or_else(|e| panic!("read {name}/{i:02}.txt: {e}"))
-}
-
-fn saved_xml(name: &str, i: usize) -> String {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    std::fs::read_to_string(root.join("scratch/web/search").join(name).join(format!("{i:02}.xml")))
-        .unwrap_or_else(|e| panic!("read {name}/{i:02}.xml: {e}"))
-}
-
-fn saved_html(name: &str, i: usize) -> String {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    std::fs::read_to_string(root.join("scratch/web/search").join(name).join(format!("{i:02}.html")))
-        .unwrap_or_else(|e| panic!("read {name}/{i:02}.html: {e}"))
+fn fixture(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/search").join(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
 #[test]
 fn bing_rss_parses_title_url_snippet() {
-    // bing-rss 04.xml (hit query q04): 10 items, entity-encoded title present.
-    let body = saved_xml("bing-rss", 4);
-    let items = parse_bing_rss(&body).expect("bing-rss must parse");
-    assert_eq!(items.len(), 10, "q04 returns 10 items");
-    assert_eq!(items[0].title.as_deref(), Some("GitHub - anthropics/rattle"));
-    assert!(items[0].url.starts_with("https://github.com/anthropics/rattle/"));
-    assert!(items[0].snippet.as_deref().unwrap_or("").contains("Rattle"));
-    // an item whose title is "RATTLE Definition &amp; Meaning - Merriam-Webster"
-    let ent = items.iter().find(|it| it.url.contains("merriam-webster.com")).expect("merriam-webster item");
-    assert_eq!(ent.title.as_deref(), Some("RATTLE Definition & Meaning - Merriam-Webster"));
-    // every result has a real URL and a non-empty title
-    for it in &items {
-        assert!(it.url.starts_with("http"), "real URL: {}", it.url);
-        assert!(it.title.as_deref().unwrap_or("").len() > 1);
-    }
+    let items = parse_bing_rss(&fixture("bing.xml")).expect("bing-rss must parse");
+    let titles: Vec<_> = items.iter().map(|it| it.title.as_deref()).collect();
+    // the entities of a title, a URL and a snippet are decoded
+    assert_eq!(titles, [Some("First invented page"), Some("Salt & Pepper - Example"), Some("Third page")]);
+    let urls: Vec<_> = items.iter().map(|it| it.url.as_str()).collect();
+    assert_eq!(urls, ["https://example.com/first/?a=1&b=2", "https://example.org/salt", "https://example.net/third"]);
+    assert_eq!(items[1].snippet.as_deref(), Some("A \"quoted\" word."));
+}
+
+/// The two invented results that exa.txt, keenable.json and parallel.json carry.
+fn assert_two_results(engine: &str, items: &[WebResult]) {
+    let got: Vec<_> = items.iter().map(|it| (it.title.as_deref(), it.url.as_str())).collect();
+    assert_eq!(
+        got,
+        [
+            (Some("First invented page"), "https://example.com/first"),
+            (Some("Second invented page"), "https://example.org/second"),
+        ],
+        "{engine}"
+    );
+    assert!(items[0].snippet.as_deref().unwrap_or("").contains("Text of the first page."), "{engine}: {:?}", items[0].snippet);
 }
 
 #[test]
 fn exa_parses_title_url_snippet_from_sse() {
-    let body = saved("exa", 0);
-    let items = parse_exa(&body).expect("exa SSE must parse");
-    assert!(!items.is_empty(), "exa must yield results");
-    for it in &items {
-        assert!(it.url.starts_with("http"), "real URL: {}", it.url);
-        assert!(!it.title.as_deref().unwrap_or("").is_empty());
-    }
-    // first result is the ureq docs ConfigBuilder docs page
-    assert!(items[0].url.contains("docs.rs"), "first exa result: {}", items[0].url);
+    assert_two_results("exa", &parse_exa(&fixture("exa.txt")).expect("exa SSE must parse"));
 }
 
 #[test]
 fn keenable_parses_title_url_snippet() {
-    let body = saved("keenable", 0);
-    let items = parse_keenable(&body).expect("keenable MCP must parse");
-    assert!(!items.is_empty(), "keenable must yield results");
-    for it in &items {
-        assert!(it.url.starts_with("http"), "real URL: {}", it.url);
-        assert!(!it.title.as_deref().unwrap_or("").is_empty());
-    }
-    assert!(items[0].url.contains("docs.rs"), "first keenable result: {}", items[0].url);
+    assert_two_results("keenable", &parse_keenable(&fixture("keenable.json")).expect("keenable MCP must parse"));
 }
 
 #[test]
 fn parallel_parses_title_url_snippet() {
-    let body = saved("parallel", 0);
-    let items = parse_parallel(&body).expect("parallel MCP must parse");
-    assert!(!items.is_empty(), "parallel must yield results");
-    for it in &items {
-        assert!(it.url.starts_with("http"), "real URL: {}", it.url);
-        assert!(!it.title.as_deref().unwrap_or("").is_empty());
-    }
-    assert!(items[0].url.contains("docs.rs"), "first parallel result: {}", items[0].url);
+    assert_two_results("parallel", &parse_parallel(&fixture("parallel.json")).expect("parallel MCP must parse"));
 }
 
 #[test]
 fn blocked_page_is_an_error_not_zero_results() {
-    let captcha = saved_html("ddg", 0);
+    let captcha = fixture("blocked.html");
     for (name, parser) in [
         ("bing-rss", parse_bing_rss as fn(&str) -> Result<Vec<WebResult>, String>),
         ("exa", parse_exa as fn(&str) -> Result<Vec<WebResult>, String>),
@@ -99,7 +70,7 @@ fn blocked_page_is_an_error_not_zero_results() {
 
 #[test]
 fn empty_bing_channel_is_an_error_not_zero_results() {
-    let body = saved_xml("bing-rss", 1); // empty <channel>, zero <item>
+    let body = fixture("bing-empty.xml"); // empty <channel>, zero <item>
     let err = parse_bing_rss(&body).expect_err("empty Bing channel must be an error");
     assert!(err.to_lowercase().contains("no results"), "error: {err}");
 }
@@ -155,16 +126,14 @@ fn merge_dedupes_across_lists_by_normalized_url() {
 
 #[test]
 fn exa_rate_limit_notice_surfaces_the_message_not_bare_no_results() {
-    // The exact 200 body the program got on 2026-12-21 (scratch/web/exa-rate-limited.txt).
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let body = std::fs::read_to_string(root.join("scratch/web/exa-rate-limited.txt"))
-        .expect("fixture scratch/web/exa-rate-limited.txt — re-run the program once and copy the Exa dump");
+    // The format of a 200 answer that carries only a notice.
+    let body = fixture("exa-rate-limited.txt");
     let err = parse_exa(&body).expect_err("rate-limit notice must be an error");
     assert!(!err.contains('\n'), "error must be one line: {err}");
-    // the first 120 characters of the notice text, on one line
+    // the notice text, on one line, cut at 120 characters
     assert!(
-        err.contains("You've hit Exa's free MCP rate limit. Create a free Exa account to get your own usage allowance and rate limits. No paym"),
-        "error must contain the first 120 chars of the notice: {err}"
+        err.contains("Invented notice: the free limit of this search is used up. Fix: wait a while, or make an account to get a limit of your"),
+        "error must carry the start of the notice: {err}"
     );
     assert!(!err.contains("returned no results"), "a non-empty answer must not claim a bare 'no results': {err}");
 }
