@@ -67,8 +67,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ClipboardEntry, ClipboardItem, ExternalPaths, FileDropEvent, Hsla, Image, ImageFormat,
-    InputEvent as _, Point, font, FontWeight, TextSystem,
+    ClipboardEntry, ClipboardItem, Context, ExternalPaths, FileDropEvent, Hsla, Image, ImageFormat,
+    InputEvent as _, IntoElement, PathBuilder, Point, ParentElement, Render, StyleRefinement,
+    Styled, canvas, div, font, img, point, FontWeight, TextSystem,
 };
 use gpui_kit::component::input::Paste as InputPaste;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt, TestWindowExt};
@@ -3407,6 +3408,67 @@ async fn open_bare_view(
     (view, handle)
 }
 
+/// The 2026-12-26 task: the window the needle task builds — `WindowShell`
+/// as the root, the chat cached behind it and the needle's view over it,
+/// both over one probe map. The chat carries a few messages, so the wide
+/// dock's gauge draws. Returns the chat, the needle and the window handle.
+async fn open_shell_view(
+    cx: &mut TestAppContext,
+    width: f32,
+    height: f32,
+) -> (Entity<ChatView>, Entity<super::needle_view::NeedleView>, gpui_kit::AnyWindowHandle) {
+    cx.update(gpui_kit::init);
+    let capture = probe();
+    let cap = capture.clone();
+    type Slot = Rc<RefCell<Option<(Entity<ChatView>, Entity<super::needle_view::NeedleView>)>>>;
+    let slot: Slot = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(width), px(height)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let needle =
+                        cx.new(|_| super::needle_view::NeedleView::new(cap.clone()));
+                    let chat: Entity<ChatView> = cx.new(|cx| {
+                        let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                        for i in 0..4 {
+                            view.active_state_mut().unwrap().items.push(Item {
+                                kind: if i % 2 == 0 {
+                                    ItemKind::AssistantText
+                                } else {
+                                    ItemKind::User
+                                },
+                                text: format!("message {i}"),
+                                tool: None,
+                                open: false,
+                                approval: None,
+                                changes: None,
+                                time: None,
+                            });
+                        }
+                        view.scroller.update(cx, |s, cx| s.append(4, cx));
+                        view.needle_view = Some(needle.clone());
+                        view
+                    });
+                    *s.borrow_mut() = Some((chat.clone(), needle.clone()));
+                    cx.new(|_| super::needle_view::WindowShell { chat, needle })
+                },
+            )
+        })
+        .await
+        .expect("open the shell window");
+    let (view, needle) = slot.borrow().as_ref().expect("the shell was built").clone();
+    (view, needle, handle)
+}
+
 /// Piece 10 step 4b: an event for a session that is not on screen folds
 /// into that session only; the session on screen keeps its transcript.
 #[gpui_kit::test]
@@ -4887,6 +4949,394 @@ async fn the_needle_rests_at_zero_while_a_turn_runs_without_deltas(
             );
         })
     });
+}
+
+/// The 2026-12-26 task: a needle tick does not render the chat — the tick
+/// updates the needle's view and notifies it, and the chat, cached behind,
+/// is reused. A text delta still renders the chat: the delta path notifies
+/// the chat itself. In test mode every notify draws the window at once (the
+/// test app flushes effects and draws dirty windows), so each tick's draw
+/// reuses the cached chat.
+#[gpui_kit::test]
+async fn a_needle_tick_does_not_render_the_chat_view(cx: &mut TestAppContext) {
+    let (view, _needle, handle) = open_shell_view(cx, 1700., 800.).await;
+
+    // One frame: the wide dock's gauge draws and the needle sits on top.
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    assert!(
+        cx.update(|app| view.update(app, |v, _| v.needle_on_top())),
+        "the wide dock's gauge with nothing over it must be on top"
+    );
+
+    // Drain the window's startup one-shots before the needle loop starts:
+    // the gauge face image's loading-delay notify (gpui spawns a 200 ms-
+    // delayed notify of the current view while the image is still pending,
+    // and the test window carries no asset source) and anything else that
+    // draws once at open. They are not the ticks'. Advance and drain until
+    // the chat's render count is stable, so no startup frame is left.
+    let mut last = u64::MAX;
+    let mut stable = 0;
+    let mut drained = 0;
+    for it in 0..300 {
+        drained = it + 1;
+        cx.executor().advance_clock(super::NEEDLE_TICK);
+        cx.run_until_parked();
+        let rc = cx.update(|app| view.read(app).render_count);
+        stable = if rc == last { stable + 1 } else { 0 };
+        last = rc;
+        // A minimum drain first, so a delayed one-shot (the image's
+        // loading delay lands hundreds of ms in) has fired before the
+        // stability check can stop it; then stability, so nothing is left.
+        if stable >= 10 && drained >= 80 {
+            break;
+        }
+    }
+    assert!(
+        stable >= 10 && drained >= 80,
+        "the chat's render count never settled: the window keeps drawing"
+    );
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            // Count from here: the ticks must not add a single chat render.
+            v.render_count = 0;
+        })
+    });
+
+    // A live rate: two deltas 300 ms apart, the newest just now — the
+    // window spans past the 200 ms floor, so the needle's target rises
+    // above 0 and the loop runs.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            let now = Instant::now();
+            let chat = v.active_chat_mut().expect("the chat");
+            chat.state.apply_delta(
+                1,
+                "text",
+                &"a".repeat(120),
+                now - Duration::from_millis(300),
+            );
+            chat.state.apply_delta(1, "text", &"a".repeat(120), now);
+            v.refresh_needle(cx);
+            assert!(v.needle_loop_alive, "the deltas did not start the loop");
+        })
+    });
+
+    // The window's own one-shot that lands a couple of hundred ms in — the
+    // gauge face image's loading-delay notify (the test window carries no
+    // asset source, so the image stays pending and gpui notifies the
+    // current view once) — fires here, before the count starts. Drain past
+    // it. The live rate's 600 ms pause still has headroom: 22 + 13 ticks
+    // is 560 ms.
+    for _ in 0..22 {
+        cx.executor().advance_clock(super::NEEDLE_TICK);
+        cx.run_until_parked();
+    }
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            // Count from here: the ticks must not add a single chat render.
+            v.render_count = 0;
+        })
+    });
+
+    // The measured ticks: the loop wakes, advances the needle, notifies
+    // the needle's view — not the chat.
+    for _ in 0..13 {
+        cx.executor().advance_clock(super::NEEDLE_TICK);
+        cx.run_until_parked();
+    }
+    let renders = cx.update(|app| view.read(app).render_count);
+    assert_eq!(
+        renders, 0,
+        "13 needle ticks rendered the chat {renders} times; it must render it 0 times"
+    );
+
+    // A text delta still renders the chat: the delta path notifies it.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            v.on_server_msg(
+                ServerMsg::Notification {
+                    method: "session.delta".into(),
+                    params: serde_json::json!({
+                        "sessionId": id,
+                        "step": 2,
+                        "kind": "text",
+                        "text": "b".repeat(120),
+                    }),
+                },
+                cx,
+            );
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    let renders = cx.update(|app| view.read(app).render_count);
+    assert_eq!(
+        renders, 1,
+        "a text delta must render the chat once more, got {renders}"
+    );
+}
+
+/// The 2026-12-26 task: the needle lands on the gauge's bounds — the
+/// sibling reads the `"speed-gauge"` bounds from the probe map in its
+/// canvas prepaint callback. Also after a resize and with the sidebar
+/// hidden, when the gauge moves.
+#[gpui_kit::test]
+async fn the_needle_lands_on_the_gauges_bounds(cx: &mut TestAppContext) {
+    let (view, _needle, handle) = open_shell_view(cx, 1700., 800.).await;
+    let capture = view_probe(&view, cx);
+
+    // The first frame: ChatView's gauge writes its bounds, the sibling
+    // reads them and marks where it sat.
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    let gauge = capture.borrow().get("speed-gauge").cloned();
+    let placed = capture.borrow().get("needle").cloned();
+    assert!(gauge.is_some(), "the gauge drew no bounds");
+    assert_eq!(
+        placed, gauge,
+        "the needle did not land on the gauge's bounds"
+    );
+
+    // A resize: the dock narrows, the gauge moves; the needle follows on
+    // the next frame — the chat re-renders because its bounds changed.
+    cx.update_window(handle, |_, window, _| {
+        window.resize(size(px(1200.), px(800.)));
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    let gauge = capture.borrow().get("speed-gauge").cloned();
+    let placed = capture.borrow().get("needle").cloned();
+    assert_eq!(placed, gauge, "after a resize the needle left the gauge");
+
+    // The sidebar hidden: the chat column widens, the gauge moves; the
+    // needle follows.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.sidebar = false;
+            cx.notify();
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    let gauge = capture.borrow().get("speed-gauge").cloned();
+    let placed = capture.borrow().get("needle").cloned();
+    assert_eq!(placed, gauge, "with the sidebar hidden the needle left the gauge");
+}
+
+/// The 2026-12-26 task: `needle_on_top()` is false in each overlap case —
+/// the settings panel, the row tooltip, the context detail, the file panel
+/// and the `@`/`/` popup — and the gauge is then complete: ChatView draws
+/// the needle, the number and the cap itself. The component menus anchor
+/// to their buttons, away from the dock's right edge where the gauge
+/// stands, and the app has no dialogs; neither can reach the gauge.
+///
+/// Every case changes the state and notifies in one update: in test mode
+/// that draws the window at once, and the explicit draw below is the frame
+/// the assertions read.
+#[gpui_kit::test]
+async fn needle_on_top_is_false_when_something_covers_the_gauge(cx: &mut TestAppContext) {
+    let (view, _needle, handle) = open_shell_view(cx, 1700., 800.).await;
+    let capture = view_probe(&view, cx);
+
+    // One frame: on top, the gauge complete without the needle layers.
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    assert!(
+        cx.update(|app| view.update(app, |v, _| v.needle_on_top())),
+        "the wide dock's gauge with nothing over it must be on top"
+    );
+    assert!(capture.borrow().contains_key("needle"), "the sibling drew no marker");
+    assert!(
+        !capture.borrow().contains_key("gauge-needle"),
+        "the gauge drew the needle layers while the sibling is on top"
+    );
+
+    // The settings panel over the chat column.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.settings_open = true;
+            cx.notify();
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    assert!(
+        !cx.update(|app| view.update(app, |v, _| v.needle_on_top())),
+        "the settings panel must take the needle off the top"
+    );
+    assert!(
+        capture.borrow().contains_key("gauge-needle"),
+        "with the settings open the gauge must be complete"
+    );
+    assert!(
+        !capture.borrow().contains_key("needle"),
+        "with the settings open the sibling must draw nothing"
+    );
+
+    // The row tooltip beside the sidebar, the settings closed in the same
+    // change: one notify draws both.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.settings_open = false;
+            v.row_tooltip = Some(RowTooltip {
+                id: "session-0".into(),
+                label: "Session 0".into(),
+                path: "/tmp/dsh-layout-test".into(),
+                turns: 1,
+                worked_ms: 0,
+                clock: "17:47".into(),
+                files_changed: None,
+                added: None,
+                removed: None,
+            });
+            cx.notify();
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    assert!(
+        !cx.update(|app| view.update(app, |v, _| v.needle_on_top())),
+        "the row tooltip must take the needle off the top"
+    );
+    assert!(
+        capture.borrow().contains_key("gauge-needle"),
+        "with the tooltip up the gauge must be complete"
+    );
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.row_tooltip = None;
+            cx.notify();
+        })
+    });
+
+    // The context detail block inside the dock.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.context_detail_open = true;
+            cx.notify();
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    assert!(
+        !cx.update(|app| view.update(app, |v, _| v.needle_on_top())),
+        "the context detail must take the needle off the top"
+    );
+    assert!(
+        capture.borrow().contains_key("gauge-needle"),
+        "with the detail open the gauge must be complete"
+    );
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.context_detail_open = false;
+            cx.notify();
+        })
+    });
+
+    // The file panel beside the chat.
+    std::fs::create_dir_all(CWD).expect("create the test dir");
+    let file = format!("{CWD}/needle-overlap-panel.txt");
+    std::fs::write(&file, "one line\n").expect("write the file-panel fixture");
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.open_file(file.clone(), 0, None, cx);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    assert!(
+        !cx.update(|app| view.update(app, |v, _| v.needle_on_top())),
+        "the file panel must take the needle off the top"
+    );
+    assert!(
+        capture.borrow().contains_key("gauge-needle"),
+        "with the panel open the gauge must be complete"
+    );
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.file_panel = None;
+            cx.notify();
+        })
+    });
+
+    // The `@`/`/` popup over the composer.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.popup.kind = Some(super::popup::PopupKind::Commands);
+            cx.notify();
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    assert!(
+        !cx.update(|app| view.update(app, |v, _| v.needle_on_top())),
+        "the popup must take the needle off the top"
+    );
+    assert!(
+        capture.borrow().contains_key("gauge-needle"),
+        "with the popup up the gauge must be complete"
+    );
+
+    // Every case closed again: on top, and the sibling draws.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.popup.close();
+            cx.notify();
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    assert!(
+        cx.update(|app| view.update(app, |v, _| v.needle_on_top())),
+        "the needle must be back on top with nothing over the gauge"
+    );
+    assert!(
+        capture.borrow().contains_key("needle"),
+        "the sibling must draw again with nothing over the gauge"
+    );
+    assert!(
+        !capture.borrow().contains_key("gauge-needle"),
+        "the gauge must not draw the needle layers again"
+    );
+}
+
+/// The 2026-12-26 task: the probe map the shell's chat and needle share —
+/// read from the chat's own field, so the test and the app read the same
+/// map.
+fn view_probe(
+    view: &Entity<ChatView>,
+    cx: &mut TestAppContext,
+) -> Probe {
+    cx.update(|app| view.read(app).bounds_probe.clone())
 }
 
 /// Piece 10 step 6: a new session inherits the folder of the session on
@@ -11425,4 +11875,394 @@ async fn frame_cost(cx: &mut TestAppContext) {
          {full:.2} ms frame ({:.1}%)",
         removed / full * 100.0
     );
+}
+
+// ---------------------------------------------------------------------------
+// The 2026-12-26 task STEP 1: the needle's frame cost, measured before the
+// split. The needle sibling below draws what the future `NeedleView` draws —
+// the needle polygon, the rate number and the hub cap — and the shell holds
+// it beside a cached `ChatView`, the shape the split would take.
+// ---------------------------------------------------------------------------
+
+/// The 2026-12-26 task STEP 1, scenario b: the needle sibling — it draws
+/// the needle polygon, the rate number and the hub cap over the gauge's
+/// bounds; the face, the average mark, the odometer and the column stay in
+/// ChatView. It holds what it draws: the drawn rate `x` (the tremble added
+/// only at draw time), the number, the tremble's amplitude and time, and
+/// the gauge's bounds, set from the probe after the first frame.
+struct NeedleCostView {
+    x: f32,
+    number: Option<u32>,
+    tremble_amp: f32,
+    tremble_t: f32,
+    origin: Point<Pixels>,
+}
+
+impl Render for NeedleCostView {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let drawn = self.x + super::gauge::tremble(self.tremble_t, self.tremble_amp);
+        let angle = super::gauge::needle_angle(drawn);
+        // The needle polygon as gauge.rs builds it: offsets from the
+        // centre, rotated by the angle, placed in the 200 x 200 box.
+        let pts: Vec<Point<Pixels>> = [
+            (0.0, -76.0),
+            (3.0, 0.0),
+            (2.0, 9.0),
+            (-2.0, 9.0),
+            (-3.0, 0.0),
+        ]
+        .iter()
+        .map(|&(x, y)| {
+            let (rx, ry) = super::gauge::rotate_point(x, y, angle);
+            point(px(100. + rx), px(100. + ry))
+        })
+        .collect();
+        let needle_el = canvas(
+            move |_, _, _| {},
+            move |bounds, _state, window, _| {
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
+                let mut builder = PathBuilder::fill();
+                for (i, p) in pts.iter().enumerate() {
+                    let wp = point(px(ox + f32::from(p.x)), px(oy + f32::from(p.y)));
+                    if i == 0 {
+                        builder.move_to(wp);
+                    } else {
+                        builder.line_to(wp);
+                    }
+                }
+                builder.close();
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, super::theme::gauge_needle());
+                }
+            },
+        )
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .w(px(200.))
+        .h(px(200.));
+
+        // The number, as the gauge draws it: bold 22 px, centred, baseline
+        // y=130 — "—" with no rate yet.
+        let ts = window.text_system();
+        let mut rate_font = font(super::theme::DOSSIS_FAMILY);
+        rate_font.weight = FontWeight::BOLD;
+        let rate_lh = px(30.);
+        let rate_font_id = ts.resolve_font(&rate_font);
+        let rate_baseline = super::gauge::text_baseline(
+            f32::from(ts.ascent(rate_font_id, px(22.))),
+            f32::from(ts.descent(rate_font_id, px(22.))),
+            f32::from(rate_lh),
+        );
+        let rate_str = self
+            .number
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "\u{2014}".to_string());
+        let rate_el = div()
+            .absolute()
+            .top(px(130. - rate_baseline))
+            .left(px(0.))
+            .w(px(200.))
+            .h(rate_lh)
+            .text_center()
+            .whitespace_nowrap()
+            .font_family(super::theme::DOSSIS_FAMILY)
+            .font_weight(FontWeight::BOLD)
+            .text_size(px(22.))
+            .line_height(rate_lh)
+            .text_color(super::theme::gauge_text())
+            .child(rate_str);
+
+        // The hub cap, 24 x 24 at (88, 88), over the needle's pivot.
+        let cap_el = img("gauge_cap.png")
+            .absolute()
+            .top(px(88.))
+            .left(px(88.))
+            .w(px(24.))
+            .h(px(24.));
+
+        div()
+            .absolute()
+            .top(self.origin.y)
+            .left(self.origin.x)
+            .w(px(200.))
+            .h(px(200.))
+            .child(needle_el)
+            .child(rate_el)
+            .child(cap_el)
+    }
+}
+
+/// The 2026-12-26 task STEP 1, scenario b: the small test shell — the
+/// future `WindowShell`'s shape: ChatView cached at full size, the needle
+/// sibling over it, painted after it.
+struct NeedleCostShell {
+    chat: Entity<ChatView>,
+    needle: Entity<NeedleCostView>,
+}
+
+impl Render for NeedleCostShell {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .relative()
+            .size_full()
+            .child(
+                self.chat
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+            .child(self.needle.clone())
+    }
+}
+
+/// The 2026-12-26 task STEP 1: the cost of one needle tick, two ways — the
+/// measurement that decides whether the needle gets its own view.
+/// `#[ignore]`d like `frame_cost`: run it with
+/// `cargo test --release -p dsh-app needle_frame_cost -- --ignored --nocapture`.
+///
+/// The setup is `frame_cost`'s at 263 rows: 1700x800, 60 transcript items,
+/// 263 sidebar rows; 20 frames of warm-up, then 200 frames with a notify
+/// before each one; the median frame time in ms.
+///
+/// The frame driver is `window.draw(cx).clear(cx)`, not `render_frame`:
+/// `render_frame` calls `Window::refresh` first, and refresh sets the
+/// `refreshing` flag that `prepaint_view`'s cache-hit branch rejects — with
+/// it, a cached view re-renders every frame no matter what is dirty. The
+/// real app draws a notify-driven frame the same way this test does: the
+/// frame-request handler in `window.rs` calls `window.refresh` only on
+/// `force_render` (GPU device recovery), so a tick's frame runs with
+/// `refreshing` false and the cached sibling is reused. Both scenarios run
+/// on the same driver; only who is notified differs.
+///
+/// a) today: the tick notifies ChatView, the window's root, so every frame
+///    rebuilds the whole window.
+/// b) the test shell above — ChatView cached, the sibling notified — and
+///    the tick notifies only the sibling. ChatView's render count over the
+///    200 frames must be 0.
+///
+/// The rule, fixed before measuring: b costs at most half of a. If it does
+/// not, the split is discarded: the test stays, both figures and the word
+/// "discarded" go into RESULTS.md, and STEP 2 is skipped.
+#[ignore]
+#[gpui_kit::test]
+async fn needle_frame_cost(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+
+    fn set_rows(cx: &mut TestAppContext, view: &Entity<ChatView>, n: usize) {
+        cx.update(|app| {
+            view.update(app, |v, _| {
+                v.rows = (0..n)
+                    .map(|i| SessionRow {
+                        id: format!("session-{i}"),
+                        label: format!("Session {i}"),
+                        cwd: CWD.into(),
+                        updated: i as u64,
+                        running: false,
+                        waiting_approval: false,
+                        last_end: "completed".into(),
+                        worked_ms: 0,
+                        turns: 1,
+                        files_changed: None,
+                        added: None,
+                        removed: None,
+                        archived: false,
+                    })
+                    .collect();
+            });
+        });
+    }
+
+    fn median(mut times: Vec<f64>) -> f64 {
+        times.sort_by(|a, b| a.total_cmp(b));
+        times[times.len() / 2]
+    }
+
+    // --- a) today: the tick notifies ChatView, the window's root. ---
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // 60 transcript items — the same empty rows `frame_cost` uses.
+            for i in 0..60 {
+                view.active_state_mut().unwrap().items.push(Item {
+                    kind: if i % 2 == 0 {
+                        ItemKind::AssistantText
+                    } else {
+                        ItemKind::User
+                    },
+                    text: format!("message {i}"),
+                    tool: None,
+                    open: false,
+                    approval: None,
+                    changes: None,
+                    time: None,
+                });
+            }
+            view.scroller.update(cx, |s, cx| s.append(60, cx));
+            view
+        })
+    })
+    .await;
+    set_rows(cx, &view, 263);
+
+    let mut times_a: Vec<f64> = Vec::new();
+    for _ in 0..20 {
+        cx.update(|app| {
+            view.update(app, |_, cx| cx.notify());
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+    for _ in 0..200 {
+        cx.update(|app| {
+            view.update(app, |_, cx| cx.notify());
+        });
+        let elapsed = cx
+            .update_window(handle, |_, window, cx| {
+                let start = Instant::now();
+                window.draw(cx).clear(cx);
+                start.elapsed()
+            })
+            .unwrap();
+        times_a.push(elapsed.as_secs_f64() * 1000.0);
+    }
+    let a = median(times_a);
+
+    // --- b) the shell: ChatView cached, the needle sibling notified. ---
+    let capture_b = probe();
+    let cap_b = capture_b.clone();
+    type Slot = Rc<RefCell<Option<(Entity<ChatView>, Entity<NeedleCostView>)>>>;
+    let slot: Slot = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let (shell_handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(W), px(H)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let chat: Entity<ChatView> = cx.new(|cx| {
+                        let mut view = ChatView::new(window, cx, None, CWD.into(), cap_b.clone());
+                        for i in 0..60 {
+                            view.active_state_mut().unwrap().items.push(Item {
+                                kind: if i % 2 == 0 {
+                                    ItemKind::AssistantText
+                                } else {
+                                    ItemKind::User
+                                },
+                                text: format!("message {i}"),
+                                tool: None,
+                                open: false,
+                                approval: None,
+                                changes: None,
+                                time: None,
+                            });
+                        }
+                        view.scroller.update(cx, |s, cx| s.append(60, cx));
+                        view
+                    });
+                    let needle = cx.new(|_| NeedleCostView {
+                        x: 200.0,
+                        number: Some(200),
+                        tremble_amp: 2.5,
+                        tremble_t: 0.0,
+                        origin: Default::default(),
+                    });
+                    *s.borrow_mut() = Some((chat.clone(), needle.clone()));
+                    cx.new(|_| NeedleCostShell { chat, needle })
+                },
+            )
+        })
+        .await
+        .expect("open the shell window");
+    let (chat_b, needle) = slot.borrow().as_ref().expect("the shell was built").clone();
+
+    // One frame: the probe carries the gauge's bounds, which place the
+    // sibling over it; then the 263 rows land, as in scenario a.
+    cx.update_window(shell_handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    let gauge = capture_b
+        .borrow()
+        .get("speed-gauge")
+        .cloned()
+        .expect("no speed-gauge bounds captured");
+    cx.update(|app| {
+        needle.update(app, |n, _| n.origin = gauge.origin);
+    });
+    set_rows(cx, &chat_b, 263);
+    // One more frame with ChatView notified: the frame the cache then holds
+    // must carry the 263 rows, as scenario a's frames do.
+    cx.update(|app| {
+        chat_b.update(app, |_, cx| cx.notify());
+    });
+    cx.update_window(shell_handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+
+    let mut times_b: Vec<f64> = Vec::new();
+    for _ in 0..20 {
+        cx.update(|app| {
+            needle.update(app, |n, cx| {
+                n.tremble_t += 0.016;
+                cx.notify();
+            });
+        });
+        cx.update_window(shell_handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+    // The measured frames: ChatView's render count resets to zero here.
+    cx.update(|app| {
+        chat_b.update(app, |v, _| v.render_count = 0);
+    });
+    for _ in 0..200 {
+        cx.update(|app| {
+            needle.update(app, |n, cx| {
+                n.tremble_t += 0.016;
+                cx.notify();
+            });
+        });
+        let elapsed = cx
+            .update_window(shell_handle, |_, window, cx| {
+                let start = Instant::now();
+                window.draw(cx).clear(cx);
+                start.elapsed()
+            })
+            .unwrap();
+        times_b.push(elapsed.as_secs_f64() * 1000.0);
+    }
+    let renders = cx.update(|app| chat_b.read(app).render_count);
+    let b = median(times_b);
+
+    println!("needle_frame_cost a (notify ChatView): median frame {a:.2} ms");
+    println!("needle_frame_cost b (notify the sibling): median frame {b:.2} ms");
+    assert_eq!(
+        renders, 0,
+        "ChatView rendered {renders} times during the 200 frames of b"
+    );
+    if b <= a / 2.0 {
+        println!(
+            "needle_frame_cost rule passed: b {b:.2} ms <= a/2 {:.2} ms",
+            a / 2.0
+        );
+    } else {
+        println!(
+            "needle_frame_cost rule failed: b {b:.2} ms > a/2 {:.2} ms — discarded",
+            a / 2.0
+        );
+    }
 }

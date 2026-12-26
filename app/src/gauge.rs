@@ -111,7 +111,7 @@ const CENTRE: f32 = 100.0;
 /// Rotates the polygon `pts` (offsets from the centre, y down) by
 /// `angle_deg` and places it in the gauge's 200 x 200 local coordinates
 /// (the centre at (100, 100)).
-fn rotated_polygon(pts: &[(f32, f32)], angle_deg: f32) -> Vec<Point<Pixels>> {
+pub(crate) fn rotated_polygon(pts: &[(f32, f32)], angle_deg: f32) -> Vec<Point<Pixels>> {
     pts.iter()
         .map(|&(x, y)| {
             let (rx, ry) = rotate_point(x, y, angle_deg);
@@ -124,7 +124,7 @@ fn rotated_polygon(pts: &[(f32, f32)], angle_deg: f32) -> Vec<Point<Pixels>> {
 /// every point into window space by adding the canvas's `origin`. gpui
 /// paints in window space, so the gauge's local points must be offset by
 /// the element's position.
-fn fill_polygon(
+pub(crate) fn fill_polygon(
     window: &mut Window,
     pts: &[Point<Pixels>],
     origin: Point<Pixels>,
@@ -167,6 +167,12 @@ pub(crate) fn gauge(
     tokens_written: u64,
     window: &Window,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    // The 2026-12-26 task: whether this gauge draws the moving layers —
+    // the needle, the rate number and the hub cap. `false` when the
+    // needle rides its own view, a sibling of this window's chat: those
+    // layers come from the sibling, painted after this view; the face,
+    // the average mark and the odometer stay here.
+    needle_layers: bool,
 ) -> Div {
     let ts = window.text_system();
 
@@ -181,11 +187,15 @@ pub(crate) fn gauge(
             needle_angle(a as f32),
         )
     });
-    // Layer 3: the needle's polygon — its tail stops under the hub cap.
-    let needle_polygon = rotated_polygon(
-        &[(0.0, -76.0), (3.0, 0.0), (2.0, 9.0), (-2.0, 9.0), (-3.0, 0.0)],
-        needle_ang,
-    );
+    // Layer 3: the needle's polygon — its tail stops under the hub cap —
+    // only when this gauge draws it; the needle's own view draws it
+    // otherwise.
+    let needle_polygon = needle_layers.then(|| {
+        rotated_polygon(
+            &[(0.0, -76.0), (3.0, 0.0), (2.0, 9.0), (-2.0, 9.0), (-3.0, 0.0)],
+            needle_ang,
+        )
+    });
 
     // Layers 2 and 3 share one canvas: the average mark first, then the
     // needle over it. The paint callback works in window space, so the
@@ -197,7 +207,9 @@ pub(crate) fn gauge(
             if let Some(pts) = &avg_polygon {
                 fill_polygon(window, pts, origin, theme::gauge_avg_mark());
             }
-            fill_polygon(window, &needle_polygon, origin, theme::gauge_needle());
+            if let Some(pts) = &needle_polygon {
+                fill_polygon(window, pts, origin, theme::gauge_needle());
+            }
         },
     )
     .absolute()
@@ -206,39 +218,43 @@ pub(crate) fn gauge(
     .w(px(200.))
     .h(px(200.));
 
-    // Layer 4: the rate, bold 22 px, centred on x=100, baseline y=130. The
-    // line height only sets the box; the top is placed so the baseline lands
-    // on 130 whatever the line height. The baseline comes from
-    // [`text_baseline`] — `baseline_offset` over-reads the negative descent.
-    let mut rate_font = font(theme::DOSSIS_FAMILY);
-    rate_font.weight = FontWeight::BOLD;
-    let rate_lh = px(30.);
-    let rate_font_id = ts.resolve_font(&rate_font);
-    let rate_baseline = text_baseline(
-        f32::from(ts.ascent(rate_font_id, px(22.))),
-        f32::from(ts.descent(rate_font_id, px(22.))),
-        f32::from(rate_lh),
-    );
-    let rate_top = px(130.0 - rate_baseline);
-    // The number shows the TARGET (throttled by the caller), never `x`:
-    // "—" with no rate yet.
-    let rate_str = number
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "\u{2014}".to_string());
-    let rate_el = div()
-        .absolute()
-        .top(rate_top)
-        .left(px(0.))
-        .w(px(200.))
-        .h(rate_lh)
-        .text_center()
-        .whitespace_nowrap()
-        .font_family(theme::DOSSIS_FAMILY)
-        .font_weight(FontWeight::BOLD)
-        .text_size(px(22.))
-        .line_height(rate_lh)
-        .text_color(theme::gauge_text())
-        .child(rate_str);
+    // Layer 4: the rate, bold 22 px, centred on x=100, baseline y=130 —
+    // only when this gauge draws it; the needle's own view places it
+    // otherwise. The line height only sets the box; the top is placed so
+    // the baseline lands on 130 whatever the line height. The baseline
+    // comes from [`text_baseline`] — `baseline_offset` over-reads the
+    // negative descent.
+    let rate_el = needle_layers.then(|| {
+        let mut rate_font = font(theme::DOSSIS_FAMILY);
+        rate_font.weight = FontWeight::BOLD;
+        let rate_lh = px(30.);
+        let rate_font_id = ts.resolve_font(&rate_font);
+        let rate_baseline = text_baseline(
+            f32::from(ts.ascent(rate_font_id, px(22.))),
+            f32::from(ts.descent(rate_font_id, px(22.))),
+            f32::from(rate_lh),
+        );
+        let rate_top = px(130.0 - rate_baseline);
+        // The number shows the TARGET (throttled by the caller), never `x`:
+        // "—" with no rate yet.
+        let rate_str = number
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "\u{2014}".to_string());
+        div()
+            .absolute()
+            .top(rate_top)
+            .left(px(0.))
+            .w(px(200.))
+            .h(rate_lh)
+            .text_center()
+            .whitespace_nowrap()
+            .font_family(theme::DOSSIS_FAMILY)
+            .font_weight(FontWeight::BOLD)
+            .text_size(px(22.))
+            .line_height(rate_lh)
+            .text_color(theme::gauge_text())
+            .child(rate_str)
+    });
 
     // Layer 5: the odometer, the last 6 digits, monospace 12 px. Digit k
     // (0 to 5) is centred on x = 68 + 12.8*k, baseline y=168; the boxes are
@@ -278,25 +294,46 @@ pub(crate) fn gauge(
         .collect();
 
     // Layer 1: the dial face, 200 x 200 at (0, 0). Layer 6: the hub cap,
-    // 24 x 24 at (88, 88), over the needle's pivot.
+    // 24 x 24 at (88, 88), over the needle's pivot — only when this gauge
+    // draws it; the needle's own view places it otherwise.
     let face_el = img("gauge_face.png")
         .absolute()
         .top(px(0.))
         .left(px(0.))
         .w(px(200.))
         .h(px(200.));
-    let cap_el = img("gauge_cap.png")
-        .absolute()
-        .top(px(88.))
-        .left(px(88.))
-        .w(px(24.))
-        .h(px(24.));
+    let cap_el = needle_layers.then(|| {
+        img("gauge_cap.png")
+            .absolute()
+            .top(px(88.))
+            .left(px(88.))
+            .w(px(24.))
+            .h(px(24.))
+    });
 
     div()
         .on_prepaint({
             let probe = probe.clone();
             move |bounds, _, _| {
                 probe.borrow_mut().insert("speed-gauge".into(), bounds);
+                // The 2026-12-26 task: the needle layers' marker — a
+                // zero-size box at the gauge's centre, written while this
+                // gauge draws the needle, the number and the cap, removed
+                // while the needle's own view draws them. The tests read
+                // it to tell the two ways apart; in normal use the probe
+                // is written but never read.
+                let mut probe = probe.borrow_mut();
+                if needle_layers {
+                    probe.insert(
+                        "gauge-needle".into(),
+                        Bounds::new(
+                            point(bounds.origin.x + px(CENTRE), bounds.origin.y + px(CENTRE)),
+                            size(px(0.), px(0.)),
+                        ),
+                    );
+                } else {
+                    probe.remove("gauge-needle");
+                }
             }
         })
         .relative()
@@ -304,9 +341,9 @@ pub(crate) fn gauge(
         .h(px(200.))
         .child(face_el)
         .child(canvas_el)
-        .child(rate_el)
+        .when_some(rate_el, |this, el| this.child(el))
         .children(odo_els)
-        .child(cap_el)
+        .when_some(cap_el, |this, el| this.child(el))
 }
 
 #[cfg(test)]

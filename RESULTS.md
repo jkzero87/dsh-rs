@@ -4744,3 +4744,34 @@ writing phase, the needle becomes its own view; else it stays as it is.
 The writing phase averages 16.0% of one thread (1.37% over the 12
 threads), under the 36% threshold. The rule does not fire: the needle
 stays as it is.
+
+### The needle tick as its own view (2026-12-26, after the CPU rule above)
+
+The CPU rule above weighs the needle against the whole window's redraw
+cost; the task that follows weighs it against what one tick actually
+forces. `needle_tick` called `cx.notify()` on `ChatView`, and gpui marks a
+view and all its ancestors dirty, so every tick rebuilt the whole window.
+The needle is now a sibling of `ChatView` under a root `WindowShell`:
+`ChatView` is placed with `Entity::cached`, so a tick that notifies only
+the needle reuses the chat's last frame instead of rebuilding it.
+
+`app/src/layout_test.rs`, `#[ignore]` test `needle_frame_cost`: 263 rows,
+200 frames each, median. Case a is the old behaviour — `cx.notify()` on
+`ChatView` before each frame; case b the new one — a `ChatView` cached at
+full size with a needle sibling, notifying only the sibling. The rule,
+fixed before measuring: b costs at most half of a.
+
+| Case | Median frame |
+|---|---|
+| a — notify `ChatView`, the whole window | 1.21 ms |
+| b — notify the needle sibling | 0.12 ms |
+
+b is 0.12 ms, at most half of a (0.60 ms): the rule passes. During b's
+200 frames `ChatView` renders 0 times. The needle lands on the gauge's
+bounds — also after a resize and with the sidebar hidden — and
+`needle_on_top()` is false, with the gauge drawn complete by `ChatView`,
+whenever the settings panel, a row tooltip, the context detail, the file
+panel or the `@`/`/` popup can cover it.
+
+Verdict: the rule fires. The needle keeps its own view; a tick redraws
+only the needle, and the window behind it is reused.

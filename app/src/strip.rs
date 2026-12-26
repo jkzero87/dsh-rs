@@ -690,13 +690,20 @@ fn speed_gauge_row(
     step_rates: &[u32],
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     window: &Window,
+    // The 2026-12-26 task: whether the gauge draws the needle layers —
+    // the needle, the rate number and the hub cap. `false` when the
+    // needle rides its own view, the sibling of this window's chat: the
+    // sibling paints those layers after this row; the gauge keeps the
+    // face, the average mark and the odometer.
+    needle_layers: bool,
 ) -> Div {
     // The 2026-12-26 task: the drawn value — `x` plus the tremble, added
     // only when drawing, never to `x`.
     let drawn = needle_rate + crate::gauge::tremble(needle_t, tremble_amp);
     // The gauge at the left of the row; it never shrinks.
-    let gauge_el = crate::gauge::gauge(drawn, number, avg, tokens_written, window, probe)
-        .flex_shrink_0();
+    let gauge_el =
+        crate::gauge::gauge(drawn, number, avg, tokens_written, window, probe, needle_layers)
+            .flex_shrink_0();
 
     // The rows' fonts and their baseline offsets, from the window's own
     // text system — the same one the cell rendered with. The line height
@@ -2151,6 +2158,12 @@ impl ChatView {
                 &step_rates,
                 &probe,
                 window,
+                // The 2026-12-26 task: the gauge skips the needle layers
+                // while the needle rides its own view — [`ChatView::render`]
+                // wrote [`ChatView::needle_on_top_now`] this frame; off the
+                // top, or with no sibling, the gauge draws them all, as
+                // today.
+                !self.needle_on_top_now,
             )
         };
         // The read and cached figures go only in the tooltip.

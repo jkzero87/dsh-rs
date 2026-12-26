@@ -4365,7 +4365,9 @@ mod tests {
     /// arguments count like any other kind: mid-stream the live rate stays
     /// within 10% of 200 in all three steps, and never goes None while the
     /// arguments stream. The tool rows come from `tool/call` events, so the
-    /// arguments deltas add no row either.
+    /// arguments deltas add no row either. Steps 1 and 2 finish with their
+    /// real tokens through note_rate — over the floor — so the ratio is
+    /// learned and lands within 10% of 0.28.
     #[test]
     fn live_rate_holds_across_a_tool_call() {
         let t0 = Instant::now();
@@ -4388,9 +4390,11 @@ mod tests {
             st.apply_delta(1, "text", &"a".repeat(65), at(i * 100));
         }
         within_10_percent(st.live_rate(at(1100)).expect("a rate mid-stream"));
-        // The step ends: the window clears; the event's own sample is under
-        // the floor, so the ratio stays the rough figure.
-        st.apply(assistant_message_with_usage(json!({ "outputTokens": 3 })));
+        // The step ends with its real tokens through note_rate: 780
+        // characters at the true 0.28 tokens per character are 218 tokens —
+        // over the floor — so the session learns the ratio (218 / 780). The
+        // elapsed is the step's own span, its first delta to its last.
+        st.note_rate(218, Duration::from_millis(1100));
 
         // Step 2, mostly arguments: the tool name, then 13 pieces of 65
         // characters. The reads land mid-arguments: once the stream has 200
@@ -4408,7 +4412,10 @@ mod tests {
         }
         // The arguments deltas changed no row and no text.
         assert_eq!(st.items.len(), rows_before, "the arguments deltas add no row");
-        st.apply(assistant_message_with_usage(json!({ "outputTokens": 3 })));
+        // The step ends with its real tokens: 849 characters — the tool
+        // name plus the arguments — at 0.28 are 238 tokens, over the floor,
+        // so the ratio keeps learning.
+        st.note_rate(238, Duration::from_millis(1300));
 
         // Step 3, text again: 11 deltas, the read at the last delta's time
         // sees the same steady window as step 1's.
@@ -4416,7 +4423,13 @@ mod tests {
             st.apply_delta(3, "text", &"a".repeat(65), at(2700 + i * 100));
         }
         within_10_percent(st.live_rate(at(3700)).expect("a rate mid-stream"));
-        assert!((st.tokens_per_char() - 0.28).abs() < 1e-6);
+        // The ratio steps 1 and 2 taught, now that their real tokens are
+        // over the floor: within 10% of the rough 0.28.
+        let ratio = st.tokens_per_char();
+        assert!(
+            (ratio - 0.28).abs() <= 0.028,
+            "the learned ratio {ratio} strays from 0.28 by more than 10%"
+        );
     }
 
     /// Status strip (STEP 3): the compact number format at every edge —

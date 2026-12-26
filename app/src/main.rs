@@ -68,6 +68,9 @@ mod strip;
 // New dock step 2/3: the SPEED gauge — the needle angle, the point rotation
 // and the 200 x 200 gauge element the wide dock's SPEED cell draws.
 mod gauge;
+// The 2026-12-26 task: the needle's own view and the window's root — a
+// needle tick notifies the sibling, and the chat behind it is reused.
+mod needle_view;
 // Title status task (Juan 2026-12-23): the title-bar git and GPU reads.
 mod title_bar;
 mod title_status;
@@ -700,6 +703,16 @@ struct ChatView {
     /// no motion and no tremble there, `x = target`. [`ChatView::render`]
     /// writes it every frame.
     dock_narrow: bool,
+    /// The 2026-12-26 task: the needle's own view — the sibling of this
+    /// view under the window's root. `None` in the layout tests, which
+    /// open the chat alone: then the gauge draws the needle layers here,
+    /// as today. [`main`] sets it when the window opens.
+    needle_view: Option<Entity<needle_view::NeedleView>>,
+    /// The 2026-12-26 task: whether the last frame drew the needle on
+    /// top — [`ChatView::needle_on_top`] — which the needle loop reads to
+    /// pick who a tick notifies. [`ChatView::render`] writes it every
+    /// frame; it starts false, so the first frame draws the whole gauge.
+    needle_on_top_now: bool,
     /// Title status task (Juan 2026-12-23): the last title-bar read — the
     /// git text of the folder on screen, the graphics cards and the state
     /// of the model server (Juan 2026-12-24). `None` until the first
@@ -756,6 +769,11 @@ struct ChatView {
     /// column changes; a difference here means `render` asks the scroller to
     /// remeasure every row.
     rendered_reading_width: f32,
+    /// The 2026-12-26 task: how many times `render` has run. The needle
+    /// task's tests read it to prove a needle tick does not render this
+    /// view; only tests read it, so it is allowed dead in a plain build.
+    #[allow(dead_code)]
+    render_count: u64,
 }
 
 impl ChatView {
@@ -908,6 +926,11 @@ impl ChatView {
             needle_epoch: Instant::now(),
             needle_last: Instant::now(),
             dock_narrow: false,
+            // The 2026-12-26 task: no sibling view yet — the gauge draws
+            // the needle layers here; `main` sets the sibling when the
+            // window opens.
+            needle_view: None,
+            needle_on_top_now: false,
             // Title status task: empty until the first read answers; the
             // tests never start the reads (only `main` calls
             // `start_title_status`).
@@ -929,6 +952,7 @@ impl ChatView {
             // Sentinel: the first frame always "changes" the width so the
             // transcript remeasures once after the first items load.
             rendered_reading_width: -1.,
+            render_count: 0,
         };
 
         // Input events: Enter sends (submit_on_enter means a plain Enter
@@ -1138,7 +1162,33 @@ impl ChatView {
             self.needle_loop_alive = false;
         }
         self.refresh_needle_number(now, still);
-        cx.notify();
+        // The 2026-12-26 task: the needle rides its own view while it is
+        // on top — the tick pushes the drawn values to that view and
+        // notifies it, so the window behind (ChatView, cached) is reused
+        // and one tick redraws only the needle. Off the top, ChatView
+        // draws the whole gauge and the tick notifies it, exactly as
+        // today.
+        if self.needle_on_top_now {
+            if let Some(needle) = self.needle_view.clone() {
+                let (x, number) = (self.needle.x, self.needle_number);
+                let live = self.active_live_rate(now);
+                let tremble_amp = if cx.reduce_motion() {
+                    0.0
+                } else {
+                    gauge::tremble_amplitude(live)
+                };
+                let tremble_t = self.needle_epoch.elapsed().as_secs_f32();
+                needle.update(cx, move |n, cx| {
+                    n.x = x;
+                    n.number = number;
+                    n.tremble_amp = tremble_amp;
+                    n.tremble_t = tremble_t;
+                    cx.notify();
+                });
+            }
+        } else {
+            cx.notify();
+        }
         !still
     }
 
@@ -1241,6 +1291,26 @@ impl ChatView {
     fn start_needle_sweep(&mut self, cx: &mut Context<Self>) {
         self.needle_sweep = Some(Instant::now());
         self.ensure_needle_loop(cx);
+    }
+
+    /// The 2026-12-26 task: whether the needle rides its own view — true
+    /// only when the wide dock's gauge is on screen and nothing can cover
+    /// it. False: no sibling view (the layout tests open the chat alone),
+    /// the narrow dock (no gauge), an empty session (no dock), or anything
+    /// drawn over the gauge — the settings panel, the row tooltip, the
+    /// context detail, the file panel or the `@`/`/` popup. The component
+    /// menus (the sidebar rows', the composer's) anchor to their buttons,
+    /// away from the dock's right edge where the gauge stands, and the app
+    /// has no dialogs; neither can reach the gauge.
+    fn needle_on_top(&self) -> bool {
+        self.needle_view.is_some()
+            && !self.dock_narrow
+            && !self.active_items().is_empty()
+            && !self.settings_open
+            && self.row_tooltip.is_none()
+            && !self.context_detail_open
+            && self.file_panel.is_none()
+            && !self.popup.is_open()
     }
 
     /// The folder the title status reads (title status task): the active
@@ -2342,11 +2412,11 @@ impl ChatView {
         }
         cx.notify();
     }
-
 }
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
         let tokens = cx.theme().semantic_tokens();
         let weak = cx.entity().downgrade();
         let probe = self.bounds_probe.clone();
@@ -2626,6 +2696,33 @@ impl Render for ChatView {
         // The 2026-12-26 task: the needle loop reads the dock's width —
         // the narrow dock keeps `x = target`, no motion.
         self.dock_narrow = dock_narrow;
+        // The 2026-12-26 task: the needle's own view — this frame's mode,
+        // and the values the sibling draws when it is on top. This render
+        // runs in the prepaint phase; the sibling's canvas prepaint
+        // callback runs after it, in the same frame, and reads both — so
+        // a mode flip and the gauge's bounds land on one frame, never on
+        // two, and no frame carries two needles or none.
+        let needle_on_top = self.needle_on_top();
+        self.needle_on_top_now = needle_on_top;
+        if let Some(needle) = self.needle_view.clone() {
+            let (x, number) = (self.needle.x, self.needle_number);
+            let live = self
+                .active_chat()
+                .and_then(|chat| chat.state.live_rate(Instant::now()));
+            let tremble_amp = if cx.reduce_motion() {
+                0.0
+            } else {
+                gauge::tremble_amplitude(live)
+            };
+            let tremble_t = self.needle_epoch.elapsed().as_secs_f32();
+            needle.update(cx, move |n, _| {
+                n.on_top = needle_on_top;
+                n.x = x;
+                n.number = number;
+                n.tremble_amp = tremble_amp;
+                n.tremble_t = tremble_t;
+            });
+        }
         // Status strip task STEP 3: the empty session carries its status
         // text under the centred block, as the footer did; the session
         // with messages carries the cells in the bottom dock (below).
@@ -3490,13 +3587,21 @@ fn main() {
                 options,
                 cx,
                 move |window, cx| {
-                    cx.new(|cx| {
+                    // The 2026-12-26 task: the window's root is
+                    // `WindowShell` — the chat cached behind, the needle
+                    // over it. One probe map serves both: ChatView's gauge
+                    // writes the `"speed-gauge"` bounds into it, the
+                    // needle's view reads them to take its position.
+                    let probe: Rc<RefCell<HashMap<String, Bounds<Pixels>>>> =
+                        Rc::new(RefCell::new(HashMap::new()));
+                    let needle = cx.new(|_| needle_view::NeedleView::new(probe.clone()));
+                    let chat: Entity<ChatView> = cx.new(|cx| {
                         let mut view = ChatView::new(
                             window,
                             cx,
                             Some(client),
                             cwd.clone(),
-                            Rc::new(RefCell::new(HashMap::new())),
+                            probe,
                         );
                         // Settings task part 3: the engine file and the
                         // moment it started — the Engine section reads the
@@ -3514,12 +3619,21 @@ fn main() {
                                 }
                             }
                         }
+                        // The 2026-12-26 task: the needle's own view — a
+                        // tick notifies it, not this view, while the
+                        // needle is on top.
+                        view.needle_view = Some(needle.clone());
                         // Title status task: the git and GPU reads start
                         // here — never in `ChatView::new`, so the layout
                         // tests do not spawn them.
                         view.start_title_status(cx);
                         view
-                    })
+                    });
+                    // The 2026-12-26 task: the window's root — the chat
+                    // behind it, cached; the needle over it, painted
+                    // after. A tick notifies the needle; the window
+                    // behind it is reused.
+                    cx.new(|_| needle_view::WindowShell { chat, needle })
                 },
             )
             .detach_and_log_err(cx);
