@@ -142,6 +142,8 @@ cargo test --release                           # root workspace
 cd app && cargo test --release                 # window
 ```
 
+To run the model on the Rust engine, follow [docs/build-engine.md](docs/build-engine.md).
+
 Desktop icon: `tools/install_desktop.sh` installs the `dsh-rs` desktop entry and icon under `~/.local/share` (run it twice safely; `--uninstall` removes only those two files).
 
 ## Known limits

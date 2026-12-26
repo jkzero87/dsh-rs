@@ -5,6 +5,7 @@
 # include and the Rust static library, and ships the program to the same bin folder as basalt. EXCLUDE_FROM_ALL:
 # only the name basalt-e5 builds it, never the default target.
 
+get_filename_component(E5_REPO "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 get_target_property(basalt_sources basalt SOURCES)
 get_target_property(basalt_includes basalt INCLUDE_DIRECTORIES)
 get_target_property(basalt_definitions basalt COMPILE_DEFINITIONS)
@@ -16,12 +17,12 @@ add_executable(basalt-e5 EXCLUDE_FROM_ALL)
 if(NOT basalt_sources STREQUAL "basalt_sources-NOTFOUND")
   target_sources(basalt-e5 PRIVATE ${basalt_sources})
 endif()
-target_sources(basalt-e5 PRIVATE /home/jkzero/dsh-rs/native/e5/shim.cpp)
+target_sources(basalt-e5 PRIVATE ${E5_REPO}/native/e5/shim.cpp)
 
 if(NOT basalt_includes STREQUAL "basalt_includes-NOTFOUND")
   target_include_directories(basalt-e5 PRIVATE ${basalt_includes})
 endif()
-target_include_directories(basalt-e5 PRIVATE /home/jkzero/dsh-rs/native/e5)
+target_include_directories(basalt-e5 PRIVATE ${E5_REPO}/native/e5)
 
 if(NOT basalt_definitions STREQUAL "basalt_definitions-NOTFOUND")
   target_compile_definitions(basalt-e5 PRIVATE ${basalt_definitions})
@@ -34,7 +35,7 @@ endif()
 if(NOT basalt_libraries STREQUAL "basalt_libraries-NOTFOUND")
   target_link_libraries(basalt-e5 PRIVATE ${basalt_libraries})
 endif()
-target_link_libraries(basalt-e5 PRIVATE /home/jkzero/dsh-rs/target/release/libengine_core.a pthread dl m)
+target_link_libraries(basalt-e5 PRIVATE ${E5_REPO}/target/release/libengine_core.a pthread dl m)
 
 # The same bin folder basalt ships to (cmake/platform.cmake's basalt_ship_to_bin).
 set_target_properties(basalt-e5 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${BASALT_BIN_DIR}>")
