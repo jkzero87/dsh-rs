@@ -33,5 +33,7 @@ jobs:
           sudo loginctl enable-linger "$USER"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
           echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      - name: Write a throwaway API key
+        run: mkdir -p ~/.config/llama && echo ci-only > ~/.config/llama/api_key
       - name: Test
         run: cargo test --release --no-fail-fast

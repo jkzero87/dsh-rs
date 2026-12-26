@@ -123,6 +123,8 @@ The model server is this repo's Rust code on top of Basalt's CUDA code — the G
 
 It needs Linux (the sandbox uses systemd-run and bwrap) and a model server: this repo's `engine-server`, or any OpenAI-compatible endpoint.
 
+The agent needs ripgrep (rg) and bubblewrap installed: `sudo apt-get install -y ripgrep bubblewrap`.
+
 ```sh
 # Engine: build, then run against your server
 cargo build --release                          # target/release/dsh-rs

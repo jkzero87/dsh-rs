@@ -107,6 +107,7 @@ fn open_twice_reuses_the_copies() {
     }
     // A commit in the copy survives the second open: it is reused, not
     // cloned again.
+    identity(&home.join("a"));
     write(&home.join("a"), "marker.txt", "x\n");
     add(&home.join("a"), "marker.txt");
     let before = commit(&home.join("a"), "marker");

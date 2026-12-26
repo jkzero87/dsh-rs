@@ -1388,7 +1388,9 @@ impl LocalTools {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let mut child = command.spawn().map_err(|error| {
-            format!("{tool} could not start its search command (ripgrep launch failed): {error}")
+            format!(
+                "{tool} could not start its search command (ripgrep launch failed): {error}. Install ripgrep (rg) or set DSH_RS_RG."
+            )
         })?;
         let mut stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
@@ -2104,16 +2106,28 @@ fn build_glob_command(pattern: &str, path: Option<&str>) -> Vec<String> {
     argv
 }
 
-/// The ripgrep binary: the packaged one from the dsh desktop app, or
-/// `DSH_RS_RG` when that names one.
+/// The ripgrep binary: `DSH_RS_RG` first, when that names one; else the
+/// packaged one from the dsh desktop app, when that file exists; else
+/// `rg`, found through PATH.
 fn ripgrep_path() -> PathBuf {
     if let Ok(path) = std::env::var("DSH_RS_RG") && !path.trim().is_empty() {
         return PathBuf::from(path);
     }
     let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join(
+    let packaged = PathBuf::from(home).join(
         "Applications/DeepSeek-Harness/resources/app.asar.unpacked/dsh/node_modules/@vscode/ripgrep-linux-x64/bin/rg",
-    )
+    );
+    packaged_or_rg(&packaged)
+}
+
+/// The choice after `DSH_RS_RG`: the packaged ripgrep binary at
+/// `packaged` when that file exists, else `rg` from PATH.
+fn packaged_or_rg(packaged: &Path) -> PathBuf {
+    if packaged.exists() {
+        packaged.to_path_buf()
+    } else {
+        PathBuf::from("rg")
+    }
 }
 
 /// The version of a file as dsh records it: device, inode, size and the
@@ -2180,6 +2194,27 @@ fn root_terminal_hint(command: &str, text: &str, run_as_root: &str) -> Option<St
     Some(format!(
         "[sudo does not work in this shell. To run a command as root: {run_as_root} \"one short reason\" \"the command, without sudo\", with sandbox_permissions danger-full-access and a justification. A window opens and the user types the password there. Send only the part that needs root, and do not redirect its output to a file: the output comes back to you.]"
     ))
+}
+
+#[cfg(test)]
+mod packaged_or_rg_tests {
+    use super::packaged_or_rg;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn packaged_binary_used_when_it_exists() {
+        // The test binary exists: the packaged choice wins.
+        let exe = std::env::current_exe().expect("the test binary path exists");
+        assert_eq!(packaged_or_rg(&exe), exe);
+    }
+
+    #[test]
+    fn rg_when_the_packaged_file_does_not_exist() {
+        assert_eq!(
+            packaged_or_rg(Path::new("/no/such/dsh-ripgrep/rg")),
+            PathBuf::from("rg")
+        );
+    }
 }
 
 #[cfg(test)]
