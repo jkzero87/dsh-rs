@@ -15,7 +15,7 @@ Rustia is a local coding agent written in Rust: its own desktop window, its own 
 | Tokenizer, cold start, identical ids on 2,628,560 real tokens | 41.5 ms | **5.4 ms** |
 
 - **Used every day:** Rustia is the agent that writes most of its own code, on one RTX 5060 Ti.
-- **Tested:** 1320 automated tests pass on this machine (root 931 + window 389). The root tests also run on GitHub on every push.
+- **Tested:** 1328 automated tests pass on this machine (root 936 + window 392). The root tests also run on GitHub on every push.
 - **Honest:** a Rust piece stays only if it gives the same results and is equal or better when measured. What lost is in the [full table](#results) too.
 
 ## What it does today
@@ -40,7 +40,11 @@ Rustia is a local coding agent written in Rust: its own desktop window, its own 
 - Sandboxed commands: every bash call runs inside a systemd-run scope under bwrap.
 - Compaction that keeps the user's messages word for word and the workspace rules (AGENTS.md) out of the summary range; `/compact` compacts a session on demand.
 - Session resume: a killed session reopens from its log.
-- The Rustia window: a GPUI window with parallel sessions, a message queue while a turn runs, file changes per turn in colour, desktop notifications, a time-left estimate, and a title bar with steps, time, git state and graphics card. The wide dock draws an analog speed gauge: a spring needle follows the live rate — the tokens per second the stream produces now, estimated from the characters of the last second — with a tremble while the agent works, the rate number under the needle and a six-digit odometer of tokens written. "Send now" stands beside Stop while a turn runs: it adds the typed text to the running task at its next step, without cutting it. A CONTEXT bar shows what fills the context window, the engine's own count, with the amber mark where compaction would trigger; clicking it opens the detail of the six kinds of content.
+- The Rustia window: a GPUI window with parallel sessions, a message queue while a turn runs, file changes per turn in colour, desktop notifications, a time-left estimate, and a title bar with steps, time, git state and graphics card.
+- Speed gauge: the wide dock draws an analog speed gauge — a spring needle follows the live rate, the tokens per second the stream produces now, estimated from the characters of the last second; the needle trembles only while the model writes and rests at 0 the rest of the time, with the rate number under the needle and a six-digit odometer of tokens written.
+- Send now: it stands beside Stop while a turn runs — it adds the typed text to the running task at its next step, without cutting it.
+- Context bar: a CONTEXT bar shows what fills the context window, the engine's own count, with the amber mark where compaction would trigger; clicking it opens the detail of the six kinds of content.
+- Cost of one frame (2026-12-26, [RESULTS.md](RESULTS.md)): with 263 sessions in the sidebar, one redraw went from 6.04 ms to 1.10 ms.
 
 ## How it fits together
 
