@@ -1,5 +1,5 @@
 //! The real local tools (piece 8 steps 7 and 9): `read`, `bash`, `grep`,
-//! `glob`, `edit` and `write`.
+//! `glob`, `edit`, `write` and `read_image`.
 //!
 //! `read` loads one regular file under the working directory and renders it
 //! with [`render_read`]; `bash` runs one command in dsh's sandbox with
@@ -64,6 +64,8 @@ const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Only this many leading bytes are checked for a NUL (a binary file).
 const NUL_CHECK_BYTES: usize = 8192;
+/// The cap on one `read_image` file: at most 20 MB.
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 /// The wall-clock budget for one ripgrep search, as in dsh.
 const SEARCH_TIMEOUT_MS: u64 = 30_000;
 /// How often a running search is polled for completion.
@@ -122,6 +124,10 @@ pub struct LocalTools {
     /// the job tools read it. `None` for the tool sets that compose without
     /// a session — the rejection text stays dsh-rs's own.
     jobs: Option<Rc<RefCell<JobRegistry>>>,
+    /// The folder `read_image` copies images into; `None` uses the
+    /// home-folder default of `images.rs`. The tests inject their own, so
+    /// they never touch the real images folder.
+    images_dir: Option<PathBuf>,
 }
 
 /// A validated `bash` call: everything the run needs after validation,
@@ -214,6 +220,7 @@ impl LocalTools {
             home_dir: std::env::var("HOME").unwrap_or_default(),
             interrupted: None,
             jobs: None,
+            images_dir: None,
         }
     }
 
@@ -241,6 +248,13 @@ impl LocalTools {
     /// clones the `Rc` the session holds.
     pub fn with_jobs(mut self, jobs: Rc<RefCell<JobRegistry>>) -> Self {
         self.jobs = Some(jobs);
+        self
+    }
+
+    /// With the folder `read_image` copies images into, as the tests do:
+    /// they never touch the real `~/.local/share/dsh-rs/images`.
+    pub fn with_images_dir(mut self, dir: PathBuf) -> Self {
+        self.images_dir = Some(dir);
         self
     }
 
@@ -343,6 +357,66 @@ impl LocalTools {
             Ok(rendered) => (rendered, false),
             Err(error) => (format!("Error: {error}"), true),
         }
+    }
+
+    /// `read_image`: one image file becomes an image for the model. The
+    /// `file_path` validates, expands and joins exactly as `read` does, and
+    /// the file must be a regular file of at most [`MAX_IMAGE_BYTES`] whose
+    /// first bytes — never its name — say PNG, JPEG, WebP or GIF. Its bytes
+    /// go to the images folder under the content hash's name, so the same
+    /// picture is stored once, and the result is the two lines
+    /// [`crate::images::expand_images`] turns into an `image_url` part.
+    fn read_image(&mut self, arguments: &str) -> (String, bool) {
+        let args = match parse_object(arguments) {
+            Ok(args) => args,
+            Err(message) => return (format!("Error: {message}"), true),
+        };
+        let file_path = match args.get("file_path") {
+            None => return (missing_property("file_path"), true),
+            Some(value) => match value.as_str() {
+                Some(path) if !path.trim().is_empty() => path,
+                _ => {
+                    return (
+                        "Error: invalid arguments: file_path must be a non-empty string"
+                            .to_string(),
+                        true,
+                    )
+                }
+            },
+        };
+        // The same expansion and join as `read`: a leading "~" is the home
+        // folder, and everything else joins the working directory.
+        let file_path = self.expand_tilde(file_path);
+        let joined = self.cwd.join(file_path);
+        let display = joined.to_string_lossy().into_owned();
+        let data = match read_body(&joined) {
+            Ok(data) => data,
+            Err(why) => return (format!("Error: cannot read \"{display}\": {why}"), true),
+        };
+        if data.len() > MAX_IMAGE_BYTES {
+            return (
+                format!("Error: cannot read \"{display}\": image larger than 20 MB"),
+                true,
+            );
+        }
+        let Some(ext) = image_format(&data) else {
+            return (
+                format!("Error: cannot read \"{display}\": not a PNG, JPEG, WebP or GIF image"),
+                true,
+            );
+        };
+        let Some(dir) = self.images_dir.clone().or_else(crate::images::images_dir) else {
+            return (
+                format!("Error: cannot read \"{display}\": the images folder is unavailable (no home directory)"),
+                true,
+            );
+        };
+        let name = match crate::images::store_image(&dir, &data, ext) {
+            Ok(name) => name,
+            Err(error) => return (format!("Error: cannot read \"{display}\": {error}"), true),
+        };
+        let size_kb = data.len().div_ceil(1024);
+        (format!("Image read: {display} ({size_kb} KB)\n[image: {name}]"), false)
     }
 
     /// `bash`: validate the arguments exactly as before. The old
@@ -1486,6 +1560,10 @@ impl LocalTools {
                 let (content, is_error) = self.read(&call.arguments);
                 (content, is_error, Vec::new())
             }
+            "read_image" => {
+                let (content, is_error) = self.read_image(&call.arguments);
+                (content, is_error, Vec::new())
+            }
             "grep" => {
                 let (content, is_error) = self.grep(&call.arguments);
                 (content, is_error, Vec::new())
@@ -1787,6 +1865,23 @@ fn io_why(error: &std::io::Error) -> String {
         ErrorKind::NotFound | ErrorKind::NotADirectory => "not found".to_string(),
         ErrorKind::PermissionDenied => "permission denied".to_string(),
         _ => error.to_string(),
+    }
+}
+
+/// The format of `data` from its first bytes — never from its name — with
+/// the marker extension it stores under: PNG, JPEG, WebP or GIF, and
+/// `None` for anything else.
+fn image_format(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("png")
+    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("jpg")
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("webp")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("gif")
+    } else {
+        None
     }
 }
 

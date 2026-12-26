@@ -1,10 +1,13 @@
 //! The real `read` and `bash` tools. The tests marked `ignore` need the
 //! systemd user manager and bwrap: run them with `-- --ignored`.
 
-use dsh_agent::agent_loop::Tools;
-use dsh_agent::ToolCall;
+use dsh_agent::agent_loop::{Model, Tools, run_logged};
 use dsh_agent::approval::{Approver, AskOutcome, EscalationAsk};
+use dsh_agent::conversation::Conversation;
 use dsh_agent::local_tools::LocalTools;
+use dsh_agent::session_log::{SessionWriter, WriterOptions};
+use dsh_agent::{Message, RequestHead, ToolCall};
+use dsh_llm::{Block, Turn};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -143,7 +146,8 @@ fn read_failures_are_text_for_the_model() {
 
 #[test]
 fn bad_calls_never_run_anything() {
-    let mut tools = LocalTools::new(workspace("bad-calls").to_path_buf());
+    let dir = workspace("bad-calls");
+    let mut tools = LocalTools::new(dir.to_path_buf());
     assert_eq!(
         call(&mut tools, "bash", json!({ "description": "x", "command": " " })),
         "Error: invalid arguments: invalid command: expected a non-empty string"
@@ -175,9 +179,11 @@ fn bad_calls_never_run_anything() {
         ),
         "Error: invalid escalation: sandbox_permissions requires a justification"
     );
+    // read_image is a real tool now: a missing file is its own error, and
+    // the error comes before the images folder is ever touched.
     assert_eq!(
         call(&mut tools, "read_image", json!({ "file_path": "x" })),
-        "Error: tool \"read_image\" is not available in dsh-rs yet"
+        format!("Error: cannot read \"{}\": not found", dir.join("x").display())
     );
     let broken = ToolCall { id: "c".to_string(), name: "bash".to_string(), arguments: "{\"command\":".to_string() };
     assert!(tools.call(&broken).content.starts_with("Error: invalid arguments: "));
@@ -1082,4 +1088,180 @@ fn the_fold_note_guard_refuses_notes_and_lets_real_text_through() {
         format!("The file {} has been updated successfully.", at.to_string_lossy())
     );
     assert_eq!(fs::read_to_string(&at).expect("read"), "one\n2\nthree\n");
+}
+
+/// A 1x1 PNG, 69 bytes: a real picture whose first bytes say PNG.
+const TINY_PNG: [u8; 69] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+    0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+    0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+    0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
+    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+/// The two lines of one `read_image` result and the copy it stored: a
+/// second read of the same picture adds no file, the hash naming says so.
+#[test]
+fn read_image_stores_a_small_png_once() {
+    let dir = workspace("read-image-ok");
+    let images = workspace("read-image-ok-images");
+    fs::write(dir.join("pic.png"), TINY_PNG).expect("write");
+    let mut tools = LocalTools::new(dir.to_path_buf()).with_images_dir(images.to_path_buf());
+    let result = call(&mut tools, "read_image", json!({ "file_path": "pic.png" }));
+    let size_kb = TINY_PNG.len().div_ceil(1024);
+    let lines: Vec<&str> = result.split('\n').collect();
+    assert_eq!(lines.len(), 2, "exactly two lines: {result}");
+    assert_eq!(
+        lines[0],
+        format!("Image read: {} ({size_kb} KB)", dir.join("pic.png").display())
+    );
+    assert!(
+        lines[1].starts_with("[image: read-") && lines[1].ends_with(".png]"),
+        "the marker line: {result}"
+    );
+    let hex = &lines[1]["[image: read-".len()..lines[1].len() - ".png]".len()];
+    assert_eq!(hex.len(), 16, "16 hex digits: {result}");
+    assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "hex digits: {result}");
+    // The copy landed in the images folder with the same bytes.
+    let name = &lines[1]["[image: ".len()..lines[1].len() - 1];
+    assert_eq!(fs::read(images.join(name)).expect("the copy"), TINY_PNG);
+    // A second read stores the picture once: same result, one file.
+    assert_eq!(
+        call(&mut tools, "read_image", json!({ "file_path": "pic.png" })),
+        result
+    );
+    assert_eq!(fs::read_dir(images.as_path()).expect("read_dir").count(), 1, "stored once");
+}
+
+/// A missing file, a folder and a text file named .png: clear errors, and
+/// nothing reaches the images folder.
+#[test]
+fn read_image_errors_say_what_is_wrong() {
+    let dir = workspace("read-image-bad");
+    let images = workspace("read-image-bad-images");
+    fs::create_dir(dir.join("folder.png")).expect("folder");
+    fs::write(dir.join("fake.png"), "not an image\n").expect("fake");
+    let mut tools = LocalTools::new(dir.to_path_buf()).with_images_dir(images.to_path_buf());
+    assert_eq!(
+        call(&mut tools, "read_image", json!({ "file_path": "nope.png" })),
+        format!("Error: cannot read \"{}\": not found", dir.join("nope.png").display())
+    );
+    assert_eq!(
+        call(&mut tools, "read_image", json!({ "file_path": "folder.png" })),
+        format!("Error: cannot read \"{}\": not a regular file", dir.join("folder.png").display())
+    );
+    assert_eq!(
+        call(&mut tools, "read_image", json!({ "file_path": "fake.png" })),
+        format!(
+            "Error: cannot read \"{}\": not a PNG, JPEG, WebP or GIF image",
+            dir.join("fake.png").display()
+        )
+    );
+    assert_eq!(fs::read_dir(images.as_path()).expect("read_dir").count(), 0, "nothing stored");
+}
+
+/// The request body: the tool message that is exactly the two lines of a
+/// `read_image` result carries the image; a bash output holding the same
+/// marker stays plain text.
+#[test]
+fn the_request_body_carries_the_tool_image_but_not_a_bash_marker() {
+    let images = workspace("expand-tool-image");
+    let name = dsh_agent::images::store_image(&images, &TINY_PNG, "png").expect("store");
+    let marker = format!("[image: {name}]");
+    let body = format!(
+        "{{\"messages\":[\
+         {{\"role\":\"tool\",\"content\":\"Image read: /tmp/pic.png (1 KB)\\n{marker}\",\"tool_call_id\":\"c1\"}},\
+         {{\"role\":\"tool\",\"content\":\"pic.png\\n{marker}\\n[exit code: 0]\",\"tool_call_id\":\"c2\"}}\
+         ]}}"
+    );
+    let expanded = dsh_agent::images::expand_images_in(&body, &images);
+    let parsed: Value = serde_json::from_str(&expanded).expect("valid JSON");
+    let messages = parsed["messages"].as_array().expect("messages");
+    // The read_image result became a text part plus the image part.
+    let parts = messages[0]["content"].as_array().expect("the image content is an array");
+    assert_eq!(parts.len(), 2, "{expanded}");
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(
+        parts[0]["text"].as_str().expect("text"),
+        format!("Image read: /tmp/pic.png (1 KB)\n{marker}")
+    );
+    assert_eq!(parts[1]["type"], "image_url");
+    let url = parts[1]["image_url"]["url"].as_str().expect("url");
+    assert!(url.starts_with("data:image/png;base64,"), "{url}");
+    // The bash output keeps its marker as plain text.
+    assert_eq!(
+        messages[1]["content"].as_str().expect("plain text"),
+        format!("pic.png\n{marker}\n[exit code: 0]")
+    );
+}
+
+/// The session log keeps the marker the tool answered with, never the
+/// base64 that only the request bytes carry.
+#[test]
+fn the_session_log_keeps_the_marker_never_the_base64() {
+    let root = workspace("session-log-image-root");
+    let dir = workspace("session-log-image");
+    let images = workspace("session-log-image-images");
+    fs::write(dir.join("pic.png"), TINY_PNG).expect("write");
+
+    /// Step 1 asks for the picture, step 2 ends the turn.
+    struct ImageModel {
+        step: usize,
+    }
+    impl Model for ImageModel {
+        fn turn(&mut self, _request: &str) -> Result<Turn, String> {
+            self.step += 1;
+            if self.step == 1 {
+                return Ok(Turn {
+                    content: vec![Block::ToolCall {
+                        id: "img1".to_string(),
+                        name: "read_image".to_string(),
+                        arguments: json!({ "file_path": "pic.png" }).to_string(),
+                    }],
+                    stop_reason: "toolUse".to_string(),
+                    usage: Value::Null,
+                });
+            }
+            Ok(Turn {
+                content: vec![Block::Text("done".to_string())],
+                stop_reason: "stop".to_string(),
+                usage: Value::Null,
+            })
+        }
+    }
+
+    let head = RequestHead {
+        model: "qwen4-35b-a3b-nvfp4".to_string(),
+        max_completion_tokens: 32768,
+        reasoning_effort: "low".to_string(),
+    };
+    let mut conversation = Conversation::new(&head);
+    conversation.push(&Message::User("look at pic.png".to_string()));
+    let mut tools = LocalTools::new(dir.to_path_buf()).with_images_dir(images.to_path_buf());
+    let mut writer = SessionWriter::open(WriterOptions {
+        sessions_root: Some(root.as_path()),
+        cwd: Path::new("/home/jkzero/dsh-rs"),
+        model: "qwen4-35b-a3b-nvfp4",
+        reasoning_effort: "low",
+        max_completion_tokens: 32768,
+        session_id: None,
+    });
+    let outcome = run_logged(
+        &mut conversation,
+        &mut ImageModel { step: 0 },
+        &mut tools,
+        10,
+        &[],
+        &mut writer,
+    )
+    .expect("the loop runs");
+    assert_eq!(outcome.stop, dsh_agent::agent_loop::Stop::Finished);
+    drop(writer);
+
+    // The one log line set under the root, and what it holds.
+    let project = fs::read_dir(root.as_path()).expect("the project directory").next().expect("one project").expect("entry").path();
+    let session = fs::read_dir(&project).expect("the session directory").next().expect("one session").expect("entry").path();
+    let log = fs::read_to_string(session.join("session.v4.jsonl")).expect("the log");
+    assert!(log.contains("[image: read-"), "the log keeps the marker: {log}");
+    assert!(!log.contains("base64"), "the log never carries the base64: {log}");
 }
