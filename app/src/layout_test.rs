@@ -3715,6 +3715,165 @@ async fn one_item_puts_the_composer_at_the_bottom(cx: &mut TestAppContext) {
     );
 }
 
+/// Centred card task (Juan 2026-12-25): the hint centres in the text box
+/// both ways in both cards — the start card joins the dock's centred
+/// hint. At 1600 and at 560 px wide, in both cards, the middle of the
+/// hint is within 2 px of the middle of the text box in both directions,
+/// and a short typed text centres too.
+#[gpui_kit::test]
+async fn the_hint_and_a_short_text_are_centred_in_both_cards(cx: &mut TestAppContext) {
+    for width in [1600., 560.] {
+        // The start card: the empty session's card.
+        let capture = probe();
+        let cap = capture.clone();
+        let (view, handle) = open_bare_view(cx, width, 900., move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.initialized = true;
+                view
+            })
+        })
+        .await;
+        // The hint shows while the box is empty and unfocused; the app
+        // focuses the box at startup, so the root takes the focus here.
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.root_focus.focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // Frame 1: the hint draws over the empty box; the `text-box`
+        // probe carries the width the centring reads.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_hint_centred(&capture, &format!("the start card at {width} px"));
+        // A short typed text centres: frame 2 reads frame 1's box width.
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.textarea.update(cx, |t, cx| t.set_value("hola", window, cx));
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_typed_text_centred(cx, &handle, &capture, &format!("the start card at {width} px"));
+        // The dock: the same rows in the session with messages' card.
+        let capture = probe();
+        let cap = capture.clone();
+        let (_view, handle) = open_bare_view(cx, width, 900., move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.initialized = true;
+                view.active_state_mut().unwrap().items.push(Item {
+                    kind: ItemKind::User,
+                    text: "hola".into(),
+                    tool: None,
+                    open: false,
+                    approval: None,
+                    changes: None,
+                    time: None,
+                });
+                view.scroller.update(cx, |s, cx| s.append(1, cx));
+                view
+            })
+        })
+        .await;
+        // The root takes the focus from the box, as above: the hint shows
+        // while the empty box is unfocused.
+        cx.update_window(handle, |_, window, cx| {
+            _view.update(cx, |v, cx| {
+                v.root_focus.focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_hint_centred(&capture, &format!("the dock at {width} px"));
+    }
+}
+
+/// The middle of the hint is within 2 px of the middle of the text box in
+/// both directions.
+fn assert_hint_centred(capture: &Probe, place: &str) {
+    let bounds = capture.borrow();
+    let Some(hint) = bounds.get("hint").cloned() else {
+        panic!(
+            "no hint bounds in {place}; captured: {:?}",
+            bounds.keys().collect::<Vec<_>>()
+        );
+    };
+    let text_box = bounds
+        .get("text-box")
+        .cloned()
+        .expect("no text-box bounds");
+    let hint_cx = hint.origin.x + hint.size.width / 2.;
+    let hint_cy = hint.origin.y + hint.size.height / 2.;
+    let box_cx = text_box.origin.x + text_box.size.width / 2.;
+    let box_cy = text_box.origin.y + text_box.size.height / 2.;
+    assert!(
+        (hint_cx - box_cx).abs() <= px(2.) && (hint_cy - box_cy).abs() <= px(2.),
+        "the hint is not centred in the text box in {place}: \
+         hint {hint:?}, text box {text_box:?}"
+    );
+}
+
+/// A short typed text centres: the textarea's left padding is half the
+/// box minus the text, within 2 px. The text is shaped with the window's
+/// text system as the composer shapes it.
+fn assert_typed_text_centred(
+    cx: &mut TestAppContext,
+    handle: &gpui_kit::AnyWindowHandle,
+    capture: &Probe,
+    place: &str,
+) {
+    let (left, box_width, text_width) = cx
+        .update_window(*handle, |_, window, _| {
+            let left = capture
+                .borrow()
+                .get("textarea-left")
+                .cloned()
+                .expect("no textarea-left bounds")
+                .origin
+                .x;
+            let box_width = capture
+                .borrow()
+                .get("text-box")
+                .cloned()
+                .expect("no text-box bounds")
+                .size
+                .width;
+            let style = window.text_style();
+            let run = gpui::TextRun {
+                len: "hola".len(),
+                font: style.font(),
+                color: Hsla::transparent_black(),
+                ..Default::default()
+            };
+            let text_width = window
+                .text_system()
+                .layout_line(
+                    "hola",
+                    style.font_size.to_pixels(window.rem_size()),
+                    &[run],
+                    None,
+                )
+                .width;
+            (left, box_width, text_width)
+        })
+        .unwrap();
+    let expected = px((f32::from(box_width) - f32::from(text_width)) / 2.);
+    assert!(
+        (left - expected).abs() <= px(2.),
+        "the typed text is not centred in {place}: \
+         left padding {left}, expected {expected} (box {box_width}, text {text_width})"
+    );
+}
+
 /// Piece 10 step 6b: a 600x400 window keeps the composer card and the
 /// Send button fully inside the window — the centred block's 16 px margins
 /// hold in a narrow window.

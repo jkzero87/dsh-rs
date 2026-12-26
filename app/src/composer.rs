@@ -715,20 +715,21 @@ impl ChatView {
         // around the text box and its controls. Point 2 of the same task:
         // the textarea carries no placeholder of its own; the hint drawn
         // over the wrapper below shows while the box is empty.
-        // Rustia (Juan 2026-12-24): the empty card's text box keeps
-        // 20 px of padding left and right and 14 px above and below, and
-        // its hint starts where the first line of the text starts. The
-        // dock keeps today's padding — 12 px above and below — and the
-        // centred cursor below.
-        // Window task (Juan 2026-12-23): in the dock the cursor starts in
-        // the centre and the text grows from the centre while Juan types.
-        // The kit cannot do it — `set_text_align` does nothing on a
-        // multi-line Textarea — so the centring is the textarea's left
-        // padding: half the box minus the text, never under 12 px; the
-        // right padding stays 12 px, so the text never wraps early. A
-        // value with a line break, or text wider than the box minus the
-        // two 12 px paddings, falls back to the 12 px left padding. The
-        // box width is the text box wrapper's last frame width (12 px
+        // Centred card task (Juan 2026-12-25): the start card's text box
+        // keeps 20 px of padding right and 14 px above and below; its
+        // hint no longer starts at the left — it centres in the box both
+        // ways like the dock's. The dock keeps today's padding — 12 px
+        // above and below.
+        // Window task (Juan 2026-12-23): the cursor starts in the centre
+        // and the text grows from the centre while Juan types, in both
+        // cards. The kit cannot do it — `set_text_align` does nothing on
+        // a multi-line Textarea — so the centring is the textarea's left
+        // padding: half the box minus the text, never under the card's
+        // own padding — 12 px in the dock, 20 px in the start card; the
+        // right padding stays the card's own, so the text never wraps
+        // early. A value with a line break, or text wider than the box
+        // minus the two paddings, falls back to the card's left padding.
+        // The box width is the text box wrapper's last frame width (12 px
         // before the first frame); the text is shaped with the window's
         // text system in the font and size the textarea draws.
         let textarea_value = self.textarea.read(cx).value().to_string();
@@ -743,8 +744,11 @@ impl ChatView {
             .get("text-box")
             .map(|bounds| bounds.size.width)
             .unwrap_or(px(12.));
+        // The centring's floor and fallback: the card's own padding —
+        // 12 px in the dock, 20 px in the start card.
+        let base_pad = if dock { px(12.) } else { px(20.) };
         let left_padding = if textarea_value.contains('\n') {
-            px(12.)
+            base_pad
         } else {
             let text_width = if textarea_value.is_empty() {
                 px(0.)
@@ -766,19 +770,23 @@ impl ChatView {
                     )
                     .width
             };
-            if text_width > box_width - px(24.) {
-                px(12.)
+            if text_width > box_width - px(2. * f32::from(base_pad)) {
+                base_pad
             } else {
-                px(((f32::from(box_width) - f32::from(text_width)) / 2.).max(12.))
+                px(
+                    ((f32::from(box_width) - f32::from(text_width)) / 2.)
+                        .max(f32::from(base_pad)),
+                )
             }
         };
         let text_box = Textarea::new(&self.textarea)
             .appearance(false)
-            // Rustia: the empty card's text box keeps 20 px left and right
-            // and 14 px above and below; the dock keeps today's padding
-            // and the centred cursor's left padding.
+            // Both cards centre the cursor and a single line of text with
+            // the same left padding; the right padding stays the card's
+            // own — 12 px in the dock, 20 px in the start card — and the
+            // start card keeps 14 px above and below.
             .when(dock, |t| t.px_3().py_3().pl(left_padding))
-            .when(!dock, |t| t.px(px(20.)).py(px(14.)))
+            .when(!dock, |t| t.px(px(20.)).py(px(14.)).pl(left_padding))
             .into_any_element();
         // Images task (Juan 2026-12-23): when the text box holds valid
         // `[image: <file>]` markers, a row of thumbnails draws above the box,
@@ -814,11 +822,21 @@ impl ChatView {
             .w_full()
             // Window task (Juan 2026-12-23): the wrapper's bounds feed the
             // centred cursor's left padding above — the box width of the
-            // last frame, like the other probes.
+            // last frame, like the other probes. Centred card task
+            // (Juan 2026-12-25): the computed left padding goes in too, as
+            // a zero-size bounds at the text's left edge — the layout
+            // tests read it to check the centring of the typed text.
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
                     probe.borrow_mut().insert("text-box".into(), bounds);
+                    probe.borrow_mut().insert(
+                        "textarea-left".into(),
+                        Bounds::new(
+                            Point::new(left_padding, px(0.)),
+                            Size::new(px(0.), px(0.)),
+                        ),
+                    );
                 }
             })
             .capture_action({
@@ -930,29 +948,34 @@ impl ChatView {
             // a click still focuses the text box; the first character makes
             // it go away. Window task (Juan 2026-12-23): the hint draws in
             // both cards while the box is empty and unfocused; with focus
-            // the cursor shows instead.
-            // Rustia (Juan 2026-12-24): in the empty card the hint starts
-            // at the left, on the first line of the text — the text box's
-            // 20 px / 14 px padding; the dock keeps today's hint, centred
-            // both ways over the box.
+            // the cursor shows instead, centred on the hint's place.
+            // Centred card task (Juan 2026-12-25): the hint centres in the
+            // text box both ways in both cards — the start card's hint no
+            // longer starts at the left; the dock keeps the centred hint
+            // it always had. The hint's text bounds go in the probe as
+            // `hint` so the layout tests can measure the centring.
             .when(textarea_value.is_empty() && !composer_focused, |this| {
-                let mut hint = div()
+                let probe_hint = probe.clone();
+                let hint = div()
                     .absolute()
-                    .text_size(px(15.))
-                    .text_color(theme::nn_dim_ink().alpha(0.6))
-                    .child("Ask something…  (Enter sends, Shift+Enter newline)");
-                if dock {
-                    hint = hint
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .items_center()
-                        .justify_center();
-                } else {
-                    hint = hint.top(px(14.)).left(px(20.));
-                }
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .on_prepaint(move |bounds, _, _| {
+                                probe_hint
+                                    .borrow_mut()
+                                    .insert("hint".into(), bounds);
+                            })
+                            .text_size(px(15.))
+                            .text_color(theme::nn_dim_ink().alpha(0.6))
+                            .child("Ask something…  (Enter sends, Shift+Enter newline)"),
+                    );
                 this.child(hint)
             })
             .children(self.popup_element(weak.clone()))
