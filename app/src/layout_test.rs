@@ -1,3 +1,44 @@
+//! How to write a window test
+//!
+//! Open a view: `open_bare_view(cx, w, h, build)` opens a test window with a
+//! ChatView and hands back `(view, handle)`; `open_draw_and_check` is enough
+//! for a single draw that checks the usual regions.
+//!
+//!     #[gpui_kit::test]
+//!     async fn my_test(cx: &mut TestAppContext) {
+//!         let capture = probe(); let cap = capture.clone();
+//!         let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+//!             cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+//!         })
+//!         .await;
+//!         cx.update_window(handle, |_, window, cx| { window.render_frame(cx); }).unwrap();
+//!     }
+//!
+//! Measure: `ChatView::render` inserts a bounds probe per named region on
+//! `on_prepaint` ("composer", "dock", "file-chip-0"); after a draw read it
+//! with `capture.borrow().get(name)`. Buttons: `window.find("attach-files")
+//! .bounds()` inside `update_window` (also `try_find`, `click_at`).
+//!
+//! Put messages in the transcript: push the `Item` into `state.items` and
+//! give the scroller the same rows — `s.append(n, cx)`; a resumed list uses
+//! `s.reset(n, cx)` then `s.scroll_to_end(cx)`, else the virtual list never
+//! draws the later rows (`the_file_chip_keeps_its_height_beside_an_image`).
+//!
+//! Images: `TempImage` writes a file that is not a real png — the marker
+//! needs the path only, a failed decode has no size of its own; for a real
+//! size write `gray_png(w, h)` bytes into the images folder (`images_dir`).
+//!
+//! Draw again after a change: mutate with `cx.update`/`view.update`, then
+//! `window.render_frame(cx)`. Background work first (image decode, a
+//! file-panel read, a client answer): `cx.executor().run_until_parked()`
+//! or `pump_view_until`.
+//!
+//! Copy: start card `empty_session_centers_the_composer_card`; dock
+//! `dock_is_static_at_the_bottom_of_the_chat_area`; transcript
+//! `the_file_chip_keeps_its_height_beside_an_image`; file panel
+//! `escape_closes_the_file_panel_without_stopping_the_turn`; sidebar
+//! `two_hundred_rows_scroll_the_sidebar_in_a_900x600_window`.
+//!
 //! Layout tests for the chat window (piece 10 step 2).
 //!
 //! They open a real 960x700 test window with the production `ChatView` (no
