@@ -41,7 +41,9 @@ const FILE_PREFIX: &str = "[file: ";
 
 /// The stored form of a message or a draft: the text, then a blank line,
 /// then one marker per attachment, separated by spaces. With no
-/// attachments the text comes back as it is, trimmed.
+/// attachments the text comes back as it is, trimmed. A file marker's body
+/// escapes `%` as `%25` and `]` as `%5D` (the attachments fix, Juan
+/// 2026-12-25); a path with neither keeps the marker as it is.
 pub(crate) fn join(text: &str, attachments: &[Attachment]) -> String {
     let text = text.trim();
     if attachments.is_empty() {
@@ -58,9 +60,10 @@ pub(crate) fn join(text: &str, attachments: &[Attachment]) -> String {
 /// and the attachments in their order. An image marker counts by the rules
 /// of `images::image_marker` — a valid name and an existing regular file.
 /// A file marker counts when its path is absolute and carries no control
-/// character — `]` ends the marker, so a path with one is never held —
-/// even if the file no longer exists. A marker that does not count stays
-/// in the text.
+/// character, even if the file no longer exists. Its body carries `%` as
+/// `%25` and `]` as `%5D` (as [`join`] writes it): split decodes exactly
+/// those two back, and any other `%` sequence stays as it is. A marker
+/// that does not count stays in the text.
 pub(crate) fn split(stored: &str) -> (String, Vec<Attachment>) {
     let mut out = String::with_capacity(stored.len());
     let mut attachments = Vec::new();
@@ -76,7 +79,10 @@ pub(crate) fn split(stored: &str) -> (String, Vec<Attachment>) {
         let body = &stored[body_start..close];
         let attachment = match prefix {
             IMAGE_PREFIX => images::image_marker(body).map(Attachment::Image),
-            _ => file_marker_ok(body).then(|| Attachment::File(PathBuf::from(body))),
+            _ => {
+                let path = unescape_file_body(body);
+                file_marker_ok(&path).then(|| Attachment::File(PathBuf::from(path)))
+            }
         };
         let Some(attachment) = attachment else {
             continue;
@@ -96,7 +102,10 @@ fn marker_of(attachment: &Attachment) -> String {
             Some(name) => format!("{IMAGE_PREFIX}{name}]"),
             None => format!("{IMAGE_PREFIX}{}]", path.to_string_lossy()),
         },
-        Attachment::File(path) => format!("{FILE_PREFIX}{}]", path.to_string_lossy()),
+        Attachment::File(path) => format!(
+            "{FILE_PREFIX}{}]",
+            escape_file_body(&path.to_string_lossy())
+        ),
     }
 }
 
@@ -121,6 +130,44 @@ pub(crate) fn file_marker_ok(body: &str) -> bool {
     !body.is_empty()
         && Path::new(body).is_absolute()
         && !body.chars().any(char::is_control)
+}
+
+/// A file path in a marker's body escapes `%` as `%25` and `]` as `%5D`,
+/// so a path with a `]` cannot end the marker early; every other character
+/// stays as it is (the attachments fix, Juan 2026-12-25).
+fn escape_file_body(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for ch in body.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ']' => out.push_str("%5D"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// The escape pair back, read left to right: `%25` to `%` and `%5D` to
+/// `]`. Any other `%` sequence stays as it is.
+fn unescape_file_body(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(index) = rest.find('%') {
+        out.push_str(&rest[..index]);
+        let tail = &rest[index + 1..];
+        if let Some(after) = tail.strip_prefix("25") {
+            out.push('%');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("5D") {
+            out.push(']');
+            rest = after;
+        } else {
+            out.push('%');
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -208,6 +255,55 @@ mod tests {
         let (back_text, back_attachments) = split(&stored);
         assert_eq!(back_text, "");
         assert_eq!(back_attachments, attachments[..1]);
+    }
+
+    #[test]
+    fn join_then_split_holds_a_path_with_a_bracket() {
+        // "]" ends a marker, so the body escapes it; the path comes back
+        // whole, not cut at the first "]" (the attachments fix, Juan
+        // 2026-12-25).
+        let attachments = vec![Attachment::File(PathBuf::from("/tmp/zz/report[1].pdf"))];
+        let stored = join("look", &attachments);
+        assert!(
+            stored.contains("[file: /tmp/zz/report[1%5D.pdf]"),
+            "the marker did not escape the bracket: {stored:?}"
+        );
+        let (text, back) = split(&stored);
+        assert_eq!(text, "look");
+        assert_eq!(
+            back,
+            vec![Attachment::File(PathBuf::from("/tmp/zz/report[1].pdf"))]
+        );
+    }
+
+    #[test]
+    fn join_then_split_holds_a_percent_5d_name_and_keeps_other_percents() {
+        // A path whose real name carries "%5D": join escapes its "%", so
+        // the decode gives the real name back.
+        let attachments = vec![Attachment::File(PathBuf::from("/tmp/zz/a%5Db.pdf"))];
+        let stored = join("x", &attachments);
+        let (text, back) = split(&stored);
+        assert_eq!(text, "x");
+        assert_eq!(
+            back,
+            vec![Attachment::File(PathBuf::from("/tmp/zz/a%5Db.pdf"))]
+        );
+        // Another "%" sequence is no escape pair: it stays as it is.
+        let (text, back) = split("x [file: /tmp/zz/a%41b.txt]");
+        assert_eq!(text, "x");
+        assert_eq!(
+            back,
+            vec![Attachment::File(PathBuf::from("/tmp/zz/a%41b.txt"))]
+        );
+        // A plain "%" is no escape pair either: it stays.
+        let attachments = vec![Attachment::File(PathBuf::from("/tmp/zz/100%.txt"))];
+        let stored = join("x", &attachments);
+        let (text, back) = split(&stored);
+        assert_eq!(text, "x");
+        assert_eq!(
+            back,
+            vec![Attachment::File(PathBuf::from("/tmp/zz/100%.txt"))]
+        );
     }
 
     #[test]

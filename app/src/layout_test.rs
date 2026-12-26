@@ -6756,6 +6756,56 @@ async fn the_same_file_twice_gives_one_card(cx: &mut TestAppContext) {
     );
 }
 
+/// Attachments fix (Juan 2026-12-25): the same image dropped twice is
+/// added once — the second drop's bytes equal the attached image's, even
+/// though the saved copy carries a new name.
+#[gpui_kit::test]
+async fn the_same_image_twice_gives_one_card(cx: &mut TestAppContext) {
+    // The dropped image: a file in a temp folder — add_paths saves a copy
+    // of it into the images folder.
+    let dir = std::env::temp_dir().join(format!("dsh-drop-twice-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let image_path = dir.join("dropped.png");
+    let _ = std::fs::write(&image_path, b"not really a png");
+
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    // The same image dropped twice: two drops, one path each.
+    for _ in 0..2 {
+        cx.update(|app| {
+            view.update(app, |v, cx| {
+                v.add_paths(vec![image_path.clone()], cx);
+            })
+        });
+    }
+    let attachments = cx.update(|app| view.update(app, |v, _| v.attachments.clone()));
+    assert_eq!(
+        attachments.len(),
+        1,
+        "the same image twice did not give one card: {attachments:?}"
+    );
+    assert!(
+        matches!(attachments[0], Attachment::Image(_)),
+        "the image did not become an Image: {attachments:?}"
+    );
+
+    // Cleanup: the saved image copy and the temp folder.
+    if let Attachment::Image(path) = &attachments[0] {
+        let _ = std::fs::remove_file(path);
+    }
+    let _ = std::fs::remove_file(image_path);
+    let _ = std::fs::remove_dir(dir);
+}
+
 /// The last muted Notice in a transcript, if any.
 fn last_notice_of(items: &[Item]) -> Option<String> {
     items

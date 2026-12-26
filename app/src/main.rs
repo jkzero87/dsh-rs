@@ -1910,9 +1910,11 @@ impl ChatView {
     /// (png, jpg, jpeg, webp, gif) goes through [`save_pasted_image`] like
     /// a pasted one; everything else, folders included, becomes an
     /// [`Attachment::File`] with its absolute path. The same path twice is
-    /// added once; a path a marker cannot hold shows the usual notice. The
-    /// attachments live on the view, so with no session open they still go
-    /// to the start card's box.
+    /// added once, and an image whose bytes equal an attached image's is
+    /// skipped — the same image dropped twice adds once (the attachments
+    /// fix, Juan 2026-12-25). A path a marker cannot hold shows the usual
+    /// notice. The attachments live on the view, so with no session open
+    /// they still go to the start card's box.
     pub(crate) fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         for path in paths {
             // A relative path becomes absolute against the process cwd —
@@ -1938,10 +1940,19 @@ impl ChatView {
                     .is_some_and(|ext| matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif"));
             if image {
                 let ext = ext.as_deref().unwrap_or("png");
-                match std::fs::read(&path)
-                    .map_err(|error| error.to_string())
-                    .and_then(|bytes| composer::save_pasted_image(&bytes, ext))
-                {
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.attach_notice(&format!("Could not save the image: {error}"), cx);
+                        continue;
+                    }
+                };
+                // The same image dropped twice adds once: the second
+                // drop's bytes equal the attached image's.
+                if self.image_attached(&bytes) {
+                    continue;
+                }
+                match composer::save_pasted_image(&bytes, ext) {
                     Ok(name) => match images::images_dir() {
                         Some(dir) => {
                             self.attachments.push(Attachment::Image(dir.join(name)));
@@ -1967,6 +1978,18 @@ impl ChatView {
             }
         }
         cx.notify();
+    }
+
+    /// Whether an image with these bytes is already attached — the same
+    /// image dropped twice gives one card (the attachments fix, Juan
+    /// 2026-12-25). An unreadable card never counts as a duplicate.
+    fn image_attached(&self, bytes: &[u8]) -> bool {
+        self.attachments.iter().any(|held| match held {
+            Attachment::Image(path) => {
+                std::fs::read(path).is_ok_and(|held_bytes| held_bytes == bytes)
+            }
+            Attachment::File(_) => false,
+        })
     }
 
     /// Attachments task part 2: the "+" button — the file picker, files
