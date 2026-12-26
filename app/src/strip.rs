@@ -327,7 +327,9 @@ fn strip_bar_row(
             StripBar::Fill(fill, color, gradient) => strip_bar(*fill, *color, *gradient),
             StripBar::Parts(parts) => strip_parts_bar(parts, cell, probe),
             StripBar::Columns(rates) => {
-                strip_columns_chart(rates, cell, theme::DOCK_BAR_ROW_H, probe)
+                // The narrow dock stays exactly as it is: the track fills
+                // the row, the slots touch, no gap, no line.
+                strip_columns_chart(rates, cell, theme::DOCK_BAR_ROW_H, None, probe)
             }
         })
 }
@@ -539,36 +541,44 @@ fn strip_legend(
 }
 
 /// The SPEED cell's column chart (window dock task STEP 3, dock-polish task
-/// STEP 1, the speed cell fix): the session's step rates as columns on a dark
-/// track — always 30 slots of equal width, filled from the right: the newest
-/// rate sits at the right edge, empty slots stay empty. `height` is the
-/// track's height and the scale the columns fill — the narrow dock passes
-/// [`theme::DOCK_BAR_ROW_H`], the wide dock's SPEED column 56 px. Each column
-/// is scaled to the maximum rate (a rate above zero always shows at least a
-/// sliver); the newest column is the cell's colour (`#C95EFF`), the older ones
-/// `#7D63E0`. A session with none shows the empty track. `cell` is the SPEED
-/// cell's key; every filled column gets its bounds probed as
-/// `cell-{cell}-col-{slot}` for the layout tests (dock-polish task STEP 1).
+/// STEP 1, the speed cell fix, the 2026-12-26 design task): the session's
+/// step rates as columns — always 30 slots of equal width, filled from the
+/// right: the newest rate sits at the right edge, empty slots stay empty.
+/// `height` is the chart's height and the scale the columns fill.
+/// `gap` is `None` in the narrow dock — the track fills `height`, the slots
+/// touch, no line — and `Some(gap)` in the wide dock, where the slots stand
+/// `gap` apart, there is no background track, and a 1 px line in
+/// `dock_bar_track()` stands under the bars, inside `height` (the wide dock
+/// passes 38 px, the narrow one [`theme::DOCK_BAR_ROW_H`]). Each column is
+/// scaled to the maximum rate (a rate above zero always shows at least a
+/// sliver); the newest column is the cell's colour (`#C95EFF`), the older
+/// ones `#7D63E0` — the colours do not change. A session with none shows
+/// the empty track. `cell` is the SPEED cell's key; every filled column
+/// gets its bounds probed as `cell-{cell}-col-{slot}` for the layout tests
+/// (dock-polish task STEP 1).
 fn strip_columns_chart(
     rates: &[u32],
     cell: &str,
     height: Pixels,
+    gap: Option<Pixels>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Div {
     const SLOTS: usize = 30;
-    let track = div()
-        .w_full()
-        .h(height)
-        .rounded(px(3.))
-        .bg(theme::dock_bar_track())
-        .flex()
-        .flex_row()
-        .items_end()
-        .overflow_hidden();
+    // The room the bars get: the whole chart in the narrow dock; in the
+    // wide dock the 1 px line under the bars stands inside `height`.
+    let bars_h = match gap {
+        None => height,
+        Some(_) => height - px(1.),
+    };
     // The chart shows the last 30 rates; the newest sits at the right edge.
     let shown = &rates[rates.len().saturating_sub(SLOTS)..];
     let max = rates.iter().copied().max().unwrap_or(0);
-    let mut chart = track;
+    let mut slots = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_end()
+        .when_some(gap, |this, gap| this.gap(gap));
     for slot in 0..SLOTS {
         // Counting from the right, slot `SLOTS - 1` is the newest sample:
         // the sample for this slot sits `SLOTS - 1 - slot` slots from the
@@ -581,7 +591,7 @@ fn strip_columns_chart(
             let col_h = if max == 0 {
                 0.
             } else {
-                ((rate as f32 / max as f32).max(0.06)) * f32::from(height)
+                ((rate as f32 / max as f32).max(0.06)) * f32::from(bars_h)
             };
             let color = if offset == 0 {
                 theme::dock_cell_speed_color()
@@ -601,7 +611,7 @@ fn strip_columns_chart(
         };
         // One of the 30 slots: equal width, the column (when the slot holds
         // a sample) filling it from the bottom. Empty slots stay empty.
-        chart = chart.child(
+        slots = slots.child(
             div()
                 .flex_1()
                 .min_w_0()
@@ -611,7 +621,24 @@ fn strip_columns_chart(
                 .children(child),
         );
     }
-    chart
+    match gap {
+        // The narrow dock stays exactly as it was: the track fills the
+        // height, the slots touch it, no line.
+        None => slots
+            .h(height)
+            .rounded(px(3.))
+            .bg(theme::dock_bar_track())
+            .overflow_hidden(),
+        // The wide dock: no background track; the bars stand on a 1 px
+        // `dock_bar_track()` line under them, inside the 38 px.
+        Some(_) => div()
+            .w_full()
+            .h(height)
+            .flex()
+            .flex_col()
+            .child(slots.flex_1().min_h_0())
+            .child(div().w_full().h(px(1.)).bg(theme::dock_bar_track())),
+    }
 }
 
 /// The 1 px separator between two cells: `#123039`, full height (window
@@ -624,17 +651,33 @@ pub(crate) fn strip_separator() -> Div {
     div().w_px().bg(theme::dock_cell_sep())
 }
 
-/// New dock step 2/3, the speed cell fix: the wide dock's SPEED cell — a row,
-/// centred vertically, with the gauge at the left, a 16 px gap and a column
-/// that takes the rest. The column is 200 px tall, like the gauge, with its
-/// three blocks spread by `justify_between` and no gap: the label SPEED
-/// (mono 14 px, line height 18); two rows of 38 px — the name at the left
-/// ("▼ avg" with its mark in the gauge's amber `#FFB347`, "cache"; the names
-/// 18 px, the arrow 13 px) and the value at the right edge (Dosis bold
-/// 34 px, `gauge_text`); the caption "last 30 steps" (15 px, line height 20),
-/// 4 px and the column chart ([`strip_columns_chart`]) at 56 px. The row is
-/// tall enough for the 200 px gauge — the gauge is the tallest item, so the
-/// row is never under it. The narrow dock keeps the three-row cell instead.
+/// The 2026-12-26 design task: the wide dock's SPEED cell — a row, centred
+/// vertically, 420 px wide with the dock's 18 px of padding at both sides:
+/// the 200 px gauge at the left, an 18 px gap and the column with the rest
+/// (166 px). The column is 180 px tall, centred in the 216 px dock, with
+/// its three blocks spread by `justify_between` and no gap:
+/// 1. the label SPEED — 24 px tall, centred in the column, Dosis bold
+///    20 px in the cell's colour;
+/// 2. two rows of 40 px, one under the other with no gap — avg, then
+///    cache. Each row has two halves of 82 px: the name centred in the
+///    left half (Dosis medium 20 px, `dock_cell_muted`), the value centred
+///    in the right half (Dosis bold 34 px, `gauge_text`); nothing is
+///    aligned to the right. The middle of the small letters of the name
+///    and the middle of the digits stand on the row's centre line (y=20):
+///    the name's baseline at y=24.5 and the value's at y=32 from the row's
+///    top, placed with [`crate::gauge::text_baseline`], as gauge.rs places
+///    the rate — not with items_center. The avg mark is a canvas triangle
+///    (gauge.rs's way, `PathBuilder::fill()`), pointing down, 10 x 8 px in
+///    the gauge's amber, centred on y=20 of its row, in an absolute
+///    element whose right edge is 6 px before the word's left edge — it
+///    never moves the word off centre;
+/// 3. the caption "last 30 steps" (14 px, line height 18, centred in the
+///    column), 4 px and the chart ([`strip_columns_chart`]) at 38 px, as
+///    wide as the column.
+///
+/// The row is tall enough for the 200 px gauge — the gauge is the tallest
+/// item, so the row is never under it. The narrow dock keeps the three-row
+/// cell instead.
 #[allow(clippy::too_many_arguments)]
 fn speed_gauge_row(
     rate: Option<u32>,
@@ -649,111 +692,150 @@ fn speed_gauge_row(
     let gauge_el = crate::gauge::gauge(rate, avg, tokens_written, window, probe)
         .flex_shrink_0();
 
-    // The column that takes the rest of the row: 200 px tall, like the
-    // gauge, its three blocks spread by `justify_between`, no gap. A missing
-    // average or cache share reads a dash.
+    // The rows' fonts and their baseline offsets, from the window's own
+    // text system — the same one the cell rendered with. The line height
+    // only sets the box; the top is placed so the baseline lands on its
+    // target (y=24.5 for the name, y=32 for the value) whatever the line
+    // height, as gauge.rs places the rate — with
+    // [`crate::gauge::text_baseline`], which takes the descent's absolute
+    // value.
+    let ts = window.text_system();
+    let mut name_font = font(theme::DOSSIS_FAMILY);
+    name_font.weight = FontWeight::MEDIUM;
+    let name_font_id = ts.resolve_font(&name_font);
+    let name_lh = px(40.);
+    let name_baseline = crate::gauge::text_baseline(
+        f32::from(ts.ascent(name_font_id, px(20.))),
+        f32::from(ts.descent(name_font_id, px(20.))),
+        f32::from(name_lh),
+    );
+    let name_top = px(24.5 - name_baseline);
+    let mut value_font = font(theme::DOSSIS_FAMILY);
+    value_font.weight = FontWeight::BOLD;
+    let value_font_id = ts.resolve_font(&value_font);
+    let value_lh = px(40.);
+    let value_baseline = crate::gauge::text_baseline(
+        f32::from(ts.ascent(value_font_id, px(34.))),
+        f32::from(ts.descent(value_font_id, px(34.))),
+        f32::from(value_lh),
+    );
+    let value_top = px(32.0 - value_baseline);
+
+    // The width of the word "avg": the mark hangs 6 px before its left
+    // edge, and the word stands centred in the 82 px left half, so the
+    // mark's left edge is at (82 - word) / 2 - 6 - 10 of the half.
+    let mut avg_word_w = 0.;
+    for ch in "avg".chars() {
+        avg_word_w += ts
+            .advance(name_font_id, px(20.), ch)
+            .map_or(0., |adv| f32::from(adv.width));
+    }
+    let mark_left = px((82. - avg_word_w) / 2. - 16.);
+
+    // The avg mark: a small canvas drawing the down-pointing triangle
+    // (10 px wide, 8 px tall) in the gauge's amber — gauge.rs's way,
+    // `PathBuilder::fill()` and `window.paint_path`, not the ▼ character.
+    // Centred on y=20 of its row: the row is 40 px, so the top is at 16.
+    let avg_mark = canvas(
+        move |_, _, _| {},
+        move |bounds, _state, window, _| {
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let mut builder = PathBuilder::fill();
+            for (i, (x, y)) in [(0., 0.), (10., 0.), (5., 8.)]
+                .into_iter()
+                .enumerate()
+            {
+                let wp = point(px(ox + x), px(oy + y));
+                if i == 0 {
+                    builder.move_to(wp);
+                } else {
+                    builder.line_to(wp);
+                }
+            }
+            builder.close();
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, theme::gauge_avg_mark());
+            }
+        },
+    )
+    .absolute()
+    .top(px(16.))
+    .left(mark_left)
+    .w(px(10.))
+    .h(px(8.));
+
+    // A missing average or cache share reads a dash.
     let avg_value = avg.map_or_else(|| "—".to_string(), |a| a.to_string());
     let cache_value = cache.map_or_else(|| "—".to_string(), |c| format!("{c}%"));
+
+    // The column that takes the rest of the row: 180 px tall, centred in
+    // the dock's row, its three blocks spread by `justify_between`, no gap.
     let column = div()
+        .on_prepaint(probe_hook(probe, "cell-speed-col".into()))
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
         .justify_between()
-        .h(px(200.))
-        // The top block: the label SPEED, in the cell's colour.
+        .h(px(180.))
+        // Block 1: the label SPEED — 24 px tall, centred in the column,
+        // Dosis bold 20 px in the cell's colour.
         .child(
             div()
+                .on_prepaint(probe_hook(probe, "cell-speed-title".into()))
+                .w_full()
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
                 .whitespace_nowrap()
-                .font_family(theme::MONO)
-                .font_weight(FontWeight::NORMAL)
-                .text_size(px(14.))
-                .line_height(px(18.))
+                .font_family(theme::DOSSIS_FAMILY)
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(20.))
                 .text_color(theme::dock_cell_speed_color())
                 .child("SPEED"),
         )
-        // The middle block: two rows of 38 px, each with the name at the
-        // left and the value at the right edge.
+        // Block 2: the two rows of 40 px, one under the other, no gap.
         .child(
             div()
                 .flex()
                 .flex_col()
-                // "▼ avg" with its value — the mark in the gauge's amber.
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .h(px(38.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(theme::gauge_avg_mark())
-                                        .child("\u{25BC}"),
-                                )
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .text_size(px(18.))
-                                        .text_color(theme::dock_cell_muted())
-                                        .child("avg"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .whitespace_nowrap()
-                                .font_family(theme::DOSSIS_FAMILY)
-                                .font_weight(FontWeight::BOLD)
-                                .text_size(px(34.))
-                                .text_color(theme::gauge_text())
-                                .child(avg_value),
-                        ),
-                )
-                // "cache" with its value.
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .h(px(38.))
-                        .child(
-                            div()
-                                .whitespace_nowrap()
-                                .text_size(px(18.))
-                                .text_color(theme::dock_cell_muted())
-                                .child("cache"),
-                        )
-                        .child(
-                            div()
-                                .whitespace_nowrap()
-                                .font_family(theme::DOSSIS_FAMILY)
-                                .font_weight(FontWeight::BOLD)
-                                .text_size(px(34.))
-                                .text_color(theme::gauge_text())
-                                .child(cache_value),
-                        ),
-                ),
+                .child(speed_detail_row(
+                    "avg",
+                    "avg",
+                    name_top,
+                    avg_value,
+                    value_top,
+                    Some(avg_mark.into_any_element()),
+                    probe,
+                ))
+                .child(speed_detail_row(
+                    "cache",
+                    "cache",
+                    name_top,
+                    cache_value,
+                    value_top,
+                    None,
+                    probe,
+                )),
         )
-        // The bottom block: the caption "last 30 steps", 4 px, then the
-        // column chart at 56 px — taller than the narrow dock's 16 px row.
+        // Block 3: the caption "last 30 steps" — 14 px, line height 18,
+        // centred in the column — 4 px, then the chart at 38 px, as wide
+        // as the column.
         .child(
             div()
                 .flex()
                 .flex_col()
                 .child(
                     div()
+                        .on_prepaint(probe_hook(probe, "cell-speed-caption".into()))
+                        .w_full()
+                        .flex()
+                        .justify_center()
                         .whitespace_nowrap()
-                        .text_size(px(15.))
-                        .line_height(px(20.))
-                        .text_color(theme::dock_cell_muted())
+                        .text_size(px(14.))
+                        .line_height(px(18.))
                         .child("last 30 steps"),
                 )
                 .child(div().h(px(4.)))
@@ -764,13 +846,19 @@ fn speed_gauge_row(
                     div()
                         .on_prepaint(probe_hook(probe, "cell-speed-bar".into()))
                         .w_full()
-                        .child(strip_columns_chart(step_rates, "speed", px(56.), probe)),
+                        .child(strip_columns_chart(
+                            step_rates,
+                            "speed",
+                            px(38.),
+                            Some(px(1.5)),
+                            probe,
+                        )),
                 ),
         );
 
     div()
         .on_prepaint(probe_hook(probe, "cell-speed".into()))
-        .w(px(400.))
+        .w(px(420.))
         .flex_shrink_0()
         .flex()
         .flex_row()
@@ -782,8 +870,92 @@ fn speed_gauge_row(
         ))
         .px(theme::DOCK_CELL_PADDING)
         .child(gauge_el)
-        .child(div().w(px(16.)).flex_shrink_0())
+        .child(div().w(px(18.)).flex_shrink_0())
         .child(column)
+}
+
+/// One of the two 40 px rows of the wide dock's SPEED column: the name
+/// centred in the 82 px left half, the value centred in the 82 px right
+/// half — nothing aligned to the right. The tops come pre-computed from
+/// [`crate::gauge::text_baseline`] (the target baseline minus the font's
+/// baseline offset), so the baselines land on y=24.5 (name) and y=32
+/// (value) whatever the font metrics. The mark, when there is one, hangs
+/// in an absolute element — it never takes part in the layout, so the word
+/// stays centred.
+#[allow(clippy::too_many_arguments)]
+fn speed_detail_row(
+    key: &str,
+    name: &str,
+    name_top: Pixels,
+    value: String,
+    value_top: Pixels,
+    mark: Option<AnyElement>,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    div()
+        .on_prepaint(probe_hook(probe, format!("cell-speed-{key}-row")))
+        .w_full()
+        .h(px(40.))
+        .relative()
+        .flex()
+        .flex_row()
+        .justify_center()
+        .child(
+            // The left half: the name, centred; the mark, when there is
+            // one, absolute before the word.
+            div()
+                .w(px(82.))
+                .h(px(40.))
+                .relative()
+                .when_some(mark, |this, mark| this.child(mark))
+                .child(
+                    div()
+                        .on_prepaint(probe_hook(
+                            probe,
+                            format!("cell-speed-{key}-name"),
+                        ))
+                        .absolute()
+                        .left(px(0.))
+                        .top(name_top)
+                        .w_full()
+                        .h(px(40.))
+                        .text_center()
+                        .whitespace_nowrap()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(20.))
+                        .line_height(px(40.))
+                        .text_color(theme::dock_cell_muted())
+                        .child(name.to_string()),
+                ),
+        )
+        .child(
+            // The right half: the value, centred.
+            div()
+                .w(px(82.))
+                .h(px(40.))
+                .relative()
+                .child(
+                    div()
+                        .on_prepaint(probe_hook(
+                            probe,
+                            format!("cell-speed-{key}-value"),
+                        ))
+                        .absolute()
+                        .left(px(0.))
+                        .top(value_top)
+                        .w_full()
+                        .h(px(40.))
+                        .text_center()
+                        .whitespace_nowrap()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(34.))
+                        .line_height(px(40.))
+                        .text_color(theme::gauge_text())
+                        .child(value),
+                ),
+        )
 }
 
 /// The context detail task: the block a click on the CONTEXT cell opens —

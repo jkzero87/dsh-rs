@@ -838,7 +838,7 @@ async fn widths_from_preferences_line_up_panel_rows_and_composer(cx: &mut TestAp
         // Window dock task STEP 2, new dock step 1/3: the composer rows live
         // in the bottom dock now — in the left column, as wide as the column
         // minus its 18 px side padding each side. The column keeps the dock
-        // minus the 400 px SPEED cell and the 1 px separator between them.
+        // minus the 420 px SPEED cell and the 1 px separator between them.
         // The dock spans the chat area: the chat column's width (window minus
         // sidebar), whatever the reading preference is.
         let composer = get("composer");
@@ -976,11 +976,11 @@ async fn footer_cells_span_the_dock_width(cx: &mut TestAppContext) {
     );
 }
 
-/// New dock step 1/3: at 1700x800 the SPEED cell stands at the right of the
-/// row — it starts at the top of the row (under the 2 px top edge), ends at
-/// the bottom of the window and is 400 px wide. The text row stays in the
-/// left column: neither the text box nor the Send button reaches under the
-/// SPEED cell.
+/// New dock step 1/3, the 2026-12-26 design task: at 1700x800 the SPEED
+/// cell stands at the right of the row — it starts at the top of the row
+/// (under the 2 px top edge), ends at the bottom of the window and is
+/// 420 px wide. The text row stays in the left column: neither the text
+/// box nor the Send button reaches under the SPEED cell.
 #[gpui_kit::test]
 async fn speed_cell_stands_full_height_at_the_right(cx: &mut TestAppContext) {
     const W: f32 = 1700.;
@@ -1039,10 +1039,11 @@ async fn speed_cell_stands_full_height_at_the_right(cx: &mut TestAppContext) {
         ),
         "the SPEED cell does not end at the bottom of the window: {speed:?}"
     );
-    // It is 400 px wide, at the right edge of the dock.
+    // It is 420 px wide (the 2026-12-26 design task widened it from 400),
+    // at the right edge of the dock.
     assert!(
-        near(f32::from(speed.size.width), 400.),
-        "the SPEED cell is not 400 px wide: {speed:?}"
+        near(f32::from(speed.size.width), 420.),
+        "the SPEED cell is not 420 px wide: {speed:?}"
     );
     assert!(
         near(
@@ -1065,7 +1066,7 @@ async fn speed_cell_stands_full_height_at_the_right(cx: &mut TestAppContext) {
 }
 
 /// New dock step 2/3: at 1700x800 the wide dock's SPEED cell draws the
-/// gauge — a 200 x 200 box that lies fully inside the 400 px SPEED cell.
+/// gauge — a 200 x 200 box that lies fully inside the 420 px SPEED cell.
 #[gpui_kit::test]
 async fn the_gauge_is_200_square_and_inside_the_speed_cell(cx: &mut TestAppContext) {
     const W: f32 = 1700.;
@@ -1126,11 +1127,11 @@ async fn the_gauge_is_200_square_and_inside_the_speed_cell(cx: &mut TestAppConte
     );
 }
 
-/// The speed cell fix: at 1700x800 the SPEED column's chart is 56 px tall,
-/// ends inside the SPEED cell, and the dock is still 216 px — the column
-/// grew, it did not push the dock taller.
+/// The speed cell fix, the 2026-12-26 design task: at 1700x800 the SPEED
+/// column's chart is 38 px tall, ends inside the SPEED cell, and the dock
+/// is still 216 px — the column changed shape, it did not push the dock.
 #[gpui_kit::test]
-async fn the_speed_column_chart_is_56_and_the_dock_stays_216(cx: &mut TestAppContext) {
+async fn the_speed_column_chart_is_38_and_the_dock_stays_216(cx: &mut TestAppContext) {
     const W: f32 = 1700.;
     const H: f32 = 800.;
     let capture = probe();
@@ -1169,8 +1170,8 @@ async fn the_speed_column_chart_is_56_and_the_dock_stays_216(cx: &mut TestAppCon
     // The chart: the `cell-speed-bar` wrapper inside the SPEED column.
     let bar = get("cell-speed-bar");
     assert!(
-        near(f32::from(bar.size.height), 56.),
-        "the column's chart is not 56 px tall: {bar:?}"
+        near(f32::from(bar.size.height), 38.),
+        "the column's chart is not 38 px tall: {bar:?}"
     );
     // It ends inside the SPEED cell.
     let speed = get("cell-speed");
@@ -1185,6 +1186,226 @@ async fn the_speed_column_chart_is_56_and_the_dock_stays_216(cx: &mut TestAppCon
         near(f32::from(dock.size.height), 216.),
         "the dock is not 216 px tall: {dock:?}"
     );
+}
+
+/// The 2026-12-26 design task: the wide dock's SPEED column on centre
+/// lines, at 1700x800. The name of "avg" — without the triangle, which is
+/// absolute and never moves the word — and of "cache" share one centre x,
+/// the middle of the left half; the two values share the middle of the
+/// right half; SPEED, "last 30 steps" and the chart share the column's
+/// centre x. The three blocks stand with equal gaps between them (the
+/// column's `justify_between`), the two rows of 40 px touch with no gap,
+/// the name's and the value's baselines stand on their rows' centre lines
+/// (y=24.5 and y=32 from the row's top, placed with `text_baseline`),
+/// "100%" fits inside its half, and the dock is still 216 px tall.
+#[gpui_kit::test]
+async fn the_speed_column_blocks_stand_on_their_centre_lines(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            // The cache at its full share: the value reads "100%".
+            let state = view.active_state_mut().unwrap();
+            state.cache_percent = Some(100);
+            state.step_rates = vec![250];
+            state.items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.;
+    let centre_x = |b: &Bounds<Pixels>| f32::from(b.origin.x) + f32::from(b.size.width) / 2.;
+
+    // The dock is still 216 px tall at 1700x800, and the column is 180 px
+    // tall, centred in the row (the cell spans the whole row).
+    let dock = get("dock");
+    assert!(
+        near(f32::from(dock.size.height), 216.),
+        "the dock is not 216 px tall: {dock:?}"
+    );
+    let col = get("cell-speed-col");
+    assert!(
+        near(f32::from(col.size.height), 180.),
+        "the column is not 180 px tall: {col:?}"
+    );
+    let speed = get("cell-speed");
+    assert!(
+        near(
+            f32::from(col.origin.y) + f32::from(col.size.height) / 2.,
+            f32::from(speed.origin.y) + f32::from(speed.size.height) / 2.
+        ),
+        "the column is not centred in the row: {col:?} vs {speed:?}"
+    );
+
+    // Block 1, 3: SPEED, "last 30 steps" and the chart share the column's
+    // centre x.
+    let title = get("cell-speed-title");
+    let caption = get("cell-speed-caption");
+    let bar = get("cell-speed-bar");
+    assert!(
+        near(f32::from(title.size.height), 24.),
+        "the SPEED label is not 24 px tall: {title:?}"
+    );
+    assert!(
+        near(centre_x(&title), centre_x(&col)),
+        "SPEED is not centred in the column: {title:?} vs {col:?}"
+    );
+    assert!(
+        near(centre_x(&caption), centre_x(&col)),
+        "\"last 30 steps\" is not centred in the column: {caption:?} vs {col:?}"
+    );
+    assert!(
+        near(centre_x(&bar), centre_x(&col)),
+        "the chart is not as wide as the column: {bar:?} vs {col:?}"
+    );
+    assert!(
+        near(f32::from(bar.size.height), 38.),
+        "the chart is not 38 px tall: {bar:?}"
+    );
+
+    // Block 2: the two rows of 40 px touch with no gap; the gaps between
+    // the three blocks are equal (the column's `justify_between`).
+    let avg_row = get("cell-speed-avg-row");
+    let cache_row = get("cell-speed-cache-row");
+    assert!(
+        near(f32::from(avg_row.size.height), 40.),
+        "the avg row is not 40 px tall: {avg_row:?}"
+    );
+    assert!(
+        near(f32::from(cache_row.size.height), 40.),
+        "the cache row is not 40 px tall: {cache_row:?}"
+    );
+    assert!(
+        near(
+            f32::from(cache_row.origin.y),
+            f32::from(avg_row.origin.y) + f32::from(avg_row.size.height)
+        ),
+        "the two rows do not touch with no gap: {avg_row:?} vs {cache_row:?}"
+    );
+    let gap_title_rows = f32::from(avg_row.origin.y)
+        - (f32::from(title.origin.y) + f32::from(title.size.height));
+    let gap_rows_caption = f32::from(caption.origin.y)
+        - (f32::from(cache_row.origin.y) + f32::from(cache_row.size.height));
+    assert!(
+        near(gap_title_rows, gap_rows_caption),
+        "the gaps between the three blocks are not equal: {gap_title_rows} vs {gap_rows_caption}"
+    );
+
+    // The names and the values on their halves' centres: the row is the
+    // column's width, the two halves of 82 px stand centred in it, the
+    // name centred in the left half, the value centred in the right half.
+    let avg_name = get("cell-speed-avg-name");
+    let cache_name = get("cell-speed-cache-name");
+    let avg_value = get("cell-speed-avg-value");
+    let cache_value = get("cell-speed-cache-value");
+    let row_w = f32::from(avg_row.size.width);
+    let slack = row_w - 164.;
+    let left_mid = f32::from(avg_row.origin.x) + slack / 2. + 41.;
+    let right_mid = left_mid + 82.;
+    assert!(
+        near(f32::from(avg_name.size.width), 82.),
+        "the left half is not 82 px wide: {avg_name:?}"
+    );
+    assert!(
+        near(centre_x(&avg_name), left_mid),
+        "the avg name is not centred in the left half: {avg_name:?}, middle {left_mid}"
+    );
+    assert!(
+        near(centre_x(&cache_name), left_mid),
+        "the cache name is not centred in the left half: {cache_name:?}, middle {left_mid}"
+    );
+    assert!(
+        near(centre_x(&avg_value), right_mid),
+        "the avg value is not centred in the right half: {avg_value:?}, middle {right_mid}"
+    );
+    assert!(
+        near(centre_x(&cache_value), right_mid),
+        "the cache value is not centred in the right half: {cache_value:?}, middle {right_mid}"
+    );
+
+    // The baselines on the rows' centre lines: the middle of the small
+    // letters of the name and the middle of the digits stand on y=20 —
+    // the name's baseline at y=24.5 and the value's at y=32 from the row's
+    // top, with [`super::gauge::text_baseline`], as gauge.rs places the
+    // rate. The offsets come from the window's own text system, the same
+    // one the cell rendered with.
+    cx.update_window(handle, |_, window, _| {
+        let ts = window.text_system();
+        let mut name_font = font(DOSSIS_FAMILY);
+        name_font.weight = FontWeight::MEDIUM;
+        let name_id = ts.resolve_font(&name_font);
+        let mut value_font = font(DOSSIS_FAMILY);
+        value_font.weight = FontWeight::BOLD;
+        let value_id = ts.resolve_font(&value_font);
+        let name_baseline = super::gauge::text_baseline(
+            f32::from(ts.ascent(name_id, px(20.))),
+            f32::from(ts.descent(name_id, px(20.))),
+            40.,
+        );
+        let value_baseline = super::gauge::text_baseline(
+            f32::from(ts.ascent(value_id, px(34.))),
+            f32::from(ts.descent(value_id, px(34.))),
+            40.,
+        );
+        for key in ["avg", "cache"] {
+            let row = get(&format!("cell-speed-{key}-row"));
+            let name = get(&format!("cell-speed-{key}-name"));
+            let value = get(&format!("cell-speed-{key}-value"));
+            assert!(
+                near(
+                    f32::from(name.origin.y) + name_baseline - f32::from(row.origin.y),
+                    24.5
+                ),
+                "row {key}: the name's baseline is not at y=24.5: {name:?} vs {row:?}"
+            );
+            assert!(
+                near(
+                    f32::from(value.origin.y) + value_baseline - f32::from(row.origin.y),
+                    32.0
+                ),
+                "row {key}: the value's baseline is not at y=32: {value:?} vs {row:?}"
+            );
+        }
+        // "100%" fits inside its half: the text's width, measured with the
+        // same font the cell rendered with, stays within 82 px.
+        let mut text_w = 0.;
+        for ch in "100%".chars() {
+            let adv = ts
+                .advance(value_id, px(34.), ch)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            text_w += f32::from(adv.width);
+        }
+        assert!(
+            text_w <= 82.,
+            "\"100%\" does not fit inside its 82 px half: {text_w}"
+        );
+    })
+    .unwrap();
 }
 
 /// Dock-polish task STEP 1, dock cells task STEP 2, 2026-12-24 task, new
@@ -1791,19 +2012,19 @@ async fn context_parts_bar_at_1700px(cx: &mut TestAppContext) {
     };
     let near = |a: f32, b: f32| (a - b).abs() <= 3.;
 
-    // New dock step 2/3: SPEED is the 400 px cell at the right; the CONTEXT
-    // cell fills the left column — the dock minus the SPEED cell and the
-    // 1 px separator. The cell reaches the dock's left edge now (only the
-    // composer rows keep the 18 px of side padding), so no side padding is
-    // subtracted.
+    // New dock step 2/3, the 2026-12-26 design task: SPEED is the 420 px
+    // cell at the right; the CONTEXT cell fills the left column — the dock
+    // minus the SPEED cell and the 1 px separator. The cell reaches the
+    // dock's left edge now (only the composer rows keep the 18 px of side
+    // padding), so no side padding is subtracted.
     let context = get("cell-context");
     let speed = get("cell-speed");
     let context_w = f32::from(context.size.width);
     let speed_w = f32::from(speed.size.width);
     let dock = get("dock");
     assert!(
-        near(speed_w, 400.),
-        "SPEED is not the 400 px cell at the right: {speed_w}"
+        near(speed_w, 420.),
+        "SPEED is not the 420 px cell at the right: {speed_w}"
     );
     assert!(
         near(
@@ -5538,6 +5759,392 @@ async fn send_now_moves_a_row_to_the_front_and_keeps_the_rest(cx: &mut TestAppCo
         vec!["b".to_string(), "a".to_string(), "c".to_string()],
         "Send now did not move the row to the front and keep the rest"
     );
+}
+
+/// 2026-12-26 design task STEP 4: "Send now" stands at the left of Stop
+/// while a turn runs AND the composer has text. With an empty box it is not
+/// there; it appears and goes away as the box fills and empties. Enter still
+/// only queues (it never interrupts), Stop still returns the queue to the
+/// composer, and the returned text brings the button back.
+#[gpui_kit::test]
+async fn send_now_button_tracks_the_box_while_a_turn_runs(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            // The dock only exists in a session with messages.
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+
+    // The turn runs; the box is empty: "Send now" is not there.
+    let active = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            v.on_server_msg(status_notification(&id, "running"), cx);
+            id
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let found_empty = cx
+        .update_window(handle, |_, window, _| window.try_find("send-now").is_some())
+        .unwrap();
+    assert!(
+        !found_empty,
+        "\"Send now\" stood next to Stop with an empty box"
+    );
+
+    // The user types: it appears, 32 px tall, at the left of Stop, 8 px apart.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea
+                .update(cx, |t, cx| t.set_value("hello", window, cx));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let (now_b, stop_b) = cx
+        .update_window(handle, |_, window, _| {
+            (
+                window.find("send-now").bounds(),
+                window.find("send").bounds(),
+            )
+        })
+        .unwrap();
+    assert!(
+        (f32::from(now_b.size.height) - 32.).abs() <= 1.,
+        "\"Send now\" is not 32 px tall: {now_b:?}"
+    );
+    let gap = f32::from(stop_b.origin.x)
+        - (f32::from(now_b.origin.x) + f32::from(now_b.size.width));
+    assert!(
+        (gap - 8.).abs() <= 1.,
+        "\"Send now\" does not stand 8 px at the left of Stop: gap {gap}, {now_b:?} vs {stop_b:?}"
+    );
+
+    // Enter still only queues: the text waits in the queue, the box cleans,
+    // and with the empty box the button goes away.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.send("hello", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let queue = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.sessions.get(&active).expect("the chat").queue.clone()
+        })
+    });
+    assert_eq!(
+        queue,
+        vec!["hello".to_string()],
+        "Enter while running did not queue the text"
+    );
+    let found_after_enter = cx
+        .update_window(handle, |_, window, _| window.try_find("send-now").is_some())
+        .unwrap();
+    assert!(
+        !found_after_enter,
+        "\"Send now\" stayed after Enter cleaned the box"
+    );
+
+    // Stop still works: the queue returns to the composer, and with the
+    // returned text the button is back.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.stop(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let draft = cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.textarea.update(cx, |t, _| t.value().to_string())
+        })
+    });
+    assert_eq!(
+        draft, "hello",
+        "Stop did not return the queue to the composer"
+    );
+    let found_after_stop = cx
+        .update_window(handle, |_, window, _| window.try_find("send-now").is_some())
+        .unwrap();
+    assert!(
+        found_after_stop,
+        "\"Send now\" did not come back with the text Stop returned"
+    );
+}
+
+/// 2026-12-26 design task STEP 4 over the wire: the "Send now" button's
+/// click notes the queue length, calls the same `send` Enter calls (the text
+/// queues while the turn runs), and only because the queue grew by one
+/// calls `send_now`: one interrupt goes out, the message goes next — the
+/// next idle sends it, and the box ends empty.
+#[gpui_kit::test]
+async fn send_now_click_interrupts_once_and_sends_the_text_first(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    // The fake server answers from its own thread; see open_bare_view.
+    cx.executor().allow_parking();
+    let rec = std::env::temp_dir().join(format!(
+        "dsh-rs-send-now-{}-click.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&rec);
+    // `idle_after_prompt` false: the first turn stays open, so the second
+    // send queues and the click has a running turn to interrupt.
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None, false);
+
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, Some(client), CWD.into(), cap.clone()))
+    })
+    .await;
+
+    // send() waits for initialize.
+    pump_view_until(cx, &view, "the initialize answer", |v| v.initialized);
+
+    // The first message goes out; the turn stays open (no idle follows).
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.send("first", window, cx);
+        });
+    })
+    .unwrap();
+    let frames = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = std::fs::read_to_string(&rec).unwrap_or_default();
+            if text.contains("\"text\":\"first\"") {
+                break text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the first prompt never reached the server: {text}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert!(
+        frames.contains("\"text\":\"first\""),
+        "the first prompt never reached the server: {frames}"
+    );
+    let running = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active_chat().is_some_and(|c| c.running)
+        })
+    });
+    assert!(running, "the first turn did not stay running");
+
+    // With the empty box "Send now" is not there; the user types, it appears.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let found_empty = cx
+        .update_window(handle, |_, window, _| window.try_find("send-now").is_some())
+        .unwrap();
+    assert!(
+        !found_empty,
+        "\"Send now\" stood next to Stop with an empty box"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea
+                .update(cx, |t, cx| t.set_value("now please", window, cx));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let found_typed = cx
+        .update_window(handle, |_, window, _| window.try_find("send-now").is_some())
+        .unwrap();
+    assert!(
+        found_typed,
+        "\"Send now\" did not appear with text while the turn runs"
+    );
+
+    // The click: the same send Enter calls queues the text, the queue grew
+    // by one, so `send_now` moves it to the front and interrupts — once.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("send-now", cx);
+    })
+    .unwrap();
+    let (queue, box_text) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let queue = v
+                .active_chat()
+                .expect("the active chat")
+                .queue
+                .clone();
+            let box_text = v.textarea.update(cx, |t, _| t.value().to_string());
+            (queue, box_text)
+        })
+    });
+    assert_eq!(
+        queue,
+        vec!["now please".to_string()],
+        "the click did not queue the box's text at the front: {queue:?}"
+    );
+    assert_eq!(box_text, "", "the click did not empty the box");
+
+    // Exactly one interrupt frame reaches the server.
+    let frames = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = std::fs::read_to_string(&rec).unwrap_or_default();
+            if text.contains("session/interrupt") {
+                break text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the click never sent the interrupt: {text}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(
+        frames.matches("session/interrupt").count(),
+        1,
+        "the click interrupted more than once: {frames}"
+    );
+
+    // The interrupted turn ends idle; the next idle sends the queued text —
+    // the message goes next, after the interrupt. The first prompt's ack
+    // clears the prompt_id first: an idle with a prompt_id set dispatches
+    // nothing (piece 10 step 7's staleness guard).
+    pump_view_until(
+        cx,
+        &view,
+        "the first prompt's ack",
+        |v| v.active_chat().is_some_and(|c| c.prompt_id.is_none()),
+    );
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            v.on_server_msg(status_notification(&id, "idle"), cx);
+        })
+    });
+    let frames = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = std::fs::read_to_string(&rec).unwrap_or_default();
+            if text.contains("\"text\":\"now please\"") {
+                break text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the queued text never went out after the idle: {text}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let interrupt_at = frames
+        .find("session/interrupt")
+        .expect("the interrupt frame vanished from the record");
+    let text_at = frames
+        .find("\"text\":\"now please\"")
+        .expect("the text frame vanished from the record");
+    assert!(
+        interrupt_at < text_at,
+        "the text went out before the interrupt: interrupt={interrupt_at} text={text_at}"
+    );
+    assert_eq!(
+        frames.matches("session/interrupt").count(),
+        1,
+        "the idle after the interrupt sent a second interrupt: {frames}"
+    );
+
+    leak_client(cx, &view);
+}
+
+/// 2026-12-26 design task STEP 4: with "Send now" standing next to Stop,
+/// the composer and both buttons stay inside a 600x400 window.
+#[gpui_kit::test]
+async fn send_now_and_stop_stay_inside_a_600x400_window(cx: &mut TestAppContext) {
+    const W: f32 = 600.;
+    const H: f32 = 400.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            v.on_server_msg(status_notification(&id, "running"), cx);
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea
+                .update(cx, |t, cx| t.set_value("hello", window, cx));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let composer = {
+        let bounds = capture.borrow();
+        bounds
+            .get("composer")
+            .cloned()
+            .expect("no bounds captured for `composer`")
+    };
+    let (now_b, stop_b) = cx
+        .update_window(handle, |_, window, _| {
+            (
+                window.find("send-now").bounds(),
+                window.find("send").bounds(),
+            )
+        })
+        .unwrap();
+    for (name, b) in [
+        ("composer", composer),
+        ("send-now", now_b),
+        ("send", stop_b),
+    ] {
+        assert!(
+            b.origin.x >= px(0.)
+                && b.origin.y >= px(0.)
+                && b.origin.x + b.size.width <= px(W)
+                && b.origin.y + b.size.height <= px(H),
+            "`{name}` is outside the {W}x{H} window: {b:?}"
+        );
+    }
 }
 
 /// Piece 10 step 7 rule 7: "x" on a queue row removes only that row.

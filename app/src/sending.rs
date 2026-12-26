@@ -738,6 +738,29 @@ impl ChatView {
         }
     }
 
+    /// The 2026-12-26 design task: the composer's "Send now" button — the
+    /// same send Enter calls, then the interrupt. It notes the length of
+    /// the active session's queue, calls [`ChatView::send`] with the box's
+    /// stored text, and only if the queue grew by one calls [`ChatView::send_now`]
+    /// with the last index: the running turn is interrupted and the
+    /// message goes next. A slash command or a warning leaves the queue as
+    /// it was, so they interrupt nothing; with an empty box `send` does
+    /// nothing either.
+    pub(crate) fn send_now_from_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let queue_len = |view: &ChatView| view.active_chat().map_or(0, |chat| chat.queue.len());
+        let before = queue_len(self);
+        let text = self.composer_stored(cx);
+        self.send(&text, window, cx);
+        let after = queue_len(self);
+        if after == before + 1 {
+            self.send_now(after - 1, cx);
+        }
+    }
+
     /// Piece 10 step 7 rule 6: "Send now" on a queue row — the row moves to
     /// the front and the running turn is interrupted, so the next idle
     /// sends it. The rest of the queue stays put; it is NOT returned to the

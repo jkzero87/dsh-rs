@@ -635,7 +635,7 @@ fn card(
                 weak,
                 Flag::FoldEdits,
                 view.settings.fold_edits,
-                [("Keep", true), ("Fold into a note", false)],
+                fold_edits_labels(),
             ),
         ))
         .child(
@@ -1130,6 +1130,14 @@ fn reading_width_choices(
     choices
 }
 
+/// The "Old applied edits" row's two labels, each tied to the value its
+/// button sets: "Keep" leaves the edits as they are (the flag off),
+/// "Fold into a note" folds them (the flag on). The 2026-12-26 fix had
+/// them the wrong way round — "Keep" set the flag to true.
+fn fold_edits_labels() -> [(&'static str, bool); 2] {
+    [("Keep", false), ("Fold into a note", true)]
+}
+
 /// The two buttons of a flag row: `value` says which is chosen, the labels
 /// come with the value each button sets. The ids are
 /// `settings-{flag}-{value}`.
@@ -1180,7 +1188,8 @@ fn wallpaper_choices(weak: &WeakEntity<ChatView>, view: &ChatView) -> Vec<gpui::
 #[cfg(test)]
 mod tests {
     use super::{
-        engine_args, engine_line, format_bytes, storage_info, wants, Settings, load_in, save_in,
+        engine_args, engine_line, fold_edits_labels, format_bytes, storage_info, wants, Settings,
+        load_in, save_in,
     };
 
     use crate::notify::NotifyEvent;
@@ -1300,6 +1309,26 @@ mod tests {
         assert_eq!(load_in(&dir), settings, "the switch survives a save and a load");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(engine_args(&settings), vec!["--fold-edits"]);
+    }
+
+    /// The 2026-12-26 fix: the "Old applied edits" row's labels carry the
+    /// right values. "Keep" must set the flag to false and "Fold into a
+    /// note" to true — the old order had them the wrong way round, so this
+    /// test fails with it.
+    #[test]
+    fn the_fold_edits_labels_carry_the_right_values() {
+        let labels = fold_edits_labels();
+        let keep = labels
+            .iter()
+            .find(|(label, _)| *label == "Keep")
+            .expect("the Keep label");
+        let fold = labels
+            .iter()
+            .find(|(label, _)| *label == "Fold into a note")
+            .expect("the Fold into a note label");
+        assert!(!keep.1, "\"Keep\" must set fold_edits to false");
+        assert!(fold.1, "\"Fold into a note\" must set fold_edits to true");
+        assert_eq!(labels.len(), 2, "the row has exactly two labels");
     }
 
     /// Settings task part 2: each notification switch silences its own kind

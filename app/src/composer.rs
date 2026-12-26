@@ -1082,6 +1082,67 @@ impl ChatView {
                 });
             }
         };
+        // The 2026-12-26 design task: "Send now" — while a turn runs and
+        // the composer has text or attachments, a second button stands at
+        // the left of Stop, 8 px apart, with Send's colours. Its click
+        // notes the length of the active session's queue, calls the same
+        // `send` Enter calls, and only if the queue grew by one calls
+        // `send_now` with the last index: the running turn is interrupted
+        // and the message goes next. A slash command or a warning leaves
+        // the queue as it was, so they interrupt nothing. With an empty
+        // box the button is not there; it appears and goes away as the
+        // user types (the textarea's Change notifies the view).
+        let send_now_click = {
+            let weak = weak.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let Some(view) = weak.upgrade() else {
+                    return;
+                };
+                view.update(cx, |view, cx| {
+                    view.send_now_from_composer(window, cx);
+                });
+            }
+        };
+        let send_now_button: Option<Button> =
+            if self.active_running() && !self.composer_stored(cx).trim().is_empty() {
+                let button = Button::new("send-now")
+                    .label("Send now")
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(theme::nn_cyan())
+                            .foreground(theme::nn_cyan())
+                            .hover(theme::dock_send_hover_bg())
+                            .active(theme::dock_send_hover_bg()),
+                    )
+                    .bg(theme::dock_send_bg())
+                    .border_1()
+                    .border_color(theme::nn_cyan())
+                    .text_color(theme::nn_cyan())
+                    .rounded(px(8.))
+                    .h(px(32.))
+                    .on_click(send_now_click)
+                    .tooltip(
+                        "Interrupts the task and sends this now. Enter waits for it to finish.",
+                    );
+                Some(button)
+            } else {
+                None
+            };
+        // The two buttons stand together — "Send now" at the left of Stop,
+        // 8 px apart, or Stop alone when there is no "Send now".
+        let button_pair = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .flex_shrink_0()
+            .children(send_now_button)
+            .child(
+                send_button
+                    .disabled(send_disabled)
+                    .flex_shrink_0()
+                    .on_click(send_click),
+            );
         // Window task (Juan 2026-12-23): the chips live in one inner div
         // that wraps on its own.
         let chips_row = div()
@@ -1134,12 +1195,7 @@ impl ChatView {
                     .items_center()
                     .gap(px(14.))
                     .child(text_box)
-                    .child(
-                        send_button
-                            .disabled(send_disabled)
-                            .flex_shrink_0()
-                            .on_click(send_click),
-                    )
+                    .child(button_pair)
                     .into_any_element(),
             )
         } else {
@@ -1163,12 +1219,7 @@ impl ChatView {
                     // New dock step 1/3: the dock keeps it out of this row — it
                     // stands at the right end of the text row.
                     .child(chips_row)
-                    .child(
-                        send_button
-                            .disabled(send_disabled)
-                            .flex_shrink_0()
-                            .on_click(send_click),
-                    )
+                    .child(button_pair)
                     .into_any_element(),
                 text_box,
             )
