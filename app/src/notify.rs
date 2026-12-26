@@ -389,6 +389,13 @@ fn wait_report(child: std::process::Child) -> SendReport {
 /// the side thread, so the window never blocks on the daemon. An event
 /// that decides to nothing (window active, or silent by design) is logged
 /// and stops here.
+///
+/// Test builds (`cfg(test)`) never run this path — see the test stub
+/// below: no notify-send, no serve.log line, so the suite never touches
+/// the desktop. The decision and the texts ([`decide`], [`build_command`],
+/// [`format_log_line`]) are pure and identical in every build; their
+/// tests keep working.
+#[cfg(not(test))]
 pub fn notify_event(event: &NotifyEvent, active: ActiveState) {
     let kind = event_kind(event);
     let Some(notification) = decide(event, active.is_active()) else {
@@ -429,6 +436,13 @@ pub fn notify_event(event: &NotifyEvent, active: ActiveState) {
         }
     }
 }
+
+/// Test builds (`cfg(test)`): the suite must never post a desktop
+/// notification nor write the real serve.log, so the end-to-end path does
+/// nothing here. The tests check the command and the log line as text —
+/// [`build_command`] and [`format_log_line`] are pure and unchanged.
+#[cfg(test)]
+pub fn notify_event(_event: &NotifyEvent, _active: ActiveState) {}
 
 /// Send one notification and wait for notify-send, returning its report —
 /// the `--test-notification` path: the same command [`notify_event`]
@@ -478,6 +492,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (y + i64::from(m <= 2), m, d)
 }
 
+#[cfg(not(test))]
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -517,6 +532,7 @@ pub fn format_log_line(
 /// `~/.local/state/dsh-app/serve.log` (client.rs `open_log`). A log that
 /// cannot be opened is skipped: a missing notification daemon must never
 /// stall the window.
+#[cfg(not(test))]
 fn append_log(line: &str) {
     let Some(home) = std::env::var_os("HOME") else {
         return;

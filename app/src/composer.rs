@@ -1494,14 +1494,15 @@ fn local_stamp() -> String {
 }
 
 /// Images: save pasted image bytes as `<local date>-<local time>-<n>.<ext>`
-/// in `~/.local/share/dsh-rs/images` (the folder 0700, the file 0600), never
-/// overwriting a file: `create_new` fails on a name already on disk and the
-/// loop moves to the next `n`. Returns the file name on success.
+/// in [`crate::images::images_dir`] — `~/.local/share/dsh-rs/images` in a
+/// real build (the folder 0700, the file 0600), one temporary folder per
+/// test process in a test build — never overwriting a file: `create_new`
+/// fails on a name already on disk and the loop moves to the next `n`.
+/// Returns the file name on success.
 pub(crate) fn save_pasted_image(bytes: &[u8], ext: &str) -> Result<String, String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let home = std::env::home_dir().ok_or("no home folder")?;
-    let dir = home.join(".local/share/dsh-rs/images");
+    let dir = crate::images::images_dir().ok_or("no home folder")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     let stamp = local_stamp();

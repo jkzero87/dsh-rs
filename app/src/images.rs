@@ -11,9 +11,22 @@ use std::path::PathBuf;
 /// The image formats a marker may name.
 const FORMATS: [&str; 5] = [".png", ".jpg", ".jpeg", ".webp", ".gif"];
 
-/// The images folder: `~/.local/share/dsh-rs/images`, `None` without a home.
+/// The images folder: `~/.local/share/dsh-rs/images`, `None` without a
+/// home. Test builds (`cfg(test)`) get one temporary folder per test
+/// process under `std::env::temp_dir()` instead, so the suite never
+/// writes into the real folder (or needs the sandbox opened for it).
 pub(crate) fn images_dir() -> Option<PathBuf> {
-    std::env::home_dir().map(|home| home.join(".local/share/dsh-rs/images"))
+    #[cfg(test)]
+    {
+        Some(std::env::temp_dir().join(format!(
+            "dsh-rs-images-{}",
+            std::process::id()
+        )))
+    }
+    #[cfg(not(test))]
+    {
+        std::env::home_dir().map(|home| home.join(".local/share/dsh-rs/images"))
+    }
 }
 
 /// The marker's name counts: letters, digits, `-`, `_` and `.` only, no `/`
