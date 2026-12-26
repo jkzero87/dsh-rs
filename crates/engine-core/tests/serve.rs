@@ -80,6 +80,8 @@ struct Fake {
     /// The picks every grammar_scan saw, in order, and the token the guard refuses.
     grammar_scans: Vec<Vec<i32>>,
     grammar_refuses: Option<i32>,
+    /// How many times grammar_end ran on this fake, in order: one run ends the grammar once.
+    grammar_ends: usize,
 }
 
 extern "C" fn fake_prepare(ctx: *mut c_void, _slot: i32) -> i32 {
@@ -353,9 +355,7 @@ extern "C" fn fake_prefill_image(
 }
 
 /// The fake grammar: begin answers the guard off, like a start without a vocabulary, so the run goes without
-/// grammar calls; the ends it took are counted for the keys the engine reads.
-static GRAMMAR_ENDS: AtomicI32 = AtomicI32::new(0);
-
+/// grammar calls; the ends it took are counted on the fake itself, so each test sees its own.
 extern "C" fn fake_grammar_begin(
     ctx: *mut c_void,
     _json: *const c_char,
@@ -397,8 +397,10 @@ extern "C" fn fake_grammar_scan(
     0
 }
 
-extern "C" fn fake_grammar_end(_ctx: *mut c_void) -> i32 {
-    GRAMMAR_ENDS.fetch_add(1, Ordering::SeqCst);
+extern "C" fn fake_grammar_end(ctx: *mut c_void) -> i32 {
+    // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
+    let fake = unsafe { &mut *(ctx as *mut Fake) };
+    fake.grammar_ends += 1;
     0
 }
 
@@ -502,6 +504,7 @@ fn fake_with(emit: Vec<i32>) -> Fake {
         grammar_on: false,
         grammar_scans: Vec::new(),
         grammar_refuses: None,
+        grammar_ends: 0,
     }
 }
 
@@ -860,8 +863,8 @@ fn bgen_sampling_keys_are_checked_and_reach_the_windows() {
     for (got, want) in fake.samplings.iter().zip(want) {
         assert_eq!(got.as_ref(), Some(&want), "the window sampling");
     }
-    // The grammar key went to grammar_begin and the Guard went after the run.
-    assert_eq!(GRAMMAR_ENDS.load(Ordering::SeqCst), 1, "the guard goes after the run");
+    // The grammar key went to grammar_begin and the Guard went after the run: the end belongs to this fake.
+    assert_eq!(fake.grammar_ends, 1, "the guard goes after the run");
 }
 
 /// The stop rule as a pure function, over small id lists: IM_START=1, SYSTEM=2, ASSISTANT=3, USER=4 and a
