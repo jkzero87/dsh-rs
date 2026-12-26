@@ -1087,11 +1087,12 @@ impl ChatView {
         // the left of Stop, 8 px apart, with Send's colours. Its click
         // notes the length of the active session's queue, calls the same
         // `send` Enter calls, and only if the queue grew by one calls
-        // `send_now` with the last index: the running turn is interrupted
-        // and the message goes next. A slash command or a warning leaves
-        // the queue as it was, so they interrupt nothing. With an empty
-        // box the button is not there; it appears and goes away as the
-        // user types (the textarea's Change notifies the view).
+        // `send_now` with the last index: the 2026-12-26 task — the message
+        // joins the running task at its next step (`session/steer`),
+        // without cutting it; the turn is NOT interrupted. A slash command
+        // or a warning leaves the queue as it was, so they join nothing.
+        // With an empty box the button is not there; it appears and goes
+        // away as the user types (the textarea's Change notifies the view).
         let send_now_click = {
             let weak = weak.clone();
             move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -1122,7 +1123,7 @@ impl ChatView {
                     .h(px(32.))
                     .on_click(send_now_click)
                     .tooltip(
-                        "Interrupts the task and sends this now. Enter waits for it to finish.",
+                        "Joins the task at its next step, without cutting it. Enter waits for the end; Stop cuts.",
                     );
                 Some(button)
             } else {
@@ -1409,13 +1410,16 @@ impl ChatView {
         // scrolls inside it (the same overflow_y_scrollbar the sidebar rows
         // use). Each row carries the queued text, a ghost "Send now" that
         // jumps it to the front and an "x" that drops it. The card carries
-        // the composer's surfaces so the two read as one stack.
+        // the composer's surfaces so the two read as one stack. The 2026-12-26
+        // task: the "Send now" texts join the running turn — each draws
+        // below the queue rows with the muted label "Joins at the next step"
+        // and no buttons, until its `user/message` event takes it away.
         let queue_slot: AnyElement = {
-            let queue: Vec<String> = self
+            let (queue, joining): (Vec<String>, Vec<String>) = self
                 .active_chat()
-                .map(|chat| chat.queue.clone())
+                .map(|chat| (chat.queue.clone(), chat.joining.clone()))
                 .unwrap_or_default();
-            if queue.is_empty() {
+            if queue.is_empty() && joining.is_empty() {
                 div().into_any_element()
             } else {
                 let mut card = div()
@@ -1516,6 +1520,67 @@ impl ChatView {
                                             });
                                         }
                                     }),
+                            ),
+                    );
+                }
+                // The 2026-12-26 task: the joining rows — the texts "Send
+                // now" sent to the running turn. The muted label, no
+                // buttons: the turn takes each at its next step, and its
+                // `user/message` event takes the row away. The queue rows
+                // keep their real indices above.
+                for (index, stored) in joining.into_iter().enumerate() {
+                    let text_probe = self.text_probe.clone();
+                    let (row_body, row_attachments) = attachments::split(&stored);
+                    let row_text = first_line_preview(&row_body, 80);
+                    let row_text_probe = row_text.clone();
+                    rows = rows.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .on_prepaint({
+                                let probe = probe.clone();
+                                let text_probe = text_probe.clone();
+                                move |bounds, _, _| {
+                                    probe.borrow_mut().insert(
+                                        format!("joining-row-{index}"),
+                                        bounds,
+                                    );
+                                    text_probe.borrow_mut().insert(
+                                        format!("joining-row-{index}"),
+                                        row_text_probe.clone(),
+                                    );
+                                }
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(tokens.colors.foreground)
+                                    .child(row_text.clone()),
+                            )
+                            .when(!row_attachments.is_empty(), |this| {
+                                let mut cards = div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.));
+                                for attachment in &row_attachments {
+                                    cards = cards
+                                        .child(attachment_thumb(attachment, px(28.), px(60.)));
+                                }
+                                this.child(cards)
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(tokens.colors.muted_foreground)
+                                    .child("Joins at the next step"),
                             ),
                     );
                 }

@@ -3276,6 +3276,11 @@ while read -r line; do
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       resp="{\"jsonrpc\":\"2.0\",\"method\":\"session.status\",\"params\":{\"sessionId\":\"$sid\",\"status\":\"idle\"}}"; printf '%s\n' "$resp"
       ;;
+    *session/steer*)
+      # The 2026-12-26 task: a steer to a session with a turn running is
+      # accepted; the joining row waits for its user/message event.
+      resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"accepted\":true}}"; printf '%s\n' "$resp"
+      ;;
     *session/prompt*)
       resp="{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true}}"; printf '%s\n' "$resp"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
@@ -4776,6 +4781,90 @@ async fn the_ignition_sweep_starts_on_not_up_to_up(cx: &mut TestAppContext) {
     });
 }
 
+/// The 2026-12-26 task: the needle rests at 0 while a turn runs and the
+/// model writes nothing — no live rate, no sweep, the needle still — and no
+/// loop is left alive. New deltas bring the live rate back: the target
+/// rises above 0 and the needle follows, the loop starting again with the
+/// delta.
+#[gpui_kit::test]
+async fn the_needle_rests_at_zero_while_a_turn_runs_without_deltas(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    // A turn runs, but the model writes nothing: no deltas, so no live rate.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            let id = v.active.clone().expect("an active session");
+            v.on_server_msg(status_notification(&id, "running"), cx);
+            assert!(v.active_running(), "the turn did not run");
+            // The loop starts as a turn's start would.
+            v.ensure_needle_loop(cx);
+        })
+    });
+    cx.run_until_parked();
+    // Advance past one needle tick: with no live rate and no sweep the
+    // needle is still at its target (0), so the loop exits — also while a
+    // turn runs.
+    cx.executor().advance_clock(super::NEEDLE_TICK);
+    cx.run_until_parked();
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            assert!(
+                !v.needle_loop_alive,
+                "a loop stayed alive while the turn ran without deltas"
+            );
+            assert_eq!(v.needle.x, 0.0, "the needle did not rest at 0");
+            assert_eq!(v.needle.v, 0.0, "the needle did not come to rest");
+        })
+    });
+
+    // New deltas: two 300 ms apart, the newest just now — the window spans
+    // past the 200 ms floor and the last delta is fresh, so the live rate
+    // appears and the target rises above 0.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            let now = Instant::now();
+            let chat = v.active_chat_mut().expect("the chat");
+            chat.state.apply_delta(
+                1,
+                "text",
+                &"a".repeat(120),
+                now - Duration::from_millis(300),
+            );
+            chat.state.apply_delta(1, "text", &"a".repeat(120), now);
+            let live = chat
+                .state
+                .live_rate(now)
+                .expect("a live rate with fresh deltas");
+            assert!(live > 0.0, "the live rate did not rise: {live}");
+            // The next delta starts the loop again.
+            v.refresh_needle(cx);
+            assert!(v.needle_loop_alive, "the deltas did not restart the loop");
+        })
+    });
+
+    // The needle rises toward its target.
+    cx.executor().advance_clock(super::NEEDLE_TICK);
+    cx.run_until_parked();
+    cx.executor().advance_clock(super::NEEDLE_TICK);
+    cx.run_until_parked();
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            assert!(
+                v.needle.x > 0.0,
+                "the needle did not rise with the deltas: {}",
+                v.needle.x
+            );
+        })
+    });
+}
+
 /// Piece 10 step 6: a new session inherits the folder of the session on
 /// screen when no folder is pinned; the first session starts with the
 /// view's default effort and no folder until the folder control picks one.
@@ -5545,6 +5634,58 @@ fn status_notification(session_id: &str, status: &str) -> ServerMsg {
     }
 }
 
+/// The 2026-12-26 task: a `session.event` notification carrying one event,
+/// so the steer tests inject the engine's events into the view.
+fn event_notification(session_id: &str, event: serde_json::Value) -> ServerMsg {
+    ServerMsg::Notification {
+        method: "session.event".into(),
+        params: serde_json::json!({ "sessionId": session_id, "event": event }),
+    }
+}
+
+/// A `user/message` event of kind "user" — the shape the engine logs for a
+/// prompt and for a join the running turn took (`drain_steering`).
+fn user_message_event(text: &str, seq: u64) -> serde_json::Value {
+    serde_json::json!({
+        "type": "user/message",
+        "seq": seq,
+        "time": "2026-12-26T00:00:00Z",
+        "data": {
+            "content": [{"type": "text", "text": text}],
+            "source": {"kind": "user"},
+            "role": "user",
+        }
+    })
+}
+
+/// A `turn/end` event: the turn finished; texts still joining go to the
+/// front of the queue.
+fn turn_end_event(seq: u64) -> serde_json::Value {
+    serde_json::json!({
+        "type": "turn/end",
+        "seq": seq,
+        "time": "2026-12-26T00:00:00Z",
+        "data": { "turn": 1, "reason": {"kind": "completed"} }
+    })
+}
+
+/// Waits until the fake server's frame log (`path`) carries `needle`,
+/// returning its content; panics after 5 s. The record is the wire truth.
+fn wait_record_contains(path: &std::path::Path, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) {
+            return text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the record never carried {needle}: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Piece 10 step 7 rule 1: messages typed while the session runs wait in the
 /// queue in order; each idle sends the next one, head first.
 #[gpui_kit::test]
@@ -5987,35 +6128,28 @@ async fn send_now_button_tracks_the_box_while_a_turn_runs(cx: &mut TestAppContex
     );
 }
 
-/// 2026-12-26 design task STEP 4 over the wire: the "Send now" button's
-/// click notes the queue length, calls the same `send` Enter calls (the text
-/// queues while the turn runs), and only because the queue grew by one
-/// calls `send_now`: one interrupt goes out, the message goes next — the
-/// next idle sends it, and the box ends empty.
-#[gpui_kit::test]
-async fn send_now_click_interrupts_once_and_sends_the_text_first(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
-    // The fake server answers from its own thread; see open_bare_view.
-    cx.executor().allow_parking();
+/// The 2026-12-26 task: opens a wire view on the fake server whose first
+/// turn stays open (`idle_after_prompt` false) and sends "first", returning
+/// the view, its window handle and the frame log's path. By the time it
+/// returns the prompt is acked (`prompt_id` cleared) and the turn runs.
+async fn open_steer_view(
+    cx: &mut TestAppContext,
+    tag: &str,
+) -> (Entity<ChatView>, gpui_kit::AnyWindowHandle, std::path::PathBuf) {
     let rec = std::env::temp_dir().join(format!(
-        "dsh-rs-send-now-{}-click.txt",
+        "dsh-rs-send-now-{tag}-{}.txt",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&rec);
-    // `idle_after_prompt` false: the first turn stays open, so the second
-    // send queues and the click has a running turn to interrupt.
     let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None, false);
-
     let capture = probe();
     let cap = capture.clone();
     let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
         cx.new(|cx| ChatView::new(window, cx, Some(client), CWD.into(), cap.clone()))
     })
     .await;
-
     // send() waits for initialize.
     pump_view_until(cx, &view, "the initialize answer", |v| v.initialized);
-
     // The first message goes out; the turn stays open (no idle follows).
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
@@ -6023,24 +6157,26 @@ async fn send_now_click_interrupts_once_and_sends_the_text_first(cx: &mut TestAp
         });
     })
     .unwrap();
-    let frames = {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let text = std::fs::read_to_string(&rec).unwrap_or_default();
-            if text.contains("\"text\":\"first\"") {
-                break text;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the first prompt never reached the server: {text}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    assert!(
-        frames.contains("\"text\":\"first\""),
-        "the first prompt never reached the server: {frames}"
-    );
+    wait_record_contains(&rec, "\"text\":\"first\"");
+    // The prompt's ack clears the prompt_id, so a later idle dispatches.
+    pump_view_until(cx, &view, "the first prompt's ack", |v| {
+        v.active_chat().is_some_and(|c| c.prompt_id.is_none())
+    });
+    (view, handle, rec)
+}
+
+/// The 2026-12-26 task over the wire — it replaces the old "Send now
+/// interrupts" test. The click notes the queue length, calls the same `send`
+/// Enter calls (the text queues while the turn runs), and only because the
+/// queue grew by one calls `send_now`: the text leaves for the session's
+/// `joining` list and goes out as ONE `session/steer` — the turn is NOT
+/// interrupted. The `user/message` event the running turn logs for the join
+/// makes the joining row go away; the event draws the bubble, as today.
+#[gpui_kit::test]
+async fn send_now_click_joins_the_turn_with_one_steer_and_no_interrupt(
+    cx: &mut TestAppContext,
+) {
+    let (view, handle, rec) = open_steer_view(cx, "steer").await;
     let running = cx.update(|app| {
         view.update(app, |v, _| {
             v.active_chat().is_some_and(|c| c.running)
@@ -6076,95 +6212,240 @@ async fn send_now_click_interrupts_once_and_sends_the_text_first(cx: &mut TestAp
         "\"Send now\" did not appear with text while the turn runs"
     );
 
-    // The click: the same send Enter calls queues the text, the queue grew
-    // by one, so `send_now` moves it to the front and interrupts — once.
+    // The click: the box's text queues, the queue grew by one, so `send_now`
+    // joins it — one `session/steer`, no interrupt. The text leaves the box
+    // for the `joining` list.
     cx.update_window(handle, |_, window, cx| {
         window.click("send-now", cx);
     })
     .unwrap();
-    let (queue, box_text) = cx.update(|app| {
+    let (queue, joining, box_text) = cx.update(|app| {
         view.update(app, |v, cx| {
-            let queue = v
-                .active_chat()
-                .expect("the active chat")
-                .queue
-                .clone();
+            let queue = v.active_chat().expect("the active chat").queue.clone();
+            let joining = v.active_chat().expect("the active chat").joining.clone();
             let box_text = v.textarea.update(cx, |t, _| t.value().to_string());
-            (queue, box_text)
+            (queue, joining, box_text)
+        })
+    });
+    assert!(
+        queue.is_empty(),
+        "the click left the text in the queue: {queue:?}"
+    );
+    assert_eq!(
+        joining,
+        vec!["now please".to_string()],
+        "the click did not move the text to joining"
+    );
+    assert_eq!(box_text, "", "the click did not empty the box");
+
+    // Exactly one `session/steer` reaches the server, carrying the text, and
+    // no `session/interrupt` ever does.
+    let frames = wait_record_contains(&rec, "session/steer");
+    assert_eq!(
+        frames.matches("session/steer").count(),
+        1,
+        "the click sent more than one steer: {frames}"
+    );
+    assert!(
+        frames.contains("\"text\":\"now please\""),
+        "the steer did not carry the text: {frames}"
+    );
+    assert_eq!(
+        frames.matches("session/interrupt").count(),
+        0,
+        "Send now interrupted the turn: {frames}"
+    );
+
+    // The running turn logs the join as a `user/message` of kind "user": the
+    // joining row goes away — the event draws the bubble, as today.
+    let active = cx.update(|app| {
+        view.update(app, |v, _| v.active.clone().expect("an active session"))
+    });
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(
+                event_notification(&active, user_message_event("now please", 3)),
+                cx,
+            );
+        })
+    });
+    let joining_after = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active_chat().expect("the chat").joining.clone()
+        })
+    });
+    assert!(
+        joining_after.is_empty(),
+        "the user/message event did not take the joining row: {joining_after:?}"
+    );
+
+    leak_client(cx, &view);
+}
+
+/// The 2026-12-26 task: the turn ends while a text still joins — the engine
+/// never took it. The `turn/end` moves it to the front of the queue and the
+/// next idle sends it as a normal prompt, exactly once.
+#[gpui_kit::test]
+async fn send_now_text_leaves_as_the_next_prompt_when_the_turn_ends_first(
+    cx: &mut TestAppContext,
+) {
+    let (view, handle, rec) = open_steer_view(cx, "ends").await;
+
+    // The user types and clicks "Send now": the text joins the running turn.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea
+                .update(cx, |t, cx| t.set_value("join me", window, cx));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.click("send-now", cx);
+    })
+    .unwrap();
+    let joining = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active_chat().expect("the chat").joining.clone()
+        })
+    });
+    assert_eq!(
+        joining,
+        vec!["join me".to_string()],
+        "the click did not join the text"
+    );
+    wait_record_contains(&rec, "session/steer");
+
+    // The turn ends with the text still joining: it moves to the front of the
+    // queue, in order.
+    let active = cx.update(|app| {
+        view.update(app, |v, _| v.active.clone().expect("an active session"))
+    });
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(event_notification(&active, turn_end_event(4)), cx);
+        })
+    });
+    let (queue, joining_after) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let chat = v.active_chat().expect("the chat");
+            (chat.queue.clone(), chat.joining.clone())
         })
     });
     assert_eq!(
         queue,
-        vec!["now please".to_string()],
-        "the click did not queue the box's text at the front: {queue:?}"
+        vec!["join me".to_string()],
+        "the turn end did not move the joining text to the queue front"
     );
-    assert_eq!(box_text, "", "the click did not empty the box");
-
-    // Exactly one interrupt frame reaches the server.
-    let frames = {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let text = std::fs::read_to_string(&rec).unwrap_or_default();
-            if text.contains("session/interrupt") {
-                break text;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the click never sent the interrupt: {text}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    assert_eq!(
-        frames.matches("session/interrupt").count(),
-        1,
-        "the click interrupted more than once: {frames}"
+    assert!(
+        joining_after.is_empty(),
+        "the turn end left the text joining: {joining_after:?}"
     );
 
-    // The interrupted turn ends idle; the next idle sends the queued text —
-    // the message goes next, after the interrupt. The first prompt's ack
-    // clears the prompt_id first: an idle with a prompt_id set dispatches
-    // nothing (piece 10 step 7's staleness guard).
-    pump_view_until(
-        cx,
-        &view,
-        "the first prompt's ack",
-        |v| v.active_chat().is_some_and(|c| c.prompt_id.is_none()),
-    );
+    // The next idle sends it as a normal prompt — exactly once.
     cx.update(|app| {
         view.update(app, |v, cx| {
             let id = v.active.clone().expect("an active session");
             v.on_server_msg(status_notification(&id, "idle"), cx);
         })
     });
+    // Wait for the join to leave as a prompt: the needle must name the
+    // prompt line, not the steer frame, which carries the same text.
     let frames = {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let text = std::fs::read_to_string(&rec).unwrap_or_default();
-            if text.contains("\"text\":\"now please\"") {
+            let sent = text.lines().any(|line| {
+                line.contains("session/prompt") && line.contains("join me")
+            });
+            if sent {
                 break text;
             }
             assert!(
                 Instant::now() < deadline,
-                "the queued text never went out after the idle: {text}"
+                "the joining text never left as a prompt: {text}"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    let interrupt_at = frames
-        .find("session/interrupt")
-        .expect("the interrupt frame vanished from the record");
-    let text_at = frames
-        .find("\"text\":\"now please\"")
-        .expect("the text frame vanished from the record");
-    assert!(
-        interrupt_at < text_at,
-        "the text went out before the interrupt: interrupt={interrupt_at} text={text_at}"
+    let prompts = frames
+        .lines()
+        .filter(|line| line.contains("session/prompt") && line.contains("join me"))
+        .count();
+    assert_eq!(
+        prompts, 1,
+        "the joining text left as a prompt more than once: {frames}"
     );
     assert_eq!(
         frames.matches("session/interrupt").count(),
-        1,
-        "the idle after the interrupt sent a second interrupt: {frames}"
+        0,
+        "the turn ending sent an interrupt: {frames}"
+    );
+
+    leak_client(cx, &view);
+}
+
+/// The 2026-12-26 task: Stop cuts. A text still joining goes back to the
+/// text box with the queue, in order.
+#[gpui_kit::test]
+async fn stop_returns_a_joining_text_to_the_box_with_the_queue(cx: &mut TestAppContext) {
+    let (view, handle, _rec) = open_steer_view(cx, "stop").await;
+
+    // The user types and clicks "Send now": the text joins the running turn.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea
+                .update(cx, |t, cx| t.set_value("join me", window, cx));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.click("send-now", cx);
+    })
+    .unwrap();
+    let joining = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active_chat().expect("the chat").joining.clone()
+        })
+    });
+    assert_eq!(
+        joining,
+        vec!["join me".to_string()],
+        "the click did not join the text"
+    );
+
+    // Stop: the joining text goes back to the text box with the queue.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.stop(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let draft = cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.textarea.update(cx, |t, _| t.value().to_string())
+        })
+    });
+    assert_eq!(
+        draft, "join me",
+        "Stop did not return the joining text to the box"
+    );
+    let queue = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active_chat().expect("the chat").queue.clone()
+        })
+    });
+    assert!(queue.is_empty(), "Stop left the queue behind: {queue:?}");
+    let joining_after = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active_chat().expect("the chat").joining.clone()
+        })
+    });
+    assert!(
+        joining_after.is_empty(),
+        "Stop left the text joining: {joining_after:?}"
     );
 
     leak_client(cx, &view);

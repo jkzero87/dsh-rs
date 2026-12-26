@@ -154,6 +154,10 @@ impl ChatView {
                             self.on_list_response(result, cx, session.as_deref())
                         }
                         PendingRequest::Interrupt => {}
+                        // The 2026-12-26 task: the "Send now" join's answer.
+                        PendingRequest::Steer { session, text } => {
+                            self.on_steer_response(&session, &text, result, error, cx)
+                        }
                         // The Revoke ack needs no handling: the window drops
                         // its grant state when the button is clicked.
                         PendingRequest::Revoke => {}
@@ -319,9 +323,42 @@ impl ChatView {
                                     chat.turn_list_refreshed = false;
                                     chat.turn_list_missing = false;
                                     chat.turn_list_attempts = 0;
+                                    // The 2026-12-26 task: the turn ended
+                                    // with texts still joining — the engine
+                                    // never took them. They go to the front
+                                    // of the queue, in order, and leave with
+                                    // the next idle.
+                                    if !chat.joining.is_empty() {
+                                        let joining = std::mem::take(&mut chat.joining);
+                                        let mut queue = std::mem::take(&mut chat.queue);
+                                        queue.splice(0..0, joining);
+                                        chat.queue = queue;
+                                    }
                                 }
                             }
                             _ => {}
+                        }
+                        // The 2026-12-26 task: a `user/message` the
+                        // running turn logged for a join means the turn
+                        // took the text: the joining row goes away — the
+                        // event draws the bubble, as today.
+                        if env.get("type").and_then(Value::as_str) == Some("user/message") {
+                            let data = env.get("data");
+                            let kind = data
+                                .and_then(|data| data.get("source"))
+                                .and_then(|source| source.get("kind"))
+                                .and_then(Value::as_str);
+                            if kind == Some("user") {
+                                let text =
+                                    join_event_text(data.and_then(|data| data.get("content")));
+                                if let Some(chat) = self.sessions.get_mut(&session_id) {
+                                    if let Some(pos) =
+                                        chat.joining.iter().position(|t| t == &text)
+                                    {
+                                        chat.joining.remove(pos);
+                                    }
+                                }
+                            }
                         }
                         self.sync(&session_id, ch, cx);
                         self.note_live_event(&session_id, env, started, cx);
@@ -713,6 +750,47 @@ impl ChatView {
             self.return_queue_to_draft(session, None, cx);
         }
         self.sync(session, ch, cx);
+    }
+
+    /// The 2026-12-26 task: the "Send now" join's answer. `accepted:
+    /// true` — the running turn took the text; the joining row stays until
+    /// the matching `user/message` event draws the bubble. `accepted:
+    /// false`, an error or no answer: the text goes to the front of the
+    /// queue; if the session is idle by then, it is sent as a normal
+    /// prompt.
+    pub(crate) fn on_steer_response(
+        &mut self,
+        session: &str,
+        text: &str,
+        result: Option<Value>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let accepted = error.is_none()
+            && result
+                .as_ref()
+                .and_then(|result| result.get("accepted"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if accepted {
+            // The turn took the text; the row waits for its event.
+            return;
+        }
+        if self
+            .sessions
+            .get(session)
+            .is_some_and(|chat| !chat.running)
+        {
+            // Idle by now: the text goes out as a normal prompt, exactly
+            // once — it left the queue for the join, so nothing sends it
+            // again.
+            self.dispatch_queued(session, text, cx);
+        } else {
+            if let Some(chat) = self.sessions.get_mut(session) {
+                chat.queue.insert(0, text.to_string());
+            }
+            cx.notify();
+        }
     }
 
     /// The resume of a `Loaded` session answered (piece 10 step 4b). On OK
@@ -1107,4 +1185,26 @@ impl ChatView {
         cx.notify();
     }
 
+}
+
+/// The 2026-12-26 task: the text of a `user/message` event's content — the
+/// text blocks joined with newlines, the shape `state.rs`'s `join_content`
+/// gives the state. A join's row matches the event only when the texts are
+/// equal.
+fn join_event_text(content: Option<&Value>) -> String {
+    let Some(Value::Array(blocks)) = content else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(t);
+            }
+        }
+    }
+    out
 }

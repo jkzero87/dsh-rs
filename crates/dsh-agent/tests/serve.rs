@@ -10108,3 +10108,308 @@ fn a_rename_leaves_the_log_untouched_so_a_resume_is_byte_identical() {
         "the resumed request after the rename differs from the reference"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The 2026-12-26 task: `session/steer` — a text joins the running turn at
+// its next step, without cutting it
+// ---------------------------------------------------------------------------
+
+/// Sends `session/steer` with one text block and returns the answer frame.
+fn steer(server: &Server, id: i64, session: &str, text: &str) -> Value {
+    server.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "session/steer",
+        "params": {"sessionId": session, "contentBlocks": [{"type": "text", "text": text}]},
+    }));
+    drain_until_response(server, id)
+}
+
+/// Drains frames until the wait answer (`wait_id`) arrives and the session
+/// reports idle, so a test can act at the end of a turn.
+fn drain_to_wait_and_idle(server: &Server, wait_id: i64) {
+    let mut saw_wait = false;
+    let mut saw_idle = false;
+    while !(saw_wait && saw_idle) {
+        let frame = server.recv();
+        match frame.get("method").and_then(Value::as_str) {
+            Some("session.status") => {
+                if frame["params"]["status"] == "idle" {
+                    saw_idle = true;
+                }
+            }
+            Some("session.event") => {}
+            _ => {
+                assert_eq!(frame["id"], json!(wait_id), "the wait answer: {frame}");
+                assert_eq!(frame["result"], json!({}), "the wait answers {{}}: {frame}");
+                saw_wait = true;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_steer_during_a_tool_call_enters_after_the_result_and_before_the_next_call() {
+    let dir = workspace("serve-steer-tool");
+    let target = tmp_target("steer-tool");
+    let _ = fs::remove_file(&target);
+    let mut server = spawn_server(
+        vec![write_escalation_turn(&target, "escalated"), text_turn("done")],
+        dir.join("sessions"),
+    );
+    initialize(&mut server, &dir, true);
+
+    prompt(&server, 2, "s1", "write the file");
+    wait(&server, 3, "s1");
+
+    // The tool call is pending on the approval ask: drain to it.
+    let frame = loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("approval/request") {
+            break frame;
+        }
+    };
+    let approval_id = frame["id"].clone();
+
+    // A steer while the tool call waits joins the running turn.
+    let frame = steer(&server, 4, "s1", "join one");
+    assert_eq!(frame["result"], json!({"accepted": true}), "the steer is accepted: {frame}");
+
+    // allowed-once: the tool runs, its result enters, then the steer takes
+    // the next step's boundary before the second model call.
+    server.send(json!({
+        "jsonrpc": "2.0", "id": approval_id, "result": {"outcome": "allowed-once"},
+    }));
+    drain_to_wait_and_idle(&server, 3);
+    let _ = fs::remove_file(&target);
+
+    // The second request extends the first: the same head and opening bytes,
+    // then the tool call, its result, and the steer at the end. Nothing
+    // before the steer is rewritten, so the prompt cache keeps its prefix.
+    let requests = server.request_log();
+    assert_eq!(requests.len(), 2, "one request per model call");
+    let marker = r#"],"stream":true"#;
+    let cut = requests[0]
+        .find(marker)
+        .expect("the request carries the stream flag");
+    assert!(
+        requests[1].starts_with(&requests[0][..cut]),
+        "the steer did not rewrite the bytes before it"
+    );
+    let result_pos = requests[1]
+        .find("Created file")
+        .expect("the tool result is in the request");
+    let steer_pos = requests[1]
+        .find("join one")
+        .expect("the steer text is in the request");
+    assert!(
+        steer_pos > result_pos,
+        "the steer enters after the tool result"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn two_steers_keep_their_order() {
+    let dir = workspace("serve-steer-order");
+    let target = tmp_target("steer-order");
+    let _ = fs::remove_file(&target);
+    let mut server = spawn_server(
+        vec![write_escalation_turn(&target, "escalated"), text_turn("done")],
+        dir.join("sessions"),
+    );
+    initialize(&mut server, &dir, true);
+
+    prompt(&server, 2, "s1", "write the file");
+    wait(&server, 3, "s1");
+
+    let frame = loop {
+        let frame = server.recv();
+        if frame.get("method").and_then(Value::as_str) == Some("approval/request") {
+            break frame;
+        }
+    };
+    let approval_id = frame["id"].clone();
+
+    // Two steers while the tool call waits: both are accepted, in order.
+    let frame = steer(&server, 4, "s1", "join one");
+    assert_eq!(frame["result"], json!({"accepted": true}), "the first steer: {frame}");
+    let frame = steer(&server, 5, "s1", "join two");
+    assert_eq!(frame["result"], json!({"accepted": true}), "the second steer: {frame}");
+
+    server.send(json!({
+        "jsonrpc": "2.0", "id": approval_id, "result": {"outcome": "allowed-once"},
+    }));
+    drain_to_wait_and_idle(&server, 3);
+    let _ = fs::remove_file(&target);
+
+    let requests = server.request_log();
+    assert_eq!(requests.len(), 2, "one request per model call");
+    let one_pos = requests[1]
+        .find("join one")
+        .expect("the first steer is in the request");
+    let two_pos = requests[1]
+        .find("join two")
+        .expect("the second steer is in the request");
+    assert!(one_pos < two_pos, "the steers keep their order");
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn a_steer_during_the_final_reply_keeps_the_turn_going() {
+    let dir = workspace("serve-steer-final");
+    let (gate, entry_rx, go_tx) = make_gate(&[1]);
+    let (mut server, _requests) = spawn_gated_server(
+        gate,
+        vec![text_turn("first reply"), text_turn("second reply")],
+        dir.join("sessions"),
+    );
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 2, "s1", "go");
+    // The first model call is in flight: it answers a text reply with no
+    // tool calls, which normally ends the turn.
+    let _entry = recv_entry(&entry_rx);
+
+    // A steer while the reply is in flight joins the running turn.
+    let frame = steer(&server, 4, "s1", "join me");
+    assert_eq!(frame["result"], json!({"accepted": true}), "the steer is accepted: {frame}");
+
+    // Release the call: the reply enters and the step ends, but the inbox is
+    // not empty, so the turn goes on with a second model call.
+    go_tx.send(()).expect("the release");
+    collect_until_idle(&server, "s1");
+
+    let requests = server.request_log();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the steer kept the turn going to a second model call"
+    );
+    assert!(
+        requests[1].contains("join me"),
+        "the steer enters the next request"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn a_steer_to_an_idle_session_is_not_accepted() {
+    let dir = workspace("serve-steer-idle");
+    let mut server = spawn_server(vec![text_turn("done")], dir.join("sessions"));
+    initialize(&mut server, &dir, false);
+
+    // Run a turn to completion so the session is idle.
+    prompt(&server, 2, "s1", "hello");
+    wait(&server, 3, "s1");
+    collect_until_idle(&server, "s1");
+
+    // The session is idle: the steer is refused and nothing is kept.
+    let frame = steer(&server, 4, "s1", "join me");
+    assert_eq!(
+        frame["result"],
+        json!({"accepted": false}),
+        "an idle session refuses the steer: {frame}"
+    );
+
+    let requests = server.request_log();
+    assert_eq!(
+        requests.len(),
+        1,
+        "the refused steer added no model call"
+    );
+    assert!(
+        !requests[0].contains("join me"),
+        "the refused steer left nothing behind"
+    );
+
+    server.close_stdin();
+    server.join();
+}
+
+#[test]
+fn resume_rebuilds_a_request_with_a_mid_turn_steered_message() {
+    // A runs one turn with a steer in the middle and dies; C runs the same
+    // turn plus a second prompt without any resume; B resumes A's log and
+    // runs the second prompt. B's request must equal C's second-prompt
+    // request: the replay rebuilt the conversation, steer message included.
+    let dir = workspace("serve-steer-resume");
+    let root_a = dir.join("sessions");
+    let root_c = dir.join("sessions-c");
+
+    // A: one turn with a steer during the first model call, then the process
+    // ends.
+    let (gate_a, entry_rx_a, go_tx_a) = make_gate(&[1]);
+    let (mut server_a, _requests) = spawn_gated_server(
+        gate_a,
+        vec![text_turn("reply one"), text_turn("reply two")],
+        root_a.clone(),
+    );
+    initialize(&mut server_a, &dir, false);
+    prompt(&server_a, 2, "s1", "go");
+    let _entry = recv_entry(&entry_rx_a);
+    let frame = steer(&server_a, 4, "s1", "join one");
+    assert_eq!(frame["result"], json!({"accepted": true}), "A's steer: {frame}");
+    go_tx_a.send(()).expect("the release");
+    collect_until_idle(&server_a, "s1");
+    let req_a = server_a.request_log();
+    assert_eq!(req_a.len(), 2, "A sent two model requests: {req_a:#?}");
+    server_a.close_stdin();
+    server_a.join();
+    let id_a = only_session_id(&root_a);
+
+    // C: the same turn plus a second prompt in one process, the reference.
+    let (gate_c, entry_rx_c, go_tx_c) = make_gate(&[1]);
+    let (mut server_c, _requests) = spawn_gated_server(
+        gate_c,
+        vec![
+            text_turn("reply one"),
+            text_turn("reply two"),
+            text_turn("second-c"),
+        ],
+        root_c.clone(),
+    );
+    initialize(&mut server_c, &dir, false);
+    prompt(&server_c, 2, "s1", "go");
+    let _entry = recv_entry(&entry_rx_c);
+    let frame = steer(&server_c, 4, "s1", "join one");
+    assert_eq!(frame["result"], json!({"accepted": true}), "C's steer: {frame}");
+    go_tx_c.send(()).expect("the release");
+    collect_until_idle(&server_c, "s1");
+    prompt(&server_c, 5, "s1", "second");
+    wait(&server_c, 6, "s1");
+    collect_until_idle(&server_c, "s1");
+    let req_c = server_c.request_log();
+    assert_eq!(req_c.len(), 3, "C sent three model requests: {req_c:#?}");
+    server_c.close_stdin();
+    server_c.join();
+
+    // B: resume A's log, then the second prompt.
+    let mut server_b = spawn_server(vec![text_turn("second-b")], root_a.clone());
+    initialize(&mut server_b, &dir, false);
+    let frame = resume(&server_b, 1, &id_a);
+    assert_eq!(frame["result"], json!({}), "the resume answers {{}}: {frame}");
+    prompt(&server_b, 2, &id_a, "second");
+    wait(&server_b, 3, &id_a);
+    drain_until_response(&server_b, 3);
+    let req_b = server_b.request_log();
+    assert_eq!(req_b.len(), 1, "B sent one model request: {req_b:#?}");
+    server_b.close_stdin();
+    server_b.join();
+
+    // B's second-prompt request equals C's: the replay carried the steered
+    // message that joined the turn in the middle.
+    assert!(
+        req_c[2].contains("join one"),
+        "the reference carries the steered message"
+    );
+    assert_eq!(
+        normalize_time_line(&req_b[0]),
+        normalize_time_line(&req_c[2]),
+        "the resumed request differs from the reference"
+    );
+}

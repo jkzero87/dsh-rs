@@ -15,7 +15,7 @@
 use dsh_llm::{Block, Turn};
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -107,13 +107,21 @@ pub trait DeltaChannel {
 /// The stop state of one turn (piece 10 step 1), as the loop sees it: the
 /// session's interrupt flag and the turn's live-text channel. The loop
 /// checks the flag at its boundaries and ends the turn with
-/// [`TurnEnd::Aborted`] when it is set.
+/// [`TurnEnd::Aborted`] when it is set. The steer inbox (the 2026-12-26
+/// task) rides the same struct: the loop reaches it the way it reaches the
+/// interrupt flag.
 pub struct StopState {
     /// Set by `session/interrupt` for this session; the worker clears it at
     /// the start of every turn.
     pub interrupted: Arc<AtomicBool>,
     /// The turn's live-text channel.
     pub deltas: Rc<RefCell<dyn DeltaChannel>>,
+    /// The session's steer inbox: the texts `session/steer` queued while
+    /// the turn runs, in order. The worker clears it at the start of every
+    /// turn and at its end; the loop takes all the texts before every
+    /// model call and, when a reply without tool calls would end the turn,
+    /// at the reply's end.
+    pub inbox: Arc<Mutex<Vec<String>>>,
 }
 
 /// dsh's interrupted tool-result texts (repair.ts's CLOSER_TEXT): the
@@ -573,6 +581,10 @@ pub fn run_logged_compacting(
 /// checks the flag at its boundaries and ends the turn with
 /// [`TurnEnd::Aborted`] and [`Stop::Interrupted`]:
 ///
+/// The steer inbox (the 2026-12-26 task) rides the same stop state: every
+/// text it holds enters at the END of the conversation before every model
+/// call, and a reply without tool calls that would end the turn goes on
+/// with its next step while the inbox is not empty.
 /// * a stop before the model call ends the turn without one;
 /// * a stop during a failed call records the partial text and reasoning the
 ///   stream produced as an interrupted assistant message, when there are
@@ -686,6 +698,44 @@ fn inject_notebook(
     }
 }
 
+/// The steer inbox (the 2026-12-26 task): take every text the session's
+/// inbox holds, in order, and push each one as a user message at the END of
+/// the conversation. Nothing before it is rewritten, so the prompt cache
+/// keeps its prefix. The loop reaches the inbox the way it reaches the
+/// interrupt flag — at its boundaries, before every model call — and an
+/// interrupt stops the turn whatever the inbox holds; `exec` has no inbox.
+/// Each text is logged with kind "user" and joins the user ledger, like the
+/// opening user messages of the turn, so a resume rebuilds it.
+fn drain_steering(
+    conversation: &mut Conversation,
+    turn: u64,
+    log: &mut impl SessionLog,
+    mut user_ledger: Option<&mut UserLedger>,
+    stop: Option<&StopState>,
+) {
+    let Some(stop) = stop else {
+        return;
+    };
+    let texts: Vec<String> = {
+        let mut inbox = stop.inbox.lock().unwrap_or_else(|p| p.into_inner());
+        inbox.drain(..).collect()
+    };
+    for text in texts {
+        conversation.push(&Message::User(text.clone()));
+        log.user_message(turn, &text, "user");
+        if let Some(ledger) = user_ledger.as_deref_mut() {
+            ledger.push(turn, &text);
+        }
+    }
+}
+
+/// Whether the steer inbox still holds texts: a reply without tool calls
+/// normally ends the turn, but a text that joined the running task keeps it
+/// going — the loop takes the texts at the next step's boundary.
+fn steering_pending(stop: Option<&StopState>) -> bool {
+    stop.is_some_and(|stop| !stop.inbox.lock().unwrap_or_else(|p| p.into_inner()).is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_logged_inner(
     conversation: &mut Conversation,
@@ -780,6 +830,18 @@ fn run_logged_inner(
         if let Some((compactor, _)) = compaction.as_ref() {
             inject_notebook(conversation, compactor, turn, log);
         }
+        // The steer inbox (the 2026-12-26 task): every text the session
+        // queued with `session/steer` enters at the END of the conversation
+        // before the request is built — the main path, just before the
+        // task-list reminder. Nothing before it is rewritten, so the prompt
+        // cache keeps its prefix.
+        drain_steering(
+            conversation,
+            turn,
+            log,
+            user_ledger.as_deref_mut(),
+            stop.as_deref(),
+        );
         inject_todo_reminder(conversation, tools, turn, log);
         let mut request_messages_end = conversation.messages_end();
         let request = conversation.request();
@@ -997,6 +1059,15 @@ fn run_logged_inner(
                 compactor.reply_entered(conversation.messages_end(), !text.is_empty());
             }
             log.step_end(turn, step);
+            // The steer inbox (the 2026-12-26 task): a reply without tool
+            // calls normally ends the turn. If the inbox is not empty here,
+            // the reply has entered the conversation as today and the step
+            // has ended — the turn goes on with its next step of the same
+            // turn instead: the next step takes the texts before its model
+            // call.
+            if steering_pending(stop.as_deref()) {
+                continue;
+            }
             log.turn_end(turn, TurnEnd::Completed);
             return Ok(Outcome {
                 stop: Stop::Finished,

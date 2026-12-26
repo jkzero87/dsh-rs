@@ -702,17 +702,30 @@ impl ChatView {
     /// Stop (piece 10 step 7 rule 4): return the queue to the composer,
     /// then interrupt the running turn. `window` is the caller's, used
     /// directly because this runs inside a window update where
-    /// `cx.update_window` on the same window fails silently.
+    /// `cx.update_window` on the same window fails silently. The 2026-12-26
+    /// task: the texts still joining the running turn go back to the text
+    /// box with the queue, in order — Stop cuts, and a join that was cut
+    /// waits for the end like the queue.
     pub(crate) fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session_id) = self.active.clone() {
+            // The joining texts join the queue at its front, so the box
+            // receives them first, in order, with the queued texts.
+            if let Some(chat) = self.sessions.get_mut(&session_id) {
+                if !chat.joining.is_empty() {
+                    let joining = std::mem::take(&mut chat.joining);
+                    let mut queue = std::mem::take(&mut chat.queue);
+                    queue.splice(0..0, joining);
+                    chat.queue = queue;
+                }
+            }
             self.return_queue_to_draft(&session_id, Some(window), cx);
         }
         self.interrupt_active(cx);
     }
 
-    /// The interrupt half of `stop` (piece 10 step 7 rule 6 shares it with
-    /// "Send now"). Stop acts on the session on screen only (piece 10 step
-    /// 4b).
+    /// The interrupt half of `stop`. Stop acts on the session on screen only
+    /// (piece 10 step 4b). The 2026-12-26 task: "Send now" no longer shares
+    /// it — a join never interrupts.
     pub(crate) fn interrupt_active(&mut self, cx: &mut Context<Self>) {
         let Some(session_id) = self.active.clone() else {
             return;
@@ -742,14 +755,13 @@ impl ChatView {
         }
     }
 
-    /// The 2026-12-26 design task: the composer's "Send now" button — the
-    /// same send Enter calls, then the interrupt. It notes the length of
-    /// the active session's queue, calls [`ChatView::send`] with the box's
-    /// stored text, and only if the queue grew by one calls [`ChatView::send_now`]
-    /// with the last index: the running turn is interrupted and the
-    /// message goes next. A slash command or a warning leaves the queue as
-    /// it was, so they interrupt nothing; with an empty box `send` does
-    /// nothing either.
+    /// The 2026-12-26 task: the "Send now" button beside Stop. The click
+    /// notes the length of the active session's queue, calls the same
+    /// `send` Enter calls, and only if the queue grew by one calls
+    /// `send_now` with the last index: the queued message leaves for the
+    /// running turn as a join (`session/steer`), and the turn is NOT
+    /// interrupted. A slash command or a warning leaves the queue as it
+    /// was, so they join nothing.
     pub(crate) fn send_now_from_composer(
         &mut self,
         window: &mut Window,
@@ -765,21 +777,57 @@ impl ChatView {
         }
     }
 
-    /// Piece 10 step 7 rule 6: "Send now" on a queue row — the row moves to
-    /// the front and the running turn is interrupted, so the next idle
-    /// sends it. The rest of the queue stays put; it is NOT returned to the
-    /// composer. The interrupt code is shared with `stop`.
+    /// The 2026-12-26 task: "Send now" — the queue row's text leaves the
+    /// queue and joins the running turn at its next step: `session/steer`,
+    /// no interrupt. The row is drawn in the queue card as a joining row
+    /// ("Joins at the next step") until the matching `user/message` event
+    /// draws the bubble. With no wire (layout tests) nothing can join, so
+    /// the text waits in the queue at the front, as it did.
     pub(crate) fn send_now(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(active) = self.active.clone() else {
             return;
         };
-        if let Some(chat) = self.sessions.get_mut(&active) {
-            if let Some(text) = chat.queue.get(index).cloned() {
-                chat.queue.remove(index);
+        let text = self
+            .sessions
+            .get_mut(&active)
+            .and_then(|chat| {
+                if index < chat.queue.len() {
+                    Some(chat.queue.remove(index))
+                } else {
+                    None
+                }
+            });
+        let Some(text) = text else {
+            return;
+        };
+        self.join_session(&active, text, cx);
+    }
+
+    /// The 2026-12-26 task: put `text` in the session's `joining` list and
+    /// ask the engine to join it to the running turn. `accepted: false`, an
+    /// error or no answer send it back to the front of the queue (the
+    /// response handler); with no wire (layout tests) it waits in the queue
+    /// at the front, as it did.
+    fn join_session(&mut self, session_id: &str, text: String, cx: &mut Context<Self>) {
+        if let Some(client) = &self.client {
+            if let Some(chat) = self.sessions.get_mut(session_id) {
+                chat.joining.push(text.clone());
+            }
+            let request_id = client.steer(session_id, &text);
+            self.pending_requests.insert(
+                request_id,
+                PendingRequest::Steer {
+                    session: session_id.to_string(),
+                    text,
+                },
+            );
+        } else {
+            // No wire (layout tests): nothing can join; the text waits in
+            // the queue as it did.
+            if let Some(chat) = self.sessions.get_mut(session_id) {
                 chat.queue.insert(0, text);
             }
         }
-        self.interrupt_active(cx);
         cx.notify();
     }
 

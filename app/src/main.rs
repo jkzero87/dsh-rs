@@ -260,6 +260,14 @@ struct SessionChat {
     /// in order, until an idle sends them one at a time. The queue lives in
     /// the window (a session's chat), never in the engine.
     queue: Vec<String>,
+    /// The 2026-12-26 task: the texts "Send now" sent to the running turn
+    /// with `session/steer`, in order. They join the task at its next step,
+    /// without cutting it; the queue card draws each as a row with the
+    /// muted label "Joins at the next step" until the matching
+    /// `user/message` event draws the bubble. A turn that ends with texts
+    /// still here sends them to the front of the queue; Stop sends them
+    /// back to the text box with the queue, in order.
+    joining: Vec<String>,
     /// Design task step 5: the task list lives in the composer card's first
     /// line — "TASK 2/4", its segment bar and the current task. The full list
     /// is collapsed by default and expands on a click; the state is kept per
@@ -318,6 +326,7 @@ impl SessionChat {
             open_notice: None,
             repo_warning: None,
             queue: Vec::new(),
+            joining: Vec::new(),
             // Design task step 5: the task list starts collapsed; a click in
             // the composer card's first line expands it for this session.
             todo_folded: true,
@@ -389,6 +398,12 @@ enum PendingRequest {
     /// Interrupt acks need no handling: the server ends the turn with an
     /// `idle` status like any other end (piece 10 step 3).
     Interrupt,
+    /// The 2026-12-26 task: the "Send now" join. `session` and `text` name
+    /// the text that left the box or the queue for the running turn; the
+    /// answer says whether the turn took it (`accepted: true`). The row
+    /// stays in `joining` until the matching `user/message` event; a
+    /// `false`, an error or no answer send it back to the queue.
+    Steer { session: String, text: String },
     /// The turn grant's Revoke: the window drops its grant state when the
     /// button is clicked, so the ack needs no handling — like Interrupt.
     Revoke,

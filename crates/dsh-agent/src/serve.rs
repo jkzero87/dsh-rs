@@ -243,6 +243,12 @@ struct State {
     /// every turn, so an interrupt that lands while a session waits cannot
     /// abort the session's next prompt.
     interrupts: HashMap<String, Arc<AtomicBool>>,
+    /// The 2026-12-26 task: client session id -> the session's steer inbox.
+    /// `session/steer` appends its texts while the session has a turn
+    /// running; the worker clears the inbox at the start of every turn and
+    /// at its end, and the loop takes the texts at its boundaries. A steer
+    /// to an idle session keeps nothing.
+    steer_inboxes: HashMap<String, Arc<Mutex<Vec<String>>>>,
     /// The turn grant ("Allow for this task"): client session id -> the
     /// session's grant flag. `approval/revoke` clears it at once; the worker
     /// clears it at the start of every turn, so a grant never crosses turns.
@@ -276,6 +282,7 @@ impl Shared {
                 pending: HashMap::new(),
                 running: HashSet::new(),
                 interrupts: HashMap::new(),
+                steer_inboxes: HashMap::new(),
                 turn_grants: HashMap::new(),
                 deltas: false,
                 stdin_closed: false,
@@ -752,6 +759,9 @@ fn handle_request(
         // Piece 10 step 1: stop the session's running turn. The reader
         // answers it directly — it never waits on the worker.
         "session/interrupt" => handle_interrupt(id, params, output, shared, pending_calls),
+        // The 2026-12-26 task: join the session's running turn. The reader
+        // answers it directly — it never waits on the worker.
+        "session/steer" => handle_steer(id, params, output, shared),
         // The turn grant: drop the session's grant at once. The reader
         // answers it directly — it never waits on the worker.
         "approval/revoke" => handle_revoke(id, params, output, shared),
@@ -1269,6 +1279,117 @@ fn handle_interrupt(
         }
     }
     output.send(&response_frame(id, json!({})));
+}
+
+/// The 2026-12-26 task: `session/steer` — a text that joins the session's
+/// running turn at its next step, without cutting it. Validated like
+/// `session/prompt` (text blocks only) and answered by the reader at once,
+/// like `session/interrupt`: under the shared state's lock, a session with
+/// a turn running takes the texts at the end of its inbox and is answered
+/// `{"accepted": true}`; an idle session is answered `{"accepted": false}`
+/// and keeps nothing. The worker empties the inbox when the turn starts
+/// and when it ends; the loop takes the texts at its boundaries.
+fn handle_steer(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    shared: &Arc<Shared>,
+) {
+    let initialized = {
+        let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.initialized
+    };
+    if !initialized {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "SDK server is not initialized".to_string(),
+        ));
+        return;
+    }
+    let Some(params) = params.and_then(|p| p.as_object().cloned()) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/steer: params are required".to_string(),
+        ));
+        return;
+    };
+    let session_id = match params.get("sessionId").and_then(Value::as_str) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/steer: sessionId is required".to_string(),
+            ));
+            return;
+        }
+    };
+    // Text content blocks only, as `session/prompt` validates them: an
+    // image or any other block type answers the unsupported-method code.
+    let mut texts = Vec::new();
+    match params.get("contentBlocks") {
+        Some(Value::Array(blocks)) if !blocks.is_empty() => {
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => match block.get("text").and_then(Value::as_str) {
+                        Some(text) => texts.push(text.to_string()),
+                        None => {
+                            output.send(&error_frame(
+                                id,
+                                INTERNAL_ERROR,
+                                "session/steer: a text block needs a text".to_string(),
+                            ));
+                            return;
+                        }
+                    },
+                    Some(other) => {
+                        output.send(&error_frame(
+                            id,
+                            METHOD_NOT_FOUND,
+                            format!("unsupported content block type: {other}"),
+                        ));
+                        return;
+                    }
+                    None => {
+                        output.send(&error_frame(
+                            id,
+                            INTERNAL_ERROR,
+                            "session/steer: a content block needs a type".to_string(),
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/steer: contentBlocks must be a non-empty array".to_string(),
+            ));
+            return;
+        }
+    }
+    // Under the shared state's lock: a session with a turn running takes
+    // the texts at the end of its inbox; an idle one keeps nothing.
+    let accepted = {
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.running.contains(&session_id) {
+            false
+        } else {
+            let inbox = state
+                .steer_inboxes
+                .entry(session_id.clone())
+                .or_default()
+                .clone();
+            let mut inbox = inbox.lock().unwrap_or_else(|p| p.into_inner());
+            inbox.extend(texts);
+            true
+        }
+    };
+    output.send(&response_frame(id, json!({ "accepted": accepted })));
 }
 
 /// The turn grant ("Allow for this task"): `approval/revoke` drops the
@@ -3917,7 +4038,7 @@ fn run_turn(
     // start of every turn, so a grant never crosses turns. The reader clears
     // it at once on `approval/revoke`; the approver shares it, so a revoke
     // lands on the next ask.
-    let (session_flag, deltas_enabled, grant_flag) = {
+    let (session_flag, deltas_enabled, grant_flag, steer_inbox) = {
         let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
         let flag = state
             .interrupts
@@ -3931,7 +4052,16 @@ fn run_turn(
             .or_default()
             .clone();
         grant.store(false, Ordering::SeqCst);
-        (flag, state.deltas, grant)
+        // The 2026-12-26 task: the steer inbox empties when the turn
+        // starts, so a text that queued for a turn that never ran is never
+        // joined.
+        let inbox = state
+            .steer_inboxes
+            .entry(session_id.to_string())
+            .or_default()
+            .clone();
+        inbox.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        (flag, state.deltas, grant, inbox)
     };
     // The approver: the client when initialize enabled approval requests,
     // the deny-all approver otherwise (the ask then fails closed, as dsh
@@ -4006,6 +4136,7 @@ fn run_turn(
     let mut stop = StopState {
         interrupted: Arc::clone(&session_flag),
         deltas: Rc::clone(&channel),
+        inbox: Arc::clone(&steer_inbox),
     };
     let result = run_logged_interruptible(
         &mut runtime.conversation,
@@ -4041,6 +4172,9 @@ fn run_turn(
     // that priced no response leaves the session without one: the on-demand
     // compact then prices by the byte fallback and flags the figures.
     runtime.last_basis = compactor.last_basis();
+    // The 2026-12-26 task: the steer inbox empties when the turn ends, so
+    // a text that queued for a turn that is over is never joined.
+    steer_inbox.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
 /// The session's turn ended: idle when nothing is queued for it. A session

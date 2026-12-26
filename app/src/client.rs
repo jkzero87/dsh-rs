@@ -66,6 +66,10 @@ enum Cmd {
         effort: Option<String>,
     },
     Interrupt { id: i64, session_id: String },
+    /// The 2026-12-26 task: "Send now" — `session/steer` joins the text to
+    /// the session's running turn at its next step, without cutting it.
+    /// Text blocks only, like `session/prompt`.
+    Steer { id: i64, session_id: String, text: String },
     /// A generic client-to-server request (piece 10 step 4b): the writer
     /// sends `{id, method, params}` and the answer comes back on the event
     /// channel as `ServerMsg::Response` under the same `id`.
@@ -209,6 +213,19 @@ impl Client {
         id
     }
 
+    /// The 2026-12-26 task: queue a `session/steer` for `session_id` — the
+    /// text joins the session's running turn at its next step, without
+    /// cutting it; returns the request id the answer arrives under.
+    pub fn steer(&self, session_id: &str, text: &str) -> i64 {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(Cmd::Steer {
+            id,
+            session_id: session_id.to_string(),
+            text: text.to_string(),
+        });
+        id
+    }
+
     /// Queue a generic request (`session/list`, `session/events`,
     /// `session/resume`, …); returns the request id the answer arrives
     /// under. The UI correlates the answer by id.
@@ -348,6 +365,15 @@ fn spawn_writer(
                     "id": id,
                     "method": "session/interrupt",
                     "params": { "sessionId": session_id },
+                }),
+                Cmd::Steer { id, session_id, text } => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "session/steer",
+                    "params": {
+                        "sessionId": session_id,
+                        "contentBlocks": [ { "type": "text", "text": text } ],
+                    },
                 }),
                 Cmd::Request { id, method, params } => json!({
                     "jsonrpc": "2.0",
