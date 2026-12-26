@@ -619,6 +619,134 @@ pub(crate) fn strip_separator() -> Div {
     div().w_px().bg(theme::dock_cell_sep())
 }
 
+/// New dock step 2/3: the wide dock's SPEED cell — a row, centred
+/// vertically, with the gauge at the left, a 16 px gap and a column that
+/// takes the rest. The column holds, top to bottom: the label SPEED; the
+/// average ("▼ avg" with its value, the mark in the gauge's amber
+/// `#FFB347`); the cache share with its value; the caption "last 30 steps";
+/// and today's column chart ([`strip_columns_chart`]) under it. The row is
+/// tall enough for the 200 px gauge — the gauge is the tallest item, so the
+/// row is never under it. The narrow dock keeps the three-row cell instead.
+#[allow(clippy::too_many_arguments)]
+fn speed_gauge_row(
+    rate: Option<u32>,
+    avg: Option<u32>,
+    cache: Option<u8>,
+    tokens_written: u64,
+    step_rates: &[u32],
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    window: &Window,
+) -> Div {
+    // The gauge at the left of the row; it never shrinks.
+    let gauge_el = crate::gauge::gauge(rate, avg, tokens_written, window, probe)
+        .flex_shrink_0();
+
+    // The column that takes the rest of the row. A missing average or
+    // cache share reads a dash.
+    let avg_value = avg.map_or_else(|| "—".to_string(), |a| a.to_string());
+    let cache_value = cache.map_or_else(|| "—".to_string(), |c| format!("{c}%"));
+    let column = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        // The label SPEED, in the cell's colour.
+        .child(
+            div()
+                .whitespace_nowrap()
+                .font_family(theme::MONO)
+                .font_weight(FontWeight::NORMAL)
+                .text_size(theme::DOCK_LABEL_SIZE)
+                .text_color(theme::dock_cell_speed_color())
+                .child("SPEED"),
+        )
+        // "▼ avg" with its value — the mark in the gauge's amber.
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::gauge_avg_mark())
+                        .child("\u{25BC}"),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child("avg"),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::gauge_text())
+                        .child(avg_value),
+                ),
+        )
+        // "cache" with its value.
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child("cache"),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::gauge_text())
+                        .child(cache_value),
+                ),
+        )
+        // The caption "last 30 steps".
+        .child(
+            div()
+                .whitespace_nowrap()
+                .text_size(theme::DOCK_DETAIL_SIZE)
+                .text_color(theme::dock_cell_muted())
+                .child("last 30 steps"),
+        )
+        // Today's column chart under the caption. The wrapper keeps the
+        // chart's place probed as `cell-speed-bar`, the chart area the
+        // layout tests measure the 30 slots against.
+        .child(
+            div()
+                .on_prepaint(probe_hook(probe, "cell-speed-bar".into()))
+                .w_full()
+                .child(strip_columns_chart(step_rates, "speed", probe)),
+        );
+
+    div()
+        .on_prepaint(probe_hook(probe, "cell-speed".into()))
+        .w(px(400.))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(theme::dock_cell_speed_tint(), 0.),
+            linear_color_stop(theme::dock_bg_bottom(), 1.),
+        ))
+        .px(theme::DOCK_CELL_PADDING)
+        .child(gauge_el)
+        .child(div().w(px(16.)).flex_shrink_0())
+        .child(column)
+}
+
 /// The context detail task: the block a click on the CONTEXT cell opens —
 /// inside the dock, directly above the CONTEXT cell, as wide as the cell's
 /// column (New dock step 1/3: the CONTEXT part's first child). The CONTEXT
@@ -1753,35 +1881,48 @@ impl ChatView {
                 });
             }
         });
-        let speed_cell = strip_cell(
-            "speed",
-            "SPEED",
-            String::new(),
-            speed_value,
-            theme::nn_ink(),
-            StripBar::Columns(step_rates),
-            speed_detail_left,
-            speed_detail_right,
-            None,
-            theme::dock_cell_speed_tint(),
-            theme::dock_cell_speed_color(),
-            // New dock step 1/3: in the narrow dock SPEED takes the rest of
-            // the row, as today; in the wide dock it is the 400 px cell at
-            // the right, as tall as the whole row.
-            if narrow {
-                None
-            } else {
-                Some(px(400.).into())
-            },
-            &probe,
-            window,
-        )
+        // New dock step 2/3: the narrow dock (under 700 px) keeps today's
+        // SPEED cell with its bars; the wide dock draws the gauge row — the
+        // gauge at the left, a 16 px gap and a column with the label, the
+        // average, the cache share, the "last 30 steps" caption and today's
+        // column chart.
+        let speed_cell = if narrow {
+            strip_cell(
+                "speed",
+                "SPEED",
+                String::new(),
+                speed_value,
+                theme::nn_ink(),
+                StripBar::Columns(step_rates),
+                speed_detail_left,
+                speed_detail_right,
+                None,
+                theme::dock_cell_speed_tint(),
+                theme::dock_cell_speed_color(),
+                // The narrow dock's SPEED takes the rest of the row.
+                None,
+                &probe,
+                window,
+            )
+        } else {
+            speed_gauge_row(
+                tok_per_s,
+                avg_tok_per_s,
+                cache_percent,
+                tokens_written,
+                &step_rates,
+                &probe,
+                window,
+            )
+        };
         // The read and cached figures go only in the tooltip.
-        .id("strip-session-speed")
-        .tooltip(move |_: &mut Window, cx: &mut App| {
-            let text = speed_tooltip.clone();
-            cx.new(|_| StripTooltip { text }).into()
-        });
+        let speed_el = speed_cell
+            .id("strip-session-speed")
+            .tooltip(move |_: &mut Window, cx: &mut App| {
+                let text = speed_tooltip.clone();
+                cx.new(|_| StripTooltip { text }).into()
+            })
+            .into_any_element();
 
         // The context detail task: whether the detail block is open.
         let detail_open = self.context_detail_open;
@@ -1821,7 +1962,7 @@ impl ChatView {
         context_part = context_part.child(context_cell);
         Some(StripParts::Cells {
             context: context_part.into_any_element(),
-            speed: speed_cell.into_any_element(),
+            speed: speed_el,
         })
     }
 

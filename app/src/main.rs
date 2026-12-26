@@ -65,6 +65,9 @@ mod attachments;
 mod sidebar;
 mod session_actions;
 mod strip;
+// New dock step 2/3: the SPEED gauge — the needle angle, the point rotation
+// and the 200 x 200 gauge element the wide dock's SPEED cell draws.
+mod gauge;
 // Title status task (Juan 2026-12-23): the title-bar git and GPU reads.
 mod title_bar;
 mod title_status;
@@ -2738,14 +2741,25 @@ impl Render for ChatView {
                     }
                     body.into_any_element()
                 } else {
+                    // New dock step 2/3: the CONTEXT cell's background
+                    // reaches the dock's left edge and the separator again —
+                    // only the composer rows (the text row and the controls)
+                    // keep the dock's 18 px of side padding, in their own
+                    // wrapper, as the narrow dock does.
                     let mut column = div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .px(px(18.))
                         .pt(px(6.))
-                        .child(composer_rows_el);
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .px(px(18.))
+                                .child(composer_rows_el),
+                        );
                     match (line_el, context_el) {
                         (Some(line), _) => column = column.child(line),
                         (None, Some(context)) => column = column.child(context),
@@ -3000,6 +3014,20 @@ impl AssetSource for AppAssets {
         if path == "brand_sign.png" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
                 "../assets/brand_sign.png"
+            ))));
+        }
+        // New dock step 2/3: the SPEED gauge's dial face and hub, embedded
+        // like the brand sign. The face carries the ticks, the "tok/s" label
+        // and the six odometer boxes; the cap is the 28 px hub over the
+        // needle's pivot. Both have transparent corners.
+        if path == "gauge_face.png" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/gauge_face.png"
+            ))));
+        }
+        if path == "gauge_cap.png" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/gauge_cap.png"
             ))));
         }
         // The Rustia name (Juan 2026-12-24): the title bar's brand name

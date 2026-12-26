@@ -937,6 +937,24 @@ pub fn dock_speed_column() -> Hsla {
     Hsla::from(rgb(0x7D63E0))
 }
 
+/// New dock step 2/3: the SPEED gauge's colours. The needle is the one red
+/// on the dock (`#E0222A`); the average mark is amber (`#FFB347`, the same
+/// amber as [`nn_amber`]); the rate and the odometer digits are the dock's
+/// near-white ink (`#F2F6F7`).
+pub fn gauge_needle() -> Hsla {
+    Hsla::from(rgb(0xE0222A))
+}
+
+/// The gauge's average mark: `#FFB347`.
+pub fn gauge_avg_mark() -> Hsla {
+    Hsla::from(rgb(0xFFB347))
+}
+
+/// The gauge's rate and odometer text: `#F2F6F7`.
+pub fn gauge_text() -> Hsla {
+    Hsla::from(rgb(0xF2F6F7))
+}
+
 /// The dock's step segments at 22 x 6 px (window dock task STEP 3): the
 /// first `filled` blocks cyan, the `current`-th magenta, the rest the dark
 /// teal pending fill. `current` is `None` when the list is stale or done —
