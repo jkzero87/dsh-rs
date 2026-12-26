@@ -4655,6 +4655,12 @@ Phases, by the wall clock of the session: sleep 15:32:15-15:32:45 (30 s of nothi
 
 The verdict: the rule fires — the sleep phase averages 92.8% and the writing phase 56.4%, both over the 36% of one thread, so the needle loop goes from 16 ms to 33 ms. No code was changed in this task; the finding stands for the next one.
 
+### The needle during a tool call (2026-12-26, later)
+
+Fault: `StreamParser::merge_tool_call` reported the tool's name to the delta hook but never its arguments. The window counts the characters of the deltas it receives, while the step's output tokens include the arguments, so the tokens per character it learned were too high: 0.48 in a real session, against 0.26 to 0.32 for plain text. The needle read too high, and during a long edit no delta arrived and the needle fell to 0.
+
+Fix: the hook now reports every non-empty arguments piece as a `"tool-args"` kind, after the name; `DeltaSink` sends it out as a `session.delta` like the others, grouped every 30 ms. The pieces never join the accumulated text or reasoning and never reach the session log. The window counts their characters like any other kind — no row, no text change — and the `live_rate` formula stays. The ratio then stays at the plain-text figure and the needle keeps moving while the model writes a tool call.
+
 ## The cost of one frame (2026-12-26)
 
 One redraw of the window costs about 15 ms of CPU (see "The moving gauge"

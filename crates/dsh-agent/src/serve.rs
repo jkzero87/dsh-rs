@@ -42,8 +42,8 @@
 //!   (the full session-log event envelope), and — when `initialize` set
 //!   `deltas` — `session.delta` (piece 10 step 1: the live text of the turn
 //!   in flight, coalesced, stamped with the step and a kind of `reasoning`,
-//!   `text`, `tool`, or `reset`). Deltas are transient: they are never
-//!   written to the session log, and with `deltas` off the wire is
+//!   `text`, `tool`, `tool-args`, or `reset`). Deltas are transient: they are
+//!   never written to the session log, and with `deltas` off the wire is
 //!   byte-identical to before the piece. The event object is built once by
 //!   the session writer and goes to the log file and the client as the same
 //!   bytes.
@@ -3017,7 +3017,8 @@ impl DeltaChannel for DeltaSink {
         match kind {
             "reasoning" => self.acc_reasoning.push_str(text),
             "text" => self.acc_text.push_str(text),
-            // A tool name rides a delta but is not part of the accumulation.
+            // A tool name and the tool-args pieces ride deltas but are not
+            // part of the accumulation.
             _ => {}
         }
         if !self.enabled {

@@ -21,9 +21,11 @@ use std::collections::BTreeMap;
 use serde_json::{json, Map, Value};
 
 /// Piece 10 step 1: the live-text hook a streamed call feeds. It receives
-/// the piece kind (`"reasoning"`, `"text"` or `"tool"`) and the piece for
-/// text kinds, or the tool name once when a tool-call block opens. A type
-/// alias keeps the hook out of every signature's way.
+/// the piece kind (`"reasoning"`, `"text"`, `"tool"` or `"tool-args"`) and
+/// the piece: text for the text kinds, the tool name once when a
+/// tool-call block opens, or every non-empty arguments piece as it lands
+/// (`"tool-args"`, after the name). A type alias keeps the hook out of
+/// every signature's way.
 pub type DeltaHook = Box<dyn FnMut(&'static str, &str)>;
 
 /// A fully-parsed model turn, in dsh's shape.
@@ -128,8 +130,9 @@ pub struct StreamParser {
     usage: Option<(i64, i64, i64)>,
     /// Piece 10 step 1: the live-text hook. When set, every non-empty text
     /// piece is reported here as it is appended (`"reasoning"` / `"text"`),
-    /// and every tool call is reported once, when its block opens with a
-    /// non-empty name (`"tool"`). The hook never sees arguments. Default
+    /// every tool call is reported once, when its block opens with a
+    /// non-empty name (`"tool"`), and every non-empty arguments piece is
+    /// reported as it lands (`"tool-args"`, after the name). Default
     /// None: without a hook the parser behaves exactly as before.
     delta_hook: Option<DeltaHook>,
     /// A chunk that carried an "error" object: the message and code the
@@ -162,8 +165,9 @@ impl StreamParser {
     }
 
     /// Piece 10 step 1: install the live-text hook. The hook is called with
-    /// the kind (`"reasoning"`, `"text"` or `"tool"`) and the piece for text
-    /// kinds, or the tool name once when a tool-call block opens.
+    /// the kind (`"reasoning"`, `"text"`, `"tool"` or `"tool-args"`) and the
+    /// piece: text for the text kinds, the tool name once when a tool-call
+    /// block opens, or every non-empty arguments piece as it lands.
     pub fn set_delta_hook(&mut self, hook: DeltaHook) {
         self.delta_hook = Some(hook);
     }
@@ -392,7 +396,7 @@ impl StreamParser {
                 arguments: String::new(),
             });
             // Piece 10 step 1: report the tool name once, when the block
-            // opens with a name; arguments are never streamed out.
+            // opens with a name; the arguments pieces follow, as they land.
             if !name.is_empty() {
                 if let Some(hook) = self.delta_hook.as_mut() {
                     hook("tool", &name);
@@ -403,9 +407,17 @@ impl StreamParser {
             .pointer("/function/arguments")
             .and_then(Value::as_str)
         {
-            let position = self.tool_positions[&index];
-            if let Block::ToolCall { arguments, .. } = &mut self.blocks[position] {
-                arguments.push_str(argument);
+            if !argument.is_empty() {
+                let position = self.tool_positions[&index];
+                if let Block::ToolCall { arguments, .. } = &mut self.blocks[position] {
+                    arguments.push_str(argument);
+                }
+                // The 2026-12-26 task: the arguments stream out too, after
+                // the name — the window counts their characters for the
+                // live rate, and the step's output tokens include them.
+                if let Some(hook) = self.delta_hook.as_mut() {
+                    hook("tool-args", argument);
+                }
             }
         }
     }

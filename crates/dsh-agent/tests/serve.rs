@@ -2653,6 +2653,59 @@ fn final_chunk(finish_reason: &str) -> String {
     }))
 }
 
+/// The 2026-12-26 task: one tool-call delta piece. The first delta of an
+/// index carries the id and the name; later deltas carry only their piece of
+/// the arguments.
+fn tool_call_chunk(index: i64, id: Option<&str>, name: Option<&str>, arguments: &str) -> String {
+    let mut function = json!({});
+    if let Some(name) = name {
+        function["name"] = json!(name);
+    }
+    function["arguments"] = json!(arguments);
+    let mut call = json!({"index": index, "function": function});
+    if let Some(id) = id {
+        call["id"] = json!(id);
+    }
+    sse_line(&json!({"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": null}]}))
+}
+
+/// The 2026-12-26 task: the session log without the fields that vary run to
+/// run — the header (session id, created time, cwd), every event's `time`,
+/// the message ids, and the workspace path (the runtime-context message, the
+/// tool result's `<path>` and the context parts' labels all carry it). What
+/// remains must be identical between two runs of the same turn.
+fn normalize_log(path: &Path, cwd: &Path) -> Vec<Value> {
+    let text = fs::read_to_string(path).expect("the session log");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.replace(&cwd_str, "<cwd>");
+        let mut value: Value = serde_json::from_str(&line).expect("a log line parses");
+        if value.get("type").and_then(Value::as_str) == Some("session") {
+            continue;
+        }
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("time");
+        }
+        if let Some(data) = value.get_mut("data").and_then(Value::as_object_mut) {
+            data.remove("id");
+            if let Some(message) = data.get_mut("message").and_then(Value::as_object_mut) {
+                message.remove("id");
+            }
+            // The time-context message carries the sampling instant, which
+            // can cross a second between the two runs: it is environment,
+            // not session content.
+            if data.get("source").and_then(|s| s.get("kind")).and_then(Value::as_str)
+                == Some("time-context")
+            {
+                data.insert("content".into(), json!([]));
+            }
+        }
+        out.push(value);
+    }
+    out
+}
+
 /// The SSE terminator.
 const SSE_DONE: &str = "data: [DONE]\n\n";
 
@@ -2965,6 +3018,103 @@ fn deltas_off_sends_no_session_delta() {
 
     client.close_stdin();
     client.join();
+}
+
+/// The 2026-12-26 task: a tool call's arguments stream out as `"tool-args"`
+/// deltas like every other kind, and the session log is the same with and
+/// without them — the pieces are transient, the log carries the reassembled
+/// call. One turn over two servers: a `read` call whose arguments arrive in
+/// three pieces, then a text turn that closes it.
+#[test]
+fn tool_args_pieces_go_out_as_deltas_and_the_log_stays_the_same() {
+    let script = || {
+        vec![
+            SseScript {
+                chunks: vec![
+                    tool_call_chunk(0, Some("call_1"), Some("read"), ""),
+                    tool_call_chunk(0, None, None, "{\"file_"),
+                    tool_call_chunk(0, None, None, "path\":\"seed.txt"),
+                    tool_call_chunk(0, None, None, "\"}"),
+                    final_chunk("tool_calls"),
+                    SSE_DONE.to_string(),
+                ],
+                hold: false,
+            },
+            SseScript {
+                chunks: vec![text_chunk("done"), final_chunk("stop"), SSE_DONE.to_string()],
+                hold: false,
+            },
+        ]
+    };
+
+    // Run A: deltas on.
+    let dir_a = workspace("serve-gauge-args-deltas");
+    fs::write(dir_a.join("seed.txt"), "seed content\n").expect("seed.txt");
+    let server_a = ModelServer::spawn(script());
+    let mut client_a = spawn_server_live(server_a.base_url.clone(), dir_a.join("sessions"));
+    initialize_with_deltas(&mut client_a, &dir_a, false, true);
+    prompt(&client_a, 2, "s1", "read the seed");
+    let frames_a = collect_until_idle(&client_a, "s1");
+
+    // The name went out once, then every arguments piece as "tool-args";
+    // joined, they are the call's arguments.
+    let mut saw_tool = false;
+    let mut args = String::new();
+    for frame in &frames_a {
+        if frame["method"] == json!("session.delta") {
+            match frame["params"]["kind"].as_str().unwrap_or("") {
+                "tool" => saw_tool = true,
+                "tool-args" => args.push_str(frame["params"]["text"].as_str().unwrap_or("")),
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_tool, "the tool name went out as a delta: {frames_a:?}");
+    assert_eq!(args, "{\"file_path\":\"seed.txt\"}", "the joined tool-args deltas");
+
+    // The pieces are transient: the log carries the reassembled call, never
+    // a "tool-args" notification.
+    let contents_a = fs::read_to_string(find_session_log(&dir_a.join("sessions"))).expect("the log");
+    assert!(
+        !contents_a.contains("tool-args"),
+        "the log carries no tool-args notification"
+    );
+    let norm_a = normalize_log(&find_session_log(&dir_a.join("sessions")), &dir_a);
+    let reassembled = norm_a.iter().find_map(|event| {
+        let message = event.get("data")?.get("message")?;
+        let blocks = message.get("content")?.as_array()?;
+        blocks
+            .iter()
+            .find(|block| block["type"] == json!("tool-call"))
+            .cloned()
+    });
+    let reassembled = reassembled.expect("the log carries the tool call");
+    assert_eq!(
+        reassembled["arguments"],
+        json!("{\"file_path\":\"seed.txt\"}"),
+        "the log carries the reassembled arguments"
+    );
+
+    client_a.close_stdin();
+    client_a.join();
+
+    // Run B: deltas off — the same turn on a second server.
+    let dir_b = workspace("serve-gauge-args-off");
+    fs::write(dir_b.join("seed.txt"), "seed content\n").expect("seed.txt");
+    let server_b = ModelServer::spawn(script());
+    let mut client_b = spawn_server_live(server_b.base_url.clone(), dir_b.join("sessions"));
+    initialize(&mut client_b, &dir_b, false);
+    prompt(&client_b, 2, "s1", "read the seed");
+    collect_until_idle(&client_b, "s1");
+    client_b.close_stdin();
+    client_b.join();
+
+    // The two logs are the same, minus the fields that vary run to run.
+    let norm_b = normalize_log(&find_session_log(&dir_b.join("sessions")), &dir_b);
+    assert_eq!(
+        norm_a, norm_b,
+        "the session log is the same with and without the deltas"
+    );
 }
 
 #[test]

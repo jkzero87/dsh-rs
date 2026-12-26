@@ -563,8 +563,10 @@ pub enum DeltaEffect {
     Reasoning { index: usize },
     /// A `reset` delta cleared the partial text of this step's rows.
     Reset { indices: Vec<usize> },
-    /// Nothing renderable (`kind: "tool"` carries no text in this UI; tool
-    /// rows come from `tool/call` events), or a frame before anything exists.
+    /// Nothing renderable (`kind: "tool"` and `"tool-args"` carry no text in
+    /// this UI; tool rows come from `tool/call` events), or a frame before
+    /// anything exists. The characters of a `"tool-args"` delta still count
+    /// toward the live rate — they are output the step will bill tokens for.
     Ignored,
 }
 
@@ -1059,8 +1061,10 @@ impl ChatState {
                     DeltaEffect::Reasoning { index: idx },
                 )
             }
-            // `tool` deltas stream tool-call progress; this UI renders tool
-            // rows from `tool/call` events, so there is nothing to draw.
+            // `tool` and `tool-args` deltas stream tool-call progress; this
+            // UI renders tool rows from `tool/call` events, so there is
+            // nothing to draw — the characters counted above are all they
+            // are for (the live rate reads them).
             _ => (ch, DeltaEffect::Ignored),
         }
     }
@@ -4352,6 +4356,67 @@ mod tests {
         st.note_rate(1000, Duration::from_secs(2));
         assert_eq!(st.finished_chars, 500);
         assert!((st.tokens_per_char() - 2.0).abs() < 1e-6);
+    }
+
+    /// The 2026-12-26 task: the gauge across a tool call. A session at a
+    /// steady 200 tok/s and 0.28 tokens per character — 65 characters every
+    /// 100 ms is 715 characters a second, which at 0.28 is 200.2 — runs one
+    /// text step, one step of mostly arguments, then another text step. The
+    /// arguments count like any other kind: mid-stream the live rate stays
+    /// within 10% of 200 in all three steps, and never goes None while the
+    /// arguments stream. The tool rows come from `tool/call` events, so the
+    /// arguments deltas add no row either.
+    #[test]
+    fn live_rate_holds_across_a_tool_call() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut st = ChatState::new("");
+        // No step has finished with a rate yet: the rough figure, 0.28.
+        assert!((st.tokens_per_char() - 0.28).abs() < 1e-6);
+
+        let within_10_percent = |rate: f32| {
+            assert!(
+                (180.0..220.0).contains(&rate),
+                "the live rate {rate} strays from 200 by more than 10%"
+            );
+        };
+
+        // Step 1, text: 12 deltas of 65 characters, one every 100 ms. The
+        // read at the last delta's time sees the 11 entries of the last
+        // second — 715 characters over 1000 ms.
+        for i in 0..12u64 {
+            st.apply_delta(1, "text", &"a".repeat(65), at(i * 100));
+        }
+        within_10_percent(st.live_rate(at(1100)).expect("a rate mid-stream"));
+        // The step ends: the window clears; the event's own sample is under
+        // the floor, so the ratio stays the rough figure.
+        st.apply(assistant_message_with_usage(json!({ "outputTokens": 3 })));
+
+        // Step 2, mostly arguments: the tool name, then 13 pieces of 65
+        // characters. The reads land mid-arguments: once the stream has 200
+        // ms of history the rate holds and is never None.
+        st.apply_delta(2, "tool", "read", at(1200));
+        let rows_before = st.items.len();
+        for i in 0..13u64 {
+            st.apply_delta(2, "tool-args", &"j".repeat(65), at(1300 + i * 100));
+            if i >= 1 {
+                let rate = st
+                    .live_rate(at(1300 + i * 100))
+                    .expect("a rate while the arguments stream");
+                within_10_percent(rate);
+            }
+        }
+        // The arguments deltas changed no row and no text.
+        assert_eq!(st.items.len(), rows_before, "the arguments deltas add no row");
+        st.apply(assistant_message_with_usage(json!({ "outputTokens": 3 })));
+
+        // Step 3, text again: 11 deltas, the read at the last delta's time
+        // sees the same steady window as step 1's.
+        for i in 0..11u64 {
+            st.apply_delta(3, "text", &"a".repeat(65), at(2700 + i * 100));
+        }
+        within_10_percent(st.live_rate(at(3700)).expect("a rate mid-stream"));
+        assert!((st.tokens_per_char() - 0.28).abs() < 1e-6);
     }
 
     /// Status strip (STEP 3): the compact number format at every edge —

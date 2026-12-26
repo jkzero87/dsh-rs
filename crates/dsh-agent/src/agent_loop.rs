@@ -85,8 +85,9 @@ pub struct RetryRecord {
 /// implementation), stamps them with the current step, and keeps the
 /// accumulated text for the interrupt path.
 pub trait DeltaChannel {
-    /// One parsed piece: `"reasoning"`, `"text"`, or `"tool"` (a tool
-    /// name, once per call when its block opens).
+    /// One parsed piece: `"reasoning"`, `"text"`, `"tool"` (a tool
+    /// name, once per call when its block opens), or `"tool-args"`
+    /// (every non-empty arguments piece, after the name).
     fn piece(&mut self, kind: &'static str, text: &str);
     /// The step the notifications carry from now on. Also clears the
     /// accumulated text: the interrupt path reports the current step only.
