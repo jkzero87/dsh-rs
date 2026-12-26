@@ -1126,6 +1126,67 @@ async fn the_gauge_is_200_square_and_inside_the_speed_cell(cx: &mut TestAppConte
     );
 }
 
+/// The speed cell fix: at 1700x800 the SPEED column's chart is 56 px tall,
+/// ends inside the SPEED cell, and the dock is still 216 px — the column
+/// grew, it did not push the dock taller.
+#[gpui_kit::test]
+async fn the_speed_column_chart_is_56_and_the_dock_stays_216(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.;
+    // The chart: the `cell-speed-bar` wrapper inside the SPEED column.
+    let bar = get("cell-speed-bar");
+    assert!(
+        near(f32::from(bar.size.height), 56.),
+        "the column's chart is not 56 px tall: {bar:?}"
+    );
+    // It ends inside the SPEED cell.
+    let speed = get("cell-speed");
+    assert!(
+        f32::from(bar.origin.y) + f32::from(bar.size.height)
+            <= f32::from(speed.origin.y) + f32::from(speed.size.height) + 1.,
+        "the chart does not end inside the SPEED cell: {bar:?} vs {speed:?}"
+    );
+    // The dock is still 216 px: the taller column did not push it.
+    let dock = get("dock");
+    assert!(
+        near(f32::from(dock.size.height), 216.),
+        "the dock is not 216 px tall: {dock:?}"
+    );
+}
+
 /// Dock-polish task STEP 1, dock cells task STEP 2, 2026-12-24 task, new
 /// dock step 1/3: inside the dock at 1700 px, the SPEED cell reaches the
 /// dock's right edge and the bottom of the row, the CONTEXT part reaches

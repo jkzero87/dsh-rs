@@ -31,6 +31,15 @@ pub fn odometer_text(tokens_written: u64) -> String {
     format!("{:06}", tokens_written % 1_000_000)
 }
 
+/// The top of a text box whose baseline must land on a given y: gpui
+/// reports a negative descent for the dock's fonts, so `TextSystem::
+/// baseline_offset` (which subtracts the descent) reads too much and the
+/// text lands too high. This takes the descent's absolute value instead:
+/// half the slack above and below the glyphs, plus the ascent.
+pub fn text_baseline(ascent: f32, descent: f32, line_height: f32) -> f32 {
+    (line_height - ascent - descent.abs()) / 2.0 + ascent
+}
+
 /// The gauge's centre within its 200 x 200 box.
 const CENTRE: f32 = 100.0;
 
@@ -78,9 +87,9 @@ fn fill_polygon(
 /// 1. the dial face (`gauge_face.png`, 200 x 200);
 /// 2. the average mark, only when there is an average;
 /// 3. the needle;
-/// 4. the rate, bold 24 px, centred on x=100, baseline y=129;
+/// 4. the rate, bold 22 px, centred on x=100, baseline y=130;
 /// 5. the odometer, the last 6 digits of `tokens_written`;
-/// 6. the hub cap (`gauge_cap.png`, 28 x 28, at (86, 86)).
+/// 6. the hub cap (`gauge_cap.png`, 24 x 24, at (88, 88)).
 ///
 /// With no rate yet the rate reads "—" and the needle rests at 0.
 pub(crate) fn gauge(
@@ -103,9 +112,9 @@ pub(crate) fn gauge(
             needle_angle(a as f32),
         )
     });
-    // Layer 3: the needle's polygon.
+    // Layer 3: the needle's polygon — its tail stops under the hub cap.
     let needle_polygon = rotated_polygon(
-        &[(0.0, -76.0), (3.0, 0.0), (2.0, 15.0), (-2.0, 15.0), (-3.0, 0.0)],
+        &[(0.0, -76.0), (3.0, 0.0), (2.0, 9.0), (-2.0, 9.0), (-3.0, 0.0)],
         needle_ang,
     );
 
@@ -128,15 +137,20 @@ pub(crate) fn gauge(
     .w(px(200.))
     .h(px(200.));
 
-    // Layer 4: the rate, bold 24 px, centred on x=100, baseline y=129. The
+    // Layer 4: the rate, bold 22 px, centred on x=100, baseline y=130. The
     // line height only sets the box; the top is placed so the baseline lands
-    // on 129 whatever the line height.
+    // on 130 whatever the line height. The baseline comes from
+    // [`text_baseline`] — `baseline_offset` over-reads the negative descent.
     let mut rate_font = font(theme::DOSSIS_FAMILY);
     rate_font.weight = FontWeight::BOLD;
     let rate_lh = px(30.);
-    let rate_baseline =
-        f32::from(ts.baseline_offset(ts.resolve_font(&rate_font), px(24.), rate_lh));
-    let rate_top = px(129.0 - rate_baseline);
+    let rate_font_id = ts.resolve_font(&rate_font);
+    let rate_baseline = text_baseline(
+        f32::from(ts.ascent(rate_font_id, px(22.))),
+        f32::from(ts.descent(rate_font_id, px(22.))),
+        f32::from(rate_lh),
+    );
+    let rate_top = px(130.0 - rate_baseline);
     let rate_str = rate
         .map(|r| r.to_string())
         .unwrap_or_else(|| "\u{2014}".to_string());
@@ -150,19 +164,24 @@ pub(crate) fn gauge(
         .whitespace_nowrap()
         .font_family(theme::DOSSIS_FAMILY)
         .font_weight(FontWeight::BOLD)
-        .text_size(px(24.))
+        .text_size(px(22.))
         .line_height(rate_lh)
         .text_color(theme::gauge_text())
         .child(rate_str);
 
     // Layer 5: the odometer, the last 6 digits, monospace 12 px. Digit k
     // (0 to 5) is centred on x = 68 + 12.8*k, baseline y=168; the boxes are
-    // already in the face image.
+    // already in the face image. The baseline comes from [`text_baseline`],
+    // as for the rate.
     let mut odo_font = font(theme::MONO);
     odo_font.weight = FontWeight::NORMAL;
     let odo_lh = px(16.);
-    let odo_baseline =
-        f32::from(ts.baseline_offset(ts.resolve_font(&odo_font), px(12.), odo_lh));
+    let odo_font_id = ts.resolve_font(&odo_font);
+    let odo_baseline = text_baseline(
+        f32::from(ts.ascent(odo_font_id, px(12.))),
+        f32::from(ts.descent(odo_font_id, px(12.))),
+        f32::from(odo_lh),
+    );
     let odo_top = px(168.0 - odo_baseline);
     let odo_str = odometer_text(tokens_written);
     let odo_els: Vec<Div> = odo_str
@@ -188,7 +207,7 @@ pub(crate) fn gauge(
         .collect();
 
     // Layer 1: the dial face, 200 x 200 at (0, 0). Layer 6: the hub cap,
-    // 28 x 28 at (86, 86), over the needle's pivot.
+    // 24 x 24 at (88, 88), over the needle's pivot.
     let face_el = img("gauge_face.png")
         .absolute()
         .top(px(0.))
@@ -197,10 +216,10 @@ pub(crate) fn gauge(
         .h(px(200.));
     let cap_el = img("gauge_cap.png")
         .absolute()
-        .top(px(86.))
-        .left(px(86.))
-        .w(px(28.))
-        .h(px(28.));
+        .top(px(88.))
+        .left(px(88.))
+        .w(px(24.))
+        .h(px(24.));
 
     div()
         .on_prepaint({
@@ -224,7 +243,7 @@ mod tests {
     // Explicit imports, no glob: gauge.rs's `use super::*;` pulls gpui, whose
     // `test` macro would shadow the built-in `#[test]` (the note at the top
     // of layout_test.rs).
-    use super::{needle_angle, odometer_text};
+    use super::{needle_angle, odometer_text, text_baseline};
 
     /// New dock step 2/3: the needle's angle maps the rate onto the dial —
     /// rate 0 rests at -135 (the dial's 0, lower left), 200 points up (0),
@@ -249,5 +268,15 @@ mod tests {
     fn odometer_text_shows_the_last_six_digits() {
         assert_eq!(odometer_text(1024), "001024");
         assert_eq!(odometer_text(12_345_678), "345678");
+    }
+
+    /// The speed cell fix: gpui reports a negative descent for the dock's
+    /// fonts, so `text_baseline` takes the descent's absolute value — a
+    /// descent of 6 and of -6 give the same baseline.
+    #[test]
+    fn text_baseline_ignores_the_descent_sign() {
+        let up = text_baseline(18.0, 6.0, 30.0);
+        let down = text_baseline(18.0, -6.0, 30.0);
+        assert_eq!(up, down, "descent 6: {up}, descent -6: {down}");
     }
 }
