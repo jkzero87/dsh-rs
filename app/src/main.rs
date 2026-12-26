@@ -687,9 +687,11 @@ struct ChatView {
     /// (0 -> 400 -> 0 in [`SWEEP_DURATION`]); a live rate that arrives
     /// during it ends it.
     needle_sweep: Option<Instant>,
-    /// The 2026-12-26 task: the number under the needle — the TARGET,
-    /// not `x`, throttled to [`NEEDLE_NUMBER_INTERVAL`]. `None` reads
-    /// "—" with no rate yet.
+    /// The 2026-12-26 task: the number under the needle — with a live
+    /// rate the real rate (the target); without one, and during the
+    /// sweep, the needle's own `x` rounded, so it goes down with the
+    /// needle to 0. Throttled to [`NEEDLE_NUMBER_INTERVAL`]. `None`
+    /// reads "—" with no rate yet.
     needle_number: Option<u32>,
     /// The 2026-12-26 task: when the number last changed.
     needle_number_at: Instant,
@@ -1126,12 +1128,14 @@ impl ChatView {
     }
 
     /// One wake of the needle loop: advance the needle toward its target
-    /// over the real elapsed time, refresh the number, and tell whether
-    /// the loop must keep running. `false` — the loop exits — when its
-    /// generation went stale, or when there is no live rate, no sweep and
-    /// the needle is still: `abs(target - x) < 0.3` and `abs(v) < 0.5` —
-    /// also while a turn runs; the next delta starts it again. Then
-    /// `x = target, v = 0` and no loop is left alive.
+    /// over the real elapsed time with the mode's spring — Sweep while
+    /// the ignition sweep runs, else Writing with a live rate, else Rest
+    /// — refresh the number, and tell whether the loop must keep running.
+    /// `false` — the loop exits — when its generation went stale, or when
+    /// there is no live rate, no sweep and the needle is still:
+    /// `abs(target - x) < 0.3` and `abs(v) < 0.5` — also while a turn
+    /// runs; the next delta starts it again. Then `x = target, v = 0` and
+    /// no loop is left alive.
     fn needle_tick(&mut self, generation: u64, cx: &mut Context<Self>) -> bool {
         if generation != self.needle_generation {
             // Stopped, or superseded by a newer loop.
@@ -1139,6 +1143,16 @@ impl ChatView {
         }
         let now = Instant::now();
         let target = self.needle_target(now);
+        // The 2026-12-26 task: the mode picks the spring — Sweep while
+        // the ignition sweep runs, else Writing with a live rate, else
+        // Rest.
+        let mode = if self.needle_sweep.is_some() {
+            gauge::NeedleMode::Sweep
+        } else if self.active_live_rate(now).is_some() {
+            gauge::NeedleMode::Writing
+        } else {
+            gauge::NeedleMode::Rest
+        };
         // `App::reduce_motion()` or the narrow dock: no motion — `x =
         // target`, no spring.
         if cx.reduce_motion() || self.dock_narrow {
@@ -1148,7 +1162,7 @@ impl ChatView {
             let elapsed = now
                 .checked_duration_since(self.needle_last)
                 .unwrap_or_default();
-            self.needle.advance(target, elapsed);
+            self.needle.advance(target, elapsed, mode);
         }
         self.needle_last = now;
         self.needle_last_target = target;
@@ -1241,11 +1255,13 @@ impl ChatView {
         }
     }
 
-    /// The 2026-12-26 task: the number under the needle — the TARGET,
-    /// not `x`: it does not tremble or overshoot. It changes at most
-    /// [`NEEDLE_NUMBER_INTERVAL`] (5 times a second); with no rate yet
-    /// it reads "—" (`None`). `force` writes it now whatever the
-    /// throttle — the loop's exit and a session's opening do.
+    /// The 2026-12-26 task: the number under the needle — with a live
+    /// rate, the real rate (the target), as today; without one, and
+    /// during the sweep, the needle's own `x`, rounded and without the
+    /// tremble, so the number goes down with the needle to 0. It changes
+    /// at most [`NEEDLE_NUMBER_INTERVAL`] (5 times a second); with no
+    /// rate yet it reads "—" (`None`). `force` writes it now whatever
+    /// the throttle — the loop's exit and a session's opening do.
     fn refresh_needle_number(&mut self, now: Instant, force: bool) {
         if !force && now.duration_since(self.needle_number_at) < NEEDLE_NUMBER_INTERVAL {
             return;
@@ -1258,10 +1274,15 @@ impl ChatView {
             .is_some_and(|chat| {
                 chat.state.live_rate(now).is_some() || chat.state.tok_per_s.is_some()
             });
-        self.needle_number = if has_rate {
-            Some(self.needle_last_target.round().max(0.0) as u32)
-        } else {
+        self.needle_number = if !has_rate {
             None
+        } else if let Some(live) = self.active_live_rate(now) {
+            // Writing: the real rate — the target — as today.
+            Some(live.round().max(0.0) as u32)
+        } else {
+            // No live rate — the needle falls (or the sweep runs): the
+            // number follows its own `x`, rounded, down to 0.
+            Some(self.needle.x.round().max(0.0) as u32)
         };
     }
 

@@ -4951,6 +4951,73 @@ async fn the_needle_rests_at_zero_while_a_turn_runs_without_deltas(
     });
 }
 
+/// The 2026-12-26 task: the number under the needle — the real rate
+/// while writing, the needle's own `x` while falling. The live rate takes
+/// `now` as an argument, so the test moves the clock instead of sleeping:
+/// 700 ms after the last delta the stream has paused and the live rate is
+/// gone — but the session has a finished step's rate, so the number is
+/// not "—": it follows the needle down.
+#[gpui_kit::test]
+async fn the_number_is_the_real_rate_while_writing_and_x_while_falling(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let t0 = Instant::now();
+            {
+                let chat = v.active_chat_mut().expect("the chat");
+                // A finished step's rate: the number never reads "—" once
+                // a step has finished.
+                chat.state.tok_per_s = Some(200);
+                chat.state.apply_delta(
+                    1,
+                    "text",
+                    &"a".repeat(120),
+                    t0 - Duration::from_millis(300),
+                );
+                chat.state.apply_delta(1, "text", &"a".repeat(120), t0);
+            }
+            // While writing: the number is the real rate — the target.
+            let live = v
+                .active_live_rate(t0)
+                .expect("a live rate with fresh deltas");
+            v.refresh_needle_number(t0, true);
+            assert_eq!(
+                v.needle_number,
+                Some(live.round().max(0.0) as u32),
+                "while writing the number is the real rate: {:?}",
+                v.needle_number
+            );
+            // The stream pauses: 700 ms after the last delta the live
+            // rate is gone.
+            let paused = t0
+                .checked_add(Duration::from_millis(700))
+                .expect("the clock still moves");
+            assert!(
+                v.active_live_rate(paused).is_none(),
+                "the live rate survived a 700 ms pause"
+            );
+            // While falling: the number is the needle's own `x`, rounded.
+            v.needle.x = 150.0;
+            v.needle.v = 0.0;
+            v.refresh_needle_number(paused, true);
+            assert_eq!(
+                v.needle_number,
+                Some(150),
+                "while falling the number is the needle's x: {:?}",
+                v.needle_number
+            );
+        })
+    });
+}
+
 /// The 2026-12-26 task: a needle tick does not render the chat — the tick
 /// updates the needle's view and notifies it, and the chat, cached behind,
 /// is reused. A text delta still renders the chat: the delta path notifies

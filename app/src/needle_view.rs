@@ -65,7 +65,8 @@ pub struct NeedleView {
     /// The needle's `x` in tok/s — the spring's value, never the drawn
     /// one: the tremble is added here when drawing, as gauge.rs does.
     pub(crate) x: f32,
-    /// The rate number under the needle — the target, throttled by
+    /// The rate number under the needle — with a live rate the real
+    /// rate, without one the needle's `x` rounded; throttled by
     /// ChatView; `None` reads "—" with no rate yet.
     pub(crate) number: Option<u32>,
     /// The tremble's amplitude, from the live rate; 0 without one or
@@ -186,8 +187,9 @@ fn needle_layers(drawn: f32, number: Option<u32>, window: &Window) -> AnyElement
     .h(px(200.));
 
     // Layer 4: the rate, bold 22 px, centred on x=100, baseline y=130 —
-    // gauge.rs places it with [`gauge::text_baseline`]; the number shows
-    // the target, "—" with no rate yet.
+    // gauge.rs places it with [`gauge::text_baseline`]; the number is the
+    // real rate with a live rate, the needle's `x` rounded without one,
+    // "—" with no rate yet.
     let ts = window.text_system();
     let mut rate_font = font(theme::DOSSIS_FAMILY);
     rate_font.weight = FontWeight::BOLD;

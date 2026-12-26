@@ -19,15 +19,32 @@ pub fn needle_angle(rate: f32) -> f32 {
 }
 
 /// The 2026-12-26 task: the SPEED needle's spring — the analog needle.
-/// `x` is the needle's position in tok/s, `v` its speed. The spring's
-/// figures: W = 12.0, Z = 0.55. [`Needle::advance`] integrates the real
-/// elapsed time in sub-steps, so the motion looks the same at 60, 145
-/// and 165 Hz. The needle overshoots a little, settles, and trembles
+/// `x` is the needle's position in tok/s, `v` its speed. The mode picks
+/// the spring's figures: Writing (a live rate) W = 5.0, Z = 0.95, the
+/// same going up and going down; Rest (no live rate) W = 1.9, Z = 0.95;
+/// Sweep (the ignition sweep) W = 12.0, Z = 0.55, as today.
+/// [`Needle::advance`] integrates the real elapsed time in sub-steps, so
+/// the motion looks the same at 60, 145 and 165 Hz. The needle trembles
 /// while the model writes — the tremble lives in [`tremble`], added only
 /// when drawing, never to `x`.
 pub struct Needle {
     pub x: f32,
     pub v: f32,
+}
+
+/// The 2026-12-26 task: the needle's spring mode — what the needle does
+/// picks the spring's figures, which [`Needle::advance`] takes besides
+/// the target and the elapsed time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeedleMode {
+    /// Writing — there is a live rate: W = 5.0, Z = 0.95, the same going
+    /// up and going down.
+    Writing,
+    /// Rest — no live rate: the needle falls to its target. W = 1.9,
+    /// Z = 0.95.
+    Rest,
+    /// Sweep — the ignition sweep: W = 12.0, Z = 0.55, as today.
+    Sweep,
 }
 
 impl Needle {
@@ -38,17 +55,21 @@ impl Needle {
     /// Advances the needle toward `target` by `elapsed` — at most 50 ms
     /// per call — in sub-steps of at most 1/240 s, so the motion is the
     /// same whatever the frame rate:
-    /// `v += (W*W*(target - x) - 2*Z*W*v) * h; x += v * h`, with
-    /// W = 12.0 and Z = 0.55. Under 0: `x = 0, v = -0.25*v`; over 412:
-    /// `x = 412, v = -0.25*v`.
-    pub fn advance(&mut self, target: f32, elapsed: Duration) {
-        const W: f32 = 12.0;
-        const Z: f32 = 0.55;
+    /// `v += (W*W*(target - x) - 2*Z*W*v) * h; x += v * h`, with the
+    /// mode's figures — Writing: W = 5.0, Z = 0.95; Rest: W = 1.9,
+    /// Z = 0.95; Sweep: W = 12.0, Z = 0.55. Under 0: `x = 0, v =
+    /// -0.25*v`; over 412: `x = 412, v = -0.25*v`.
+    pub fn advance(&mut self, target: f32, elapsed: Duration, mode: NeedleMode) {
+        let (w, z) = match mode {
+            NeedleMode::Writing => (5.0, 0.95),
+            NeedleMode::Rest => (1.9, 0.95),
+            NeedleMode::Sweep => (12.0, 0.55),
+        };
         const SUB_STEP: f32 = 1.0 / 240.0;
         let mut rest = elapsed.min(Duration::from_millis(50)).as_secs_f32();
         while rest > 0.0 {
             let h = rest.min(SUB_STEP);
-            self.v += (W * W * (target - self.x) - 2.0 * Z * W * self.v) * h;
+            self.v += (w * w * (target - self.x) - 2.0 * z * w * self.v) * h;
             self.x += self.v * h;
             if self.x < 0.0 {
                 self.x = 0.0;
@@ -65,19 +86,19 @@ impl Needle {
 /// The 2026-12-26 task: the tremble — added only when drawing, never to
 /// the needle's `x`: `A * (0.6*sin(2*PI*3.1*t) + 0.4*sin(2*PI*7.3*t +
 /// 1.0))`, `t` in seconds. The amplitude `A` comes from
-/// [`tremble_amplitude`]; at its most (2.5) the tremble never moves the
-/// drawn value more than 2.5.
+/// [`tremble_amplitude`]; at its most (1.6) the tremble never moves the
+/// drawn value more than 1.6.
 pub fn tremble(t: f32, amplitude: f32) -> f32 {
     let two_pi = 2.0 * std::f32::consts::PI;
     amplitude * (0.6 * (two_pi * 3.1 * t).sin() + 0.4 * (two_pi * 7.3 * t + 1.0).sin())
 }
 
-/// The tremble's amplitude in tok/s: 2.5 while there is a live rate, 0
+/// The tremble's amplitude in tok/s: 1.6 while there is a live rate, 0
 /// without one — also while a turn runs (the 2026-12-26 task: the tremble
 /// only while the model is writing).
 pub fn tremble_amplitude(live: Option<f32>) -> f32 {
     if live.is_some() {
-        2.5
+        1.6
     } else {
         0.0
     }
@@ -154,10 +175,12 @@ pub(crate) fn fill_polygon(
 /// 3. the needle — at `needle_rate`, the drawn value: the spring's `x`
 ///    plus the tremble (the 2026-12-26 task), which the caller adds
 ///    here only, never to `x`. [`needle_angle`] clamps to 0..400;
-/// 4. the number, bold 22 px, centred on x=100, baseline y=130 — the
-///    needle's TARGET, not `x` (the 2026-12-26 task): it does not
-///    tremble or overshoot, and it changes at most 5 times a second.
-///    With no rate yet it reads "—" (`number` is `None`);
+/// 4. the number, bold 22 px, centred on x=100, baseline y=130 — with a
+///    live rate the real rate (the target); without one, and during the
+///    sweep, the needle's own `x` rounded, without the tremble, so it
+///    goes down with the needle to 0 (the 2026-12-26 task): it changes
+///    at most 5 times a second. With no rate yet it reads "—"
+///    (`number` is `None`);
 /// 5. the odometer, the last 6 digits of `tokens_written`;
 /// 6. the hub cap (`gauge_cap.png`, 24 x 24, at (88, 88)).
 pub(crate) fn gauge(
@@ -235,8 +258,9 @@ pub(crate) fn gauge(
             f32::from(rate_lh),
         );
         let rate_top = px(130.0 - rate_baseline);
-        // The number shows the TARGET (throttled by the caller), never `x`:
-        // "—" with no rate yet.
+        // The number (throttled by the caller): the real rate with a live
+        // rate, the needle's `x` rounded without one; "—" with no rate
+        // yet.
         let rate_str = number
             .map(|n| n.to_string())
             .unwrap_or_else(|| "\u{2014}".to_string());
@@ -351,7 +375,9 @@ mod tests {
     // Explicit imports, no glob: gauge.rs's `use super::*;` pulls gpui, whose
     // `test` macro would shadow the built-in `#[test]` (the note at the top
     // of layout_test.rs).
-    use super::{needle_angle, odometer_text, text_baseline, tremble, tremble_amplitude, Needle};
+    use super::{
+        needle_angle, odometer_text, text_baseline, tremble, tremble_amplitude, Needle, NeedleMode,
+    };
     use std::time::Duration;
 
     /// New dock step 2/3: the needle's angle maps the rate onto the dial —
@@ -389,20 +415,79 @@ mod tests {
         assert_eq!(up, down, "descent 6: {up}, descent -6: {down}");
     }
 
-    /// The 2026-12-26 task: the needle's spring — from 0 to 216 it peaks
-    /// between 230 and 255 (it overshoots a little) and settles on 216.
+    /// The 2026-12-26 task: the needle's spring — the Sweep mode keeps
+    /// today's figures: from 0 to 216 it peaks between 230 and 255 (it
+    /// overshoots a little) and settles on 216.
     #[test]
-    fn needle_peaks_once_and_settles_on_its_target() {
+    fn needle_sweep_peaks_once_and_settles_on_its_target() {
         let mut n = Needle::new();
         let mut peak = 0.0f32;
         // 1000 frames of 16 ms: 16 s, far past the ~1.2 s settle.
         for _ in 0..1000 {
-            n.advance(216.0, Duration::from_millis(16));
+            n.advance(216.0, Duration::from_millis(16), NeedleMode::Sweep);
             peak = peak.max(n.x);
         }
         assert!(peak > 230.0 && peak < 255.0, "peak {peak}");
         assert!((n.x - 216.0).abs() < 1e-3, "settles on 216, got {}", n.x);
         assert!(n.v.abs() < 1e-3, "and rests, v = {}", n.v);
+    }
+
+    /// The 2026-12-26 task: the Writing spring, with 16 ms frames — from
+    /// 0 to 220 it reaches 198 in 0.73 s (within 0.06) and never passes
+    /// 222.
+    #[test]
+    fn needle_writing_rises_to_its_target() {
+        let mut n = Needle::new();
+        let mut reached: Option<f32> = None;
+        let mut peak = 0.0f32;
+        let mut t = 0.0f32;
+        // 200 frames of 16 ms: 3.2 s, far past the settle.
+        for _ in 0..200 {
+            n.advance(220.0, Duration::from_millis(16), NeedleMode::Writing);
+            t += 0.016;
+            peak = peak.max(n.x);
+            if reached.is_none() && n.x >= 198.0 {
+                reached = Some(t);
+            }
+        }
+        let reached = reached.expect("the needle reaches 198");
+        assert!(
+            (reached - 0.73).abs() <= 0.06,
+            "reaches 198 at {reached} s, want 0.73 +- 0.06"
+        );
+        assert!(peak <= 222.0, "the needle passed 222: peak {peak}");
+        assert!(
+            (n.x - 220.0).abs() < 1e-3,
+            "settles on 220, got {}",
+            n.x
+        );
+    }
+
+    /// The 2026-12-26 task: the Rest spring, with 16 ms frames — from 220
+    /// to 0 it is at 172 after 0.45 s (within 4) and under 22 after
+    /// 1.92 s.
+    #[test]
+    fn needle_rest_falls_to_zero() {
+        let mut n = Needle::new();
+        n.x = 220.0;
+        // 28 frames of 16 ms: 0.448 s, the 0.45 s mark within a frame.
+        for _ in 0..28 {
+            n.advance(0.0, Duration::from_millis(16), NeedleMode::Rest);
+        }
+        assert!(
+            (n.x - 172.0).abs() <= 4.0,
+            "after 0.45 s the needle is at {}, want 172 +- 4",
+            n.x
+        );
+        // 92 more frames: 120 frames, 1.92 s.
+        for _ in 0..92 {
+            n.advance(0.0, Duration::from_millis(16), NeedleMode::Rest);
+        }
+        assert!(
+            n.x < 22.0,
+            "after 1.92 s the needle is at {}, want under 22",
+            n.x
+        );
     }
 
     /// The 2026-12-26 task: the sub-stepping — 16 ms and 6 ms frames end
@@ -414,7 +499,7 @@ mod tests {
             let mut n = Needle::new();
             let mut peak = 0.0f32;
             for _ in 0..4000 {
-                n.advance(216.0, Duration::from_millis(frame_ms));
+                n.advance(216.0, Duration::from_millis(frame_ms), NeedleMode::Writing);
                 peak = peak.max(n.x);
             }
             (n.x, peak)
@@ -437,16 +522,16 @@ mod tests {
     fn tremble_stays_within_its_amplitude() {
         for i in 0..2000 {
             let t = i as f32 * 0.005;
-            let v = tremble(t, 2.5);
-            assert!(v.abs() <= 2.5, "tremble({t}) = {v}");
+            let v = tremble(t, 1.6);
+            assert!(v.abs() <= 1.6, "tremble({t}) = {v}");
         }
     }
 
-    /// The 2026-12-26 task: the tremble's amplitude — 2.5 while there is
+    /// The 2026-12-26 task: the tremble's amplitude — 1.6 while there is
     /// a live rate, 0 without one, also while a turn runs.
     #[test]
     fn tremble_amplitude_follows_the_live_rate() {
-        assert!((tremble_amplitude(Some(100.0)) - 2.5).abs() < 1e-6);
+        assert!((tremble_amplitude(Some(100.0)) - 1.6).abs() < 1e-6);
         assert_eq!(tremble_amplitude(None), 0.0);
     }
 }

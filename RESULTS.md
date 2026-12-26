@@ -4661,6 +4661,12 @@ Fault: `StreamParser::merge_tool_call` reported the tool's name to the delta hoo
 
 Fix: the hook now reports every non-empty arguments piece as a `"tool-args"` kind, after the name; `DeltaSink` sends it out as a `session.delta` like the others, grouped every 30 ms. The pieces never join the accumulated text or reasoning and never reach the session log. The window counts their characters like any other kind — no row, no text change — and the `live_rate` formula stays. The ratio then stays at the plain-text figure and the needle keeps moving while the model writes a tool call.
 
+### The needle's three springs (2026-12-26, later)
+
+The needle's spring is no longer one figure set: `Needle::advance` takes a mode besides the target and the elapsed time, and the mode picks the figures — Writing (a live rate) W = 5.0, Z = 0.95, the same going up and going down; Rest (no live rate) W = 1.9, Z = 0.95; Sweep (the ignition sweep) W = 12.0, Z = 0.55, as before. The sub-steps, the limits at 0 and 412 and the 50 ms cap stay. `needle_tick` picks the mode — Sweep while the ignition sweep runs, else Writing with a live rate, else Rest — and the loop stays alive until the needle is still, as today. The number under the needle is the real rate (the target) with a live rate; without one, and during the sweep, the needle's own `x`, rounded and without the tremble, so it goes down with the needle to 0; the "—" rule and the 5 changes per second stay. The tremble's amplitude is 1.6 with a live rate, 0 without.
+
+Measured by the tests, with 16 ms frames: Writing, from 0 to 220, reaches 198 at 0.736 s (the task's 0.73 ± 0.06) and peaks at 220.01, never passing 222; Rest, from 220 to 0, is at 172.38 after 0.448 s (the task's 172 ± 4) and at 21.87 after 1.92 s, under 22.
+
 ## The cost of one frame (2026-12-26)
 
 One redraw of the window costs about 15 ms of CPU (see "The moving gauge"
