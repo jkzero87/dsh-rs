@@ -51,6 +51,9 @@ mod commands;
 mod mentions;
 mod popup;
 mod widths;
+// The 2026-12-26 task: the window opens where Juan left it — the bounds
+// and the state saved 300 ms after the last change.
+mod window_state;
 mod sending;
 mod server_events;
 mod transcript;
@@ -3591,8 +3594,29 @@ fn main() {
             // decorations are what make those controls appear on Linux
             // (Juan 2026-12-18). The window title is the folder name.
             let mut options = TitleBar::window_options();
-            options.window_bounds =
-                Some(WindowBounds::centered(None, size(px(960.), px(700.)), cx));
+            // The 2026-12-26 task: the window opens where Juan left it —
+            // the saved bounds and state. A missing, broken or unusable
+            // file opens with today's default: the size under 600 x 400,
+            // or less than 100 x 100 px of the window on one of the
+            // monitors connected now.
+            let monitors: Vec<(f32, f32, f32, f32)> = cx
+                .displays()
+                .iter()
+                .map(|display| {
+                    let bounds = display.bounds();
+                    (
+                        f32::from(bounds.origin.x),
+                        f32::from(bounds.origin.y),
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                    )
+                })
+                .collect();
+            options.window_bounds = Some(window_state::startup_bounds(
+                window_state::load(),
+                &monitors,
+                WindowBounds::centered(None, size(px(960.), px(700.)), cx),
+            ));
             options.window_decorations = Some(WindowDecorations::Client);
             // The window's app id matches the desktop file the installer
             // writes (~/.local/share/applications/dsh-rs.desktop), so the
@@ -3654,7 +3678,71 @@ fn main() {
                     // behind it, cached; the needle over it, painted
                     // after. A tick notifies the needle; the window
                     // behind it is reused.
-                    cx.new(|_| needle_view::WindowShell { chat, needle })
+                    let shell = cx.new(|_| needle_view::WindowShell { chat, needle });
+                    // The 2026-12-26 task: the window is remembered where
+                    // it was left — every bounds change arms a save 300 ms
+                    // out; a newer change supersedes the pending one, so
+                    // one save follows the last change. The saved bounds
+                    // are the window's INNER bounds: the window draws its
+                    // own shadow, and saving the outer size would make it
+                    // grow at every start. While maximized or fullscreen,
+                    // the restore size is the last windowed bounds seen.
+                    let save_generation = Rc::new(RefCell::new(0u64));
+                    let last_windowed = Rc::new(RefCell::new(None::<Bounds<Pixels>>));
+                    let observer = shell.update(cx, |_, cx| {
+                        cx.observe_window_bounds(window, {
+                            let save_generation = save_generation.clone();
+                            let last_windowed = last_windowed.clone();
+                            move |_, window, cx| {
+                                let bounds = window.inner_window_bounds();
+                                if let WindowBounds::Windowed(b) = bounds {
+                                    *last_windowed.borrow_mut() = Some(b);
+                                }
+                                let restore = match bounds {
+                                    WindowBounds::Windowed(b) => b,
+                                    WindowBounds::Maximized(_) | WindowBounds::Fullscreen(_) => {
+                                        last_windowed.borrow().unwrap_or_else(|| bounds.get_bounds())
+                                    }
+                                };
+                                let state = match bounds {
+                                    WindowBounds::Windowed(_) => window_state::WindowState::Windowed,
+                                    WindowBounds::Maximized(_) => window_state::WindowState::Maximized,
+                                    WindowBounds::Fullscreen(_) => window_state::WindowState::Fullscreen,
+                                };
+                                let record = window_state::WindowRecord {
+                                    x: f32::from(restore.origin.x),
+                                    y: f32::from(restore.origin.y),
+                                    width: f32::from(restore.size.width),
+                                    height: f32::from(restore.size.height),
+                                    state,
+                                };
+                                let generation = {
+                                    let mut generation = save_generation.borrow_mut();
+                                    *generation += 1;
+                                    *generation
+                                };
+                                // The async task borrows its own clone of
+                                // the counter: the observer closure is
+                                // `FnMut`, so it cannot move the capture.
+                                let save_generation = save_generation.clone();
+                                cx.spawn(async move |_, cx: &mut AsyncApp| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(300))
+                                        .await;
+                                    // A newer change supersedes this save:
+                                    // only the newest generation writes.
+                                    if *save_generation.borrow() == generation {
+                                        window_state::save(&record);
+                                    }
+                                })
+                                .detach();
+                            }
+                        })
+                    });
+                    // The observer lives with the window: dropping the
+                    // subscription would unregister it at once.
+                    observer.detach();
+                    shell
                 },
             )
             .detach_and_log_err(cx);
