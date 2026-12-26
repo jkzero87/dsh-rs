@@ -937,7 +937,7 @@ impl Lines {
 
 /// The tokenizer folder the repo uses for the tokenizer tests.
 fn tokenizer_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/e2/tok")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/qwen4-tokenizer")
 }
 
 /// Encodes `body` the way serve encodes a prompt without plain spans or cuts: one special segment.

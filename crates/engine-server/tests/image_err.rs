@@ -25,15 +25,15 @@ fn workspace(rel: &str) -> PathBuf {
 }
 
 fn key_file() -> PathBuf {
-    workspace("scratch/e5/test-key-image-err")
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-key-image-err")
 }
 
 fn tokenizer_dir() -> PathBuf {
-    workspace("scratch/e2/tok")
+    workspace("assets/qwen4-tokenizer")
 }
 
 fn stdin_log() -> PathBuf {
-    workspace("scratch/e5/image-err-http-stdin.log")
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("image-err-http-stdin.log")
 }
 
 /// Base64 of a tiny PNG (copied from tests/images.rs).

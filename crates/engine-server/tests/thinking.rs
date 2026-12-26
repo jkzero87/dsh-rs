@@ -47,7 +47,7 @@ fn workspace(rel: &str) -> PathBuf {
 fn set_tokenizer_env() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        std::env::set_var("DSH_TOKENIZER_DIR", workspace("scratch/e2/tok"));
+        std::env::set_var("DSH_TOKENIZER_DIR", workspace("assets/qwen4-tokenizer"));
     });
 }
 
@@ -67,7 +67,7 @@ fn spawn_engine_with(scenario: &str, stdin_log: &Path, extra: &[&str]) -> Driver
         "--stdin-log".to_string(),
         stdin_log.display().to_string(),
         "--vocab".to_string(),
-        workspace("scratch/e2/tok").display().to_string(),
+        workspace("assets/qwen4-tokenizer").display().to_string(),
     ];
     cmd.extend(extra.iter().map(|word| word.to_string()));
     Driver::spawn(&cmd).unwrap_or_else(|e| panic!("cannot spawn the thinking engine: {e}"))
@@ -200,7 +200,7 @@ fn request(extra: serde_json::Value) -> serde_json::Value {
 /// tool call, and the stream ends with tool_calls. One MORE, two passes.
 #[test]
 fn a_reply_that_ends_in_the_thinking_then_answers_with_a_tool_call() {
-    let stdin_log = workspace("scratch/e5/thinking-stdin-tool-call.log");
+    let stdin_log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("thinking-stdin-tool-call.log");
     let mut driver = spawn_engine("tool_call", &stdin_log);
     let req = request(json!({
         "tools": [{
@@ -244,7 +244,7 @@ fn a_reply_that_ends_in_the_thinking_then_answers_with_a_tool_call() {
 /// case does, not what is left of the thinking budget.
 #[test]
 fn ending_inside_the_thinking_keeps_the_requests_room() {
-    let stdin_log = workspace("scratch/e5/thinking-stdin-room.log");
+    let stdin_log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("thinking-stdin-room.log");
     let mut driver = spawn_engine("tool_call", &stdin_log);
     let req = request(json!({
         "max_completion_tokens": 100,
@@ -293,7 +293,7 @@ fn ending_inside_the_thinking_keeps_the_requests_room() {
 /// second pass's BDONE with stop.
 #[test]
 fn a_second_ending_in_the_thinking_runs_no_third_pass() {
-    let stdin_log = workspace("scratch/e5/thinking-stdin-twice.log");
+    let stdin_log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("thinking-stdin-twice.log");
     let mut driver = spawn_engine("thinking_twice", &stdin_log);
     let req = request(json!({}));
     let token = Arc::new(CancelToken::new());
@@ -322,7 +322,7 @@ fn a_second_ending_in_the_thinking_runs_no_third_pass() {
 /// A normal reply sends no MORE: the reply ends with stop on its only pass.
 #[test]
 fn a_normal_reply_sends_no_more() {
-    let stdin_log = workspace("scratch/e5/thinking-stdin-normal.log");
+    let stdin_log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("thinking-stdin-normal.log");
     let mut driver = spawn_engine("normal", &stdin_log);
     // Thinking off: the parser never opens a reasoning block, so a stop
     // token ends the reply inside the content — the check is false.
@@ -356,7 +356,7 @@ fn a_normal_reply_sends_no_more() {
 /// pass's BDONE, PFREE) and no reply completes.
 #[test]
 fn a_client_that_leaves_between_the_passes() {
-    let stdin_log = workspace("scratch/e5/thinking-stdin-leaves.log");
+    let stdin_log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("thinking-stdin-leaves.log");
     let mut driver = spawn_engine("leaves", &stdin_log);
     let req = request(json!({}));
     let token = Arc::new(CancelToken::new());
@@ -400,7 +400,8 @@ fn a_client_that_leaves_between_the_passes() {
 /// passes.
 #[test]
 fn a_budget_reached_inside_the_thinking_wraps_up_then_tool_calls() {
-    let stdin_log = workspace("scratch/e5/thinking-stdin-budget-tool-call.log");
+    let stdin_log =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("thinking-stdin-budget-tool-call.log");
     let mut driver = spawn_engine("budget_tool_call", &stdin_log);
     let req = request(json!({
         "reasoning_budget": 10,
@@ -451,7 +452,8 @@ fn a_budget_reached_inside_the_thinking_wraps_up_then_tool_calls() {
 /// nothing is added to it — and the second pass finishes the answer.
 #[test]
 fn a_budget_reached_in_the_answer_goes_on_with_nothing_added() {
-    let stdin_log = workspace("scratch/e5/thinking-stdin-budget-answer.log");
+    let stdin_log =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("thinking-stdin-budget-answer.log");
     let mut driver = spawn_engine("budget_answer", &stdin_log);
     let req = request(json!({"reasoning_budget": 16}));
     let token = Arc::new(CancelToken::new());
@@ -492,7 +494,8 @@ fn a_budget_reached_in_the_answer_goes_on_with_nothing_added() {
 /// reply ends with length and no MORE comes.
 #[test]
 fn a_request_at_or_under_the_budget_ends_with_length() {
-    let stdin_log = workspace("scratch/e5/thinking-stdin-budget-own-max.log");
+    let stdin_log =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("thinking-stdin-budget-own-max.log");
     let mut driver = spawn_engine("budget_own_max", &stdin_log);
     let req = request(json!({"max_tokens": 10, "reasoning_budget": 100}));
     let token = Arc::new(CancelToken::new());
@@ -536,7 +539,7 @@ struct Reply {
 /// One reply of a long scenario. `think_stop` is the switch, `sliced` whether
 /// the engine announces more_grammar=1.
 fn long_reply(scenario: &str, name: &str, think_stop: bool, sliced: bool, extra: serde_json::Value) -> Reply {
-    let log = workspace(&format!("scratch/e5/thinking-stdin-{name}.log"));
+    let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("thinking-stdin-{name}.log"));
     let flags: &[&str] = if sliced { &["--more-grammar"] } else { &[] };
     let mut driver = spawn_engine_with(scenario, &log, flags);
     assert_eq!(driver.set_think_stop(think_stop), sliced);
@@ -682,7 +685,7 @@ fn off_sends_the_same_bytes() {
 /// A cancel that lands as a slice ends: no MORE follows, the reply closes.
 #[test]
 fn a_cancel_at_the_end_of_a_slice_ends_the_reply() {
-    let log = workspace("scratch/e5/thinking-stdin-cancel-slice.log");
+    let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("thinking-stdin-cancel-slice.log");
     let mut driver = spawn_engine_with("adds", &log, &["--more-grammar"]);
     driver.set_think_stop(true);
     let token = Arc::new(CancelToken::new());
@@ -707,7 +710,7 @@ fn a_cancel_at_the_end_of_a_slice_ends_the_reply() {
 /// STOP as it starts and the reply closes; nothing hangs.
 #[test]
 fn a_cancel_between_two_slices_stops_the_next_run() {
-    let log = workspace("scratch/e5/thinking-stdin-cancel-more.log");
+    let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("thinking-stdin-cancel-more.log");
     let mut driver = spawn_engine_with("cancel_in_more", &log, &["--more-grammar"]);
     driver.set_think_stop(true);
     let token = Arc::new(CancelToken::new());

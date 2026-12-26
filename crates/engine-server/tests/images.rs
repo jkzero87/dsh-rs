@@ -25,7 +25,7 @@ fn workspace(rel: &str) -> PathBuf {
 fn set_tokenizer_env() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        std::env::set_var("DSH_TOKENIZER_DIR", workspace("scratch/e2/tok"));
+        std::env::set_var("DSH_TOKENIZER_DIR", workspace("assets/qwen4-tokenizer"));
     });
 }
 
@@ -41,7 +41,7 @@ fn spawn_engine(err_on_image: Option<u32>, stdin_log: &Path) -> Driver {
         "--stdin-log".to_string(),
         stdin_log.display().to_string(),
         "--vocab".to_string(),
-        workspace("scratch/e2/tok").display().to_string(),
+        workspace("assets/qwen4-tokenizer").display().to_string(),
     ];
     if let Some(n) = err_on_image {
         cmd.push("--err-on-image".to_string());
@@ -168,7 +168,7 @@ fn image_request(image: &[u8]) -> Value {
 /// word, and the reply completes.
 #[test]
 fn an_image_request_sends_image_before_prompt() {
-    let stdin_log = workspace("scratch/e5/image-stdin-ok.log");
+    let stdin_log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("image-stdin-ok.log");
     let mut driver = spawn_engine(None, &stdin_log);
     let png = b"\x89PNG\r\n\x1a\n fake image bytes".to_vec();
     let req = image_request(&png);
@@ -217,7 +217,7 @@ fn an_image_request_sends_image_before_prompt() {
 /// stream and nothing is held (no PFREE follows); the next request is served.
 #[test]
 fn an_image_err_ends_that_request_and_the_next_works() {
-    let stdin_log = workspace("scratch/e5/image-stdin-err.log");
+    let stdin_log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("image-stdin-err.log");
     // The engine answers the 1st image (1-based) with IMAGE ERR.
     let mut driver = spawn_engine(Some(1), &stdin_log);
     let req = image_request(b"first image");

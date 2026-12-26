@@ -515,7 +515,7 @@ unsafe impl Send for SendEngine {}
 
 /// The tokenizer folder the repo uses for the tokenizer tests.
 fn tokenizer_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/e2/tok")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/qwen4-tokenizer")
 }
 
 /// A reader fed by a channel: the fake engine sends STOP/BSTOP through it, the test sends the commands.

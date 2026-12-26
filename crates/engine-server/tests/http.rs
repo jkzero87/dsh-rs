@@ -1,7 +1,8 @@
 //! E4c-2: the HTTP server in front of the driver, tested over real sockets.
 //!
 //! Each test starts the `engine-server` binary on 127.0.0.1:8297 with
-//! `tools/replay_engine.py` as the engine and a test key file in scratch/e4/,
+//! `tools/replay_engine.py` as the engine and a test key file in Cargo's
+//! temporary folder (CARGO_TARGET_TMPDIR),
 //! then drives it over TCP:
 //!
 //! a) `http_sse_identical_129`: every complete stream=true pair, POSTed with
@@ -44,9 +45,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const LISTEN: &str = "127.0.0.1:8297";
-/// The test key: written to scratch/e4/test-key-e4c2, handed to the server
-/// with --api-key-file, and (test b) to the dsh-llm client through a HOME
-/// pointed at scratch/e4/test-home-e4c2.
+/// The test key: written to test-key-e4c2 in Cargo's temporary folder
+/// (CARGO_TARGET_TMPDIR), handed to the server with --api-key-file, and
+/// (test b) to the dsh-llm client through a HOME pointed at test-home-e4c2
+/// in the same folder.
 const TEST_KEY: &str = "e4c2-test-key-do-not-use";
 /// The recorded requests all carry this model; --model-name is only a
 /// fallback, so the name never reaches the wire in these tests.
@@ -61,12 +63,12 @@ fn oracle_dir() -> PathBuf {
 }
 
 fn key_file() -> PathBuf {
-    workspace("scratch/e4/test-key-e4c2")
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-key-e4c2")
 }
 
 /// DSH_TOKENIZER_DIR for the server binary, passed through Command::env.
 fn tokenizer_dir() -> PathBuf {
-    workspace("scratch/e2/tok")
+    workspace("assets/qwen4-tokenizer")
 }
 
 /// The three tests share 127.0.0.1:8297; each holds this for its whole run.
@@ -100,7 +102,8 @@ impl Server {
     fn start_with(drip_ms: Option<f64>, engine_extra: &[&str], tag: &str) -> Server {
         fs::write(key_file(), format!("{TEST_KEY}\n"))
             .unwrap_or_else(|e| panic!("cannot write {}: {e}", key_file().display()));
-        let stdin_log = workspace(&format!("scratch/e4/http-stdin-{tag}.log"));
+        let stdin_log =
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("http-stdin-{tag}.log"));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_engine-server"));
         cmd.args(["--listen", LISTEN])
             .arg("--api-key-file")
@@ -831,7 +834,7 @@ fn http_dsh_llm_client_5() {
     let server = Server::start(None, "b");
 
     // The dsh-llm client reads its key from $HOME/.config/llama/api_key.
-    let home = workspace("scratch/e4/test-home-e4c2");
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-home-e4c2");
     fs::create_dir_all(home.join(".config/llama"))
         .unwrap_or_else(|e| panic!("cannot create {}: {e}", home.display()));
     fs::write(

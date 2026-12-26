@@ -58,7 +58,7 @@ fn live_run(oracle: &Path) -> PathBuf {
 fn set_tokenizer_env() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        std::env::set_var("DSH_TOKENIZER_DIR", workspace("scratch/e2/tok"));
+        std::env::set_var("DSH_TOKENIZER_DIR", workspace("assets/qwen4-tokenizer"));
     });
 }
 
