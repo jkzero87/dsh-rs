@@ -26,7 +26,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ClipboardEntry, ClipboardItem, Hsla, Image, ImageFormat, font, FontWeight, TextSystem,
+    ClipboardEntry, ClipboardItem, ExternalPaths, FileDropEvent, Hsla, Image, ImageFormat,
+    InputEvent as _, Point, font, FontWeight, TextSystem,
 };
 use gpui_kit::component::input::Paste as InputPaste;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt, TestWindowExt};
@@ -6600,6 +6601,159 @@ async fn the_cards_stay_inside_the_box_at_both_widths(cx: &mut TestAppContext) {
             "the attachments row starts above the box at {width} px: row {row:?}, box {box_bounds:?}"
         );
     }
+}
+
+/// Attachments task part 3 (Juan 2026-12-25): dropping files on the chat
+/// area — one image and one text file — gives one `Image` and one `File`;
+/// the sent text carries both markers.
+#[gpui_kit::test]
+async fn dropping_an_image_and_a_file_gives_one_card_each(cx: &mut TestAppContext) {
+    // The dropped files: a real png and a text file in a temp folder —
+    // add_paths saves a copy of the image into the images folder.
+    let dir = std::env::temp_dir().join(format!("dsh-drop-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let image_path = dir.join("dropped.png");
+    let _ = std::fs::write(&image_path, b"not really a png");
+    let text_path = dir.join("dropped-note.txt");
+    let _ = std::fs::write(&text_path, b"hola");
+
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+
+    // The drop: the files enter the window over the chat area, then the
+    // submit lands on it.
+    let paths = ExternalPaths(
+        [image_path.clone(), text_path.clone()]
+            .into_iter()
+            .collect(),
+    );
+    let position = Point::new(px(WIDTH / 2.), px(HEIGHT / 2.));
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        window.dispatch_event(
+            FileDropEvent::Entered { position, paths }.to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+    })
+    .unwrap();
+
+    // One Image and one File.
+    let attachments = cx.update(|app| view.update(app, |v, _| v.attachments.clone()));
+    assert_eq!(
+        attachments.len(),
+        2,
+        "the drop did not give one card per file: {attachments:?}"
+    );
+    assert!(
+        matches!(attachments[0], Attachment::Image(_)),
+        "the image did not become an Image: {attachments:?}"
+    );
+    assert_eq!(
+        attachments[1],
+        Attachment::File(text_path.clone()),
+        "the text file did not become a File"
+    );
+
+    // The sent text carries both markers: the image's saved name and the
+    // text file's absolute path.
+    let (queue, saved_image) = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let stored = v.composer_stored(cx);
+                // The send clears the attachments with the box, so the
+                // saved image's path goes first.
+                let saved = match v.attachments.first() {
+                    Some(Attachment::Image(path)) => Some(path.clone()),
+                    _ => None,
+                };
+                let active = v.active.clone().expect("a session");
+                if let Some(chat) = v.sessions.get_mut(&active) {
+                    chat.running = true;
+                }
+                v.send(&stored, window, cx);
+                let chat = v.sessions.get(&active).expect("the chat");
+                (chat.queue.clone(), saved)
+            })
+        })
+        .unwrap();
+    let saved_image = saved_image.expect("the saved image");
+    let image_name = saved_image
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the image name")
+        .to_string();
+    assert!(
+        queue[0].contains(&format!("[image: {image_name}]")),
+        "the sent text lacks the image marker: {:?}",
+        queue[0]
+    );
+    assert!(
+        queue[0].contains(&format!("[file: {}]", text_path.display())),
+        "the sent text lacks the file marker: {:?}",
+        queue[0]
+    );
+
+    // Cleanup: the saved image copy and the temp folder.
+    let _ = std::fs::remove_file(saved_image);
+    let _ = std::fs::remove_file(image_path);
+    let _ = std::fs::remove_file(text_path);
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Attachments task part 3: the same file twice is added once — the second
+/// drop of a path already held gives no new card.
+#[gpui_kit::test]
+async fn the_same_file_twice_gives_one_card(cx: &mut TestAppContext) {
+    let file_path = std::path::PathBuf::from("/tmp/dsh-twice-note.txt");
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    // The same path twice in one drop.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.add_paths(vec![file_path.clone(), file_path.clone()], cx);
+        })
+    });
+    let attachments = cx.update(|app| view.update(app, |v, _| v.attachments.clone()));
+    assert_eq!(
+        attachments,
+        vec![Attachment::File(file_path.clone())],
+        "the same path twice did not give one card"
+    );
+
+    // A drop of the path again adds nothing.
+    let paths = ExternalPaths([file_path].into_iter().collect());
+    let position = Point::new(px(WIDTH / 2.), px(HEIGHT / 2.));
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+        window.dispatch_event(
+            FileDropEvent::Entered { position, paths }.to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+    })
+    .unwrap();
+    let attachments = cx.update(|app| view.update(app, |v, _| v.attachments.clone()));
+    assert_eq!(
+        attachments,
+        vec![Attachment::File(std::path::PathBuf::from(
+            "/tmp/dsh-twice-note.txt"
+        ))],
+        "the second drop added the path again"
+    );
 }
 
 /// The last muted Notice in a transcript, if any.

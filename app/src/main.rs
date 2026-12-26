@@ -1905,6 +1905,108 @@ impl ChatView {
         self.attachments = attachments;
     }
 
+    /// Attachments task part 2 (Juan 2026-12-25): the paths a drop or the
+    /// "+" button brought become attachments — nothing is copied. An image
+    /// (png, jpg, jpeg, webp, gif) goes through [`save_pasted_image`] like
+    /// a pasted one; everything else, folders included, becomes an
+    /// [`Attachment::File`] with its absolute path. The same path twice is
+    /// added once; a path a marker cannot hold shows the usual notice. The
+    /// attachments live on the view, so with no session open they still go
+    /// to the start card's box.
+    pub(crate) fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for path in paths {
+            // A relative path becomes absolute against the process cwd —
+            // a marker holds absolute paths only.
+            let path = if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&path))
+                    .unwrap_or(path)
+            };
+            // The same path twice is added once.
+            if self.attachments.iter().any(|held| held.path() == &path) {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.to_lowercase());
+            let image = !path.is_dir()
+                && ext
+                    .as_deref()
+                    .is_some_and(|ext| matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif"));
+            if image {
+                let ext = ext.as_deref().unwrap_or("png");
+                match std::fs::read(&path)
+                    .map_err(|error| error.to_string())
+                    .and_then(|bytes| composer::save_pasted_image(&bytes, ext))
+                {
+                    Ok(name) => match images::images_dir() {
+                        Some(dir) => {
+                            self.attachments.push(Attachment::Image(dir.join(name)));
+                        }
+                        None => {
+                            self.attach_notice("Could not save the image", cx);
+                        }
+                    },
+                    Err(error) => {
+                        self.attach_notice(&format!("Could not save the image: {error}"), cx);
+                    }
+                }
+            } else if attachments::file_marker_ok(&path.to_string_lossy()) {
+                self.attachments.push(Attachment::File(path));
+            } else {
+                self.attach_notice(
+                    &format!(
+                        "Cannot attach {}: the path cannot go in a marker",
+                        path.display()
+                    ),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Attachments task part 2: the "+" button — the file picker, files
+    /// only, several allowed. The chosen paths become attachments like a
+    /// drop's; cancel does nothing; an error or no picker shows the usual
+    /// notice.
+    pub(crate) fn attach_files_prompt(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        };
+        let answer = cx.prompt_for_paths(options);
+        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
+            let result = answer.await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(Ok(Some(paths))) => view.update(cx, |view, cx| view.add_paths(paths, cx)),
+                // Cancel does nothing.
+                Ok(Ok(None)) => {}
+                _ => view.update(cx, |view, cx| {
+                    view.attach_notice("Could not open the file picker", cx)
+                }),
+            }
+        })
+        .detach();
+    }
+
+    /// The usual notice — the muted line above the composer, as the paste
+    /// flow's errors show it.
+    fn attach_notice(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            chat.notice = Some(text.to_string());
+        }
+        cx.notify();
+    }
+
 }
 
 impl Render for ChatView {
@@ -2202,6 +2304,24 @@ impl Render for ChatView {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            // Attachments task part 2 (Juan 2026-12-25): dropping files on
+            // the chat area attaches them; a light border shows while they
+            // are over it.
+            .on_drop::<ExternalPaths>({
+                let weak = weak.clone();
+                move |paths: &ExternalPaths, _: &mut Window, cx: &mut App| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.add_paths(paths.paths().to_vec(), cx);
+                        });
+                    }
+                }
+            })
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style
+                    .border_1()
+                    .border_color(theme::nn_cyan().alpha(0.35))
+            })
             // Layout test: the chat-wash layer must equal this column's
             // bounds.
             .on_prepaint({

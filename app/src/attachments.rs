@@ -22,6 +22,17 @@ pub(crate) enum Attachment {
     File(PathBuf),
 }
 
+impl Attachment {
+    /// The path the attachment holds — an image in the images folder, a
+    /// file where it lives.
+    pub(crate) fn path(&self) -> &PathBuf {
+        match self {
+            Attachment::Image(path) => path,
+            Attachment::File(path) => path,
+        }
+    }
+}
+
 /// The image marker's opening raw text.
 const IMAGE_PREFIX: &str = "[image: ";
 
@@ -104,8 +115,9 @@ fn next_marker(text: &str, from: usize) -> Option<(&'static str, usize)> {
 }
 
 /// A file marker counts when its path is absolute and carries no control
-/// character. The file need not exist.
-fn file_marker_ok(body: &str) -> bool {
+/// character. The file need not exist. The files task (Juan 2026-12-25)
+/// asks it before adding a dropped or picked path.
+pub(crate) fn file_marker_ok(body: &str) -> bool {
     !body.is_empty()
         && Path::new(body).is_absolute()
         && !body.chars().any(char::is_control)

@@ -1020,6 +1020,7 @@ impl ChatView {
             )
             .children(self.popup_element(weak.clone()))
             .into_any_element();
+        let weak_attach = weak.clone();
         let controls_row = div()
             .flex()
             .flex_row()
@@ -1046,6 +1047,22 @@ impl ChatView {
                     .flex_wrap()
                     .flex_1()
                     .min_w_0()
+                    // Attachments task part 2 (Juan 2026-12-25): the "+"
+                    // button at the start of the controls row opens the file
+                    // picker — files only, several allowed.
+                    .child(
+                        Button::new("attach-files")
+                            .label("+")
+                            .ghost()
+                            .tooltip("Attach files")
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                if let Some(view) = weak_attach.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        view.attach_files_prompt(cx);
+                                    });
+                                }
+                            }),
+                    )
                     .child(folder_control)
                     .child(effort_control)
                     .child(permission_control)
@@ -1480,7 +1497,7 @@ fn local_stamp() -> String {
 /// in `~/.local/share/dsh-rs/images` (the folder 0700, the file 0600), never
 /// overwriting a file: `create_new` fails on a name already on disk and the
 /// loop moves to the next `n`. Returns the file name on success.
-fn save_pasted_image(bytes: &[u8], ext: &str) -> Result<String, String> {
+pub(crate) fn save_pasted_image(bytes: &[u8], ext: &str) -> Result<String, String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let home = std::env::home_dir().ok_or("no home folder")?;

@@ -168,7 +168,7 @@ Done today, each with its commit:
 2. [x] Search, rename, archive and export sessions
 3. [x] Permission choice (Ask or Auto)
 4. [ ] Model choice
-5. [x] Images: pasted images done (Ctrl+V); other attachments not done
+5. [x] Images and files done (pasted images Ctrl+V; dropped and picked files)
 6. [x] Questions with options
 7. [x] Go back to an earlier message
 8. [x] repeated-call reminder, [x] root terminal, [ ] verified sources (on hold: 39 of 41 cited links had been seen, 2026-12-23)

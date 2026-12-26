@@ -4595,3 +4595,7 @@ final code identical: yes
 The three runs printed joins 37, 15 and 35, A writing 118, 112 and 118 tasks, in 15.4, 15.2 and 15.0 seconds; every run ended `final code identical: yes`.
 
 Known limit: the board serialises only the files a task declares. Two tasks that touch the same file without declaring it are not seen to collide; when their lines rebase onto main the rebase conflicts and the run stops for a person (`on_top` false), it does not guess.
+
+## The attachment marker no longer shows in the box (2026-12-25)
+
+Pasting an image wrote `[image: <file>]` into the text box, so the user saw the marker text; the engine finds images by that marker, so it could not just be hidden. Now attachments live beside the text: the box holds the text only, images and dropped or picked files draw as cards above it, and the stored form stays one string — the text, a blank line, then one marker per attachment — which the app joins and splits wherever it sends, queues, keeps a draft or puts stored text back.
