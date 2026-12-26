@@ -53,6 +53,7 @@ use crate::agent_loop::{
 use crate::approval::{Approver, AskOutcome};
 use crate::bash_output::{BashResult, Exit, Stream, render_bash};
 use crate::escalation;
+use crate::forget::FOLD_NOTE_START;
 use crate::jobs::{JobExit, JobRegistry};
 use crate::read_output::render_read;
 use crate::ToolCall;
@@ -958,6 +959,12 @@ impl LocalTools {
                 "Error: invalid arguments: old_string and new_string must differ".to_string()
             );
         }
+        // The fold of applied edits (2026-12-26): a note a fold left is not
+        // file content; when the old text has none of it, the new text may
+        // not carry it back in.
+        if new_string.contains(FOLD_NOTE_START) && !old_string.contains(FOLD_NOTE_START) {
+            return Err(fold_note_guard_error());
+        }
         let replace_all = match args.get("replace_all") {
             None | Some(Value::Null) => false,
             Some(value) => match value.as_bool() {
@@ -1179,6 +1186,11 @@ impl LocalTools {
                 }
             },
         };
+        // The fold of applied edits (2026-12-26): a note a fold left is not
+        // file content; a write may not carry it back in.
+        if content.contains(FOLD_NOTE_START) {
+            return Err(fold_note_guard_error());
+        }
         let display = self.display_path(&file_path);
         let shown = display.to_string_lossy().into_owned();
         let real = match self.resolve_target(&display) {
@@ -1798,6 +1810,13 @@ pub(crate) fn signal_name(signal: i32) -> String {
 /// The missing-required-property error of one argument.
 fn missing_property(name: &str) -> String {
     format!("Error: invalid arguments: missing required property \"{name}\"")
+}
+
+/// The error of the fold-note guard (2026-12-26): a note a fold left is not
+/// file content, so the edit and write tools refuse it back.
+fn fold_note_guard_error() -> String {
+    "Error: this text is a note from the harness, not file content. Read the file and send the real text."
+        .to_string()
 }
 
 /// One finished ripgrep run: the captured streams and how it ended.

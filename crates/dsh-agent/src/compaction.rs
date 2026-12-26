@@ -97,8 +97,8 @@ use serde_json::Value;
 use crate::agent_loop::SessionLog;
 use crate::conversation::{Conversation, MessageKind, MessageSpan};
 use crate::forget::{
-    APPLIED_MODE, CARD_MODE, Candidate, HARNESS_NOTE_LINE, Ledger, Lines, NOTES_MODE, Rewrite,
-    THINKING_MODE,
+    APPLIED_MODE, CARD_MODE, Candidate, FOLD_NOTE_START, HARNESS_NOTE_LINE, Ledger, Lines,
+    NOTES_MODE, Rewrite, THINKING_MODE,
 };
 use crate::notebook::{FINDINGS_INSTRUCTION, NOTEBOOK_HEAD, Notebook, split_findings};
 use crate::session_log::uuid_v4;
@@ -1859,7 +1859,7 @@ fn fold_note(files: &[(String, &'static str)]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "<system-reminder>\nAlready applied, removed to save context: {parts}. The files on disk have these changes; read a file if you need its text.\n</system-reminder>"
+        "{FOLD_NOTE_START} {parts}. The files on disk have these changes; read a file if you need its text.\n</system-reminder>"
     )
 }
 

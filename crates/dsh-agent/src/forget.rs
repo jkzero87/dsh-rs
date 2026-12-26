@@ -660,6 +660,12 @@ pub const NOTES_MODE: &str = "notes";
 pub const APPLIED_MODE: &str = "applied";
 /// The one short line an engine message a newer one replaces becomes.
 pub const HARNESS_NOTE_LINE: &str = "[older notes from the harness, replaced by newer ones]";
+/// The start of the note a fold leaves (2026-12-26): compaction's `fold_note`
+/// writes it, and the edit and write tools refuse it back as file content.
+/// The newline is real on purpose: Rust source that spells the note with
+/// `\n` inside a string must still be editable.
+pub const FOLD_NOTE_START: &str =
+    "<system-reminder>\nAlready applied, removed to save context:";
 /// The `source.kind` of the task-list reminder, as the loop logs it.
 const REMINDER_KIND: &str = "todo-reminder";
 

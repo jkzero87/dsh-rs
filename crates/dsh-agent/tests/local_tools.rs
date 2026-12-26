@@ -987,3 +987,68 @@ fn live_timed_out_foreground_command_is_promoted_to_a_background_job() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+/// The fold of applied edits (2026-12-26): the note a fold leaves is not file
+/// content. An edit or a write that carries it is refused and the file does
+/// not change; the note's words on one line, or with `\n` written as two
+/// characters (Rust source spelling the note), go through; a normal edit is
+/// untouched by the guard.
+#[test]
+fn the_fold_note_guard_refuses_notes_and_lets_real_text_through() {
+    use dsh_agent::forget::FOLD_NOTE_START;
+
+    let dir = workspace("fold-note-guard");
+    let mut tools = LocalTools::new(dir.clone());
+    let at = dir.join("f.txt");
+    fs::write(&at, "one\ntwo\nthree\n").expect("write");
+    let guard = "Error: this text is a note from the harness, not file content. Read the file and send the real text.";
+
+    // An edit whose new_string carries the note is refused, and the file does
+    // not change.
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "three", "new_string": format!("{FOLD_NOTE_START} f.txt (1 edit). The files on disk have these changes.\n") })),
+        guard
+    );
+    assert_eq!(fs::read_to_string(&at).expect("read"), "one\ntwo\nthree\n");
+
+    // A write whose content carries the note is refused, and the file does
+    // not change.
+    fs::write(dir.join("w.txt"), "keep me\n").expect("write");
+    call(&mut tools, "read", json!({ "file_path": "w.txt" }));
+    assert_eq!(
+        call(&mut tools, "write", json!({ "file_path": "w.txt", "content": format!("{FOLD_NOTE_START} w.txt (1 write).\n") })),
+        guard
+    );
+    assert_eq!(fs::read_to_string(dir.join("w.txt")).expect("read"), "keep me\n");
+
+    // The note's words on one line — no real newline after the opening tag —
+    // go through.
+    let one_line = "<system-reminder> Already applied, removed to save context: f.txt (1 edit).</system-reminder>";
+    assert!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "three", "new_string": one_line })).starts_with("The file "),
+        "the one-line note is editable"
+    );
+    // Restore for the next case.
+    fs::write(&at, "one\ntwo\nthree\n").expect("rewrite");
+
+    // The note spelled with `\n` as two characters — Rust source writing the
+    // note in a string — goes through.
+    let escaped = "<system-reminder>\\nAlready applied, removed to save context: f.txt (1 edit).\\n</system-reminder>";
+    assert!(
+        !escaped.contains(FOLD_NOTE_START),
+        "the escaped text must not carry the real note"
+    );
+    assert!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "three", "new_string": escaped })).starts_with("The file "),
+        "the escaped note is editable"
+    );
+
+    // A normal edit goes through as before.
+    fs::write(&at, "one\ntwo\nthree\n").expect("rewrite");
+    call(&mut tools, "read", json!({ "file_path": "f.txt" }));
+    assert_eq!(
+        call(&mut tools, "edit", json!({ "file_path": "f.txt", "old_string": "two", "new_string": "2" })),
+        format!("The file {} has been updated successfully.", at.to_string_lossy())
+    );
+    assert_eq!(fs::read_to_string(&at).expect("read"), "one\n2\nthree\n");
+}

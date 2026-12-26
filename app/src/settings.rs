@@ -49,6 +49,10 @@ pub struct Settings {
     /// fills up. Off by default: they are kept.
     #[serde(rename = "keepThinking")]
     pub(crate) keep_thinking: bool,
+    /// The fold of applied edits (2026-12-26): old applied edits leave the
+    /// context for one note. Off by default.
+    #[serde(rename = "foldEdits")]
+    pub(crate) fold_edits: bool,
     /// Settings task part 2: notify when a task ends. On by default.
     #[serde(rename = "notifyFinished")]
     pub(crate) notify_finished: bool,
@@ -72,6 +76,7 @@ impl Default for Settings {
             wallpaper: "medium".to_string(),
             notebook: true,
             keep_thinking: false,
+            fold_edits: false,
             notify_finished: true,
             notify_permission: true,
             notify_problems: true,
@@ -110,6 +115,7 @@ pub fn load_in(dir: &Path) -> Settings {
         wallpaper: sane_wallpaper(value.get("wallpaper")),
         notebook: sane_bool(value.get("notebook"), true),
         keep_thinking: sane_bool(value.get("keepThinking"), false),
+        fold_edits: sane_bool(value.get("foldEdits"), false),
         notify_finished: sane_bool(value.get("notifyFinished"), true),
         notify_permission: sane_bool(value.get("notifyPermission"), true),
         notify_problems: sane_bool(value.get("notifyProblems"), true),
@@ -208,6 +214,9 @@ pub fn engine_args(settings: &Settings) -> Vec<&'static str> {
     }
     if settings.keep_thinking {
         args.push("--keep-thinking");
+    }
+    if settings.fold_edits {
+        args.push("--fold-edits");
     }
     args
 }
@@ -406,6 +415,8 @@ pub enum Flag {
     Notebook,
     /// Old long thoughts: shortened when the context fills up.
     KeepThinking,
+    /// Old applied edits: folded into one note when the context fills up.
+    FoldEdits,
     /// A task ended.
     NotifyFinished,
     /// A command waits for the answer.
@@ -420,6 +431,7 @@ impl Flag {
         match self {
             Flag::Notebook => "notebook",
             Flag::KeepThinking => "keep-thinking",
+            Flag::FoldEdits => "fold-edits",
             Flag::NotifyFinished => "notify-finished",
             Flag::NotifyPermission => "notify-permission",
             Flag::NotifyProblems => "notify-problems",
@@ -613,6 +625,17 @@ fn card(
                 Flag::KeepThinking,
                 view.settings.keep_thinking,
                 [("Shorten", false), ("Keep", true)],
+            ),
+        ))
+        .child(row(
+            weak,
+            "Old applied edits",
+            "Frees context in long sessions. The files are not touched.",
+            flag_choices(
+                weak,
+                Flag::FoldEdits,
+                view.settings.fold_edits,
+                [("Keep", true), ("Fold into a note", false)],
             ),
         ))
         .child(
@@ -1191,6 +1214,7 @@ mod tests {
             wallpaper: "dark".to_string(),
             notebook: false,
             keep_thinking: true,
+            fold_edits: true,
             notify_finished: false,
             notify_permission: false,
             notify_problems: false,
@@ -1211,7 +1235,7 @@ mod tests {
         let dir = temp_dir("bad");
         std::fs::write(
             dir.join("settings.json"),
-            r#"{"effort": "extreme", "autoApprove": true, "textSize": 19, "wallpaper": "neon", "notebook": "yes", "keepThinking": 1}"#,
+            r#"{"effort": "extreme", "autoApprove": true, "textSize": 19, "wallpaper": "neon", "notebook": "yes", "keepThinking": 1, "foldEdits": 1}"#,
         )
         .unwrap();
         let settings = load_in(&dir);
@@ -1225,6 +1249,7 @@ mod tests {
         assert_eq!(settings.wallpaper, "medium", "neon is not on the row");
         assert!(settings.notebook, "a wrong value is its own default");
         assert!(!settings.keep_thinking, "a wrong value is its own default");
+        assert!(!settings.fold_edits, "a wrong value is its own default");
         std::fs::remove_dir_all(&dir).unwrap();
 
         // An old file without the part 2 fields loads with their defaults.
@@ -1237,6 +1262,7 @@ mod tests {
         let settings = load_in(&dir);
         assert!(settings.notebook, "the notebook defaults to on");
         assert!(!settings.keep_thinking, "the thoughts default to kept");
+        assert!(!settings.fold_edits, "the applied edits default to kept");
         assert!(settings.notify_finished, "finished defaults to on");
         assert!(settings.notify_permission, "permission defaults to on");
         assert!(settings.notify_problems, "problems default to on");
@@ -1257,6 +1283,23 @@ mod tests {
             engine_args(&settings),
             vec!["--no-notebook", "--keep-thinking"]
         );
+    }
+
+    /// The fold of applied edits (2026-12-26): the switch defaults to off,
+    /// survives a save and a load, and on it the engine args carry exactly
+    /// `--fold-edits`.
+    #[test]
+    fn fold_edits_defaults_off_round_trips_and_carries_only_its_flag() {
+        assert!(!Settings::default().fold_edits, "the fold defaults to off");
+        let dir = temp_dir("fold-edits");
+        let settings = Settings {
+            fold_edits: true,
+            ..Settings::default()
+        };
+        save_in(&dir, &settings).unwrap();
+        assert_eq!(load_in(&dir), settings, "the switch survives a save and a load");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(engine_args(&settings), vec!["--fold-edits"]);
     }
 
     /// Settings task part 2: each notification switch silences its own kind

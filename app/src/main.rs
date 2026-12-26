@@ -1483,6 +1483,7 @@ impl ChatView {
         match flag {
             settings::Flag::Notebook => self.settings.notebook = value,
             settings::Flag::KeepThinking => self.settings.keep_thinking = value,
+            settings::Flag::FoldEdits => self.settings.fold_edits = value,
             settings::Flag::NotifyFinished => self.settings.notify_finished = value,
             settings::Flag::NotifyPermission => self.settings.notify_permission = value,
             settings::Flag::NotifyProblems => self.settings.notify_problems = value,
