@@ -86,8 +86,45 @@ fn startup_folder_in(cwd: &str, home: &str, dir: &Path) -> String {
 mod tests {
     use super::{is_default_start, recall_in, remember_in, startup_folder_in};
 
-    /// A fresh temporary state directory for one test.
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
+    /// A temp folder that removes itself when the test ends, even on
+    /// failure.
+    struct TempFolder(std::path::PathBuf);
+
+    impl TempFolder {
+        fn new(path: std::path::PathBuf) -> Self {
+            TempFolder(path)
+        }
+    }
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TempFolder {
+        type Target = std::path::PathBuf;
+        fn deref(&self) -> &std::path::PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TempFolder {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::ffi::OsStr> for TempFolder {
+        fn as_ref(&self) -> &std::ffi::OsStr {
+            self.0.as_os_str()
+        }
+    }
+
+    /// A fresh temporary state directory for one test: the name carries the
+    /// nanoseconds of the clock, so a folder left by an old run never
+    /// collides.
+    fn temp_dir(tag: &str) -> TempFolder {
         let dir = std::env::temp_dir().join(format!(
             "dsh-app-last-folder-{tag}-{}-{}",
             std::process::id(),
@@ -97,7 +134,7 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        TempFolder::new(dir)
     }
 
     /// A remembered folder is written and read back, exactly.

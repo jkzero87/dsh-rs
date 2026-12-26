@@ -208,14 +208,43 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 
-    /// A temporary folder for a fake script, unique per test name.
-    fn temp_dir(name: &str) -> PathBuf {
+    /// A temp folder that removes itself when the test ends, even on
+    /// failure.
+    struct TempFolder(PathBuf);
+
+    impl TempFolder {
+        fn new(path: PathBuf) -> Self {
+            TempFolder(path)
+        }
+    }
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TempFolder {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    /// A temporary folder for a fake script, unique per test name: the name
+    /// carries the nanoseconds of the clock, so a folder left by an old run
+    /// never collides.
+    fn temp_dir(name: &str) -> TempFolder {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "dsh-model-control-{name}-{}",
+            "dsh-model-control-{name}-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("the temporary folder is made");
-        dir
+        TempFolder::new(dir)
     }
 
     /// A fake script with the exec bit (Juan 2026-12-24).

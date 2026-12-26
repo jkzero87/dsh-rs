@@ -18,20 +18,73 @@ use dsh_agent::snapshot::{
     Changes, FileStatus, Snapshotter, MAX_DIFF_LINES, MAX_FILES, MAX_TOTAL_BYTES,
 };
 
+/// A temp folder that removes itself when the test ends, even on failure.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    fn new(path: PathBuf) -> Self {
+        TempFolder(path)
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TempFolder {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempFolder {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempFolder {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl std::fmt::Debug for TempFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+/// The nanoseconds of the clock: they keep the folder name unique across
+/// runs, so an old leftover never collides with a fresh test.
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos()
+}
+
 /// A test folder under the target tmpdir, freshly created.
-fn folder(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("snapshot-{name}"));
-    let _ = fs::remove_dir_all(&dir);
+fn folder(name: &str) -> TempFolder {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("snapshot-{name}-{}", nanos()));
     fs::create_dir_all(&dir).expect("test folder");
-    dir.canonicalize().expect("real path")
+    TempFolder::new(dir.canonicalize().expect("real path"))
 }
 
 /// A snapshotter with its own root under the target tmpdir (never the real
-/// home snapshots) and the production time limit.
-fn snapshotter(name: &str) -> Snapshotter {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("snapshot-root-{name}"));
-    let _ = fs::remove_dir_all(&root);
-    Snapshotter::new(root, Duration::from_secs(2))
+/// home snapshots) and the production time limit. The root goes away when
+/// the test ends, also when it fails.
+fn snapshotter(name: &str) -> (Snapshotter, TempFolder) {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("snapshot-root-{name}-{}", nanos()));
+    (
+        Snapshotter::new(root.clone(), Duration::from_secs(2)),
+        TempFolder::new(root),
+    )
 }
 
 /// `git` must be on the PATH for every test here; without it they cannot
@@ -93,7 +146,7 @@ fn fingerprint(dir: &Path) -> Vec<(String, Vec<u8>)> {
 fn edited_new_deleted_renamed_and_binary_files() {
     require_git();
     let dir = folder("statuses");
-    let snap = snapshotter("statuses");
+    let (snap, _root) = snapshotter("statuses");
 
     write(&dir.join("keep.txt"), "one\ntwo\nthree\n");
     write(&dir.join("drop.txt"), "bye\n");
@@ -153,7 +206,7 @@ fn edited_new_deleted_renamed_and_binary_files() {
 fn file_changed_by_a_command_shows_up() {
     require_git();
     let dir = folder("by-command");
-    let snap = snapshotter("by-command");
+    let (snap, _root) = snapshotter("by-command");
 
     write(&dir.join("code.rs"), "fn main() {}\n");
     let start = snap.snapshot(&dir).expect("start");
@@ -180,7 +233,7 @@ fn file_changed_by_a_command_shows_up() {
 fn ignored_files_stay_out() {
     require_git();
     let dir = folder("ignored");
-    let snap = snapshotter("ignored");
+    let (snap, _root) = snapshotter("ignored");
 
     write(&dir.join(".gitignore"), "secret.txt\nbuild/\n");
     write(&dir.join("kept.txt"), "kept\n");
@@ -211,7 +264,7 @@ fn ignored_files_stay_out() {
 fn commit_during_the_turn_still_shows_its_changes() {
     require_git();
     let dir = folder("committed");
-    let snap = snapshotter("committed");
+    let (snap, _root) = snapshotter("committed");
 
     // The folder is its own git repo, as a real project is.
     run(&dir, &["init", "-q", "-b", "main"]);
@@ -241,7 +294,7 @@ fn folder_without_git_works() {
     require_git();
     let dir = folder("no-git");
     assert!(!dir.join(".git").exists());
-    let snap = snapshotter("no-git");
+    let (snap, _root) = snapshotter("no-git");
 
     write(&dir.join("plain.txt"), "hello\n");
     let start = snap.snapshot(&dir).expect("start");
@@ -257,7 +310,7 @@ fn folder_without_git_works() {
 fn project_git_is_byte_identical_before_and_after() {
     require_git();
     let dir = folder("git-untouched");
-    let snap = snapshotter("git-untouched");
+    let (snap, _root) = snapshotter("git-untouched");
 
     // A real project .git with objects, refs, config and an index.
     run(&dir, &["init", "-q", "-b", "main"]);
@@ -292,7 +345,7 @@ fn project_git_is_byte_identical_before_and_after() {
 fn git_dir_is_mode_0700_and_reused_between_turns() {
     require_git();
     let dir = folder("reuse");
-    let snap = snapshotter("reuse");
+    let (snap, _root) = snapshotter("reuse");
 
     write(&dir.join("x.txt"), "1\n");
     let first = snap.snapshot(&dir).expect("first");
@@ -325,7 +378,7 @@ fn hash_name(folder: &Path) -> String {
 #[test]
 fn home_and_root_are_refused() {
     require_git();
-    let snap = snapshotter("refusals");
+    let (snap, _root) = snapshotter("refusals");
 
     let home = std::env::var_os("HOME").expect("HOME for the refusal test");
     let err = snap.snapshot(Path::new(&home)).unwrap_err();
@@ -378,7 +431,7 @@ fn timeout_leaves_no_lock_and_the_next_turn_works() {
 #[test]
 fn missing_folder_is_an_error_not_a_panic() {
     require_git();
-    let snap = snapshotter("missing");
+    let (snap, _root) = snapshotter("missing");
     let missing = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("snapshot-does-not-exist-42");
     let _ = fs::remove_dir_all(&missing);
     let err = snap.snapshot(&missing).unwrap_err();
@@ -453,7 +506,7 @@ fn diff_lines_are_cut_with_a_marker() {
     // A diff of more than MAX_DIFF_LINES lines: the file's diff is cut at
     // the cap and carries the clear marker with the dropped count.
     let dir = folder("diff-cut");
-    let snap = snapshotter("diff-cut");
+    let (snap, _root) = snapshotter("diff-cut");
 
     write(&dir.join("f.txt"), "line\n");
     let start = snap.snapshot(&dir).expect("start");

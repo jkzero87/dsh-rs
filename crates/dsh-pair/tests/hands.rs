@@ -15,9 +15,12 @@ struct Temp {
 
 impl Temp {
     fn new(name: &str) -> Temp {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "dsh-pair-hands-{}-{}",
-            name,
+            "dsh-pair-hands-{name}-{}-{nanos}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);

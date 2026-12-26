@@ -11,12 +11,43 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// A temp folder that removes itself when the test ends, even on failure.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    fn new(path: PathBuf) -> Self {
+        TempFolder(path)
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TempFolder {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for TempFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
 /// A fresh directory under target/, unique per test.
-fn workspace(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = fs::remove_dir_all(&dir);
+fn workspace(name: &str) -> TempFolder {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{nanos}"));
     fs::create_dir_all(&dir).expect("workspace");
-    dir.canonicalize().expect("real path")
+    TempFolder::new(dir.canonicalize().expect("real path"))
 }
 
 fn call(tools: &mut LocalTools, name: &str, arguments: Value) -> String {
@@ -91,7 +122,7 @@ fn read_failures_are_text_for_the_model() {
 
     assert_eq!(read(json!({ "file_path": "no" })), failure("no", "not found"));
     assert_eq!(read(json!({ "file_path": "bom/x" })), failure("bom/x", "not found"));
-    assert_eq!(read(json!({ "file_path": dir })), format!("Error: cannot read \"{}\": not a regular file", dir.display()));
+    assert_eq!(read(json!({ "file_path": dir.to_path_buf() })), format!("Error: cannot read \"{}\": not a regular file", dir.display()));
     assert_eq!(read(json!({ "file_path": "binary" })), failure("binary", "binary file"));
     assert_eq!(read(json!({ "file_path": "latin1" })), failure("latin1", "invalid UTF-8 text"));
     assert!(read(json!({ "file_path": "late-nul" })).contains("total 1 lines"), "only the first 8192 bytes are checked for NUL");
@@ -112,7 +143,7 @@ fn read_failures_are_text_for_the_model() {
 
 #[test]
 fn bad_calls_never_run_anything() {
-    let mut tools = LocalTools::new(workspace("bad-calls"));
+    let mut tools = LocalTools::new(workspace("bad-calls").to_path_buf());
     assert_eq!(
         call(&mut tools, "bash", json!({ "description": "x", "command": " " })),
         "Error: invalid arguments: invalid command: expected a non-empty string"
@@ -172,7 +203,7 @@ fn live_bash_runs_in_the_workspace() {
 #[test]
 #[ignore = "needs systemd-run and bwrap"]
 fn live_long_output_keeps_the_tail_and_saves_the_rest() {
-    let mut tools = LocalTools::new(workspace("live-long"));
+    let mut tools = LocalTools::new(workspace("live-long").to_path_buf());
     let result = bash(&mut tools, "seq 1 30000");
     let (tail, note) = result.split_once("\n[output truncated; full output: ").expect("truncation note");
     // The tail keeps seq's last newline; the note starts on its own line.
@@ -262,7 +293,7 @@ fn grep_caps_matches_and_line_previews() {
     let lines: Vec<String> = (0..300).map(|n| format!("hit {n}")).collect();
     fs::write(dir.join("many.txt"), format!("{}\n", lines.join("\n"))).expect("write");
     fs::write(dir.join("long.txt"), format!("{}tail\n", "x".repeat(3000))).expect("write");
-    let mut tools = LocalTools::new(dir);
+    let mut tools = LocalTools::new(dir.to_path_buf());
 
     let capped = grep(&mut tools, json!({ "pattern": "hit" }));
     assert!(
@@ -286,7 +317,7 @@ fn grep_over_the_cap_saves_every_match_to_a_private_file() {
     let dir = workspace("grep-spill");
     let lines: Vec<String> = (0..300).map(|n| format!("hit {n}")).collect();
     fs::write(dir.join("many.txt"), format!("{}\n", lines.join("\n"))).expect("write");
-    let mut tools = LocalTools::new(dir);
+    let mut tools = LocalTools::new(dir.to_path_buf());
 
     let result = grep(&mut tools, json!({ "pattern": "hit" }));
     assert!(
@@ -337,7 +368,7 @@ fn glob_lists_files_and_skips_vcs() {
     fs::write(dir.join(".git/config"), "g\n").expect("write");
     fs::write(dir.join("ignored.rs"), "i\n").expect("write");
     fs::write(dir.join(".hidden.rs"), "h\n").expect("write");
-    let mut tools = LocalTools::new(dir);
+    let mut tools = LocalTools::new(dir.to_path_buf());
 
     let listed = glob(&mut tools, json!({ "pattern": "*.rs" }));
     assert!(listed.contains("sub/a.rs"), "{listed}");
@@ -373,7 +404,7 @@ fn glob_caps_listed_paths() {
     for n in 0..101 {
         fs::write(dir.join(format!("f{n}.txt")), "x\n").expect("write");
     }
-    let mut tools = LocalTools::new(dir);
+    let mut tools = LocalTools::new(dir.to_path_buf());
     let listed = glob(&mut tools, json!({ "pattern": "*.txt" }));
     assert!(
         listed.contains("(Showing 100 of 101 paths. The complete result could not be saved; narrow pattern or path to see more.)"),
@@ -769,7 +800,7 @@ fn tilde_paths_expand_to_home_for_every_file_tool() {
 #[test]
 #[ignore = "needs systemd-run and bwrap"]
 fn live_timeout_kills_the_command() {
-    let mut tools = LocalTools::new(workspace("live-timeout"));
+    let mut tools = LocalTools::new(workspace("live-timeout").to_path_buf());
     let arguments = json!({ "description": "x", "command": "echo start; sleep 30", "timeoutMs": 500 });
     let start = std::time::Instant::now();
     let result = call(&mut tools, "bash", arguments);

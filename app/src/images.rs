@@ -15,11 +15,21 @@ const FORMATS: [&str; 5] = [".png", ".jpg", ".jpeg", ".webp", ".gif"];
 /// home. Test builds (`cfg(test)`) get one temporary folder per test
 /// process under `std::env::temp_dir()` instead, so the suite never
 /// writes into the real folder (or needs the sandbox opened for it).
+/// The name carries the nanoseconds of the clock, fixed once per process:
+/// every test of the process shares the one folder, and a folder left by
+/// an old run that reused the process id never collides with it.
 pub(crate) fn images_dir() -> Option<PathBuf> {
     #[cfg(test)]
     {
+        static NANOS: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+        let nanos = *NANOS.get_or_init(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is after the epoch")
+                .as_nanos()
+        });
         Some(std::env::temp_dir().join(format!(
-            "dsh-rs-images-{}",
+            "dsh-rs-images-{}-{nanos}",
             std::process::id()
         )))
     }

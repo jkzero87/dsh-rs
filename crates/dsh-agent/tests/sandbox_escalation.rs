@@ -27,12 +27,55 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// A temp folder that removes itself when the test ends, even on failure.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    fn new(path: PathBuf) -> Self {
+        TempFolder(path)
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TempFolder {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempFolder {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempFolder {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl std::fmt::Debug for TempFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
 /// A fresh directory under target/ (inside $HOME, so the judge allows).
-fn workspace(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = fs::remove_dir_all(&dir);
+fn workspace(name: &str) -> TempFolder {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{nanos}"));
     fs::create_dir_all(&dir).expect("workspace");
-    dir.canonicalize().expect("real path")
+    TempFolder::new(dir.canonicalize().expect("real path"))
 }
 
 /// A unique /tmp path: outside $HOME, so the judge defers the ask.
@@ -469,13 +512,14 @@ fn run_logged_records_the_rejected_escalation() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// A unique temp root for one test; the caller removes it at the end.
-fn tmp_root(name: &str) -> PathBuf {
+/// A unique temp root for one test; it is removed when the test ends, also
+/// when it fails.
+fn tmp_root(name: &str) -> TempFolder {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let root = std::env::temp_dir()
         .join(format!("dsh-rs-escalation-{name}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
-    root
+    TempFolder::new(root)
 }
 
 /// The one session directory under the temp root, and its log file.

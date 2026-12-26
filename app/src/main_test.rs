@@ -21,6 +21,30 @@ use crate::sidebar::{end_mark, folder_display, sidebar_group, split_label_prefix
 use crate::widths::{apply_width_drag, resolve_reading_width,
                     resolve_sidebar_width};
 
+/// A temp folder that removes itself when the test ends, even on failure.
+struct TempFolder(std::path::PathBuf);
+
+impl TempFolder {
+    fn new(path: std::path::PathBuf) -> Self {
+        TempFolder(path)
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The nanoseconds of the clock: they keep the folder name unique across
+/// runs, so an old leftover never collides with a fresh test.
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos()
+}
+
 // ------------------------------------------------------------------
 // Sidebar task step 2: the row helpers. The clock time, the worked
 // label, the folder display and the status marks are pure functions;
@@ -290,15 +314,16 @@ fn silence_only_when_the_folder_is_the_named_folder_or_inside_it() {
 #[test]
 fn server_found_by_walking_up_from_the_app_directory() {
     let root = std::env::temp_dir().join(format!(
-        "dsh-app-resolve-{}-found",
-        std::process::id()
+        "dsh-app-resolve-{}-found-{}",
+        std::process::id(),
+        nanos()
     ));
     let bin = root.join("target/release/dsh-rs");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
     std::fs::write(&bin, b"").unwrap();
+    let _folder = TempFolder::new(root.clone());
     let start = root.join("app/target/release");
     assert_eq!(find_server_above(&start), Some(bin));
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// The debug build is found too: a tree with only the debug binary
@@ -306,14 +331,15 @@ fn server_found_by_walking_up_from_the_app_directory() {
 #[test]
 fn debug_build_is_found_too() {
     let root = std::env::temp_dir().join(format!(
-        "dsh-app-resolve-{}-debug",
-        std::process::id()
+        "dsh-app-resolve-{}-debug-{}",
+        std::process::id(),
+        nanos()
     ));
     let bin = root.join("target/debug/dsh-rs");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
     std::fs::write(&bin, b"").unwrap();
+    let _folder = TempFolder::new(root.clone());
     assert_eq!(find_server_above(&root), Some(bin));
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// No binary anywhere in the tree: the walk returns None, and the
@@ -321,12 +347,13 @@ fn debug_build_is_found_too() {
 #[test]
 fn no_server_in_the_tree_is_none() {
     let root = std::env::temp_dir().join(format!(
-        "dsh-app-resolve-{}-none",
-        std::process::id()
+        "dsh-app-resolve-{}-none-{}",
+        std::process::id(),
+        nanos()
     ));
     std::fs::create_dir_all(root.join("app/target/release")).unwrap();
+    let _folder = TempFolder::new(root.clone());
     assert_eq!(find_server_above(&root.join("app/target/release")), None);
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// `/compact` on its own, after a space, or across a line break compacts

@@ -153,13 +153,54 @@ fn fixture_cache(step: usize) -> Option<u64> {
     cached.filter(|value| *value > 0)
 }
 
-/// A unique temp root for one test; the caller removes it at the end.
-fn temp_root(name: &str) -> PathBuf {
+/// A temp folder that removes itself when the test ends, even on failure.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    fn new(path: PathBuf) -> Self {
+        TempFolder(path)
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TempFolder {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempFolder {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempFolder {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl std::fmt::Debug for TempFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+/// A unique temp root for one test; the folder is removed when the test
+/// ends, also when it fails.
+fn temp_root(name: &str) -> TempFolder {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let root =
         std::env::temp_dir().join(format!("dsh-rs-session-log-{name}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
-    root
+    TempFolder::new(root)
 }
 
 fn writer_options<'a>(root: &'a Path) -> WriterOptions<'a> {

@@ -80,11 +80,23 @@ fn serve_error_chunk(message: &str, code: i64) -> u16 {
 fn server_error_chunks_carry_the_message_and_the_retryability() {
     // HOME with an API key: client::call reads ~/.config/llama/api_key. One
     // test function sets the environment once; the parser test above never
-    // reads HOME.
-    let home = std::env::temp_dir().join("dsh-llm-errors-home");
-    let _ = fs::remove_dir_all(&home);
+    // reads HOME. The name carries the nanoseconds of the clock, so a
+    // folder left by an old run never collides, and the folder is removed
+    // when the test ends, also when it fails.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos();
+    let home = std::env::temp_dir().join(format!("dsh-llm-errors-home-{nanos}"));
     fs::create_dir_all(home.join(".config/llama")).expect("make the home dirs");
     fs::write(home.join(".config/llama/api_key"), "test-key\n").expect("write the key");
+    struct TempFolder(std::path::PathBuf);
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _folder = TempFolder(home.clone());
     std::env::set_var("HOME", &home);
 
     // Code 400: the message is the server's, and the call is not retryable.

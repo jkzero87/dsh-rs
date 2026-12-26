@@ -94,6 +94,30 @@ use super::sidebar::{RowTooltip, home_tilde, row_tooltip_lines};
 use super::strip::strip_tooltip_lines;
 use super::{ChatView, FailedKind, ModelAction, SessionRow};
 
+/// A temp folder that removes itself when the test ends, even on failure.
+struct TempFolder(std::path::PathBuf);
+
+impl TempFolder {
+    fn new(path: std::path::PathBuf) -> Self {
+        TempFolder(path)
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The nanoseconds of the clock: they keep the folder name unique across
+/// runs, so an old leftover never collides with a fresh test.
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos()
+}
+
 const CWD: &str = "/tmp/dsh-layout-test";
 const WIDTH: f32 = 960.;
 const HEIGHT: f32 = 700.;
@@ -8197,8 +8221,13 @@ async fn the_cards_stay_inside_the_box_at_both_widths(cx: &mut TestAppContext) {
 async fn dropping_an_image_and_a_file_gives_one_card_each(cx: &mut TestAppContext) {
     // The dropped files: a real png and a text file in a temp folder —
     // add_paths saves a copy of the image into the images folder.
-    let dir = std::env::temp_dir().join(format!("dsh-drop-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "dsh-drop-test-{}-{}",
+        std::process::id(),
+        nanos()
+    ));
     let _ = std::fs::create_dir_all(&dir);
+    let _folder = TempFolder::new(dir.clone());
     let image_path = dir.join("dropped.png");
     let _ = std::fs::write(&image_path, b"not really a png");
     let text_path = dir.join("dropped-note.txt");
@@ -8350,8 +8379,13 @@ async fn the_same_file_twice_gives_one_card(cx: &mut TestAppContext) {
 async fn the_same_image_twice_gives_one_card(cx: &mut TestAppContext) {
     // The dropped image: a file in a temp folder — add_paths saves a copy
     // of it into the images folder.
-    let dir = std::env::temp_dir().join(format!("dsh-drop-twice-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "dsh-drop-twice-{}-{}",
+        std::process::id(),
+        nanos()
+    ));
     let _ = std::fs::create_dir_all(&dir);
+    let _folder = TempFolder::new(dir.clone());
     let image_path = dir.join("dropped.png");
     let _ = std::fs::write(&image_path, b"not really a png");
 
@@ -10271,11 +10305,12 @@ async fn ctrl_k_focuses_the_search_field(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn a_content_only_hit_appears_under_in_conversations(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!(
-        "dsh-rs-session-search-conversations-{}",
-        std::process::id()
+        "dsh-rs-session-search-conversations-{}-{}",
+        std::process::id(),
+        nanos()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create the test dir");
+    let _folder = TempFolder::new(dir.clone());
     let rec = dir.join("frames.txt");
     let list = write_action_list(&dir, action_list_items());
     let record = rec.to_string_lossy().to_string();
@@ -10398,11 +10433,12 @@ fn menu_item(window: &mut Window, label: &str, cx: &mut App) -> ElementSnapshot 
 #[gpui_kit::test]
 async fn row_menu_opens_from_a_right_click(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!(
-        "dsh-rs-session-actions-rightclick-{}",
-        std::process::id()
+        "dsh-rs-session-actions-rightclick-{}-{}",
+        std::process::id(),
+        nanos()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create the test dir");
+    let _folder = TempFolder::new(dir.clone());
     let rec = dir.join("frames.txt");
     let list = write_action_list(&dir, action_list_items());
     let record = rec.to_string_lossy().to_string();
@@ -10491,11 +10527,12 @@ async fn row_menu_opens_from_a_right_click(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn row_menu_opens_from_the_hover_dots_button(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!(
-        "dsh-rs-session-actions-dots-{}",
-        std::process::id()
+        "dsh-rs-session-actions-dots-{}-{}",
+        std::process::id(),
+        nanos()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create the test dir");
+    let _folder = TempFolder::new(dir.clone());
     let rec = dir.join("frames.txt");
     let list = write_action_list(&dir, action_list_items());
     let record = rec.to_string_lossy().to_string();

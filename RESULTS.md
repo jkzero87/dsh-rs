@@ -4718,3 +4718,23 @@ The goal: with 263 rows, a frame costs at most 1.3 times what it costs
 with 0 rows. It costs 1.18 times. Met — the 263-row frame went from
 6.49 times to 1.18 times the 0-row frame, and hiding the sidebar now
 removes 25.1% of a 263-row frame instead of 86.7%.
+
+### The window with the new sidebar during the test fix (2026-12-26)
+
+`top -b -d 2 -H -p 490583` on the running window (12 logical CPUs), one
+sample every 2 s, the first iteration of each phase dropped (it is the
+cumulative average since process start). The phases: `cargo test
+--release` runs and checks (command), one `sleep 20` (sleep), and the
+agent's own replies and edits (writing).
+
+| Phase | Samples | Main thread average %CPU | Main thread highest | Process sum average | Sum / 12 average | Sum / 12 highest |
+|---|---|---|---|---|---|---|
+| command (cargo) | 71 | 8.3% | 24.0% | 8.5% | 0.71% | 2.08% |
+| sleep 20 | 11 | 3.2% | 18.0% | 3.3% | 0.27% | 1.54% |
+| writing | 9 | 16.0% | 18.5% | 16.4% | 1.37% | 1.58% |
+
+The rule, fixed before the run: over 36% of one thread on average in the
+writing phase, the needle becomes its own view; else it stays as it is.
+The writing phase averages 16.0% of one thread (1.37% over the 12
+threads), under the 36% threshold. The rule does not fire: the needle
+stays as it is.

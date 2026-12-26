@@ -13,24 +13,60 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// A temp folder that removes itself when the test ends, even on failure.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    fn new(path: PathBuf) -> Self {
+        TempFolder(path)
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TempFolder {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for TempFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+/// The nanoseconds of the clock: they keep the folder name unique across
+/// runs, so an old leftover never collides with a fresh test.
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos()
+}
+
 /// A fresh temp directory under the cargo target tmpdir, canonicalized.
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = fs::remove_dir_all(&dir);
+fn temp_dir(name: &str) -> TempFolder {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", nanos()));
     fs::create_dir_all(&dir).expect("temp dir");
-    dir.canonicalize().expect("real path")
+    TempFolder::new(dir.canonicalize().expect("real path"))
 }
 
 /// A fresh temp directory outside the repository, so the project-root walk
 /// never meets a `.git` marker above it: /tmp holds none.
-fn outside_repo_dir(name: &str) -> PathBuf {
+fn outside_repo_dir(name: &str) -> TempFolder {
     let dir = std::env::temp_dir().join(format!(
-        "dsh-rs-instructions-{name}-{}",
-        std::process::id()
+        "dsh-rs-instructions-{name}-{}-{}",
+        std::process::id(),
+        nanos()
     ));
-    let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("temp dir");
-    dir.canonicalize().expect("real path")
+    TempFolder::new(dir.canonicalize().expect("real path"))
 }
 
 fn write(path: &Path, content: &str) {

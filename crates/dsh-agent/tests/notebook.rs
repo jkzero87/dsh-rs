@@ -30,16 +30,50 @@ fn head() -> RequestHead {
     }
 }
 
-/// A fresh folder of this test under the target's temporary one.
-fn folder(name: &str) -> PathBuf {
+/// A temp folder that removes itself when the test ends, even on failure.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    fn new(path: PathBuf) -> Self {
+        TempFolder(path)
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TempFolder {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for TempFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+/// A fresh folder of this test under the target's temporary one: the name
+/// carries the nanoseconds of the clock, so an old run that left a folder
+/// behind never collides, and the folder goes away when the test ends.
+fn folder(name: &str) -> TempFolder {
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos();
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "notebook-{name}-{}-{}",
+        "notebook-{name}-{}-{}-{nanos}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).expect("the test folder is created");
-    dir.canonicalize().expect("the test folder is there")
+    TempFolder::new(dir.canonicalize().expect("the test folder is there"))
 }
 
 type Shared = Rc<RefCell<Notebook>>;

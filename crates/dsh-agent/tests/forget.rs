@@ -36,20 +36,47 @@ impl Summarizer for NoSummary {
 }
 
 /// One session at one token per byte: the log and the conversation get the
-/// same messages, as the loop gives them.
+/// same messages, as the loop gives them. The folder goes away when the
+/// session ends, also when the test fails.
 struct Session {
     cwd: PathBuf,
     live: Conversation,
     log: SessionWriter,
     notebook: Rc<RefCell<Notebook>>,
     steps: u64,
+    _folder: TempFolder,
+}
+
+/// A temp folder that removes itself when it is dropped, even on failure.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    fn new(path: PathBuf) -> Self {
+        TempFolder(path)
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::fmt::Debug for TempFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
 }
 
 impl Session {
     fn new(name: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_nanos();
         let cwd = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "forget-{name}-{}-{}",
+            "forget-{name}-{}-{}-{nanos}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -69,7 +96,15 @@ impl Session {
         let mut live = Conversation::new(&head());
         log.user_message(1, "the task", "user");
         live.push(&Message::User("the task".to_string()));
-        Session { cwd, live, log, notebook, steps: 0 }
+        let folder = TempFolder::new(cwd.clone());
+        Session {
+            cwd,
+            live,
+            log,
+            notebook,
+            steps: 0,
+            _folder: folder,
+        }
     }
 
     /// One reply that thinks and calls a tool, and the tool's result.

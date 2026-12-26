@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -209,10 +209,57 @@ fn write_escalation_turn(target: &Path, content: &str) -> Turn {
     }
 }
 
-fn workspace(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("workspace");
+/// A temp folder that removes itself when the test ends, even on failure.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    fn new(path: PathBuf) -> Self {
+        TempFolder(path)
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TempFolder {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for TempFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl AsRef<Path> for TempFolder {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempFolder {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+/// The nanoseconds of the clock: they keep the folder name unique across
+/// runs, so an old leftover never collides with a fresh test.
+fn nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos()
+}
+
+fn workspace(name: &str) -> TempFolder {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", nanos()));
     // The AGENTS.md search walks up from the working directory and stops at
     // a .git. The empty one here ends the walk inside the test folder, so
     // this repo's AGENTS.md (and any home above it) never enters the test
@@ -224,7 +271,7 @@ fn workspace(name: &str) -> PathBuf {
     // says so through its .gitignore — the same mechanism the snapshot
     // respects in production.
     fs::write(dir.join(".gitignore"), "sessions/\nsessions-c/\n").expect("the test .gitignore");
-    dir.canonicalize().expect("real path")
+    TempFolder::new(dir.canonicalize().expect("real path"))
 }
 
 /// The instruction loader reads the user-global AGENTS.md from the harness
@@ -238,8 +285,18 @@ fn pin_empty_instructions_home() {
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let home = HOME.get_or_init(|| {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("instructions-empty-home");
-        let _ = fs::remove_dir_all(&dir);
+        // The pin lives for this process only: sweep the homes older runs
+        // left behind, so target/tmp does not grow one folder per run.
+        if let Ok(entries) = fs::read_dir(PathBuf::from(env!("CARGO_TARGET_TMPDIR"))) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("instructions-empty-home-") {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let dir =
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("instructions-empty-home-{}", nanos()));
         fs::create_dir_all(&dir).expect("empty instructions home");
         dir
     });
@@ -668,6 +725,16 @@ fn spawn_with_factory(
     library: Option<PathBuf>,
 ) -> Server {
     pin_empty_instructions_home();
+    // The snapshot root is one fixed folder shared by every server test,
+    // and its git dirs are hashed per session folder, so each run would
+    // add a fresh set. Sweep what older runs left, once per process and
+    // before any server starts writing (get_or_init blocks the others).
+    static SNAPSHOT_SWEEP: OnceLock<PathBuf> = OnceLock::new();
+    let _ = SNAPSHOT_SWEEP.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("snapshots-serve");
+        let _ = fs::remove_dir_all(&root);
+        root
+    });
     let (client_end, server_in) = Chan::pair();
     let (server_out, client_read_end) = Chan::pair();
 
@@ -6679,12 +6746,12 @@ fn wait_for_lines(path: &Path, count: usize, timeout: Duration) -> Vec<String> {
 /// through a marker file. The script holds an `O_EXCL` lock while it runs:
 /// a second run at the same time appends `OVERLAP` instead of `RUN`, then
 /// sleeps a moment and releases the lock. With `fail` it exits non-zero
-/// without writing a `RUN` line. Returns the folder and the marker file.
-/// The `name` must differ from any `workspace` name in the same test: the
-/// workspace helper removes its folder of the same name.
-fn fake_library_for_refresh(name: &str, fail: bool) -> (PathBuf, PathBuf) {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = fs::remove_dir_all(&dir);
+/// without writing a `RUN` line. Returns the folder guard and the marker
+/// file; the folder name carries the nanoseconds of the clock, so an old
+/// leftover never collides, and it is removed when the test ends.
+fn fake_library_for_refresh(name: &str, fail: bool) -> (TempFolder, PathBuf) {
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}-{}", std::process::id(), nanos()));
     let src = dir.join("src");
     fs::create_dir_all(&src).expect("library src");
     fs::write(src.join("cli.py"), "# the library CLI\n").expect("cli.py");
@@ -6718,7 +6785,7 @@ os.unlink(LOCK)
         ),
     )
     .expect("refresh.py");
-    (dir, marker)
+    (TempFolder::new(dir), marker)
 }
 
 /// Starts `serve` over the in-memory channels with a scripted model and a
@@ -6759,7 +6826,7 @@ fn the_library_refreshes_at_start_and_after_a_turn() {
     let mut server = spawn_server_with_library(
         vec![text_turn("hi there")],
         dir.join("sessions"),
-        library,
+        library.to_path_buf(),
     );
     initialize(&mut server, &dir, false);
     prompt(&server, 1, "s1", "hello");
@@ -6787,7 +6854,7 @@ fn a_failing_refresh_changes_nothing_in_the_answers() {
     let mut server = spawn_server_with_library(
         vec![text_turn("hi there")],
         dir.join("sessions"),
-        library,
+        library.to_path_buf(),
     );
     initialize(&mut server, &dir, false);
     prompt(&server, 1, "s1", "hello");
@@ -7951,7 +8018,7 @@ fn priced_usage() -> Value {
 /// compaction, from any turn, live or resumed.
 const OPENING_MARKER: &str = "OPENING-MARKER-KEEP-ME";
 
-fn workspace_with_agents_md(name: &str) -> PathBuf {
+fn workspace_with_agents_md(name: &str) -> TempFolder {
     let dir = workspace(name);
     fs::write(
         dir.join("AGENTS.md"),
@@ -8693,18 +8760,14 @@ fn an_ondemand_compact_without_a_basis_flags_the_figures_as_estimated() {
 /// A private directory under /tmp for a `files/list` test. /tmp sits outside
 /// any git work tree, so a walk test really walks; the name carries the
 /// process id and the nanosecond clock so parallel tests never collide.
-fn files_list_dir(name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the clock is after the epoch")
-        .as_nanos();
+fn files_list_dir(name: &str) -> TempFolder {
     let dir = std::env::temp_dir().join(format!(
-        "dsh-files-list-{name}-{}-{nanos}",
-        std::process::id()
+        "dsh-files-list-{name}-{}-{}",
+        std::process::id(),
+        nanos()
     ));
-    let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("the files/list workspace is created");
-    dir
+    TempFolder::new(dir)
 }
 
 /// One `files/list` request and its answer, sent and received in order so the

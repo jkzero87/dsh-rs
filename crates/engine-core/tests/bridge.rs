@@ -484,8 +484,22 @@ fn an_error_from_decode_comes_back_with_its_text() {
 
 #[test]
 fn e5_main_writes_the_comparison_line_for_a_third_token_that_differs() {
-    let dir = std::env::temp_dir().join(format!("e5-bridge-{}", std::process::id()));
+    // The name carries the nanoseconds of the clock, so a folder left by an
+    // old run never collides, and the folder is removed when the test ends,
+    // also when it fails.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("e5-bridge-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("the temp dir");
+    struct TempFolder(std::path::PathBuf);
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _folder = TempFolder(dir.clone());
     let requests = dir.join("requests.jsonl");
     let out = dir.join("out.jsonl");
     std::fs::write(
@@ -522,10 +536,6 @@ fn e5_main_writes_the_comparison_line_for_a_third_token_that_differs() {
     assert_eq!(value["top20"].as_array().map(|a| a.len()), Some(20));
     assert!(value["prompt_ms"].is_number());
     assert!(value["decode_ms"].is_number());
-
-    std::fs::remove_file(&requests).expect("the requests file goes");
-    std::fs::remove_file(&out).expect("the output file goes");
-    std::fs::remove_dir(&dir).expect("the temp dir goes");
 }
 
 #[test]
