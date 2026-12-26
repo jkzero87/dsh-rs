@@ -50,12 +50,24 @@ import statistics
 
 LINE = re.compile(r"^(\d+): ")
 GROUPS = ["0", "1-2", "3+"]
+FORGOT_GROUPS = ["1-2", "3-5", "6+"]
 SEPARATOR = re.compile(r"\n|;|&&|\|\|")
 BASH_READ = re.compile(r"^\s*(?:sed\s+-n|cat|head|tail)\s+(?!.*<<)[^|>]*[\w./~]")
 
 
 def group_of(compactions):
     return "0" if compactions == 0 else "1-2" if compactions <= 2 else "3+"
+
+
+def forgot_group(forgotten):
+    """How many times the session forgot: summaries plus prune batches."""
+    if forgotten <= 0:
+        return None
+    if forgotten <= 2:
+        return "1-2"
+    if forgotten <= 5:
+        return "3-5"
+    return "6+"
 
 
 def result_text(event):
@@ -213,6 +225,17 @@ def decide(sessions):
         forgot = share_of([s for s in part if s["compactions"] or s["batches"]], "forgot")
         only = share_of([s for s in part if s["compactions"]], "clean")
         print(f"  {title:<14}{forgot}   counting summaries only {only}")
+    print("read again after forgotten, by how many times the session forgot (summaries + prune batches):")
+    print(f"  {'':<14}" + "".join(f"{g:>15}" for g in FORGOT_GROUPS))
+    for title, by_use in kinds:
+        part = [s for s in sessions if s["by_use"] == by_use]
+        cells = ""
+        for group in FORGOT_GROUPS:
+            members = [s for s in part if forgot_group(s["compactions"] + s["batches"]) == group]
+            chars = sum(s["chars"] for s in members)
+            cell = f"{100 * sum(s['forgot'] for s in members) / chars:.1f}% ({len(members)})" if chars else "-"
+            cells += f"{cell:>15}"
+        print(f"  {title:<14}{cells}")
     print("thinking tokens per step, sessions with a prune, before and after their first one:")
     for title, by_use in kinds:
         part = [s for s in sessions if s["by_use"] == by_use and s["batches"]]
