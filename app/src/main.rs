@@ -1049,10 +1049,11 @@ impl ChatView {
     /// needle and calls `cx.notify()`, with a generation as
     /// [`ChatView::ensure_tick`] has: a superseded loop exits at its next
     /// wake, so at most one loop is ever notifying. It starts when a turn
-    /// starts, when the target changes or with the sweep; it exits when no
-    /// turn runs and the needle is still — `abs(target - x) < 0.3` and
-    /// `abs(v) < 0.5` — then `x = target, v = 0`. No loop may be alive
-    /// while the needle is still.
+    /// starts, when the target changes or with the sweep; it exits when
+    /// there is no live rate, no sweep and the needle is still — `abs(
+    /// target - x) < 0.3` and `abs(v) < 0.5` — also while a turn runs;
+    /// the next delta starts it again. Then `x = target, v = 0`. No loop
+    /// may be alive while the needle is still.
     fn ensure_needle_loop(&mut self, cx: &mut Context<Self>) {
         self.needle_generation += 1;
         self.needle_loop_alive = true;
@@ -1074,8 +1075,9 @@ impl ChatView {
     /// One wake of the needle loop: advance the needle toward its target
     /// over the real elapsed time, refresh the number, and tell whether
     /// the loop must keep running. `false` — the loop exits — when its
-    /// generation went stale, or when no turn runs and the needle is
-    /// still: `abs(target - x) < 0.3` and `abs(v) < 0.5`; then
+    /// generation went stale, or when there is no live rate, no sweep and
+    /// the needle is still: `abs(target - x) < 0.3` and `abs(v) < 0.5` —
+    /// also while a turn runs; the next delta starts it again. Then
     /// `x = target, v = 0` and no loop is left alive.
     fn needle_tick(&mut self, generation: u64, cx: &mut Context<Self>) -> bool {
         if generation != self.needle_generation {
@@ -1097,7 +1099,8 @@ impl ChatView {
         }
         self.needle_last = now;
         self.needle_last_target = target;
-        let still = !self.active_running()
+        let still = self.active_live_rate(now).is_none()
+            && self.needle_sweep.is_none()
             && (target - self.needle.x).abs() < 0.3
             && self.needle.v.abs() < 0.5;
         if still {
@@ -1110,12 +1113,13 @@ impl ChatView {
         !still
     }
 
-    /// The 2026-12-26 task: the needle's target in tok/s. The live rate
-    /// while there is one; else the last finished step's rate while the
-    /// turn runs; else 0 — once the turn has ended or when there is no
-    /// rate yet. The ignition sweep, when it runs, replaces the target:
-    /// its target goes 0 -> 400 -> 0 in [`SWEEP_DURATION`], and a live
-    /// rate that arrives during it ends it.
+    /// The 2026-12-26 task: the needle's target in tok/s — the sweep,
+    /// else the live rate, else 0. The last finished step's rate is no
+    /// longer a target: while the model is not writing the target is 0
+    /// and the number shows 0 ("—" only while the session has no rate
+    /// yet). The ignition sweep, when it runs, replaces the target: its
+    /// target goes 0 -> 400 -> 0 in [`SWEEP_DURATION`], and a live rate
+    /// that arrives during it ends it.
     fn needle_target(&mut self, now: Instant) -> f32 {
         // A live rate that arrives during the sweep ends it; so does its
         // 1.2 s.
@@ -1131,15 +1135,7 @@ impl ChatView {
         let Some(chat) = self.active_chat() else {
             return 0.0;
         };
-        if let Some(live) = chat.state.live_rate(now) {
-            return live;
-        }
-        if chat.running {
-            if let Some(rate) = chat.state.tok_per_s {
-                return rate as f32;
-            }
-        }
-        0.0
+        chat.state.live_rate(now).unwrap_or(0.0)
     }
 
     /// The active session's live rate at `now` — `None` with no session.
@@ -1149,8 +1145,10 @@ impl ChatView {
 
     /// The 2026-12-26 task: after a session event that can move the
     /// needle's target. The loop starts when a turn starts, when the
-    /// target changes or with the sweep; it exits itself when the needle
-    /// is still, so no loop is left alive while it is.
+    /// target changes or with the sweep; it exits itself when there is no
+    /// live rate, no sweep and the needle is still — also while a turn
+    /// runs — so the next delta starts it again and no loop is left alive
+    /// while the needle is still.
     fn refresh_needle(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         let target = self.needle_target(now);

@@ -23,7 +23,7 @@ pub fn needle_angle(rate: f32) -> f32 {
 /// figures: W = 12.0, Z = 0.55. [`Needle::advance`] integrates the real
 /// elapsed time in sub-steps, so the motion looks the same at 60, 145
 /// and 165 Hz. The needle overshoots a little, settles, and trembles
-/// while the agent works — the tremble lives in [`tremble`], added only
+/// while the model writes — the tremble lives in [`tremble`], added only
 /// when drawing, never to `x`.
 pub struct Needle {
     pub x: f32,
@@ -72,15 +72,14 @@ pub fn tremble(t: f32, amplitude: f32) -> f32 {
     amplitude * (0.6 * (two_pi * 3.1 * t).sin() + 0.4 * (two_pi * 7.3 * t + 1.0).sin())
 }
 
-/// The tremble's amplitude in tok/s: 2.5 while there is a live rate,
-/// 1.2 while the turn runs without one, 0 when no turn runs.
-pub fn tremble_amplitude(turn_running: bool, live: Option<f32>) -> f32 {
-    if !turn_running {
-        0.0
-    } else if live.is_some() {
+/// The tremble's amplitude in tok/s: 2.5 while there is a live rate, 0
+/// without one — also while a turn runs (the 2026-12-26 task: the tremble
+/// only while the model is writing).
+pub fn tremble_amplitude(live: Option<f32>) -> f32 {
+    if live.is_some() {
         2.5
     } else {
-        1.2
+        0.0
     }
 }
 
@@ -407,13 +406,10 @@ mod tests {
     }
 
     /// The 2026-12-26 task: the tremble's amplitude — 2.5 while there is
-    /// a live rate, 1.2 while the turn runs without one, 0 when no turn
-    /// runs.
+    /// a live rate, 0 without one, also while a turn runs.
     #[test]
-    fn tremble_amplitude_follows_the_turn() {
-        assert!((tremble_amplitude(true, Some(100.0)) - 2.5).abs() < 1e-6);
-        assert!((tremble_amplitude(true, None) - 1.2).abs() < 1e-6);
-        assert_eq!(tremble_amplitude(false, Some(100.0)), 0.0);
-        assert_eq!(tremble_amplitude(false, None), 0.0);
+    fn tremble_amplitude_follows_the_live_rate() {
+        assert!((tremble_amplitude(Some(100.0)) - 2.5).abs() < 1e-6);
+        assert_eq!(tremble_amplitude(None), 0.0);
     }
 }

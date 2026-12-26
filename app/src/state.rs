@@ -1753,7 +1753,7 @@ impl ChatState {
     /// The 2026-12-26 task: the live rate — the tokens per second the
     /// stream is producing now, estimated from characters: the window's
     /// characters (the last 1000 ms) times tokens per character, over the
-    /// window's real length in seconds. `None` before 300 ms of deltas —
+    /// window's real length in seconds. `None` before 200 ms of deltas —
     /// too little to estimate — and `None` when the last delta is older
     /// than 600 ms — the stream paused. The time is an argument, so the
     /// tests need no sleeping.
@@ -1776,8 +1776,8 @@ impl ChatState {
         }
         let oldest = oldest?;
         let span = now.duration_since(oldest);
-        // Before 300 ms of deltas: too little to estimate.
-        if span.as_millis() < 300 {
+        // Before 200 ms of deltas: too little to estimate.
+        if span.as_millis() < 200 {
             return None;
         }
         Some(chars as f32 * self.tokens_per_char() / span.as_secs_f32())
@@ -4293,7 +4293,7 @@ mod tests {
     }
 
     /// The 2026-12-26 task: the live rate's edges — no estimate before
-    /// 300 ms of deltas, none when the last delta is older than 600 ms,
+    /// 200 ms of deltas, none when the last delta is older than 600 ms,
     /// and a reset, the step's end and the turn's end clear the window.
     #[test]
     fn live_rate_pauses_resets_and_ends_carry_none() {
@@ -4301,13 +4301,13 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut st = ChatState::new("");
 
-        // Two deltas 150 ms apart: the window is 150 ms long — under the
-        // 300 ms floor, no estimate.
+        // Two deltas 150 ms apart, read 190 ms after the first: the
+        // window is 190 ms long — under the 200 ms floor, no estimate.
         st.apply_delta(1, "text", &"a".repeat(100), at(0));
         st.apply_delta(1, "text", &"a".repeat(100), at(150));
-        assert_eq!(st.live_rate(at(200)), None);
+        assert_eq!(st.live_rate(at(190)), None);
 
-        // A third delta pushes the window past 300 ms: a rate appears.
+        // A third delta pushes the window past the floor: a rate appears.
         st.apply_delta(1, "text", &"a".repeat(100), at(300));
         assert!(st.live_rate(at(350)).is_some());
 

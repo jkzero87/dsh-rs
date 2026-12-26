@@ -2110,14 +2110,13 @@ impl ChatView {
         // average, the cache share, the "last 30 steps" caption and today's
         // column chart.
         // The 2026-12-26 task: the needle's tremble — added only when
-        // drawing: 2.5 while there is a live rate, 1.2 while the turn runs
-        // without one, 0 when no turn runs; no tremble under
-        // `App::reduce_motion()`.
+        // drawing: 2.5 while there is a live rate, 0 without one — also
+        // while a turn runs; no tremble under `App::reduce_motion()`.
         let live = self
             .active_chat()
             .and_then(|chat| chat.state.live_rate(Instant::now()));
         let tremble_amp = if motion {
-            crate::gauge::tremble_amplitude(running, live)
+            crate::gauge::tremble_amplitude(live)
         } else {
             0.0
         };
