@@ -4442,6 +4442,19 @@ thinking tokens per step, sessions with a prune, before and after their first on
 
 1.7% was read again, over the 10 sessions: at the limit 10.6% or less it stays, and the baseline was 21.2% over 70 sessions. Above 15.9% the rule removes it; in between, 10 sessions more. It stays. The second number, 579 -> 955 (+65%), is no longer comparable (above): the engine closes long thoughts itself, so it is reported, not used.
 
+**Audit, 2026-12-25**
+
+The 1.7% came from the first 10 sessions, most of them short. `python3 tools/reread.py -n 250`, the share of what is read again after it was forgotten, files not edited in between, over both kinds:
+
+| kind | overall | 1-2 forgets | 3-5 forgets | 6+ forgets |
+| --- | ---: | ---: | ---: | ---: |
+| prune by use | 22.2% (27 sessions) | 1.8% (12) | 20.7% (5) | 31.9% (10) |
+| before it | 21.0% (72 sessions) | 6.0% (27) | 17.7% (19) | 25.8% (26) |
+
+The gain shows only in short sessions. A session that forgot once or twice re-reads 1.8% (prune by use) or 6.0% (older); one that forgot six times or more re-reads 31.9% or 25.8%. Long sessions do not improve. The reason is that in a long session each prune frees less than the one before — the first frees about 28k tokens, later ones about 11k — because old leftovers are never cleaned, so the code that was just read is let go again and again. The 1.7% verdict above does not hold for long sessions: it measured the short sessions the rule helps.
+
+What Part 1 changes: a prune alone is now accepted when it lands at or below 0.8 of the trigger (a named constant, was 0.9 inline), and the older harness notes — the notebook and todo-reminder messages a newer one replaces — give way to the newest, logged as notes-mode prunes so a resume rebuilds the same bytes. This cleans the leftovers the long sessions pile up; whether it moves the 6+ group is measured again after 10 sessions with 6 or more prunes on the new engine (PLAN.md).
+
 ## Close a thought that only repeats itself (2026-12-24)
 
 `python3 tools/think_stop.py --until 2026-12-24T19:40`, no model. Every policy gives a cut point, or none, for the replies with more than 6,000 characters of reasoning. `saved` is a share of all the model time. `code` is the cut replies that write code and lose an identifier, over the cut replies that write code; `ids` is the mean of such identifiers.

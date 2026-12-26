@@ -161,6 +161,7 @@ Done today, each with its commit:
 - The own draft model waits for more data; v3 stays in use.
 - think-stop stays on; that it saves time is not shown yet.
 - Model choice (item 4 of "Order of work").
+- Forget by use: measure again after 10 sessions with 6 or more prunes on the new engine.
 
 ## Order of work
 
