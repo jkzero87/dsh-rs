@@ -784,27 +784,10 @@ pub fn dock_textbox_focus() -> Hsla {
 
 /// The composer card's focused border (Neon over darkness, Juan
 /// 2026-12-24): `#22E4F2` at alpha `0xB3` — the session composer's card
-/// lights up while its text box has the focus.
+/// lights up while its text box has the focus. New dock step 1/3: the card
+/// is gone; the colour draws the 1 px focus line under the text row.
 pub fn dock_card_focus_border() -> Hsla {
     nn_hex(0x22E4F2, 0xB3)
-}
-
-/// The composer card's focused shadow (Neon over darkness, Juan
-/// 2026-12-24): `#22E4F2` at alpha `0x2E`, drawn as a 10 px blur with no
-/// offset (main.rs).
-pub fn dock_card_focus_glow() -> Hsla {
-    nn_hex(0x22E4F2, 0x2E)
-}
-
-// Window dock card task: the text box and its controls share one card —
-// `#02060A` background (Neon over darkness, Juan 2026-12-24; it was
-// `#030B10`), a 1 px border (the text box's resting or focused border) and
-// radius 10. The controls are plain 15 px text on it, each with a
-// `#12303A` hover background at radius 6.
-/// The dock card's background — the one surface behind the text box and the
-/// controls row: `#02060A` (Neon over darkness, Juan 2026-12-24).
-pub fn dock_card_bg() -> Hsla {
-    Hsla::from(rgb(0x02060A))
 }
 
 /// The dock controls' plain text — the folder: `#39E58C` (Rustia, Juan
@@ -1045,8 +1028,9 @@ mod tests {
     use super::{
         nn_accent, nn_accent_foreground, nn_amber, nn_bg, nn_card_solid, nn_cyan, nn_diff_add_bg,
         nn_diff_add_fg, nn_diff_del_bg, nn_diff_del_fg, nn_dim_ink, nn_effort_high, nn_effort_low,
-        nn_effort_xhigh, nn_hud_label, nn_ink, nn_magenta, nn_table_head, register_embedded_fonts,
-        dock_bg_top, dock_card_bg, dock_cell_context_color, dock_cell_context_tint, dock_cell_muted,
+        nn_effort_xhigh, nn_hud_label, nn_ink, nn_magenta, nn_start_card_bg, nn_table_head,
+        register_embedded_fonts, dock_bg_top, dock_cell_context_color, dock_cell_context_tint,
+        dock_cell_muted,
         dock_cell_speed_color, dock_cell_speed_tint, dock_send_bg, dock_stop_bg, dock_tag_bg,
         dock_tag_text, dock_textbox_bg, DOSSIS_FAMILY, MONO,
     };
@@ -1365,7 +1349,10 @@ mod tests {
     // the distinctness compares the four channels.
     #[test]
     fn effort_colours_are_distinct_and_read_on_the_card() {
-        let card = dock_card_bg();
+        // New dock step 1/3: the dock card is gone; the start card is the
+        // near-black card that remains (#02060A at alpha 0xEB — the same
+        // RGB as the dock card wore).
+        let card = nn_start_card_bg();
         let key = |c: Hsla| (c.h, c.s, c.l, c.a);
         let (low, high, xhigh) = (nn_effort_low(), nn_effort_high(), nn_effort_xhigh());
         assert_ne!(key(low), key(high), "low and high effort colours are equal");

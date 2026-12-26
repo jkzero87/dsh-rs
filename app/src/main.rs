@@ -2294,6 +2294,22 @@ impl Render for ChatView {
         // standalone card that used to sit above the composer is gone.
 
         let empty_session = self.active_items().is_empty();
+        // New dock step 1/3: the dock's width — the chat column's width,
+        // the window minus the sidebar and an open file panel. Under
+        // 700 px the dock keeps today's arrangement of the two parts; at
+        // 700 px or more the SPEED cell stands at the right, full height.
+        let dock_room = f32::from(window.bounds().size.width)
+            - if self.sidebar {
+                sidebar_width
+            } else {
+                0.
+            };
+        let dock_panel = if self.file_panel.is_some() && !self.settings_open {
+            file_panel::panel_width(dock_room, self.file_panel_width_pref)
+        } else {
+            0.
+        };
+        let dock_narrow = dock_room - dock_panel < 700.;
         // Status strip task STEP 3: the empty session carries its status
         // text under the centred block, as the footer did; the session
         // with messages carries the cells in the bottom dock (below).
@@ -2304,6 +2320,7 @@ impl Render for ChatView {
             probe.clone(),
             self.text_probe.clone(),
             weak.clone(),
+            dock_narrow,
         );
 
         // Window dock task STEP 2: the conversation area and the bottom
@@ -2448,6 +2465,13 @@ impl Render for ChatView {
             // Status strip task STEP 3: the empty session's strip keeps the
             // footer's place — the status text under the centred block.
             if let Some(strip) = strip {
+                // New dock step 1/3: an empty session only draws the one-line
+                // status — the cells belong to the dock, which an empty
+                // session does not have.
+                let strip_el = match strip {
+                    crate::strip::StripParts::Line(line) => line,
+                    crate::strip::StripParts::Cells { .. } => div().into_any_element(),
+                };
                 chat_column = chat_column.child(
                     div()
                         .w_full()
@@ -2457,7 +2481,7 @@ impl Render for ChatView {
                             div()
                                 .w_full()
                                 .max_w(px(reading_width))
-                                .child(strip),
+                                .child(strip_el),
                         ),
                 );
             }
@@ -2584,16 +2608,13 @@ impl Render for ChatView {
             // the dock's bottom edge is the window's bottom edge. Dragging
             // the reading width moves nothing here — the dock's width is the
             // chat area's width. It is the chat column's last child.
-            let (task_line, text_box, controls_row) =
+            let (task_line, text_row, controls_row) =
                 self.composer_rows(window, cx, weak.clone(), probe.clone(), &tokens, true);
-            // Window dock card task point 1: the text box and its controls
-            // become one card — `#02060A` (Neon over darkness, Juan
-            // 2026-12-24; it was `#030B10`), a 1 px border (the text box's
-            // resting border; while focused, `#22E4F2` at alpha `0xB3`
-            // with a `#22E4F2` `0x2E` glow of 10 px blur — Neon over
-            // darkness, Juan 2026-12-24), radius 10, 12 px on the sides and
-            // 8 px at the bottom. The card clips nothing, so the "@" popup
-            // still opens above it.
+            // New dock step 1/3: the card around the text box is gone — its
+            // background, side borders, radius and shadow. The focus is a
+            // 1 px line under the text row, in the colours the card's border
+            // already picked: `#22E4F2` at alpha `0xB3` while the box has
+            // the focus, `#124752` at rest.
             let composer_focused = self
                 .textarea
                 .read(cx)
@@ -2604,6 +2625,34 @@ impl Render for ChatView {
                 theme::dock_card_focus_border()
             } else {
                 theme::dock_textbox_border()
+            };
+            // The composer rows — the task line when there is one, the text
+            // row, the 1 px focus line, the controls row — probed as
+            // `composer`, as today.
+            let composer_rows_el = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("composer".into(), bounds);
+                    }
+                })
+                .when_some(task_line, |this, line| this.child(line))
+                .child(text_row)
+                .child(div().w_full().h(px(1.)).bg(card_border))
+                .child(controls_row);
+            // New dock step 1/3: the two parts of the strip, apart — the
+            // dock places each one. The dock only exists in a session with
+            // messages, so the line variant never reaches the dock; it is
+            // placed like the old one-line footer all the same.
+            let (context_el, speed_el, line_el) = match strip.take() {
+                Some(crate::strip::StripParts::Cells { context, speed }) => {
+                    (Some(context), Some(speed), None)
+                }
+                Some(crate::strip::StripParts::Line(line)) => (None, None, Some(line)),
+                None => (None, None, None),
             };
             let dock = div()
                 .id("bottom-dock")
@@ -2647,68 +2696,73 @@ impl Render for ChatView {
                         )
                         .blur_radius(px(8.))]),
                 )
-                .child(
-                    // Dock-polish task STEP 1: the composer rows keep the
-                    // dock's 18 px side padding and the 6 px above the first
-                    // row. Window task (Juan 2026-12-23): the card below
-                    // carries 10 px of space to the CONTEXT, TOKENS and
-                    // SPEED cells — they touched before.
-                    div()
+                // New dock step 1/3: under the 2 px top edge, one row. At
+                // 700 px of dock or more: the left column (flex_1, min_w_0)
+                // — the composer rows and, at its bottom, the CONTEXT part —
+                // then the 1 px separator and the SPEED cell, 400 px wide,
+                // as tall as the whole row. Under 700 px the dock keeps
+                // today's arrangement: the composer rows, then the two
+                // parts side by side at the bottom, edge to edge.
+                .child(if dock_narrow {
+                    let mut body = div()
                         .w_full()
                         .flex()
                         .flex_col()
-                        .px(px(18.))
+                        // Dock-polish task STEP 1: the 6 px above the first
+                        // row; the composer rows keep the dock's 18 px side
+                        // padding in their own wrapper — the two parts at
+                        // the bottom stay edge to edge, as today.
                         .pt(px(6.))
                         .child(
                             div()
                                 .w_full()
                                 .flex()
                                 .flex_col()
-                                .on_prepaint({
-                                    let probe = probe.clone();
-                                    move |bounds, _, _| {
-                                        probe.borrow_mut().insert("composer".into(), bounds);
-                                    }
-                                })
-                                .when_some(task_line, |this, line| this.child(line))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .flex_col()
-                                        .bg(theme::dock_card_bg())
-                                        .border_1()
-                                        .border_color(card_border)
-                                        // Neon over darkness (Juan
-                                        // 2026-12-24): while the text box
-                                        // has the focus the card also
-                                        // carries a `#22E4F2` `0x2E`
-                                        // shadow of 10 px blur.
-                                        .when(composer_focused, |this| {
-                                            this.shadow(vec![BoxShadow::new(
-                                                px(0.),
-                                                px(0.),
-                                                theme::dock_card_focus_glow(),
-                                            )
-                                            .blur_radius(px(10.))])
-                                        })
-                                        .rounded(px(10.))
-                                        .px(px(12.))
-                                        .pb(px(8.))
-                                        // Window task (Juan 2026-12-23):
-                                        // 10 px between the card and the
-                                        // strip's cells below it.
-                                        .mb(px(10.))
-                                        .child(text_box)
-                                        .child(controls_row),
-                                ),
-                        ),
-                )
-                // Dock-polish task STEP 1: the cells fill the dock edge to
-                // edge and down to the window's bottom edge — no side margin,
-                // no gap below; each cell carries its own 18 px of padding
-                // inside.
-                .when_some(strip.take(), |this, strip| this.child(strip))
+                                .px(px(18.))
+                                .child(composer_rows_el),
+                        );
+                    match (line_el, context_el, speed_el) {
+                        (_, Some(context), Some(speed)) => {
+                            body = body.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .child(context)
+                                    .child(crate::strip::strip_separator())
+                                    .child(speed),
+                            );
+                        }
+                        (Some(line), _, _) => body = body.child(line),
+                        _ => {}
+                    }
+                    body.into_any_element()
+                } else {
+                    let mut column = div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .px(px(18.))
+                        .pt(px(6.))
+                        .child(composer_rows_el);
+                    match (line_el, context_el) {
+                        (Some(line), _) => column = column.child(line),
+                        (None, Some(context)) => column = column.child(context),
+                        (None, None) => {}
+                    }
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .child(column)
+                        .child(crate::strip::strip_separator())
+                        .child(
+                            speed_el
+                                .unwrap_or_else(|| div().flex_shrink_0().into_any_element()),
+                        )
+                        .into_any_element()
+                })
                 .into_any_element();
             chat_column = chat_column.child(dock);
         }

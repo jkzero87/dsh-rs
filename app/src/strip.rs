@@ -38,6 +38,25 @@ impl Render for StripTooltip {
     }
 }
 
+/// New dock step 1/3: what [`ChatView::status_strip`] hands to its caller.
+/// The empty session, connecting and stopped states keep their one muted
+/// line ([`StripParts::Line`]). A session with messages gives the two parts
+/// apart ([`StripParts::Cells`]): the CONTEXT part — the detail block when
+/// it is open, then the CONTEXT cell — and the SPEED cell. The bottom dock
+/// places each one: at 700 px of dock or more, the CONTEXT part at the
+/// bottom of the left column and the SPEED cell at the right, as tall as
+/// the whole row; under 700 px, the two parts side by side at the bottom,
+/// as today.
+pub(crate) enum StripParts {
+    /// The one-line status of an empty session, connecting or stopped.
+    Line(AnyElement),
+    /// The CONTEXT part (with its detail block) and the SPEED cell, apart.
+    Cells {
+        context: AnyElement,
+        speed: AnyElement,
+    },
+}
+
 /// Window dock task STEP 3: what a cell draws where the old 3 px bar sat.
 /// The 2026-12-24 task: two cells — CONTEXT at two thirds of the width,
 /// SPEED the rest — so every bar is a relative length and follows its
@@ -592,12 +611,17 @@ fn strip_columns_chart(
 
 /// The 1 px separator between two cells: `#123039`, full height (window
 /// dock task STEP 3).
-fn strip_separator() -> Div {
+/// The 1 px `dock_cell_sep` line between the two parts. New dock step
+/// 1/3: the dock places the parts apart and draws this line between them —
+/// in the wide dock at the right of the left column, as tall as the whole
+/// row; in the narrow dock between the two parts at the bottom.
+pub(crate) fn strip_separator() -> Div {
     div().w_px().bg(theme::dock_cell_sep())
 }
 
 /// The context detail task: the block a click on the CONTEXT cell opens —
-/// inside the dock, directly above the two cells, full width. The CONTEXT
+/// inside the dock, directly above the CONTEXT cell, as wide as the cell's
+/// column (New dock step 1/3: the CONTEXT part's first child). The CONTEXT
 /// tint as background, the cells' 18 px of padding, and a 1 px
 /// `dock_cell_sep` line under it. With the session's `context_parts`: the
 /// chart of the history, the two columns of rows (the six kinds and what
@@ -1475,16 +1499,20 @@ impl ChatView {
 
     /// Status strip task STEP 3: the status strip that replaces the footer
     /// line. It sits directly under the composer rows — the caller adds it
-    /// to the bottom dock, edge to edge and down to the window's bottom edge —
-    /// in two cells with a thin separator between them: CONTEXT (two thirds
-    /// of the width) and SPEED (the rest), one row at every width (the TIME
-    /// cell moved to the title bar; the TOKENS cell went away in the
-    /// 2026-12-24 task and its figures moved into SPEED). Each cell carries
-    /// a small HUD label, a main value, the bar and one detail row; a
-    /// missing value is a dash. The empty session, connecting and
+    /// to the bottom dock, edge to edge and down to the window's bottom edge.
+    /// New dock step 1/3: the caller receives the two parts apart — the
+    /// CONTEXT part (with its detail block) and the SPEED cell — and places
+    /// each one: the wide dock puts the CONTEXT part in the left column and
+    /// the 400 px SPEED cell at the right, full height; the narrow dock
+    /// keeps today's arrangement, the two cells side by side at the bottom.
+    /// (The TIME cell moved to the title bar; the TOKENS cell went away in
+    /// the 2026-12-24 task and its figures moved into SPEED.) Each cell
+    /// carries a small HUD label, a main value, the bar and one detail row;
+    /// a missing value is a dash. The empty session, connecting and
     /// server-stopped states keep the footer's text: one muted line. The
     /// probe keeps the footer's keys — "footer" in both maps — so the
     /// layout tests measure the strip where they measured the footer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn status_strip(
         &mut self,
         window: &Window,
@@ -1495,7 +1523,12 @@ impl ChatView {
         // The context detail task: the view's weak handle — the CONTEXT
         // cell's click toggles the detail block through it.
         weak: WeakEntity<ChatView>,
-    ) -> Option<Div> {
+        // New dock step 1/3: whether the dock is narrower than 700 px —
+        // the narrow dock keeps today's arrangement of the two parts:
+        // CONTEXT at two thirds of the width and SPEED the rest, side by
+        // side at the bottom. The wide dock places the parts apart.
+        narrow: bool,
+    ) -> Option<StripParts> {
         let status_text = self.status_text();
         let strip_idle_and_empty = empty_session
             && self.initialized
@@ -1517,7 +1550,7 @@ impl ChatView {
             text_probe
                 .borrow_mut()
                 .insert("footer".into(), status_text.clone());
-            return Some(
+            return Some(StripParts::Line(
                 div()
                     .flex()
                     .flex_row()
@@ -1536,8 +1569,9 @@ impl ChatView {
                             probe.borrow_mut().insert("footer".into(), bounds);
                         }
                     })
-                    .child(status_text),
-            );
+                    .child(status_text)
+                    .into_any_element(),
+            ));
         }
 
         // The session's data for the two cells. Everything the cells read
@@ -1669,9 +1703,9 @@ impl ChatView {
         // with its tint, its HUD label in the cell's colour and its own bar:
         // CONTEXT the stacked bar of the parts (the single fill without a
         // count), SPEED a column chart of the session's last 30 step rates,
-        // filled from the right. CONTEXT takes two thirds of the width and
-        // does not shrink; SPEED takes the rest. The cells fill the dock
-        // edge to edge, in one row at every width.
+        // filled from the right. New dock step 1/3: the parts go to the
+        // caller apart — the CONTEXT part (the detail block when open, then
+        // the cell) and the SPEED cell — and the dock places each one.
         // The context detail task: the cell's click reaches the view
         // through a weak handle of its own.
         let weak_cell = weak.clone();
@@ -1687,7 +1721,10 @@ impl ChatView {
             context_legend,
             theme::dock_cell_context_tint(),
             theme::dock_cell_context_color(),
-            Some(relative(2. / 3.)),
+            // New dock step 1/3: the cell fills its part — the part carries
+            // the width: two thirds of the narrow row, the whole left
+            // column in the wide dock.
+            Some(relative(1.)),
             &probe,
             window,
         )
@@ -1728,7 +1765,14 @@ impl ChatView {
             None,
             theme::dock_cell_speed_tint(),
             theme::dock_cell_speed_color(),
-            None,
+            // New dock step 1/3: in the narrow dock SPEED takes the rest of
+            // the row, as today; in the wide dock it is the 400 px cell at
+            // the right, as tall as the whole row.
+            if narrow {
+                None
+            } else {
+                Some(px(400.).into())
+            },
             &probe,
             window,
         )
@@ -1741,33 +1785,30 @@ impl ChatView {
 
         // The context detail task: whether the detail block is open.
         let detail_open = self.context_detail_open;
-        let mut strip = div()
+        // New dock step 1/3: the CONTEXT part — the detail block when open,
+        // then the cell — with the `footer` probe, the part the layout
+        // tests read as the dock's bottom. Its width follows the dock: two
+        // thirds of the narrow row, the whole left column in the wide dock.
+        let mut context_part = div()
             .flex()
-            .flex_shrink_0()
-            .w_full()
-            // Window dock task STEP 2, dock-polish task STEP 1: the cell
-            // strip lives in the bottom dock and fills it edge to edge and
-            // down to the window's bottom edge — no side margin, no gap
-            // below; each cell carries its own 18 px of padding inside. The
-            // cells touch the 1 px separators — no gaps between them.
             .flex_col()
-            // The context detail task: the 8 px gap only when the detail
-            // block is closed — with it open the block touches the row of
-            // cells, its own 1 px `dock_cell_sep` line between them.
-            .when(!detail_open, |this| this.gap_2())
+            .when(narrow, |this| {
+                this.w(relative(2. / 3.)).flex_shrink_0()
+            })
+            .when(!narrow, |this| this.w_full())
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
                     probe.borrow_mut().insert("footer".into(), bounds);
                 }
             });
-        // The context detail task: the open detail block is the strip's
-        // first child — above the row of cells, full width. The short-window
-        // fix caps it at 40% of the window height so the cells below are
-        // never pushed out; the content taller than that scrolls inside.
+        // The context detail task: the open detail block is the part's first
+        // child — above the cell. The short-window fix caps it at 40% of
+        // the window height so the cells below are never pushed out; the
+        // content taller than that scrolls inside.
         if detail_open {
             let window_h = f32::from(window.bounds().size.height);
-            strip = strip.child(context_detail_block(
+            context_part = context_part.child(context_detail_block(
                 context_parts.as_ref(),
                 &context_history,
                 &context_largest,
@@ -1777,18 +1818,11 @@ impl ChatView {
                 px(0.4 * window_h),
             ));
         }
-        // The 2026-12-24 task: two cells and the one separator between
-        // them — CONTEXT at two thirds of the width, SPEED the rest.
-        strip = strip.child(
-            div()
-                .flex()
-                .flex_row()
-                .w_full()
-                .child(context_cell)
-                .child(strip_separator())
-                .child(speed_cell),
-        );
-        Some(strip)
+        context_part = context_part.child(context_cell);
+        Some(StripParts::Cells {
+            context: context_part.into_any_element(),
+            speed: speed_cell.into_any_element(),
+        })
     }
 
 }

@@ -87,7 +87,7 @@ use super::state::{
     ToolInfo, ToolStatus, TurnChanges, step_count,
 };
 use super::theme::{
-    register_embedded_fonts, DOCK_BAR_ROW_H, DOCK_CELL_PADDING, DOCK_CELL_ROW1_L,
+    register_embedded_fonts, DOCK_BAR_ROW_H, DOCK_CELL_PADDING, DOCK_CELL_ROW1_L, DOCK_CELL_ROW3_H,
     DOCK_DETAIL_SIZE, DOCK_LABEL_SIZE, DOCK_VALUE_SIZE, DOSSIS_FAMILY, MONO,
 };
 use super::sidebar::{RowTooltip, home_tilde, row_tooltip_lines};
@@ -835,20 +835,27 @@ async fn widths_from_preferences_line_up_panel_rows_and_composer(cx: &mut TestAp
             (f32::from(rows.size.width) - expect_text).abs() <= 1.,
             "the transcript rows do not fill the {expect_text}px column at {pref:?}: {rows:?}"
         );
-        // Window dock task STEP 2: the composer rows live in the bottom
-        // dock now — they share the dock's full width (the dock's 18 px
-        // side padding each side), not the reading column. The dock spans
-        // the chat area: the chat column's width (window minus sidebar),
-        // whatever the reading preference is.
+        // Window dock task STEP 2, new dock step 1/3: the composer rows live
+        // in the bottom dock now — in the left column, as wide as the column
+        // minus its 18 px side padding each side. The column keeps the dock
+        // minus the 400 px SPEED cell and the 1 px separator between them.
+        // The dock spans the chat area: the chat column's width (window minus
+        // sidebar), whatever the reading preference is.
         let composer = get("composer");
         let dock = get("dock");
+        let speed = get("cell-speed");
         assert!(
             (f32::from(dock.size.width) - f32::from(column.size.width)).abs() <= 1.,
             "the dock does not span the chat area at {pref:?}: {dock:?} vs column {column:?}"
         );
         assert!(
-            (f32::from(composer.size.width) - (f32::from(dock.size.width) - 36.)).abs() <= 2.,
-            "the composer rows do not fill the dock at {pref:?}: {composer:?} vs {dock:?}"
+            (f32::from(composer.size.width)
+                - (f32::from(dock.size.width)
+                    - f32::from(speed.size.width)
+                    - 1.
+                    - 36.))
+                .abs() <= 2.,
+            "the composer rows do not fill the left column at {pref:?}: {composer:?} vs {dock:?}"
         );
 
         // The sidebar keeps its default at this window size.
@@ -904,30 +911,48 @@ async fn footer_cells_span_the_dock_width(cx: &mut TestAppContext) {
     let footer = get("footer");
     let dock = get("dock");
     let composer = get("composer");
-    // The cells fill the dock edge to edge and down to its bottom edge: the
-    // same left edge, the same right edge and the same bottom edge as the
-    // dock — no side margin, no gap below (dock-polish task STEP 1).
+    let speed = get("cell-speed");
+    // New dock step 1/3: the dock is pinned to the window's bottom edge; the
+    // SPEED cell stands at the right, as tall as the whole row — it reaches
+    // the dock's right edge and bottom; the CONTEXT part reaches the dock's
+    // bottom. Together the two parts span the dock's width: the left column
+    // keeps its 18 px of side padding, the 1 px separator stands between the
+    // parts.
     let near = |a: f32, b: f32| (a - b).abs() <= 1.;
     assert!(
         near(
-            f32::from(footer.origin.x),
-            f32::from(dock.origin.x)
-        ),
-        "the cells do not reach the dock's left edge: {footer:?} vs dock {dock:?}"
-    );
-    assert!(
-        near(
-            f32::from(footer.origin.x) + f32::from(footer.size.width),
+            f32::from(speed.origin.x) + f32::from(speed.size.width),
             f32::from(dock.origin.x) + f32::from(dock.size.width)
         ),
-        "the cells do not reach the dock's right edge: {footer:?} vs dock {dock:?}"
+        "SPEED does not reach the dock's right edge: {speed:?} vs dock {dock:?}"
     );
     assert!(
         near(
             f32::from(footer.origin.y) + f32::from(footer.size.height),
             f32::from(dock.origin.y) + f32::from(dock.size.height)
         ),
-        "the cells do not reach the dock's bottom edge: {footer:?} vs dock {dock:?}"
+        "the CONTEXT part does not reach the dock's bottom edge: {footer:?} vs dock {dock:?}"
+    );
+    assert!(
+        near(
+            f32::from(speed.origin.y) + f32::from(speed.size.height),
+            f32::from(dock.origin.y) + f32::from(dock.size.height)
+        ),
+        "SPEED does not reach the dock's bottom edge: {speed:?} vs dock {dock:?}"
+    );
+    assert!(
+        near(
+            f32::from(footer.origin.x),
+            f32::from(dock.origin.x) + f32::from(DOCK_CELL_PADDING)
+        ),
+        "the CONTEXT part is not at the left column's padding: {footer:?} vs dock {dock:?}"
+    );
+    assert!(
+        near(
+            f32::from(footer.origin.x) + f32::from(footer.size.width) + f32::from(DOCK_CELL_PADDING) + 1.,
+            f32::from(speed.origin.x)
+        ),
+        "the parts do not span the dock's width: {footer:?} vs SPEED {speed:?}"
     );
     // The dock is pinned to the window's bottom edge, so the cells reach the
     // window's bottom edge too.
@@ -951,13 +976,103 @@ async fn footer_cells_span_the_dock_width(cx: &mut TestAppContext) {
     );
 }
 
-/// Dock-polish task STEP 1, dock cells task STEP 2, 2026-12-24 task: inside
-/// the dock, the two cells reach both side edges and the bottom, each keeps
-/// its 18 px of padding inside, and their three rows sit at the same height
-/// across the cells. Row 1 puts the label at the left padding and the value
-/// at the right padding on one baseline; the fixed-height bar row (16 px,
-/// the thin bars centred in it) and the detail row share their origins
-/// across the two cells.
+/// New dock step 1/3: at 1700x800 the SPEED cell stands at the right of the
+/// row — it starts at the top of the row (under the 2 px top edge), ends at
+/// the bottom of the window and is 400 px wide. The text row stays in the
+/// left column: neither the text box nor the Send button reaches under the
+/// SPEED cell.
+#[gpui_kit::test]
+async fn speed_cell_stands_full_height_at_the_right(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.;
+    let dock = get("dock");
+    let speed = get("cell-speed");
+    let text_box = get("text-box");
+    let send = get("send");
+    // The SPEED cell starts at the top of the row: the dock's top edge is
+    // the 2 px neon line, and the row starts right under it.
+    assert!(
+        near(
+            f32::from(speed.origin.y),
+            f32::from(dock.origin.y) + 2.
+        ),
+        "the SPEED cell does not start at the top of the row: {speed:?} vs dock {dock:?}"
+    );
+    // It ends at the bottom of the window — the dock is pinned to it.
+    assert!(
+        near(
+            f32::from(speed.origin.y) + f32::from(speed.size.height),
+            H
+        ),
+        "the SPEED cell does not end at the bottom of the window: {speed:?}"
+    );
+    // It is 400 px wide, at the right edge of the dock.
+    assert!(
+        near(f32::from(speed.size.width), 400.),
+        "the SPEED cell is not 400 px wide: {speed:?}"
+    );
+    assert!(
+        near(
+            f32::from(speed.origin.x) + f32::from(speed.size.width),
+            f32::from(dock.origin.x) + f32::from(dock.size.width)
+        ),
+        "the SPEED cell is not at the dock's right edge: {speed:?} vs {dock:?}"
+    );
+    // The text row stays in the left column: neither the text box nor the
+    // Send button reaches under the SPEED cell.
+    assert!(
+        f32::from(text_box.origin.x) + f32::from(text_box.size.width)
+            <= f32::from(speed.origin.x),
+        "the text box reaches under the SPEED cell: {text_box:?} vs {speed:?}"
+    );
+    assert!(
+        f32::from(send.origin.x) + f32::from(send.size.width) <= f32::from(speed.origin.x),
+        "the Send button reaches under the SPEED cell: {send:?} vs {speed:?}"
+    );
+}
+
+/// Dock-polish task STEP 1, dock cells task STEP 2, 2026-12-24 task, new
+/// dock step 1/3: inside the dock at 1700 px, the SPEED cell reaches the
+/// dock's right edge and the bottom of the row, the CONTEXT part reaches
+/// the dock's bottom, each cell keeps its 18 px of padding inside, and each
+/// cell's three rows keep their fixed heights, in order. Row 1 puts the
+/// label at the left padding and the value at the right padding on one
+/// baseline; the fixed-height bar row (16 px, the thin bars centred in it)
+/// and the detail row (19 px) sit under it. The two cells no longer share
+/// one row — the SPEED cell stands at the right, full height.
 #[gpui_kit::test]
 async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext) {
     const W: f32 = 1700.;
@@ -999,17 +1114,18 @@ async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext
     let cells = ["context", "speed"];
     let near = |a: f32, b: f32| (a - b).abs() <= 1.;
 
-    // The first cell reaches the dock's left edge and the last one its right
-    // edge: the two cells plus the 1 px separator fill the dock.
+    // New dock step 1/3: the SPEED cell reaches the dock's right edge; the
+    // CONTEXT part sits at the left column's 18 px padding, aligned with
+    // the composer rows.
     let dock = get("dock");
     let first = get("cell-context");
     let last = get("cell-speed");
     assert!(
         near(
             f32::from(first.origin.x),
-            f32::from(dock.origin.x)
+            f32::from(dock.origin.x) + f32::from(DOCK_CELL_PADDING)
         ),
-        "the first cell does not reach the dock's left edge: {first:?} vs {dock:?}"
+        "the CONTEXT part is not at the left column's padding: {first:?} vs {dock:?}"
     );
     assert!(
         near(
@@ -1054,31 +1170,36 @@ async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext
         );
     }
 
-    // The rows sit at the same height in the two cells: same origin for
-    // every row type across the cells, and the bar row's fixed height.
-    for suffix in ["label", "value", "bar", "detail"] {
-        let origin_y = |cell: &str| {
-            let b = get(&format!("cell-{cell}-{suffix}"));
-            f32::from(b.origin.y)
-        };
-        let first_y = origin_y(cells[0]);
-        for cell in &cells[1..] {
-            assert!(
-                near(origin_y(cell), first_y),
-                "the {suffix} row is not at the same height: {} at {first_y} vs {cell} at {}",
-                cells[0],
-                origin_y(cell)
-            );
-        }
-    }
+    // Each cell keeps its three rows at their fixed heights, in order:
+    // row 1, the bar row (16 px), the detail row (19 px). The two cells no
+    // longer share one row — the SPEED cell stands at the right, full
+    // height (new dock step 1/3).
     for cell in cells {
+        let row1 = get(&format!("cell-{cell}-row1"));
         let bar = get(&format!("cell-{cell}-bar"));
+        let detail = get(&format!("cell-{cell}-detail"));
+        assert!(
+            f32::from(row1.origin.y) + f32::from(row1.size.height)
+                <= f32::from(bar.origin.y),
+            "cell {cell}: the bar row is not under row 1: {row1:?} vs {bar:?}"
+        );
+        assert!(
+            f32::from(bar.origin.y) + f32::from(bar.size.height) <= f32::from(detail.origin.y),
+            "cell {cell}: the detail row is not under the bar row: {bar:?} vs {detail:?}"
+        );
         assert!(
             near(
                 f32::from(bar.size.height),
                 f32::from(DOCK_BAR_ROW_H)
             ),
             "cell {cell}: the bar row is not the fixed height: {bar:?}"
+        );
+        assert!(
+            near(
+                f32::from(detail.size.height),
+                f32::from(DOCK_CELL_ROW3_H)
+            ),
+            "cell {cell}: the detail row is not the fixed height: {detail:?}"
         );
     }
 
@@ -1114,16 +1235,16 @@ async fn dock_cells_reach_the_edges_and_share_their_rows(cx: &mut TestAppContext
     .unwrap();
 }
 
-/// Dock cells task STEP 2, 2026-12-24 task: the two dock cells keep the same
-/// fixed height at three window widths (1700 px, 1300 px and 1000 px). The
-/// rows' fixed heights do not depend on the width, so both cells share one
-/// height at every width, and that height is the same across the three
-/// widths.
+/// Dock cells task STEP 2, 2026-12-24 task, new dock step 1/3: the two dock
+/// cells keep their heights at three window widths (1700 px, 1300 px and
+/// 1000 px — all wide docks). The rows' fixed heights do not depend on the
+/// width: the CONTEXT cell keeps one height at every width, and the SPEED
+/// cell is as tall as the whole row at every width.
 #[gpui_kit::test]
 async fn dock_cells_keep_equal_heights_at_three_widths(cx: &mut TestAppContext) {
     const H: f32 = 800.;
-    let cells = ["context", "speed"];
-    let mut height_at: Vec<(f32, f32)> = Vec::new(); // (width, cell height)
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.;
+    let mut context_at: Vec<(f32, f32)> = Vec::new(); // (width, cell height)
     for w in [1700., 1300., 1000.] {
         let capture = probe();
         let cap = capture.clone();
@@ -1157,27 +1278,28 @@ async fn dock_cells_keep_equal_heights_at_three_widths(cx: &mut TestAppContext) 
                 .cloned()
                 .unwrap_or_else(|| panic!("no bounds for `{name}` at {w} px"))
         };
-        // The two cells share one height at this width.
-        let mut first: Option<f32> = None;
-        for cell in cells {
-            let h = f32::from(get(&format!("cell-{cell}")).size.height);
-            match first {
-                None => first = Some(h),
-                Some(f) => assert!(
-                    (h - f).abs() <= 1.,
-                    "the cells are not the same height at {w} px: {cell} at {h} vs {} at {f}",
-                    cells[0]
-                ),
-            }
-        }
-        height_at.push((w, first.expect("a cell height")));
+        // New dock step 1/3: the SPEED cell stands at the right, full
+        // height — as tall as the whole row under the 2 px top edge; the
+        // CONTEXT cell keeps its fixed height. The two no longer share one
+        // height at these wide docks.
+        let dock = get("dock");
+        let row_h = f32::from(dock.size.height) - 2.;
+        let speed_h = f32::from(get("cell-speed").size.height);
+        assert!(
+            near(speed_h, row_h),
+            "SPEED is not as tall as the whole row at {w} px: {speed_h} vs {row_h}"
+        );
+        context_at.push((w, f32::from(get("cell-context").size.height)));
     }
-    // The fixed rows make the cell height the same at every width.
-    let (first_w, first_h) = height_at[0];
-    for (w, h) in &height_at[1..] {
+    // The fixed rows make the CONTEXT cell's height the same at every
+    // width. The SPEED cell keeps the row's height at every width — checked
+    // at each width above; the dock's own height can grow when the controls
+    // row wraps, and SPEED is as tall as the whole row (new dock step 1/3).
+    let (first_w, first_h) = context_at[0];
+    for (w, h) in &context_at[1..] {
         assert!(
             (h - first_h).abs() <= 1.,
-            "the cell height changes with the window width: {first_w} px at {first_h} vs {w} px at {h}"
+            "the CONTEXT cell height changes with the window width: {first_w} px at {first_h} vs {w} px at {h}"
         );
     }
 }
@@ -1489,11 +1611,12 @@ async fn no_dock_text_is_cut_at_1000px(cx: &mut TestAppContext) {
     );
 }
 
-/// The 2026-12-24 task: the CONTEXT cell's stacked bar at 1700 px — the
-/// engine's count of what fills the context (46K of 131K, summarizing at
-/// 107520). CONTEXT takes about twice the width of SPEED; the segments
-/// touch each other and add up to their share of the window; a part at zero
-/// tokens (notes) draws no segment; and the amber mark sits at compact_at /
+/// The 2026-12-24 task, new dock step 1/3: the CONTEXT cell's stacked bar
+/// at 1700 px — the engine's count of what fills the context (46K of 131K,
+/// summarizing at 107520). The SPEED cell is the 400 px cell at the right
+/// and the CONTEXT cell fills the left column; the segments touch each
+/// other and add up to their share of the window; a part at zero tokens
+/// (notes) draws no segment; and the amber mark sits at compact_at /
 /// window of the bar.
 #[gpui_kit::test]
 async fn context_parts_bar_at_1700px(cx: &mut TestAppContext) {
@@ -1545,15 +1668,25 @@ async fn context_parts_bar_at_1700px(cx: &mut TestAppContext) {
     };
     let near = |a: f32, b: f32| (a - b).abs() <= 3.;
 
-    // CONTEXT is about twice as wide as SPEED: the 1 px separator and the
-    // rounding are the whole difference.
+    // New dock step 1/3: SPEED is the 400 px cell at the right; the CONTEXT
+    // cell fills the left column — the dock minus the SPEED cell, the 1 px
+    // separator and the column's 18 px side padding each side.
     let context = get("cell-context");
     let speed = get("cell-speed");
     let context_w = f32::from(context.size.width);
     let speed_w = f32::from(speed.size.width);
+    let dock = get("dock");
     assert!(
-        near(context_w, 2. * speed_w),
-        "CONTEXT is not about twice as wide as SPEED: {context_w} vs {speed_w}"
+        near(speed_w, 400.),
+        "SPEED is not the 400 px cell at the right: {speed_w}"
+    );
+    assert!(
+        near(
+            context_w,
+            f32::from(dock.size.width) - speed_w - 1. - 36.
+        ),
+        "CONTEXT does not fill the left column: {context_w} of {} - {speed_w} - 1 - 36",
+        f32::from(dock.size.width)
     );
 
     // The bar: the segments in the bar's order, touching, each as wide as

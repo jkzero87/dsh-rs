@@ -436,11 +436,13 @@ impl ChatView {
     }
 
     /// Window dock task STEP 2: the composer's three rows as separate
-    /// elements — the step line, the text box and the controls row (folder,
-    /// effort, model name, Send/Stop). The empty session's card stacks them
-    /// with the card's skin; the bottom dock stacks the same rows without
-    /// it. Every row keeps its own padding, so both hosts place them as
-    /// before.
+    /// elements — the step line, the text row and the controls row (folder,
+    /// effort, model name). New dock step 1/3: in the dock the text row
+    /// carries the Send/Stop button at its right end and the controls row
+    /// keeps its chips; the start card keeps the button in the controls row.
+    /// The empty session's card stacks them with the card's skin; the bottom
+    /// dock stacks the same rows without it. Every row keeps its own
+    /// padding, so both hosts place them as before.
     pub(crate) fn composer_rows(
         &self,
         window: &Window,
@@ -720,15 +722,16 @@ impl ChatView {
                 .into_any_element()
         };
         // Window dock card task: the text box loses its own background,
-        // border, radius and shadow — the dock's card (main.rs) draws them
-        // around the text box and its controls. Point 2 of the same task:
+        // border, radius and shadow — New dock step 1/3: the dock's card is
+        // gone too; the box draws bare, the focus is the 1 px line the dock
+        // draws under the text row. Point 2 of the same task:
         // the textarea carries no placeholder of its own; the hint drawn
         // over the wrapper below shows while the box is empty.
         // Centred card task (Juan 2026-12-25): the start card's text box
         // keeps 20 px of padding right and 14 px above and below; its
         // hint no longer starts at the left — it centres in the box both
-        // ways like the dock's. The dock keeps today's padding — 12 px
-        // above and below.
+        // ways like the dock's. New dock step 1/3: the dock's box keeps
+        // 12 px of padding right and 6 px above and below.
         // Window task (Juan 2026-12-23): the cursor starts in the centre
         // and the text grows from the centre while Juan types, in both
         // cards. The kit cannot do it — `set_text_align` does nothing on
@@ -792,9 +795,10 @@ impl ChatView {
             .appearance(false)
             // Both cards centre the cursor and a single line of text with
             // the same left padding; the right padding stays the card's
-            // own — 12 px in the dock, 20 px in the start card — and the
+            // own — 12 px in the dock, 20 px in the start card. New dock
+            // step 1/3: the dock's box keeps 6 px above and below; the
             // start card keeps 14 px above and below.
-            .when(dock, |t| t.px_3().py_3().pl(left_padding))
+            .when(dock, |t| t.px_3().py(px(6.)).pl(left_padding))
             .when(!dock, |t| t.px(px(20.)).py(px(14.)).pl(left_padding))
             .into_any_element();
         // Attachments task (Juan 2026-12-25): the text box's attachments
@@ -840,7 +844,12 @@ impl ChatView {
         // as before.
         let text_box = div()
             .relative()
-            .w_full()
+            // New dock step 1/3: in the dock the text row carries the
+            // Send/Stop button at its right end — the text box takes the
+            // rest of the row (flex_1, min_w_0). The start card keeps the
+            // text box at the full width.
+            .when(dock, |this| this.flex_1().min_w_0())
+            .when(!dock, |this| this.w_full())
             // Window task (Juan 2026-12-23): the wrapper's bounds feed the
             // centred cursor's left padding above — the box width of the
             // last frame, like the other probes. Centred card task
@@ -1051,68 +1060,120 @@ impl ChatView {
             .rounded(px(6.))
             .px(theme::DOCK_CHIP_PAD_X)
             .tooltip("Attach files or images for the agent to read. You can also drop them on the chat, or paste an image with Ctrl+V.");
-        let controls_row = div()
+        // New dock step 1/3: in the dock the Send/Stop button leaves the
+        // controls row — it stands at the right end of the text row, below.
+        // The start card keeps it in the controls row, as it always was.
+        let send_click = {
+            let weak = weak.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let Some(view) = weak.upgrade() else {
+                    return;
+                };
+                view.update(cx, |view, cx| {
+                    if view.active_running() {
+                        view.stop(window, cx);
+                    } else {
+                        // Attachments task: the button sends the
+                        // box's text with the attachments'
+                        // markers — the stored form.
+                        let text = view.composer_stored(cx);
+                        view.send(&text, window, cx);
+                    }
+                });
+            }
+        };
+        // Window task (Juan 2026-12-23): the chips live in one inner div
+        // that wraps on its own.
+        let chips_row = div()
             .flex()
             .flex_row()
             .items_center()
-            // Window task: the controls sit 14 px apart in both cards.
             .gap(px(14.))
-            // Dock cells task STEP 2: in the dock the chips start on the same
-            // vertical line as the text box's left border, so the row carries
-            // no horizontal padding of its own; the empty card keeps its 12 px.
-            .when(!dock, |this| this.px_3())
-            // Dock-polish task STEP 1: 10 px of space above and below the
-            // row; every control sits at the same height, vertically
-            // centred by the row's `items_center`.
-            .py(theme::DOCK_CONTROL_GAP)
-            // Window task (Juan 2026-12-23): the chips live in one inner div
-            // that wraps on its own; the Send/Stop button is the row's second
-            // child, fixed at the right end of the same line.
-            .child(
+            .flex_wrap()
+            .flex_1()
+            .min_w_0()
+            // Attachments task part 2 (Juan 2026-12-25): the attach
+            // button at the start of the controls row opens the file
+            // picker — files only, several allowed. Attach-button
+            // task: it wears the chip style built above.
+            .child(attach.into_any_element())
+            .child(folder_control)
+            .child(effort_control)
+            .child(permission_control)
+            .child(model_name);
+        // New dock step 1/3: one match builds both rows, so the Send/Stop
+        // button and its click handler move exactly once. In the dock the
+        // text row carries the button at its right end and the controls row
+        // keeps its chips; the start card keeps the button in the controls
+        // row, as it always was.
+        let (controls_row, text_row): (AnyElement, AnyElement) = if dock {
+            (
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
+                    // Window task: the controls sit 14 px apart in both cards.
                     .gap(px(14.))
-                    .flex_wrap()
-                    .flex_1()
-                    .min_w_0()
-                    // Attachments task part 2 (Juan 2026-12-25): the attach
-                    // button at the start of the controls row opens the file
-                    // picker — files only, several allowed. Attach-button
-                    // task: it wears the chip style built above.
-                    .child(attach.into_any_element())
-                    .child(folder_control)
-                    .child(effort_control)
-                    .child(permission_control)
-                    .child(model_name),
+                    // Dock cells task STEP 2: in the dock the chips start on the same
+                    // vertical line as the text box's left border, so the row carries
+                    // no horizontal padding of its own; the empty card keeps its 12 px.
+                    .px_3()
+                    // New dock step 1/3: 6 px above the row and 8 px below it —
+                    // the old card's 10 px bottom margin is gone.
+                    .pt(px(6.))
+                    .pb(px(8.))
+                    .child(chips_row)
+                    .into_any_element(),
+                // New dock step 1/3: the text row — the text box (flex_1)
+                // and, at its right end, the Send/Stop button, which leaves
+                // the controls row.
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(14.))
+                    .child(text_box)
+                    .child(
+                        send_button
+                            .disabled(send_disabled)
+                            .flex_shrink_0()
+                            .on_click(send_click),
+                    )
+                    .into_any_element(),
             )
-            .child(
-                send_button
-                    .disabled(send_disabled)
-                    .flex_shrink_0()
-                    .on_click({
-                        let weak = weak.clone();
-                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                            let Some(view) = weak.upgrade() else {
-                                return;
-                            };
-                            view.update(cx, |view, cx| {
-                                if view.active_running() {
-                                    view.stop(window, cx);
-                                } else {
-                                    // Attachments task: the button sends the
-                                    // box's text with the attachments'
-                                    // markers — the stored form.
-                                    let text = view.composer_stored(cx);
-                                    view.send(&text, window, cx);
-                                }
-                            });
-                        }
-                    }),
+        } else {
+            (
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    // Window task: the controls sit 14 px apart in both cards.
+                    .gap(px(14.))
+                    // Dock cells task STEP 2: in the dock the chips start on the same
+                    // vertical line as the text box's left border, so the row carries
+                    // no horizontal padding of its own; the empty card keeps its 12 px.
+                    .px_3()
+                    // Dock-polish task STEP 1: 10 px of space above and below the
+                    // row; every control sits at the same height, vertically
+                    // centred by the row's `items_center`.
+                    .py(theme::DOCK_CONTROL_GAP)
+                    // Window task (Juan 2026-12-23): the Send/Stop button is the
+                    // row's second child, fixed at the right end of the same line.
+                    // New dock step 1/3: the dock keeps it out of this row — it
+                    // stands at the right end of the text row.
+                    .child(chips_row)
+                    .child(
+                        send_button
+                            .disabled(send_disabled)
+                            .flex_shrink_0()
+                            .on_click(send_click),
+                    )
+                    .into_any_element(),
+                text_box,
             )
-            .into_any_element();
-        (task_line, text_box, controls_row)
+        };
+        (task_line, text_row, controls_row)
     }
 
     /// The `@`/`/` popup drawn above the text box, or `None` when it is closed
