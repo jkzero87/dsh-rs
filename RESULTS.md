@@ -4638,3 +4638,19 @@ functions in use let go 7370 (in 210 batches), pinned ones 4474 (in 125); larges
 ```
 
 18 of 70 summaries avoided = 25.71%, at or above the 25% rule, so the flag ships. What a replay cannot show: whether the model, seeing the note instead of the old calls, reads the file more often or makes more failed edits — that needs a live model, not a log.
+
+## The moving gauge (2026-12-26)
+
+What the moving gauge costs, measured on the window itself while this session ran — the session was the load. `top -b -d 2 -n 200 -p 359579` on the dsh-app process, 200 samples of 2 s; top counts per thread, and the machine has 12 threads, so the divided-by-12 column is the share of the whole machine. The log also held 10 samples of the window's previous instance (PID 355331, before its restart at 15:31:56); they are excluded.
+
+Rule, fixed before the run: over 36% of one thread on average in the sleep or in the writing phase, the loop goes from 16 ms to 33 ms.
+
+Phases, by the wall clock of the session: sleep 15:32:15-15:32:45 (30 s of nothing), cargo 15:32:46-15:34:00 (the root and app `cargo test --release` runs), writing 15:34:02-15:38:50 (the README edits until the last sample).
+
+| Phase | Samples | Average %CPU (one thread) | Highest %CPU (one thread) | Average / 12 | Highest / 12 |
+|---|---|---|---|---|---|
+| sleep | 14 | 92.8% | 94.0% | 7.73% | 7.83% |
+| cargo runs | 37 | 87.2% | 100.0% | 7.27% | 8.33% |
+| writing | 145 | 56.4% | 96.0% | 4.70% | 8.00% |
+
+The verdict: the rule fires — the sleep phase averages 92.8% and the writing phase 56.4%, both over the 36% of one thread, so the needle loop goes from 16 ms to 33 ms. No code was changed in this task; the finding stands for the next one.
