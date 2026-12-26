@@ -27,7 +27,7 @@ use crate::compaction::{
     PRUNE_THRESHOLD_CHARS, mask_text, prune_text,
 };
 use crate::json_string;
-use crate::notebook::{add_range, function_lines, identifier, indent_of, rust_label};
+use crate::notebook::{NOTEBOOK_KIND, add_range, function_lines, identifier, indent_of, rust_label};
 use crate::session_store::{assistant_parts, block_text};
 
 /// 1-based, inclusive.
@@ -92,6 +92,11 @@ pub struct Ledger {
     order: u64,
     /// One entry per message of the conversation; only tool results have one.
     slots: Vec<Option<Note>>,
+    /// One entry per message of the conversation, standing where [`Ledger::slots`]
+    /// does: what a user message is, and whether a prune replaced it already
+    /// (the 2026-12-25 audit), so a prune knows which engine messages a newer
+    /// one replaces and never rewrites one twice.
+    users: Vec<UserState>,
     calls: HashMap<String, (String, String)>,
     /// The order of the last message in which the model wrote each word.
     words: HashMap<String, u64>,
@@ -101,6 +106,26 @@ pub struct Ledger {
     /// The lines of each file that were forgotten and not read since.
     gone: HashMap<PathBuf, Vec<Lines>>,
     shortened_thoughts: usize,
+}
+
+/// What one message is for [`Ledger::replaceable`], and whether a prune
+/// replaced it already.
+#[derive(Debug, Clone, Copy, Default)]
+struct UserState {
+    kind: Kind,
+    replaced: bool,
+}
+
+/// The kind of a user message, from the logged event's `source.kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    /// A message the user typed, or anything else that is not an engine note.
+    #[default]
+    Typed,
+    /// The session notebook, delivered by the harness.
+    Notebook,
+    /// The task-list reminder, injected by the harness.
+    Reminder,
 }
 
 /// One old tool result the plan may rewrite: its message index, its content
@@ -132,10 +157,19 @@ impl Ledger {
     pub fn fold(&mut self, data: &EventData) {
         match data {
             EventData::UserMessage(message) => {
-                if matches!(message.source.get("kind").and_then(Value::as_str), Some("user") | None) {
+                let kind = message.source.get("kind").and_then(Value::as_str);
+                if matches!(kind, Some("user") | None) {
                     self.asked.push_str(&block_text(&message.content));
                     self.asked.push('\n');
                 }
+                self.users.push(UserState {
+                    kind: match kind {
+                        Some(NOTEBOOK_KIND) => Kind::Notebook,
+                        Some(REMINDER_KIND) => Kind::Reminder,
+                        _ => Kind::Typed,
+                    },
+                    replaced: false,
+                });
                 self.slots.push(None);
             }
             EventData::AssistantMessage(message) => {
@@ -148,6 +182,7 @@ impl Ledger {
                     }
                 }
                 if message.interrupted == Some(true) || content.is_some() || !calls.is_empty() {
+                    self.users.push(UserState::default());
                     self.slots.push(None);
                 }
             }
@@ -170,6 +205,7 @@ impl Ledger {
                 } else {
                     None
                 };
+                self.users.push(UserState::default());
                 self.slots.push(Some(Note {
                     call_id: call_id.to_string(),
                     call,
@@ -183,6 +219,16 @@ impl Ledger {
                 let mode = prune.extra.get("mode").and_then(Value::as_str).unwrap_or("trim");
                 if mode == THINKING_MODE {
                     self.shortened_thoughts += 1;
+                    return;
+                }
+                if mode == NOTES_MODE {
+                    // An engine message a newer one replaces: one short line
+                    // now, and never rewritten twice (the 2026-12-25 audit).
+                    if let Some(state) =
+                        index.and_then(|index| self.users.get_mut(index as usize))
+                    {
+                        state.replaced = true;
+                    }
                     return;
                 }
                 let slot = index.and_then(|index| self.slots.get_mut(index as usize));
@@ -205,6 +251,9 @@ impl Ledger {
                     return;
                 }
                 self.shortened_thoughts = 0;
+                // The checkpoint replaces the range: one user message of its
+                // own, never an engine note (the 2026-12-25 audit).
+                self.users.splice(start..=end, [UserState::default()]);
                 for note in self.slots.splice(start..=end, [None]).flatten() {
                     if let Some(read) = &note.read {
                         add_all(self.gone.entry(read.path.clone()).or_default(), &note.standing());
@@ -305,6 +354,30 @@ impl Ledger {
     fn working(&self, path: &Path) -> bool {
         let name = path.file_name().map(|name| name.to_string_lossy());
         self.edited.contains_key(path) || name.is_some_and(|name| self.asked.contains(&*name))
+    }
+
+    /// The engine messages a prune replaces first (the 2026-12-25 audit):
+    /// every notebook delivery and task-list reminder between `opening` and
+    /// `tail_start` but the newest of its kind in the whole conversation, and
+    /// none a prune replaced already. The kind of each message comes from the
+    /// logged events, so a message the user typed is never among them. Oldest
+    /// first.
+    pub fn replaceable(&self, opening: usize, tail_start: usize) -> Vec<usize> {
+        // The newest message of each kind, wherever it sits in the conversation.
+        let newest = |kind: Kind| self.users.iter().rposition(|state| state.kind == kind);
+        let newest_notebook = newest(Kind::Notebook);
+        let newest_reminder = newest(Kind::Reminder);
+        (opening..tail_start.min(self.users.len()))
+            .filter(|index| {
+                let state = self.users[*index];
+                !state.replaced
+                    && match state.kind {
+                        Kind::Notebook => newest_notebook != Some(*index),
+                        Kind::Reminder => newest_reminder != Some(*index),
+                        Kind::Typed => false,
+                    }
+            })
+            .collect()
     }
 
     /// What to rewrite among `old`, oldest first, to free `need` bytes of the
@@ -534,6 +607,13 @@ impl Ledger {
 /// The modes of a `compaction/prune` that carries its new content.
 pub const CARD_MODE: &str = "card";
 pub const THINKING_MODE: &str = "thinking";
+/// The mode of an engine message a newer one replaces (the 2026-12-25
+/// audit).
+pub const NOTES_MODE: &str = "notes";
+/// The one short line an engine message a newer one replaces becomes.
+pub const HARNESS_NOTE_LINE: &str = "[older notes from the harness, replaced by newer ones]";
+/// The `source.kind` of the task-list reminder, as the loop logs it.
+const REMINDER_KIND: &str = "todo-reminder";
 
 struct UnitWork {
     lines: Lines,

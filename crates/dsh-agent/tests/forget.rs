@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use dsh_agent::agent_loop::SessionLog;
 use dsh_agent::compaction::{Compactor, MASK_MARKER, Summarizer, THOUGHT_MARKER};
 use dsh_agent::conversation::Conversation;
-use dsh_agent::forget::PRUNE_MESSAGE_MAX_CHARS;
+use dsh_agent::forget::{HARNESS_NOTE_LINE, NOTES_MODE, PRUNE_MESSAGE_MAX_CHARS};
 use dsh_agent::notebook::{NOTEBOOK_HEAD, Notebook};
 use dsh_agent::read_output::render_read;
 use dsh_agent::session_log::{SessionWriter, WriterOptions};
@@ -155,6 +155,14 @@ impl Session {
         let events = log.lines().map(|line| serde_json::from_str::<Value>(line).expect("JSON"));
         events.filter(|event| event["type"] == ty).map(|mut event| event["data"].take()).collect()
     }
+
+    /// One engine message at the end — a notebook delivery or a task-list
+    /// reminder — logged with its kind as the loop logs it and pushed to the
+    /// conversation, so the ledger knows from the logged event what it is.
+    fn engine_message(&mut self, text: &str, kind: &str) {
+        self.log.user_message(1, text, kind);
+        self.live.push(&Message::User(text.to_string()));
+    }
 }
 
 /// `count` functions of ten lines, `fn {prefix}_NN`.
@@ -270,7 +278,7 @@ fn when_all_is_in_use_the_least_recent_goes_and_a_fast_session_goes_deeper() {
 #[test]
 fn a_card_shows_whole_signatures_structs_enums_and_constants() {
     let mut session = Session::new("card");
-    let filler = "    // what the body does\n".repeat(60);
+    let filler = "    // what the body does\n".repeat(150);
     let source = format!(
         "use std::fmt;\n\npub const LIMIT: usize = 8_000;\n\n/// Doc.\n#[derive(Debug)]\npub struct Point {{\n    pub x: i64,\n    pub y: i64,\n}}\n\nenum Kind {{\n    One,\n    Two(u8),\n}}\n\nimpl Point {{\n    pub fn moved(\n        &self,\n        by: i64,\n    ) -> Self {{\n{filler}    }}\n}}\n"
     );
@@ -418,4 +426,83 @@ fn without_the_notebook_the_prune_is_the_old_one() {
         assert!(!keys.iter().any(|key| *key == "content" || *key == "kept"), "{keys:?}");
     }
     assert!(session.events("compaction/batch").is_empty());
+}
+
+#[test]
+fn older_engine_notes_give_way_to_the_newest_and_a_resume_rebuilds_them() {
+    let mut session = Session::new("notes");
+    session.write("a.rs", &functions("alpha", 30));
+    session.read("a.rs");
+    // The first engine messages, both older than the newest of their kind.
+    session.engine_message(
+        "notebook delivery one: the map of the session and the findings gathered so far",
+        "notebook",
+    );
+    session.engine_message(
+        "todo reminder one: the task list is unfinished and this is the injected reminder",
+        "todo-reminder",
+    );
+    session.write("b.rs", &functions("beta", 30));
+    session.read("b.rs");
+    // A message the user typed among them: never replaced.
+    session.log.user_message(1, "a typed question", "user");
+    session.live.push(&Message::User("a typed question".to_string()));
+    session.write("c.rs", &functions("gamma", 30));
+    session.read("c.rs");
+    // The newest engine messages, one of each kind.
+    session.engine_message(
+        "notebook delivery two: the map of the session and the findings gathered so far",
+        "notebook",
+    );
+    session.engine_message(
+        "todo reminder two: the task list is unfinished and this is the injected reminder",
+        "todo-reminder",
+    );
+    session.quiet_steps();
+
+    session.prune();
+    let after = session.messages();
+
+    // The older notebook and reminder are gone, each one short line; the
+    // newest of each kind, the typed message and the opening stand as they were.
+    let replaced = after
+        .iter()
+        .filter(|message| message["content"].as_str() == Some(HARNESS_NOTE_LINE))
+        .count();
+    assert_eq!(replaced, 2, "the older notebook and reminder became the short line");
+    let gone = [
+        "notebook delivery one: the map of the session and the findings gathered so far",
+        "todo reminder one: the task list is unfinished and this is the injected reminder",
+    ];
+    for text in gone {
+        assert!(!after.iter().any(|m| m["content"].as_str() == Some(text)), "{text} was replaced");
+    }
+    let kept = [
+        "notebook delivery two: the map of the session and the findings gathered so far",
+        "todo reminder two: the task list is unfinished and this is the injected reminder",
+        "a typed question",
+        "the task",
+    ];
+    for text in kept {
+        assert!(after.iter().any(|m| m["content"].as_str() == Some(text)), "{text} was kept");
+    }
+
+    // The notes are logged as their own mode, with the line that replaces them.
+    let prunes = session.events("compaction/prune");
+    let notes: Vec<&Value> = prunes
+        .iter()
+        .filter(|event| event["mode"].as_str() == Some(NOTES_MODE))
+        .collect();
+    assert_eq!(notes.len(), 2, "one notes event per replaced message");
+    for event in &notes {
+        assert_eq!(event["content"].as_str(), Some(HARNESS_NOTE_LINE), "{event}");
+    }
+
+    // A resume rebuilds every byte, the notes included.
+    let replay = replay_log(session.log.path().expect("the log is open")).expect("it replays");
+    let mut resumed = Conversation::new(&head());
+    for message in &replay.messages {
+        resumed.push(message);
+    }
+    assert_eq!(resumed.request(), session.live.request());
 }

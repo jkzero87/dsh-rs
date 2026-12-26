@@ -58,7 +58,8 @@
 //! [`MASK_HEAD_CHARS`] characters survive, with [`MASK_MARKER`] between;
 //! observation masking, arXiv 2508.21433 — masking old tool outputs matches
 //! LLM summarization at about half the cost). When the rewrite alone lands
-//! the estimate at or below 90% of the trigger, no summary is asked for.
+//! the estimate at or below [`PRUNE_ALONE_SHARE`] of the trigger, no summary
+//! is asked for.
 //! Otherwise the 2026-12-23 audit decides: when the whole conversation plus
 //! the summary's minimum room fits the window, the rewrite does NOT land
 //! before the
@@ -73,13 +74,18 @@
 //!
 //! Forget by use (2026-12-24), with the notebook on; `--no-notebook` keeps all
 //! of piece 9c as it was. The pass stops at [`TARGET_SHARE`] of the trigger
-//! instead of cutting everything. First the old long thoughts
+//! instead of cutting everything. First the engine messages a newer one
+//! replaces (the 2026-12-25 audit: the old leftovers are never cleaned, so
+//! the code just read is let go of again and again) — every notebook delivery
+//! and task-list reminder between the opening and the tail but the newest of
+//! its kind becomes one short line. Then the old long thoughts
 //! ([`shorten_thought`]; `--keep-thinking` leaves them), oldest first, then the
 //! tool results in the order of [`crate::forget`]. When the last
 //! [`GUARD_STEPS`] steps grew more than the target leaves free, the same batch
 //! goes down to [`DEEP_SHARE`]. These `compaction/prune` events carry the new
-//! text (`mode` `card` or `thinking`), and one `compaction/batch` closes each
-//! batch. The 90% rule, the summary and the failure path are the same.
+//! text (`mode` `card`, `thinking` or `notes`), and one `compaction/batch`
+//! closes each batch. The [`PRUNE_ALONE_SHARE`] rule, the summary and the
+//! failure path are the same.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -89,7 +95,7 @@ use serde_json::Value;
 
 use crate::agent_loop::SessionLog;
 use crate::conversation::{Conversation, MessageKind, MessageSpan};
-use crate::forget::{CARD_MODE, Candidate, Lines, Rewrite, THINKING_MODE};
+use crate::forget::{CARD_MODE, Candidate, HARNESS_NOTE_LINE, Lines, NOTES_MODE, Rewrite, THINKING_MODE};
 use crate::notebook::{FINDINGS_INSTRUCTION, NOTEBOOK_HEAD, Notebook, split_findings};
 use crate::session_log::uuid_v4;
 use crate::{Message, ToolCall, json_string};
@@ -112,6 +118,12 @@ const TAIL_RATIO: f64 = 0.17;
 /// it — the automatic path never prices by it, its trigger waits for the
 /// first response.
 const FALLBACK_RATIO: f64 = 0.25;
+/// The share of the trigger a prune alone may land at: when the estimate
+/// minus the rewrite plan's savings is at or below it, the plan lands and no
+/// summary is asked for. The 2026-12-25 audit set it to 0.8 (it was 0.9): a
+/// prune that lands too high leaves less to free to the next one, so each
+/// prune frees less than the one before.
+pub const PRUNE_ALONE_SHARE: f64 = 0.8;
 /// The summary request's `max_completion_tokens`: 16K, so the summary's
 /// thinking cannot eat the whole budget (the 2026-12-21 audit: a summary
 /// that ran 2.5 minutes spent the old 8K cap on reasoning).
@@ -404,7 +416,7 @@ struct Range {
     tokens: u64,
 }
 
-/// How the rewrite plan rewrites one tool result (piece 9c): the prune keeps
+/// How the rewrite plan rewrites one old message (piece 9c): the prune keeps
 /// the head and tail over the prune threshold, the mask keeps the head alone
 /// over the mask threshold. The mode rides the `compaction/prune` event so a
 /// resumed session rebuilds the message with the same function.
@@ -416,6 +428,9 @@ enum PruneMode {
     Card(Vec<Lines>),
     /// Forget by use: an old long thought.
     Thinking,
+    /// Forget by use (the 2026-12-25 audit): an engine message a newer one
+    /// replaces, kept as one short line.
+    Notes,
 }
 
 impl PruneMode {
@@ -426,6 +441,7 @@ impl PruneMode {
             PruneMode::Mask => "mask",
             PruneMode::Card(_) => CARD_MODE,
             PruneMode::Thinking => THINKING_MODE,
+            PruneMode::Notes => NOTES_MODE,
         }
     }
 }
@@ -465,6 +481,20 @@ impl PruneItem {
             message: Message::ToolResult { content, tool_call_id },
         }
     }
+
+    /// One engine message a newer one replaces (the 2026-12-25 audit): the
+    /// whole message becomes one short line, never a message the user typed.
+    fn user(index: usize, span: &MessageSpan, line: String) -> Self {
+        PruneItem {
+            index,
+            start: span.start,
+            end: span.end,
+            mode: PruneMode::Notes,
+            new_bytes: user_message(&line).len(),
+            new_content: line.clone(),
+            message: Message::User(line),
+        }
+    }
 }
 
 /// What one pass would rewrite, and what a `compaction/batch` says of it.
@@ -482,6 +512,8 @@ pub struct Batch {
     pub target_share: f64,
     pub thoughts: usize,
     pub results: usize,
+    /// Engine messages a newer one replaced (the 2026-12-25 audit).
+    pub notes: usize,
     pub used_let_go: usize,
     pub pinned_let_go: usize,
     /// The steps since the batch before, when there was one.
@@ -803,8 +835,9 @@ impl Compactor {
 
     /// The pre-call check (requirement 5): compact when the estimate crosses
     /// the trigger. Piece 9c: the model-free rewrite pass (trim, then mask)
-    /// prices out first — when it alone lands the estimate at or below 90%
-    /// of the trigger, the plan applies and no summary is asked for. The
+    /// prices out first — when it alone lands the estimate at or below
+    /// [`PRUNE_ALONE_SHARE`] of the trigger, the plan applies and no summary
+    /// is asked for. The
     /// 2026-12-23 audit decides the summary request's shape from the estimate
     /// ([`fits_whole`]): when the whole conversation plus the summary's
     /// minimum room fits the window, the plan does NOT land first and the summary
@@ -838,11 +871,14 @@ impl Compactor {
         }
         // Piece 9c: the model-free pass prices out — trim the results over
         // the prune threshold, mask the rest over the mask threshold. When
-        // the rewrite alone lands the estimate at or below 90% of the
-        // trigger, it applies and no summary is asked for.
+        // the rewrite alone lands the estimate at or below
+        // [`PRUNE_ALONE_SHARE`] of the trigger, it applies and no summary
+        // is asked for.
         let plan = self.rewrite_plan(conversation, estimate);
         let savings = self.prune_savings(&plan.items);
-        if !plan.items.is_empty() && estimate - savings <= 0.9 * self.compact_at as f64 {
+        if !plan.items.is_empty()
+            && estimate - savings <= PRUNE_ALONE_SHARE * self.compact_at as f64
+        {
             self.apply_prune_plan(conversation, log, &plan, estimate);
             self.changed = true;
             return Ok(());
@@ -1015,6 +1051,24 @@ impl Compactor {
 
         let text = conversation.request();
         let mut items = Vec::new();
+        // First, the engine messages a newer one replaces (the 2026-12-25
+        // audit): every notebook delivery and task-list reminder between the
+        // opening and the tail but the newest of its kind in the whole
+        // conversation becomes one short line, and what it frees counts toward
+        // the need. The ledger knows the kind of each message from the logged
+        // events, so a message the user typed is never among them, and one a
+        // prune replaced is not rewritten twice. It happens only inside a
+        // prune batch, never alone, so the prompt cache breaks no more often
+        // than today.
+        let mut notes = 0;
+        for index in notebook.ledger().replaceable(opening, tail_start) {
+            let span = &spans[index];
+            let new_bytes = user_message(HARNESS_NOTE_LINE).len();
+            need -= (span.end - span.start) as f64 - new_bytes as f64;
+            items.push(PruneItem::user(index, span, HARNESS_NOTE_LINE.to_string()));
+            notes += 1;
+        }
+        let mut thoughts = 0;
         if !self.keep_thinking {
             let end = tail_start.min(last_steps(THINKING_STEPS));
             for (index, span) in spans.iter().enumerate().take(end).skip(opening) {
@@ -1030,9 +1084,9 @@ impl Compactor {
                 };
                 need -= (item.end - item.start) as f64 - item.new_bytes as f64;
                 items.push(item);
+                thoughts += 1;
             }
         }
-        let thoughts = items.len();
         let mut old = Vec::new();
         if need > 0.0 {
             for (index, span) in spans.iter().enumerate().take(tail_start).skip(opening) {
@@ -1044,6 +1098,7 @@ impl Compactor {
             }
         }
         let choice = notebook.ledger().choose(old, need);
+        let mut results = 0;
         for (index, rewrite) in choice.rewrites {
             let span = &spans[index];
             let Some((content, call_id)) = result_parts(&text[span.start..span.end]) else {
@@ -1054,13 +1109,15 @@ impl Compactor {
                 Rewrite::Card { content, kept } => (PruneMode::Card(kept), content),
             };
             items.push(PruneItem::result(index, span, mode, content, call_id));
+            results += 1;
         }
         // Applied from the last message to the first.
         items.sort_by_key(|item| item.index);
         let batch = Batch {
             target_share: share,
             thoughts,
-            results: items.len() - thoughts,
+            results,
+            notes,
             used_let_go: choice.used_let_go,
             pinned_let_go: choice.pinned_let_go,
             steps_since_last: notebook.steps_since_prune(),
@@ -1149,7 +1206,7 @@ impl Compactor {
             let tokens = ((item.end - item.start) as f64 * ratio).round().max(0.0) as u64;
             let kept = match &item.mode {
                 PruneMode::Card(kept) => Some(kept.as_slice()),
-                PruneMode::Thinking => Some(&[][..]),
+                PruneMode::Thinking | PruneMode::Notes => Some(&[][..]),
                 PruneMode::Trim | PruneMode::Mask => None,
             };
             if let Some(kept) = kept {
@@ -1170,9 +1227,12 @@ impl Compactor {
             );
         }
         let estimate_after = self.estimate(conversation).unwrap_or(estimate_before);
-        let mut thoughts = String::new();
+        let mut extras = String::new();
         if let Some(batch) = plan.batch {
-            thoughts = format!(" and {} thought(s)", batch.thoughts);
+            extras = format!(" and {} thought(s)", batch.thoughts);
+            if batch.notes > 0 {
+                extras.push_str(&format!(" and {} replaced note(s)", batch.notes));
+            }
             log.compaction_batch(&Batch {
                 tokens_before: estimate_before.round().max(0.0) as u64,
                 tokens_after: estimate_after.round().max(0.0) as u64,
@@ -1180,7 +1240,7 @@ impl Compactor {
             });
         }
         eprintln!(
-            "compaction/prune: rewrote {} tool result(s){thoughts}; estimate {:.0} -> {:.0} tokens",
+            "compaction/prune: rewrote {} tool result(s){extras}; estimate {:.0} -> {:.0} tokens",
             plan.batch.map_or(plan.items.len(), |batch| batch.results),
             estimate_before,
             estimate_after

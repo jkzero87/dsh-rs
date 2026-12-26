@@ -79,7 +79,7 @@ use serde_json::Value;
 
 use crate::agent_loop::{INTERRUPTED_NOT_STARTED, INTERRUPTED_STARTED};
 use crate::compaction::{CHECKPOINT_PREAMBLE, SUMMARY_CLOSE_TAG, SUMMARY_OPEN_TAG, UserLedger};
-use crate::forget::{CARD_MODE, THINKING_MODE};
+use crate::forget::{CARD_MODE, NOTES_MODE, THINKING_MODE};
 use crate::notebook::Notebook;
 use crate::session_log::{FILE_NAME, encode_segment, ensure_dir_0700, now_ms, uuid_v4};
 use crate::{Message, ToolCall};
@@ -1401,7 +1401,7 @@ fn apply_prune(
     if start != end {
         return Err(format!(
             "{}: compaction/prune at seq {seq}: shadowedRange {start}..={end} shadows \
-             more than one message — a prune rewrites a single tool result",
+             more than one message — a prune rewrites a single message",
             path.display()
         ));
     }
@@ -1414,14 +1414,15 @@ fn apply_prune(
         ));
     }
     // The mode: "trim" prunes, "mask" masks. A log written before masking
-    // existed carries no mode and rebuilds as a trim. Forget by use has two
+    // existed carries no mode and rebuilds as a trim. Forget by use has three
     // more, and their events carry the text itself.
     let mode = data.extra.get("mode").and_then(Value::as_str).unwrap_or("trim");
-    if matches!(mode, CARD_MODE | THINKING_MODE) {
+    if matches!(mode, CARD_MODE | THINKING_MODE | NOTES_MODE) {
         let text = data.extra.get("content").and_then(Value::as_str);
         let old = match &mut messages[start] {
             Message::ToolResult { content, .. } if mode == CARD_MODE => content,
             Message::Assistant { reasoning_content, .. } if mode == THINKING_MODE => reasoning_content,
+            Message::User(content) if mode == NOTES_MODE => content,
             _ => {
                 return Err(format!(
                     "{}: compaction/prune at seq {seq}: message {start} is not what the mode \

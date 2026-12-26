@@ -18,6 +18,7 @@ use std::time::SystemTime;
 use dsh_agent::agent_loop::{ApprovalRecord, RetryRecord, SessionLog, TurnEnd};
 use dsh_agent::compaction::{Batch, Compactor, DEFAULT_COMPACT_AT, Summarizer};
 use dsh_agent::conversation::Conversation;
+use dsh_agent::forget::NOTES_MODE;
 use dsh_agent::notebook::{NOTEBOOK_KIND, Notebook};
 use dsh_agent::session_log::{FILE_NAME, resolve_root};
 use dsh_agent::{Message, RequestHead, ToolCall};
@@ -43,6 +44,8 @@ struct Totals {
     cards: usize,
     cuts: usize,
     thoughts: usize,
+    /// Engine notes a newer one replaced.
+    notes: usize,
     /// Largest prune message, in characters.
     message: usize,
     freed: Vec<f64>,
@@ -136,6 +139,11 @@ impl SessionLog for Fold {
                 self.totals.thoughts += 1;
                 *reasoning_content = text.to_string();
             }
+            Message::User(content) if mode == NOTES_MODE => {
+                assert!(text.len() < content.len(), "a replaced note is never larger");
+                self.totals.notes += 1;
+                *content = text.to_string();
+            }
             Message::User(_) => panic!("a user message is never rewritten"),
         }
     }
@@ -218,11 +226,12 @@ fn main() {
         freed.get(freed.len() / 2).copied().unwrap_or(0.0)
     );
     println!(
-        "summaries {}, cards {}, cut results {}, shortened thoughts {}",
+        "summaries {}, cards {}, cut results {}, shortened thoughts {}, replaced notes {}",
         sum(|part| part.summaries),
         sum(|part| part.cards),
         sum(|part| part.cuts),
-        sum(|part| part.thoughts)
+        sum(|part| part.thoughts),
+        sum(|part| part.notes)
     );
     println!(
         "functions in use let go {} (in {} batches), pinned ones {} (in {}); largest message after a prune {} characters; slowest prune {} ms",

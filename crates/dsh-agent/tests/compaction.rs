@@ -1794,7 +1794,7 @@ fn two_compactions_keep_every_user_message_exactly_once() {
 // ---------------------------------------------------------------------------
 // Piece 9c: pruning long tool results before summarizing. The pre-call check
 // prices the model-free prune plan first: when the pruned conversation alone
-// lands at or below 90% of the trigger the plan lands and no summary is
+// lands at or below 80% of the trigger the plan lands and no summary is
 // asked for; otherwise the plan lands anyway and the summary runs on what
 // remains.
 // ---------------------------------------------------------------------------
@@ -1890,7 +1890,7 @@ fn prune_scenario(
 // the tool results between the opening and the tail that are over
 // MASK_THRESHOLD_CHARS characters but not over the prune threshold — the
 // first MASK_HEAD_CHARS of each, then MASK_MARKER. The plan is priced like
-// the prune's: when it alone lands the estimate at or below 90% of the
+// the prune's: when it alone lands the estimate at or below 80% of the
 // trigger no summary is asked for; otherwise it lands anyway and the summary
 // runs on what remains.
 // ---------------------------------------------------------------------------
@@ -1970,14 +1970,14 @@ fn mask_scenario(
     (conversation, compactor, estimate, savings)
 }
 
-/// The pruned conversation alone lands under 90% of the trigger: the plan
+/// The pruned conversation alone lands under 80% of the trigger: the plan
 /// lands, no summary is asked for, and the tail's big result survives whole.
 #[test]
-fn prune_alone_lands_under_ninety_percent_without_a_summary() {
+fn prune_alone_lands_under_eighty_percent_without_a_summary() {
     let (mut conversation, mut compactor, estimate, savings) =
-        prune_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 43_000, 3000);
+        prune_scenario(|est, sav| ((est - sav) / 0.8 + est) / 2.0, 43_000, 3000);
     assert!(
-        estimate > (estimate - savings) / 0.9,
+        estimate > (estimate - savings) / 0.8,
         "the prune window must be non-empty (estimate {estimate}, savings {savings})"
     );
     let events = Events::new();
@@ -1992,7 +1992,7 @@ fn prune_alone_lands_under_ninety_percent_without_a_summary() {
     let before = conversation.request().to_string();
     compactor
         .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
-        .expect("the pruned conversation lands under 90% of the trigger");
+        .expect("the pruned conversation lands under 80% of the trigger");
     assert_eq!(
         log.count("compaction/prune"),
         1,
@@ -2326,11 +2326,14 @@ fn the_prune_threshold_separates_8192_from_8193_characters() {
         "no checkpoint was spliced"
     );
 
-    // One over: the plan prunes it alone.
+    // Over the threshold by enough that the prune alone lands under 80% of
+    // the trigger: PRUNE_ALONE_SHARE is 0.8, so the prune must free a fifth of
+    // the estimate, and a single result one character over the threshold does
+    // not — its pruned form still keeps PRUNE_HEAD_CHARS plus PRUNE_TAIL_CHARS.
     let (mut conversation, mut compactor, estimate, savings) =
-        prune_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, PRUNE_THRESHOLD_CHARS + 1, 3000);
+        prune_scenario(|est, sav| ((est - sav) / 0.8 + est) / 2.0, 14_000, 3000);
     assert!(
-        estimate > (estimate - savings) / 0.9,
+        estimate > (estimate - savings) / 0.8,
         "the prune window must be non-empty (estimate {estimate}, savings {savings})"
     );
     let events = Events::new();
@@ -2344,11 +2347,11 @@ fn the_prune_threshold_separates_8192_from_8193_characters() {
     };
     compactor
         .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
-        .expect("the pruned conversation lands under 90% of the trigger");
+        .expect("the pruned conversation lands under 80% of the trigger");
     assert_eq!(
         log.count("compaction/prune"),
         1,
-        "8193 characters prune: {:?}",
+        "the over-threshold result is pruned: {:?}",
         log.events
     );
     assert!(
@@ -2361,7 +2364,7 @@ fn the_prune_threshold_separates_8192_from_8193_characters() {
         "the pruned result carries the marker"
     );
     assert!(
-        !request.contains(&"x".repeat(PRUNE_THRESHOLD_CHARS + 1)),
+        !request.contains(&"x".repeat(14_000)),
         "the full run is gone"
     );
 }
@@ -2459,16 +2462,16 @@ fn a_pruned_result_is_never_pruned_again() {
     );
 }
 
-/// The masked conversation alone lands under 90% of the trigger: the mask
+/// The masked conversation alone lands under 80% of the trigger: the mask
 /// lands, no summary is asked for, and the tail's result survives whole. The
 /// opening and the tail are byte-identical; only the masked result's region
 /// differs.
 #[test]
-fn masking_alone_lands_under_ninety_percent_without_a_summary() {
+fn masking_alone_lands_under_eighty_percent_without_a_summary() {
     let (mut conversation, mut compactor, estimate, savings) =
-        mask_scenario(|est, sav| ((est - sav) / 0.9 + est) / 2.0, 8000, 3000);
+        mask_scenario(|est, sav| ((est - sav) / 0.8 + est) / 2.0, 8000, 3000);
     assert!(
-        estimate > (estimate - savings) / 0.9,
+        estimate > (estimate - savings) / 0.8,
         "the mask window must be non-empty (estimate {estimate}, savings {savings})"
     );
     let events = Events::new();
@@ -2483,7 +2486,7 @@ fn masking_alone_lands_under_ninety_percent_without_a_summary() {
     let before = conversation.request().to_string();
     compactor
         .before_call(&mut conversation, &mut summarizer, &mut log, 1, None)
-        .expect("the masked conversation lands under 90% of the trigger");
+        .expect("the masked conversation lands under 80% of the trigger");
     assert_eq!(
         log.count("compaction/prune"),
         1,

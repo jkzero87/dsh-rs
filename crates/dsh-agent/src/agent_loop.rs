@@ -348,8 +348,9 @@ pub trait SessionLog {
     );
     /// Forget by use: a `compaction/prune` that carries its new text, because
     /// no budget rebuilds it. `mode` is `card` (a tool result, with the file
-    /// `lines` that stand whole on it) or `thinking` (the reasoning of a
-    /// reply). Default: records nothing.
+    /// `lines` that stand whole on it), `thinking` (the reasoning of a
+    /// reply), or `notes` (an engine message a newer one replaces, the 2026-12-25
+    /// audit). Default: records nothing.
     fn compaction_rewrite(
         &mut self,
         _message_index: u64,

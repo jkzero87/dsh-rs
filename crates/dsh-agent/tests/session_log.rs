@@ -1097,11 +1097,11 @@ fn the_largest_list_groups_the_reads_and_the_cut_lowers_the_weight() {
     // prune can cut it — and the second under the mask threshold, a small
     // read the prune leaves whole. The filler holds no character JSON
     // escapes beyond the newlines between its lines.
-    let filler = (1..=300)
+    let filler = (1..=500)
         .map(|n| format!("fn filler_{n}() -> usize {{ {n} }}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let read1 = render_read(file, file, &filler, Some(1), Some(300)).expect("the first read");
+    let read1 = render_read(file, file, &filler, Some(1), Some(500)).expect("the first read");
     let read2 = render_read(file, file, &filler, Some(221), Some(9)).expect("the second read");
     assert!(
         read1.chars().count() > PRUNE_THRESHOLD_CHARS,
@@ -1197,7 +1197,7 @@ fn the_largest_list_groups_the_reads_and_the_cut_lowers_the_weight() {
     // The usage of the three replies and the trigger the run needs: step 2's
     // estimate stays at or under it (no prune before the second count) and
     // step 3's crosses it (the prune lands between the two counts); the
-    // prune's savings land the estimate at or below 90% of it (the plan
+    // prune's savings land the estimate at or below 80% of it (the plan
     // lands without a summary); the tail budget — 17% of the trigger, priced
     // at the request's ratio — is filled by the last group alone, so the
     // reads stay out of the tail and the plan can reach them.
@@ -1207,7 +1207,7 @@ fn the_largest_list_groups_the_reads_and_the_cut_lowers_the_weight() {
     let estimate3 = 1010.0 + pushed as f64 * ratio2;
     let cut1 = cut_text(&read1);
     let savings = (json_bytes(&read1) - json_bytes(&cut1)) as f64 * ratio2;
-    let low = ((estimate3 - savings) / 0.9).ceil() as u64;
+    let low = ((estimate3 - savings) / 0.8).ceil() as u64;
     let high = ((last_group as f64 * ratio2 - 2.0) / 0.17).floor() as u64;
     assert!(
         estimate3 as u64 > low,
