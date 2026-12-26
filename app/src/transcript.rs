@@ -144,6 +144,11 @@ impl ChatView {
                             .flex()
                             .flex_row()
                             .flex_wrap()
+                            // Chip-height task (Juan 2026-12-25): the row
+                            // aligns its children at the bottom — without
+                            // it the flex children stretch and a file chip
+                            // grows to the height of the image beside it.
+                            .items_end()
                             .gap(px(8.))
                             .children(attachments.into_iter().map(|attachment| {
                                 match attachment {
@@ -154,7 +159,22 @@ impl ChatView {
                                         .rounded(px(6.))
                                         .into_any_element(),
                                     attachments::Attachment::File(path) => {
-                                        crate::composer::file_chip(&path)
+                                        // The chip's bounds go in the probe
+                                        // as `file-chip-{index}`, zero-size
+                                        // canvas and layout-neutral like the
+                                        // other probes, so the layout tests
+                                        // can compare its height with the
+                                        // chip of a message that has no
+                                        // image beside it.
+                                        let chip_probe = self.bounds_probe.clone();
+                                        div()
+                                            .on_prepaint(move |bounds, _, _| {
+                                                chip_probe
+                                                    .borrow_mut()
+                                                    .insert(format!("file-chip-{index}"), bounds);
+                                            })
+                                            .child(crate::composer::file_chip(&path))
+                                            .into_any_element()
                                     }
                                 }
                             })),

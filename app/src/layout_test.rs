@@ -6371,6 +6371,181 @@ impl Drop for TempImage {
     }
 }
 
+/// Chip-height task (Juan 2026-12-25): a valid grey PNG of `w` x `h`. The
+/// test measures bubbles and an image whose decode fails has no size of
+/// its own, so the fixture must decode. Written by hand — signature, IHDR,
+/// one IDAT of stored (uncompressed) deflate blocks and IEND — the bytes
+/// the `image` crate reads.
+fn gray_png(w: usize, h: usize) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut table = [0u32; 256];
+        for (index, slot) in table.iter_mut().enumerate() {
+            let mut value = index as u32;
+            for _ in 0..8 {
+                value = if value & 1 != 0 {
+                    0xEDB8_8320 ^ (value >> 1)
+                } else {
+                    value >> 1
+                };
+            }
+            *slot = value;
+        }
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc = table[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
+        }
+        crc ^ 0xFFFF_FFFF
+    }
+    fn chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(data);
+        let mut typed = kind.to_vec();
+        typed.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&typed).to_be_bytes());
+        out
+    }
+    fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+        // zlib header 0x78 0x01: deflate, 32K window, and the check byte
+        // works out — (0x78 * 256 + 0x01) % 31 == 0.
+        let mut out = vec![0x78, 0x01];
+        let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
+        for (number, block) in blocks.iter().enumerate() {
+            // BFINAL only on the last block.
+            out.push(if number + 1 == blocks.len() { 0x01 } else { 0x00 });
+            let len = block.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(block);
+        }
+        // The Adler-32 of the raw data, big-endian.
+        let mut a = 1u32;
+        let mut b = 0u32;
+        for &byte in raw {
+            a = (a + byte as u32) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        out.extend_from_slice(&(b << 16 | a).to_be_bytes());
+        out
+    }
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    // Bit depth 8, colour type 0 (grey), the rest plain.
+    ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+    png.extend_from_slice(&chunk(*b"IHDR", &ihdr));
+    let mut raw = Vec::with_capacity(h * (w + 1));
+    for _ in 0..h {
+        raw.push(0); // filter: none
+        raw.extend(std::iter::repeat_n(0x80u8, w));
+    }
+    png.extend_from_slice(&chunk(*b"IDAT", &zlib_stored(&raw)));
+    png.extend_from_slice(&chunk(*b"IEND", &[]));
+    png
+}
+
+/// Chip-height task (Juan 2026-12-25): a file chip beside an image keeps
+/// its own height — the attachments row aligns its children at the bottom
+/// — so the chip's height is the same as in the message with only the
+/// file, and it sits at the image's bottom edge.
+#[gpui_kit::test]
+async fn the_file_chip_keeps_its_height_beside_an_image(cx: &mut TestAppContext) {
+    // A real 120x80 image, taller than the chip, so a stretch would show.
+    let dir = images_dir().expect("the images folder");
+    std::fs::create_dir_all(&dir).expect("create the images folder");
+    let image_name = format!("zz-chip-height-{}.png", std::process::id());
+    std::fs::write(dir.join(&image_name), gray_png(120, 80))
+        .expect("write the png fixture");
+    // The files: the chip needs the path only.
+    std::fs::create_dir_all(CWD).expect("create the test dir");
+    let file_with_image = format!("{CWD}/chip-with-image.txt");
+    let file_only = format!("{CWD}/chip-only.txt");
+    std::fs::write(&file_with_image, "one\n").expect("write the fixture");
+    std::fs::write(&file_only, "two\n").expect("write the fixture");
+
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            {
+                let chat = view.active_chat_mut().expect("the session");
+                chat.folder = Some(CWD.to_string());
+            }
+            let state = view.active_state_mut().unwrap();
+            // Turn 1: one image and one file in the same message.
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/start", "seq": 1, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1 }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "user/message", "seq": 2, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1, "step": 1, "source": { "kind": "user" },
+                          "content": [ { "type": "text", "text": format!(
+                              "with the image\n\n[image: {image_name}] [file: {file_with_image}]") } ] }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/end", "seq": 3, "time": "2026-12-25T00:00:00Z",
+                "data": {}
+            })));
+            // Turn 2: the file alone — the chip's natural height.
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/start", "seq": 4, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 2 }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "user/message", "seq": 5, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 2, "step": 1, "source": { "kind": "user" },
+                          "content": [ { "type": "text", "text": format!(
+                              "only the file\n\n[file: {file_only}]") } ] }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/end", "seq": 6, "time": "2026-12-25T00:00:00Z",
+                "data": {}
+            })));
+            // The virtual list draws as many rows as the scroller knows:
+            // reset to the two messages and sit at the live edge, the way
+            // a resumed session does.
+            view.scroller.update(cx, |s, cx| {
+                s.reset(2, cx);
+                s.scroll_to_end(cx);
+            });
+            view
+        })
+    })
+    .await;
+
+    // The first frame registers the image's load; park the background
+    // executor so the decode finishes, then draw again and the bubble
+    // measures with the image's real height.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.executor().run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let bounds = capture.borrow();
+    let chip = bounds
+        .get("file-chip-0")
+        .cloned()
+        .expect("the image message's chip drew no bounds");
+    let chip_alone = bounds
+        .get("file-chip-1")
+        .cloned()
+        .expect("the file-only message's chip drew no bounds");
+    drop(bounds);
+    assert_eq!(
+        chip.size.height,
+        chip_alone.size.height,
+        "the chip changed height beside the image: {chip:?}, alone {chip_alone:?}"
+    );
+}
+
 /// Attachments task (Juan 2026-12-25): pasting an image keeps the text box
 /// clean — the image becomes a card beside the text, no marker in the box —
 /// and the sent text carries the marker; what cleans the box clears the
