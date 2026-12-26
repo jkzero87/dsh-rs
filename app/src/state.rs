@@ -10,7 +10,7 @@
 //! when no partial existed). Tests below check both paths converge.
 
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// What one conversation row is.
@@ -738,6 +738,21 @@ pub struct ChatState {
     /// last event `apply_event` saw. Rows created by a delta take it as
     /// their time — a delta carries no envelope of its own.
     last_event_millis: Option<u64>,
+    /// The 2026-12-26 task: the live rate. A delta carries text, not
+    /// tokens: the characters of every delta that is not a "reset", with
+    /// the instant they arrived, over the last 1000 ms — the window
+    /// [`ChatState::live_rate`] reads. A "reset", a step end and a turn
+    /// end clear it.
+    live_window: VecDeque<(Instant, usize)>,
+    /// The characters of the step in progress (every delta that is not a
+    /// "reset"). `note_rate` moves them into `finished_chars` when the
+    /// step's rate is recorded; `step/start`, a "reset" and a turn end
+    /// drop them.
+    step_chars: u64,
+    /// The characters of every finished step whose rate was recorded —
+    /// the live rate's ratio denominator, beside `rate_tokens` the
+    /// numerator. Both stay 0 until one step has finished with a rate.
+    finished_chars: u64,
 }
 
 impl ChatState {
@@ -779,6 +794,9 @@ impl ChatState {
             step_rates: Vec::new(),
             open_step_runs: HashSet::new(),
             last_event_millis: None,
+            live_window: VecDeque::new(),
+            step_chars: 0,
+            finished_chars: 0,
         }
     }
 
@@ -911,13 +929,35 @@ impl ChatState {
 
     /// Apply one `session.delta` frame. Returns the item-list change plus
     /// the render effect (text to push, rows created, text cleared).
-    pub fn apply_delta(&mut self, step: u64, kind: &str, text: &str) -> (Changes, DeltaEffect) {
+    pub fn apply_delta(
+        &mut self,
+        step: u64,
+        kind: &str,
+        text: &str,
+        now: Instant,
+    ) -> (Changes, DeltaEffect) {
         let mut ch = Changes::default();
         // Piece 10 step 7: the first delta of a step marks the output start
         // for tok/s. Any kind counts (a tool's deltas stream too); a "reset"
         // restarts the step's output, so it clears the mark instead.
         if kind != "reset" && self.delta_start.is_none() {
-            self.delta_start = Some(Instant::now());
+            self.delta_start = Some(now);
+        }
+        // The 2026-12-26 task: the live rate's window. Every delta that is
+        // not a "reset" counts its characters with its time; the window
+        // keeps the last 1000 ms. The time is an argument, so the tests
+        // need no sleeping.
+        if kind != "reset" {
+            let chars = text.chars().count();
+            self.live_window.push_back((now, chars));
+            while self
+                .live_window
+                .front()
+                .is_some_and(|&(t, _)| now.duration_since(t).as_millis() > 1000)
+            {
+                self.live_window.pop_front();
+            }
+            self.step_chars += chars as u64;
         }
         if step != self.partial_step {
             // A delta from a step we never saw start (or a late frame after
@@ -934,6 +974,11 @@ impl ChatState {
                 // deltas refill the same rows instead of appending new ones.
                 // The tok/s mark restarts with the next delta (step 7).
                 self.delta_start = None;
+                // The 2026-12-26 task: the reset's text never reaches the
+                // output — the live rate's window and the step's character
+                // count clear with it.
+                self.live_window.clear();
+                self.step_chars = 0;
                 let mut indices = Vec::new();
                 if let Some(idx) = self.partial_text {
                     self.items[idx].text.clear();
@@ -1127,6 +1172,10 @@ impl ChatState {
             }
             "turn/end" => {
                 self.turn_active = false;
+                // The 2026-12-26 task: the turn is over — the live rate's
+                // window and the step's character count clear with it.
+                self.live_window.clear();
+                self.step_chars = 0;
                 // Sidebar task step 4 (Juan's screenshot): a closed turn
                 // leaves the session idle. Live, the wire's `status: idle`
                 // message confirms it a moment later; a session opened
@@ -1209,6 +1258,10 @@ impl ChatState {
                 // and the new step's output time starts at its first delta.
                 self.step = self.partial_step;
                 self.delta_start = None;
+                // The 2026-12-26 task: the step before this one is done —
+                // its characters left the count unless its rate recorded
+                // them (`note_rate` moves them on recording).
+                self.step_chars = 0;
             }
             "user/message" => {
                 // dsh tags every user/message with the producer's
@@ -1283,6 +1336,9 @@ impl ChatState {
                 // this message's usage (and the step's first-delta mark).
                 self.record_usage(&data);
                 self.finalize_assistant(&data, ch);
+                // The 2026-12-26 task: the step is over — the live rate's
+                // window clears with it.
+                self.live_window.clear();
             }
             // The 2026-12-24 task: what fills the context window. The engine
             // sends it after each assistant/message; a missing `parts` or a
@@ -1665,6 +1721,10 @@ impl ChatState {
         self.tok_per_s = Some(rate);
         self.rate_tokens = self.rate_tokens.saturating_add(output);
         self.rate_ms = self.rate_ms.saturating_add(elapsed.as_millis() as u64);
+        // The 2026-12-26 task: the characters this step streamed join the
+        // live rate's ratio denominator — this is the step that finished.
+        self.finished_chars += self.step_chars;
+        self.step_chars = 0;
         self.step_rates.push(rate);
         if self.step_rates.len() > 30 {
             let excess = self.step_rates.len() - 30;
@@ -1677,6 +1737,50 @@ impl ChatState {
     /// produced a rate. `None` while no step has.
     pub fn avg_tok_per_s(&self) -> Option<u32> {
         avg_rate(self.rate_tokens, self.rate_ms)
+    }
+
+    /// The 2026-12-26 task: tokens per character — the output tokens over
+    /// the characters of the session's finished steps; `0.28` until one
+    /// step has finished (a rough figure for this model).
+    fn tokens_per_char(&self) -> f32 {
+        if self.finished_chars > 0 && self.rate_tokens > 0 {
+            self.rate_tokens as f32 / self.finished_chars as f32
+        } else {
+            0.28
+        }
+    }
+
+    /// The 2026-12-26 task: the live rate — the tokens per second the
+    /// stream is producing now, estimated from characters: the window's
+    /// characters (the last 1000 ms) times tokens per character, over the
+    /// window's real length in seconds. `None` before 300 ms of deltas —
+    /// too little to estimate — and `None` when the last delta is older
+    /// than 600 ms — the stream paused. The time is an argument, so the
+    /// tests need no sleeping.
+    pub fn live_rate(&self, now: Instant) -> Option<f32> {
+        // The last delta older than 600 ms: the stream paused.
+        let last = self.live_window.back()?.0;
+        if now.duration_since(last).as_secs_f32() > 0.6 {
+            return None;
+        }
+        // The window: the entries of the last 1000 ms, newest first — the
+        // break stops at the first entry too old, since older entries are.
+        let mut chars = 0usize;
+        let mut oldest: Option<Instant> = None;
+        for &(t, c) in self.live_window.iter().rev() {
+            if now.duration_since(t).as_millis() > 1000 {
+                break;
+            }
+            chars += c;
+            oldest = Some(t);
+        }
+        let oldest = oldest?;
+        let span = now.duration_since(oldest);
+        // Before 300 ms of deltas: too little to estimate.
+        if span.as_millis() < 300 {
+            return None;
+        }
+        Some(chars as f32 * self.tokens_per_char() / span.as_secs_f32())
     }
 
     /// Finalize a step's `assistant/message`: partial rows (deltas on) get
@@ -2812,7 +2916,7 @@ mod tests {
         for msg in msgs {
             match msg {
                 Feed::Delta(step, kind, text) => {
-                    state.apply_delta(step, &kind, &text);
+                    state.apply_delta(step, &kind, &text, Instant::now());
                 }
                 Feed::Msg(msg) => {
                     state.apply(msg);
@@ -3150,12 +3254,12 @@ mod tests {
             "step/start",
             json!({ "turn": 1, "step": 1 }),
         )));
-        st.apply_delta(1, "text", "abc");
-        let (ch, effect) = st.apply_delta(1, "reset", "");
+        st.apply_delta(1, "text", "abc", Instant::now());
+        let (ch, effect) = st.apply_delta(1, "reset", "", Instant::now());
         assert!(matches!(effect, DeltaEffect::Reset { .. }));
         assert_eq!(ch.cleared.len(), 1);
         assert_eq!(st.items[0].text, "");
-        st.apply_delta(1, "text", "xyz");
+        st.apply_delta(1, "text", "xyz", Instant::now());
         st.apply(AppMsg::Event(env(
             "assistant/message",
             json!({ "turn": 1, "step": 1, "message": { "role": "assistant", "content": [
@@ -3173,7 +3277,7 @@ mod tests {
             "step/start",
             json!({ "turn": 1, "step": 1 }),
         )));
-        st.apply_delta(1, "text", "part");
+        st.apply_delta(1, "text", "part", Instant::now());
         // The server logs the interrupted reply with what was streamed.
         st.apply(AppMsg::Event(env(
             "assistant/message",
@@ -3592,10 +3696,10 @@ mod tests {
     #[test]
     fn changes_track_appends_and_finalization() {
         let mut st = ChatState::new("");
-        let (ch, effect) = st.apply_delta(1, "text", "a");
+        let (ch, effect) = st.apply_delta(1, "text", "a", Instant::now());
         assert_eq!(ch.appended, 1);
         assert!(matches!(effect, DeltaEffect::Text { created: true, .. }));
-        let (ch, effect) = st.apply_delta(1, "text", "b");
+        let (ch, effect) = st.apply_delta(1, "text", "b", Instant::now());
         assert_eq!(ch.appended, 0);
         assert!(matches!(effect, DeltaEffect::Text { created: false, .. }));
         // Finalization replaces the partial in place: no new item.
@@ -4126,7 +4230,7 @@ mod tests {
         let mut st = ChatState::new("");
         // A fast sample is under the 200 ms floor: no rate, nothing folded —
         // as in a replayed log, whose events carry no deltas.
-        st.apply_delta(1, "text", "hello");
+        st.apply_delta(1, "text", "hello", Instant::now());
         st.apply(assistant_message_with_usage(json!({ "outputTokens": 100 })));
         assert_eq!(st.tok_per_s, None);
         assert_eq!(st.avg_tok_per_s(), None);
@@ -4138,7 +4242,7 @@ mod tests {
                 "step/start",
                 json!({ "turn": 1, "step": step }),
             )));
-            st.apply_delta(step, "text", "x");
+            st.apply_delta(step, "text", "x", Instant::now());
             std::thread::sleep(Duration::from_millis(220));
             st.apply(assistant_message_with_usage(json!({ "outputTokens": tokens })));
         }
@@ -4156,6 +4260,98 @@ mod tests {
         let (left, right) = speed_detail(st.tok_per_s, st.cache_percent, st.tokens_written);
         assert!(left.contains("avg "), "detail left: {left}");
         assert!(right.contains("written"), "detail right: {right}");
+    }
+
+    /// The 2026-12-26 task: the live rate — invented deltas at invented
+    /// times, no sleeping. A finished step teaches the ratio (2000 output
+    /// tokens over 10000 characters: 0.2 per character); a steady stream
+    /// of 1000 characters a second then reads 200 tok/s over the window's
+    /// real length.
+    #[test]
+    fn live_rate_reads_a_steady_stream_at_the_learned_ratio() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut st = ChatState::new("");
+
+        // The finished step: 10000 characters streamed, 2000 output tokens.
+        st.apply_delta(1, "text", &"a".repeat(10_000), at(0));
+        st.note_rate(2000, Duration::from_secs(4));
+        assert_eq!(st.finished_chars, 10_000);
+        assert!((st.tokens_per_char() - 0.2).abs() < 1e-6);
+        // The step ends: its window leaves the live rate's window. (The
+        // event's own sample is under tok_rate's floor — the ratio above
+        // is the direct `note_rate`'s.)
+        st.apply(assistant_message_with_usage(json!({ "outputTokens": 2000 })));
+
+        // A steady stream: 100 characters every 100 ms — 1000 characters
+        // a second. At the learned ratio the rate is 200 tok/s.
+        for i in 0..10u64 {
+            st.apply_delta(2, "text", &"b".repeat(100), at(i * 100));
+        }
+        let rate = st.live_rate(at(1000)).expect("a rate mid-stream");
+        assert!((rate - 200.0).abs() < 0.5, "steady rate {rate}");
+    }
+
+    /// The 2026-12-26 task: the live rate's edges — no estimate before
+    /// 300 ms of deltas, none when the last delta is older than 600 ms,
+    /// and a reset, the step's end and the turn's end clear the window.
+    #[test]
+    fn live_rate_pauses_resets_and_ends_carry_none() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut st = ChatState::new("");
+
+        // Two deltas 150 ms apart: the window is 150 ms long — under the
+        // 300 ms floor, no estimate.
+        st.apply_delta(1, "text", &"a".repeat(100), at(0));
+        st.apply_delta(1, "text", &"a".repeat(100), at(150));
+        assert_eq!(st.live_rate(at(200)), None);
+
+        // A third delta pushes the window past 300 ms: a rate appears.
+        st.apply_delta(1, "text", &"a".repeat(100), at(300));
+        assert!(st.live_rate(at(350)).is_some());
+
+        // The stream pauses: the last delta older than 600 ms — none.
+        assert_eq!(st.live_rate(at(950)), None);
+
+        // A reset clears the window: none until new deltas come.
+        st.apply_delta(1, "reset", "", at(1000));
+        assert_eq!(st.live_rate(at(1050)), None);
+
+        // The step's end clears it too.
+        st.apply_delta(1, "text", &"a".repeat(100), at(1100));
+        st.apply_delta(1, "text", &"a".repeat(100), at(1250));
+        st.apply_delta(1, "text", &"a".repeat(100), at(1400));
+        assert!(st.live_rate(at(1450)).is_some());
+        st.apply(assistant_message_with_usage(json!({ "outputTokens": 30 })));
+        assert_eq!(st.live_rate(at(1500)), None);
+
+        // And so does the turn's end.
+        st.apply_delta(1, "text", &"a".repeat(100), at(1600));
+        st.apply_delta(1, "text", &"a".repeat(100), at(1750));
+        st.apply_delta(1, "text", &"a".repeat(100), at(1900));
+        assert!(st.live_rate(at(1950)).is_some());
+        st.apply(AppMsg::Event(env(
+            "turn/end",
+            json!({ "turn": 1, "reason": { "kind": "completed" } }),
+        )));
+        assert_eq!(st.live_rate(at(2000)), None);
+    }
+
+    /// The 2026-12-26 task: the ratio — 0.28 tokens per character until a
+    /// step has finished, the session's finished characters' real figure
+    /// after one.
+    #[test]
+    fn live_rate_ratio_learns_from_a_finished_step() {
+        let t0 = Instant::now();
+        let mut st = ChatState::new("");
+        // No finished step yet: the rough figure.
+        st.apply_delta(1, "text", &"a".repeat(500), t0);
+        assert!((st.tokens_per_char() - 0.28).abs() < 1e-6);
+        // The step finishes: 1000 output tokens over 500 characters — 2.0.
+        st.note_rate(1000, Duration::from_secs(2));
+        assert_eq!(st.finished_chars, 500);
+        assert!((st.tokens_per_char() - 2.0).abs() < 1e-6);
     }
 
     /// Status strip (STEP 3): the compact number format at every edge —

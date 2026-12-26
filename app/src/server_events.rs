@@ -359,7 +359,7 @@ impl ChatView {
                         .to_string();
                     let (ch, effect) = {
                         let chat = self.ensure_session(&session_id);
-                        chat.state.apply_delta(step, &kind, &text)
+                        chat.state.apply_delta(step, &kind, &text, Instant::now())
                     };
                     self.sync_delta(&session_id, ch, effect, cx);
                 }
@@ -585,6 +585,12 @@ impl ChatView {
         }
         // tools_changed / status / error: the notify below redraws them.
         self.refresh_row(session);
+        // The 2026-12-26 task: an event can move the needle's target (a
+        // step end sets the last finished step's rate, a turn end clears
+        // it). Only the session on screen draws the needle.
+        if is_active {
+            self.refresh_needle(cx);
+        }
         cx.notify();
     }
 
@@ -662,6 +668,10 @@ impl ChatView {
                     s.remeasure_items(idx..idx + 1, cx);
                 });
             }
+            // The 2026-12-26 task: the delta moves the live rate — the
+            // needle's target — so refresh it; the loop starts when a turn
+            // starts, when the target changes or with the sweep.
+            self.refresh_needle(cx);
         }
         self.refresh_row(session);
         cx.notify();

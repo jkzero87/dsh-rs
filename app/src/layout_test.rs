@@ -4683,6 +4683,99 @@ async fn the_model_control_says_which_action_failed(cx: &mut TestAppContext) {
     );
 }
 
+/// The 2026-12-26 task: no loop alive while the needle is still — the
+/// loop exits at its next wake when no turn runs and the needle rests on
+/// its target (`abs(target - x) < 0.3` and `abs(v) < 0.5`).
+#[gpui_kit::test]
+async fn no_needle_loop_alive_once_the_finished_needle_is_still(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    // A finished session: no turn runs and the needle rests on its
+    // target — 0, no rate yet. The loop starts as a turn's start would;
+    // its next wake must find the needle still and exit.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            assert!(!v.needle_loop_alive, "no loop before it starts");
+            v.ensure_needle_loop(cx);
+            assert!(v.needle_loop_alive, "the loop starts with the turn");
+        })
+    });
+    cx.run_until_parked();
+    // The kit runs the background clock, so the tick does not fire on its
+    // own: advance it past one needle tick.
+    cx.executor().advance_clock(super::NEEDLE_TICK);
+    cx.run_until_parked();
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            assert!(
+                !v.needle_loop_alive,
+                "no loop may be alive while the needle is still"
+            );
+            assert_eq!(v.needle.x, 0.0, "the needle rests on its target");
+            assert_eq!(v.needle.v, 0.0, "and at rest");
+        })
+    });
+}
+
+/// The 2026-12-26 task: the ignition sweep — title_status going from a
+/// state that is not Up to Up starts it (and the needle loop with it);
+/// the first read since the window opened does not.
+#[gpui_kit::test]
+async fn the_ignition_sweep_starts_on_not_up_to_up(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+
+    let up = || super::title_status::ModelState::Up {
+        model: "qwen4-35b-a3b-nvfp4".into(),
+        engine: "Rust engine".into(),
+    };
+
+    // The first read since the window opened sets the baseline: the
+    // window simply opens with the model up — no ignition to show.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.note_model_state(&up(), cx);
+            assert!(v.needle_sweep.is_none(), "the first read must not sweep");
+        })
+    });
+
+    // Not Up -> Up: the sweep starts, and with it the needle loop.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.title_status = Some(super::title_status::TitleStatus {
+                git: None,
+                gpus: vec![],
+                model: super::title_status::ModelState::NotAnswering,
+            });
+            v.note_model_state(&up(), cx);
+            assert!(v.needle_sweep.is_some(), "not Up -> Up must sweep");
+            assert!(v.needle_loop_alive, "the sweep starts the needle loop");
+        })
+    });
+
+    // Up -> Up: no second sweep while the model stays up.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            if let Some(status) = &mut v.title_status {
+                status.model = up();
+            }
+            v.needle_sweep = None;
+            v.needle_loop_alive = false;
+            v.note_model_state(&up(), cx);
+            assert!(v.needle_sweep.is_none(), "Up -> Up must not sweep");
+        })
+    });
+}
+
 /// Piece 10 step 6: a new session inherits the folder of the session on
 /// screen when no folder is pinned; the first session starts with the
 /// view's default effort and no folder until the folder control picks one.

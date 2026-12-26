@@ -120,6 +120,24 @@ const TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// every second and [`title_status::should_read`] decides when to read.
 const TITLE_STATUS_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The 2026-12-26 task: the SPEED needle's loop interval — one wake every
+/// 16 ms advances the needle and notifies, so the analog needle moves at
+/// the frame rate.
+const NEEDLE_TICK: Duration = Duration::from_millis(16);
+
+/// The 2026-12-26 task: the ignition sweep. When title_status goes from a
+/// state that is not Up to Up — and it is not the first read since the
+/// window opened — the needle's target goes 0 -> 400 -> 0 in 1.2 s
+/// (SWEEP_HALF each way, smoothstep), then it follows its own target. A
+/// live rate that arrives during the sweep ends it.
+const SWEEP_DURATION: Duration = Duration::from_millis(1200);
+const SWEEP_HALF: Duration = Duration::from_millis(600);
+const SWEEP_PEAK: f32 = 400.0;
+
+/// The 2026-12-26 task: the number under the needle changes at most 5
+/// times a second.
+const NEEDLE_NUMBER_INTERVAL: Duration = Duration::from_millis(200);
+
 const PROVIDER: &str = "basalt-local";
 const MODEL: &str = "qwen4-35b-a3b-nvfp4";
 const MAX_TOKENS: u64 = 32768;
@@ -465,6 +483,26 @@ fn failed_is_out_of_date(action: &Option<ModelAction>, fresh: &title_status::Mod
     }
 }
 
+/// The 2026-12-26 task: the ignition sweep's target at `elapsed` seconds —
+/// 0 -> [`SWEEP_PEAK`] -> 0 in [`SWEEP_DURATION`], smoothstep each way
+/// ([`SWEEP_HALF`] per way). Past the end it reads 0.
+fn sweep_target(elapsed: f32) -> f32 {
+    let half = SWEEP_HALF.as_secs_f32();
+    let total = SWEEP_DURATION.as_secs_f32();
+    let t = elapsed.clamp(0.0, total);
+    if t <= half {
+        SWEEP_PEAK * smoothstep(t / half)
+    } else {
+        SWEEP_PEAK * (1.0 - smoothstep((t - half) / half))
+    }
+}
+
+/// Smoothstep: 3t² - 2t³, clamped to 0..1 — eases in and out.
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 struct ChatView {
     /// Every session the view knows about, keyed by session id. The first
     /// session is created at startup; sidebar rows open more (piece 10 step
@@ -602,6 +640,44 @@ struct ChatView {
     /// when the generation moves (stop, or a newer tick superseded it), so
     /// an idle app wakes on nothing but server messages (piece 10 step 3).
     tick_generation: u64,
+    /// The 2026-12-26 task: the SPEED needle — the analog needle.
+    /// `Needle { x, v }` in tok/s; the loop in
+    /// [`ChatView::ensure_needle_loop`] advances it toward its target,
+    /// and the drawn value adds [`gauge::tremble`] when drawing only.
+    needle: gauge::Needle,
+    /// The 2026-12-26 task: the needle loop's generation, as
+    /// [`ChatView::tick_generation`] has: a superseded loop exits at its
+    /// next wake, so at most one loop is ever notifying.
+    needle_generation: u64,
+    /// The 2026-12-26 task: whether a needle loop is alive. The loop
+    /// sets this false as it exits — no loop may be alive while the
+    /// needle is still — and [`ChatView::ensure_needle_loop`] sets it
+    /// true. The tests read it.
+    needle_loop_alive: bool,
+    /// The 2026-12-26 task: the needle's last target. A target that
+    /// moves while the needle is still starts the loop.
+    needle_last_target: f32,
+    /// The 2026-12-26 task: when the ignition sweep started — title_status
+    /// not-Up -> Up. While it holds, the needle's target is the sweep's
+    /// (0 -> 400 -> 0 in [`SWEEP_DURATION`]); a live rate that arrives
+    /// during it ends it.
+    needle_sweep: Option<Instant>,
+    /// The 2026-12-26 task: the number under the needle — the TARGET,
+    /// not `x`, throttled to [`NEEDLE_NUMBER_INTERVAL`]. `None` reads
+    /// "—" with no rate yet.
+    needle_number: Option<u32>,
+    /// The 2026-12-26 task: when the number last changed.
+    needle_number_at: Instant,
+    /// The 2026-12-26 task: the tremble's clock — `t` in seconds, from
+    /// when the view was created.
+    needle_epoch: Instant,
+    /// The 2026-12-26 task: the needle loop's last wake — the spring
+    /// integrates the real elapsed time since it.
+    needle_last: Instant,
+    /// The 2026-12-26 task: whether the last frame drew the narrow dock —
+    /// no motion and no tremble there, `x = target`. [`ChatView::render`]
+    /// writes it every frame.
+    dock_narrow: bool,
     /// Title status task (Juan 2026-12-23): the last title-bar read — the
     /// git text of the folder on screen, the graphics cards and the state
     /// of the model server (Juan 2026-12-24). `None` until the first
@@ -791,6 +867,18 @@ impl ChatView {
             init_id,
             window_handle: window.window_handle(),
             tick_generation: 0,
+            // The 2026-12-26 task: the needle rests at 0 with no rate yet
+            // (the number reads "—"), no loop alive, no sweep.
+            needle: gauge::Needle::new(),
+            needle_generation: 0,
+            needle_loop_alive: false,
+            needle_last_target: 0.0,
+            needle_sweep: None,
+            needle_number: None,
+            needle_number_at: Instant::now(),
+            needle_epoch: Instant::now(),
+            needle_last: Instant::now(),
+            dock_narrow: false,
             // Title status task: empty until the first read answers; the
             // tests never start the reads (only `main` calls
             // `start_title_status`).
@@ -956,6 +1044,178 @@ impl ChatView {
         self.tick_generation += 1;
     }
 
+    /// The 2026-12-26 task: start the needle loop — one loop on
+    /// `cx.background_executor().timer(NEEDLE_TICK)` that advances the
+    /// needle and calls `cx.notify()`, with a generation as
+    /// [`ChatView::ensure_tick`] has: a superseded loop exits at its next
+    /// wake, so at most one loop is ever notifying. It starts when a turn
+    /// starts, when the target changes or with the sweep; it exits when no
+    /// turn runs and the needle is still — `abs(target - x) < 0.3` and
+    /// `abs(v) < 0.5` — then `x = target, v = 0`. No loop may be alive
+    /// while the needle is still.
+    fn ensure_needle_loop(&mut self, cx: &mut Context<Self>) {
+        self.needle_generation += 1;
+        self.needle_loop_alive = true;
+        let generation = self.needle_generation;
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor().timer(NEEDLE_TICK).await;
+                let keep = this
+                    .update(cx, |view, cx| view.needle_tick(generation, cx))
+                    .unwrap_or(false);
+                if !keep {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One wake of the needle loop: advance the needle toward its target
+    /// over the real elapsed time, refresh the number, and tell whether
+    /// the loop must keep running. `false` — the loop exits — when its
+    /// generation went stale, or when no turn runs and the needle is
+    /// still: `abs(target - x) < 0.3` and `abs(v) < 0.5`; then
+    /// `x = target, v = 0` and no loop is left alive.
+    fn needle_tick(&mut self, generation: u64, cx: &mut Context<Self>) -> bool {
+        if generation != self.needle_generation {
+            // Stopped, or superseded by a newer loop.
+            return false;
+        }
+        let now = Instant::now();
+        let target = self.needle_target(now);
+        // `App::reduce_motion()` or the narrow dock: no motion — `x =
+        // target`, no spring.
+        if cx.reduce_motion() || self.dock_narrow {
+            self.needle.x = target;
+            self.needle.v = 0.0;
+        } else {
+            let elapsed = now
+                .checked_duration_since(self.needle_last)
+                .unwrap_or_default();
+            self.needle.advance(target, elapsed);
+        }
+        self.needle_last = now;
+        self.needle_last_target = target;
+        let still = !self.active_running()
+            && (target - self.needle.x).abs() < 0.3
+            && self.needle.v.abs() < 0.5;
+        if still {
+            self.needle.x = target;
+            self.needle.v = 0.0;
+            self.needle_loop_alive = false;
+        }
+        self.refresh_needle_number(now, still);
+        cx.notify();
+        !still
+    }
+
+    /// The 2026-12-26 task: the needle's target in tok/s. The live rate
+    /// while there is one; else the last finished step's rate while the
+    /// turn runs; else 0 — once the turn has ended or when there is no
+    /// rate yet. The ignition sweep, when it runs, replaces the target:
+    /// its target goes 0 -> 400 -> 0 in [`SWEEP_DURATION`], and a live
+    /// rate that arrives during it ends it.
+    fn needle_target(&mut self, now: Instant) -> f32 {
+        // A live rate that arrives during the sweep ends it; so does its
+        // 1.2 s.
+        if let Some(start) = self.needle_sweep {
+            let live = self.active_live_rate(now);
+            if live.is_some() || now.duration_since(start) >= SWEEP_DURATION {
+                self.needle_sweep = None;
+            }
+        }
+        if let Some(start) = self.needle_sweep {
+            return sweep_target(now.duration_since(start).as_secs_f32());
+        }
+        let Some(chat) = self.active_chat() else {
+            return 0.0;
+        };
+        if let Some(live) = chat.state.live_rate(now) {
+            return live;
+        }
+        if chat.running {
+            if let Some(rate) = chat.state.tok_per_s {
+                return rate as f32;
+            }
+        }
+        0.0
+    }
+
+    /// The active session's live rate at `now` — `None` with no session.
+    fn active_live_rate(&self, now: Instant) -> Option<f32> {
+        self.active_chat()?.state.live_rate(now)
+    }
+
+    /// The 2026-12-26 task: after a session event that can move the
+    /// needle's target. The loop starts when a turn starts, when the
+    /// target changes or with the sweep; it exits itself when the needle
+    /// is still, so no loop is left alive while it is.
+    fn refresh_needle(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let target = self.needle_target(now);
+        let target_moved = (target - self.needle_last_target).abs() > f32::EPSILON;
+        self.needle_last_target = target;
+        if self.needle_loop_alive {
+            return;
+        }
+        if self.active_running() || self.needle_sweep.is_some() || target_moved {
+            self.ensure_needle_loop(cx);
+        }
+    }
+
+    /// The 2026-12-26 task: the number under the needle — the TARGET,
+    /// not `x`: it does not tremble or overshoot. It changes at most
+    /// [`NEEDLE_NUMBER_INTERVAL`] (5 times a second); with no rate yet
+    /// it reads "—" (`None`). `force` writes it now whatever the
+    /// throttle — the loop's exit and a session's opening do.
+    fn refresh_needle_number(&mut self, now: Instant, force: bool) {
+        if !force && now.duration_since(self.needle_number_at) < NEEDLE_NUMBER_INTERVAL {
+            return;
+        }
+        self.needle_number_at = now;
+        // With no rate yet — no live rate and no finished step — the
+        // number reads "—".
+        let has_rate = self
+            .active_chat()
+            .is_some_and(|chat| {
+                chat.state.live_rate(now).is_some() || chat.state.tok_per_s.is_some()
+            });
+        self.needle_number = if has_rate {
+            Some(self.needle_last_target.round().max(0.0) as u32)
+        } else {
+            None
+        };
+    }
+
+    /// The 2026-12-26 task: the ignition sweep's trigger. When
+    /// title_status goes from a state that is not Up to Up — and it is
+    /// not the first read since the window opened — the needle's target
+    /// goes 0 -> 400 -> 0 in 1.2 s. The title status loop and the
+    /// start/stop's [`ChatView::store_model_state`] both call this
+    /// before they write `title_status.model`.
+    fn note_model_state(&mut self, model: &title_status::ModelState, cx: &mut Context<Self>) {
+        let up = matches!(model, title_status::ModelState::Up { .. });
+        let was_up = self
+            .title_status
+            .as_ref()
+            .is_some_and(|status| matches!(status.model, title_status::ModelState::Up { .. }));
+        // The first read since the window opened sets the baseline: the
+        // window simply opens with the model up — no ignition to show.
+        let first_read = self.title_status.is_none();
+        if up && !was_up && !first_read {
+            self.start_needle_sweep(cx);
+        }
+    }
+
+    /// The 2026-12-26 task: start the ignition sweep — the needle's
+    /// target goes 0 -> 400 -> 0 in [`SWEEP_DURATION`], then it follows
+    /// its own target. A live rate that arrives during it ends it.
+    fn start_needle_sweep(&mut self, cx: &mut Context<Self>) {
+        self.needle_sweep = Some(Instant::now());
+        self.ensure_needle_loop(cx);
+    }
+
     /// The folder the title status reads (title status task): the active
     /// chat's folder, else its sidebar row's cwd when not empty, else the
     /// view's cwd.
@@ -1070,6 +1330,10 @@ impl ChatView {
                 }
                 last = Some(status.clone());
                 let _ = this.update(cx, |view, cx| {
+                    // The 2026-12-26 task: the ignition sweep — the model
+                    // state going not-Up -> Up (not on the first read since
+                    // the window opened) sweeps the needle.
+                    view.note_model_state(&status.model, cx);
                     view.title_status = Some(status);
                     cx.notify();
                 });
@@ -1110,7 +1374,7 @@ impl ChatView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 let state = model.clone();
-                view.store_model_state(model);
+                view.store_model_state(model, cx);
                 view.model_action = match result {
                     Ok(()) => None,
                     Err(error) => Some(ModelAction::Failed {
@@ -1158,7 +1422,7 @@ impl ChatView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 let state = model.clone();
-                view.store_model_state(model);
+                view.store_model_state(model, cx);
                 view.model_action = match result {
                     Ok(()) => None,
                     Err(error) => Some(ModelAction::Failed {
@@ -1177,7 +1441,13 @@ impl ChatView {
     /// end. The title status loop also writes `title_status.model` every
     /// five seconds; this writes it at once, so the control reflects the
     /// change without waiting for the next loop.
-    fn store_model_state(&mut self, model: title_status::ModelState) {
+    fn store_model_state(&mut self, model: title_status::ModelState, cx: &mut Context<Self>) {
+        // The 2026-12-26 task: the ignition sweep — a start's or stop's end
+        // moving the model state not-Up -> Up sweeps the needle (there is
+        // no first read here: `title_status` holds one).
+        if self.title_status.is_some() {
+            self.note_model_state(&model, cx);
+        }
         if let Some(status) = &mut self.title_status {
             status.model = model;
         }
@@ -1724,6 +1994,18 @@ impl ChatView {
                 eprintln!("activate: the composer write failed: {error}");
             }
         });
+        // The 2026-12-26 task: opening another session jumps the needle to
+        // its value with `v = 0` — no spring across sessions, and the
+        // incoming session's sweep never crosses over.
+        self.needle_sweep = None;
+        let now = Instant::now();
+        let target = self.needle_target(now);
+        self.needle.x = target;
+        self.needle.v = 0.0;
+        self.needle_last = now;
+        self.needle_last_target = target;
+        self.refresh_needle_number(now, true);
+        self.refresh_needle(cx);
         cx.notify();
     }
 
@@ -2314,6 +2596,9 @@ impl Render for ChatView {
             0.
         };
         let dock_narrow = dock_room - dock_panel < 700.;
+        // The 2026-12-26 task: the needle loop reads the dock's width —
+        // the narrow dock keeps `x = target`, no motion.
+        self.dock_narrow = dock_narrow;
         // Status strip task STEP 3: the empty session carries its status
         // text under the centred block, as the footer did; the session
         // with messages carries the cells in the bottom dock (below).
@@ -2325,6 +2610,7 @@ impl Render for ChatView {
             self.text_probe.clone(),
             weak.clone(),
             dock_narrow,
+            !cx.reduce_motion(),
         );
 
         // Window dock task STEP 2: the conversation area and the bottom

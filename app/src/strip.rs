@@ -680,7 +680,10 @@ pub(crate) fn strip_separator() -> Div {
 /// cell instead.
 #[allow(clippy::too_many_arguments)]
 fn speed_gauge_row(
-    rate: Option<u32>,
+    needle_rate: f32,
+    number: Option<u32>,
+    tremble_amp: f32,
+    needle_t: f32,
     avg: Option<u32>,
     cache: Option<u8>,
     tokens_written: u64,
@@ -688,8 +691,11 @@ fn speed_gauge_row(
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     window: &Window,
 ) -> Div {
+    // The 2026-12-26 task: the drawn value — `x` plus the tremble, added
+    // only when drawing, never to `x`.
+    let drawn = needle_rate + crate::gauge::tremble(needle_t, tremble_amp);
     // The gauge at the left of the row; it never shrinks.
-    let gauge_el = crate::gauge::gauge(rate, avg, tokens_written, window, probe)
+    let gauge_el = crate::gauge::gauge(drawn, number, avg, tokens_written, window, probe)
         .flex_shrink_0();
 
     // The rows' fonts and their baseline offsets, from the window's own
@@ -836,6 +842,9 @@ fn speed_gauge_row(
                         .whitespace_nowrap()
                         .text_size(px(14.))
                         .line_height(px(18.))
+                        // The 2026-12-26 task: the caption lost its colour —
+                        // it takes the dock's muted cell colour again.
+                        .text_color(theme::dock_cell_muted())
                         .child("last 30 steps"),
                 )
                 .child(div().h(px(4.)))
@@ -1867,6 +1876,9 @@ impl ChatView {
         // CONTEXT at two thirds of the width and SPEED the rest, side by
         // side at the bottom. The wide dock places the parts apart.
         narrow: bool,
+        // The 2026-12-26 task: whether motion is on — `App::reduce_motion()`
+        // false: no tremble (the needle itself sits on its target then).
+        motion: bool,
     ) -> Option<StripParts> {
         let status_text = self.status_text();
         let strip_idle_and_empty = empty_session
@@ -2097,6 +2109,19 @@ impl ChatView {
         // gauge at the left, a 16 px gap and a column with the label, the
         // average, the cache share, the "last 30 steps" caption and today's
         // column chart.
+        // The 2026-12-26 task: the needle's tremble — added only when
+        // drawing: 2.5 while there is a live rate, 1.2 while the turn runs
+        // without one, 0 when no turn runs; no tremble under
+        // `App::reduce_motion()`.
+        let live = self
+            .active_chat()
+            .and_then(|chat| chat.state.live_rate(Instant::now()));
+        let tremble_amp = if motion {
+            crate::gauge::tremble_amplitude(running, live)
+        } else {
+            0.0
+        };
+        let needle_t = self.needle_epoch.elapsed().as_secs_f32();
         let speed_cell = if narrow {
             strip_cell(
                 "speed",
@@ -2117,7 +2142,10 @@ impl ChatView {
             )
         } else {
             speed_gauge_row(
-                tok_per_s,
+                self.needle.x,
+                self.needle_number,
+                tremble_amp,
+                needle_t,
                 avg_tok_per_s,
                 cache_percent,
                 tokens_written,

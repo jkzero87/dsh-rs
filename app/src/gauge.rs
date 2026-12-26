@@ -18,6 +18,72 @@ pub fn needle_angle(rate: f32) -> f32 {
     -135.0 + 270.0 * rate.clamp(0.0, 400.0) / 400.0
 }
 
+/// The 2026-12-26 task: the SPEED needle's spring — the analog needle.
+/// `x` is the needle's position in tok/s, `v` its speed. The spring's
+/// figures: W = 12.0, Z = 0.55. [`Needle::advance`] integrates the real
+/// elapsed time in sub-steps, so the motion looks the same at 60, 145
+/// and 165 Hz. The needle overshoots a little, settles, and trembles
+/// while the agent works — the tremble lives in [`tremble`], added only
+/// when drawing, never to `x`.
+pub struct Needle {
+    pub x: f32,
+    pub v: f32,
+}
+
+impl Needle {
+    pub fn new() -> Self {
+        Self { x: 0.0, v: 0.0 }
+    }
+
+    /// Advances the needle toward `target` by `elapsed` — at most 50 ms
+    /// per call — in sub-steps of at most 1/240 s, so the motion is the
+    /// same whatever the frame rate:
+    /// `v += (W*W*(target - x) - 2*Z*W*v) * h; x += v * h`, with
+    /// W = 12.0 and Z = 0.55. Under 0: `x = 0, v = -0.25*v`; over 412:
+    /// `x = 412, v = -0.25*v`.
+    pub fn advance(&mut self, target: f32, elapsed: Duration) {
+        const W: f32 = 12.0;
+        const Z: f32 = 0.55;
+        const SUB_STEP: f32 = 1.0 / 240.0;
+        let mut rest = elapsed.min(Duration::from_millis(50)).as_secs_f32();
+        while rest > 0.0 {
+            let h = rest.min(SUB_STEP);
+            self.v += (W * W * (target - self.x) - 2.0 * Z * W * self.v) * h;
+            self.x += self.v * h;
+            if self.x < 0.0 {
+                self.x = 0.0;
+                self.v *= -0.25;
+            } else if self.x > 412.0 {
+                self.x = 412.0;
+                self.v *= -0.25;
+            }
+            rest -= h;
+        }
+    }
+}
+
+/// The 2026-12-26 task: the tremble — added only when drawing, never to
+/// the needle's `x`: `A * (0.6*sin(2*PI*3.1*t) + 0.4*sin(2*PI*7.3*t +
+/// 1.0))`, `t` in seconds. The amplitude `A` comes from
+/// [`tremble_amplitude`]; at its most (2.5) the tremble never moves the
+/// drawn value more than 2.5.
+pub fn tremble(t: f32, amplitude: f32) -> f32 {
+    let two_pi = 2.0 * std::f32::consts::PI;
+    amplitude * (0.6 * (two_pi * 3.1 * t).sin() + 0.4 * (two_pi * 7.3 * t + 1.0).sin())
+}
+
+/// The tremble's amplitude in tok/s: 2.5 while there is a live rate,
+/// 1.2 while the turn runs without one, 0 when no turn runs.
+pub fn tremble_amplitude(turn_running: bool, live: Option<f32>) -> f32 {
+    if !turn_running {
+        0.0
+    } else if live.is_some() {
+        2.5
+    } else {
+        1.2
+    }
+}
+
 /// Turns a point `(x, y)` given from the centre, y down, by `angle_deg`
 /// (0 up, positive clockwise): `(x * cos - y * sin, x * sin + y * cos)`.
 pub fn rotate_point(x: f32, y: f32, angle_deg: f32) -> (f32, f32) {
@@ -86,14 +152,18 @@ fn fill_polygon(
 /// layers the new dock step 2/3 names, in order:
 /// 1. the dial face (`gauge_face.png`, 200 x 200);
 /// 2. the average mark, only when there is an average;
-/// 3. the needle;
-/// 4. the rate, bold 22 px, centred on x=100, baseline y=130;
+/// 3. the needle — at `needle_rate`, the drawn value: the spring's `x`
+///    plus the tremble (the 2026-12-26 task), which the caller adds
+///    here only, never to `x`. [`needle_angle`] clamps to 0..400;
+/// 4. the number, bold 22 px, centred on x=100, baseline y=130 — the
+///    needle's TARGET, not `x` (the 2026-12-26 task): it does not
+///    tremble or overshoot, and it changes at most 5 times a second.
+///    With no rate yet it reads "—" (`number` is `None`);
 /// 5. the odometer, the last 6 digits of `tokens_written`;
 /// 6. the hub cap (`gauge_cap.png`, 24 x 24, at (88, 88)).
-///
-/// With no rate yet the rate reads "—" and the needle rests at 0.
 pub(crate) fn gauge(
-    rate: Option<u32>,
+    needle_rate: f32,
+    number: Option<u32>,
     avg: Option<u32>,
     tokens_written: u64,
     window: &Window,
@@ -101,9 +171,9 @@ pub(crate) fn gauge(
 ) -> Div {
     let ts = window.text_system();
 
-    // The needle's angle: rate 0 (or no rate yet) rests at the dial's 0.
-    let rate_f = rate.map_or(0.0, |r| r as f32);
-    let needle_ang = needle_angle(rate_f);
+    // The needle's angle: the drawn value, clamped by `needle_angle` to
+    // 0..400. Rate 0 rests at the dial's 0.
+    let needle_ang = needle_angle(needle_rate);
 
     // Layer 2: the average mark's polygon, only when there is an average.
     let avg_polygon = avg.map(|a| {
@@ -151,8 +221,10 @@ pub(crate) fn gauge(
         f32::from(rate_lh),
     );
     let rate_top = px(130.0 - rate_baseline);
-    let rate_str = rate
-        .map(|r| r.to_string())
+    // The number shows the TARGET (throttled by the caller), never `x`:
+    // "—" with no rate yet.
+    let rate_str = number
+        .map(|n| n.to_string())
         .unwrap_or_else(|| "\u{2014}".to_string());
     let rate_el = div()
         .absolute()
@@ -243,7 +315,8 @@ mod tests {
     // Explicit imports, no glob: gauge.rs's `use super::*;` pulls gpui, whose
     // `test` macro would shadow the built-in `#[test]` (the note at the top
     // of layout_test.rs).
-    use super::{needle_angle, odometer_text, text_baseline};
+    use super::{needle_angle, odometer_text, text_baseline, tremble, tremble_amplitude, Needle};
+    use std::time::Duration;
 
     /// New dock step 2/3: the needle's angle maps the rate onto the dial —
     /// rate 0 rests at -135 (the dial's 0, lower left), 200 points up (0),
@@ -278,5 +351,69 @@ mod tests {
         let up = text_baseline(18.0, 6.0, 30.0);
         let down = text_baseline(18.0, -6.0, 30.0);
         assert_eq!(up, down, "descent 6: {up}, descent -6: {down}");
+    }
+
+    /// The 2026-12-26 task: the needle's spring — from 0 to 216 it peaks
+    /// between 230 and 255 (it overshoots a little) and settles on 216.
+    #[test]
+    fn needle_peaks_once_and_settles_on_its_target() {
+        let mut n = Needle::new();
+        let mut peak = 0.0f32;
+        // 1000 frames of 16 ms: 16 s, far past the ~1.2 s settle.
+        for _ in 0..1000 {
+            n.advance(216.0, Duration::from_millis(16));
+            peak = peak.max(n.x);
+        }
+        assert!(peak > 230.0 && peak < 255.0, "peak {peak}");
+        assert!((n.x - 216.0).abs() < 1e-3, "settles on 216, got {}", n.x);
+        assert!(n.v.abs() < 1e-3, "and rests, v = {}", n.v);
+    }
+
+    /// The 2026-12-26 task: the sub-stepping — 16 ms and 6 ms frames end
+    /// on the same value, and their peaks differ by less than 3, so the
+    /// motion looks the same at 60, 145 and 165 Hz.
+    #[test]
+    fn needle_agrees_across_frame_rates() {
+        fn run(frame_ms: u64) -> (f32, f32) {
+            let mut n = Needle::new();
+            let mut peak = 0.0f32;
+            for _ in 0..4000 {
+                n.advance(216.0, Duration::from_millis(frame_ms));
+                peak = peak.max(n.x);
+            }
+            (n.x, peak)
+        }
+        let (x16, peak16) = run(16);
+        let (x6, peak6) = run(6);
+        assert!(
+            (x16 - x6).abs() < 1e-3,
+            "16 ms ends {x16}, 6 ms ends {x6}"
+        );
+        assert!(
+            (peak16 - peak6).abs() < 3.0,
+            "peaks {peak16} vs {peak6}"
+        );
+    }
+
+    /// The 2026-12-26 task: the tremble — never moves the drawn value
+    /// more than its amplitude, and it is 0 without a turn.
+    #[test]
+    fn tremble_stays_within_its_amplitude() {
+        for i in 0..2000 {
+            let t = i as f32 * 0.005;
+            let v = tremble(t, 2.5);
+            assert!(v.abs() <= 2.5, "tremble({t}) = {v}");
+        }
+    }
+
+    /// The 2026-12-26 task: the tremble's amplitude — 2.5 while there is
+    /// a live rate, 1.2 while the turn runs without one, 0 when no turn
+    /// runs.
+    #[test]
+    fn tremble_amplitude_follows_the_turn() {
+        assert!((tremble_amplitude(true, Some(100.0)) - 2.5).abs() < 1e-6);
+        assert!((tremble_amplitude(true, None) - 1.2).abs() < 1e-6);
+        assert_eq!(tremble_amplitude(false, Some(100.0)), 0.0);
+        assert_eq!(tremble_amplitude(false, None), 0.0);
     }
 }

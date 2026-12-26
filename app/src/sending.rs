@@ -174,6 +174,7 @@ impl ChatView {
                 }
             }
             self.ensure_tick(cx);
+            self.refresh_needle(cx);
         } else {
             // The prompt goes out now: the input cleans with it.
             self.textarea.update(cx, |s, cx| {
@@ -342,6 +343,7 @@ impl ChatView {
             // turn.
         }
         self.ensure_tick(cx);
+        self.refresh_needle(cx);
         cx.notify();
     }
 
@@ -419,6 +421,7 @@ impl ChatView {
                 }
             }
             self.ensure_tick(cx);
+            self.refresh_needle(cx);
             cx.notify();
             return;
         }
@@ -498,6 +501,7 @@ impl ChatView {
             );
         }
         self.ensure_tick(cx);
+        self.refresh_needle(cx);
         cx.notify();
     }
 
