@@ -13,7 +13,11 @@
 //! - `list_sessions`: one entry per readable log. An entry needs a session
 //!   header (the first line) and at least one title-eligible `user/message`;
 //!   anything else is skipped, never fatal. The title is the first line of
-//!   the first eligible user message, trimmed and cut at 80 characters.
+//!   the first eligible user message that still has text once the attachment
+//!   markers (`[image: ...]`, `[file: ...]`) are out, trimmed and cut at 80
+//!   characters; a prompt of only markers titles "Image" for an image or the
+//!   file's own name for a file (the session title task, Juan 2026-12-25).
+//!   The stored message never changes: the markers stay in the log.
 //!   Title rule for `source.kind`: `user/message` events with a `source.kind`
 //!   other than `"user"` (injected context, and the loop's own `auto-continue`
 //!   message that goes on after a reply cut by the token limit) never title a
@@ -496,7 +500,13 @@ fn change_stats(log_path: &Path) -> Option<ChangeStats> {
 /// non-boilerplate prompt (oldest first, [`TITLE_SKIP_PREFIXES`] skipped).
 /// The last fallback is the session's title. The result is one line of at
 /// most [`LABEL_MAX_CHARS`] characters, cut at a word.
+///
+/// The attachment markers are not the user's text: every rule below runs on
+/// the prompts with their markers out ([`strip_markers`]), so a prompt of
+/// only markers falls through to the title ("Image" or the file's name).
 fn session_label(prompts: &[String], title: &str) -> String {
+    // The markers out: the rules below never see them.
+    let prompts: Vec<String> = prompts.iter().map(|prompt| strip_markers(prompt)).collect();
     // The first prompt only: a review or a fix prompt gets its own label.
     if let Some(first) = prompts.first()
         && let Some(label) = review_or_fix_label(first)
@@ -1541,14 +1551,111 @@ pub(crate) fn block_text(content: &Value) -> String {
     }
 }
 
-/// The title of one prompt's full text: the first non-blank line, trimmed
-/// and cut at [`TITLE_MAX_CHARS`]. `None` when the text has no line.
+/// The raw opening of an image marker: `[image: ` (the same text
+/// app/src/attachments.rs writes).
+const IMAGE_MARKER_PREFIX: &str = "[image: ";
+/// The raw opening of a file marker: `[file: ` (the same text
+/// app/src/attachments.rs writes).
+const FILE_MARKER_PREFIX: &str = "[file: ";
+
+/// The earliest marker span of either kind at or after `from`, with its
+/// prefix: the span runs from the opening raw text to the next `]` (an
+/// image name holds no `]`, and a file body escapes its own `]` as `%5D`,
+/// so the next `]` ends the marker). `None` when no marker is there or the
+/// marker never closes.
+fn next_marker(text: &str, from: usize) -> Option<(&'static str, usize, usize)> {
+    let rest = &text[from..];
+    let image = rest.find(IMAGE_MARKER_PREFIX);
+    let file = rest.find(FILE_MARKER_PREFIX);
+    let (prefix, rel) = match (image, file) {
+        (None, None) => return None,
+        (Some(image), None) => (IMAGE_MARKER_PREFIX, image),
+        (None, Some(file)) => (FILE_MARKER_PREFIX, file),
+        (Some(image), Some(file)) if image <= file => (IMAGE_MARKER_PREFIX, image),
+        (Some(_), Some(file)) => (FILE_MARKER_PREFIX, file),
+    };
+    let start = from + rel;
+    let body = start + prefix.len();
+    let close_rel = text[body..].find(']')?;
+    Some((prefix, start, body + close_rel + 1))
+}
+
+/// The text with every marker span out: what is left is the user's own text
+/// (the title and the label rules must never see a marker). A marker that
+/// never closes is not a marker: it stays.
+fn strip_markers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut from = 0usize;
+    while let Some((_prefix, start, end)) = next_marker(text, from) {
+        out.push_str(&text[copied..start]);
+        copied = end;
+        from = end;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// A file marker's body escapes `%` as `%25` and `]` as `%5D` (as
+/// app/src/attachments.rs writes it); the decode gives the real path back.
+/// Any other `%` sequence stays as it is.
+fn unescape_file_body(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(index) = rest.find('%') {
+        out.push_str(&rest[..index]);
+        let tail = &rest[index + 1..];
+        if let Some(after) = tail.strip_prefix("25") {
+            out.push('%');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("5D") {
+            out.push(']');
+            rest = after;
+        } else {
+            out.push('%');
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The title of a prompt whose text leaves no line once the markers are out:
+/// the first marker decides — "Image" for an image marker, else the file
+/// marker's own name: its body decoded (`%25` is `%`, `%5D` is `]`) and the
+/// path's file name taken. `None` when no marker is there.
+fn marker_only_title(text: &str) -> Option<String> {
+    let (prefix, start, end) = next_marker(text, 0)?;
+    if prefix == IMAGE_MARKER_PREFIX {
+        return Some("Image".to_string());
+    }
+    let decoded = unescape_file_body(&text[start + prefix.len()..end - 1]);
+    let name = Path::new(&decoded)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(decoded);
+    Some(name)
+}
+
+/// The title of one prompt's full text: the first line that still has text
+/// once the attachment markers (`[image: ...]`, `[file: ...]`) are out,
+/// trimmed and cut at [`TITLE_MAX_CHARS`]. A prompt of only markers has no
+/// line left: [`marker_only_title`] serves — "Image" for an image, the
+/// file's own name for a file. `None` when the text carries neither a line
+/// nor a marker. The stored message is not touched: the markers stay in the
+/// log; only the title skips them.
 fn title_from_text(text: &str) -> Option<String> {
-    let first_line = text
+    let stripped = strip_markers(text);
+    if let Some(first_line) = stripped
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    Some(first_line.chars().take(TITLE_MAX_CHARS).collect())
+        .find(|line| !line.is_empty())
+    {
+        return Some(first_line.chars().take(TITLE_MAX_CHARS).collect());
+    }
+    let fallback = marker_only_title(text)?;
+    Some(fallback.chars().take(TITLE_MAX_CHARS).collect())
 }
 
 /// The session header of one log: id, `createdAt` and `cwd`. `None` when

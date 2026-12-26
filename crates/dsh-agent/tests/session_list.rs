@@ -481,6 +481,92 @@ fn a_fix_prompt_without_the_line_reports_the_faults() {
 }
 
 // ---------------------------------------------------------------------------
+// The attachment markers in the title and the label (the session title
+// task, Juan 2026-12-25): a message that carries the markers must not show
+// one in the sidebar.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_prompt_of_only_an_image_marker_titles_image() {
+    let dir = workspace("list-title-image-only");
+    let root = dir.join("sessions");
+    let prompt = "[image: 20261225-201844-1.png]";
+    let log = write_log(
+        &root,
+        "one",
+        &[header_line("s-one"), user_msg(1, 1, prompt, Some("user"))],
+    );
+    let entries = list_by_id(&root);
+    assert_eq!(entries["s-one"].title, "Image");
+    // The label falls back to the title: a marker is no sentence.
+    assert_eq!(entries["s-one"].label, "Image");
+    // The stored message does not change: the marker stays in the log.
+    let stored = fs::read_to_string(&log).expect("the log reads");
+    assert!(stored.contains(prompt), "the log lost the marker");
+}
+
+#[test]
+fn a_prompt_of_only_a_file_marker_titles_the_file_name() {
+    let dir = workspace("list-title-file-only");
+    let root = dir.join("sessions");
+    // The real path carries a "]": the marker escapes it as %5D, and the
+    // title decodes it back and takes the file's own name.
+    write_log(
+        &root,
+        "one",
+        &[
+            header_line("s-one"),
+            user_msg(1, 1, "[file: /home/jk/docs/report[1%5D.pdf]", Some("user")),
+        ],
+    );
+    let entries = list_by_id(&root);
+    assert_eq!(entries["s-one"].title, "report[1].pdf");
+    assert_eq!(entries["s-one"].label, "report[1].pdf");
+    // The other escape: a real "%5D" in the name stays "%5D" after the
+    // decode, because join escaped its "%" as %25.
+    let root2 = dir.join("sessions2");
+    write_log(
+        &root2,
+        "two",
+        &[
+            header_line("s-two"),
+            user_msg(1, 1, "[file: /home/jk/a%255Db.pdf]", Some("user")),
+        ],
+    );
+    let entries = list_by_id(&root2);
+    assert_eq!(entries["s-two"].title, "a%5Db.pdf");
+}
+
+#[test]
+fn text_then_a_blank_line_and_markers_keeps_the_text_as_title() {
+    let dir = workspace("list-title-text-then-markers");
+    let root = dir.join("sessions");
+    // The stored form of a message with text and two attachments (the
+    // attachments task): the text, a blank line, then the markers.
+    let prompt = "hola\n\n[image: zz-title-test.png] [file: /home/jk/notas.txt]";
+    write_log(
+        &root,
+        "one",
+        &[header_line("s-one"), user_msg(1, 1, prompt, Some("user"))],
+    );
+    let entries = list_by_id(&root);
+    assert_eq!(entries["s-one"].title, "hola");
+    assert_eq!(entries["s-one"].label, "hola");
+    // A marker on its own line after the text does not take over either.
+    let root2 = dir.join("sessions2");
+    write_log(
+        &root2,
+        "two",
+        &[
+            header_line("s-two"),
+            user_msg(1, 1, "hola\n\n[image: zz-title-test.png]", Some("user")),
+        ],
+    );
+    let entries = list_by_id(&root2);
+    assert_eq!(entries["s-two"].title, "hola");
+}
+
+// ---------------------------------------------------------------------------
 // The turn figures
 // ---------------------------------------------------------------------------
 
