@@ -140,6 +140,8 @@ point it at a missing path and a corrupt copy in a temp dir
 (local-llm-lab 1409bd2). Full suite, plain parallel node --test: 56/56 pass
 with the default js engine and with DSH_AUTO_APPROVE_ENGINE=wasm.
 
+The raw per-call data of these measurements (scratch/tool_times.csv and scratch/piece4/*.csv, *.tsv, *.jsonl) comes from private sessions and is not in the repo; the scripts that produce it are.
+
 Piece 4 (measurement study, 2026-12-17): before porting the tool core,
 measure where tool time actually goes. Five steps; every number comes from
 the scripts and data files under scratch/piece4/ named in each step.
