@@ -4657,6 +4657,15 @@ Phases, by the wall clock of the session: sleep 15:32:15-15:32:45 (30 s of nothi
 
 The verdict: the rule fires — the sleep phase averages 92.8% and the writing phase 56.4%, both over the 36% of one thread, so the needle loop goes from 16 ms to 33 ms. No code was changed in this task; the finding stands for the next one.
 
+Note (2026-12-27): the loop stayed at 16 ms — `NEEDLE_TICK` is still 16 ms
+in `app/src/main.rs`, and no task ever changed it. The verdict above never
+fired in code. The main cost was not the needle but the sidebar, which
+built every session row on every frame; with only the visible rows built
+(the virtualized list, "The cost of one frame"), the window fell from 84.2%
+to 16.0% of one thread while the model writes. The needle then got its own
+view: 0.12 ms per tick instead of 1.21 ms ("The needle tick as its own
+view"). The verdict above is kept as it was written.
+
 ### The needle during a tool call (2026-12-26, later)
 
 Fault: `StreamParser::merge_tool_call` reported the tool's name to the delta hook but never its arguments. The window counts the characters of the deltas it receives, while the step's output tokens include the arguments, so the tokens per character it learned were too high: 0.48 in a real session, against 0.26 to 0.32 for plain text. The needle read too high, and during a long edit no delta arrived and the needle fell to 0.
