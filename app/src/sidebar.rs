@@ -740,7 +740,13 @@ impl ChatView {
                     ),
             );
         } else if row.running {
-            row_el = row_el.children(running_row_children(row, live.as_ref(), clock, title_color));
+            row_el = row_el.children(running_row_children(
+                row,
+                live.as_ref(),
+                clock,
+                title_color,
+                probe,
+            ));
         } else if is_task {
             row_el = row_el.children(task_row_children(row, clock, &folder, title_color));
         } else {
@@ -1359,24 +1365,31 @@ fn task_row_children(
 /// column with the title, the status line and the current task item. The
 /// title carries the same pale pink 700 styling as every task title (Neon
 /// over darkness point 3, Juan 2026-12-24: the running card keeps the lit
-/// #FFD6E8 — the colour comes in as `title_color`); a
-/// label's short prefix leads the status line lower-cased. The status line
-/// reads "RUNNING {step_text} · {elapsed} · {eta}" (cyan) — the step text
-/// is the count of the live task list ("STEP 3/4", or "TASK 3/4" when the
-/// list carries no numbered steps), the elapsed time the turn's clock, and
-/// the time left ("20–40m left") the row's own session's estimate (correction
-/// 1b) — while the turn runs. A row waiting for approval reads "WAITING FOR YOU"
-/// (amber) instead: the turn is stopped on the approval, not running. Under
-/// it, the current task item (`data.current_content` from
+/// #FFD6E8 — the colour comes in as `title_color`). While the turn runs the
+/// status line reads "RUNNING {step_text} · {elapsed} · {eta}" (cyan) — the
+/// step text is the count of the live task list ("STEP 3/4", or "TASK 3/4"
+/// when the list carries no numbered steps), the elapsed time the turn's
+/// clock, and the time left ("20–40m left") the row's own session's estimate
+/// (correction 1b). The 2026-12-26 status line task: the running line
+/// leaves the label's prefix out — the title right above it carries it — so
+/// the clock at the right edge keeps its room; the text is cut with an
+/// ellipsis when it still does not fit, with 8 px between it and the clock,
+/// and the clock never shrinks. A row waiting for approval reads "WAITING
+/// FOR YOU" (amber) instead — the turn is stopped on the approval, not
+/// running — and keeps its prefix: the prefix is the status line's own.
+/// Under it, the current task item (`data.current_content` from
 /// [`crate::step_count`]) in one muted line. All lines are 15 px (Rustia
-/// redesign 2); the clock
-/// stays at the status line's right edge. Both update live: the footer tick
-/// re-renders every second while a turn runs.
+/// redesign 2); the clock stays at the status line's right edge. Both update
+/// live: the footer tick re-renders every second while a turn runs. The
+/// probe carries the status text's and the clock's boxes ("status-text-{id}",
+/// "status-clock-{id}") so the layout test can measure the room between
+/// them.
 fn running_row_children(
     row: &SessionRow,
     live: Option<&RunningLive>,
     clock: &str,
     title_color: Hsla,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Vec<AnyElement> {
     let (prefix, title) = split_label_prefix(&row.label);
     let title_el = div()
@@ -1387,8 +1400,9 @@ fn running_row_children(
         .text_color(title_color)
         .line_clamp(2)
         .child(title);
-    // The status line: the prefix first, then RUNNING/WAITING, the step
-    // text and the elapsed time — or "WAITING FOR YOU" in amber.
+    // The status line: RUNNING (no prefix — the title above carries it)
+    // with the step text and the elapsed time, or "WAITING FOR YOU" in
+    // amber with the label's prefix.
     let (status_text, status_color) = if row.waiting_approval {
         (
             prefix
@@ -1397,9 +1411,9 @@ fn running_row_children(
             theme::nn_amber(),
         )
     } else {
-        let mut text = prefix
-            .map(|p| format!("{p} · RUNNING"))
-            .unwrap_or_else(|| "RUNNING".to_string());
+        // The 2026-12-26 status line task: the running line leaves the
+        // prefix out so the clock keeps its room.
+        let mut text = "RUNNING".to_string();
         if let Some(live) = live {
             // STEP 1 of the status strip task: the step count leads with
             // the current position ("RUNNING STEP 3/4"), the same pure count
@@ -1417,28 +1431,48 @@ fn running_row_children(
         }
         (text, theme::nn_cyan())
     };
+    // The 2026-12-26 status line task: 8 px of gap between the text and
+    // the clock, the text cut with an ellipsis when it still does not fit,
+    // and the clock never shrinks. The probe carries both boxes so the
+    // layout test measures the room between them.
+    let status_text_el = div()
+        .flex_1()
+        .min_w_0()
+        // Rustia redesign 2 (Juan 2026-12-24): 15 px like the rest
+        // of the card's texts.
+        .text_size(px(15.))
+        .text_color(status_color)
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_ellipsis()
+        .on_prepaint({
+            let probe = probe.clone();
+            let key = format!("status-text-{}", row.id);
+            move |bounds, _, _| {
+                probe.borrow_mut().insert(key.clone(), bounds);
+            }
+        })
+        .child(status_text);
     let status_line = div()
         .flex()
         .flex_row()
         .items_center()
         .min_w_0()
+        .gap_2()
+        .child(status_text_el)
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                // Rustia redesign 2 (Juan 2026-12-24): 15 px like the rest
-                // of the card's texts.
-                .text_size(px(15.))
-                .text_color(status_color)
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .child(status_text),
-        )
-        .child(
-            div()
+                .flex_shrink_0()
                 .text_color(theme::nn_dim_ink())
                 .text_size(px(15.))
                 .whitespace_nowrap()
+                .on_prepaint({
+                    let probe = probe.clone();
+                    let key = format!("status-clock-{}", row.id);
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert(key.clone(), bounds);
+                    }
+                })
                 .child(clock.to_string()),
         );
     let mut children: Vec<AnyElement> = vec![

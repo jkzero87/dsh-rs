@@ -12936,3 +12936,99 @@ async fn a_request_that_never_gets_an_answer_goes_dead_once(cx: &mut TestAppCont
     );
     leak_client(cx, &view);
 }
+
+/// The 2026-12-26 status line task: the running row's status line
+/// ("RUNNING STEP n/m · elapsed · time left", no prefix) leaves 8 px between
+/// its text and the clock — the text cut with an ellipsis when it still
+/// does not fit, the clock never shrinking — at the sidebar's default width
+/// and at its narrowest.
+#[gpui_kit::test]
+async fn the_status_line_text_clears_the_clock(cx: &mut TestAppContext) {
+    const W: f32 = 1400.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            // The running row: a long label with a prefix (the title
+            // above carries it; the status line leaves it out).
+            view.rows.push(SessionRow {
+                id: "sess-run".into(),
+                label: "dsh-rs: a very long task title that wraps around".into(),
+                cwd: CWD.into(),
+                updated: 0,
+                running: true,
+                waiting_approval: false,
+                last_end: "open".into(),
+                worked_ms: 0,
+                turns: 1,
+                files_changed: None,
+                added: None,
+                removed: None,
+                archived: false,
+            });
+            // The session behind the row: the turn started 8 s ago, the
+            // task list has four steps and the estimate's samples exist,
+            // so the status line draws step text, elapsed and time left.
+            view.sessions.insert(
+                "sess-run".into(),
+                super::SessionChat::new(
+                    super::state::ChatState::new(CWD),
+                    super::SessionKind::Created,
+                    Some(CWD.to_string()),
+                    "xhigh".to_string(),
+                ),
+            );
+            if let Some(chat) = view.sessions.get_mut("sess-run") {
+                chat.running = true;
+                chat.started = Some(Instant::now() - Duration::from_secs(8));
+                let mut todos = Vec::new();
+                for i in 0..4 {
+                    todos.push(TodoEntry {
+                        content: format!("the task number {i}"),
+                        status: if i == 0 {
+                            TodoStatus::Completed
+                        } else {
+                            TodoStatus::Pending
+                        },
+                    });
+                }
+                chat.state.todos = Some(todos);
+            }
+            view.task_minutes = vec![10.0, 20.0, 30.0, 70.0, 75.0];
+            view
+        })
+    })
+    .await;
+    // The sidebar at its default width, then at its narrowest: the text's
+    // box ends at least 8 px before the clock's box.
+    for (width, name) in [
+        (super::theme::SIDEBAR_WIDTH_DEFAULT, "default"),
+        (super::theme::SIDEBAR_WIDTH_MIN, "narrowest"),
+    ] {
+        view.update(cx, |v, _cx| v.sidebar_width_pref = Some(width));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        let get = |key: &str| -> Bounds<Pixels> {
+            bounds
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| panic!("no bounds captured for `{key}` at the {name} sidebar"))
+        };
+        let text = get("status-text-sess-run");
+        let clock = get("status-clock-sess-run");
+        let text_end = f32::from(text.origin.x) + f32::from(text.size.width);
+        let clock_start = f32::from(clock.origin.x);
+        assert!(
+            clock_start - text_end >= 8. - 0.5,
+            "the {name} sidebar's status line leaves too little room: text ends at \
+             {text_end}, the clock starts at {clock_start} (text {text:?}, clock {clock:?})"
+        );
+    }
+}
