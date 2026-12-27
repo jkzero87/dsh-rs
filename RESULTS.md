@@ -4846,3 +4846,41 @@ This does not show that the model reads less.
 The trial, written before any real use. Every prune flips a coin, `signatures` or `used-lines`, logged in `compaction/batch`. It is read at 300 prunes, about 150 of each kind, enough to see a cut of about 20%. Per prune: the tokens of file text read again in the next 20 steps, or until the next forgetting. A linear regression compares the two kinds, with the context before the prune, the tokens freed, the steps since the last prune and the session held fixed. Beside it, per kind: the steps until the next prune, the failed edits and the seconds.
 
 How it is read: the 95% interval, not the average. If it includes zero, no difference was seen and the signatures stay. If it is below zero, the seconds saved are set against the seconds of any extra prune.
+
+## What a note costs at a prune (2026-12-27)
+
+What was sent: `tools/note_cost.py` (Python 3, stdlib only), one run, one request at a time, 180 s timeout each. The three bodies are the captured requests `scratch/e4/http/20261221-105527.281277-0448/req.json`, `scratch/e4/http/20261221-103958.056892-0350/req.json` and `scratch/e4/http/20261221-114934.980541-0522/req.json` (116 to 181 messages, 26 tools, about 107k prompt tokens each). Per file, four requests in order:
+
+- warm: the body as it is, with max_completion_tokens 1, to load the prompt cache.
+- skip: the body plus the short note as one more user message, max_completion_tokens 4000, `"skip_thought": true`.
+- think: the same as skip, without skip_thought.
+- off: the same as skip, with `"reasoning_effort": "off"`.
+
+warm, skip and think carry `"reasoning_effort": "low"`. `stream` and `stream_options` stay as they are in the body; the SSE is read to the end. The note is 5 lines: it asks for the whole understanding of the conversation in a `<findings>` block, at most 12 lines, one note per line, no tool call.
+
+The table, in the order of the run. file is the captured session directory; seconds run from sending to the last byte:
+
+| file | kind | seconds | prompt | cached | completion | reasoning chars | text chars | findings block | lines | tool |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 20261221-105527.281277-0448 | warm | 12.92 | 107433 | 0 | 1 | 3 | 0 | no | - | no |
+| 20261221-105527.281277-0448 | skip | 4.36 | 107564 | 107429 | 493 | 0 | 1807 | yes | 6 | no |
+| 20261221-105527.281277-0448 | think | 8.82 | 107563 | 107559 | 1689 | 2672 | 3348 | yes | 9 | no |
+| 20261221-105527.281277-0448 | off | 17.04 | 107564 | 0 | 707 | 0 | 2382 | yes | 8 | no |
+| 20261221-103958.056892-0350 | warm | 12.75 | 107398 | 0 | 1 | 1 | 0 | no | - | no |
+| 20261221-103958.056892-0350 | skip | 4.13 | 107529 | 107394 | 516 | 0 | 1975 | yes | 6 | no |
+| 20261221-103958.056892-0350 | think | 4.12 | 107528 | 107524 | 667 | 161 | 2206 | yes | 9 | no |
+| 20261221-103958.056892-0350 | off | 16.53 | 107529 | 0 | 581 | 0 | 2166 | yes | 9 | no |
+| 20261221-114934.980541-0522 | warm | 12.57 | 106495 | 0 | 1 | 4 | 0 | no | - | no |
+| 20261221-114934.980541-0522 | skip | 5.77 | 106626 | 106491 | 741 | 0 | 2551 | yes | 12 | no |
+| 20261221-114934.980541-0522 | think | 6.78 | 106625 | 106621 | 1468 | 2627 | 2308 | yes | 11 | no |
+| 20261221-114934.980541-0522 | off | 17.34 | 106626 | 0 | 732 | 0 | 2519 | yes | 13 | no |
+
+Medians: skip 4.36 s, think 6.78 s, off 17.04 s.
+
+What the counts show: the skip replies carry no reasoning at all (skip_thought works), and nearly the whole prompt is cached (the note shares the warm prefix). The off rendering differs from the low rendering, so it re-prefills the whole prompt: cached 0 and about 17 s, the cost of a step that only reads again.
+
+The rule, fixed before the run: today the steps that only read again cost about 16.7 seconds per prune. The note goes on if the three skip notes have the whole block, none calls a tool, and their median is 5 seconds or less.
+
+Verdict: all three skip notes have the whole `<findings>` block, none calls a tool, and the skip median is 4.36 s, at or below 5 s. The note goes on.
+
+This measures the cost, not whether the note avoids a read.
