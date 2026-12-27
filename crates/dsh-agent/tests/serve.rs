@@ -21,6 +21,7 @@
 //! direction each), so the test speaks the exact wire the binary speaks.
 
 use dsh_agent::agent_loop::Model;
+use dsh_agent::forget::CardKind;
 use dsh_agent::live::LiveModel;
 use dsh_agent::serve::{OutWriter, ServeConfig, serve};
 use dsh_llm::{Block, Turn};
@@ -751,6 +752,9 @@ fn spawn_with_factory(
         // Fold applied edits stays off in these tests: the requests stay
         // byte-identical to before the piece.
         fold_edits: false,
+        // The kind of card stays fixed in these tests (2026-12-27): the
+        // requests stay byte-identical, the coin is for real work only.
+        cards: Some(CardKind::Signatures),
         retry_delays,
         // Piece B3: the library the test sets; `None` keeps the requests
         // byte-identical to before the piece.

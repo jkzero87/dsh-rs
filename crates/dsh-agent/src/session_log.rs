@@ -65,7 +65,7 @@ use crate::agent_loop::{ApprovalRecord, DecidedBy, RetryRecord, SessionLog, Turn
 use crate::conversation::{split_tokens, ContextParts};
 use crate::ToolCall;
 use crate::compaction::Batch;
-use crate::forget::APPLIED_MODE;
+use crate::forget::{APPLIED_MODE, CardKind};
 use crate::notebook::{FINDINGS_EVENT, Notebook};
 use dsh_llm::{Block, Turn};
 
@@ -1014,6 +1014,15 @@ impl SessionLog for SessionWriter {
             ("targetShare", json!(batch.target_share)),
             ("thoughts", json!(batch.thoughts)),
             ("results", json!(batch.results)),
+            (
+                "cards",
+                json!(match batch.cards {
+                    CardKind::Signatures => "signatures",
+                    CardKind::UsedLines => "used-lines",
+                }),
+            ),
+            ("usedLines", json!(batch.used_lines)),
+            ("usedChars", json!(batch.used_chars)),
             ("folded", json!(batch.folded)),
             ("usedLetGo", json!(batch.used_let_go)),
             ("pinnedLetGo", json!(batch.pinned_let_go)),

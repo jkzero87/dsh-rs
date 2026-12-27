@@ -41,6 +41,24 @@ const CONSTANT_CHARS: usize = 300;
 const SIGNATURE_LINE_CHARS: usize = 200;
 /// The size limit of the message after a prune without a summary.
 pub const PRUNE_MESSAGE_MAX_CHARS: usize = 2_000;
+/// The characters of used lines a whole prune may add (2026-12-27): the room
+/// [`Ledger::choose`] adds to `need` for [`CardKind::UsedLines`], so both
+/// kinds leave a context of about the same size.
+const USED_LINES_CHARS: usize = 9_000;
+/// The percent of what one read lets go that its used lines may take
+/// (2026-12-27).
+const USED_LINE_SHARE: usize = 15;
+/// A name that serves a used line is a word of this many characters or more
+/// (2026-12-27).
+const USED_NAME_CHARS: usize = 5;
+/// Words that never serve as a name (2026-12-27): the keywords of the code
+/// and the common words of a tool result.
+const NO_NAMES: &[&str] = &[
+    "return", "match", "struct", "const", "static", "trait", "async", "await", "Option", "String",
+    "Result", "false", "super", "crate", "where", "while", "break", "continue", "usize",
+    "assert_eq", "assert", "unwrap", "expect", "clone", "default", "border", "string", "value",
+    "lines", "state", "error", "print",
+];
 
 /// How one result stands in the conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +166,18 @@ pub enum Rewrite {
     Card { content: String, kept: Vec<Lines> },
 }
 
+/// The kind of card a prune writes (2026-12-27): today's signatures alone,
+/// or the signatures plus the lines that served — the lines of the units let
+/// go that hold a name the model wrote after the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardKind {
+    /// Only the signatures of the units that go.
+    #[default]
+    Signatures,
+    /// The signatures plus the lines that served, with their line numbers.
+    UsedLines,
+}
+
 /// The answer of [`Ledger::choose`].
 #[derive(Default)]
 pub struct Choice {
@@ -155,6 +185,11 @@ pub struct Choice {
     /// Functions in use that had to go, and how many of them were pinned.
     pub used_let_go: usize,
     pub pinned_let_go: usize,
+    /// The used lines the cards show beyond the signatures (2026-12-27): how
+    /// many lines and characters, for the batch log. Zero with
+    /// [`CardKind::Signatures`].
+    pub used_lines: usize,
+    pub used_chars: usize,
 }
 
 impl Ledger {
@@ -425,11 +460,18 @@ impl Ledger {
     }
 
     /// What to rewrite among `old`, oldest first, to free `need` bytes of the
-    /// request. It stops as soon as they are free.
-    pub fn choose(&self, old: Vec<Candidate>, need: f64) -> Choice {
+    /// request. It stops as soon as they are free. With [`CardKind::UsedLines`]
+    /// and a need above zero, the room the used lines may take is added to
+    /// `need` before anything else, so both kinds leave a context of about the
+    /// same size; the used lines are picked once the choice is made, before
+    /// the cards are written.
+    pub fn choose(&self, old: Vec<Candidate>, need: f64, kind: CardKind) -> Choice {
         let mut choice = Choice::default();
         let mut works: Vec<Work> = old.into_iter().filter_map(|old| self.work(old)).collect();
         let mut need = need;
+        if kind == CardKind::UsedLines && need > 0.0 {
+            need += USED_LINES_CHARS as f64;
+        }
 
         // Older copies: every line, or the same call, is there again below.
         let mut newer: HashMap<&Path, Vec<Lines>> = HashMap::new();
@@ -471,7 +513,7 @@ impl Ledger {
             let mut used: Vec<(bool, u64, usize, Option<usize>)> = Vec::new();
             for (at, work) in works.iter_mut().enumerate() {
                 if need <= 0.0 {
-                    return finish(works, choice);
+                    return self.write_cards(works, choice, kind);
                 }
                 if work.is_cut || work.read.is_some_and(|read| self.working(&read.path)) != working {
                     continue;
@@ -496,7 +538,7 @@ impl Ledger {
             used.sort_unstable();
             for (pinned, _, at, unit) in used {
                 if need <= 0.0 {
-                    return finish(works, choice);
+                    return self.write_cards(works, choice, kind);
                 }
                 let work = &mut works[at];
                 match unit {
@@ -511,7 +553,91 @@ impl Ledger {
                 choice.pinned_let_go += usize::from(pinned);
             }
         }
-        finish(works, choice)
+        self.write_cards(works, choice, kind)
+    }
+
+    /// The cards of the choice: with [`CardKind::UsedLines`] the used lines
+    /// are picked first — the choice is made, the cards not yet written — and
+    /// [`finish`] writes them with the kind's texts.
+    fn write_cards(&self, works: Vec<Work>, choice: Choice, kind: CardKind) -> Choice {
+        let mut works = works;
+        let mut choice = choice;
+        if kind == CardKind::UsedLines {
+            let (used_lines, used_chars) = self.pick_used_lines(&mut works);
+            choice.used_lines = used_lines;
+            choice.used_chars = used_chars;
+        }
+        finish(works, choice, kind)
+    }
+
+    /// The lines that served (2026-12-27): of the results that become a card,
+    /// the lines of the units let go that hold a name the model wrote after
+    /// the read. A name is a word of [`words`] with [`USED_NAME_CHARS`]
+    /// characters or more that stands on at most two lines of the read and is
+    /// none of [`NO_NAMES`]; the last use of a line is the newest order
+    /// [`Ledger::words`] has for its names, and it must be newer than the
+    /// read. The lines of all the cards go together, newest use first, and a
+    /// line that would pass the room of its own card — [`USED_LINE_SHARE`]
+    /// percent of what the read lets go — or of the whole prune
+    /// ([`USED_LINES_CHARS`] characters) is left out. Returns how many lines
+    /// and characters the cards show.
+    fn pick_used_lines(&self, works: &mut [Work]) -> (usize, usize) {
+        // (the order of the last use, the work, the line offset in the read,
+        // the characters of the line on the card) of every line that served.
+        let mut served: Vec<(u64, usize, usize, usize)> = Vec::new();
+        for (at, work) in works.iter().enumerate() {
+            if work.is_cut || work.freed() <= 0.0 {
+                continue; // only the results that become a card
+            }
+            let Some(read) = work.read else { continue };
+            let lines: Vec<&str> = read.text.split('\n').collect();
+            // How many lines of the read each name of the line stands on.
+            let mut stands: HashMap<&str, usize> = HashMap::new();
+            for line in &lines {
+                for name in names(bare(line)) {
+                    *stands.entry(name).or_default() += 1;
+                }
+            }
+            for unit in &work.units {
+                if unit.kept {
+                    continue; // only the units that are let go
+                }
+                let span = (unit.lines.0 - read.range.0)..=(unit.lines.1 - read.range.0);
+                for offset in span {
+                    if unit.signature.is_some_and(|(first, last)| (first..=last).contains(&offset)) {
+                        continue; // the signature already shows it
+                    }
+                    let line = lines[offset];
+                    let last = names(bare(line))
+                        .filter(|name| stands.get(name).is_none_or(|count| *count <= 2))
+                        .filter_map(|name| self.words.get(name).copied())
+                        .max();
+                    let Some(last) = last else { continue };
+                    if last <= work.order {
+                        continue; // not newer than the read
+                    }
+                    served.push((last, at, offset, json_string(&short_line(line)).len()));
+                }
+            }
+        }
+        // Newest use first; equal uses keep the file order of the cards.
+        served.sort_by_key(|(last, _, _, _)| std::cmp::Reverse(*last));
+        let mut per_card: HashMap<usize, usize> = HashMap::new();
+        let (mut lines, mut total) = (0, 0);
+        for (_, at, offset, chars) in served {
+            if total + chars > USED_LINES_CHARS {
+                continue;
+            }
+            let shown = per_card.get(&at).copied().unwrap_or(0);
+            if (shown + chars) * 100 > works[at].lets_go() * USED_LINE_SHARE {
+                continue;
+            }
+            per_card.insert(at, shown + chars);
+            total += chars;
+            lines += 1;
+            works[at].used.push(offset);
+        }
+        (lines, total)
     }
 
     /// The last use of a function after its read, and whether it is pinned.
@@ -568,6 +694,7 @@ impl Ledger {
             read: note.read.as_ref(),
             units,
             is_cut: false,
+            used: Vec::new(),
         })
     }
 
@@ -621,7 +748,7 @@ impl Ledger {
         // The first list may take most of the room, the second what is left.
         for (heading, entries, share) in [
             ("Still whole above, no need to read again:", whole, 65),
-            ("Now a card with signatures, or cut; read the range if you need its text:", gone, 100),
+            ("Now a card, or cut; for more, read only the lines you need:", gone, 100),
         ] {
             if entries.is_empty() {
                 continue;
@@ -689,6 +816,9 @@ struct Work<'a> {
     /// Empty for a result that is no card: it is cut like today.
     units: Vec<UnitWork>,
     is_cut: bool,
+    /// The offsets of the used lines the card shows (2026-12-27): picked once
+    /// the choice is made, before the cards are written.
+    used: Vec<usize>,
 }
 
 impl Work<'_> {
@@ -701,7 +831,9 @@ impl Work<'_> {
         self.now as f64 - json_string(&cut_text(&self.content)).len() as f64
     }
 
-    /// The bytes the card frees as the units stand now.
+    /// The bytes the card frees as the units stand now. The choice prices the
+    /// card as it is made today, whatever the kind (2026-12-27): the room
+    /// [`Ledger::choose`] adds to `need` covers what the kind adds on top.
     fn freed(&self) -> f64 {
         if self.units.iter().all(|unit| unit.kept) {
             return 0.0;
@@ -710,8 +842,14 @@ impl Work<'_> {
         let kept: Vec<Lines> = self.kept();
         let body: usize =
             self.units.iter().map(|unit| if unit.kept { unit.whole } else { unit.shown }).sum();
-        let size = json_string(&card_head(read, &kept)).len() + body;
+        let size = json_string(&card_head(read, &kept, CardKind::Signatures)).len() + body;
         (self.now as f64 - size as f64).max(0.0)
+    }
+
+    /// The characters the read lets go: the whole size of the units that do
+    /// not stand (2026-12-27) — the room the used lines of the card may take.
+    fn lets_go(&self) -> usize {
+        self.units.iter().filter(|unit| !unit.kept).map(|unit| unit.whole).sum()
     }
 
     fn kept(&self) -> Vec<Lines> {
@@ -722,11 +860,11 @@ impl Work<'_> {
         kept
     }
 
-    fn card(&self) -> (String, Vec<Lines>) {
+    fn card(&self, kind: CardKind) -> (String, Vec<Lines>) {
         let read = self.read.expect("only a read has units");
         let lines: Vec<&str> = read.text.split('\n').collect();
         let kept = self.kept();
-        let mut content = card_head(read, &kept);
+        let mut content = card_head(read, &kept, kind);
         for unit in &self.units {
             let offset = |line: usize| line - read.range.0;
             if unit.kept {
@@ -734,10 +872,20 @@ impl Work<'_> {
                     content.push('\n');
                     content.push_str(line);
                 }
-            } else if let Some((first, last)) = unit.signature {
-                for line in &lines[first..=last] {
+            } else {
+                // The signature and the used lines, in file order
+                // (2026-12-27), each through [`short_line`].
+                let mut shown: Vec<usize> = Vec::new();
+                if let Some((first, last)) = unit.signature {
+                    shown.extend(first..=last);
+                }
+                let span = (unit.lines.0 - read.range.0)..=(unit.lines.1 - read.range.0);
+                shown.extend(self.used.iter().copied().filter(|offset| span.contains(offset)));
+                shown.sort_unstable();
+                shown.dedup();
+                for at in shown {
                     content.push('\n');
-                    content.push_str(&short_line(line));
+                    content.push_str(&short_line(lines[at]));
                 }
             }
         }
@@ -745,12 +893,12 @@ impl Work<'_> {
     }
 }
 
-fn finish(works: Vec<Work>, mut choice: Choice) -> Choice {
+fn finish(works: Vec<Work>, mut choice: Choice, kind: CardKind) -> Choice {
     for work in &works {
         if work.is_cut {
             choice.rewrites.push((work.index, Rewrite::Cut));
         } else if work.freed() > 0.0 {
-            let (content, kept) = work.card();
+            let (content, kept) = work.card(kind);
             // Never larger than what it replaces.
             if json_string(&content).len() < work.now {
                 choice.rewrites.push((work.index, Rewrite::Card { content, kept }));
@@ -761,13 +909,20 @@ fn finish(works: Vec<Work>, mut choice: Choice) -> Choice {
 }
 
 /// The first line of a card: what it is, and what it takes to have the text.
-fn card_head(read: &Read, kept: &[Lines]) -> String {
+fn card_head(read: &Read, kept: &[Lines], kind: CardKind) -> String {
+    let rest = match kind {
+        CardKind::Signatures => "signatures only",
+        CardKind::UsedLines => "signatures and the lines you used",
+    };
     let whole = match kept {
-        [] => "Signatures only".to_string(),
-        kept => format!("Whole: lines {}. The rest: signatures only", list(kept)),
+        [] => match kind {
+            CardKind::Signatures => "Signatures only".to_string(),
+            CardKind::UsedLines => "Signatures and the lines you used".to_string(),
+        },
+        kept => format!("Whole: lines {}. The rest: {rest}", list(kept)),
     };
     format!(
-        "[card of an earlier read: {} lines {}-{}. {whole}. For the exact text, read the range again]",
+        "[card of an earlier read: {} lines {}-{}. {whole}. For more, read only the lines you need]",
         read.path.display(),
         read.range.0,
         read.range.1
@@ -896,6 +1051,13 @@ fn find_lines(read: &Read, old: &str) -> Option<Lines> {
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|word| word.len() >= NAME_CHARS && !word.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The names that can serve a used line (2026-12-27): words of [`words`] with
+/// [`USED_NAME_CHARS`] characters or more that are none of [`NO_NAMES`].
+fn names(text: &str) -> impl Iterator<Item = &str> {
+    words(text)
+        .filter(|word| word.chars().count() >= USED_NAME_CHARS && !NO_NAMES.contains(word))
 }
 
 // ---------------------------------------------------------------------------

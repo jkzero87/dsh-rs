@@ -88,7 +88,9 @@
 //! failure path are the same.
 
 use std::cell::RefCell;
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
 
 use dsh_llm::{Block, Turn};
@@ -97,8 +99,8 @@ use serde_json::Value;
 use crate::agent_loop::SessionLog;
 use crate::conversation::{Conversation, MessageKind, MessageSpan};
 use crate::forget::{
-    APPLIED_MODE, CARD_MODE, Candidate, FOLD_NOTE_START, HARNESS_NOTE_LINE, Ledger, Lines,
-    NOTES_MODE, Rewrite, THINKING_MODE,
+    APPLIED_MODE, CARD_MODE, Candidate, CardKind, FOLD_NOTE_START, HARNESS_NOTE_LINE, Ledger,
+    Lines, NOTES_MODE, Rewrite, THINKING_MODE,
 };
 use crate::notebook::{FINDINGS_INSTRUCTION, NOTEBOOK_HEAD, Notebook, split_findings};
 use crate::session_log::uuid_v4;
@@ -545,6 +547,13 @@ pub struct Batch {
     pub folded: usize,
     pub used_let_go: usize,
     pub pinned_let_go: usize,
+    /// The kind of card the pruned results became (2026-12-27): the coin of
+    /// the plan when the compactor leaves the kind open.
+    pub cards: CardKind,
+    /// The used lines and characters the cards showed beyond the signatures
+    /// (2026-12-27): zero with [`CardKind::Signatures`].
+    pub used_lines: usize,
+    pub used_chars: usize,
     /// The steps since the batch before, when there was one.
     pub steps_since_last: Option<u64>,
     pub tokens_before: u64,
@@ -610,6 +619,9 @@ pub struct Compactor {
     /// and one short note takes their place. On by default — the live
     /// trial passed; `--no-fold-edits` turns it off.
     fold_edits: bool,
+    /// The kind of card a prune writes (2026-12-27): `Some` fixes it, `None`
+    /// is the coin — every plan draws one, so real work compares the two.
+    cards: Option<CardKind>,
 }
 
 impl Compactor {
@@ -623,12 +635,20 @@ impl Compactor {
             notebook: None,
             keep_thinking: false,
             fold_edits: true,
+            cards: Some(CardKind::Signatures),
         }
     }
 
     /// Turns the thinking rule of the prune off.
     pub fn with_keep_thinking(mut self, keep_thinking: bool) -> Self {
         self.keep_thinking = keep_thinking;
+        self
+    }
+
+    /// Sets the kind of card for this compactor (2026-12-27). `None` is the
+    /// coin: [`Compactor::plan_by_use`] draws one per plan.
+    pub fn with_cards(mut self, cards: Option<CardKind>) -> Self {
+        self.cards = cards;
         self
     }
 
@@ -1226,7 +1246,20 @@ impl Compactor {
                 }
             }
         }
-        let choice = notebook.ledger().choose(old, need);
+        // The coin (2026-12-27): with the kind left open, every plan draws
+        // one — std's random state, one bit — and the batch logs which it
+        // was, so real work compares the two kinds.
+        let cards = match self.cards {
+            Some(cards) => cards,
+            None => {
+                if RandomState::new().build_hasher().finish() & 1 == 1 {
+                    CardKind::UsedLines
+                } else {
+                    CardKind::Signatures
+                }
+            }
+        };
+        let choice = notebook.ledger().choose(old, need, cards);
         let mut results = 0;
         for (index, rewrite) in choice.rewrites {
             let span = &spans[index];
@@ -1250,6 +1283,9 @@ impl Compactor {
             folded,
             used_let_go: choice.used_let_go,
             pinned_let_go: choice.pinned_let_go,
+            cards,
+            used_lines: choice.used_lines,
+            used_chars: choice.used_chars,
             steps_since_last: notebook.steps_since_prune(),
             ..Batch::default()
         };

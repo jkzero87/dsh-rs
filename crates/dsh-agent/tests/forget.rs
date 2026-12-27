@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use dsh_agent::agent_loop::SessionLog;
 use dsh_agent::compaction::{Compactor, MASK_MARKER, Summarizer, THOUGHT_MARKER};
 use dsh_agent::conversation::Conversation;
-use dsh_agent::forget::{HARNESS_NOTE_LINE, NOTES_MODE, PRUNE_MESSAGE_MAX_CHARS};
+use dsh_agent::forget::{CardKind, HARNESS_NOTE_LINE, NOTES_MODE, PRUNE_MESSAGE_MAX_CHARS};
 use dsh_agent::notebook::{NOTEBOOK_HEAD, Notebook};
 use dsh_agent::read_output::render_read;
 use dsh_agent::session_log::{SessionWriter, WriterOptions};
@@ -367,7 +367,7 @@ fn a_card_shows_whole_signatures_structs_enums_and_constants() {
     session.prune();
     let card = session.reads("a.rs").remove(0);
     let (head, body) = card.split_once('\n').expect("a heading and a body");
-    assert!(head.ends_with("Signatures only. For the exact text, read the range again]"), "{head}");
+    assert!(head.ends_with("Signatures only. For more, read only the lines you need]"), "{head}");
     assert_eq!(
         body,
         "3: pub const LIMIT: usize = 8_000;\n7: pub struct Point {\n8:     pub x: i64,\n9:     pub y: i64,\n10: }\n12: enum Kind {\n13:     One,\n14:     Two(u8),\n15: }\n17: impl Point {\n18:     pub fn moved(\n19:         &self,\n20:         by: i64,\n21:     ) -> Self {"
@@ -467,7 +467,7 @@ fn after_a_prune_the_model_is_told_what_stands_and_what_does_not() {
         text,
         "Older results above were shortened to free context. Nothing was summarized.\n\n\
          Still whole above, no need to read again:\n- b.rs lines 1-30\n\n\
-         Now a card with signatures, or cut; read the range if you need its text:\n- a.rs lines 1-300\n\n\
+         Now a card, or cut; for more, read only the lines you need:\n- a.rs lines 1-300\n\n\
          1 other old outputs are cut.\nYour older long thoughts were shortened to their last lines."
     );
     // Many files: it stays small and counts what it leaves out.
@@ -801,4 +801,197 @@ fn a_resume_after_a_fold_has_the_same_bytes() {
         replay.user_ledger.entries().iter().all(|entry| !entry.text.contains("Already applied")),
         "the note is not a user message"
     );
+}
+
+/// A session that read a file whose function the model never named: one line
+/// of its body holds `widget_count`, a name the model wrote after the read,
+/// and ten quiet steps stand between the name and the prune. The read is big
+/// enough for the prune to land alone.
+fn served_session(name: &str) -> Session {
+    let mut session = Session::new(name);
+    let mut body = String::new();
+    for n in 0..800 {
+        body.push_str(&format!("    let fill_{n:03} = {n};\n"));
+    }
+    session.write(
+        "a.rs",
+        &format!("fn quiet_fn() {{\n    let widget_count = 1;\n{body}}}\n"),
+    );
+    session.read("a.rs");
+    session.step("the widget_count is what to change", "bash", json!({"command": "true"}), "ok");
+    session.quiet_steps();
+    session
+}
+
+/// Prunes a session with the cards of one kind; `None` is the coin.
+fn prune_cards(session: &mut Session, kind: Option<CardKind>) {
+    let notebook = Rc::clone(&session.notebook);
+    session.prune_with(move |compactor| {
+        compactor
+            .with_notebook(Some(Rc::clone(&notebook)))
+            .with_cards(kind)
+    });
+}
+
+/// The model wrote a name that stands on one line inside a function it never
+/// named: with [`CardKind::UsedLines`] the card has that numbered line, with
+/// [`CardKind::Signatures`] it does not.
+#[test]
+fn the_card_keeps_the_line_that_served_and_signatures_do_not() {
+    let mut used = served_session("served-yes");
+    prune_cards(&mut used, Some(CardKind::UsedLines));
+    let card = used.reads("a.rs").remove(0);
+    assert!(is_card(&card), "{card}");
+    assert!(card.contains("\n2:     let widget_count = 1;"), "{card}");
+
+    let mut plain = served_session("served-no");
+    prune_cards(&mut plain, Some(CardKind::Signatures));
+    let card = plain.reads("a.rs").remove(0);
+    assert!(is_card(&card), "{card}");
+    assert!(!card.contains("widget_count"), "{card}");
+}
+
+/// A name that stands on 3 lines of the read brings none of them.
+#[test]
+fn a_name_on_three_lines_brings_none_of_them() {
+    let mut session = Session::new("three-lines");
+    let mut body = String::new();
+    for n in 0..800 {
+        body.push_str(&format!("    let fill_{n:03} = {n};\n"));
+    }
+    session.write(
+        "a.rs",
+        &format!(
+            "fn quiet_fn() {{\n    let widget_count = 1;\n    let widget_count = 2;\n    let widget_count = 3;\n{body}}}\n"
+        ),
+    );
+    session.read("a.rs");
+    session.step("the widget_count is what to change", "bash", json!({"command": "true"}), "ok");
+    session.quiet_steps();
+    prune_cards(&mut session, Some(CardKind::UsedLines));
+    let card = session.reads("a.rs").remove(0);
+    assert!(is_card(&card), "{card}");
+    assert!(!card.contains("widget_count"), "{card}");
+}
+
+/// `count` functions, each with one served line: `fn quiet_fn_NNN` — a name
+/// the model never writes — and a body line holding `{prefix}_NNN`, padded so
+/// the line stands past 100 characters.
+fn served_functions(count: usize, prefix: &str) -> String {
+    (0..count)
+        .map(|n| {
+            format!("fn quiet_fn_{n:03}() {{\n    let {prefix}_{n:03} = {};\n}}\n", "7".repeat(90))
+        })
+        .collect()
+}
+
+/// The characters a read of `source` lets go when every unit goes: each
+/// numbered line counts as its JSON string, and none of the lines escapes.
+fn lets_go_of(source: &str) -> usize {
+    source
+        .lines()
+        .enumerate()
+        .map(|(n, line)| format!("{}: {}", n + 1, line).len() + 2)
+        .sum()
+}
+
+/// The two limits hold when every line has its own name and the model wrote
+/// all of them, and the newest uses win.
+#[test]
+fn the_two_limits_hold_and_the_newest_uses_win() {
+    // The 15% of the read binds: 100 functions, the model wrote all the names
+    // in 20 batches of 5, the newest batch last.
+    let mut session = Session::new("limits-15");
+    let source = served_functions(100, "served");
+    session.write("a.rs", &source);
+    session.read("a.rs");
+    for batch in 0..20 {
+        let names = (batch * 5..batch * 5 + 5).map(|n| format!("served_{n:03}")).collect::<Vec<_>>();
+        session.step(&names.join(" "), "bash", json!({"command": "true"}), "ok");
+    }
+    session.quiet_steps();
+    prune_cards(&mut session, Some(CardKind::UsedLines));
+    let lets_go = lets_go_of(&source);
+    let batch = session.events("compaction/batch").remove(0);
+    let used_chars = batch["usedChars"].as_u64().expect("the characters");
+    assert_eq!(batch["cards"], json!("used-lines"));
+    assert!(used_chars > 0, "{batch}");
+    assert!(used_chars * 100 <= lets_go as u64 * 15, "{used_chars} of {lets_go}");
+    let card = session.reads("a.rs").remove(0);
+    assert!(card.contains("served_099"), "{card}");
+    assert!(!card.contains("served_000"), "{card}");
+
+    // The total of all the cards holds at 9,000 characters: two reads, each
+    // with its own names, and the model wrote them all — alpha first, omega
+    // last, so the newest uses win across the two cards. The two allowances
+    // together pass 9,000, so the total is what cuts.
+    let mut big = Session::new("limits-9000");
+    big.write("a.rs", &served_functions(320, "alpha"));
+    big.write("b.rs", &served_functions(200, "omega"));
+    big.read("a.rs");
+    big.read("b.rs");
+    for batch in 0..64 {
+        let names = (batch * 5..batch * 5 + 5).map(|n| format!("alpha_{n:03}")).collect::<Vec<_>>();
+        big.step(&names.join(" "), "bash", json!({"command": "true"}), "ok");
+    }
+    for batch in 0..40 {
+        let names = (batch * 5..batch * 5 + 5).map(|n| format!("omega_{n:03}")).collect::<Vec<_>>();
+        big.step(&names.join(" "), "bash", json!({"command": "true"}), "ok");
+    }
+    big.quiet_steps();
+    prune_cards(&mut big, Some(CardKind::UsedLines));
+    let batch = big.events("compaction/batch").remove(0);
+    let used_chars = batch["usedChars"].as_u64().expect("the characters");
+    assert!(used_chars > 0 && used_chars <= 9_000, "{batch}");
+    let card_a = big.reads("a.rs").remove(0);
+    assert!(is_card(&card_a), "{card_a}");
+    // The newest use of alpha stands on its card — the last batch was one
+    // message, so alpha_295 is its first line in file order — and the oldest
+    // is left out.
+    assert!(card_a.contains("alpha_295"), "{card_a}");
+    assert!(!card_a.contains("alpha_000"), "{card_a}");
+    let card_b = big.reads("b.rs").remove(0);
+    assert!(is_card(&card_b), "{card_b}");
+    assert!(card_b.contains("omega_199"), "{card_b}");
+}
+
+/// A resume after a prune with [`CardKind::UsedLines`] has the same bytes.
+#[test]
+fn a_resume_after_a_used_lines_prune_has_the_same_bytes() {
+    let mut session = served_session("used-resume");
+    prune_cards(&mut session, Some(CardKind::UsedLines));
+    let card = session.reads("a.rs").remove(0);
+    assert!(card.contains("widget_count"), "{card}");
+    let replay = replay_log(session.log.path().expect("the log is open")).expect("it replays");
+    let mut resumed = Conversation::new(&head());
+    for message in &replay.messages {
+        resumed.push(message);
+    }
+    assert_eq!(resumed.request(), session.live.request());
+    assert_eq!(replay.notebook.delivery(), session.notebook.borrow().delivery());
+}
+
+/// The batch event says the kind of card, the lines and the characters; with
+/// `None`, the kind is one of the two.
+#[test]
+fn the_batch_says_the_kind_of_card_and_the_lines_and_chars() {
+    let mut used = served_session("batch-used");
+    prune_cards(&mut used, Some(CardKind::UsedLines));
+    let batch = used.events("compaction/batch").remove(0);
+    assert_eq!(batch["cards"], json!("used-lines"));
+    assert!(batch["usedLines"].as_u64().expect("the lines") > 0, "{batch}");
+    assert!(batch["usedChars"].as_u64().expect("the characters") > 0, "{batch}");
+
+    let mut plain = served_session("batch-signatures");
+    prune_cards(&mut plain, Some(CardKind::Signatures));
+    let batch = plain.events("compaction/batch").remove(0);
+    assert_eq!(batch["cards"], json!("signatures"));
+    assert_eq!(batch["usedLines"], json!(0));
+    assert_eq!(batch["usedChars"], json!(0));
+
+    let mut coin = served_session("batch-coin");
+    prune_cards(&mut coin, None);
+    let batch = coin.events("compaction/batch").remove(0);
+    let cards = batch["cards"].as_str().expect("a kind");
+    assert!(cards == "signatures" || cards == "used-lines", "{cards}");
 }

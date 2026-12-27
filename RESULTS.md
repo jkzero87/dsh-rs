@@ -4832,3 +4832,17 @@ panel or the `@`/`/` popup can cover it.
 
 Verdict: the rule fires. The needle keeps its own view; a tick redraws
 only the needle, and the window behind it is reused.
+
+## Cards with the lines that served (2026-12-27)
+
+Counted over the logs of the sessions that prune by use, without a model:
+
+- When the model reads forgotten text again, it uses 25% of the lines.
+- A line that served after the first read serves again 70% of the time, the others 14%.
+- Of the names it goes back for (757 reads), a card with the signatures has 5%. The lines that served have 17% with 5% of the text, and 40% with 15%.
+
+This does not show that the model reads less.
+
+The trial, written before any real use. Every prune flips a coin, `signatures` or `used-lines`, logged in `compaction/batch`. It is read at 300 prunes, about 150 of each kind, enough to see a cut of about 20%. Per prune: the tokens of file text read again in the next 20 steps, or until the next forgetting. A linear regression compares the two kinds, with the context before the prune, the tokens freed, the steps since the last prune and the session held fixed. Beside it, per kind: the steps until the next prune, the failed edits and the seconds.
+
+How it is read: the 95% interval, not the average. If it includes zero, no difference was seen and the signatures stay. If it is below zero, the seconds saved are set against the seconds of any extra prune.

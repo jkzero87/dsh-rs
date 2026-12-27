@@ -168,6 +168,7 @@ use crate::approval::{Approver, AskOutcome, DenyAllApprover, EscalationAsk};
 use crate::compaction::{Basis, CompactNow, Compactor, Summarizer, UserLedger};
 use crate::conversation::Conversation;
 use crate::escalation::escalation_reason;
+use crate::forget::CardKind;
 use crate::jobs::JobRegistry;
 use crate::live::{self, LiveSummarizer, TimedTools};
 use crate::local_tools::LocalTools;
@@ -534,6 +535,12 @@ pub struct ServeConfig {
     /// and one short note takes their place. On by default — the live
     /// trial passed; `--no-fold-edits` turns it off.
     pub fold_edits: bool,
+    /// The kind of card a prune writes (2026-12-27): `Some` fixes it, `None`
+    /// is the coin — every plan draws one, logged in `compaction/batch`, so
+    /// real work compares the two kinds. The binary passes `None`; the
+    /// tests pass `Some(CardKind::Signatures)` and their requests stay
+    /// byte-identical.
+    pub cards: Option<CardKind>,
     /// Piece 9d: the retry waits for failed model calls, carried to every
     /// turn's model through [`DeltaAttachment::retry_delays`]. The tests
     /// build short schedules so a retry does not stretch the test; the live
@@ -4317,7 +4324,8 @@ fn apply_compact(
     let mut compactor = Compactor::new(opening_len, config.compact_at)
         .with_notebook(runtime.notebook.clone())
         .with_keep_thinking(config.keep_thinking)
-        .with_fold_edits(config.fold_edits);
+        .with_fold_edits(config.fold_edits)
+        .with_cards(config.cards);
     // STEP 3: the basis the session's last turn left, when it left one —
     // the on-demand figures then follow the last priced response instead of
     // the byte fallback. Only compact_now ever sees it: the automatic
@@ -4555,7 +4563,8 @@ fn run_turn(
     let mut compactor = Compactor::new(runtime.opening_count, config.compact_at)
         .with_notebook(runtime.notebook.clone())
         .with_keep_thinking(config.keep_thinking)
-        .with_fold_edits(config.fold_edits);
+        .with_fold_edits(config.fold_edits)
+        .with_cards(config.cards);
     // The 2026-12-26 task: the automatic summary is the compaction phase
     // of the pulse, like the on-demand one.
     let mut summarizer = PulseSummarizer {
