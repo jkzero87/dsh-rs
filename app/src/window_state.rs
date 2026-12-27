@@ -14,8 +14,10 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{px, point, size, Bounds, WindowBounds};
+use gpui::{px, point, size, Bounds, Pixels, Window, WindowBounds};
 use serde::{Deserialize, Serialize};
+
+use crate::x11_place;
 
 /// The window's state: windowed, maximized or fullscreen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +115,68 @@ pub fn startup_bounds(
         WindowState::Windowed => WindowBounds::Windowed(bounds),
         WindowState::Maximized => WindowBounds::Maximized(bounds),
         WindowState::Fullscreen => WindowBounds::Fullscreen(bounds),
+    }
+}
+
+/// The record to save, from the window's state right now. When the
+/// window has an Xcb handle, the place and the size come from the real
+/// rectangle ([`x11_place::real_bounds`], logical pixels): a window
+/// held in half a screen is "windowed" with that rectangle. Without
+/// one (Wayland) the bounds gpui reports, as today. While maximized
+/// or fullscreen, the restore size is the last windowed bounds seen.
+pub fn record(
+    window: &Window,
+    bounds: WindowBounds,
+    last_windowed: Option<Bounds<Pixels>>,
+) -> WindowRecord {
+    let state = match bounds {
+        WindowBounds::Windowed(_) => WindowState::Windowed,
+        WindowBounds::Maximized(_) => WindowState::Maximized,
+        WindowBounds::Fullscreen(_) => WindowState::Fullscreen,
+    };
+    let restore = match state {
+        WindowState::Windowed => x11_place::real_bounds(window)
+            .unwrap_or_else(|| match bounds {
+                WindowBounds::Windowed(b) => b,
+                _ => bounds.get_bounds(),
+            }),
+        _ => last_windowed.unwrap_or_else(|| bounds.get_bounds()),
+    };
+    WindowRecord {
+        x: f32::from(restore.origin.x),
+        y: f32::from(restore.origin.y),
+        width: f32::from(restore.size.width),
+        height: f32::from(restore.size.height),
+        state,
+    }
+}
+
+/// The placing's log line: the wanted rectangle, the one obtained and
+/// the number of corrections — one line on stderr, appended to
+/// `~/.local/state/dsh-app/place.log`, which keeps the last 20 lines.
+pub fn log_place(wanted: x11_place::Rect, got: x11_place::Rect, corrections: u32) {
+    let line = format!(
+        "place: wanted {} x {} at ({}, {}), got {} x {} at ({}, {}), corrections {}",
+        wanted.w, wanted.h, wanted.x, wanted.y,
+        got.w, got.h, got.x, got.y,
+        corrections
+    );
+    eprintln!("{line}");
+    let Some(dir) = state_dir() else {
+        return;
+    };
+    let path = dir.join("place.log");
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    lines.push(line);
+    // The last 20 lines only.
+    const KEEP: usize = 20;
+    if lines.len() > KEEP {
+        lines.drain(..lines.len() - KEEP);
+    }
+    if let Err(e) = std::fs::write(&path, lines.join("\n") + "\n") {
+        eprintln!("window_state: cannot write place.log: {e}");
     }
 }
 

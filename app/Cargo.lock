@@ -1550,9 +1550,11 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "gpui-kit",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "uuid",
+ "x11rb",
 ]
 
 [[package]]

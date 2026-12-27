@@ -19,6 +19,13 @@ serde_json = "1"
 # server adopts the id when it has that form. v4 only: no fetch beyond the
 # crate already in the lock.
 uuid = { version = "1", features = ["v4"] }
+# The 2026-12-26 task (STEP 2): the window's place under X11 — x11rb opens
+# the module's own connection; it is already in the lock as a gpui
+# dependency, so no new download.
+x11rb = "0.13.2"
+# The window's raw handle: the Xcb window id comes from it. Already in the
+# lock as a gpui dependency.
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 # `test-support` brings in TestAppContext and the #[gpui::test] machinery for

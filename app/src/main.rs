@@ -54,6 +54,10 @@ mod widths;
 // The 2026-12-26 task: the window opens where Juan left it — the bounds
 // and the state saved 300 ms after the last change.
 mod window_state;
+// The 2026-12-26 task (STEP 2): the window's place under X11 — the
+// module moves the window after it is shown; it does nothing without
+// an Xcb handle (Wayland).
+mod x11_place;
 mod sending;
 mod server_events;
 mod transcript;
@@ -3513,6 +3517,21 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
+    // The 2026-12-26 task (STEP 1): the window opens where Juan left
+    // it, and only X11 (XWayland) can ask for a place. When the
+    // session is a Wayland one with an X server beside it (XWayland)
+    // and the app was not asked to stay on Wayland (RUSTIA_WAYLAND=1),
+    // the window runs under X11: WAYLAND_DISPLAY leaves the
+    // environment for the whole app — gpui then builds an X11 window —
+    // and the engine process gets it back at its spawn, so the agent's
+    // commands see the same desktop as before. This runs before any
+    // thread: the value is kept here and restored around the spawn.
+    let wayland_display = std::env::var_os("WAYLAND_DISPLAY")
+        .filter(|_| std::env::var_os("DISPLAY").is_some())
+        .filter(|_| std::env::var("RUSTIA_WAYLAND").ok().as_deref() != Some("1"));
+    if wayland_display.is_some() {
+        std::env::remove_var("WAYLAND_DISPLAY");
+    }
     let args = parse_args();
     // --test-notification: one notification through the app's send path,
     // its exit code and stderr printed, no window (the GNOME diagnosis).
@@ -3552,6 +3571,13 @@ fn main() {
     // Settings task part 2: the engine flags come from the settings — the
     // working memory off and the thoughts kept change the arguments.
     let engine_args = settings::engine_args(&settings);
+    // The engine process the app starts gets WAYLAND_DISPLAY back, so
+    // the agent's commands see the same desktop as before: the value
+    // the start kept leaves the environment again right after the
+    // spawn — before the window opens, gpui must not see it.
+    if let Some(display) = &wayland_display {
+        std::env::set_var("WAYLAND_DISPLAY", display);
+    }
     let client = match Client::spawn(&server_path, &engine_args, &opts) {
         Ok(client) => client,
         Err(e) => {
@@ -3559,6 +3585,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if wayland_display.is_some() {
+        std::env::remove_var("WAYLAND_DISPLAY");
+    }
     // Settings task part 3: when the engine started and from which file —
     // the Engine section shows both and flags a newer engine file.
     let engine_started = SystemTime::now();
@@ -3612,8 +3641,12 @@ fn main() {
                     )
                 })
                 .collect();
+            // The 2026-12-26 task (STEP 3): the saved record is loaded
+            // once — it sets the bounds the window opens with, and the
+            // placing at startup reads it again below.
+            let saved = window_state::load();
             options.window_bounds = Some(window_state::startup_bounds(
-                window_state::load(),
+                saved,
                 &monitors,
                 WindowBounds::centered(None, size(px(960.), px(700.)), cx),
             ));
@@ -3689,33 +3722,34 @@ fn main() {
                     // the restore size is the last windowed bounds seen.
                     let save_generation = Rc::new(RefCell::new(0u64));
                     let last_windowed = Rc::new(RefCell::new(None::<Bounds<Pixels>>));
+                    // The 2026-12-26 task (STEP 3): nothing is saved
+                    // until the placing has ended, so GNOME's centre
+                    // never overwrites the file. The placing starts
+                    // below, once the observer is in place.
+                    let placing = Rc::new(RefCell::new(false));
                     let observer = shell.update(cx, |_, cx| {
                         cx.observe_window_bounds(window, {
                             let save_generation = save_generation.clone();
                             let last_windowed = last_windowed.clone();
+                            let placing = placing.clone();
                             move |_, window, cx| {
-                                let bounds = window.inner_window_bounds();
-                                if let WindowBounds::Windowed(b) = bounds {
-                                    *last_windowed.borrow_mut() = Some(b);
+                                if *placing.borrow() {
+                                    return;
                                 }
-                                let restore = match bounds {
-                                    WindowBounds::Windowed(b) => b,
-                                    WindowBounds::Maximized(_) | WindowBounds::Fullscreen(_) => {
-                                        last_windowed.borrow().unwrap_or_else(|| bounds.get_bounds())
-                                    }
-                                };
-                                let state = match bounds {
-                                    WindowBounds::Windowed(_) => window_state::WindowState::Windowed,
-                                    WindowBounds::Maximized(_) => window_state::WindowState::Maximized,
-                                    WindowBounds::Fullscreen(_) => window_state::WindowState::Fullscreen,
-                                };
-                                let record = window_state::WindowRecord {
-                                    x: f32::from(restore.origin.x),
-                                    y: f32::from(restore.origin.y),
-                                    width: f32::from(restore.size.width),
-                                    height: f32::from(restore.size.height),
-                                    state,
-                                };
+                                let bounds = window.inner_window_bounds();
+                                // The 2026-12-26 task (STEP 3): the
+                                // place and the size come from the real
+                                // rectangle when there is an Xcb handle;
+                                // a window held in half a screen is
+                                // "windowed" with that rectangle.
+                                let record =
+                                    window_state::record(window, bounds, *last_windowed.borrow());
+                                if record.state == window_state::WindowState::Windowed {
+                                    *last_windowed.borrow_mut() = Some(Bounds::new(
+                                        point(px(record.x), px(record.y)),
+                                        size(px(record.width), px(record.height)),
+                                    ));
+                                }
                                 let generation = {
                                     let mut generation = save_generation.borrow_mut();
                                     *generation += 1;
@@ -3739,6 +3773,40 @@ fn main() {
                             }
                         })
                     });
+                    // The 2026-12-26 task (STEP 3): after the window is
+                    // shown, place it where it was left — once — when
+                    // the size is at least 600 x 400 and the rectangle
+                    // is on one of the monitors RandR gives now. Under
+                    // Wayland (no Xcb handle) the placing does nothing
+                    // and the window opens where the desktop puts it.
+                    // (edition 2021 has no let chains: the checks nest)
+                    if x11_place::xcb_window_id(window).is_some() {
+                        if let Some(record) = saved {
+                            if record.width >= 600.0 && record.height >= 400.0 {
+                                let scale = window.scale_factor();
+                                let rect = x11_place::Rect {
+                                    x: x11_place::to_physical(record.x, scale),
+                                    y: x11_place::to_physical(record.y, scale),
+                                    w: x11_place::to_physical(record.width, scale),
+                                    h: x11_place::to_physical(record.height, scale),
+                                };
+                                if x11_place::on_a_monitor(rect, &x11_place::monitors()) {
+                                    *placing.borrow_mut() = true;
+                                    if !x11_place::place(
+                                        window,
+                                        rect,
+                                        record.state,
+                                        cx,
+                                        placing.clone(),
+                                    ) {
+                                        // The placing never starts: saving
+                                        // goes on as today.
+                                        *placing.borrow_mut() = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // The observer lives with the window: dropping the
                     // subscription would unregister it at once.
                     observer.detach();
