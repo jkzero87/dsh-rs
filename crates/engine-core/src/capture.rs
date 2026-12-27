@@ -107,11 +107,11 @@ pub fn run_with(engine: &Engine, requests: &Path, out: &Path, limit: Option<usiz
 }
 
 /// One sequence of E5_REQUESTS: session, kind, ids and spans.
-struct Sequence {
-    session: String,
-    kind: String,
-    ids: Vec<i32>,
-    spans: Vec<(i64, i64)>,
+pub(crate) struct Sequence {
+    pub(crate) session: String,
+    pub(crate) kind: String,
+    pub(crate) ids: Vec<i32>,
+    pub(crate) spans: Vec<(i64, i64)>,
 }
 
 /// One sequence on the card and on disk: the memory as Conversation does it, the pieces of exactly PIECE tokens
@@ -325,8 +325,8 @@ fn index_sessions(out: &Path) -> Result<HashSet<String>, String> {
 
 /// The sequences of the jsonl file: one object per line with session, kind, ids (an array of token ids) and spans
 /// (an array of [start, end] pairs; a missing spans carries none). A line that is not one is an error naming the
-/// line.
-fn read_sequences(path: &Path) -> Result<Vec<Sequence>, String> {
+/// line. Shared with the agree mode, which reads the same shape.
+pub(crate) fn read_sequences(path: &Path) -> Result<Vec<Sequence>, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("capture: cannot read {}: {e}", path.display()))?;
     let mut sequences = Vec::new();

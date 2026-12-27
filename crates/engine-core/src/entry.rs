@@ -332,6 +332,12 @@ fn run(api: *const E5Api) -> Result<(), String> {
         return crate::capture::run(&engine);
     }
 
+    // E5_MODE=agree measures how often the model's own pick equals the next token of the text over
+    // E5_REQUESTS' sequences and writes the counts to E5_OUT; it has its own env and its own schema, like capture.
+    if std::env::var("E5_MODE").map(|mode| mode == "agree").unwrap_or(false) {
+        return crate::agree::run(&engine);
+    }
+
     let requests_path = env_or_err("E5_REQUESTS")?;
     let names_raw = env_or_err("E5_NAMES")?;
     let out_path = env_or_err("E5_OUT")?;

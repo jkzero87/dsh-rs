@@ -1,9 +1,11 @@
-//! The three checks of the bridge, all against one fake E5Api written in Rust: the call sequence `generate`
-//! makes for a twelve-token input, the text of a decode that fails, and the comparison line e5_main writes for a
-//! request whose third token differs.
+//! The checks of the bridge, all against one fake E5Api written in Rust: the call sequence `generate` makes for
+//! a twelve-token input, the text of a decode that fails, the comparison line e5_main writes for a request whose
+//! third token differs, and the agree mode's counts, windows and skips.
 
-use engine_core::{e5_main, generate, Engine, E5Api, E5Sampling};
+use engine_core::{agree_run_with, e5_main, generate, Engine, E5Api, E5Sampling};
 use std::ffi::{c_char, c_void, CString};
+use std::io::Write;
+use std::path::Path;
 
 /// The fake model's vocabulary: the logits ramp of the fake decode runs over it.
 const VOCAB: i32 = 300;
@@ -579,4 +581,176 @@ fn when_image_encode_fails_images_done_is_still_called_and_the_error_is_its_text
         calls,
         &vec![Call::ImageEncode { slot: 0 }, Call::ImagesDone { slot: 0 }]
     );
+}
+
+/// One agree sequence: session, ids and spans.
+type AgreeRequest = (&'static str, Vec<i32>, Vec<(i64, i64)>);
+
+/// The agree sequences of one test: session, ids and spans, written to `path` as the jsonl capture reads.
+fn write_agree_requests(path: &Path, sequences: &[AgreeRequest]) {
+    let mut file = std::fs::File::create(path).unwrap();
+    for (session, ids, spans) in sequences {
+        let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        let spans: Vec<String> = spans.iter().map(|(s, e)| format!("[{s}, {e}]")).collect();
+        writeln!(
+            file,
+            "{{\"session\": \"{session}\", \"kind\": \"agent\", \"ids\": [{}], \"spans\": [{}]}}",
+            ids.join(", "),
+            spans.join(", ")
+        )
+        .unwrap();
+    }
+}
+
+/// A fresh scratch folder for one agree test, emptied first.
+fn agree_scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The agree run of one test: the fake with the given picks, the requests file and the out path; the calls the
+/// fake saw and the lines of the out file.
+fn agree_run(emit: Vec<i32>, sequences: &[AgreeRequest], scratch: &str) -> (Vec<Call>, String) {
+    let mut fake = fake_with(emit, false);
+    let (api, ptr) = fake_api(&mut fake);
+    let engine = Engine::new(api);
+    let dir = agree_scratch(scratch);
+    let requests = dir.join("requests.jsonl");
+    let out = dir.join("out.jsonl");
+    write_agree_requests(&requests, sequences);
+    agree_run_with(&engine, &requests, &out).expect("the fake engine serves the agree run");
+    // SAFETY: ptr is the pointer to the Fake this test owns and keeps alive.
+    let calls = unsafe { (*ptr).calls.clone() };
+    let lines = std::fs::read_to_string(&out).unwrap();
+    (calls, lines)
+}
+
+/// One thousand region tokens after a seven-hundred-token prefix: the ids run 1..=1700, so the token at index
+/// v is v + 1, and the region [700, 1700) is 1000 tokens wide.
+fn agree_ids() -> Vec<i32> {
+    (1..=1700).collect()
+}
+
+#[test]
+fn agree_counts_a_pick_equal_to_the_next_token_and_a_shift_would_miss() {
+    // The picks the fake hands over equal the region token one step ahead (emit[k] = ids[701 + k] = 702 + k),
+    // so the right comparison counts every one of the 999 predictions that land inside the region; a
+    // comparison one step off (against ids[700 + k] instead) would find no match at all, and this test would
+    // fail on the equal count.
+    let emit: Vec<i32> = (702..=1700).chain(std::iter::once(42)).collect();
+    let ids = agree_ids();
+    let (calls, lines) = agree_run(
+        emit,
+        &[("agree-one", ids, vec![(700, 1700)])],
+        "engine-core-agree-equal",
+    );
+    assert_eq!(
+        lines,
+        "{\"session\": \"agree-one\", \"start\": 700, \"total\": 999, \"equal\": 999}\n"
+    );
+    // The region runs 125 windows of 8 rows: the first window follows the prefill and end_prompt, every later
+    // window follows a round_begin, and the last window is kept whole.
+    let decodes = calls.iter().filter(|c| matches!(c, Call::Decode { .. })).count();
+    let rounds = calls.iter().filter(|c| matches!(c, Call::RoundBegin { .. })).count();
+    assert_eq!(decodes, 125);
+    assert_eq!(rounds, 124);
+}
+
+#[test]
+fn agree_windows_carry_the_text_tokens_in_order() {
+    let emit: Vec<i32> = vec![-1; 1000];
+    let ids = agree_ids();
+    let (calls, _lines) = agree_run(
+        emit,
+        &[("agree-two", ids.clone(), vec![(700, 1700)])],
+        "engine-core-agree-text",
+    );
+    // The preamble: prepare and max_window once, then the room for everything the run consumes plus the window
+    // (1700 + 21), the slot cut to it, the experts taking the room; the prefill of the whole prefix at pos 0
+    // and end_prompt closing it.
+    assert_eq!(calls[0], Call::Prepare { slot: 0 });
+    assert_eq!(calls[1], Call::MaxWindow { slot: 0 });
+    assert_eq!(calls[2], Call::KvBack { slot: 0, positions: 1721 });
+    assert_eq!(calls[3], Call::KvTrim { slot: 0, positions: 1721 });
+    assert_eq!(calls[4], Call::KvRoomTake { slot: 0 });
+    assert_eq!(
+        calls[5],
+        Call::Prefill { slot: 0, tokens: ids[..700].to_vec(), pos: 0, rows_after: 0, total: 700, more: false }
+    );
+    assert_eq!(calls[6], Call::EndPrompt { slot: 0 });
+    // Every window carries the text's own tokens at its own position: window j holds ids[700 + 8j .. 700 + 8j
+    // + 8] at pos 700 + 8j, with no logits and no own drafts; the picks never come back into a window.
+    let mut pos = 700i64;
+    let mut windows = 0;
+    for call in &calls[7..calls.len() - 1] {
+        if let Call::Decode { tokens, pos: at, logits, own_drafts, .. } = call {
+            assert_eq!(*at, pos);
+            assert_eq!(tokens, &ids[pos as usize..pos as usize + 8]);
+            assert!(!logits);
+            assert!(!own_drafts);
+            pos += 8;
+            windows += 1;
+        }
+    }
+    assert_eq!(windows, 125);
+    // The slot leaves the card after the last window, as Conversation::close does.
+    assert_eq!(calls[calls.len() - 1], Call::KvTrim { slot: 0, positions: 0 });
+}
+
+#[test]
+fn agree_keeps_every_window_in_full() {
+    let emit: Vec<i32> = vec![-1; 1000];
+    let ids = agree_ids();
+    let (calls, _lines) = agree_run(
+        emit,
+        &[("agree-three", ids, vec![(700, 1700)])],
+        "engine-core-agree-kept",
+    );
+    // One decode_kept per window, each keeping all 8 of its rows: the model's recurrent state moves on every
+    // row of the text, none is dropped.
+    let kept: Vec<i32> = calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Kept { rows, .. } => Some(*rows),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept, vec![8; 125]);
+}
+
+#[test]
+fn agree_skips_a_sequence_without_a_long_span() {
+    let emit: Vec<i32> = vec![-1; 700];
+    let ids = agree_ids();
+    // "short" carries no span of at least 600 tokens (599): it is skipped, so it writes no line and makes no
+    // engine call at all. "last" has two spans and the region is the last one that qualifies: [800, 1500),
+    // 700 tokens, so 699 predictions land inside the region.
+    let (calls, lines) = agree_run(
+        emit,
+        &[
+            ("short", ids.clone(), vec![(10, 609)]),
+            ("last", ids, vec![(0, 700), (800, 1500)]),
+        ],
+        "engine-core-agree-skip",
+    );
+    assert_eq!(
+        lines,
+        "{\"session\": \"last\", \"start\": 800, \"total\": 699, \"equal\": 0}\n"
+    );
+    // The skipped sequence made no prefill: the only prefill is the one of "last", which starts at 800.
+    let prefills = calls.iter().filter(|c| matches!(c, Call::Prefill { .. })).count();
+    assert_eq!(prefills, 1);
+    // "last" runs 88 windows: 87 of 8 rows and a last one of 4, each kept in full.
+    let kept: Vec<i32> = calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Kept { rows, .. } => Some(*rows),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept.len(), 88);
+    assert_eq!(kept[..87], vec![8; 87]);
+    assert_eq!(kept[87], 4);
 }

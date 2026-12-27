@@ -3,15 +3,18 @@
 //! is the safe Rust side of that seam: the C struct as `repr(C)`, an `Engine` wrapper whose methods return
 //! `Result<_, String>`, the `generate` driver over it, the `Conversation` that keeps one conversation on one slot
 //! across runs (its recurrent state in snapshots), the C entry point that compares a run against the recorded
-//! requests, and the capture mode (E5_MODE=capture) that saves the draft model's training rows. Nothing here
+//! requests, the capture mode (E5_MODE=capture) that saves the draft model's training rows, and the agree mode
+//! (E5_MODE=agree) that counts how often the model's pick equals the next token of the text. Nothing here
 //! touches the GPU.
 
+mod agree;
 mod api;
 mod capture;
 mod conversation;
 mod entry;
 mod serve;
 
+pub use agree::run_with as agree_run_with;
 pub use api::{generate, CapturedRows, Engine, E5Api, E5Sampling, Generated, ImageRows};
 pub use capture::{fp8_e4m3, run_with};
 pub use conversation::{
