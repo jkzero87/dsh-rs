@@ -1235,6 +1235,330 @@ async fn the_lamp_and_the_time_do_not_touch_the_dial(cx: &mut TestAppContext) {
     clears(get("cell-speed-time"), "the phase time");
 }
 
+/// The 2026-12-26 task: the lamp's label in the wide dock's bottom left
+/// corner does not overlap the dial — the circle inscribed in the gauge's
+/// box. Two draws: the widest engine label ("ENGINE", a Dead lamp of a
+/// running turn) and the failed label ("ERROR", the last turn ended with
+/// an error). The size never shrinks below 10 px, and at both labels the
+/// label's box clears the circle at its chosen size.
+#[gpui_kit::test]
+async fn the_label_does_not_overlap_the_dial(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    // A turn runs and answered ten seconds ago: Dead(NoAnswer), label
+    // "ENGINE" — the widest engine label.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            if let Some(chat) = v.active_chat_mut() {
+                chat.running = true;
+            }
+            v.pulse_answer = Some((
+                super::pulse::PulseAnswer {
+                    running: true,
+                    phase: "model".to_string(),
+                    phase_ms: 8000,
+                    detail: String::new(),
+                    quiet_ms: 0,
+                    worker_alive: true,
+                },
+                Instant::now() - Duration::from_secs(10),
+            ));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    // The dial: the circle inscribed in the gauge's box. A label's box
+    // clears the circle when the closest point of the box to the centre
+    // sits at or beyond the radius.
+    let clears = |rect: Bounds<Pixels>, gauge: Bounds<Pixels>, what: &str| {
+        let centre_x = f32::from(gauge.origin.x) + f32::from(gauge.size.width) / 2.;
+        let centre_y = f32::from(gauge.origin.y) + f32::from(gauge.size.height) / 2.;
+        let radius = f32::from(gauge.size.width).min(f32::from(gauge.size.height)) / 2.;
+        let left = f32::from(rect.origin.x);
+        let right = f32::from(rect.origin.x) + f32::from(rect.size.width);
+        let top = f32::from(rect.origin.y);
+        let bottom = f32::from(rect.origin.y) + f32::from(rect.size.height);
+        let near_x = centre_x.clamp(left, right);
+        let near_y = centre_y.clamp(top, bottom);
+        let dist = ((centre_x - near_x).powi(2) + (centre_y - near_y).powi(2)).sqrt();
+        assert!(
+            dist >= radius,
+            "{what} touches the dial: {what} {rect:?}, dial centre ({centre_x}, {centre_y}), \
+             radius {radius}, closest distance {dist}"
+        );
+    };
+    let grab = |bounds: &std::collections::HashMap<String, Bounds<Pixels>>, name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+    clears(
+        {
+            let bounds = capture.borrow();
+            let label = grab(&bounds, "cell-speed-label");
+            drop(bounds);
+            label
+        },
+        {
+            let bounds = capture.borrow();
+            let gauge = grab(&bounds, "speed-gauge");
+            drop(bounds);
+            gauge
+        },
+        "the label",
+    );
+    // The failed turn: the last one ended with an error, the lamp Failed,
+    // the label "ERROR" in the same corner.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            if let Some(chat) = v.active_chat_mut() {
+                chat.running = false;
+                chat.state.last_turn_failed = true;
+                let _ = chat.state.push_notice("error: boom".to_string());
+            }
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    clears(
+        {
+            let bounds = capture.borrow();
+            let label = grab(&bounds, "cell-speed-label");
+            drop(bounds);
+            label
+        },
+        {
+            let bounds = capture.borrow();
+            let gauge = grab(&bounds, "speed-gauge");
+            drop(bounds);
+            gauge
+        },
+        "the failed label",
+    );
+}
+
+/// The 2026-12-26 task: the column at the right of the wide dock's SPEED
+/// cell keeps its height with the bars and with a three-line sentence —
+/// the block of "last 30 steps" and its bars gives its place to the
+/// sentence, and nothing else moves.
+#[gpui_kit::test]
+async fn the_column_keeps_its_height_with_the_bars_and_with_a_three_line_sentence(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    // Idle: no label, the bars stand.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let col_with_bars = {
+        let bounds = capture.borrow();
+        bounds
+            .get("cell-speed-col")
+            .cloned()
+            .expect("no bounds captured for `cell-speed-col`")
+            .size
+            .height
+    };
+    // The last turn ended with an error: Failed, the label, and a sentence
+    // longer than three lines in the column.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            if let Some(chat) = v.active_chat_mut() {
+                chat.state.last_turn_failed = true;
+                let _ = chat.state.push_notice(
+                    "error: the engine said something very long indeed, and it goes past three \
+                     lines of the column, so the sentence must cut the rest with an ellipsis"
+                        .to_string(),
+                );
+            }
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let col_with_sentence = {
+        let bounds = capture.borrow();
+        bounds
+            .get("cell-speed-col")
+            .cloned()
+            .expect("no bounds captured for `cell-speed-col`")
+            .size
+            .height
+    };
+    assert_eq!(
+        col_with_bars, col_with_sentence,
+        "the column changed height with the sentence: {} -> {}",
+        f32::from(col_with_bars),
+        f32::from(col_with_sentence)
+    );
+}
+
+/// The 2026-12-26 task: Failed after an error, Idle after a stop and
+/// after a normal end, Alive when the next turn starts. The events go
+/// through the production pump — the same `session.status` and
+/// `session.event` notifications the server sends.
+#[gpui_kit::test]
+async fn the_lamp_follows_failed_stop_and_the_next_turn(cx: &mut TestAppContext) {
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), probe());
+            view.initialized = true;
+            view
+        })
+    })
+    .await;
+    let active = cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active.clone().expect("an active session")
+        })
+    });
+    // A turn runs and ends with an error.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(status_notification(&active, "running"), cx);
+            v.on_server_msg(
+                event_notification(
+                    &active,
+                    serde_json::json!({
+                        "type": "turn/end",
+                        "seq": 1,
+                        "time": "2026-12-26T00:00:00Z",
+                        "data": {
+                            "turn": 1,
+                            "reason": { "kind": "error", "error": { "message": "boom", "code": "UNKNOWN" } }
+                        }
+                    }),
+                ),
+                cx,
+            );
+            v.on_server_msg(status_notification(&active, "idle"), cx);
+        })
+    });
+    let state = cx.update(|app| view.update(app, |v, _| v.pulse_state()));
+    assert_eq!(
+        state,
+        super::pulse::LampState::Failed,
+        "the lamp after a turn that ended with an error"
+    );
+    // The Failed sentence: the fixed prefix plus the first line of the
+    // error — the transcript's own "error: boom" notice.
+    let sentence = cx.update(|app| {
+        view.update(app, |v, _| {
+            let error = v.failed_error_line();
+            super::pulse::lamp_tooltip(
+                &super::pulse::LampState::Failed,
+                None,
+                None,
+                error.as_deref(),
+            )
+        })
+    });
+    assert_eq!(
+        sentence,
+        "The task ended with an error: boom",
+        "the Failed sentence"
+    );
+    // A stop: the turn ends aborted — Idle.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(
+                event_notification(
+                    &active,
+                    serde_json::json!({
+                        "type": "turn/end",
+                        "seq": 2,
+                        "time": "2026-12-26T00:00:01Z",
+                        "data": { "turn": 2, "reason": { "kind": "aborted" } }
+                    }),
+                ),
+                cx,
+            );
+            v.on_server_msg(status_notification(&active, "idle"), cx);
+        })
+    });
+    let state = cx.update(|app| view.update(app, |v, _| v.pulse_state()));
+    assert_eq!(state, super::pulse::LampState::Idle, "the lamp after a stop");
+    // A normal end — Idle.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(status_notification(&active, "running"), cx);
+            v.on_server_msg(
+                event_notification(
+                    &active,
+                    serde_json::json!({
+                        "type": "turn/end",
+                        "seq": 3,
+                        "time": "2026-12-26T00:00:02Z",
+                        "data": { "turn": 3, "reason": { "kind": "completed" } }
+                    }),
+                ),
+                cx,
+            );
+            v.on_server_msg(status_notification(&active, "idle"), cx);
+        })
+    });
+    let state = cx.update(|app| view.update(app, |v, _| v.pulse_state()));
+    assert_eq!(
+        state,
+        super::pulse::LampState::Idle,
+        "the lamp after a normal end"
+    );
+    // The next turn starts — Alive.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(status_notification(&active, "running"), cx);
+        })
+    });
+    let state = cx.update(|app| view.update(app, |v, _| v.pulse_state()));
+    assert_eq!(
+        state,
+        super::pulse::LampState::Alive,
+        "the lamp when the next turn starts"
+    );
+}
+
 /// The speed cell fix, the 2026-12-26 design task: at 1700x800 the SPEED
 /// column's chart is 38 px tall, ends inside the SPEED cell, and the dock
 /// is still 216 px — the column changed shape, it did not push the dock.

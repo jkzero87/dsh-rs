@@ -1261,7 +1261,14 @@ impl ChatView {
 
     /// The 2026-12-26 task: the lamp's state right now — the last answer,
     /// its age, the model server's state, the approval wait and the
-    /// engine's death become one of the four states ([`pulse::lamp_state`]).
+    /// engine's death become one of the states ([`pulse::lamp_state`]).
+    /// The 2026-12-26 task: then Failed — no turn runs and the session on
+    /// screen's last turn ended with an error: [`pulse::LampState::Idle`]
+    /// becomes [`pulse::LampState::Failed`] on the session's own flag. It
+    /// belongs to the session on screen — changing session shows that
+    /// session's own state — and it ends when the next turn starts: a
+    /// running turn never reaches the promotion, and `turn/start` clears
+    /// the flag.
     fn pulse_state(&self) -> pulse::LampState {
         let (answer, age) = self.pulse_answer_age();
         let model = self
@@ -1271,7 +1278,33 @@ impl ChatView {
         let approval_waits = self
             .active_chat()
             .is_some_and(|chat| chat.state.waiting_for_approval());
-        pulse::lamp_state(answer, age, self.active_running(), model, approval_waits, self.engine_died)
+        let state =
+            pulse::lamp_state(answer, age, self.active_running(), model, approval_waits, self.engine_died);
+        if state == pulse::LampState::Idle
+            && self
+                .active_chat()
+                .is_some_and(|chat| chat.state.last_turn_failed)
+        {
+            return pulse::LampState::Failed;
+        }
+        state
+    }
+
+    /// The 2026-12-26 task: the error text Failed's sentence carries — the
+    /// first line of the error that ended the last turn. It comes from the
+    /// transcript's own line: turn/end pushed "error: <message>" as a
+    /// muted notice (state.rs), so the view reads that notice back — the
+    /// last one, backwards — and takes its first line. A session opened
+    /// from its log folds the same events, so the line reads the same
+    /// wherever the session was opened. `None` when the transcript holds
+    /// no error notice; [`pulse::failed_sentence`] then stands alone.
+    fn failed_error_line(&self) -> Option<String> {
+        let text = self.active_chat()?.state.items.iter().rev().find_map(|item| {
+            (item.kind == ItemKind::Notice && item.text.starts_with("error"))
+                .then_some(item.text.as_str())
+        })?;
+        let rest = text.strip_prefix("error:").map(str::trim).unwrap_or("");
+        Some(rest.lines().next().unwrap_or("").to_string())
     }
 
     /// The 2026-12-26 task: note the lamp's state after every answer and
@@ -1288,7 +1321,9 @@ impl ChatView {
         }
         self.pulse_dead_notified = true;
         let (answer, age) = self.pulse_answer_age();
-        let sentence = pulse::lamp_tooltip(&state, answer, age);
+        // Failed never reaches here — the failed turn already has its
+        // notification — so the error line is `None`.
+        let sentence = pulse::lamp_tooltip(&state, answer, age, None);
         self.notify(NotifyEvent::LampDead { sentence }, cx);
     }
 

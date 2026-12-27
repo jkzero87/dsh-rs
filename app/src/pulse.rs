@@ -61,7 +61,7 @@ impl PulseAnswer {
     }
 }
 
-/// The lamp's four states.
+/// The lamp's five states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LampState {
     /// No turn runs.
@@ -72,6 +72,12 @@ pub(crate) enum LampState {
     Alive,
     /// One of the reasons below.
     Dead(DeadReason),
+    /// The 2026-12-26 task: no turn runs and the last turn of the session
+    /// on screen ended with an error. Red, steady, with the "!", as Dead.
+    /// It belongs to the session on screen — changing session shows that
+    /// session's own state — and it ends when the next turn starts. The
+    /// failed turn already has its notification: no second one goes out.
+    Failed,
 }
 
 /// Why the lamp is Dead — one case per reason of the task.
@@ -89,6 +95,23 @@ pub(crate) enum DeadReason {
     ModelNotAnswering,
     /// In the model phase `quietMs` is over [`MODEL_SILENT_MS`].
     ModelSilent,
+}
+
+/// The 2026-12-26 task: the label's one short word — the cell says what
+/// failed without the mouse. "ENGINE" for the engine's three dead reasons,
+/// "MODEL" for the model server's three, "ERROR" for Failed; none for the
+/// rest. A pure function of the state.
+pub(crate) fn lamp_label(state: &LampState) -> Option<&'static str> {
+    match state {
+        LampState::Dead(
+            DeadReason::NoAnswer | DeadReason::WorkerDead | DeadReason::EngineDied,
+        ) => Some("ENGINE"),
+        LampState::Dead(
+            DeadReason::ModelOff | DeadReason::ModelNotAnswering | DeadReason::ModelSilent,
+        ) => Some("MODEL"),
+        LampState::Failed => Some("ERROR"),
+        LampState::Idle | LampState::Waiting | LampState::Alive => None,
+    }
 }
 
 /// Dead after no answer for this long (the task: 6 s).
@@ -167,16 +190,24 @@ pub(crate) fn phase_text(ms: u64) -> String {
 /// The lamp's tooltip sentence, in English like the rest of the dock:
 /// "Writing", "Reading the prompt, 4 s" (model phase with no piece yet),
 /// "Running bash, 20 s: <description>", "Waiting for your approval",
-/// "Compacting", the Dead reasons' sentences, or "No task running".
+/// "Compacting", the Dead reasons' sentences, Failed's error sentence, or
+/// "No task running".
+///
+/// The 2026-12-26 task: `failed_error` is the first line of the error that
+/// ended the last turn — the transcript's own "error: <message>" line, read
+/// by the caller — and feeds [`failed_sentence`]; it is read for Failed
+/// alone and `None` for every other state.
 pub(crate) fn lamp_tooltip(
     state: &LampState,
     answer: Option<&PulseAnswer>,
     age: Option<Duration>,
+    failed_error: Option<&str>,
 ) -> String {
     match state {
         LampState::Idle => "No task running".to_string(),
         LampState::Waiting => "Waiting for your approval".to_string(),
         LampState::Dead(reason) => dead_sentence(*reason, answer, age),
+        LampState::Failed => failed_sentence(failed_error),
         LampState::Alive => match answer {
             Some(answer) => match answer.phase.as_str() {
                 "tool" => {
@@ -236,9 +267,23 @@ fn dead_sentence(
     }
 }
 
+/// The 2026-12-26 task: Failed's sentence — the task's words plus the
+/// first line of the error that ended the last turn. The error's text
+/// comes from the transcript's own line: turn/end pushed "error: <message>"
+/// as a muted notice (state.rs), and the caller reads that line, takes its
+/// first line and passes it in. Without a line the sentence stands alone.
+fn failed_sentence(error_first_line: Option<&str>) -> String {
+    match error_first_line {
+        Some(line) if !line.is_empty() => {
+            format!("The task ended with an error: {line}")
+        }
+        _ => "The task ended with an error".to_string(),
+    }
+}
+
 /// The lamp's glow, a pure function of the state and the beat: Idle the
 /// dark disc, no glow at all; Alive [`composer::GLOW_BASE`], or
-/// [`composer::GLOW_BEAT`] while the beat runs; Waiting and Dead
+/// [`composer::GLOW_BEAT`] while the beat runs; Waiting, Dead and Failed
 /// [`composer::GLOW_BASE`], steady. (The 2026-12-26 repair: the first
 /// version kept the flag inverted, so Alive, Waiting and Dead drew with
 /// glow 0 and only Idle glowed.)
@@ -252,7 +297,7 @@ pub(crate) fn lamp_glow(state: &LampState, beating: bool) -> f32 {
                 composer::GLOW_BASE
             }
         }
-        LampState::Waiting | LampState::Dead(_) => composer::GLOW_BASE,
+        LampState::Waiting | LampState::Dead(_) | LampState::Failed => composer::GLOW_BASE,
     }
 }
 
@@ -260,9 +305,9 @@ pub(crate) fn lamp_glow(state: &LampState, beating: bool) -> f32 {
 /// glow — [`composer::led`] — with the colour as an argument), 15 px.
 /// Alive wears the app's fuchsia and beats with [`lamp_glow`] (the beat
 /// window doubles the glow's alphas for 600 ms after every answer);
-/// Waiting the sidebar's amber, steady; Dead the gauge's needle red,
-/// steady, with a white "!" inside so it is not only a colour; Idle the
-/// same disc, dark, no glow and no bright centre — the light off. The
+/// Waiting the sidebar's amber, steady; Dead and Failed the gauge's needle
+/// red, steady, with a white "!" inside so it is not only a colour; Idle
+/// the same disc, dark, no glow and no bright centre — the light off. The
 /// tooltip is the sentence of [`lamp_tooltip`], when the caller has one.
 pub(crate) fn lamp_element(state: &LampState, beating: bool, tooltip: Option<String>) -> AnyElement {
     let colour = match state {
@@ -271,7 +316,8 @@ pub(crate) fn lamp_element(state: &LampState, beating: bool, tooltip: Option<Str
         LampState::Waiting => theme::nn_amber(),
         // The 2026-12-26 repair: the gauge's needle red — `nn_diff_del_fg`
         // is a salmon too close to the fuchsia to tell apart at 15 px.
-        LampState::Dead(_) => theme::gauge_needle(),
+        // The 2026-12-26 task: Failed wears the same red, steady.
+        LampState::Dead(_) | LampState::Failed => theme::gauge_needle(),
     };
     let body: AnyElement = if matches!(state, LampState::Idle) {
         // The dark disc: [`composer::led`]'s body at the dock's dark —
@@ -308,8 +354,8 @@ pub(crate) fn lamp_element(state: &LampState, beating: bool, tooltip: Option<Str
         composer::led(colour, lamp_glow(state, beating), false).into_any_element()
     };
     let mut lamp = div().w(px(15.)).h(px(15.)).flex_shrink_0().child(body);
-    if matches!(state, LampState::Dead(_)) {
-        // The white "!" inside, so Dead is not only a colour.
+    if matches!(state, LampState::Dead(_) | LampState::Failed) {
+        // The white "!" inside, so Dead and Failed are not only a colour.
         lamp = lamp.child(
             div()
                 .absolute()
@@ -348,7 +394,9 @@ mod tests {
     // whose `test` macro would shadow the built-in `#[test]` (the note at
     // the top of layout_test.rs and in gauge.rs's test module).
     use super::title_status::ModelState;
-    use super::{lamp_glow, lamp_state, composer, DeadReason, LampState, PulseAnswer, PULSE_STALE};
+    use super::{
+        lamp_glow, lamp_label, lamp_state, composer, DeadReason, LampState, PulseAnswer, PULSE_STALE,
+    };
     use std::time::Duration;
 
     fn answer(phase: &str, phase_ms: u64, detail: &str, quiet_ms: u64) -> PulseAnswer {
@@ -360,6 +408,42 @@ mod tests {
             quiet_ms,
             worker_alive: true,
         }
+    }
+
+    /// The 2026-12-26 task: [`lamp_label`] is the pure function of the
+    /// state — "ENGINE" for NoAnswer, WorkerDead and EngineDied, "MODEL"
+    /// for ModelOff, ModelNotAnswering and ModelSilent, "ERROR" for
+    /// Failed, none for the rest.
+    #[test]
+    fn lamp_label_maps_every_state_and_reason() {
+        assert_eq!(lamp_label(&LampState::Idle), None);
+        assert_eq!(lamp_label(&LampState::Waiting), None);
+        assert_eq!(lamp_label(&LampState::Alive), None);
+        assert_eq!(lamp_label(&LampState::Failed), Some("ERROR"));
+        assert_eq!(
+            lamp_label(&LampState::Dead(DeadReason::NoAnswer)),
+            Some("ENGINE")
+        );
+        assert_eq!(
+            lamp_label(&LampState::Dead(DeadReason::WorkerDead)),
+            Some("ENGINE")
+        );
+        assert_eq!(
+            lamp_label(&LampState::Dead(DeadReason::EngineDied)),
+            Some("ENGINE")
+        );
+        assert_eq!(
+            lamp_label(&LampState::Dead(DeadReason::ModelOff)),
+            Some("MODEL")
+        );
+        assert_eq!(
+            lamp_label(&LampState::Dead(DeadReason::ModelNotAnswering)),
+            Some("MODEL")
+        );
+        assert_eq!(
+            lamp_label(&LampState::Dead(DeadReason::ModelSilent)),
+            Some("MODEL")
+        );
     }
 
     /// The 2026-12-26 repair: [`lamp_glow`] is the pure function of the
