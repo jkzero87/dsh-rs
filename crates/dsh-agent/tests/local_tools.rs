@@ -206,6 +206,43 @@ fn live_bash_runs_in_the_workspace() {
     assert!(outside.contains("Read-only file system") && outside.ends_with("[exit code: 1]"), "{outside}");
 }
 
+/// The 2026-12-27 bug: a workdir that starts with "~/" now runs in the
+/// matching folder under home. The fake home sits inside the workspace, as
+/// the tilde test does, so the HOME of the test process is never touched.
+#[test]
+#[ignore = "needs systemd-run and bwrap"]
+fn live_bash_workdir_tilde_runs_under_home() {
+    let dir = workspace("live-workdir-tilde");
+    let home = dir.join("home");
+    fs::create_dir_all(home.join("sub")).expect("home dirs");
+    let home_str = home.to_string_lossy().into_owned();
+    let mut tools = LocalTools::new(dir.to_path_buf()).with_home_dir(home_str.clone());
+    let inside = call(
+        &mut tools,
+        "bash",
+        json!({ "description": "x", "command": "pwd", "workdir": "~/sub" }),
+    );
+    assert_eq!(inside, format!("{}/sub\n", home_str));
+}
+
+/// The 2026-12-27 bug: a workdir that does not exist is named in the error
+/// before anything is spawned, so the text never blames systemd-run.
+#[test]
+fn bash_missing_workdir_is_named_before_spawn() {
+    let dir = workspace("missing-workdir");
+    let mut tools = LocalTools::new(dir.to_path_buf());
+    let result = call(
+        &mut tools,
+        "bash",
+        json!({ "description": "x", "command": "pwd", "workdir": "no-such-folder" }),
+    );
+    assert_eq!(
+        result,
+        format!("Error: workdir is not a directory: {}/no-such-folder", dir.display())
+    );
+    assert!(!result.contains("systemd-run"), "the error must not blame systemd-run: {result}");
+}
+
 #[test]
 #[ignore = "needs systemd-run and bwrap"]
 fn live_long_output_keeps_the_tail_and_saves_the_rest() {

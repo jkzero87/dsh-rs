@@ -474,12 +474,26 @@ impl LocalTools {
             None => self.cwd.clone(),
             Some(value) => match value.as_str() {
                 Some(dir) if !dir.trim().is_empty() => {
-                    let dir = Path::new(dir);
-                    if dir.is_absolute() {
+                    // The 2026-12-27 bug: "workdir" was read but never
+                    // expanded, so "~/dsh-rs" joined the session folder and
+                    // the spawn failed blaming systemd-run. "~" means the
+                    // home folder, as in the file tools (see `expand_tilde`).
+                    let dir = self.expand_tilde(dir);
+                    let dir = Path::new(&dir);
+                    let resolved = if dir.is_absolute() {
                         dir.to_path_buf()
                     } else {
                         self.cwd.join(dir)
+                    };
+                    // A given workdir must be a directory: the error names
+                    // the resolved path, before anything is spawned.
+                    if !resolved.is_dir() {
+                        return Err(format!(
+                            "Error: workdir is not a directory: {}",
+                            resolved.display()
+                        ));
                     }
+                    resolved
                 }
                 _ => {
                     return Err(
