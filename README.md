@@ -4,7 +4,7 @@
 
 Rustia is a local coding agent written in Rust: its own desktop window, its own agent engine and its own model server, running a 35B model on one 16 GB GPU. It began as a rewrite of parts of [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh), piece by piece, measured against the original.
 
-![Rustia working: a session in the Rustia window](docs/img/rustia-working.png)
+![Rustia working: the whole window — the sidebar of sessions, the title bar, the chat, and at the lower right the SPEED gauge with its lamp lit and 280 tok/s under the needle](docs/img/rustia-working.png)
 
 ## In short
 
@@ -15,7 +15,7 @@ Rustia is a local coding agent written in Rust: its own desktop window, its own 
 | Tokenizer, cold start, identical ids on 2,628,560 real tokens | 41.5 ms | **5.4 ms** |
 
 - **Used every day:** Rustia is the agent that writes most of its own code, on one RTX 5060 Ti.
-- **Tested:** 1339 automated tests pass on this machine (root 943 + window 396). The root tests also run on GitHub on every push.
+- **Tested:** 1371 automated tests pass on this machine (root 945 + window 426). The root tests also run on GitHub on every push.
 - **Honest:** a Rust piece stays only if it gives the same results and is equal or better when measured. What lost is in the [full table](#results) too.
 
 ## What it does today
