@@ -12416,3 +12416,199 @@ async fn needle_frame_cost(cx: &mut TestAppContext) {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// The 2026-12-26 lamp repair: the cycle restart, the stale answer and the
+// hung engine.
+// ---------------------------------------------------------------------------
+
+/// The 2026-12-26 repair (point 3): a turn that starts 10 s after the
+/// last answer of the turn before is Alive, not Dead — `restart_pulse`
+/// clears the old answer, and the age of "no answer" counts from the new
+/// start time while there is none.
+#[gpui_kit::test]
+async fn a_new_turn_ten_seconds_after_the_last_answer_is_alive(cx: &mut TestAppContext) {
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), probe()))
+    })
+    .await;
+    view.update(cx, |v, cx| {
+        if let Some(chat) = v.active_chat_mut() {
+            chat.running = true;
+        }
+        // The turn before answered ten seconds ago.
+        v.pulse_answer = Some((
+            super::pulse::PulseAnswer {
+                running: true,
+                phase: "model".to_string(),
+                phase_ms: 4000,
+                detail: String::new(),
+                quiet_ms: 0,
+                worker_alive: true,
+            },
+            Instant::now() - Duration::from_secs(10),
+        ));
+        v.pulse_started = None;
+        // Without the repair the old answer's age says Dead: this is the
+        // trap the restart must clear.
+        assert_eq!(
+            v.pulse_state(),
+            super::pulse::LampState::Dead(super::pulse::DeadReason::NoAnswer)
+        );
+        // The new turn starts: the cycle restarts, the old answer goes.
+        v.restart_pulse(cx);
+        assert_eq!(v.pulse_state(), super::pulse::LampState::Alive);
+    });
+}
+
+/// The 2026-12-26 repair (point 3): after a change to another running
+/// session it asks again — `activate` ends with `restart_pulse`, and the
+/// session that runs gets a `session/pulse` ask at once. The fake server
+/// logs every request it reads and answers nothing.
+#[gpui_kit::test]
+async fn a_change_to_another_running_session_asks_again(cx: &mut TestAppContext) {
+    let log =
+        std::env::temp_dir().join(format!("dsh-lamp-ask-test-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let opts = ClientOpts {
+        cwd: "/tmp".into(),
+        provider: "test".into(),
+        model: "test-model".into(),
+        reasoning_effort: "xhigh".into(),
+        max_tokens: 8192,
+    };
+    let client = Client::spawn_with(
+        "/bin/sh",
+        &[
+            "-c",
+            &format!(
+                "while read line; do printf '%s\\n' \"$line\" >> '{}'; done",
+                log.display()
+            ),
+        ],
+        &opts,
+    )
+    .expect("spawn fake server");
+
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, Some(client), CWD.into(), probe()))
+    })
+    .await;
+
+    let second = "lamp-session-b".to_string();
+    view.update(cx, |v, _cx| {
+        // The session on screen stops running; the second one runs.
+        if let Some(chat) = v.active_chat_mut() {
+            chat.running = false;
+        }
+        v.sessions.insert(
+            second.clone(),
+            super::SessionChat::new(
+                super::state::ChatState::new(CWD),
+                super::SessionKind::Created,
+                Some(CWD.to_string()),
+                "xhigh".to_string(),
+            ),
+        );
+        if let Some(chat) = v.sessions.get_mut(&second) {
+            chat.running = true;
+        }
+    });
+    view.update(cx, |v, cx| v.activate(&second, cx));
+
+    // The ask for the new session leaves at once: the fake server logs it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut asked = false;
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(&log) {
+            asked = text
+                .lines()
+                .any(|line| line.contains("session/pulse") && line.contains(&second));
+        }
+        if asked {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        asked,
+        "the change to the running session never asked session/pulse"
+    );
+    let _ = std::fs::remove_file(&log);
+    leak_client(cx, &view);
+}
+
+/// The 2026-12-26 repair (points 4 and 5): with a request that never
+/// gets an answer the state is Dead after 6 s — `pulse_wake` notes the
+/// state on every wake — and exactly one notification goes out, not two.
+/// The fake server reads every line and answers nothing: the hung engine.
+#[gpui_kit::test]
+async fn a_request_that_never_gets_an_answer_goes_dead_once(cx: &mut TestAppContext) {
+    crate::TEST_NOTIFY_KINDS.lock().unwrap().clear();
+    let opts = ClientOpts {
+        cwd: "/tmp".into(),
+        provider: "test".into(),
+        model: "test-model".into(),
+        reasoning_effort: "xhigh".into(),
+        max_tokens: 8192,
+    };
+    let client = Client::spawn_with("/bin/sh", &["-c", "while read line; do :; done"], &opts)
+        .expect("spawn fake server");
+
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, Some(client), CWD.into(), probe()))
+    })
+    .await;
+
+    view.update(cx, |v, cx| {
+        if let Some(chat) = v.active_chat_mut() {
+            chat.running = true;
+        }
+        // The ask leaves now; no answer ever comes.
+        v.restart_pulse(cx);
+    });
+
+    // The test waits for the state, never for a fixed time: the lamp goes
+    // Dead when the age of "no answer" passes the stale window.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let state = view.update(cx, |v, _cx| v.pulse_state());
+        if state == super::pulse::LampState::Dead(super::pulse::DeadReason::NoAnswer) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the lamp never went Dead for the request that never answered"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Every wake notes the state; the Dead notification goes out once.
+    let mut lamp_deads = |view: &Entity<ChatView>| {
+        view.update(cx, |v, cx| {
+            let generation = v.pulse_generation;
+            assert!(
+                v.pulse_wake(generation, cx),
+                "the current generation's wake must keep the loop"
+            );
+        });
+        crate::TEST_NOTIFY_KINDS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|kind| **kind == "lamp-dead")
+            .count()
+    };
+    let after_first = lamp_deads(&view);
+    assert_eq!(
+        after_first, 1,
+        "the Dead lamp notified {after_first} times, the task says once"
+    );
+    // A second wake: the state did not change, no second notification.
+    let after_second = lamp_deads(&view);
+    assert_eq!(
+        after_second, 1,
+        "the Dead lamp notified {after_second} times across two wakes, the task says once"
+    );
+    leak_client(cx, &view);
+}

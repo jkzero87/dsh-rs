@@ -189,36 +189,40 @@ impl ChatView {
                         // last answer in place — the age goes on counting
                         // and the lamp goes Dead when it passes the stale
                         // window.
-                        PendingRequest::Pulse { session } => {
-                            self.pulse_in_flight = false;
-                            // The ask carries the session it was made for;
-                            // an answer for a session that is no longer the
-                            // active one is stale — it must not feed the
-                            // lamp of the session Juan is watching now.
-                            let stale = self
-                                .active
-                                .as_deref()
-                                .is_none_or(|cur| cur != session);
+                        // The 2026-12-26 repair: the ask carries its
+                        // generation — an answer of an older generation (a
+                        // cycle [`ChatView::restart_pulse`] superseded) or
+                        // of another session must not change the state nor
+                        // the in-flight mark.
+                        PendingRequest::Pulse { session, generation } => {
+                            let stale = generation != self.pulse_generation
+                                || self
+                                    .active
+                                    .as_deref()
+                                    .is_none_or(|cur| cur != session);
                             if !stale {
+                                self.pulse_in_flight = false;
                                 if let Some(result) = result {
                                     if let Some(answer) = pulse::PulseAnswer::parse(&result) {
                                         self.pulse_answer = Some((answer, Instant::now()));
                                     }
                                 }
+                                let state = self.pulse_state();
+                                self.pulse_last_state = Some(state);
+                                self.pulse_note_dead(state, cx);
+                                cx.notify();
+                                // The beat's second redraw: the glow goes
+                                // back [`pulse::PULSE_GLOW`] later — no new
+                                // animation loop, the lamp simply draws
+                                // twice per answer.
+                                cx.spawn(async move |this, cx: &mut AsyncApp| {
+                                    cx.background_executor()
+                                        .timer(pulse::PULSE_GLOW)
+                                        .await;
+                                    let _ = this.update(cx, |_view, cx| cx.notify());
+                                })
+                                .detach();
                             }
-                            let state = self.pulse_state();
-                            self.pulse_note_dead(state, cx);
-                            cx.notify();
-                            // The beat's second redraw: the glow goes back
-                            // [`pulse::PULSE_GLOW`] later — no new animation
-                            // loop, the lamp simply draws twice per answer.
-                            cx.spawn(async move |this, cx: &mut AsyncApp| {
-                                cx.background_executor()
-                                    .timer(pulse::PULSE_GLOW)
-                                    .await;
-                                let _ = this.update(cx, |_view, cx| cx.notify());
-                            })
-                            .detach();
                         }
                     }
                 }
@@ -261,9 +265,11 @@ impl ChatView {
                     match status.as_str() {
                         "running" => {
                             self.ensure_tick(cx);
-                            // The 2026-12-26 task: the lamp's ask loop
-                            // starts with the turn and stops with it.
-                            self.ensure_pulse_loop(cx);
+                            // The 2026-12-26 task (repaired): the lamp's
+                            // cycle restarts where a turn starts to run —
+                            // the old answer or the old start time of the
+                            // turn before must not count against it.
+                            self.restart_pulse(cx);
                         }
                         "idle" => {
                             if !self.active_running() {
@@ -586,6 +592,13 @@ impl ChatView {
         if !settings::wants(&self.settings, &event) {
             return;
         }
+        // Test builds: the lamp tests count the events that went out (the
+        // send itself is a stub under `cfg(test)`).
+        #[cfg(test)]
+        crate::TEST_NOTIFY_KINDS
+            .lock()
+            .unwrap()
+            .push(notify::event_kind(&event));
         let active = match cx.update_window(self.window_handle, |_, window, _| {
             window.is_window_active()
         }) {

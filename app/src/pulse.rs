@@ -236,30 +236,78 @@ fn dead_sentence(
     }
 }
 
+/// The lamp's glow, a pure function of the state and the beat: Idle the
+/// dark disc, no glow at all; Alive [`composer::GLOW_BASE`], or
+/// [`composer::GLOW_BEAT`] while the beat runs; Waiting and Dead
+/// [`composer::GLOW_BASE`], steady. (The 2026-12-26 repair: the first
+/// version kept the flag inverted, so Alive, Waiting and Dead drew with
+/// glow 0 and only Idle glowed.)
+pub(crate) fn lamp_glow(state: &LampState, beating: bool) -> f32 {
+    match state {
+        LampState::Idle => 0.0,
+        LampState::Alive => {
+            if beating {
+                composer::GLOW_BEAT
+            } else {
+                composer::GLOW_BASE
+            }
+        }
+        LampState::Waiting | LampState::Dead(_) => composer::GLOW_BASE,
+    }
+}
+
 /// The lamp itself: the model control's lit LED (the same body, the same
 /// glow — [`composer::led`] — with the colour as an argument), 15 px.
-/// Alive wears the app's fuchsia and beats with `glow` (the beat window
-/// doubles the glow's alphas for 600 ms after every answer); Waiting the
-/// sidebar's amber, steady; Dead a red, steady, with a white "!" inside
-/// so it is not only a colour; Idle the same disc, dark, no glow. The
+/// Alive wears the app's fuchsia and beats with [`lamp_glow`] (the beat
+/// window doubles the glow's alphas for 600 ms after every answer);
+/// Waiting the sidebar's amber, steady; Dead the gauge's needle red,
+/// steady, with a white "!" inside so it is not only a colour; Idle the
+/// same disc, dark, no glow and no bright centre — the light off. The
 /// tooltip is the sentence of [`lamp_tooltip`], when the caller has one.
-pub(crate) fn lamp_element(state: &LampState, glow: f32, tooltip: Option<String>) -> AnyElement {
-    let (colour, dark) = match state {
-        LampState::Idle => (
-            Hsla::from(rgb(0x2A3439)),
-            // The dark disc: the same hue at the dock's dark, no glow.
-            false,
-        ),
-        LampState::Alive => (theme::nn_magenta(), true),
-        LampState::Waiting => (theme::nn_amber(), true),
-        LampState::Dead(_) => (theme::nn_diff_del_fg(), true),
+pub(crate) fn lamp_element(state: &LampState, beating: bool, tooltip: Option<String>) -> AnyElement {
+    let colour = match state {
+        LampState::Idle => Hsla::from(rgb(0x2A3439)),
+        LampState::Alive => theme::nn_magenta(),
+        LampState::Waiting => theme::nn_amber(),
+        // The 2026-12-26 repair: the gauge's needle red — `nn_diff_del_fg`
+        // is a salmon too close to the fuchsia to tell apart at 15 px.
+        LampState::Dead(_) => theme::gauge_needle(),
     };
-    let glow = if dark { 0.0 } else { glow };
-    let mut lamp = div()
-        .w(px(15.))
-        .h(px(15.))
-        .flex_shrink_0()
-        .child(composer::led(colour, glow, false));
+    let body: AnyElement = if matches!(state, LampState::Idle) {
+        // The dark disc: [`composer::led`]'s body at the dock's dark —
+        // the two inset rims — with no glow shadows and no bright centre:
+        // Idle is the light off.
+        let dark = Hsla {
+            h: colour.h,
+            s: colour.s,
+            l: 0.10,
+            a: 1.0,
+        };
+        div()
+            .w(px(15.))
+            .h(px(15.))
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(Hsla {
+                h: colour.h,
+                s: colour.s,
+                l: 0.50,
+                a: colour.a,
+            })
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(0.), dark)
+                    .blur_radius(px(2.5))
+                    .spread_radius(px(2.))
+                    .inset(),
+                BoxShadow::new(px(0.), px(-2.), dark)
+                    .blur_radius(px(2.))
+                    .inset(),
+            ])
+            .into_any_element()
+    } else {
+        composer::led(colour, lamp_glow(state, beating), false).into_any_element()
+    };
+    let mut lamp = div().w(px(15.)).h(px(15.)).flex_shrink_0().child(body);
     if matches!(state, LampState::Dead(_)) {
         // The white "!" inside, so Dead is not only a colour.
         lamp = lamp.child(
@@ -300,7 +348,7 @@ mod tests {
     // whose `test` macro would shadow the built-in `#[test]` (the note at
     // the top of layout_test.rs and in gauge.rs's test module).
     use super::title_status::ModelState;
-    use super::{lamp_state, DeadReason, LampState, PulseAnswer, PULSE_STALE};
+    use super::{lamp_glow, lamp_state, composer, DeadReason, LampState, PulseAnswer, PULSE_STALE};
     use std::time::Duration;
 
     fn answer(phase: &str, phase_ms: u64, detail: &str, quiet_ms: u64) -> PulseAnswer {
@@ -312,6 +360,27 @@ mod tests {
             quiet_ms,
             worker_alive: true,
         }
+    }
+
+    /// The 2026-12-26 repair: [`lamp_glow`] is the pure function of the
+    /// state and the beat — Idle no glow at all, Alive the base or the
+    /// beat, Waiting and Dead the base, steady.
+    #[test]
+    fn lamp_glow_maps_the_four_states() {
+        assert_eq!(lamp_glow(&LampState::Idle, true), 0.0);
+        assert_eq!(lamp_glow(&LampState::Idle, false), 0.0);
+        assert_eq!(lamp_glow(&LampState::Alive, false), composer::GLOW_BASE);
+        assert_eq!(lamp_glow(&LampState::Alive, true), composer::GLOW_BEAT);
+        assert_eq!(lamp_glow(&LampState::Waiting, false), composer::GLOW_BASE);
+        assert_eq!(lamp_glow(&LampState::Waiting, true), composer::GLOW_BASE);
+        assert_eq!(
+            lamp_glow(&LampState::Dead(DeadReason::NoAnswer), false),
+            composer::GLOW_BASE
+        );
+        assert_eq!(
+            lamp_glow(&LampState::Dead(DeadReason::WorkerDead), true),
+            composer::GLOW_BASE
+        );
     }
 
     #[test]

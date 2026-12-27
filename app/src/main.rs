@@ -103,6 +103,12 @@ mod layout_test;
 
 use client::{next_batch, Client, ClientOpts, ServerMsg};
 use notify::NotifyEvent;
+
+/// Test builds: the kinds of the desktop notifications the view sent, in
+/// order — the lamp tests count them. The suite never posts a notification:
+/// `notify::notify_event` is a stub under `cfg(test)`.
+#[cfg(test)]
+static TEST_NOTIFY_KINDS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 use state::{
     agent_step_runs, defer_sentence, parse_turn_changes, step_count, strip_step_prefix,
     todo_shown_status, AppMsg, ApprovalChoice, ApprovalStatus, ChatState, Changes, DeltaEffect,
@@ -453,7 +459,10 @@ enum PendingRequest {
     Fork { source: String, text: String },
     /// The 2026-12-26 task: a `session/pulse` ask for the lamp — the
     /// answer feeds [`ChatView::pulse_answer`]; it needs no session state.
-    Pulse { session: String },
+    /// The generation rides along (the 2026-12-26 repair): an answer of an
+    /// older generation or of another session must not change the state
+    /// nor the in-flight mark.
+    Pulse { session: String, generation: u64 },
 }
 
 /// Dock-polish task STEP 2: at most this many list requests per turn when
@@ -735,11 +744,17 @@ struct ChatView {
     /// The 2026-12-26 task: a `session/pulse` request is in flight — the
     /// loop asks one request at a time.
     pulse_in_flight: bool,
-    /// The 2026-12-26 task: when the last ask left; `None` when the view
-    /// never asked. The lamp is Dead when no answer came for
-    /// [`pulse::PULSE_STALE`] — the age counts from the last ask while
-    /// there is no answer yet.
-    pulse_last_ask: Option<Instant>,
+    /// The 2026-12-26 task (repaired): when the lamp's cycle started —
+    /// [`ChatView::restart_pulse`] sets it to now. The age of "no answer"
+    /// counts from the last answer while there is one, and from this start
+    /// while there is none; the lamp is Dead when it passes
+    /// [`pulse::PULSE_STALE`]. (The first version kept the old ask time
+    /// across a new turn, so a turn starting over 6 s after the last
+    /// answer of the turn before showed Dead for a moment.)
+    pulse_started: Option<Instant>,
+    /// The 2026-12-26 task (repaired): the lamp's state at the last wake —
+    /// [`ChatView::pulse_wake`] notifies the view only when it changed.
+    pulse_last_state: Option<pulse::LampState>,
     /// The 2026-12-26 task: the last `session/pulse` answer and the moment
     /// it arrived — the glow's beat and the age both read it. `None` until
     /// the first answer (or after a session change / idle stop).
@@ -971,7 +986,8 @@ impl ChatView {
             // until a prompt goes, and the ask loop starts with it.
             pulse_generation: 0,
             pulse_in_flight: false,
-            pulse_last_ask: None,
+            pulse_started: None,
+            pulse_last_state: None,
             pulse_answer: None,
             pulse_dead_notified: false,
             engine_died: false,
@@ -1141,22 +1157,28 @@ impl ChatView {
         self.tick_generation += 1;
     }
 
-    /// The 2026-12-26 task: start the lamp's ask loop — one wake every
-    /// [`pulse::PULSE_INTERVAL`] that asks `session/pulse` for the active
-    /// session while it runs, one request at a time. The generation works
-    /// as [`ChatView::ensure_tick`]'s: a superseded loop exits at its next
-    /// wake, so at most one loop is ever asking. It starts when the active
-    /// session's turn starts; [`ChatView::stop_pulse_loop`] retires it
-    /// when the session does not run or the engine died.
-    fn ensure_pulse_loop(&mut self, cx: &mut Context<Self>) {
+    /// The 2026-12-26 task (repaired): restart the lamp for a new cycle —
+    /// called where a turn starts to run and at the end of
+    /// [`ChatView::activate`]. It clears the answer and the in-flight mark,
+    /// sets the start time to now (the age of "no answer" counts from it
+    /// while there is no answer — the first version kept the old answer or
+    /// the old ask time, so a new turn showed Dead for a moment) and
+    /// raises the generation, so an earlier cycle's loop exits at its next
+    /// wake (the generation works as [`ChatView::ensure_tick`]'s). Then,
+    /// if the active session runs — returning to a session that runs must
+    /// not leave no loop asking — it asks at once and every
+    /// [`pulse::PULSE_INTERVAL`]. [`ChatView::stop_pulse_loop`] retires
+    /// the loop when the session does not run or the engine died.
+    fn restart_pulse(&mut self, cx: &mut Context<Self>) {
+        self.pulse_answer = None;
+        self.pulse_in_flight = false;
+        self.pulse_started = Some(Instant::now());
+        self.pulse_last_state = None;
+        self.pulse_generation += 1;
         if !self.active_running() {
             return;
         }
-        self.pulse_generation += 1;
-        // A new cycle: an ask an earlier cycle left in flight answers
-        // into the lamp as any answer does, and this cycle's first ask
-        // leaves when the loop wakes.
-        self.pulse_in_flight = false;
+        self.pulse_ask();
         let generation = self.pulse_generation;
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             loop {
@@ -1172,6 +1194,21 @@ impl ChatView {
         .detach();
     }
 
+    /// One `session/pulse` ask for the active session: the in-flight mark
+    /// and the pending request. The generation rides along, so an answer
+    /// of an older generation or of another session is dropped where the
+    /// answer arrives.
+    fn pulse_ask(&mut self) {
+        self.pulse_in_flight = true;
+        if let Some(client) = &self.client {
+            if let Some(session) = self.active.clone() {
+                let id = client.request("session/pulse", json!({ "sessionId": session }));
+                let generation = self.pulse_generation;
+                self.pending_requests.insert(id, PendingRequest::Pulse { session, generation });
+            }
+        }
+    }
+
     /// Retire the lamp's ask loop: the session does not run, or the engine
     /// died. Any in-flight ask exits at its next wake; its answer, when it
     /// comes, feeds the lamp as any answer does.
@@ -1181,9 +1218,12 @@ impl ChatView {
 
     /// One wake of the lamp's ask loop: while the generation is current
     /// and the active session runs, ask `session/pulse` — one request at a
-    /// time — and remember when the ask left. Returns false when the loop
-    /// must exit: superseded, or the session no longer runs.
-    fn pulse_wake(&mut self, generation: u64, _cx: &mut Context<Self>) -> bool {
+    /// time — then note the lamp's state. The 2026-12-26 repair: a hung
+    /// engine sends nothing, so the answer path never runs for NoAnswer —
+    /// every wake calls [`ChatView::pulse_note_dead`] and notifies the
+    /// view when the state changed. Returns false when the loop must exit:
+    /// superseded, or the session no longer runs.
+    fn pulse_wake(&mut self, generation: u64, cx: &mut Context<Self>) -> bool {
         if self.pulse_generation != generation || self.engine_died {
             return false;
         }
@@ -1191,28 +1231,22 @@ impl ChatView {
             return false;
         }
         if !self.pulse_in_flight {
-            self.pulse_in_flight = true;
-            self.pulse_last_ask = Some(Instant::now());
-            if let Some(client) = &self.client {
-                if let Some(session) = self.active.clone() {
-                    let id = client.request(
-                        "session/pulse",
-                        json!({ "sessionId": session }),
-                    );
-                    self.pending_requests.insert(
-                        id,
-                        PendingRequest::Pulse { session },
-                    );
-                }
-            }
+            self.pulse_ask();
+        }
+        let state = self.pulse_state();
+        let changed = self.pulse_last_state != Some(state);
+        self.pulse_last_state = Some(state);
+        self.pulse_note_dead(state, cx);
+        if changed {
+            cx.notify();
         }
         true
     }
 
-    /// The 2026-12-26 task: the lamp's time inputs — the last answer and
-    /// its age. The age counts from the last answer while there is one,
-    /// and from the last ask while there is none: a view that never got
-    /// an answer goes Dead after the stale window from its last ask.
+    /// The 2026-12-26 task (repaired): the lamp's time inputs — the last
+    /// answer and its age. The age of "no answer" counts from the last
+    /// answer while there is one, and from the cycle's start time
+    /// ([`ChatView::restart_pulse`]) while there is none.
     fn pulse_answer_age(&self) -> (Option<&pulse::PulseAnswer>, Option<Duration>) {
         let (answer, at) = match &self.pulse_answer {
             Some(pair) => (Some(&pair.0), Some(pair.1)),
@@ -1220,7 +1254,7 @@ impl ChatView {
         };
         let age = match at {
             Some(at) => Some(at.elapsed()),
-            None => self.pulse_last_ask.map(|ask| ask.elapsed()),
+            None => self.pulse_started.map(|start| start.elapsed()),
         };
         (answer, age)
     }
@@ -2228,9 +2262,6 @@ impl ChatView {
                 // File panel part 1: the session change closes the panel —
                 // the file it showed belongs to the session left.
                 self.file_panel = None;
-                // The 2026-12-26 task: the lamp forgets the session left —
-                // the new session's first ask answers within 2 s.
-                self.pulse_answer = None;
                 // Attachments task: the draft goes back in the stored form
                 // — text and markers — so the attachments ride with it.
                 let draft = self.composer_stored(cx);
@@ -2286,6 +2317,11 @@ impl ChatView {
         self.needle_last_target = target;
         self.refresh_needle_number(now, true);
         self.refresh_needle(cx);
+        // The 2026-12-26 task (repaired): the lamp restarts with the
+        // session on screen — the cycle clears the answer of the session
+        // left, and a session that runs asks at once again, so returning
+        // to it never leaves no loop asking.
+        self.restart_pulse(cx);
         cx.notify();
     }
 

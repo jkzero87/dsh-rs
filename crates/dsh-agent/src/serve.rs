@@ -441,6 +441,34 @@ fn pulse_for(state: &mut State, session_id: &str) -> Arc<Mutex<Pulse>> {
         .clone()
 }
 
+/// The 2026-12-26 task (repaired): the worker-alive guard. Created at the
+/// start of the worker thread; its Drop clears the session's flag whether
+/// `worker_loop` returns or panics. A panic unwinds the thread and the
+/// code after the call never runs, so the first version — the clear after
+/// `worker_loop` — skipped it on every panic.
+struct WorkerAliveGuard {
+    shared: Arc<Shared>,
+    session: String,
+}
+
+impl WorkerAliveGuard {
+    fn new(shared: Arc<Shared>, session: &str) -> Self {
+        Self {
+            shared,
+            session: session.to_string(),
+        }
+    }
+}
+
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        let state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(flag) = state.worker_alive.get(&self.session) {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 /// The 2026-12-26 task: the session's worker-alive flag, creating it when
 /// the session is seen for the first time. The caller holds the state lock.
 fn alive_for(state: &mut State, session_id: &str) -> Arc<AtomicBool> {
@@ -3044,6 +3072,9 @@ fn dispatcher_loop(
                 // original.
                 let worker_session_id = session_id.clone();
                 let handle = thread::spawn(move || {
+                    // The 2026-12-26 task (repaired): the guard clears the
+                    // session's flag when the thread ends — panic or return.
+                    let _guard = WorkerAliveGuard::new(Arc::clone(&worker_shared), &worker_session_id);
                     worker_loop(
                         rx,
                         worker_shared.clone(),
@@ -3053,13 +3084,6 @@ fn dispatcher_loop(
                         worker_refresher,
                         worker_snapshots,
                     );
-                    // The 2026-12-26 task: this thread ended — the session's
-                    // pulse says so, and a pulse answered from now on carries
-                    // `workerAlive: false`.
-                    let state = worker_shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(flag) = state.worker_alive.get(&worker_session_id) {
-                        flag.store(false, Ordering::SeqCst);
-                    }
                 });
                 workers.push(handle);
                 senders.insert(session_id.clone(), tx.clone());
@@ -4806,5 +4830,39 @@ impl<'a> LineBuffer<'a> {
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, Ordering, Shared, WorkerAliveGuard, alive_for};
+    use std::thread;
+
+    /// The 2026-12-26 task (repaired): a worker thread that panics must
+    /// still leave the session's worker-alive flag false — the clear lives
+    /// in the guard's Drop, not in the code after `worker_loop`, which a
+    /// panic skips.
+    #[test]
+    fn a_panicked_worker_thread_leaves_worker_alive_false() {
+        let shared = Arc::new(Shared::new());
+        {
+            let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            alive_for(&mut state, "s").store(true, Ordering::SeqCst);
+        }
+        let handle = thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                let _guard = WorkerAliveGuard::new(Arc::clone(&shared), "s");
+                panic!("the worker loop died");
+            }
+        });
+        // The join swallows the panic: what matters is the flag afterwards.
+        let _ = handle.join();
+        let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!state
+            .worker_alive
+            .get("s")
+            .expect("the flag was created")
+            .load(Ordering::SeqCst));
     }
 }

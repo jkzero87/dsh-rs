@@ -2191,11 +2191,11 @@ impl ChatView {
         let pulse_now = Instant::now();
         let pulse_state = self.pulse_state();
         let (pulse_answer, pulse_age) = self.pulse_answer_age();
-        let pulse_glow = match &self.pulse_answer {
-            Some((_, at)) if pulse_now.duration_since(*at) < pulse::PULSE_GLOW => {
-                composer::GLOW_BEAT
-            }
-            _ => composer::GLOW_BASE,
+        // The 2026-12-26 repair: the beat flag — [`pulse::lamp_glow`] turns
+        // the state and this flag into the lamp's glow.
+        let pulse_beating = match &self.pulse_answer {
+            Some((_, at)) => pulse_now.duration_since(*at) < pulse::PULSE_GLOW,
+            None => false,
         };
         let pulse_tooltip = pulse::lamp_tooltip(&pulse_state, pulse_answer, pulse_age);
         let pulse_time = if self.active_running() {
@@ -2217,7 +2217,7 @@ impl ChatView {
                         ))
                         .child(pulse::lamp_element(
                             &pulse_state,
-                            pulse_glow,
+                            pulse_beating,
                             Some(pulse_tooltip),
                         )),
                 ),
@@ -2249,7 +2249,7 @@ impl ChatView {
                 window,
                 // The lamp: [`speed_gauge_row`] places it absolute in the
                 // corner beside the dial, probes it as `cell-speed-lamp`.
-                pulse::lamp_element(&pulse_state, pulse_glow, Some(pulse_tooltip)),
+                pulse::lamp_element(&pulse_state, pulse_beating, Some(pulse_tooltip)),
                 pulse_time,
                 // The 2026-12-26 task: the gauge skips the needle layers
                 // while the needle rides its own view — [`ChatView::render`]
