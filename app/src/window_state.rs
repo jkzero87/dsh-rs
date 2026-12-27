@@ -151,14 +151,22 @@ pub fn record(
     }
 }
 
-/// The placing's log line: the wanted rectangle, the one obtained and
-/// the number of corrections — one line on stderr, appended to
-/// `~/.local/state/dsh-app/place.log`, which keeps the last 20 lines.
-pub fn log_place(wanted: x11_place::Rect, got: x11_place::Rect, corrections: u32) {
+/// The placing's log line: the wanted rectangle, the one obtained —
+/// `None` when the window could not be measured, logged as "not
+/// measured" — and the number of corrections: one line on stderr,
+/// appended to `~/.local/state/dsh-app/place.log`, which keeps the
+/// last 20 lines.
+pub fn log_place(wanted: x11_place::Rect, got: Option<x11_place::Rect>, corrections: u32) {
+    let got = match got {
+        Some(got) => format!(
+            "{} x {} at ({}, {})",
+            got.w, got.h, got.x, got.y
+        ),
+        None => "not measured".to_string(),
+    };
     let line = format!(
-        "place: wanted {} x {} at ({}, {}), got {} x {} at ({}, {}), corrections {}",
+        "place: wanted {} x {} at ({}, {}), got {got}, corrections {}",
         wanted.w, wanted.h, wanted.x, wanted.y,
-        got.w, got.h, got.x, got.y,
         corrections
     );
     eprintln!("{line}");

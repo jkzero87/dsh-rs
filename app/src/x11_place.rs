@@ -116,27 +116,48 @@ pub fn xcb_window_id(window: &Window) -> Option<u32> {
 }
 
 /// The shadow on each side of the visible frame — `[left, top, right,
-/// bottom]` in physical pixels — read at this moment: the difference
-/// between `window_bounds()` and `inner_window_bounds()`. 0 on a tiled
-/// side, the window manager's shadow on a free one.
-fn shadow_sides(window: &Window) -> [i32; 4] {
-    let scale = window.scale_factor();
-    let outer = window.window_bounds().get_bounds();
-    let inner = window.inner_window_bounds().get_bounds();
-    let left = f32::from(outer.origin.x - inner.origin.x);
-    let top = f32::from(outer.origin.y - inner.origin.y);
-    let right = f32::from(
-        (outer.origin.x + outer.size.width) - (inner.origin.x + inner.size.width),
-    );
-    let bottom = f32::from(
-        (outer.origin.y + outer.size.height) - (inner.origin.y + inner.size.height),
-    );
+/// bottom]` in physical pixels — from the outer and the inner logical
+/// rectangles at `scale`: the frame inside the outer rectangle, the
+/// shadow outside it. Never negative: 0 on a tiled side, the window
+/// manager's shadow on a free one.
+pub fn shadow(outer: Bounds<Pixels>, inner: Bounds<Pixels>, scale: f32) -> [i32; 4] {
+    let left = (f32::from(inner.origin.x) - f32::from(outer.origin.x)).max(0.0);
+    let top = (f32::from(inner.origin.y) - f32::from(outer.origin.y)).max(0.0);
+    let right = ((f32::from(outer.origin.x) + f32::from(outer.size.width))
+        - (f32::from(inner.origin.x) + f32::from(inner.size.width)))
+    .max(0.0);
+    let bottom = ((f32::from(outer.origin.y) + f32::from(outer.size.height))
+        - (f32::from(inner.origin.y) + f32::from(inner.size.height)))
+    .max(0.0);
     [
         to_physical(left, scale),
         to_physical(top, scale),
         to_physical(right, scale),
         to_physical(bottom, scale),
     ]
+}
+
+/// The shadow on each side of the visible frame — `[left, top, right,
+/// bottom]` in physical pixels — read at this moment: the difference
+/// between `window_bounds()` and `inner_window_bounds()`.
+fn shadow_sides(window: &Window) -> [i32; 4] {
+    let scale = window.scale_factor();
+    let outer = window.window_bounds().get_bounds();
+    let inner = window.inner_window_bounds().get_bounds();
+    shadow(outer, inner, scale)
+}
+
+/// The visible frame from the outer rectangle and the shadow on each
+/// side: the frame is the outer rectangle with the shadow taken off.
+/// The way back from [`outer_rect`]: `inner_rect(outer_rect(frame,
+/// shadow), shadow)` is the frame again.
+pub fn inner_rect(outer: Rect, shadow: [i32; 4]) -> Rect {
+    Rect {
+        x: outer.x + shadow[0],
+        y: outer.y + shadow[1],
+        w: outer.w - shadow[0] - shadow[2],
+        h: outer.h - shadow[1] - shadow[3],
+    }
 }
 
 /// One ConfigureWindow of the outer rectangle: the module's own
@@ -213,12 +234,13 @@ pub fn real_rect(window: &Window) -> Option<Rect> {
     let scale = window.scale_factor();
     let shadow = shadow_sides(window);
     let inner = window.inner_window_bounds().get_bounds();
-    Some(Rect {
-        x: i32::from(reply.dst_x) + shadow[0],
-        y: i32::from(reply.dst_y) + shadow[1],
-        w: to_physical(f32::from(inner.size.width), scale),
-        h: to_physical(f32::from(inner.size.height), scale),
-    })
+    let outer = Rect {
+        x: i32::from(reply.dst_x),
+        y: i32::from(reply.dst_y),
+        w: to_physical(f32::from(inner.size.width), scale) + shadow[0] + shadow[2],
+        h: to_physical(f32::from(inner.size.height), scale) + shadow[1] + shadow[3],
+    };
+    Some(inner_rect(outer, shadow))
 }
 
 /// The visible frame in logical pixels — the [`real_rect`] of the
@@ -366,7 +388,6 @@ pub fn place(
             WindowState::Windowed | WindowState::Fullscreen => {}
         }
         let mut corrections = 0;
-        let mut got = rect;
         while corrections < MAX_CORRECTIONS {
             cx.background_executor().timer(CORRECTION_WAIT).await;
             // The desktop may have taken the window (maximized, moved):
@@ -378,7 +399,6 @@ pub fn place(
                 }
             });
             let Ok(Some(measured)) = fresh else { break };
-            got = measured;
             let Some(next) = corrected_ask(outer, rect, measured) else {
                 break;
             };
@@ -392,8 +412,17 @@ pub fn place(
             }
         }
         // The placing has ended: saving starts again, and the wanted
-        // rectangle, the one obtained and the number of corrections
-        // go to stderr and place.log.
+        // rectangle, the one obtained — measured once more, 200 ms
+        // after the last correction — and the number of corrections go
+        // to stderr and place.log.
+        cx.background_executor().timer(CORRECTION_WAIT).await;
+        let fresh = cx.update_window(handle, |_, window, _| {
+            match window.window_bounds() {
+                WindowBounds::Windowed(_) => real_rect(window),
+                _ => None,
+            }
+        });
+        let got = fresh.ok().flatten();
         *placing.borrow_mut() = false;
         window_state::log_place(rect, got, corrections);
     })
@@ -404,8 +433,10 @@ pub fn place(
 #[cfg(test)]
 mod tests {
     use super::{
-        corrected_ask, difference, on_a_monitor, outer_rect, to_logical, to_physical, Delta, Rect,
+        corrected_ask, difference, inner_rect, on_a_monitor, outer_rect, shadow, to_logical,
+        to_physical, Delta, Rect,
     };
+    use gpui::{point, px, size, Bounds};
 
     /// Logical to physical and back at 1.0 and 1.25 — the numbers the
     /// real window gave under X11: 2456, 406 at 1376 x 1152 logical,
@@ -459,6 +490,43 @@ mod tests {
         );
         // No shadow anywhere: the frame is the outer rectangle.
         assert_eq!(outer_rect(frame, [0, 0, 0, 0]), frame);
+    }
+
+    /// The shadow on each side: the frame inside the outer rectangle,
+    /// the shadow outside it — 25 on the four sides at scale 1.25, and
+    /// 0 when the two rectangles are the same.
+    #[test]
+    fn the_shadow_on_the_four_sides() {
+        let outer = Bounds::new(point(px(100.0), px(50.0)), size(px(1000.0), px(800.0)));
+        let inner = Bounds::new(point(px(120.0), px(70.0)), size(px(960.0), px(760.0)));
+        assert_eq!(shadow(outer, inner, 1.25), [25, 25, 25, 25]);
+        // The same rectangle twice: no shadow anywhere.
+        assert_eq!(shadow(outer, outer, 1.25), [0, 0, 0, 0]);
+    }
+
+    /// There and back: from the frame and the shadow, `outer_rect`
+    /// gives the outer rectangle, and `inner_rect` — the frame
+    /// `real_rect` computes from it — is the first one again.
+    #[test]
+    fn there_and_back() {
+        let frame = Rect {
+            x: 100,
+            y: 50,
+            w: 1000,
+            h: 800,
+        };
+        let shadow = [25, 25, 25, 25];
+        let outer = outer_rect(frame, shadow);
+        assert_eq!(
+            outer,
+            Rect {
+                x: 75,
+                y: 25,
+                w: 1050,
+                h: 850,
+            }
+        );
+        assert_eq!(inner_rect(outer, shadow), frame);
     }
 
     /// The correction from the difference: the window sits at `got` but
