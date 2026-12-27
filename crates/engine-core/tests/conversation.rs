@@ -388,6 +388,7 @@ fn run_plain(
             drafts: true,
             grammar: false,
             sampling: None,
+            copy_min: 0,
         },
         &mut |_event: Event| {},
     )
@@ -685,6 +686,7 @@ fn an_end_token_ends_the_run_and_live_is_right() {
                 drafts: true,
                 grammar: false,
                 sampling: None,
+                copy_min: 0,
             },
             &mut |event| {
                 if let Event::Tokens(tokens) = event {
@@ -728,6 +730,7 @@ fn a_cancel_during_the_second_part_of_a_read_restores_the_snapshot() {
                 drafts: true,
                 grammar: false,
                 sampling: None,
+                copy_min: 0,
             },
             &mut |_event: Event| {},
         )
@@ -761,6 +764,7 @@ fn a_cancel_during_the_second_part_of_a_read_restores_the_snapshot() {
                 drafts: true,
                 grammar: false,
                 sampling: None,
+                copy_min: 0,
             },
             &mut |_event: Event| {},
         )
@@ -797,6 +801,7 @@ fn a_cancel_while_writing_then_live_plus_two_tokens_continues_with_no_restore() 
                 drafts: true,
                 grammar: false,
                 sampling: None,
+                copy_min: 0,
             },
             &mut |_event: Event| {},
         )
@@ -829,6 +834,7 @@ fn a_cancel_while_writing_then_live_plus_two_tokens_continues_with_no_restore() 
                 drafts: true,
                 grammar: false,
                 sampling: None,
+                copy_min: 0,
             },
             &mut |_event: Event| {},
         )

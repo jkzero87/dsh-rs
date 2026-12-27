@@ -31,7 +31,7 @@ fn mix(x: u64) -> u64 {
 }
 
 /// One key's end positions, most recent first.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct Slot {
     pos: [u32; WAYS],
     n: u8,
@@ -55,6 +55,7 @@ fn push(map: &mut HashMap<u64, Slot>, key: u64, end: usize) {
     }
 }
 
+#[derive(Debug)]
 pub struct Lookup {
     hist: Vec<i32>,
     table: HashMap<u64, Slot>,
@@ -117,6 +118,19 @@ impl Lookup {
                 push(&mut self.long, lkey, end);
             }
         }
+    }
+
+    /// Aligns the index with `tokens`: when the current history is a prefix of `tokens` it appends only the rest,
+    /// else it resets and appends everything. In both cases the cursor goes: the new tokens start a history the
+    /// last proposal never read from.
+    pub fn sync(&mut self, tokens: &[i32]) {
+        if tokens.starts_with(&self.hist[..]) {
+            self.append(&tokens[self.hist.len()..]);
+        } else {
+            self.reset();
+            self.append(tokens);
+        }
+        self.cursor_next = 0;
     }
 
     /// Clear `out` and fill it with the tokens that followed the longest earlier occurrence of the current suffix;
@@ -310,5 +324,51 @@ mod tests {
         let mut out2 = Vec::new();
         assert_eq!(l.propose(7, &mut out2), 0);
         assert!(out2.is_empty());
+    }
+
+    #[test]
+    fn sync_extending_gives_the_same_as_a_fresh_index() {
+        // The history [9,1,2,3,4,5,6,7,8,1,2,3,4,5] is a prefix of tokens: sync appends only [6,7,8,1,2,3,4,5]
+        // and clears the cursor the propose below set (it sits on the source ending at index 5). The proposals
+        // then match a fresh index over the same tokens.
+        let tokens = [9, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5];
+        let mut old = Lookup::new();
+        old.append(&tokens[..14]);
+        let mut before = Vec::new();
+        assert_eq!(old.propose(7, &mut before), 5);
+        assert_eq!(before, [6, 7, 8, 1, 2, 3, 4]);
+        old.sync(&tokens);
+        let mut out = Vec::new();
+        let m = old.propose(7, &mut out);
+        let mut fresh = Lookup::new();
+        fresh.append(&tokens);
+        let mut out2 = Vec::new();
+        let m2 = fresh.propose(7, &mut out2);
+        assert_eq!(m, m2);
+        assert_eq!(out, out2);
+        assert!(m >= 3);
+    }
+
+    #[test]
+    fn sync_a_different_history_resets() {
+        // The new history does not continue the old one: sync resets and appends everything, so the proposals
+        // match a fresh index over the new tokens alone.
+        let mut old = Lookup::new();
+        old.append(&[10, 11, 12, 13, 14, 15, 16, 17]);
+        old.append(&[10, 11, 12]);
+        let mut before = Vec::new();
+        assert!(old.propose(7, &mut before) >= 3);
+        let tokens = [90, 91, 92, 93, 94, 90, 91, 92];
+        old.sync(&tokens);
+        let mut out = Vec::new();
+        let m = old.propose(7, &mut out);
+        let mut fresh = Lookup::new();
+        fresh.append(&tokens);
+        let mut out2 = Vec::new();
+        let m2 = fresh.propose(7, &mut out2);
+        assert_eq!(m, m2);
+        assert_eq!(out, out2);
+        assert!(m >= 3, "the new history quotes itself");
+        assert_eq!(out, [93, 94, 90, 91, 92]);
     }
 }

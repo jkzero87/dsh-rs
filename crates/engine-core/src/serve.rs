@@ -261,6 +261,12 @@ where
     let mut noticed_keys: HashSet<String> = HashSet::new();
     // The stop ids are looked up once, when serve starts, not in every request.
     let stop_ids = StopIds::lookup(tokenizer);
+    // The text-copy drafter's shortest match is read once, when serve starts: missing, empty or not a number
+    // means off (0).
+    let copy_min: usize = std::env::var("E5_COPY_MIN")
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(0);
     // The image cache: key -> the rows and the mark of the bytes, in the order of last use.
     let mut cache = ImageCache::new();
     // The <|image_pad|> id is looked up once, when serve starts, not in every request.
@@ -515,6 +521,7 @@ where
                         drafts,
                         grammar: grammar_on,
                         sampling,
+                        copy_min,
                     },
                     &mut |event| match event {
                         Event::Resumed(position) => {
@@ -1109,7 +1116,8 @@ fn done_line(n: usize, tokens_read: usize, ms: f64, finish: &str) -> String {
 
 /// E5h: the one stderr line after every run — a cancelled read included:
 /// "e5: <finish> prompt <n> = <reused> reused + <read> read in <ms> ms, <tokens> tokens in <ms> ms
-/// (<tok/s> tok/s), drafts <accepted>/<offered> in <windows> windows, grammar redraws <r>, snapshots <k>".
+/// (<tok/s> tok/s), drafts <accepted>/<offered> in <windows> windows, grammar redraws <r>, snapshots <k>,
+/// copied <accepted>/<offered> in <windows> windows".
 fn run_line(run: &Run, n: usize, snapshots: usize) -> String {
     let word = match run.finish {
         Finish::Stop => "stop",
@@ -1124,7 +1132,7 @@ fn run_line(run: &Run, n: usize, snapshots: usize) -> String {
         0.0
     };
     format!(
-        "e5: {word} prompt {n} = {} reused + {} read in {:.1} ms, {tokens} tokens in {:.1} ms ({tok_s:.1} tok/s), drafts {}/{} in {} windows, grammar redraws {}, snapshots {snapshots}",
+        "e5: {word} prompt {n} = {} reused + {} read in {:.1} ms, {tokens} tokens in {:.1} ms ({tok_s:.1} tok/s), drafts {}/{} in {} windows, grammar redraws {}, snapshots {snapshots}, copied {}/{} in {} windows",
         run.resumed_at,
         n - run.resumed_at,
         run.prompt_ms,
@@ -1132,7 +1140,10 @@ fn run_line(run: &Run, n: usize, snapshots: usize) -> String {
         run.drafts_accepted,
         run.drafts_offered,
         run.windows,
-        run.grammar_redraws
+        run.grammar_redraws,
+        run.copy_accepted,
+        run.copy_offered,
+        run.copy_windows
     )
 }
 

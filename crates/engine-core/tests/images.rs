@@ -348,6 +348,7 @@ fn run_images(
             drafts: false,
             grammar: false,
             sampling: None,
+            copy_min: 0,
         },
         &mut |_event: Event| {},
     )

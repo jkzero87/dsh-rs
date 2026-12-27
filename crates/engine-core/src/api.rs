@@ -871,6 +871,7 @@ pub fn generate(engine: &Engine, slot: i32, input: &[i32], max_new: usize) -> Re
         drafts: true,
         grammar: false,
         sampling: None,
+        copy_min: 0,
     };
     let run = conversation.run(engine, input, options, &mut |_event: crate::conversation::Event| {})?;
     conversation.close(engine)?;

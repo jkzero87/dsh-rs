@@ -551,6 +551,7 @@ fn serve(
                 drafts,
                 grammar: true,
                 sampling: None,
+                copy_min: 0,
             },
             &mut |event| {
                 if let engine_core::Event::Tokens(tokens) = event {
