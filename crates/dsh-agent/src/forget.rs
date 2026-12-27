@@ -591,10 +591,11 @@ impl Ledger {
             }
             let Some(read) = work.read else { continue };
             let lines: Vec<&str> = read.text.split('\n').collect();
-            // How many lines of the read each name of the line stands on.
+            // How many lines of the read each name stands on: the names of a
+            // line count once, however many times it writes them.
             let mut stands: HashMap<&str, usize> = HashMap::new();
             for line in &lines {
-                for name in names(bare(line)) {
+                for name in names(bare(line)).collect::<HashSet<_>>() {
                     *stands.entry(name).or_default() += 1;
                 }
             }

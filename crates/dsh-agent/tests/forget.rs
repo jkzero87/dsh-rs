@@ -874,6 +874,31 @@ fn a_name_on_three_lines_brings_none_of_them() {
     assert!(!card.contains("widget_count"), "{card}");
 }
 
+/// A name that stands three times on one line of the read still stands on 1
+/// line — the count is of lines, not occurrences — so the model writing it
+/// after the read brings that line to the card.
+#[test]
+fn a_name_three_times_on_one_line_stands_on_one_line() {
+    let mut session = Session::new("three-on-one");
+    let mut body = String::new();
+    for n in 0..800 {
+        body.push_str(&format!("    let fill_{n:03} = {n};\n"));
+    }
+    session.write(
+        "a.rs",
+        &format!(
+            "fn quiet_fn() {{\n    let widget_total = widget_count + widget_count + widget_count;\n{body}}}\n"
+        ),
+    );
+    session.read("a.rs");
+    session.step("the widget_count is what to change", "bash", json!({"command": "true"}), "ok");
+    session.quiet_steps();
+    prune_cards(&mut session, Some(CardKind::UsedLines));
+    let card = session.reads("a.rs").remove(0);
+    assert!(is_card(&card), "{card}");
+    assert!(card.contains("widget_count"), "{card}");
+}
+
 /// `count` functions, each with one served line: `fn quiet_fn_NNN` — a name
 /// the model never writes — and a body line holding `{prefix}_NNN`, padded so
 /// the line stands past 100 characters.
