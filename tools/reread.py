@@ -38,8 +38,17 @@ are not seen.
 
 Sessions with a `notebook` message are listed apart from those without one.
 
+--why looks into the sessions that prune by use and forgot six times or more:
+every character counted as read again after forgotten, in files not edited in
+between, joins one group, the FIRST forgetting that landed after its last
+read, by what forgot it, a prune batch or a summary, and the steps from that
+forgetting to the new read, 1-20 or over 20. A read in the step the forgetting
+landed in counts 1 step. The four groups add up to the total the tool reports
+for those sessions; after them, the 10 files with the most characters read
+again.
+
 Usage: python3 tools/reread.py [-n 150] [--root DIR] [--until YYYY-MM-DDTHH:MM]
-       [--since YYYY-MM-DDTHH:MM]
+       [--since YYYY-MM-DDTHH:MM] [--why]
 """
 import argparse
 import datetime
@@ -130,6 +139,10 @@ def scan(log):
     # Prune batches, reads after either kind of forgetting, and (steps,
     # thinking tokens) before and after the first batch.
     s.update(batches=0, by_use=False, forgot=0, thinking=[[0, 0.0], [0, 0.0]])
+    # --why: the characters read again after forgotten, by the first forgetting
+    # after the last read and the steps from that forgetting to the new read.
+    s.update(why={}, why_files={})
+    forget_events = []  # every forgetting in log order: (what forgot it, step)
     step, batch_step = 0, None
     seen, edited, calls, files = {}, {}, {}, set()
     clock, cwd = 0, "/"
@@ -150,6 +163,7 @@ def scan(log):
                 if batch_step != step:
                     batch_step = step
                     s["batches"] += 1
+                    forget_events.append(("prune batch", step))
             elif kind == "compaction/batch":
                 s["by_use"] = True
             elif kind == "assistant/message":
@@ -158,6 +172,7 @@ def scan(log):
                 part[1] += thinking_tokens(data)
             elif kind == "compaction/summary":
                 s["compactions"] += 1
+                forget_events.append(("summary", step))
                 s["files"].append(len(files))
             elif kind == "tool/call":
                 calls[data["callId"]] = (data["name"], data["arguments"])
@@ -189,6 +204,13 @@ def scan(log):
                         s["before"] += size
                         if old[2] < s["compactions"] + s["batches"] and edited.get(path, -1) < old[1]:
                             s["forgot"] += size
+                            # --why: the first forgetting after the last read is
+                            # forget_events[old[2]]; a read in that step counts 1.
+                            kind_for, at_step = forget_events[old[2]]
+                            steps = step - at_step + 1
+                            key = (kind_for, "1-20" if steps <= 20 else "over 20")
+                            s["why"][key] = s["why"].get(key, 0) + size
+                            s["why_files"][path] = s["why_files"].get(path, 0) + size
                         if old[0] < s["compactions"]:
                             s["comp"] += size
                             if edited.get(path, -1) < old[1]:
@@ -248,6 +270,37 @@ def decide(sessions):
         print(f"  {title:<14}{before:>6.0f} -> {after:.0f} ({100 * (after / before - 1):+.0f}%), {len(part)} sessions")
 
 
+def why(sessions):
+    """--why: the 6+ prune-by-use sessions, by the first forgetting after the
+    last read, and the files most read again."""
+    part = [s for s in sessions if s["by_use"] and forgot_group(s["compactions"] + s["batches"]) == "6+"]
+    print("why the 6+ prune-by-use sessions read again what they forgot (files")
+    print("not edited in between), by the first forgetting after the last read:")
+    if not part:
+        print("  no session among these prunes by use and forgot 6+ times")
+        return
+    total = sum(s["forgot"] for s in part)
+    if not total:
+        print(f"  the {len(part)} sessions read nothing again after forgetting")
+        return
+    groups, files = {}, {}
+    for s in part:
+        for key, chars in s["why"].items():
+            groups[key] = groups.get(key, 0) + chars
+        for path, chars in s["why_files"].items():
+            files[path] = files.get(path, 0) + chars
+    share = lambda chars: f"{100 * chars / total:.1f}%"
+    print(f"  {'what forgot it':<16}{'steps from it':>20}{'chars':>12}{'share':>9}")
+    for kind in ("prune batch", "summary"):
+        for steps in ("1-20", "over 20"):
+            chars = groups.get((kind, steps), 0)
+            print(f"  {kind:<16}{steps:>20}{chars:>12}{share(chars):>9}")
+    print(f"  {'total':<16}{'':>20}{total:>12}{share(total):>9}  {len(part)} sessions")
+    print("the 10 files with the most characters read again:")
+    for path, chars in sorted(files.items(), key=lambda kv: (-kv[1], kv[0]))[:10]:
+        print(f"  {path:<52}{chars:>12}{share(chars):>9}")
+
+
 def first_event_time(log):
     """The time of the log's first event, in seconds since the epoch."""
     with open(log, encoding="utf-8", errors="replace") as lines:
@@ -266,6 +319,7 @@ def main():
     parser.add_argument("--root", default=os.path.expanduser("~/.local/share/dsh-rs/sessions"))
     parser.add_argument("--until", help="leave out logs last written after this local time")
     parser.add_argument("--since", help="leave out logs that started before this local time")
+    parser.add_argument("--why", action="store_true", help="look into the 6+ prune-by-use sessions: why they read again what they forgot")
     args = parser.parse_args()
     logs = glob.glob(os.path.join(args.root, "*", "*", "session.v4.jsonl"))
     if args.until:
@@ -277,6 +331,8 @@ def main():
     logs = sorted(logs, key=os.path.getmtime, reverse=True)[: args.n]
     sessions = [scan(log) for log in logs]
     decide(sessions)
+    if args.why:
+        why(sessions)
     print()
     header = f"{'compactions':<12}{'sessions':>9}{'reads':>8}{'chars':>12}{'before':>9}{'before-comp':>13}{'not-edited':>12}"
     for title, notebook in (("without a notebook message", False), ("with a notebook message", True)):

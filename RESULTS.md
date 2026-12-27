@@ -4465,9 +4465,35 @@ What Part 1 changes: a prune alone is now accepted when it lands at or below 0.8
 | 3-5 | 15.7% (3 sessions) |
 | 6+ | 26.5% (11 sessions) |
 
-The rule, fixed before the run, for the 6+ group that prunes by use: under 10 sessions, no verdict, only the number and the count; at or below 25.8%, the fix works, long sessions are no longer worse than before; over 25.8%, the fix is not enough. There are 11 sessions, so the verdict applies. 26.5% is over 25.8%: the fix is not enough. The group is down from the 31.9% of the audit of 2026-12-25, but the rule compares with the 25.8% of the sessions before the fix, not with the 31.9% of the old engine.
+The rule, fixed before the run, for the 6+ group that prunes by use: under 10 sessions, no verdict, only the number and the count; at or below 25.8%, the fix works, long sessions are no longer worse than before; over 25.8%, the fix is not enough. There are 11 sessions, so the verdict applies. 26.5% is over 25.8%: the fix is not enough. The group is down from the 31.9% of the audit of 2026-12-25, but the rule compares with the 25.8% of the sessions before prune by use, not with the 31.9% of prune by use before the fix of 2026-12-25.
 
 One limit: most of these sessions also folded applied edits (see "Fold applied edits", 2026-12-26), so the number measures both changes together, not the compaction fix alone.
+
+Why they read again what they forgot: `python3 tools/reread.py -n 400 --since 2026-12-26T00:00 --why`. The 6+ group read again 1,563,212 characters after forgetting them, files not edited in between, 26.5% of the 5,892,123 characters those 11 sessions read. Each character joins the group of the first forgetting that landed after its last read, by what forgot it and the steps from that forgetting to the new read, a read in the step the forgetting landed in counting 1 step:
+
+| what forgot it | steps from it to the read | chars | share of the read again |
+| --- | --- | ---: | ---: |
+| prune batch | 1-20 | 649,990 | 41.6% |
+| prune batch | over 20 | 840,812 | 53.8% |
+| summary | 1-20 | 37,392 | 2.4% |
+| summary | over 20 | 35,018 | 2.2% |
+
+The four groups add up to the total the tool reports for the 6+ group. The 10 files with the most characters read again:
+
+| file | chars | share |
+| --- | ---: | ---: |
+| app/src/strip.rs | 235,784 | 15.1% |
+| app/src/layout_test.rs | 205,589 | 13.2% |
+| app/src/main.rs | 204,420 | 13.1% |
+| app/src/composer.rs | 83,007 | 5.3% |
+| app/src/gauge.rs | 70,692 | 4.5% |
+| app/src/state.rs | 64,604 | 4.1% |
+| crates/dsh-agent/tests/serve.rs | 62,767 | 4.0% |
+| crates/dsh-agent/src/serve.rs | 60,203 | 3.9% |
+| crates/dsh-agent/src/compaction.rs | 56,952 | 3.6% |
+| crates/engine-wire/src/sse.rs | 55,413 | 3.5% |
+
+The rule, fixed before the run, on the first command: one of the two 1-20 groups at 40% or more is the cause to fix, prune or summary, the larger one when both are over; the two groups over 20 steps adding up to 60% or more is normal work and nothing is changed; anything else is no single cause. The prune batch 1-20 group is 41.6%, over 40%, and the larger of the two: the cause to fix is the prune batch. The two over-20 groups add up to 56.0%, under 60%, so that rule does not fire. The 1-2 prune-by-use group over all the sessions, `python3 tools/reread.py -n 400`: 2.7% (16 sessions).
 
 ## Close a thought that only repeats itself (2026-12-24)
 
