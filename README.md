@@ -35,7 +35,7 @@ Rustia is a local coding agent written in Rust: its own desktop window, its own 
 
 - Notebook: after a compaction the model gets a map of the files it has touched, with their line ranges, and its own findings kept word for word.
 - Forget by use: a prune keeps what is in use and lets go of the old long thoughts first, oldest first.
-- Review and Fix: the Review button on the file-changes card opens a new session with the diff ready to send; a Fix button under a review report opens a session with the faults ready.
+- Review and Fix: the Review button on the file-changes card opens a new session with the diff ready to send; a Fix button under a review report opens a session with the faults ready. An optional setting (off by default) makes a session that ends a task well review its own code changes by itself.
 - Go back: an earlier message forks a copy of the session that keeps the message's text, folder and effort.
 - Settings: the new-session defaults, the agent and notification choices, the look and the storage, saved the moment a choice is clicked.
 - Session search, rename, archive and export.

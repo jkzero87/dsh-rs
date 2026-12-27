@@ -320,6 +320,15 @@ struct SessionChat {
     /// (`canGrantTurn`) is answered with the turn grant by itself. New
     /// sessions never inherit it and it is not saved to disk.
     auto_approve: bool,
+    /// The optional automatic review (2026-12-27): the turn of the last
+    /// `turn/end` (`0` for none), whether it ended with "completed", and
+    /// the last turn an automatic review started for (`0` for none, the
+    /// once-per-turn guard). The `session.changes` card's turn is read from
+    /// the card itself, so the review starts from whichever of the two
+    /// events arrives second.
+    auto_review_end_turn: u64,
+    auto_review_end_completed: bool,
+    auto_review_done_turn: u64,
 }
 
 impl SessionChat {
@@ -360,6 +369,10 @@ impl SessionChat {
             // The permission selector starts on "Ask"; a new session never
             // inherits the previous session's choice.
             auto_approve: false,
+            // The optional automatic review: no turn seen yet.
+            auto_review_end_turn: 0,
+            auto_review_end_completed: false,
+            auto_review_done_turn: 0,
         }
     }
 }
@@ -2100,6 +2113,7 @@ impl ChatView {
             settings::Flag::Notebook => self.settings.notebook = value,
             settings::Flag::KeepThinking => self.settings.keep_thinking = value,
             settings::Flag::FoldEdits => self.settings.fold_edits = value,
+            settings::Flag::AutoReview => self.settings.auto_review = value,
             settings::Flag::NotifyFinished => self.settings.notify_finished = value,
             settings::Flag::NotifyPermission => self.settings.notify_permission = value,
             settings::Flag::NotifyProblems => self.settings.notify_problems = value,

@@ -54,6 +54,11 @@ pub struct Settings {
     /// `false` stays false.
     #[serde(rename = "foldEdits")]
     pub(crate) fold_edits: bool,
+    /// The optional automatic review (2026-12-27): when a task that changed
+    /// code ends well, a new session reviews the changes by itself. Off by
+    /// default; it applies at once and adds no engine argument.
+    #[serde(rename = "autoReview")]
+    pub(crate) auto_review: bool,
     /// Settings task part 2: notify when a task ends. On by default.
     #[serde(rename = "notifyFinished")]
     pub(crate) notify_finished: bool,
@@ -78,6 +83,7 @@ impl Default for Settings {
             notebook: true,
             keep_thinking: false,
             fold_edits: true,
+            auto_review: false,
             notify_finished: true,
             notify_permission: true,
             notify_problems: true,
@@ -117,6 +123,7 @@ pub fn load_in(dir: &Path) -> Settings {
         notebook: sane_bool(value.get("notebook"), true),
         keep_thinking: sane_bool(value.get("keepThinking"), false),
         fold_edits: sane_bool(value.get("foldEdits"), true),
+        auto_review: sane_bool(value.get("autoReview"), false),
         notify_finished: sane_bool(value.get("notifyFinished"), true),
         notify_permission: sane_bool(value.get("notifyPermission"), true),
         notify_problems: sane_bool(value.get("notifyProblems"), true),
@@ -423,6 +430,8 @@ pub enum Flag {
     KeepThinking,
     /// Old applied edits: folded into one note when the context fills up.
     FoldEdits,
+    /// A task that changed code is reviewed by itself when it ends well.
+    AutoReview,
     /// A task ended.
     NotifyFinished,
     /// A command waits for the answer.
@@ -438,6 +447,7 @@ impl Flag {
             Flag::Notebook => "notebook",
             Flag::KeepThinking => "keep-thinking",
             Flag::FoldEdits => "fold-edits",
+            Flag::AutoReview => "auto-review",
             Flag::NotifyFinished => "notify-finished",
             Flag::NotifyPermission => "notify-permission",
             Flag::NotifyProblems => "notify-problems",
@@ -652,6 +662,17 @@ fn card(
                 .whitespace_nowrap()
                 .child("Applies the next time Rustia starts."),
         )
+        .child(row(
+            weak,
+            "Review when a task ends",
+            "A new session reviews the code changes by itself. The model is busy while it does.",
+            flag_choices(
+                weak,
+                Flag::AutoReview,
+                view.settings.auto_review,
+                [("On", true), ("Off", false)],
+            ),
+        ))
         .child(section_header("Notifications"))
         .child(row(
             weak,
@@ -1267,6 +1288,7 @@ mod tests {
             notebook: false,
             keep_thinking: true,
             fold_edits: true,
+            auto_review: true,
             notify_finished: false,
             notify_permission: false,
             notify_problems: false,
@@ -1287,7 +1309,7 @@ mod tests {
         let dir = temp_dir("bad");
         std::fs::write(
             dir.join("settings.json"),
-            r#"{"effort": "extreme", "autoApprove": true, "textSize": 19, "wallpaper": "neon", "notebook": "yes", "keepThinking": 1, "foldEdits": 1}"#,
+            r#"{"effort": "extreme", "autoApprove": true, "textSize": 19, "wallpaper": "neon", "notebook": "yes", "keepThinking": 1, "foldEdits": 1, "autoReview": "yes"}"#,
         )
         .unwrap();
         let settings = load_in(&dir);
@@ -1302,6 +1324,7 @@ mod tests {
         assert!(settings.notebook, "a wrong value is its own default");
         assert!(!settings.keep_thinking, "a wrong value is its own default");
         assert!(settings.fold_edits, "a wrong value is its own default");
+        assert!(!settings.auto_review, "a wrong value is its own default");
         std::fs::remove_dir_all(&dir).unwrap();
 
         // An old file without the part 2 fields loads with their defaults.
@@ -1318,6 +1341,7 @@ mod tests {
         assert!(settings.notify_finished, "finished defaults to on");
         assert!(settings.notify_permission, "permission defaults to on");
         assert!(settings.notify_problems, "problems default to on");
+        assert!(!settings.auto_review, "auto review defaults to off");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

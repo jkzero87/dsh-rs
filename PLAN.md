@@ -157,6 +157,9 @@ Done today, each with its commit:
 - The native runner starts its target with SIGPIPE and SIGXFSZ at their default action — `046db79`. Shipped in the Linux port as v0.3.0-rc.3-linux-port.3.
 - Forget by use: 1.7% read again over the 10 sessions after `1b1aeef`, under the limit 10.6%, so it stays (RESULTS.md).
 
+**2026-12-27**
+- An optional automatic review (off by default): when a task ends well and changed code, the session opens the same review the Review button opens, in the background, and sends it by itself.
+
 **Still open**
 - The own draft model waits for more data; v3 stays in use.
 - think-stop stays on; that it saves time is not shown yet.

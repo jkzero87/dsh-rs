@@ -21,6 +21,12 @@ pub(crate) fn review_prompt(request: &str, diff_path: &str) -> String {
         .replace("{REQUEST}", request)
 }
 
+/// The review template's first line — what a review request starts with.
+/// The automatic review reads it to tell its own request from a user's.
+pub(crate) fn review_request_prefix() -> &'static str {
+    PROMPT_TEMPLATE.lines().next().unwrap_or_default()
+}
+
 /// The fix request's template: the reviewer's report goes into
 /// `{REPORT}`, and the reviewed change's label into `{CHANGE}`.
 const FIX_PROMPT_TEMPLATE: &str = include_str!("fix_prompt.txt");
@@ -174,37 +180,39 @@ pub(crate) fn write_review_diff(dir: &Path, name: &str, content: &str) -> Result
     Ok(())
 }
 
+/// What one review preparation produces: the new session's id, the folder
+/// it takes from the reviewed session, and the review prompt.
+struct PreparedReview {
+    id: String,
+    folder: Option<String>,
+    prompt: String,
+}
+
 impl ChatView {
-    /// The changes card's "Review" button. `index` is the card's item in
-    /// the session on screen: the new session takes the reviewed session's
-    /// folder, the effort "high", and the review prompt as its draft —
-    /// ready in the composer, never sent. Without the card's changes or a
-    /// user message before the card, nothing happens.
-    pub(crate) fn start_review(&mut self, index: usize, cx: &mut Context<Self>) {
-        // As `new_session`: a new session closes the settings panel.
-        self.settings_open = false;
-        let Some(session_id) = self.active.clone() else {
-            return;
-        };
+    /// The part of `start_review` that finds the changes and the request,
+    /// writes the diff and builds the prompt, as a function of the reviewed
+    /// session `session_id` and the card's item index `index`. The new
+    /// session's id names the diff file before the session exists; the file
+    /// rides the new session. A diff that would not write sets the reviewed
+    /// session's notice and returns `None`, as `start_review` does today;
+    /// with no changes or no user message before the card it returns `None`
+    /// without saying anything.
+    fn prepare_review(
+        &mut self,
+        session_id: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<PreparedReview> {
         // The card's changes and the nearest user item before the card.
         let (changes, request) = {
-            let Some(chat) = self.sessions.get(&session_id) else {
-                return;
-            };
-            let Some(item) = chat.state.items.get(index) else {
-                return;
-            };
-            let Some(changes) = item.changes.clone() else {
-                return;
-            };
-            let Some(request) = chat.state.items[..index]
+            let chat = self.sessions.get(session_id)?;
+            let item = chat.state.items.get(index)?;
+            let changes = item.changes.clone()?;
+            let request = chat.state.items[..index]
                 .iter()
                 .rev()
                 .find(|item| item.kind == ItemKind::User)
-                .map(|item| item.text.clone())
-            else {
-                return;
-            };
+                .map(|item| item.text.clone())?;
             (changes, request)
         };
         // The new session's id names the diff file before the session
@@ -217,23 +225,85 @@ impl ChatView {
         {
             // The error shows the way the app already shows a notice in the
             // chat — the image save's twin (composer.rs).
-            if let Some(chat) = self.sessions.get_mut(&session_id) {
+            if let Some(chat) = self.sessions.get_mut(session_id) {
                 chat.notice = Some(format!("Could not save the review diff: {error}"));
             }
             cx.notify();
-            return;
+            return None;
         }
         let prompt = review_prompt(&request, &diff_path.to_string_lossy());
+        let folder = self
+            .sessions
+            .get(session_id)
+            .and_then(|chat| chat.folder.clone());
+        Some(PreparedReview {
+            id,
+            folder,
+            prompt,
+        })
+    }
+
+    /// The changes card's "Review" button. `index` is the card's item in
+    /// the session on screen: the new session takes the reviewed session's
+    /// folder, the effort "high", and the review prompt as its draft —
+    /// ready in the composer, never sent. Without the card's changes or a
+    /// user message before the card, nothing happens.
+    pub(crate) fn start_review(&mut self, index: usize, cx: &mut Context<Self>) {
+        // As `new_session`: a new session closes the settings panel.
+        self.settings_open = false;
+        let Some(session_id) = self.active.clone() else {
+            return;
+        };
         // The three differences from `new_session`: the folder is the
         // reviewed session's, the effort is "high", and the draft is the
         // review prompt — set before `activate`, which puts it in the
         // composer. The default effort and the last folder stay as they
         // were.
-        let folder = self
-            .sessions
-            .get(&session_id)
-            .and_then(|chat| chat.folder.clone());
-        self.create_session(id, folder, "high".to_string(), prompt, cx);
+        let Some(prepared) = self.prepare_review(&session_id, index, cx) else {
+            return;
+        };
+        self.create_session(
+            prepared.id,
+            prepared.folder,
+            "high".to_string(),
+            prepared.prompt,
+            cx,
+        );
+    }
+
+    /// The optional automatic review (2026-12-27): a task that changed code
+    /// ended well, so the review the "Review" button opens starts by itself,
+    /// in the background. `session_id` is the reviewed session and `index`
+    /// the card's item in it. The new session takes the reviewed session's
+    /// folder and the effort "high", and the prompt goes out by itself —
+    /// it is NOT activated, does not close the settings nor touch the
+    /// composer, and its draft stays empty.
+    pub(crate) fn start_auto_review(
+        &mut self,
+        session_id: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prepared) = self.prepare_review(session_id, index, cx) else {
+            return;
+        };
+        // The new session, inserted the way `create_session` does — effort
+        // "high" and the saved permission — but not activated and with an
+        // empty draft.
+        let mut chat = SessionChat::new(
+            ChatState::new(self.cwd.clone()),
+            SessionKind::Created,
+            prepared.folder,
+            "high".to_string(),
+        );
+        chat.auto_approve = self.settings.auto_approve;
+        let id = prepared.id;
+        self.sessions.insert(id.clone(), chat);
+        // The prompt goes out by itself; a new session refreshes the list,
+        // as `create_session` does.
+        self.dispatch_prompt(&id, &prepared.prompt, cx);
+        self.request_list(None);
+        cx.notify();
     }
 
     /// Fix task (Juan 2026-12-25): the "Fix" button under a review report.

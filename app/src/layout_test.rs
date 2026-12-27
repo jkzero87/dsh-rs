@@ -6617,6 +6617,49 @@ fn turn_end_event(seq: u64) -> serde_json::Value {
     })
 }
 
+/// A `turn/end` event of the given reason kind (the automatic review tests
+/// need a stopped turn, so the kind is a parameter).
+fn turn_end_event_of_kind(seq: u64, kind: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "turn/end",
+        "seq": seq,
+        "time": "2026-12-26T00:00:00Z",
+        "data": { "turn": 1, "reason": {"kind": kind} }
+    })
+}
+
+/// A `session.changes` notification for `session_id`: `turn` and one entry
+/// per file in `files` (each a modified text file with a one-line diff).
+fn changes_notification(session_id: &str, turn: u64, files: &[&str]) -> ServerMsg {
+    let files_json: Vec<serde_json::Value> = files
+        .iter()
+        .map(|path| {
+            serde_json::json!({
+                "path": path,
+                "oldPath": null,
+                "status": "modified",
+                "added": 1,
+                "removed": 0,
+                "binary": false,
+                "diff": format!("@@ -0,0 +1 @@\n+changed {path}\n"),
+                "diffCut": false,
+            })
+        })
+        .collect();
+    ServerMsg::Notification {
+        method: "session.changes".into(),
+        params: serde_json::json!({
+            "sessionId": session_id,
+            "turn": turn,
+            "files": files_json,
+            "added": 1,
+            "removed": 0,
+            "filesCut": false,
+            "totalCut": false,
+        }),
+    }
+}
+
 /// Waits until the fake server's frame log (`path`) carries `needle`,
 /// returning its content; panics after 5 s. The record is the wire truth.
 fn wait_record_contains(path: &std::path::Path, needle: &str) -> String {
@@ -8241,6 +8284,238 @@ async fn an_unfolded_file_changes_card_with_a_long_diff_keeps_the_layout(
     })
     .await;
     assert_regions_inside_window(&capture);
+}
+
+/// The optional automatic review tests (2026-12-27): a bare view with the
+/// setting on or off, the review folder at a temp directory and the
+/// reviewed session's folder set. Returns the view, its window handle and
+/// the reviewed session's id.
+async fn open_auto_review_view(
+    cx: &mut TestAppContext,
+    auto_review: bool,
+    temp: std::path::PathBuf,
+) -> (Entity<ChatView>, gpui_kit::AnyWindowHandle, String) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reviews_dir = temp.clone();
+            view.settings.auto_review = auto_review;
+            if let Some(chat) = view.active_chat_mut() {
+                chat.folder = Some(CWD.to_string());
+            }
+            view
+        })
+    })
+    .await;
+    let active = cx
+        .update(|app| view.update(app, |v, _| v.active.clone()))
+        .expect("an active session");
+    (view, handle, active)
+}
+
+/// Pushes a user message into the reviewed session's transcript, before the
+/// changes card the events add.
+fn push_review_user(view: &Entity<ChatView>, cx: &mut TestAppContext, text: &str) {
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            if let Some(state) = v.active_state_mut() {
+                state.items.push(Item {
+                    kind: ItemKind::User,
+                    text: text.into(),
+                    tool: None,
+                    open: false,
+                    approval: None,
+                    changes: None,
+                    time: None,
+                });
+            }
+        })
+    });
+}
+
+/// Feeds a `turn/end` of the given reason kind and a `session.changes` for
+/// `active` (the normal order: the turn ends, then the changes land), and
+/// returns the session count afterwards.
+fn feed_turn_and_changes(
+    view: &Entity<ChatView>,
+    cx: &mut TestAppContext,
+    active: &str,
+    end_kind: &str,
+    files: &[&str],
+) -> usize {
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(
+                event_notification(active, turn_end_event_of_kind(1, end_kind)),
+                cx,
+            );
+        })
+    });
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(changes_notification(active, 1, files), cx);
+        })
+    });
+    cx.update(|app| view.update(app, |v, _| v.sessions.len()))
+}
+
+/// The optional automatic review (2026-12-27): with the setting on, a turn
+/// that ends well and changes code starts the review by itself — one new
+/// session, its prompt out with the effort "high" and the reviewed folder,
+/// while the session on screen and the composer text stay as they were.
+#[gpui_kit::test]
+async fn auto_review_starts_when_a_task_ends_well(cx: &mut TestAppContext) {
+    let temp = std::env::temp_dir().join(format!("dsh-auto-review-on-{}", uuid::Uuid::new_v4()));
+    let check_dir = temp.clone();
+    let (view, handle, active) = open_auto_review_view(cx, true, temp).await;
+
+    // The composer carries a text the review must not touch.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("my draft", window, cx));
+        });
+    })
+    .unwrap();
+    let composer_before = cx.update(|app| {
+        view.update(app, |v, cx| v.textarea.update(cx, |t, _| t.value().to_string()))
+    });
+    let sessions_before = cx.update(|app| view.update(app, |v, _| v.sessions.len()));
+
+    push_review_user(&view, cx, "fix the bug");
+    let sessions_after = feed_turn_and_changes(&view, cx, &active, "completed", &["src/lib.rs"]);
+
+    // Exactly one new session; the reviewed one stays on screen.
+    assert_eq!(
+        sessions_after,
+        sessions_before + 1,
+        "the review did not open exactly one new session"
+    );
+    let active_after = cx.update(|app| view.update(app, |v, _| v.active.clone()));
+    assert_eq!(active_after, Some(active.clone()), "the screen changed session");
+
+    // The composer text did not change.
+    let composer_after = cx.update(|app| {
+        view.update(app, |v, cx| v.textarea.update(cx, |t, _| t.value().to_string()))
+    });
+    assert_eq!(composer_after, composer_before, "the composer text changed");
+
+    // The new session: the effort "high", the reviewed folder, the prompt
+    // out (running) and an empty draft.
+    let (new_id, effort, folder, running, draft) = cx.update(|app| {
+        view.update(app, |v, _| {
+            let id = v
+                .sessions
+                .keys()
+                .find(|id| id.as_str() != active.as_str())
+                .expect("the new session");
+            let chat = v.sessions.get(id).expect("the new session");
+            (
+                id.clone(),
+                chat.effort.clone(),
+                chat.folder.clone(),
+                chat.running,
+                chat.draft.clone(),
+            )
+        })
+    });
+    assert_eq!(effort, "high", "the review session's effort is not high");
+    assert_eq!(folder, Some(CWD.to_string()), "the review lost the folder");
+    assert!(running, "the review prompt did not go out");
+    assert_eq!(draft, "", "the review session's draft is not empty");
+    // The diff file was written to the temp folder, never the real home.
+    let diff_path = check_dir.join(format!("{new_id}-turn-1.diff"));
+    assert!(
+        diff_path.is_file(),
+        "the diff file was not written: {}",
+        diff_path.display()
+    );
+    let _ = std::fs::remove_dir_all(&check_dir);
+}
+
+/// The optional automatic review stays quiet — no new session — when any one
+/// of the conditions fails: the setting off, the turn stopped, only `.md`
+/// files changed, a text waits in the queue, the session is itself a review,
+/// or the log was opened from the sidebar.
+#[gpui_kit::test]
+async fn auto_review_stays_quiet_when_a_condition_fails(cx: &mut TestAppContext) {
+    // The setting is off.
+    let temp = std::env::temp_dir().join(format!("dsh-auto-review-off-{}", uuid::Uuid::new_v4()));
+    let (view, _handle, active) = open_auto_review_view(cx, false, temp.clone()).await;
+    let before = cx.update(|app| view.update(app, |v, _| v.sessions.len()));
+    push_review_user(&view, cx, "fix the bug");
+    let after = feed_turn_and_changes(&view, cx, &active, "completed", &["src/lib.rs"]);
+    assert_eq!(after, before, "the setting off still started a review");
+
+    // The turn was stopped (aborted), not completed.
+    let temp = std::env::temp_dir().join(format!("dsh-auto-review-abort-{}", uuid::Uuid::new_v4()));
+    let (view, _handle, active) = open_auto_review_view(cx, true, temp.clone()).await;
+    let before = cx.update(|app| view.update(app, |v, _| v.sessions.len()));
+    push_review_user(&view, cx, "fix the bug");
+    let after = feed_turn_and_changes(&view, cx, &active, "aborted", &["src/lib.rs"]);
+    assert_eq!(after, before, "a stopped turn started a review");
+
+    // Only `.md` files changed.
+    let temp = std::env::temp_dir().join(format!("dsh-auto-review-md-{}", uuid::Uuid::new_v4()));
+    let (view, _handle, active) = open_auto_review_view(cx, true, temp.clone()).await;
+    let before = cx.update(|app| view.update(app, |v, _| v.sessions.len()));
+    push_review_user(&view, cx, "fix the bug");
+    let after = feed_turn_and_changes(&view, cx, &active, "completed", &["README.md", "NOTES.md"]);
+    assert_eq!(after, before, "only markdown started a review");
+
+    // A text waits in the queue.
+    let temp = std::env::temp_dir().join(format!("dsh-auto-review-queue-{}", uuid::Uuid::new_v4()));
+    let (view, _handle, active) = open_auto_review_view(cx, true, temp.clone()).await;
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            if let Some(chat) = v.active_chat_mut() {
+                chat.queue.push("a text".into());
+            }
+        })
+    });
+    let before = cx.update(|app| view.update(app, |v, _| v.sessions.len()));
+    push_review_user(&view, cx, "fix the bug");
+    let after = feed_turn_and_changes(&view, cx, &active, "completed", &["src/lib.rs"]);
+    assert_eq!(after, before, "a queued text started a review");
+
+    // The session is itself a review: the nearest user item starts with the
+    // review template's first line.
+    let temp =
+        std::env::temp_dir().join(format!("dsh-auto-review-self-{}", uuid::Uuid::new_v4()));
+    let (view, _handle, active) = open_auto_review_view(cx, true, temp.clone()).await;
+    let before = cx.update(|app| view.update(app, |v, _| v.sessions.len()));
+    push_review_user(&view, cx, super::review::review_request_prefix());
+    let after = feed_turn_and_changes(&view, cx, &active, "completed", &["src/lib.rs"]);
+    assert_eq!(after, before, "a review session started a review");
+    let _ = std::fs::remove_dir_all(&temp);
+
+    // The log was opened from the sidebar: a `Loaded` session never starts a
+    // review, whatever its turn and changes.
+    let temp = std::env::temp_dir().join(format!("dsh-auto-review-side-{}", uuid::Uuid::new_v4()));
+    let (view, _handle, _active) = open_auto_review_view(cx, true, temp.clone()).await;
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            v.ensure_session("sidebar-session");
+        })
+    });
+    let before = cx.update(|app| view.update(app, |v, _| v.sessions.len()));
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(
+                event_notification("sidebar-session", turn_end_event_of_kind(1, "completed")),
+                cx,
+            );
+        })
+    });
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.on_server_msg(changes_notification("sidebar-session", 1, &["src/lib.rs"]), cx);
+        })
+    });
+    let after = cx.update(|app| view.update(app, |v, _| v.sessions.len()));
+    assert_eq!(after, before, "the sidebar session started a review");
+    let _ = std::fs::remove_dir_all(&temp);
 }
 
 /// Review task (Juan 2026-12-25): the changes card's "Review" action opens

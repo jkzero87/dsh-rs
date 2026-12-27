@@ -382,6 +382,24 @@ impl ChatView {
                                         queue.splice(0..0, joining);
                                         chat.queue = queue;
                                     }
+                                    // The optional automatic review: record
+                                    // the turn's end — its number and whether
+                                    // it ended well. The review starts from
+                                    // whichever of this and `session.changes`
+                                    // arrives second.
+                                    let turn = env
+                                        .get("data")
+                                        .and_then(|data| data.get("turn"))
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    let kind = env
+                                        .get("data")
+                                        .and_then(|data| data.get("reason"))
+                                        .and_then(|reason| reason.get("kind"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    chat.auto_review_end_turn = turn;
+                                    chat.auto_review_end_completed = kind == "completed";
                                 }
                             }
                             _ => {}
@@ -410,6 +428,11 @@ impl ChatView {
                         }
                         self.sync(&session_id, ch, cx);
                         self.note_live_event(&session_id, env, started, cx);
+                        // The optional automatic review: the `turn/end` may
+                        // be the second of the two events, so try here too.
+                        if env.get("type").and_then(Value::as_str) == Some("turn/end") {
+                            self.maybe_start_auto_review(&session_id, cx);
+                        }
                     }
                 }
                 // Piece 11: the turn's file changes. The notification carries
@@ -425,6 +448,9 @@ impl ChatView {
                         chat.state.apply(AppMsg::SessionChanges(params.clone()))
                     };
                     self.sync(&session_id, ch, cx);
+                    // The optional automatic review: the card was added; try
+                    // to start the review — this may be the second event.
+                    self.maybe_start_auto_review(&session_id, cx);
                 }
                 "session.delta" => {
                     let Some(raw) = params.get("sessionId").and_then(Value::as_str) else {
@@ -578,6 +604,78 @@ impl ChatView {
             // An automatic continue: the decision is made, nothing is sent.
             self.notify(event, cx);
         }
+    }
+
+    /// The optional automatic review (2026-12-27): try to start it for
+    /// `session_id`. Called from the live `session.changes` branch (after
+    /// the card was added) and from `turn/end`, so it starts from whichever
+    /// of the two arrives second — once per turn. Every condition of the
+    /// task must hold; the first one that fails ends the try silently.
+    pub(crate) fn maybe_start_auto_review(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        // The setting is on.
+        if !self.settings.auto_review {
+            return;
+        }
+        // The session and its kind: a session opened from the sidebar folds
+        // its old log, so it never starts a review.
+        let Some(chat) = self.sessions.get(session_id) else {
+            return;
+        };
+        if chat.kind != SessionKind::Created {
+            return;
+        }
+        // The changes card and its turn; both events must have arrived for
+        // the same turn.
+        let Some(card_index) = chat
+            .state
+            .items
+            .iter()
+            .rposition(|item| item.kind == ItemKind::FileChanges)
+        else {
+            return;
+        };
+        let Some(changes) = chat.state.items[card_index].changes.clone() else {
+            return;
+        };
+        if changes.turn == 0 || changes.turn != chat.auto_review_end_turn {
+            return;
+        }
+        // Once per turn.
+        if chat.auto_review_done_turn == changes.turn {
+            return;
+        }
+        // The last turn ended well.
+        if !chat.auto_review_end_completed {
+            return;
+        }
+        // At least one file whose name does not end in .md.
+        if !changes
+            .files
+            .iter()
+            .any(|file| !file.path.ends_with(".md"))
+        {
+            return;
+        }
+        // No texts waiting: none in the queue, none joining.
+        if !chat.queue.is_empty() || !chat.joining.is_empty() {
+            return;
+        }
+        // The nearest user item before the card does not start with the
+        // review template's first line (the session is not itself a review).
+        let prefix = super::review::review_request_prefix();
+        if chat.state.items[..card_index]
+            .iter()
+            .rev()
+            .find(|item| item.kind == ItemKind::User)
+            .is_some_and(|item| item.text.starts_with(prefix))
+        {
+            return;
+        }
+        // All hold: mark the turn done and start the review.
+        if let Some(chat) = self.sessions.get_mut(session_id) {
+            chat.auto_review_done_turn = changes.turn;
+        }
+        self.start_auto_review(session_id, card_index, cx);
     }
 
     /// The decision, the send and the log (the "notifications GNOME
