@@ -4455,6 +4455,20 @@ The gain shows only in short sessions. A session that forgot once or twice re-re
 
 What Part 1 changes: a prune alone is now accepted when it lands at or below 0.8 of the trigger (a named constant, was 0.9 inline), and the older harness notes — the notebook and todo-reminder messages a newer one replaces — give way to the newest, logged as notes-mode prunes so a resume rebuilds the same bytes. This cleans the leftovers the long sessions pile up; whether it moves the 6+ group is measured again after 10 sessions with 6 or more prunes on the new engine (PLAN.md).
 
+**Audit, 2026-12-27**
+
+`python3 tools/reread.py -n 400 --since 2026-12-26T00:00`: the 47 sessions that started on or after 2026-12-26 00:00, 18 of them prune by use, all on the fixed engine. The share of what is read again after it was forgotten, files not edited in between, by how many times the session forgot (summaries + prune batches):
+
+| forgets | share (prune by use) |
+| --- | ---: |
+| 1-2 | 6.1% (4 sessions) |
+| 3-5 | 15.7% (3 sessions) |
+| 6+ | 26.5% (11 sessions) |
+
+The rule, fixed before the run, for the 6+ group that prunes by use: under 10 sessions, no verdict, only the number and the count; at or below 25.8%, the fix works, long sessions are no longer worse than before; over 25.8%, the fix is not enough. There are 11 sessions, so the verdict applies. 26.5% is over 25.8%: the fix is not enough. The group is down from the 31.9% of the audit of 2026-12-25, but the rule compares with the 25.8% of the sessions before the fix, not with the 31.9% of the old engine.
+
+One limit: most of these sessions also folded applied edits (see "Fold applied edits", 2026-12-26), so the number measures both changes together, not the compaction fix alone.
+
 ## Close a thought that only repeats itself (2026-12-24)
 
 `python3 tools/think_stop.py --until 2026-12-24T19:40`, no model. Every policy gives a cut point, or none, for the replies with more than 6,000 characters of reasoning. `saved` is a share of all the model time. `code` is the cut replies that write code and lose an identifier, over the cut replies that write code; `ids` is the mean of such identifiers.

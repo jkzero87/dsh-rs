@@ -39,6 +39,7 @@ are not seen.
 Sessions with a `notebook` message are listed apart from those without one.
 
 Usage: python3 tools/reread.py [-n 150] [--root DIR] [--until YYYY-MM-DDTHH:MM]
+       [--since YYYY-MM-DDTHH:MM]
 """
 import argparse
 import datetime
@@ -247,16 +248,32 @@ def decide(sessions):
         print(f"  {title:<14}{before:>6.0f} -> {after:.0f} ({100 * (after / before - 1):+.0f}%), {len(part)} sessions")
 
 
+def first_event_time(log):
+    """The time of the log's first event, in seconds since the epoch."""
+    with open(log, encoding="utf-8", errors="replace") as lines:
+        for raw in lines:
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            moment = event.get("createdAt") or event.get("time")
+            return moment / 1000 if moment else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-n", type=int, default=150, help="how many sessions, newest first")
     parser.add_argument("--root", default=os.path.expanduser("~/.local/share/dsh-rs/sessions"))
     parser.add_argument("--until", help="leave out logs last written after this local time")
+    parser.add_argument("--since", help="leave out logs that started before this local time")
     args = parser.parse_args()
     logs = glob.glob(os.path.join(args.root, "*", "*", "session.v4.jsonl"))
     if args.until:
         limit = datetime.datetime.fromisoformat(args.until).timestamp()
         logs = [log for log in logs if os.path.getmtime(log) <= limit]
+    if args.since:
+        limit = datetime.datetime.fromisoformat(args.since).timestamp()
+        logs = [log for log in logs if first_event_time(log) >= limit]
     logs = sorted(logs, key=os.path.getmtime, reverse=True)[: args.n]
     sessions = [scan(log) for log in logs]
     decide(sessions)
