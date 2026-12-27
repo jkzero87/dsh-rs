@@ -68,27 +68,30 @@ fn push_content<'a>(
 
 pub fn render<'a>(
     effort: Effort,
+    skip_thought: bool,
     msgs: &[IntMsg<'a>],
     tools: Option<&[ToolSpec]>,
 ) -> Result<Vec<Segment<'a>>, String> {
     // The image sources are of no use here; render_with_images collects them.
     let mut sources = Vec::new();
-    render_all(effort, msgs, tools, &mut sources)
+    render_all(effort, skip_thought, msgs, tools, &mut sources)
 }
 
 /// The segments and the image sources, the sources in the order they were
 /// rendered (see [`push_content`]).
 pub fn render_with_images<'a>(
     effort: Effort,
+    skip_thought: bool,
     msgs: &[IntMsg<'a>],
     tools: Option<&[ToolSpec]>,
     sources: &mut Vec<Cow<'a, str>>,
 ) -> Result<Vec<Segment<'a>>, String> {
-    render_all(effort, msgs, tools, sources)
+    render_all(effort, skip_thought, msgs, tools, sources)
 }
 
 fn render_all<'a>(
     effort: Effort,
+    skip_thought: bool,
     msgs: &[IntMsg<'a>],
     tools: Option<&[ToolSpec]>,
     sources: &mut Vec<Cow<'a, str>>,
@@ -143,10 +146,14 @@ fn render_all<'a>(
         }
     }
     // add_generation_prompt: the next token may be </think> or reasoning; with
-    // thinking off the empty think block is pre-filled. No padding newline.
+    // thinking off the empty think block is pre-filled. The request's
+    // skip_thought pre-fills it the same way, without touching the effort
+    // line, so the prompt cache of the conversation still matches; with
+    // thinking off it changes nothing (one </think>, not two). No padding
+    // newline.
     sp(&mut segs, "<|im_start|>assistant\n");
     sp(&mut segs, "<think>");
-    if effort == Effort::Off {
+    if effort == Effort::Off || skip_thought {
         sp(&mut segs, "</think>");
     }
     Ok(segs)

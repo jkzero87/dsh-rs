@@ -34,6 +34,14 @@
 //!   digits as numeric effort keys (other spellings hit the unknown-effort error).
 //! - serde_json rejects NaN/Infinity; Basalt's json module accepts them. Not
 //!   reachable from real request bodies.
+//!
+//! `skip_thought` (this crate's own request field, not Basalt's): when its
+//! value is exactly `true`, the prompt keeps the effort line the request's
+//! effort would have had and the think block opens closed — `</think>` right
+//! after `<think>` at the end of the prompt — so the conversation's prompt
+//! cache still matches and the answer is plain text from its first token.
+//! Any other value, or no field, changes nothing, byte for byte; with
+//! thinking off it changes nothing either (one `</think>`, not two).
 
 mod encoder;
 mod frontend;
@@ -57,8 +65,8 @@ pub fn render(body: &serde_json::Value) -> Result<Vec<Segment<'_>>, String> {
     if !body.is_object() {
         return Err("request body must be an object".to_string());
     }
-    let (msgs, tools, effort) = frontend::convert(body)?;
-    encoder::render(effort, &msgs, tools.as_deref())
+    let (msgs, tools, effort, skip_thought) = frontend::convert(body)?;
+    encoder::render(effort, skip_thought, &msgs, tools.as_deref())
 }
 
 /// The segments and the image sources, the sources in the order they were
@@ -71,8 +79,14 @@ pub fn render_with_images(
     if !body.is_object() {
         return Err("request body must be an object".to_string());
     }
-    let (msgs, tools, effort) = frontend::convert(body)?;
+    let (msgs, tools, effort, skip_thought) = frontend::convert(body)?;
     let mut sources: Vec<Cow<'_, str>> = Vec::new();
-    let segs = encoder::render_with_images(effort, &msgs, tools.as_deref(), &mut sources)?;
+    let segs = encoder::render_with_images(
+        effort,
+        skip_thought,
+        &msgs,
+        tools.as_deref(),
+        &mut sources,
+    )?;
     Ok((segs, sources))
 }

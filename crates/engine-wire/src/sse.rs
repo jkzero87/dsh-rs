@@ -909,6 +909,12 @@ impl<'a> ChatStream<'a> {
 /// oracle-2 adds the off side: 124 pairs with "high" (thinking on) and 5 with
 /// "off" (thinking off, reasoning_tokens 0).
 fn thinking_on(request: &Value) -> bool {
+    // skip_thought (dsh-rs's own field, not Basalt's): exactly true means the
+    // reply is plain text from its first token; it wins before any other
+    // field is read. Any other value, or no field, changes nothing.
+    if request.get("skip_thought") == Some(&Value::Bool(true)) {
+        return false;
+    }
     if request.get("enable_thinking").and_then(Value::as_bool) == Some(false) {
         return false;
     }
@@ -1084,4 +1090,24 @@ fn push_sse(out: &mut Vec<u8>, json: &str) {
     out.extend_from_slice(b"data: ");
     out.extend_from_slice(json.as_bytes());
     out.extend_from_slice(b"\n\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // skip_thought (dsh-rs's own field): exactly true means the reply is
+    // plain text from its first token; it wins before any other field is
+    // read. Every other value is ignored.
+    #[test]
+    fn skip_thought() {
+        for eff in ["low", "high"] {
+            let req = json!({"reasoning_effort": eff, "skip_thought": true});
+            assert!(!thinking_on(&req), "{eff}");
+        }
+        // Not exactly true: today's behaviour.
+        assert!(thinking_on(&json!({"reasoning_effort": "low", "skip_thought": false})));
+        assert!(thinking_on(&json!({"reasoning_effort": "high", "skip_thought": "true"})));
+    }
 }

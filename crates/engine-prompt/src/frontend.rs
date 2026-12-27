@@ -195,15 +195,18 @@ pub enum Effort {
 
 // ------------------------------------------------------------- convert
 
-/// (internal messages, tool specs or None, thinking effort). The messages
-/// borrow their text from the request body.
-pub type Converted<'a> = (Vec<IntMsg<'a>>, Option<Vec<ToolSpec>>, Effort);
+/// (internal messages, tool specs or None, thinking effort, skip_thought).
+/// The messages borrow their text from the request body. `skip_thought` is
+/// the body's own field, not Basalt's: it counts only when its value is
+/// exactly the boolean true; any other value, or no field, is false.
+pub type Converted<'a> = (Vec<IntMsg<'a>>, Option<Vec<ToolSpec>>, Effort, bool);
 
 pub fn convert<'a>(body: &'a Value) -> Result<Converted<'a>, String> {
     let msgs = convert_messages(body)?;
     let tools = convert_tools(body)?;
     let effort = thinking_effort(body)?;
-    Ok((msgs, tools, effort))
+    let skip_thought = body.get("skip_thought") == Some(&Value::Bool(true));
+    Ok((msgs, tools, effort, skip_thought))
 }
 
 // ------------------------------------------------------------- messages

@@ -776,12 +776,20 @@ pub fn early_close_effort(request: &Value, cfg: &WireConfig) -> Option<&'static 
 
 /// Whether the reply may open a thinking block, as the server decides it
 /// (service_prompt.py:133-153 `thinking_on`/`minimal_off`/`thinking_kwargs` +
-/// frontend.py:724-745): an off from any field wins; else the effort level
-/// decides. Qwen4 (qwen4.py:125 extends Qwen, qwen.py:22-34): minimal_effort
+/// frontend.py:724-745): the request's own `skip_thought` field (exactly
+/// true) wins before all of them — the answer is plain text from its first
+/// token — then an off from any field wins; else the effort level decides.
+/// Qwen4 (qwen4.py:125 extends Qwen, qwen.py:22-34): minimal_effort
 /// =false and none_effort=false (models/__init__.py:42-43), so `minimal` and
 /// `enable_thinking: false` both turn thinking off. With no field at all the
 /// server's default effort applies (service_prompt.py:151-153).
 fn thinking_on(request: &Value, cfg: &WireConfig) -> bool {
+    // skip_thought (dsh-rs's own field, not Basalt's): exactly true means the
+    // answer is plain text from its first token; it wins before any other
+    // field is read. Any other value, or no field, changes nothing.
+    if request.get("skip_thought") == Some(&Value::Bool(true)) {
+        return false;
+    }
     // None = not named; the template's default is on (service_prompt.py:137).
     let mut enable_thinking: Option<bool> = None;
     let mut effort: Option<Effort> = None;
@@ -1406,6 +1414,23 @@ mod tests {
         }
         assert_eq!(of(json!({"reasoning_effort": "low", "enable_thinking": false})), None);
         assert_eq!(of(json!({})), None, "the server's default is medium");
+    }
+
+    // skip_thought (dsh-rs's own field): exactly true turns thinking off
+    // before any other field is read, so the reply is plain text from its
+    // first token and early_close_effort gives None by itself. Every other
+    // value is ignored.
+    #[test]
+    fn skip_thought() {
+        let cfg = ORACLE_SERVER;
+        for eff in ["low", "high"] {
+            let req = json!({"reasoning_effort": eff, "skip_thought": true});
+            assert!(!thinking_on(&req, &cfg), "{eff}");
+            assert_eq!(early_close_effort(&req, &cfg), None, "{eff}");
+        }
+        // Not exactly true: today's behaviour.
+        assert!(thinking_on(&json!({"reasoning_effort": "low", "skip_thought": false}), &cfg));
+        assert!(thinking_on(&json!({"reasoning_effort": "high", "skip_thought": "true"}), &cfg));
     }
 
     // service_core.py:448-469: the budget fields and the server default.
