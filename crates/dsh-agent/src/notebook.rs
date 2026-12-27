@@ -54,6 +54,11 @@ pub const FINDINGS_MAX_CHARS: usize = 5_000;
 pub const FINDINGS_EVENT: &str = "compaction/findings";
 /// What the summary instruction asks for when the notebook is on.
 pub const FINDINGS_INSTRUCTION: &str = "- End with a block between <findings> and </findings>, at most 15 lines, one note per line. The harness keeps these lines word for word for the rest of the session. Write what you would not want to find out again:\n  - `path` `symbol`: the fact, and why it matters.\n  - Decided: the decision, and its reason.\n  - Ruled out: what does not work or is not the cause, and the evidence.\n  - OPEN: a question that is not settled yet. Never write an open question as a conclusion.\n  Do not repeat in the checkpoint text what the block says, and leave out lines your notes already have.\n";
+/// What the note before a prune (2026-12-27) asks for: the whole understanding
+/// of the conversation that is about to leave, in one block.
+pub const NOTE_INSTRUCTION: &str = "Older file reads and command outputs are about to leave this conversation to free space. Before they go, write what you understood, so you do not have to read it all again. Do not call a tool. Answer only with a block between <findings> and </findings>, at most 12 lines, one note per line. Leave out what your notes above already say:\n- `path` `symbol`: the fact, and why it matters.\n- Decided: the decision, and its reason.\n- Ruled out: what does not work, and the evidence.\n- OPEN: a question that is not settled yet.";
+/// The lines one note may carry.
+const NOTE_MAX_LINES: usize = 12;
 const FINDINGS_OPEN: &str = "<findings>";
 const FINDINGS_CLOSE: &str = "</findings>";
 const FINDINGS_HEADING: &str = "Findings, in your own words:";
@@ -131,6 +136,10 @@ pub struct Notebook {
     step: u64,
     uses: u64,
     pending: Option<Pending>,
+    /// A note was written before a prune (2026-12-27) and has not been
+    /// delivered since: the prune delivery carries its lines. Part of the
+    /// fold, so a resumed session holds the one the live session held.
+    note_pending: bool,
     /// The step of the last prune batch.
     last_prune: Option<u64>,
     /// What stands whole in the conversation, and what the model used of it.
@@ -149,6 +158,7 @@ impl Notebook {
             step: 0,
             uses: 0,
             pending: None,
+            note_pending: false,
             last_prune: None,
             ledger: Ledger::default(),
         }
@@ -159,7 +169,10 @@ impl Notebook {
     pub fn fold(&mut self, ty: &str, data: &EventData) {
         self.ledger.fold(data);
         match data {
-            EventData::Unknown(data) if ty == FINDINGS_EVENT => self.add_findings(data),
+            EventData::Unknown(data) if ty == FINDINGS_EVENT => {
+                self.note_pending = true;
+                self.add_findings(data);
+            }
             EventData::StepStart(_) => self.step += 1,
             EventData::ToolCall(call)
                 if matches!(call.name.as_str(), "read" | "edit" | "write" | "bash") =>
@@ -186,8 +199,11 @@ impl Notebook {
                 self.observe(&name, &arguments, &text);
             }
             // The model was asked: what was due has been delivered, or there
-            // was nothing to deliver.
-            EventData::AssistantMessage(_) => self.pending = None,
+            // was nothing to deliver, and the note went with it.
+            EventData::AssistantMessage(_) => {
+                self.pending = None;
+                self.note_pending = false;
+            }
             EventData::UserMessage(message)
                 if message.source.get("kind").and_then(Value::as_str) == Some(NOTEBOOK_KIND) =>
             {
@@ -291,6 +307,7 @@ impl Notebook {
     /// Notes that the message went out.
     pub fn delivered(&mut self) {
         self.pending = None;
+        self.note_pending = false;
     }
 
     /// Whether a compaction rewrote the conversation and the model has not
@@ -313,7 +330,18 @@ impl Notebook {
             Pending::Summary => self.render(true).map(|rendered| rendered.text),
             Pending::Prune => {
                 let text = self.ledger.message(|path| self.shown(path))?;
-                Some(format!("{NOTEBOOK_HEAD}\n\n{text}"))
+                let mut message = format!("{NOTEBOOK_HEAD}\n\n{text}");
+                // A note was written before this prune (2026-12-27): its
+                // lines follow the message. Without the flag the message
+                // keeps its bytes.
+                if self.note_pending {
+                    let findings = self.findings_text(true);
+                    if !findings.is_empty() {
+                        message.push_str("\n\n");
+                        message.push_str(&findings);
+                    }
+                }
+                Some(message)
             }
         }
     }
@@ -592,12 +620,29 @@ fn ranges_text(ranges: &[(usize, usize)], last_lines: usize, disk: bool) -> Stri
     }
 }
 
+/// The offsets of the whole findings block: `open` at the `<findings>` that
+/// the last `</findings>` follows, `None` when there is no whole block.
+fn block_offsets(text: &str) -> Option<(usize, usize)> {
+    let close = text.rfind(FINDINGS_CLOSE)?;
+    let open = text[..close].rfind(FINDINGS_OPEN)?;
+    Some((open, close))
+}
+
+/// The lines of the block between `open` and `close`: trimmed, non-empty.
+fn block_lines(text: &str, open: usize, close: usize) -> Vec<String> {
+    text[open + FINDINGS_OPEN.len()..close]
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Splits a summary into the checkpoint text and the lines of its findings
 /// block. `None` when there is no whole block, or nothing around it: the
 /// summary is then used as it came.
 pub fn split_findings(summary: &str) -> Option<(String, Vec<String>)> {
-    let close = summary.rfind(FINDINGS_CLOSE)?;
-    let open = summary[..close].rfind(FINDINGS_OPEN)?;
+    let (open, close) = block_offsets(summary)?;
     let before = summary[..open].trim_end();
     let after = summary[close + FINDINGS_CLOSE.len()..].trim();
     let rest = match (before.is_empty(), after.is_empty()) {
@@ -606,13 +651,19 @@ pub fn split_findings(summary: &str) -> Option<(String, Vec<String>)> {
         (true, false) => after.to_string(),
         (false, false) => format!("{before}\n\n{after}"),
     };
-    let lines = summary[open + FINDINGS_OPEN.len()..close]
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| !line.trim().is_empty())
-        .map(str::to_string)
-        .collect();
+    let lines = block_lines(summary, open, close);
     Some((rest, lines))
+}
+
+/// The lines of the note's findings block, capped at [`NOTE_MAX_LINES`]. The
+/// note is the block alone, so text outside it does not matter — unlike
+/// [`split_findings`], an empty block around it is still the block. `None`
+/// when there is no whole block.
+pub fn split_note(text: &str) -> Option<Vec<String>> {
+    let (open, close) = block_offsets(text)?;
+    let mut lines = block_lines(text, open, close);
+    lines.truncate(NOTE_MAX_LINES);
+    Some(lines)
 }
 
 /// The hash of a file's bytes, `None` when it cannot be read or is too large.

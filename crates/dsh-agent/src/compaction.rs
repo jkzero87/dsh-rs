@@ -92,6 +92,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
+use std::time::Instant;
 
 use dsh_llm::{Block, Turn};
 use serde_json::Value;
@@ -102,7 +103,9 @@ use crate::forget::{
     APPLIED_MODE, CARD_MODE, Candidate, CardKind, FOLD_NOTE_START, HARNESS_NOTE_LINE, Ledger,
     Lines, NOTES_MODE, Rewrite, THINKING_MODE,
 };
-use crate::notebook::{FINDINGS_INSTRUCTION, NOTEBOOK_HEAD, Notebook, split_findings};
+use crate::notebook::{
+    FINDINGS_INSTRUCTION, NOTE_INSTRUCTION, NOTEBOOK_HEAD, Notebook, split_findings, split_note,
+};
 use crate::session_log::uuid_v4;
 use crate::{Message, ToolCall, json_string};
 
@@ -130,6 +133,9 @@ const FALLBACK_RATIO: f64 = 0.25;
 /// prune that lands too high leaves less to free to the next one, so each
 /// prune frees less than the one before.
 pub const PRUNE_ALONE_SHARE: f64 = 0.8;
+/// The note before a prune (2026-12-27): its `max_completion_tokens`, small —
+/// the note is a handful of lines, not a summary.
+const NOTE_MAX_TOKENS: u32 = 1_500;
 /// The summary request's `max_completion_tokens`: 16K, so the summary's
 /// thinking cannot eat the whole budget (the 2026-12-21 audit: a summary
 /// that ran 2.5 minutes spent the old 8K cap on reasoning).
@@ -554,6 +560,11 @@ pub struct Batch {
     /// (2026-12-27): zero with [`CardKind::Signatures`].
     pub used_lines: usize,
     pub used_chars: usize,
+    /// A note before the prune (2026-12-27): what the coin said, the lines
+    /// the reply carried (0 on a failure) and the note's wall time in ms.
+    pub note: bool,
+    pub note_lines: usize,
+    pub note_ms: u64,
     /// The steps since the batch before, when there was one.
     pub steps_since_last: Option<u64>,
     pub tokens_before: u64,
@@ -622,6 +633,10 @@ pub struct Compactor {
     /// The kind of card a prune writes (2026-12-27): `Some` fixes it, `None`
     /// is the coin — every plan draws one, so real work compares the two.
     cards: Option<CardKind>,
+    /// A note before the prune (2026-12-27): `Some` fixes it, `None` is the
+    /// coin — a separate call of its own, apart from the cards' coin. Off by
+    /// default; the binary turns the coin on for real work.
+    notes: Option<bool>,
 }
 
 impl Compactor {
@@ -636,6 +651,7 @@ impl Compactor {
             keep_thinking: false,
             fold_edits: true,
             cards: Some(CardKind::Signatures),
+            notes: Some(false),
         }
     }
 
@@ -649,6 +665,14 @@ impl Compactor {
     /// coin: [`Compactor::plan_by_use`] draws one per plan.
     pub fn with_cards(mut self, cards: Option<CardKind>) -> Self {
         self.cards = cards;
+        self
+    }
+
+    /// Sets the note before the prune for this compactor (2026-12-27). `None`
+    /// is the coin: [`Compactor::note_before_prune`] draws one per prune, in a
+    /// separate call of its own. Off by default.
+    pub fn with_notes(mut self, notes: Option<bool>) -> Self {
+        self.notes = notes;
         self
     }
 
@@ -895,6 +919,74 @@ impl Compactor {
         }
     }
 
+    /// The note before a prune (2026-12-27): a short note of what the model
+    /// understood, written while everything is still in view, delivered back
+    /// to it after the prune. Only with the notebook on. Returns the batch's
+    /// `(note, note_lines, note_ms)`: `note` is what the coin said,
+    /// `note_lines` the lines the reply carried (0 on a failure), `note_ms`
+    /// the note's wall time. A failed note never fails the turn: the prune
+    /// goes on exactly as today.
+    fn note_before_prune(
+        &mut self,
+        conversation: &Conversation,
+        summarizer: &mut dyn Summarizer,
+        log: &mut impl SessionLog,
+    ) -> (bool, usize, u64) {
+        // Only with the notebook on: without one there is nothing to deliver
+        // the note back through.
+        let Some(notebook) = self.notebook.clone() else {
+            return (false, 0, 0);
+        };
+        // The coin: `None` draws one, in a separate call of its own, apart
+        // from the cards' coin.
+        let note = match self.notes {
+            Some(note) => note,
+            None => RandomState::new().build_hasher().finish() & 1 == 1,
+        };
+        if !note {
+            return (false, 0, 0);
+        }
+        let start = Instant::now();
+        let request = conversation.note_request(NOTE_MAX_TOKENS, NOTE_INSTRUCTION);
+        let reply = summarizer.summarize(&request);
+        let note_ms = start.elapsed().as_millis() as u64;
+        // dsh's rejections, in dsh's order of importance: a cut reply, a tool
+        // call, and no block. Each leaves the prune to go on as today.
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                eprintln!("compaction/note: the note call failed: {error}");
+                return (true, 0, note_ms);
+            }
+        };
+        if reply.stop_reason == "length" {
+            eprintln!("compaction/note: the note hit the token limit");
+            return (true, 0, note_ms);
+        }
+        if reply
+            .content
+            .iter()
+            .any(|block| matches!(block, Block::ToolCall { .. }))
+        {
+            eprintln!("compaction/note: the note called a tool");
+            return (true, 0, note_ms);
+        }
+        let mut text = String::new();
+        for block in &reply.content {
+            if let Block::Text(text_block) = block {
+                text.push_str(text_block);
+            }
+        }
+        let Some(lines) = split_note(&text) else {
+            eprintln!("compaction/note: the reply carried no findings block");
+            return (true, 0, note_ms);
+        };
+        let record = notebook.borrow().findings_record(&lines);
+        let id = uuid_v4().unwrap_or_default();
+        log.compaction_findings(&id, &record);
+        (true, lines.len(), note_ms)
+    }
+
     /// The pre-call check (requirement 5): compact when the estimate crosses
     /// the trigger. Piece 9c: the model-free rewrite pass (trim, then mask)
     /// prices out first — when it alone lands the estimate at or below
@@ -936,11 +1028,22 @@ impl Compactor {
         // the rewrite alone lands the estimate at or below
         // [`PRUNE_ALONE_SHARE`] of the trigger, it applies and no summary
         // is asked for.
-        let plan = self.rewrite_plan(conversation, estimate);
+        let mut plan = self.rewrite_plan(conversation, estimate);
         let savings = self.prune_savings(&plan.items);
         if !plan.items.is_empty()
             && estimate - savings <= PRUNE_ALONE_SHARE * self.compact_at as f64
         {
+            // The note before the prune (2026-12-27): the model writes what
+            // it understood while everything is still in view. Only with the
+            // notebook on, and before the plan lands — the plan was made on
+            // the unchanged conversation, so its offsets stay valid.
+            let (note, note_lines, note_ms) =
+                self.note_before_prune(conversation, summarizer, log);
+            if let Some(batch) = plan.batch.as_mut() {
+                batch.note = note;
+                batch.note_lines = note_lines;
+                batch.note_ms = note_ms;
+            }
             self.apply_prune_plan(conversation, log, &plan, estimate);
             self.changed = true;
             return Ok(());

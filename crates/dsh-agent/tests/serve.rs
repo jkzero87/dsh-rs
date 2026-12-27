@@ -755,6 +755,9 @@ fn spawn_with_factory(
         // The kind of card stays fixed in these tests (2026-12-27): the
         // requests stay byte-identical, the coin is for real work only.
         cards: Some(CardKind::Signatures),
+        // A note before the prune stays off in these tests (2026-12-27):
+        // the requests stay byte-identical, the coin is for real work only.
+        notes: Some(false),
         retry_delays,
         // Piece B3: the library the test sets; `None` keeps the requests
         // byte-identical to before the piece.

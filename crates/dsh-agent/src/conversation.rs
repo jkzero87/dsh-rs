@@ -341,6 +341,21 @@ impl Conversation {
         out
     }
 
+    /// The note request before a prune (2026-12-27): [`Conversation::
+    /// summary_request`] up to the end of the messages, with the instruction
+    /// as the final user message, and one more field — `"skip_thought":true`
+    /// — as the last field of the body, so the reply carries no reasoning.
+    /// Everything before the instruction keeps its bytes, so the prompt cache
+    /// matches.
+    pub fn note_request(&self, max_completion_tokens: u32, instruction: &str) -> String {
+        let mut out = self.summary_request(self.messages_end, max_completion_tokens, instruction);
+        // `skip_thought` rides after the last field, before the closing brace.
+        let len = out.len();
+        out.truncate(len - 1);
+        out.push_str(",\"skip_thought\":true}");
+        out
+    }
+
     /// The tail with a different `max_completion_tokens` (piece 9).
     pub fn tail_with(&self, max_completion_tokens: u32) -> String {
         format!(

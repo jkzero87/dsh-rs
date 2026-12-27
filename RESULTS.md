@@ -4847,6 +4847,8 @@ The trial, written before any real use. Every prune flips a coin, `signatures` o
 
 How it is read: the 95% interval, not the average. If it includes zero, no difference was seen and the signatures stay. If it is below zero, the seconds saved are set against the seconds of any extra prune.
 
+A second coin, apart from the first: a note or no note before the prune ("note" in `compaction/batch`). It is read together with the cards, at 300 prunes, in the same regression, with one term for each coin. Its cost, 4.4 seconds measured, counts against what it saves. From 2026-12-27 the sessions may run on another model pack (the first line of the server log says which), so the pack is held fixed too.
+
 ## What a note costs at a prune (2026-12-27)
 
 What was sent: `tools/note_cost.py` (Python 3, stdlib only), one run, one request at a time, 180 s timeout each. The three bodies are the captured requests `scratch/e4/http/20261221-105527.281277-0448/req.json`, `scratch/e4/http/20261221-103958.056892-0350/req.json` and `scratch/e4/http/20261221-114934.980541-0522/req.json` (116 to 181 messages, 26 tools, about 107k prompt tokens each). Per file, four requests in order:

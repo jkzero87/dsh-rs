@@ -35,6 +35,42 @@ impl Summarizer for NoSummary {
     }
 }
 
+/// A summarizer that replays scripted replies and records every request it
+/// was asked with, so a test can see the note's request and know when the
+/// summarizer was never called.
+struct ScriptedSummary {
+    replies: Vec<Result<Turn, String>>,
+    requests: Vec<String>,
+}
+
+impl ScriptedSummary {
+    fn new(replies: Vec<Result<Turn, String>>) -> Self {
+        ScriptedSummary { replies, requests: Vec::new() }
+    }
+}
+
+impl Summarizer for ScriptedSummary {
+    fn summarize(&mut self, request: &str) -> Result<Turn, String> {
+        self.requests.push(request.to_string());
+        if self.replies.is_empty() {
+            panic!("the note asked for more replies than scripted");
+        }
+        self.replies.remove(0)
+    }
+}
+
+/// One reply that is only a findings block, the shape the note asks for.
+fn findings_turn(lines: &[&str]) -> Turn {
+    let mut text = String::new();
+    text.push_str("<findings>\n");
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str("</findings>");
+    Turn { content: vec![Block::Text(text)], stop_reason: "stop".to_string(), usage: Value::Null }
+}
+
 /// One session at one token per byte: the log and the conversation get the
 /// same messages, as the loop gives them. The folder goes away when the
 /// session ends, also when the test fails.
@@ -169,6 +205,22 @@ impl Session {
     fn prune(&mut self) -> f64 {
         let notebook = Rc::clone(&self.notebook);
         self.prune_with(|compactor| compactor.with_notebook(Some(Rc::clone(&notebook))))
+    }
+
+    /// Prunes with the notebook on, a fixed note coin and a scripted
+    /// summarizer: the note path of [`Compactor::before_call`].
+    fn prune_with_summarizer(&mut self, summarizer: &mut dyn Summarizer, notes: Option<bool>) {
+        let bytes = self.live.request().len();
+        let notebook = Rc::clone(&self.notebook);
+        let mut compactor = Compactor::new(1, bytes as u64 - 1)
+            .with_notebook(Some(Rc::clone(&notebook)))
+            .with_notes(notes);
+        let usage = json!({"inputTokens": bytes, "cacheReadTokens": 0, "outputTokens": 0});
+        compactor.on_response(bytes, self.live.messages_end(), &usage);
+        compactor
+            .before_call(&mut self.live, summarizer, &mut self.log, 1, None)
+            .expect("the prune is enough");
+        assert!(compactor.conversation_changed());
     }
 
     fn messages(&mut self) -> Vec<Value> {
@@ -1019,4 +1071,98 @@ fn the_batch_says_the_kind_of_card_and_the_lines_and_chars() {
     let batch = coin.events("compaction/batch").remove(0);
     let cards = batch["cards"].as_str().expect("a kind");
     assert!(cards == "signatures" || cards == "used-lines", "{cards}");
+}
+
+/// A note before the prune (2026-12-27): with the coin on, the model writes
+/// its note while everything is still in view, and the note's lines come back
+/// in the message after the prune. The request asks no thought and keeps the
+/// conversation's bytes, so the prompt cache matches.
+#[test]
+fn the_note_comes_back_after_the_prune_and_asks_no_thought() {
+    let mut session = served_session("note-on");
+    let conversation = session.live.request().to_string();
+    let messages_end = session.live.messages_end();
+    let lines = [
+        "Decided: use the card, because it keeps the line that served.",
+        "OPEN: whether the second coin is worth its cost.",
+    ];
+    let mut summarizer = ScriptedSummary::new(vec![Ok(findings_turn(&lines))]);
+    session.prune_with_summarizer(&mut summarizer, Some(true));
+    assert_eq!(summarizer.requests.len(), 1, "the note is asked once");
+    let request = summarizer.requests.remove(0);
+    // The request keeps the conversation's bytes and asks no thought.
+    assert!(request.starts_with(&conversation[..messages_end]), "the note keeps the conversation's bytes");
+    assert!(request.contains("\"skip_thought\":true"), "{request}");
+    // The note's lines come back in the message after the prune.
+    let text = session.notebook.borrow().delivery().expect("a prune makes it due");
+    assert!(text.contains("Findings, in your own words"), "{text}");
+    for line in lines {
+        assert!(text.contains(line), "{text}");
+    }
+    let batch = session.events("compaction/batch").remove(0);
+    assert_eq!(batch["note"], json!(true));
+    assert_eq!(batch["noteLines"], json!(2));
+}
+
+/// With the coin off the summarizer is never called and the message keeps
+/// today's bytes: no note section, and the batch says so.
+#[test]
+fn the_coin_off_leaves_the_message_as_today() {
+    let mut session = served_session("note-off");
+    let mut summarizer = ScriptedSummary::new(vec![]);
+    session.prune_with_summarizer(&mut summarizer, Some(false));
+    assert!(summarizer.requests.is_empty(), "the summarizer is never called");
+    let text = session.notebook.borrow().delivery().expect("a prune makes it due");
+    assert!(text.starts_with(NOTEBOOK_HEAD), "{text}");
+    assert!(!text.contains("Findings, in your own words"), "{text}");
+    let batch = session.events("compaction/batch").remove(0);
+    assert_eq!(batch["note"], json!(false));
+    assert_eq!(batch["noteLines"], json!(0));
+}
+
+/// A note that fails — a reply without the block, an error — leaves the prune
+/// done and no note; the batch says the coin was on and no line came.
+#[test]
+fn a_note_that_fails_leaves_the_prune_done_and_no_note() {
+    // A reply without the block.
+    let mut session = served_session("note-noblock");
+    let mut summarizer = ScriptedSummary::new(vec![Ok(Turn {
+        content: vec![Block::Text("no block here".to_string())],
+        stop_reason: "stop".to_string(),
+        usage: Value::Null,
+    })]);
+    session.prune_with_summarizer(&mut summarizer, Some(true));
+    assert_eq!(summarizer.requests.len(), 1);
+    let batch = session.events("compaction/batch").remove(0);
+    assert_eq!(batch["note"], json!(true));
+    assert_eq!(batch["noteLines"], json!(0));
+    let text = session.notebook.borrow().delivery().expect("a prune makes it due");
+    assert!(!text.contains("Findings, in your own words"), "{text}");
+
+    // An error.
+    let mut session = served_session("note-error");
+    let mut summarizer = ScriptedSummary::new(vec![Err("the note call failed".to_string())]);
+    session.prune_with_summarizer(&mut summarizer, Some(true));
+    let batch = session.events("compaction/batch").remove(0);
+    assert_eq!(batch["note"], json!(true));
+    assert_eq!(batch["noteLines"], json!(0));
+    let text = session.notebook.borrow().delivery().expect("a prune makes it due");
+    assert!(!text.contains("Findings, in your own words"), "{text}");
+}
+
+/// A resume after a prune with a note has the same bytes and the same
+/// delivery: the note's findings are in the log, so the fold rebuilds them.
+#[test]
+fn a_resume_after_a_prune_with_a_note_has_the_same_bytes_and_delivery() {
+    let mut session = served_session("note-resume");
+    let lines = ["Decided: the decision, and its reason."];
+    let mut summarizer = ScriptedSummary::new(vec![Ok(findings_turn(&lines))]);
+    session.prune_with_summarizer(&mut summarizer, Some(true));
+    let replay = replay_log(session.log.path().expect("the log is open")).expect("it replays");
+    let mut resumed = Conversation::new(&head());
+    for message in &replay.messages {
+        resumed.push(message);
+    }
+    assert_eq!(resumed.request(), session.live.request());
+    assert_eq!(replay.notebook.delivery(), session.notebook.borrow().delivery());
 }

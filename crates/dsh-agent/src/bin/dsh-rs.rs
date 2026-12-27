@@ -145,6 +145,9 @@ fn run_serve(args: &Args) -> Result<(), String> {
         // The coin (2026-12-27): every plan draws a kind of card and the
         // batch logs it, so real work compares the two kinds.
         cards: None,
+        // A note before the prune (2026-12-27): the coin decides, apart
+        // from the cards' coin.
+        notes: None,
         // Piece 9d: the default retry waits (0.5, 1, 2, 4 and 8 seconds).
         retry_delays: live::default_retry_delays(),
         // Piece B3: the binary decides where the library is and passes it
@@ -238,7 +241,9 @@ fn run_exec(args: &Args) -> Result<(), String> {
         .with_keep_thinking(args.keep_thinking)
         .with_fold_edits(args.fold_edits)
         // The coin (2026-12-27): as in serve, every plan draws a kind.
-        .with_cards(None);
+        .with_cards(None)
+        // A note before the prune (2026-12-27): the coin decides.
+        .with_notes(None);
     let mut summarizer = LiveSummarizer::new(args.base_url.clone(), Arc::clone(&interrupted));
     // Piece 9b: the run's ledger of user-typed messages. A single-message
     // exec run keeps one entry — the task — which the block skips as the

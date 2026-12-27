@@ -541,6 +541,10 @@ pub struct ServeConfig {
     /// tests pass `Some(CardKind::Signatures)` and their requests stay
     /// byte-identical.
     pub cards: Option<CardKind>,
+    /// A note before the prune (2026-12-27): `Some` fixes it, `None` is the
+    /// coin — a separate call of its own, logged in `compaction/batch`. The
+    /// binary passes `None`; the tests pass `Some(false)`.
+    pub notes: Option<bool>,
     /// Piece 9d: the retry waits for failed model calls, carried to every
     /// turn's model through [`DeltaAttachment::retry_delays`]. The tests
     /// build short schedules so a retry does not stretch the test; the live
@@ -4325,7 +4329,8 @@ fn apply_compact(
         .with_notebook(runtime.notebook.clone())
         .with_keep_thinking(config.keep_thinking)
         .with_fold_edits(config.fold_edits)
-        .with_cards(config.cards);
+        .with_cards(config.cards)
+        .with_notes(config.notes);
     // STEP 3: the basis the session's last turn left, when it left one —
     // the on-demand figures then follow the last priced response instead of
     // the byte fallback. Only compact_now ever sees it: the automatic
@@ -4564,7 +4569,8 @@ fn run_turn(
         .with_notebook(runtime.notebook.clone())
         .with_keep_thinking(config.keep_thinking)
         .with_fold_edits(config.fold_edits)
-        .with_cards(config.cards);
+        .with_cards(config.cards)
+        .with_notes(config.notes);
     // The 2026-12-26 task: the automatic summary is the compaction phase
     // of the pulse, like the on-demand one.
     let mut summarizer = PulseSummarizer {
