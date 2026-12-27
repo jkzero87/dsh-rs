@@ -38,6 +38,19 @@ if [[ -z $MODEL || -z $KEYFILE ]]; then
   echo "$MANIFEST carries no MODEL= or KEYFILE= line" >&2
   exit 1
 fi
+# Override: if ~/.config/dsh-rs/model exists and is not empty, its first line (~ expanded)
+# replaces MODEL. If that model path does not exist, fail before anything is started.
+MODEL_FILE=~/.config/dsh-rs/model
+if [[ -f $MODEL_FILE && -s $MODEL_FILE ]]; then
+  IFS= read -r MODEL < "$MODEL_FILE" || true
+  MODEL=${MODEL/#\~/$HOME}
+  if [[ ! -e $MODEL ]]; then
+    echo "$MODEL_FILE names $MODEL, which does not exist" >&2
+    exit 1
+  fi
+fi
+MODEL_LINE="model file in use: $MODEL"
+echo "$MODEL_LINE"
 if [[ ! -x $REPO/target/release/engine-server ]]; then
   echo "no $REPO/target/release/engine-server; build it first (cargo build --release -p engine-server)" >&2
   exit 1
@@ -75,6 +88,8 @@ if (( used >= 500 )); then
 fi
 
 LOG=~/logs/qwen4_rust_$STAMP.log
+# The model line goes at the top of the log; the server appends after it.
+echo "$MODEL_LINE" >> "$LOG"
 E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
   setsid nohup "$REPO/tools/engine_watch.sh" \
   "$REPO/target/release/engine-server" \
@@ -85,7 +100,7 @@ E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
   --serve --model "$MODEL" \
   --max-context 131072 --kv int8 --drafter dflash2 \
   --max-running 1 --gpu 0 --grammar on --prompt-cache 0 --vision \
-  > "$LOG" 2>&1 < /dev/null &
+  >> "$LOG" 2>&1 < /dev/null &
 echo "loading Qwen4 on Rustia (log: $LOG)..."
 
 for ((i = 0; i < 600; i++)); do
