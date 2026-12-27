@@ -955,6 +955,12 @@ pub fn gauge_text() -> Hsla {
     Hsla::from(rgb(0xF2F6F7))
 }
 
+/// The odometer's thousands — its first three digits — in the app's cyan
+/// ([`nn_cyan`], `--nn-cyan` `#22E4F2`); the last three keep [`gauge_text`].
+pub fn gauge_thousands() -> Hsla {
+    nn_cyan()
+}
+
 /// The dock's step segments at 22 x 6 px (window dock task STEP 3): the
 /// first `filled` blocks cyan, the `current`-th magenta, the rest the dark
 /// teal pending fill. `current` is `None` when the list is stale or done —

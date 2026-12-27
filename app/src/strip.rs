@@ -13,9 +13,13 @@ pub(crate) struct StripTooltip {
     pub(crate) text: String,
 }
 
-/// The tooltip's text as it draws: one line with its explicit colour.
+/// The tooltip's text as it draws: one line per newline-separated segment,
+/// each with its explicit colour. A text without a newline draws as the one
+/// line it always was.
 pub(crate) fn strip_tooltip_lines(text: &str) -> Vec<(String, Hsla)> {
-    vec![(text.to_string(), theme::nn_dim_ink())]
+    text.split('\n')
+        .map(|line| (line.to_string(), theme::nn_dim_ink()))
+        .collect()
 }
 
 impl Render for StripTooltip {
@@ -2089,7 +2093,13 @@ impl ChatView {
         };
         let (speed_detail_left, speed_detail_right) =
             state::speed_detail(avg_tok_per_s, cache_percent, tokens_written);
-        let speed_tooltip = state::tokens_tooltip(tokens_read, tokens_cached);
+        // The SPEED cell's tooltip: the read and the cached total, and a
+        // line explaining the odometer — the tokens the model wrote in this
+        // session.
+        let speed_tooltip = format!(
+            "{}\nOdometer: tokens written by the model in this session",
+            state::tokens_tooltip(tokens_read, tokens_cached)
+        );
 
         // The whole line, for the text probe: the two main values joined,
         // as the footer joined its parts.

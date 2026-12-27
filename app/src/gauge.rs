@@ -117,6 +117,16 @@ pub fn odometer_text(tokens_written: u64) -> String {
     format!("{:06}", tokens_written % 1_000_000)
 }
 
+/// Whether the odometer's digit `k` (0 is the leftmost, the most
+/// significant of the six) is one of the thousands — the first three
+/// digits. The gauge paints the thousands in the app's cyan
+/// ([`crate::theme::gauge_thousands`]) and the last three in
+/// [`crate::theme::gauge_text`]; this is the single source both the gauge
+/// and the test read.
+pub fn is_thousands_digit(k: usize) -> bool {
+    k < 3
+}
+
 /// The top of a text box whose baseline must land on a given y: gpui
 /// reports a negative descent for the dock's fonts, so `TextSystem::
 /// baseline_offset` (which subtracts the descent) reads too much and the
@@ -312,7 +322,14 @@ pub(crate) fn gauge(
                 .font_weight(FontWeight::NORMAL)
                 .text_size(px(12.))
                 .line_height(odo_lh)
-                .text_color(theme::gauge_text())
+                // The thousands — the first three digits — take the app's
+                // cyan; the last three keep the gauge text. Same font,
+                // size and places either way.
+                .text_color(if is_thousands_digit(k) {
+                    theme::gauge_thousands()
+                } else {
+                    theme::gauge_text()
+                })
                 .child(ch.to_string())
         })
         .collect();
@@ -376,7 +393,8 @@ mod tests {
     // `test` macro would shadow the built-in `#[test]` (the note at the top
     // of layout_test.rs).
     use super::{
-        needle_angle, odometer_text, text_baseline, tremble, tremble_amplitude, Needle, NeedleMode,
+        is_thousands_digit, needle_angle, odometer_text, text_baseline, tremble, tremble_amplitude,
+        Needle, NeedleMode,
     };
     use std::time::Duration;
 
@@ -398,11 +416,18 @@ mod tests {
     }
 
     /// New dock step 2/3: the odometer shows the last 6 digits of the
-    /// tokens written, zero-padded.
+    /// tokens written, zero-padded. The colour of each digit: the first
+    /// three (the thousands) take the app's cyan, the last three keep the
+    /// gauge text — `is_thousands_digit` is the single source the gauge
+    /// and this test share.
     #[test]
     fn odometer_text_shows_the_last_six_digits() {
         assert_eq!(odometer_text(1024), "001024");
         assert_eq!(odometer_text(12_345_678), "345678");
+        // The colour of each of the six digits, left to right: the
+        // thousands (the first three) cyan, the rest the gauge text.
+        let colour_is_cyan: Vec<bool> = (0..6).map(is_thousands_digit).collect();
+        assert_eq!(colour_is_cyan, vec![true, true, true, false, false, false]);
     }
 
     /// The speed cell fix: gpui reports a negative descent for the dock's
