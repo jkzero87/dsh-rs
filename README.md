@@ -15,7 +15,7 @@ Rustia is a local coding agent written in Rust: its own desktop window, its own 
 | Tokenizer, cold start, identical ids on 2,628,560 real tokens | 41.5 ms | **5.4 ms** |
 
 - **Used every day:** Rustia is the agent that writes most of its own code, on one RTX 5060 Ti.
-- **Tested:** 1371 automated tests pass on this machine (root 945 + window 426). The root tests also run on GitHub on every push.
+- **Tested:** 1372 automated tests pass on this machine (root 945 + window 427). The root tests also run on GitHub on every push.
 - **Honest:** a Rust piece stays only if it gives the same results and is equal or better when measured. What lost is in the [full table](#results) too.
 
 ## What it does today

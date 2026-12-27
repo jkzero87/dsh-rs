@@ -588,7 +588,9 @@ fn older_engine_notes_give_way_to_the_newest_and_a_resume_rebuilds_them() {
 
 /// The fold of applied edits (2026-12-26): old `edit` and `write` calls that
 /// already applied leave the context, call and result together, and one short
-/// note takes their place. Off by default behind `--fold-edits`.
+/// note takes their place. On by default — the live trial passed;
+/// `--no-fold-edits` turns it off. These tests turn it on explicitly, which
+/// is now the default.
 fn has_fold_note(message: &Value) -> bool {
     message["role"] == "user"
         && message["content"].as_str().is_some_and(|content| content.contains("Already applied"))
@@ -750,8 +752,14 @@ fn with_the_flag_off_the_request_is_byte_identical() {
     session.calls("edit-a-marker", &[("edit", json!({"file_path": "a.rs"}), result_a.as_str(), false)]);
     session.calls("edit-b-marker", &[("write", json!({"file_path": "b.rs"}), result_b.as_str(), false)]);
     session.quiet_steps();
-    // The flag is off: the prune is the one of today.
-    session.prune();
+    // The flag is off (`--no-fold-edits`, since the live trial the engine
+    // defaults to on): the prune is the one of today.
+    let notebook = Rc::clone(&session.notebook);
+    session.prune_with(|compactor| {
+        compactor
+            .with_notebook(Some(Rc::clone(&notebook)))
+            .with_fold_edits(false)
+    });
     let after = session.messages();
     assert!(!after.iter().any(has_fold_note), "no note with the flag off");
     assert!(applied_events(&session).is_empty(), "no applied event with the flag off");

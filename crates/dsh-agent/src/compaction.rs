@@ -605,9 +605,10 @@ pub struct Compactor {
     notebook: Option<Rc<RefCell<Notebook>>>,
     /// `--keep-thinking`: no old thought is shortened.
     keep_thinking: bool,
-    /// `--fold-edits`: old edit and write calls that already applied leave the
-    /// context, call and result together, and one short note takes their
-    /// place. Off by default.
+    /// The fold of applied edits (2026-12-26): old edit and write calls
+    /// that already applied leave the context, call and result together,
+    /// and one short note takes their place. On by default — the live
+    /// trial passed; `--no-fold-edits` turns it off.
     fold_edits: bool,
 }
 
@@ -621,7 +622,7 @@ impl Compactor {
             changed: false,
             notebook: None,
             keep_thinking: false,
-            fold_edits: false,
+            fold_edits: true,
         }
     }
 
@@ -631,7 +632,8 @@ impl Compactor {
         self
     }
 
-    /// Turns the fold of applied edits on for this compactor (`--fold-edits`).
+    /// Sets the fold of applied edits for this compactor (`--fold-edits`
+    /// on, `--no-fold-edits` off). It is on by default.
     pub fn with_fold_edits(mut self, fold_edits: bool) -> Self {
         self.fold_edits = fold_edits;
         self
@@ -1110,7 +1112,8 @@ impl Compactor {
         }
         // The fold of applied edits (2026-12-26): old edit and write calls
         // that already applied leave the context, call and result together,
-        // and one short note takes their place. Only with `--fold-edits`. A
+        // and one short note takes their place. On by default;
+        // `--no-fold-edits` turns it off. A
         // step goes when it sits between the opening and the tail, is older
         // than the last [`THINKING_STEPS`] steps, all its calls are `edit` or
         // `write` that applied, and their results follow it at once.

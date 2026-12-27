@@ -50,7 +50,8 @@ pub struct Settings {
     #[serde(rename = "keepThinking")]
     pub(crate) keep_thinking: bool,
     /// The fold of applied edits (2026-12-26): old applied edits leave the
-    /// context for one note. Off by default.
+    /// context for one note. On by default — the live trial passed; a saved
+    /// `false` stays false.
     #[serde(rename = "foldEdits")]
     pub(crate) fold_edits: bool,
     /// Settings task part 2: notify when a task ends. On by default.
@@ -76,7 +77,7 @@ impl Default for Settings {
             wallpaper: "medium".to_string(),
             notebook: true,
             keep_thinking: false,
-            fold_edits: false,
+            fold_edits: true,
             notify_finished: true,
             notify_permission: true,
             notify_problems: true,
@@ -115,7 +116,7 @@ pub fn load_in(dir: &Path) -> Settings {
         wallpaper: sane_wallpaper(value.get("wallpaper")),
         notebook: sane_bool(value.get("notebook"), true),
         keep_thinking: sane_bool(value.get("keepThinking"), false),
-        fold_edits: sane_bool(value.get("foldEdits"), false),
+        fold_edits: sane_bool(value.get("foldEdits"), true),
         notify_finished: sane_bool(value.get("notifyFinished"), true),
         notify_permission: sane_bool(value.get("notifyPermission"), true),
         notify_problems: sane_bool(value.get("notifyProblems"), true),
@@ -206,7 +207,9 @@ pub fn save_in(dir: &Path, settings: &Settings) -> std::io::Result<()> {
 
 /// Settings task part 2: the extra arguments the engine starts with. The
 /// working memory off asks for `--no-notebook`; keeping the old thoughts
-/// asks for `--keep-thinking`. With the defaults there are none.
+/// asks for `--keep-thinking`; the fold of applied edits off asks for
+/// `--no-fold-edits` (it is on by default, so on it asks for nothing). With
+/// the defaults there are none.
 pub fn engine_args(settings: &Settings) -> Vec<&'static str> {
     let mut args = Vec::new();
     if !settings.notebook {
@@ -215,8 +218,8 @@ pub fn engine_args(settings: &Settings) -> Vec<&'static str> {
     if settings.keep_thinking {
         args.push("--keep-thinking");
     }
-    if settings.fold_edits {
-        args.push("--fold-edits");
+    if !settings.fold_edits {
+        args.push("--no-fold-edits");
     }
     args
 }
@@ -1298,7 +1301,7 @@ mod tests {
         assert_eq!(settings.wallpaper, "medium", "neon is not on the row");
         assert!(settings.notebook, "a wrong value is its own default");
         assert!(!settings.keep_thinking, "a wrong value is its own default");
-        assert!(!settings.fold_edits, "a wrong value is its own default");
+        assert!(settings.fold_edits, "a wrong value is its own default");
         std::fs::remove_dir_all(&dir).unwrap();
 
         // An old file without the part 2 fields loads with their defaults.
@@ -1311,7 +1314,7 @@ mod tests {
         let settings = load_in(&dir);
         assert!(settings.notebook, "the notebook defaults to on");
         assert!(!settings.keep_thinking, "the thoughts default to kept");
-        assert!(!settings.fold_edits, "the applied edits default to kept");
+        assert!(settings.fold_edits, "the fold defaults to on");
         assert!(settings.notify_finished, "finished defaults to on");
         assert!(settings.notify_permission, "permission defaults to on");
         assert!(settings.notify_problems, "problems default to on");
@@ -1334,21 +1337,26 @@ mod tests {
         );
     }
 
-    /// The fold of applied edits (2026-12-26): the switch defaults to off,
-    /// survives a save and a load, and on it the engine args carry exactly
-    /// `--fold-edits`.
+    /// The fold of applied edits (2026-12-26, on by default after the live
+    /// trial passed): the switch defaults to on and on it carries no flag,
+    /// a saved false stays false across a save and a load, and off it the
+    /// engine args carry exactly `--no-fold-edits`.
     #[test]
-    fn fold_edits_defaults_off_round_trips_and_carries_only_its_flag() {
-        assert!(!Settings::default().fold_edits, "the fold defaults to off");
+    fn fold_edits_defaults_on_round_trips_and_carries_no_flag_when_off_only() {
+        assert!(Settings::default().fold_edits, "the fold defaults to on");
+        assert!(
+            engine_args(&Settings::default()).is_empty(),
+            "on carries no flag"
+        );
         let dir = temp_dir("fold-edits");
-        let settings = Settings {
-            fold_edits: true,
+        let off = Settings {
+            fold_edits: false,
             ..Settings::default()
         };
-        save_in(&dir, &settings).unwrap();
-        assert_eq!(load_in(&dir), settings, "the switch survives a save and a load");
+        save_in(&dir, &off).unwrap();
+        assert_eq!(load_in(&dir), off, "a saved false stays false");
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(engine_args(&settings), vec!["--fold-edits"]);
+        assert_eq!(engine_args(&off), vec!["--no-fold-edits"]);
     }
 
     /// The 2026-12-26 fix: the "Old applied edits" row's labels carry the

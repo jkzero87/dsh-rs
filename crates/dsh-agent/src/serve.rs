@@ -529,10 +529,10 @@ pub struct ServeConfig {
     /// Forget by use without its thinking rule (`--keep-thinking`): a prune
     /// never shortens an old thought.
     pub keep_thinking: bool,
-    /// Fold applied edits (`--fold-edits`, 2026-12-26): old edit and write
-    /// calls that already applied leave the context, call and result together,
-    /// and one short note takes their place. Off by default; every request is
-    /// then byte-identical to before.
+    /// The fold of applied edits (2026-12-26): old edit and write calls
+    /// that already applied leave the context, call and result together,
+    /// and one short note takes their place. On by default — the live
+    /// trial passed; `--no-fold-edits` turns it off.
     pub fold_edits: bool,
     /// Piece 9d: the retry waits for failed model calls, carried to every
     /// turn's model through [`DeltaAttachment::retry_delays`]. The tests

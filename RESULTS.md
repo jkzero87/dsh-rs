@@ -4639,6 +4639,8 @@ functions in use let go 7370 (in 210 batches), pinned ones 4474 (in 125); larges
 
 18 of 70 summaries avoided = 25.71%, at or above the 25% rule, so the flag ships. What a replay cannot show: whether the model, seeing the note instead of the old calls, reads the file more often or makes more failed edits — that needs a live model, not a log.
 
+Live trial (2026-12-26). Rule, fixed before it: at least 10 long real sessions and at most 5.9% failed edits. 11 sessions folded edits: 3 of 455 edit and write calls failed, 0.7%. It passes. Against the 3 long sessions of the same day without the fold (834 steps), the 12 with it (2,493 steps) made 0.24 summaries per 100 steps instead of 0.60, and 3.3 prunes instead of 4.1; reads of something already pruned were 7.6% of the reads instead of 7.0%. The two groups did different tasks, so this is a sign, not an exact effect. The cost of all compactions in 268 minutes: 81 prunes of 9.6 s (median) and 6 summaries of 22 to 53 s, about 16 minutes, 6%. A prune costs time because the model reads again nearly the whole context (median 77,500 tokens); only the first 3,132 come from the cache.
+
 ## The moving gauge (2026-12-26)
 
 What the moving gauge costs, measured on the window itself while this session ran — the session was the load. `top -b -d 2 -n 200 -p 359579` on the dsh-app process, 200 samples of 2 s; top counts per thread, and the machine has 12 threads, so the divided-by-12 column is the share of the whole machine. The log also held 10 samples of the window's previous instance (PID 355331, before its restart at 15:31:56); they are excluded.

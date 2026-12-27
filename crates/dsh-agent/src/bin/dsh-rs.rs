@@ -73,9 +73,11 @@ struct Args {
     notebook: bool,
     /// `--keep-thinking`: a prune never shortens an old thought.
     keep_thinking: bool,
-    /// `--fold-edits`: old edit and write calls that already applied leave the
-    /// context, call and result together, and one short note takes their
-    /// place. Off by default.
+    /// The fold of applied edits (2026-12-26): old edit and write calls
+    /// that already applied leave the context, call and result together,
+    /// and one short note takes their place. On by default — the live
+    /// trial passed; `--no-fold-edits` turns it off. `--fold-edits` is
+    /// still accepted and changes nothing.
     fold_edits: bool,
     task: String,
 }
@@ -339,7 +341,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
         keep_user_messages: true,
         notebook: true,
         keep_thinking: false,
-        fold_edits: false,
+        fold_edits: true,
         task: String::new(),
     };
     let mut task_given = false;
@@ -353,7 +355,13 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
                 parsed.keep_thinking = true;
             }
             "--fold-edits" => {
+                // Still accepted, changes nothing: the fold is on by
+                // default and the live trial passed.
                 parsed.fold_edits = true;
+            }
+            "--no-fold-edits" => {
+                // In the style of `--no-notebook`: turns the fold off.
+                parsed.fold_edits = false;
             }
             "--no-notebook" => {
                 parsed.notebook = false;
@@ -407,10 +415,10 @@ fn usage() -> String {
     "usage: dsh-rs exec [--cwd DIR] [--effort low] [--max-steps 50] \
      [--base-url http://127.0.0.1:8094/v1] [--sessions-dir DIR] \
      [--compact-at 107520] [--no-keep-user-messages] [--no-notebook] [--keep-thinking] \
-     [--fold-edits] \"TASK\"\n\
+     [--no-fold-edits] \"TASK\"\n\
      \x20      dsh-rs serve [--base-url http://127.0.0.1:8094/v1] \
      [--max-steps 1000] [--sessions-dir DIR] [--compact-at 107520] \
-     [--no-keep-user-messages] [--no-notebook] [--keep-thinking] [--fold-edits]"
+     [--no-keep-user-messages] [--no-notebook] [--keep-thinking] [--no-fold-edits]"
         .to_string()
 }
 
