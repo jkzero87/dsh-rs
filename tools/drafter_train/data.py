@@ -76,6 +76,20 @@ def load_rows(directory):
     return kept_rows, stats
 
 
+def pace_weights(q, real, alpha):
+    """The D-PACE weights (arXiv 2605.18810) of one block of rows.
+
+    `q` is [blocks, 7], the draft's probability of the recorded token at each
+    row; `real` is the bool mask of the same shape. With s = alpha +
+    (1 - alpha) * q where real and 0 elsewhere, c the cumulative product of s
+    along the rows, the weight of row j is the sum of c over the rows j, j+1,
+    ... to the last. Detached from the gradient, in float32."""
+    q = q.detach().float()
+    s = torch.where(real, alpha + (1.0 - alpha) * q, torch.zeros_like(q))
+    c = torch.cumprod(s, dim=1)
+    return c.flip(1).cumsum(dim=1).flip(1)
+
+
 def save_state(path, step, named_params, optimizer, ema=None, best=0.0, rng=None):
     """Write a resumable checkpoint to `path`: `step`, every parameter by name
     in fp32, the optimizer state, the EMA weights when there are any, `best`,

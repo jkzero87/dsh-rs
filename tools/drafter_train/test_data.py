@@ -4,9 +4,11 @@
         tools/drafter_train/test_data.py
 
 is_loop on a repeated 40-token block (true), on random ids (false), on a
-short repeated span (false); a state written and read back is equal, with a
-small fake model and AdamW, and the next optimizer step gives the same
-parameters as without the save.
+short repeated span (false); pace_weights by hand (one block, q = 0.5
+everywhere, alpha 0.5, 7 real rows), 0 on the rows past a block of 3 real
+ones, never growing from one row to the next, and no gradient through them;
+a state written and read back is equal, with a small fake model and AdamW,
+and the next optimizer step gives the same parameters as without the save.
 """
 
 import random
@@ -20,7 +22,12 @@ import torch.nn as nn
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from tools.drafter_train.data import is_loop, load_state, save_state  # noqa: E402
+from tools.drafter_train.data import (  # noqa: E402
+    is_loop,
+    load_state,
+    pace_weights,
+    save_state,
+)
 
 # ---- is_loop ------------------------------------------------------------------
 
@@ -35,6 +42,50 @@ assert is_loop(random_ids) is False
 
 short = block * 10  # 400 tokens: repeated, but under 1,000
 assert is_loop(short) is False
+
+# ---- pace_weights ----------------------------------------------------------------
+
+q = torch.full((1, 7), 0.5)
+
+# One block, q = 0.5 everywhere, alpha = 0.5, 7 real rows: s = 0.75 at every
+# row, c = 0.75 ** 1 ... 0.75 ** 7, and the weight of row j the sum of c from
+# row j to the last, by hand.
+expect = torch.tensor(
+    [
+        2.59954833984375,
+        1.84954833984375,
+        1.28704833984375,
+        0.86517333984375,
+        0.54876708984375,
+        0.31146240234375,
+        0.13348388671875,
+    ]
+)
+w = pace_weights(q, torch.ones(1, 7, dtype=torch.bool), 0.5)
+assert torch.allclose(w, expect), w
+
+# A block with only 3 real rows gives 0 on the other 4.
+w3 = pace_weights(q, torch.tensor([[True, True, True, False, False, False, False]]), 0.5)
+assert torch.equal(w3[:, 3:], torch.zeros(1, 4))
+assert (w3[:, :3] > 0).all()
+
+# The weights never grow from one row to the next, on random blocks.
+gen = torch.Generator().manual_seed(5)
+for _ in range(20):
+    qr = torch.rand(3, 7, generator=gen)
+    rr = torch.rand(3, 7, generator=gen) < 0.7
+    wr = pace_weights(qr, rr, 0.5)
+    assert (wr[:, :-1] >= wr[:, 1:]).all()
+
+# No gradient flows through them, and they are float32.
+qg = torch.rand(2, 7, requires_grad=True)
+wg = pace_weights(qg, torch.ones(2, 7, dtype=torch.bool), 0.5)
+assert not wg.requires_grad and wg.grad_fn is None
+assert wg.dtype == torch.float32
+w64 = pace_weights(
+    torch.rand(1, 7, dtype=torch.float64), torch.ones(1, 7, dtype=torch.bool), 0.5
+)
+assert w64.dtype == torch.float32
 
 # ---- state written and read back ----------------------------------------------
 

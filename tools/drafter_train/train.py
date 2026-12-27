@@ -21,6 +21,13 @@ round would yield on them are printed for each kind of text (greedy, the
 selector's path, all seven drafts verified), and the best checkpoint by
 their full-set mean is kept in OUT.
 
+`--pace ALPHA` (a float, 0 = off) weighs each row by the D-PACE weights
+(arXiv 2605.18810): `pace_weights` in data.py, with q the draft's
+probability of the recorded token under unary. The weights replace
+`weights * real` in the loss, the same ones for the token and the selector
+loss, and the division by their sum stays. The measure on held text does
+not change.
+
 OUT/state.pt holds everything needed to stop and resume: the step, the fp32
 parameters by name, the optimizer state, the EMA weights when there are any,
 the best held mean, and the states of the sampler and the torch CPU and CUDA
@@ -46,7 +53,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from .drafter import Drafter
-from .data import load_rows, load_state, save_state
+from .data import load_rows, load_state, pace_weights, save_state
 
 parser = argparse.ArgumentParser()
 parser.add_argument("draft", type=Path)
@@ -67,6 +74,12 @@ parser.add_argument(
 )
 parser.add_argument("--gamma", type=float, default=7.0)
 parser.add_argument("--sel-weight", type=float, default=1.0)
+parser.add_argument(
+    "--pace",
+    type=float,
+    default=0.0,
+    help="D-PACE weight alpha (arXiv 2605.18810; 0 = off)",
+)
 parser.add_argument("--mix", default="agent=4,calls=1,code=2,edit=1.5,chat=1.5")
 parser.add_argument(
     "--greedy-weight",
@@ -129,6 +142,7 @@ parser.add_argument(
     help="end after this step as if it were the last one",
 )
 args = parser.parse_args()
+print(f"pace {args.pace}", flush=True)
 torch.manual_seed(args.seed)
 rng = random.Random(args.seed)
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -306,7 +320,13 @@ def forward(batch, eval_mode=False):
         )[:, 1:]
         with torch.autocast("cuda", dtype=torch.bfloat16):
             unary = model.logits(rows)
-    weight = weights * real
+    if args.pace > 0.0:
+        q = torch.exp(
+            F.log_softmax(unary, dim=-1).gather(-1, labels[..., None]).squeeze(-1)
+        )
+        weight = pace_weights(q, real, args.pace)
+    else:
+        weight = weights * real
     token = F.cross_entropy(
         unary.flatten(0, 1), labels.flatten(), reduction="none"
     ).view_as(labels)

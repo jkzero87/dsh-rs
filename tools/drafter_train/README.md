@@ -41,6 +41,12 @@ What we changed:
   state saved` and exit 0. `--stop-at N` ends after step N as if it were the
   last one (measure and save) while the schedule still runs over `--steps`.
   `torch.cuda.empty_cache()` runs before every measure.
+* `train.py` and `data.py`: `--pace ALPHA` (a float, default 0 = off) weighs
+  each row by the D-PACE weights (arXiv 2605.18810): `pace_weights(q, real,
+  alpha)` in data.py, with q the draft's probability of the recorded token
+  under unary; the weights replace `weights * real` in the loss, the same
+  ones for the token and the selector losses, and the division by their sum
+  stays. The measure on held text does not change.
 * `data.py` holds what can be tested without a GPU; new `test_data.py`
   asserts `is_loop` on a repeated 40-token block, on random ids and on a
   short repeated span, and that a state written and read back is equal, with
