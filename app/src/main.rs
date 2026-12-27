@@ -72,6 +72,9 @@ mod attachments;
 mod sidebar;
 mod session_actions;
 mod strip;
+// The 2026-12-26 task: the SPEED cell's lamp — the pure state function,
+// the lamp element and the ask loop's data live here.
+mod pulse;
 // New dock step 2/3: the SPEED gauge — the needle angle, the point rotation
 // and the 200 x 200 gauge element the wide dock's SPEED cell draws.
 mod gauge;
@@ -448,6 +451,9 @@ enum PendingRequest {
     /// the fork came from; `text` is the message's text, which goes back
     /// in the copy's text box once the new session's log is open.
     Fork { source: String, text: String },
+    /// The 2026-12-26 task: a `session/pulse` ask for the lamp — the
+    /// answer feeds [`ChatView::pulse_answer`]; it needs no session state.
+    Pulse { session: String },
 }
 
 /// Dock-polish task STEP 2: at most this many list requests per turn when
@@ -722,6 +728,27 @@ struct ChatView {
     /// pick who a tick notifies. [`ChatView::render`] writes it every
     /// frame; it starts false, so the first frame draws the whole gauge.
     needle_on_top_now: bool,
+    /// The 2026-12-26 task: the lamp's ask-loop generation, as
+    /// [`ChatView::tick_generation`] has: a superseded loop exits at its
+    /// next wake.
+    pulse_generation: u64,
+    /// The 2026-12-26 task: a `session/pulse` request is in flight — the
+    /// loop asks one request at a time.
+    pulse_in_flight: bool,
+    /// The 2026-12-26 task: when the last ask left; `None` when the view
+    /// never asked. The lamp is Dead when no answer came for
+    /// [`pulse::PULSE_STALE`] — the age counts from the last ask while
+    /// there is no answer yet.
+    pulse_last_ask: Option<Instant>,
+    /// The 2026-12-26 task: the last `session/pulse` answer and the moment
+    /// it arrived — the glow's beat and the age both read it. `None` until
+    /// the first answer (or after a session change / idle stop).
+    pulse_answer: Option<(pulse::PulseAnswer, Instant)>,
+    /// The 2026-12-26 task: whether the lamp has been Dead since its last
+    /// Alive — the desktop notification goes once per Dead.
+    pulse_dead_notified: bool,
+    /// The 2026-12-26 task: the engine process died (`ServerMsg::Died`).
+    engine_died: bool,
     /// Title status task (Juan 2026-12-23): the last title-bar read — the
     /// git text of the folder on screen, the graphics cards and the state
     /// of the model server (Juan 2026-12-24). `None` until the first
@@ -940,6 +967,14 @@ impl ChatView {
             // window opens.
             needle_view: None,
             needle_on_top_now: false,
+            // The 2026-12-26 task: the lamp starts dark — no turn runs
+            // until a prompt goes, and the ask loop starts with it.
+            pulse_generation: 0,
+            pulse_in_flight: false,
+            pulse_last_ask: None,
+            pulse_answer: None,
+            pulse_dead_notified: false,
+            engine_died: false,
             // Title status task: empty until the first read answers; the
             // tests never start the reads (only `main` calls
             // `start_title_status`).
@@ -1104,6 +1139,123 @@ impl ChatView {
     /// refreshing every second. Any in-flight tick exits at its next wake.
     fn stop_tick(&mut self) {
         self.tick_generation += 1;
+    }
+
+    /// The 2026-12-26 task: start the lamp's ask loop — one wake every
+    /// [`pulse::PULSE_INTERVAL`] that asks `session/pulse` for the active
+    /// session while it runs, one request at a time. The generation works
+    /// as [`ChatView::ensure_tick`]'s: a superseded loop exits at its next
+    /// wake, so at most one loop is ever asking. It starts when the active
+    /// session's turn starts; [`ChatView::stop_pulse_loop`] retires it
+    /// when the session does not run or the engine died.
+    fn ensure_pulse_loop(&mut self, cx: &mut Context<Self>) {
+        if !self.active_running() {
+            return;
+        }
+        self.pulse_generation += 1;
+        // A new cycle: an ask an earlier cycle left in flight answers
+        // into the lamp as any answer does, and this cycle's first ask
+        // leaves when the loop wakes.
+        self.pulse_in_flight = false;
+        let generation = self.pulse_generation;
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor().timer(pulse::PULSE_INTERVAL).await;
+                let keep = this
+                    .update(cx, |view, cx| view.pulse_wake(generation, cx))
+                    .unwrap_or(false);
+                if !keep {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Retire the lamp's ask loop: the session does not run, or the engine
+    /// died. Any in-flight ask exits at its next wake; its answer, when it
+    /// comes, feeds the lamp as any answer does.
+    fn stop_pulse_loop(&mut self) {
+        self.pulse_generation += 1;
+    }
+
+    /// One wake of the lamp's ask loop: while the generation is current
+    /// and the active session runs, ask `session/pulse` — one request at a
+    /// time — and remember when the ask left. Returns false when the loop
+    /// must exit: superseded, or the session no longer runs.
+    fn pulse_wake(&mut self, generation: u64, _cx: &mut Context<Self>) -> bool {
+        if self.pulse_generation != generation || self.engine_died {
+            return false;
+        }
+        if !self.active_running() {
+            return false;
+        }
+        if !self.pulse_in_flight {
+            self.pulse_in_flight = true;
+            self.pulse_last_ask = Some(Instant::now());
+            if let Some(client) = &self.client {
+                if let Some(session) = self.active.clone() {
+                    let id = client.request(
+                        "session/pulse",
+                        json!({ "sessionId": session }),
+                    );
+                    self.pending_requests.insert(
+                        id,
+                        PendingRequest::Pulse { session },
+                    );
+                }
+            }
+        }
+        true
+    }
+
+    /// The 2026-12-26 task: the lamp's time inputs — the last answer and
+    /// its age. The age counts from the last answer while there is one,
+    /// and from the last ask while there is none: a view that never got
+    /// an answer goes Dead after the stale window from its last ask.
+    fn pulse_answer_age(&self) -> (Option<&pulse::PulseAnswer>, Option<Duration>) {
+        let (answer, at) = match &self.pulse_answer {
+            Some(pair) => (Some(&pair.0), Some(pair.1)),
+            None => (None, None),
+        };
+        let age = match at {
+            Some(at) => Some(at.elapsed()),
+            None => self.pulse_last_ask.map(|ask| ask.elapsed()),
+        };
+        (answer, age)
+    }
+
+    /// The 2026-12-26 task: the lamp's state right now — the last answer,
+    /// its age, the model server's state, the approval wait and the
+    /// engine's death become one of the four states ([`pulse::lamp_state`]).
+    fn pulse_state(&self) -> pulse::LampState {
+        let (answer, age) = self.pulse_answer_age();
+        let model = self
+            .title_status
+            .as_ref()
+            .map(|status| &status.model);
+        let approval_waits = self
+            .active_chat()
+            .is_some_and(|chat| chat.state.waiting_for_approval());
+        pulse::lamp_state(answer, age, self.active_running(), model, approval_waits, self.engine_died)
+    }
+
+    /// The 2026-12-26 task: note the lamp's state after every answer and
+    /// event — the beat's bookkeeping. Alive clears the Dead flag (so a
+    /// later Dead notifies again); a state that became Dead notifies once
+    /// through [`ChatView::notify`], with the lamp's own sentence.
+    fn pulse_note_dead(&mut self, state: pulse::LampState, cx: &mut Context<Self>) {
+        if state == pulse::LampState::Alive {
+            self.pulse_dead_notified = false;
+            return;
+        }
+        if !matches!(state, pulse::LampState::Dead(_)) || self.pulse_dead_notified {
+            return;
+        }
+        self.pulse_dead_notified = true;
+        let (answer, age) = self.pulse_answer_age();
+        let sentence = pulse::lamp_tooltip(&state, answer, age);
+        self.notify(NotifyEvent::LampDead { sentence }, cx);
     }
 
     /// The 2026-12-26 task: start the needle loop — one loop on
@@ -2076,6 +2228,9 @@ impl ChatView {
                 // File panel part 1: the session change closes the panel —
                 // the file it showed belongs to the session left.
                 self.file_panel = None;
+                // The 2026-12-26 task: the lamp forgets the session left —
+                // the new session's first ask answers within 2 s.
+                self.pulse_answer = None;
                 // Attachments task: the draft goes back in the stored form
                 // — text and markers — so the attachments ride with it.
                 let draft = self.composer_stored(cx);

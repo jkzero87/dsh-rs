@@ -1152,6 +1152,89 @@ async fn the_gauge_is_200_square_and_inside_the_speed_cell(cx: &mut TestAppConte
     );
 }
 
+/// The 2026-12-26 task: the lamp and the phase time hang absolute in the
+/// SPEED cell's corners and never touch the dial. The dial is the circle
+/// inscribed in the gauge's box; this checks the closest point of each
+/// corner element to the dial's centre stays at or beyond the radius. The
+/// window is wide (the gauge row draws) and a turn runs with an engine
+/// answer, so the bottom-left phase time draws too.
+#[gpui_kit::test]
+async fn the_lamp_and_the_time_do_not_touch_the_dial(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            // A turn runs and the engine has answered, so the phase time
+            // draws in the bottom left corner beside the lamp.
+            if let Some(chat) = view.active_chat_mut() {
+                chat.running = true;
+            }
+            view.pulse_answer = Some((
+                super::pulse::PulseAnswer {
+                    running: true,
+                    phase: "model".to_string(),
+                    phase_ms: 8000,
+                    detail: String::new(),
+                    quiet_ms: 0,
+                    worker_alive: true,
+                },
+                Instant::now(),
+            ));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+    // The dial: the circle inscribed in the gauge's box.
+    let gauge = get("speed-gauge");
+    let centre_x = f32::from(gauge.origin.x) + f32::from(gauge.size.width) / 2.;
+    let centre_y = f32::from(gauge.origin.y) + f32::from(gauge.size.height) / 2.;
+    let radius = f32::from(gauge.size.width).min(f32::from(gauge.size.height)) / 2.;
+    // The closest point of a rect to the dial's centre must sit at or
+    // beyond the radius, or the element touches the dial.
+    let clears = |rect: Bounds<Pixels>, what: &str| {
+        let left = f32::from(rect.origin.x);
+        let right = f32::from(rect.origin.x) + f32::from(rect.size.width);
+        let top = f32::from(rect.origin.y);
+        let bottom = f32::from(rect.origin.y) + f32::from(rect.size.height);
+        let near_x = centre_x.clamp(left, right);
+        let near_y = centre_y.clamp(top, bottom);
+        let dist = ((centre_x - near_x).powi(2) + (centre_y - near_y).powi(2)).sqrt();
+        assert!(
+            dist >= radius,
+            "{what} touches the dial: {what} {rect:?}, dial centre ({centre_x}, {centre_y}), \
+             radius {radius}, closest distance {dist}"
+        );
+    };
+    clears(get("cell-speed-lamp"), "the lamp");
+    clears(get("cell-speed-time"), "the phase time");
+}
+
 /// The speed cell fix, the 2026-12-26 design task: at 1700x800 the SPEED
 /// column's chart is 38 px tall, ends inside the SPEED cell, and the dock
 /// is still 216 px — the column changed shape, it did not push the dock.

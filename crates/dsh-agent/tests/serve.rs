@@ -10626,3 +10626,82 @@ fn resume_rebuilds_a_request_with_a_mid_turn_steered_message() {
         "the resumed request differs from the reference"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The 2026-12-26 task: `session/pulse` during a running tool call
+// ---------------------------------------------------------------------------
+
+/// A turn that calls `bash` with a command that keeps the tool phase open
+/// long enough for a `session/pulse` to arrive while the call still runs.
+/// The `description` is what the lamp's detail carries.
+fn bash_slow_turn(id: &str, description: &str) -> Turn {
+    Turn {
+        content: vec![Block::ToolCall {
+            id: id.to_string(),
+            name: "bash".to_string(),
+            arguments: json!({
+                "command": "sleep 2",
+                "description": description,
+            })
+            .to_string(),
+        }],
+        stop_reason: "toolUse".to_string(),
+        usage: json!({"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}),
+    }
+}
+
+/// The pulse answers at once from the reader thread, also while a turn
+/// runs: asked during a `bash` call that is still running (a `sleep`), the
+/// answer says `running`, the phase is `"tool"`, and the detail carries the
+/// call's name and description. Nothing waits on the worker.
+#[test]
+fn session_pulse_answers_during_a_running_tool_call_with_phase_tool() {
+    let dir = workspace("serve-pulse-tool");
+    // Two turns: the bash call (step 1), then a text reply (step 2). The
+    // pulse is read during step 1's call; the second turn keeps the script
+    // from exhausting if the worker reaches step 2 before stdin closes.
+    let mut server = spawn_server(
+        vec![
+            bash_slow_turn("call-sleep", "the lamp's test command"),
+            text_turn("done"),
+        ],
+        dir.join("sessions"),
+    );
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 2, "s1", "run a slow command");
+    // The prompt's receipt: the admitted message id.
+    drain_until_response(&server, 2);
+
+    // The `tool/call` event is logged before the call runs; wait for it,
+    // then ask the pulse while the call (`sleep 2`) is still running.
+    wait_for_event(&server, "s1", "tool/call");
+    server.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "session/pulse",
+        "params": {"sessionId": "s1"},
+    }));
+    let frame = drain_until_response(&server, 3);
+    let result = &frame["result"];
+
+    // The answer: running, the tool phase, the live worker, and the detail
+    // "name: description" cut to 80 characters.
+    assert_eq!(result["running"], json!(true), "the pulse: {frame}");
+    assert_eq!(result["phase"], json!("tool"), "the pulse: {frame}");
+    assert_eq!(result["workerAlive"], json!(true), "the pulse: {frame}");
+    let detail = result["detail"].as_str().expect("the detail is a string");
+    assert!(
+        detail.contains("bash"),
+        "the detail names the tool: {detail}"
+    );
+    assert!(
+        detail.contains("the lamp's test command"),
+        "the detail carries the description: {detail}"
+    );
+    assert!(
+        detail.chars().count() <= 80,
+        "the detail is cut to 80 characters: {detail}"
+    );
+
+    server.close_stdin();
+    server.join();
+}

@@ -65,6 +65,10 @@ pub enum NotifyEvent {
     EngineDied,
     /// The server asks permission for a command.
     ApprovalNeeded { command: String },
+    /// The 2026-12-26 task: the SPEED cell's lamp became Dead. The
+    /// sentence is the lamp tooltip's — "No answer from the engine for
+    /// 8 s", "The engine died", … — and goes once per Dead, until Alive.
+    LampDead { sentence: String },
 }
 
 /// One notification to send: a summary, an optional body, and whether it
@@ -116,6 +120,7 @@ pub fn event_kind(event: &NotifyEvent) -> &'static str {
         NotifyEvent::AutoContinue => "auto-continue",
         NotifyEvent::EngineDied => "engine-died",
         NotifyEvent::ApprovalNeeded { .. } => "approval",
+        NotifyEvent::LampDead { .. } => "lamp-dead",
     }
 }
 
@@ -172,6 +177,13 @@ pub fn decide(event: &NotifyEvent, window_active: bool) -> Option<Notification> 
         }
         // A user stop and an automatic continue are never notified.
         NotifyEvent::TurnStopped | NotifyEvent::AutoContinue => None,
+        // The 2026-12-26 task: the lamp became Dead — the same sentence
+        // as its tooltip, the "Rustia:" prefix like the rest.
+        NotifyEvent::LampDead { sentence } => Some(Notification {
+            summary: format!("Rustia: {sentence}"),
+            body: None,
+            done: false,
+        }),
     }
 }
 

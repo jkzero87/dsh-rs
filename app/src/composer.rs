@@ -1602,7 +1602,28 @@ impl ChatView {
 /// Every shade keeps `colour`'s hue and saturation and sets only the
 /// lightness `l` and the alpha `a`. The blurs are GPUI's, where the
 /// radius is the sigma — they are not doubled.
+///
+/// The 2026-12-26 task: the body lives in [`led`] so the SPEED cell's
+/// lamp reuses the very same LED with another colour; the model control
+/// passes [`GLOW_BASE`] and the flow flags.
 fn model_status_dot(colour: Hsla) -> AnyElement {
+    led(colour, GLOW_BASE, true).into_any_element()
+}
+
+/// The lamp's steady glow — the model control's own glow, alpha 0.60
+/// near and 0.35 far. The beat raises it to [`GLOW_BEAT`] for 600 ms
+/// after every answer (the 2026-12-26 task).
+pub(crate) const GLOW_BASE: f32 = 1.0;
+/// The lamp's glow during the 600 ms beat after an answer: both glow
+/// alphas double (clamped at 1), so the lamp visibly beats.
+pub(crate) const GLOW_BEAT: f32 = 2.0;
+
+/// The lit LED body, shared by the model control's dot and the SPEED
+/// cell's lamp (the 2026-12-26 task): `glow` scales the two glow alphas
+/// ([`GLOW_BASE`] is the model control's own); `flow` keeps the model
+/// control's 9 px right space and 1 px down shift — the lamp is placed
+/// by its own container and passes `false`.
+pub(crate) fn led(colour: Hsla, glow: f32, flow: bool) -> Div {
     // The dark rim shade: `colour`'s hue and saturation at l 0.10, opaque.
     let dark = Hsla {
         h: colour.h,
@@ -1610,7 +1631,7 @@ fn model_status_dot(colour: Hsla) -> AnyElement {
         l: 0.10,
         a: 1.0,
     };
-    div()
+    let mut dot = div()
         .w(px(15.))
         .h(px(15.))
         .rounded_full()
@@ -1621,16 +1642,23 @@ fn model_status_dot(colour: Hsla) -> AnyElement {
             a: colour.a,
         })
         .flex_shrink_0()
-        .mr(px(9.))
         .relative()
-        .top(px(1.))
         .shadow(vec![
             // The near glow.
-            BoxShadow::new(px(0.), px(0.), colour.alpha(0.60)).blur_radius(px(2.)),
+            BoxShadow::new(
+                px(0.),
+                px(0.),
+                colour.alpha((0.60 * glow).min(1.0)),
+            )
+            .blur_radius(px(2.)),
             // The far glow.
-            BoxShadow::new(px(0.), px(0.), colour.alpha(0.35))
-                .blur_radius(px(6.))
-                .spread_radius(px(1.)),
+            BoxShadow::new(
+                px(0.),
+                px(0.),
+                colour.alpha((0.35 * glow).min(1.0)),
+            )
+            .blur_radius(px(6.))
+            .spread_radius(px(1.)),
             // The dark rim, inset.
             BoxShadow::new(px(0.), px(0.), dark)
                 .blur_radius(px(2.5))
@@ -1640,36 +1668,38 @@ fn model_status_dot(colour: Hsla) -> AnyElement {
             BoxShadow::new(px(0.), px(-2.), dark)
                 .blur_radius(px(2.))
                 .inset(),
-        ])
-        .child(
-            // The bright centre.
-            div()
-                .absolute()
-                .left(px(5.))
-                .top(px(4.))
-                .w(px(5.))
-                .h(px(5.))
-                .rounded_full()
-                .bg(Hsla {
+        ]);
+    if flow {
+        dot = dot.mr(px(9.)).top(px(1.));
+    }
+    dot.child(
+        // The bright centre.
+        div()
+            .absolute()
+            .left(px(5.))
+            .top(px(4.))
+            .w(px(5.))
+            .h(px(5.))
+            .rounded_full()
+            .bg(Hsla {
+                h: colour.h,
+                s: colour.s,
+                l: 0.96,
+                a: colour.a,
+            })
+            .shadow(vec![BoxShadow::new(
+                px(0.),
+                px(0.),
+                Hsla {
                     h: colour.h,
                     s: colour.s,
-                    l: 0.96,
-                    a: colour.a,
-                })
-                .shadow(vec![BoxShadow::new(
-                    px(0.),
-                    px(0.),
-                    Hsla {
-                        h: colour.h,
-                        s: colour.s,
-                        l: 0.83,
-                        a: 1.0,
-                    },
-                )
-                .blur_radius(px(1.5))
-                .spread_radius(px(0.5))]),
-        )
-        .into_any_element()
+                    l: 0.83,
+                    a: 1.0,
+                },
+            )
+            .blur_radius(px(1.5))
+            .spread_radius(px(0.5))]),
+    )
 }
 
 /// Images: the local date-time stamp of a pasted image's file name,

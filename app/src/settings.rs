@@ -234,6 +234,9 @@ pub fn wants(settings: &Settings, event: &NotifyEvent) -> bool {
             settings.notify_problems
         }
         NotifyEvent::TurnStopped | NotifyEvent::AutoContinue => true,
+        // The 2026-12-26 task: the lamp's Dead sentence is an alert about
+        // the engine itself — it goes on as today, no switch of its own.
+        NotifyEvent::LampDead { .. } => true,
     }
 }
 

@@ -27,6 +27,13 @@
 //! - `session/wait`: resolves when the session has no queued prompt and no
 //!   turn is running (dsh's whenIdle). Waits run on their own thread: the
 //!   reader never blocks, so approval answers keep arriving mid-turn.
+//! - `session/pulse` (the 2026-12-26 task): the session's live pulse —
+//!   `running`, the phase (`model`, `tool`, `approval`, `compacting` or
+//!   `idle`), `phaseMs`, the tool call's `detail`, `quietMs` and
+//!   `workerAlive`. The reader thread answers it at once, also while a turn
+//!   runs: the session's worker keeps the phase in a small shared struct it
+//!   updates around the model call, every tool call, the approval wait, the
+//!   compaction and the turn's end. Nothing of it reaches the session log.
 //! - `session/working-directory/get`: returns the session's directory; an
 //!   unknown id creates the session (dsh's rule).
 //! - `session/interrupt` (piece 10 step 1): stops the session's running
@@ -154,11 +161,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::agent_loop::{
-    DeltaAttachment, DeltaChannel, Model, RetryRecord, SessionLog, StopState, Tools, TurnEnd,
-    run_logged_interruptible,
+    DeltaAttachment, DeltaChannel, Model, RetryRecord, SessionLog, StopState, ToolOutcome, Tools,
+    TurnEnd, run_logged_interruptible,
 };
 use crate::approval::{Approver, AskOutcome, DenyAllApprover, EscalationAsk};
-use crate::compaction::{Basis, CompactNow, Compactor, UserLedger};
+use crate::compaction::{Basis, CompactNow, Compactor, Summarizer, UserLedger};
 use crate::conversation::Conversation;
 use crate::escalation::escalation_reason;
 use crate::jobs::JobRegistry;
@@ -170,7 +177,7 @@ use crate::snapshot::{Snapshotter, SNAPSHOT_TIMEOUT};
 use crate::todo::{deployed_reminder_config, TodoState};
 use crate::notebook::Notebook;
 use crate::todo_tools::TodoTools;
-use crate::{Message, RequestHead};
+use crate::{Message, RequestHead, ToolCall};
 use dsh_protocol::{EventData, Record, parse_line};
 
 /// JSON-RPC error codes, as dsh's transport uses them.
@@ -255,6 +262,15 @@ struct State {
     /// The worker's approver is the only other writer: it sets the flag when
     /// the user answers `allowed-turn`.
     turn_grants: HashMap<String, Arc<AtomicBool>>,
+    /// The 2026-12-26 task: client session id -> the session's pulse. The
+    /// session's worker thread updates it around every phase of its turn;
+    /// the reader thread answers `session/pulse` from it.
+    pulses: HashMap<String, Arc<Mutex<Pulse>>>,
+    /// The 2026-12-26 task: client session id -> whether the session's
+    /// worker thread is alive. The dispatcher sets the flag true when it
+    /// spawns the worker and false when the thread ends, so a pulse says
+    /// `workerAlive: false` once the thread that runs the turns has ended.
+    worker_alive: HashMap<String, Arc<AtomicBool>>,
     /// Piece 10 step 1: whether the client asked for live deltas
     /// (`initialize`'s `deltas`). Off means no `session.delta` notifications
     /// go out and the rest of the wire is byte-identical to before.
@@ -284,6 +300,8 @@ impl Shared {
                 interrupts: HashMap::new(),
                 steer_inboxes: HashMap::new(),
                 turn_grants: HashMap::new(),
+                pulses: HashMap::new(),
+                worker_alive: HashMap::new(),
                 deltas: false,
                 stdin_closed: false,
             }),
@@ -333,6 +351,115 @@ enum WorkItem {
         request_id: Value,
         instructions: Option<String>,
     },
+}
+
+/// The 2026-12-26 task: the phase of a session's running turn — what
+/// `session/pulse` reports.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PulsePhase {
+    Model,
+    Tool,
+    Approval,
+    Compacting,
+    Idle,
+}
+
+impl PulsePhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            PulsePhase::Model => "model",
+            PulsePhase::Tool => "tool",
+            PulsePhase::Approval => "approval",
+            PulsePhase::Compacting => "compacting",
+            PulsePhase::Idle => "idle",
+        }
+    }
+}
+
+/// The tool detail's cap, in characters (the task: at most 80).
+const PULSE_DETAIL_MAX: usize = 80;
+
+/// The 2026-12-26 task: the pulse of one session — the phase its turn is
+/// in, when the phase began, the tool call's detail and the model's last
+/// stream piece. The session's worker thread updates it around the model
+/// call, every tool call, the approval wait, the compaction and the turn's
+/// end; the reader thread answers `session/pulse` from it, at once, while
+/// the turn runs. Nothing of it reaches the session log.
+struct Pulse {
+    phase: PulsePhase,
+    /// When the current phase began, on the process's monotonic clock.
+    phase_started: Instant,
+    /// The tool phase's detail: the call's name and its description, cut
+    /// to [`PULSE_DETAIL_MAX`] characters. Empty outside the tool phase.
+    detail: String,
+    /// The model phase's last stream piece; `None` when the call has sent
+    /// no piece yet, and then `quietMs` counts from the phase's start.
+    last_piece: Option<Instant>,
+}
+
+impl Pulse {
+    /// The phase begins now: the clock restarts, and the detail and the
+    /// last piece go with the phase before.
+    fn enter(&mut self, phase: PulsePhase) {
+        self.phase = phase;
+        self.phase_started = Instant::now();
+        self.detail.clear();
+        self.last_piece = None;
+    }
+
+    /// The answer's fields for `session/pulse`: `phaseMs` is how long the
+    /// phase has run; `quietMs` is the model phase's silence — the time
+    /// since the last stream piece, or since the call began with no piece
+    /// yet. Every other phase answers 0.
+    fn snapshot(&self, now: Instant) -> (PulsePhase, u64, String, u64) {
+        let phase_ms = now.duration_since(self.phase_started).as_millis() as u64;
+        let quiet_ms = match self.phase {
+            PulsePhase::Model => match self.last_piece {
+                Some(last) => now.duration_since(last).as_millis() as u64,
+                None => phase_ms,
+            },
+            _ => 0,
+        };
+        (self.phase, phase_ms, self.detail.clone(), quiet_ms)
+    }
+}
+
+/// The 2026-12-26 task: the session's pulse, creating it when the session
+/// is seen for the first time. The caller holds the state lock.
+fn pulse_for(state: &mut State, session_id: &str) -> Arc<Mutex<Pulse>> {
+    state
+        .pulses
+        .entry(session_id.to_string())
+        .or_insert_with(|| {
+            Arc::new(Mutex::new(Pulse {
+                phase: PulsePhase::Idle,
+                phase_started: Instant::now(),
+                detail: String::new(),
+                last_piece: None,
+            }))
+        })
+        .clone()
+}
+
+/// The 2026-12-26 task: the session's worker-alive flag, creating it when
+/// the session is seen for the first time. The caller holds the state lock.
+fn alive_for(state: &mut State, session_id: &str) -> Arc<AtomicBool> {
+    state
+        .worker_alive
+        .entry(session_id.to_string())
+        .or_default()
+        .clone()
+}
+
+/// The 2026-12-26 task: cut `text` at `max` characters — never
+/// mid-character — with a "…" tail when anything was cut.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 impl WorkItem {
@@ -762,6 +889,9 @@ fn handle_request(
         // The 2026-12-26 task: join the session's running turn. The reader
         // answers it directly — it never waits on the worker.
         "session/steer" => handle_steer(id, params, output, shared),
+        // The 2026-12-26 task: the session's live pulse. The reader answers
+        // it directly, also while a turn runs — it never waits on the worker.
+        "session/pulse" => handle_pulse(id, params, output, shared),
         // The turn grant: drop the session's grant at once. The reader
         // answers it directly — it never waits on the worker.
         "approval/revoke" => handle_revoke(id, params, output, shared),
@@ -1217,6 +1347,73 @@ fn handle_wait(
         drop(state);
         waiter_output.send(&response_frame(waiter_id, json!({})));
     });
+}
+
+/// The 2026-12-26 task: `session/pulse` — the session's live pulse. The
+/// reader thread answers it at once, also while a turn runs: it never
+/// touches the worker, the queue or the session log. The answer carries
+/// `running`, the phase, `phaseMs`, the tool call's `detail`, `quietMs`
+/// and `workerAlive`.
+fn handle_pulse(
+    id: Value,
+    params: Option<Value>,
+    output: &Arc<OutWriter>,
+    shared: &Arc<Shared>,
+) {
+    let initialized = {
+        let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.initialized
+    };
+    if !initialized {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "SDK server is not initialized".to_string(),
+        ));
+        return;
+    }
+    let Some(params) = params.and_then(|p| p.as_object().cloned()) else {
+        output.send(&error_frame(
+            id,
+            INTERNAL_ERROR,
+            "session/pulse: params are required".to_string(),
+        ));
+        return;
+    };
+    let session_id = match params.get("sessionId").and_then(Value::as_str) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => {
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/pulse: sessionId is required".to_string(),
+            ));
+            return;
+        }
+    };
+    // One short lock of the state and of the pulse: the answer is a
+    // snapshot, never a wait on the worker.
+    let (running, phase, phase_ms, detail, quiet_ms, alive) = {
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let running = state.running.contains(&session_id);
+        let alive = alive_for(&mut state, &session_id).load(Ordering::SeqCst);
+        let pulse = pulse_for(&mut state, &session_id);
+        let now = Instant::now();
+        let (phase, phase_ms, detail, quiet_ms) =
+            pulse.lock().unwrap_or_else(|p| p.into_inner()).snapshot(now);
+        (running, phase, phase_ms, detail, quiet_ms, alive)
+    };
+    output.send(&response_frame(
+        id,
+        json!({
+            "running": running,
+            "phase": phase.as_str(),
+            "phaseMs": phase_ms,
+            "detail": detail,
+            "quietMs": quiet_ms,
+            "workerAlive": alive,
+        }),
+    ));
 }
 
 /// Piece 10 step 1: `session/interrupt`. Sets the session's interrupt flag
@@ -2837,16 +3034,32 @@ fn dispatcher_loop(
                 // Piece 11: every worker snapshots its own session's folder
                 // through the one snapshotter.
                 let worker_snapshots = snapshots.clone();
+                // The 2026-12-26 task: this thread is about to run the
+                // session's turns — the pulse says the worker is alive.
+                {
+                    let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    alive_for(&mut state, &session_id).store(true, Ordering::SeqCst);
+                }
+                // The thread's own copy of the id: the map below keeps the
+                // original.
+                let worker_session_id = session_id.clone();
                 let handle = thread::spawn(move || {
                     worker_loop(
                         rx,
-                        worker_shared,
+                        worker_shared.clone(),
                         worker_output,
                         worker_pending,
                         worker_config,
                         worker_refresher,
                         worker_snapshots,
-                    )
+                    );
+                    // The 2026-12-26 task: this thread ended — the session's
+                    // pulse says so, and a pulse answered from now on carries
+                    // `workerAlive: false`.
+                    let state = worker_shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(flag) = state.worker_alive.get(&worker_session_id) {
+                        flag.store(false, Ordering::SeqCst);
+                    }
                 });
                 workers.push(handle);
                 senders.insert(session_id.clone(), tx.clone());
@@ -2932,6 +3145,139 @@ impl Model for BoxedModel {
     }
 }
 
+/// The 2026-12-26 task: the model-phase wrapper — every model call is a
+/// pulse phase of its own: the phase enters at the call's start, and the
+/// phase clock restarts with it.
+struct PulseModel {
+    inner: BoxedModel,
+    pulse: Arc<Mutex<Pulse>>,
+}
+
+impl Model for PulseModel {
+    fn turn(&mut self, request: &str) -> Result<dsh_llm::Turn, String> {
+        self.pulse
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .enter(PulsePhase::Model);
+        self.inner.turn(request)
+    }
+
+    /// Forward to the inner model, so serve's attach of the stop state
+    /// reaches a live model.
+    fn attach_deltas(&mut self, attachment: DeltaAttachment) {
+        self.inner.attach_deltas(attachment)
+    }
+
+    /// Forward to the inner model, so the loop's drain of the retried
+    /// attempts reaches a live model.
+    fn take_retries(&mut self) -> Vec<RetryRecord> {
+        self.inner.take_retries()
+    }
+}
+
+/// The 2026-12-26 task: the tool-phase wrapper — every tool call is a
+/// pulse phase of its own: the phase enters at the call's start, and the
+/// detail carries the call's name and its description.
+struct PulseTools<T: Tools> {
+    inner: TodoTools<T>,
+    pulse: Arc<Mutex<Pulse>>,
+}
+
+impl<T: Tools> Tools for PulseTools<T> {
+    fn call(&mut self, call: &ToolCall) -> ToolOutcome {
+        // The detail: the call's name and its description, at most
+        // [`PULSE_DETAIL_MAX`] characters. A call without a description
+        // carries its name alone.
+        let description = call
+            .arguments
+            .parse::<Value>()
+            .ok()
+            .and_then(|args| {
+                args.get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let detail = if description.is_empty() {
+            call.name.clone()
+        } else {
+            format!("{}: {description}", call.name)
+        };
+        {
+            let mut pulse = self.pulse.lock().unwrap_or_else(|p| p.into_inner());
+            pulse.enter(PulsePhase::Tool);
+            pulse.detail = truncate_chars(&detail, PULSE_DETAIL_MAX);
+        }
+        self.inner.call(call)
+    }
+
+    fn drain_job_events(&mut self) -> Vec<(String, Value)> {
+        self.inner.drain_job_events()
+    }
+
+    fn todo_assistant_message(&mut self) {
+        self.inner.todo_assistant_message()
+    }
+
+    fn todo_compacted(&mut self) {
+        self.inner.todo_compacted()
+    }
+
+    fn todo_reminder(&mut self) -> Option<String> {
+        self.inner.todo_reminder()
+    }
+}
+
+/// The 2026-12-26 task: the approval-phase wrapper — the ask puts the
+/// session in the approval phase while Juan decides, and the phase before
+/// the ask (the tool call that escalated) comes back when it ends.
+struct PulseApprover {
+    inner: Box<dyn Approver>,
+    pulse: Arc<Mutex<Pulse>>,
+}
+
+impl Approver for PulseApprover {
+    fn ask(&mut self, ask: &EscalationAsk) -> AskOutcome {
+        let before = {
+            let mut pulse = self.pulse.lock().unwrap_or_else(|p| p.into_inner());
+            let before = (
+                pulse.phase,
+                pulse.phase_started,
+                pulse.detail.clone(),
+                pulse.last_piece,
+            );
+            pulse.enter(PulsePhase::Approval);
+            before
+        };
+        let outcome = self.inner.ask(ask);
+        {
+            let mut pulse = self.pulse.lock().unwrap_or_else(|p| p.into_inner());
+            pulse.phase = before.0;
+            pulse.phase_started = before.1;
+            pulse.detail = before.2;
+            pulse.last_piece = before.3;
+        }
+        outcome
+    }
+}
+
+/// The 2026-12-26 task: the compaction-phase wrapper — the summary call
+/// puts the session in the compaction phase, automatic or on-demand.
+struct PulseSummarizer<S: Summarizer> {
+    inner: S,
+    pulse: Arc<Mutex<Pulse>>,
+}
+
+impl<S: Summarizer> Summarizer for PulseSummarizer<S> {
+    fn summarize(&mut self, request: &str) -> Result<dsh_llm::Turn, String> {
+        self.pulse
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .enter(PulsePhase::Compacting);
+        self.inner.summarize(request)
+    }
+}
+
 /// Piece 10 step 1: the coalescing window. A kind of piece produces at most
 /// one `session.delta` per this; a burst is merged into one notification.
 const DELTA_COALESCE: Duration = Duration::from_millis(30);
@@ -2952,6 +3298,9 @@ const IDLE_JOB_POLL: Duration = Duration::from_millis(150);
 struct DeltaSink {
     out: Arc<OutWriter>,
     session_id: String,
+    /// The 2026-12-26 task: the session's pulse. A stream piece ends the
+    /// model phase's silence: `quietMs` counts from the last piece.
+    pulse: Arc<Mutex<Pulse>>,
     /// Whether `initialize` asked for deltas; off means no notifications.
     enabled: bool,
     /// The step the notifications carry (stamped by `set_step`).
@@ -2966,10 +3315,11 @@ struct DeltaSink {
 }
 
 impl DeltaSink {
-    fn new(out: Arc<OutWriter>, session_id: String, enabled: bool) -> Self {
+    fn new(out: Arc<OutWriter>, session_id: String, enabled: bool, pulse: Arc<Mutex<Pulse>>) -> Self {
         DeltaSink {
             out,
             session_id,
+            pulse,
             enabled,
             step: 0,
             pending: Vec::new(),
@@ -3013,6 +3363,12 @@ impl DeltaSink {
 
 impl DeltaChannel for DeltaSink {
     fn piece(&mut self, kind: &'static str, text: &str) {
+        // The 2026-12-26 task: a stream piece ends the model phase's
+        // silence — `quietMs` counts from the last piece.
+        self.pulse
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_piece = Some(Instant::now());
         // Accumulate for the interrupt path, whether or not deltas go out.
         match kind {
             "reasoning" => self.acc_reasoning.push_str(text),
@@ -3140,7 +3496,7 @@ fn worker_loop(
                 // The compact left the queue: it is claimed now. A stale
                 // interrupt is cleared here, as a turn's start clears it, so an
                 // interrupt meant for the turn before does not cancel this one.
-                let session_flag = {
+                let (session_flag, pulse) = {
                     let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
                     if let Some(pending) = state.pending.get_mut(&session_id) {
                         *pending = pending.saturating_sub(1);
@@ -3151,7 +3507,10 @@ fn worker_loop(
                         .or_default()
                         .clone();
                     flag.store(false, Ordering::SeqCst);
-                    flag
+                    // The 2026-12-26 task: the compact's pulse — the summary
+                    // call is the compaction phase.
+                    let pulse = pulse_for(&mut state, &session_id);
+                    (flag, pulse)
                 };
                 shared.cv.notify_all();
                 // A compact needs the session's open runtime. A session the
@@ -3167,9 +3526,21 @@ fn worker_loop(
                         "session/compact: the session is not open".to_string(),
                     )),
                     Some(runtime) => {
-                        let reply =
-                            apply_compact(runtime, session_flag, &config, instructions);
+                        let reply = apply_compact(
+                            runtime,
+                            session_flag,
+                            &config,
+                            instructions,
+                            &pulse,
+                        );
                         output.send(&response_frame(request_id, reply));
+                        // The 2026-12-26 task: the compact's end — the pulse
+                        // goes idle; the next prompt's turn opens the model
+                        // phase.
+                        pulse
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .enter(PulsePhase::Idle);
                         runtime_ref = Some(runtime);
                     }
                 }
@@ -3910,6 +4281,7 @@ fn apply_compact(
     session_flag: Arc<AtomicBool>,
     config: &ServeConfig,
     instructions: Option<String>,
+    pulse: &Arc<Mutex<Pulse>>,
 ) -> Value {
     // The opening messages define the tail start: the session's opening
     // count — the length of a new session's turn-1 opening, or the opening
@@ -3930,8 +4302,12 @@ fn apply_compact(
         compactor = compactor.with_basis(basis);
     }
     // The on-demand summarizer: every call watches the session's flag.
-    let mut summarizer =
-        LiveSummarizer::on_demand(config.base_url.clone(), Arc::clone(&session_flag));
+    // The 2026-12-26 task: the summary call is the compaction phase of the
+    // pulse — the lamp says "Compacting" while it runs.
+    let mut summarizer = PulseSummarizer {
+        inner: LiveSummarizer::on_demand(config.base_url.clone(), Arc::clone(&session_flag)),
+        pulse: Arc::clone(pulse),
+    };
     let result = compactor.compact_now(
         &mut runtime.conversation,
         &mut summarizer,
@@ -4039,7 +4415,7 @@ fn run_turn(
     // start of every turn, so a grant never crosses turns. The reader clears
     // it at once on `approval/revoke`; the approver shares it, so a revoke
     // lands on the next ask.
-    let (session_flag, deltas_enabled, grant_flag, steer_inbox) = {
+    let (session_flag, deltas_enabled, grant_flag, steer_inbox, pulse) = {
         let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
         let flag = state
             .interrupts
@@ -4062,21 +4438,35 @@ fn run_turn(
             .or_default()
             .clone();
         inbox.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        (flag, state.deltas, grant, inbox)
+        // The 2026-12-26 task: the session's pulse — the turn begins in
+        // the model phase: it heads for its first model call, and the
+        // phase clock starts with the turn.
+        let pulse = pulse_for(&mut state, session_id);
+        pulse
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .enter(PulsePhase::Model);
+        (flag, state.deltas, grant, inbox, pulse)
     };
     // The approver: the client when initialize enabled approval requests,
     // the deny-all approver otherwise (the ask then fails closed, as dsh
     // does without an answerer).
     let approver: Box<dyn Approver> = if route.approval_requests {
-        Box::new(JsonRpcApprover {
-            session_id: session_id.to_string(),
-            cwd: cwd.to_string_lossy().into_owned(),
-            out: Arc::clone(output),
-            pending: Arc::clone(pending_calls),
-            // The turn grant starts empty every turn: the flag is cleared
-            // above, and `approval/revoke` is the only other clearer.
-            home: std::env::var("HOME").unwrap_or_default(),
-            grant: grant_flag,
+        // The 2026-12-26 task: the approval wait is a pulse phase of its
+        // own — the lamp says the turn waits for Juan, not for the model.
+        Box::new(PulseApprover {
+            inner: Box::new(JsonRpcApprover {
+                session_id: session_id.to_string(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                out: Arc::clone(output),
+                pending: Arc::clone(pending_calls),
+                // The turn grant starts empty every turn: the flag is
+                // cleared above, and `approval/revoke` is the only other
+                // clearer.
+                home: std::env::var("HOME").unwrap_or_default(),
+                grant: grant_flag,
+            }),
+            pulse: Arc::clone(&pulse),
         })
     } else {
         Box::new(DenyAllApprover)
@@ -4089,8 +4479,15 @@ fn run_turn(
         Arc::clone(output),
         session_id.to_string(),
         deltas_enabled,
+        Arc::clone(&pulse),
     )));
-    let mut model = BoxedModel((config.model_factory)());
+    // The 2026-12-26 task: the model phase wraps the model call — the
+    // pulse enters it at every call, and the stream's pieces end its
+    // silence.
+    let mut model = PulseModel {
+        inner: BoxedModel((config.model_factory)()),
+        pulse: Arc::clone(&pulse),
+    };
     model.attach_deltas(DeltaAttachment {
         interrupted: Arc::clone(&session_flag),
         channel: Rc::clone(&channel),
@@ -4108,11 +4505,17 @@ fn run_turn(
     if config.background_jobs {
         local = local.with_jobs(Rc::clone(&runtime.jobs));
     }
-    let mut tools = TodoTools::with_reminder(
-        TimedTools::new(local, Arc::clone(interrupted)),
-        Rc::clone(&runtime.todo),
-        deployed_reminder_config(config.todo),
-    );
+    // The 2026-12-26 task: the tool phase wraps every tool call — the
+    // pulse enters it at the call's start, with the call's name and its
+    // description as the detail.
+    let mut tools = PulseTools {
+        inner: TodoTools::with_reminder(
+            TimedTools::new(local, Arc::clone(interrupted)),
+            Rc::clone(&runtime.todo),
+            deployed_reminder_config(config.todo),
+        ),
+        pulse: Arc::clone(&pulse),
+    };
     // Compaction (piece 9): one compactor per prompt, priced by the
     // conversation's opening messages; the summarizer goes through the same
     // endpoint as the model. The opening count is the session's — the length
@@ -4129,11 +4532,16 @@ fn run_turn(
         .with_notebook(runtime.notebook.clone())
         .with_keep_thinking(config.keep_thinking)
         .with_fold_edits(config.fold_edits);
-    let mut summarizer = LiveSummarizer::automatic(
-        config.base_url.clone(),
-        Arc::clone(interrupted),
-        Arc::clone(&session_flag),
-    );
+    // The 2026-12-26 task: the automatic summary is the compaction phase
+    // of the pulse, like the on-demand one.
+    let mut summarizer = PulseSummarizer {
+        inner: LiveSummarizer::automatic(
+            config.base_url.clone(),
+            Arc::clone(interrupted),
+            Arc::clone(&session_flag),
+        ),
+        pulse: Arc::clone(&pulse),
+    };
     let mut stop = StopState {
         interrupted: Arc::clone(&session_flag),
         deltas: Rc::clone(&channel),
@@ -4161,6 +4569,12 @@ fn run_turn(
         // stderr line keeps the client's side debuggable.
         eprintln!("dsh-rs serve: turn {turn} of {session_id} ended with an error: {error}");
     }
+    // The 2026-12-26 task: the turn's end — the pulse goes idle, whatever
+    // the turn ended with.
+    pulse
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .enter(PulsePhase::Idle);
     // Piece: background commands: the loop drained the job events at every
     // tool-call boundary; whatever the turn left behind (a settlement that
     // landed between the last call and the turn's end) drains here, before

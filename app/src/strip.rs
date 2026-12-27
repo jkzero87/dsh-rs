@@ -10,7 +10,7 @@ use gpui_kit::component::SemanticThemeTokens;
 /// every text its explicit colour — [`strip_tooltip_lines`] is the single
 /// source the contrast test in layout_test.rs walks.
 pub(crate) struct StripTooltip {
-    text: String,
+    pub(crate) text: String,
 }
 
 /// The tooltip's text as it draws: one line with its explicit colour.
@@ -155,6 +155,9 @@ fn row1_baseline(window: &Window) -> (Pixels, Pixels, Pixels) {
 fn strip_cell(
     cell: &str,
     label: &str,
+    // The 2026-12-26 task: the element beside the label (the narrow
+    // dock's SPEED lamp); `None` keeps today's label-first row.
+    lead: Option<Div>,
     detail_muted: String,
     value: String,
     value_color: Hsla,
@@ -206,6 +209,10 @@ fn strip_cell(
                         .items_start()
                         .min_w_0()
                         .gap_3()
+                        // The 2026-12-26 task: the lamp beside the label
+                        // in the narrow dock — first in the row, before
+                        // the SPEED word.
+                        .when_some(lead, |this, lead| this.child(lead))
                         .child(
                             div()
                                 .on_prepaint(probe_hook(
@@ -690,6 +697,11 @@ fn speed_gauge_row(
     step_rates: &[u32],
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     window: &Window,
+    // The 2026-12-26 task: the lamp in the corner beside the dial — the
+    // element already carries its own tooltip; and the time in the
+    // current phase ("8s", "3m"), bottom left, only while a turn runs.
+    pulse_lamp: AnyElement,
+    pulse_time: Option<String>,
     // The 2026-12-26 task: whether the gauge draws the needle layers —
     // the needle, the rate number and the hub cap. `false` when the
     // needle rides its own view, the sibling of this window's chat: the
@@ -879,6 +891,10 @@ fn speed_gauge_row(
         .flex()
         .flex_row()
         .items_center()
+        // The 2026-12-26 task: the lamp and the phase time hang absolute
+        // in the cell's corners — they never take part in the layout, so
+        // they never touch the dial.
+        .relative()
         .bg(linear_gradient(
             180.,
             linear_color_stop(theme::dock_cell_speed_tint(), 0.),
@@ -888,6 +904,32 @@ fn speed_gauge_row(
         .child(gauge_el)
         .child(div().w(px(18.)).flex_shrink_0())
         .child(column)
+        // The lamp: 8 px from the left and the top, in the empty corner
+        // beside the dial.
+        .child(
+            div()
+                .on_prepaint(probe_hook(probe, "cell-speed-lamp".into()))
+                .absolute()
+                .left(px(8.))
+                .top(px(8.))
+                .child(pulse_lamp),
+        )
+        // The time in the current phase: bottom left corner, 14 px,
+        // muted — only while a turn runs.
+        .when_some(pulse_time, |cell, text| {
+            cell.child(
+                div()
+                    .on_prepaint(probe_hook(probe, "cell-speed-time".into()))
+                    .absolute()
+                    .left(px(14.))
+                    .bottom(px(14.))
+                    .whitespace_nowrap()
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .text_color(theme::dock_cell_muted())
+                    .child(text),
+            )
+        })
 }
 
 /// One of the two 40 px rows of the wide dock's SPEED column: the name
@@ -2070,6 +2112,7 @@ impl ChatView {
         let context_cell = strip_cell(
             "context",
             "CONTEXT",
+            None,
             context_muted,
             context_value,
             context_color,
@@ -2128,10 +2171,46 @@ impl ChatView {
             0.0
         };
         let needle_t = self.needle_epoch.elapsed().as_secs_f32();
+        // The 2026-12-26 task: the lamp in the SPEED cell — its state comes
+        // from the last `session/pulse` answer, its age, the model server's
+        // state and the approval wait ([`crate::pulse::lamp_state`]); the
+        // glow beats for 600 ms after every answer; the tooltip carries the
+        // lamp's sentence. The narrow dock places the lamp beside the SPEED
+        // label, the wide dock in the corner beside the dial, with the time
+        // in the current phase at the bottom left while a turn runs.
+        let pulse_now = Instant::now();
+        let pulse_state = self.pulse_state();
+        let (pulse_answer, pulse_age) = self.pulse_answer_age();
+        let pulse_glow = match &self.pulse_answer {
+            Some((_, at)) if pulse_now.duration_since(*at) < pulse::PULSE_GLOW => {
+                composer::GLOW_BEAT
+            }
+            _ => composer::GLOW_BASE,
+        };
+        let pulse_tooltip = pulse::lamp_tooltip(&pulse_state, pulse_answer, pulse_age);
+        let pulse_time = if self.active_running() {
+            pulse_answer.map(|answer| pulse::phase_text(answer.phase_ms))
+        } else {
+            None
+        };
         let speed_cell = if narrow {
             strip_cell(
                 "speed",
                 "SPEED",
+                // The lamp beside the SPEED label — no time in the narrow
+                // dock.
+                Some(
+                    div()
+                        .on_prepaint(probe_hook(
+                            &probe,
+                            "cell-speed-lamp".into(),
+                        ))
+                        .child(pulse::lamp_element(
+                            &pulse_state,
+                            pulse_glow,
+                            Some(pulse_tooltip),
+                        )),
+                ),
                 String::new(),
                 speed_value,
                 theme::nn_ink(),
@@ -2158,6 +2237,10 @@ impl ChatView {
                 &step_rates,
                 &probe,
                 window,
+                // The lamp: [`speed_gauge_row`] places it absolute in the
+                // corner beside the dial, probes it as `cell-speed-lamp`.
+                pulse::lamp_element(&pulse_state, pulse_glow, Some(pulse_tooltip)),
+                pulse_time,
                 // The 2026-12-26 task: the gauge skips the needle layers
                 // while the needle rides its own view — [`ChatView::render`]
                 // wrote [`ChatView::needle_on_top_now`] this frame; off the
