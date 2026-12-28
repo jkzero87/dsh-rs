@@ -28,7 +28,7 @@ fn a_good_plan_parses_and_the_board_gives_the_two_agents_different_tasks() {
 #[test]
 fn a_plan_with_several_faults_returns_all_of_them() {
     let text = r#"{"goal": "g", "tasks": [
-      {"title": "", "request": "", "files": [], "needs": [5], "minutes": 0},
+      {"title": "", "request": "", "files": [], "needs": [5], "minutes": 0, "gives": "g"},
       {"title": "t", "request": "r", "files": ["", "/abs.rs", "a/../b.rs", "x.rs", "x.rs"], "needs": [0, 0, 7], "minutes": -1}
     ]}"#;
     let faults = Plan::parse(text).unwrap_err();
@@ -134,7 +134,7 @@ fn a_mixed_plan_gives_the_longest_chain() {
     let text = r#"{"goal": "g", "tasks": [
       {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 3},
       {"title": "t1", "request": "r", "files": ["b.rs"], "minutes": 4},
-      {"title": "t2", "request": "r", "files": ["a.rs", "c.rs"], "minutes": 2},
+      {"title": "t2", "request": "r", "files": ["a.rs", "c.rs"], "minutes": 2, "gives": "g"},
       {"title": "t3", "request": "r", "files": ["d.rs"], "minutes": 5},
       {"title": "t4", "request": "r", "files": ["e.rs"], "needs": [2], "minutes": 1}
     ]}"#;
@@ -172,7 +172,7 @@ fn hubs_come_most_first_then_by_name() {
 fn a_whole_plan_driven_through_the_board_ends_with_every_task_joined() {
     // 0 and 1 on their own files; 2 needs 0. All reviewed (the default).
     let text = r#"{"goal": "g", "tasks": [
-      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1},
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "g"},
       {"title": "t1", "request": "r", "files": ["b.rs"], "minutes": 1},
       {"title": "t2", "request": "r", "files": ["c.rs"], "needs": [0], "minutes": 1}
     ]}"#;
@@ -216,4 +216,114 @@ fn a_whole_plan_driven_through_the_board_ends_with_every_task_joined() {
     for id in 0..b.len() {
         assert_eq!(b.state(id), State::Joined, "task {id} is not Joined");
     }
+}
+
+#[test]
+fn a_file_that_is_not_plain_relative_is_a_fault() {
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t", "request": "r", "files": ["./src/a.rs", "src//b.rs", "src/c.rs/", "src\\d.rs"], "minutes": 1}
+    ]}"#;
+    let faults = Plan::parse(text).unwrap_err();
+    assert_eq!(
+        faults,
+        vec![
+            "task 0: file 0 \"./src/a.rs\" must be written \"src/a.rs\"",
+            "task 0: file 1 \"src//b.rs\" must be written \"src/b.rs\"",
+            "task 0: file 2 \"src/c.rs/\" must be written \"src/c.rs\"",
+            "task 0: file 3 \"src\\d.rs\" is not plain relative",
+        ]
+    );
+}
+
+#[test]
+fn two_tasks_that_write_the_same_file_in_two_ways_never_pass_parse() {
+    // One task on "src/a.rs", another on "./src/a.rs": the second is a fault.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "a", "request": "r", "files": ["src/a.rs"], "minutes": 1},
+      {"title": "b", "request": "r", "files": ["./src/a.rs"], "minutes": 1}
+    ]}"#;
+    assert!(Plan::parse(text).is_err());
+    // In the same file list they also keep the appears twice fault.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "a", "request": "r", "files": ["src/a.rs", "./src/a.rs"], "minutes": 1}
+    ]}"#;
+    let faults = Plan::parse(text).unwrap_err();
+    assert_eq!(
+        faults,
+        vec![
+            "task 0: file 1 \"./src/a.rs\" must be written \"src/a.rs\"",
+            "task 0: file 1 appears twice",
+        ]
+    );
+}
+
+#[test]
+fn a_needed_task_that_says_nothing_about_what_it_gives_is_a_fault() {
+    // One task that needs it.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1},
+      {"title": "t1", "request": "r", "files": ["b.rs"], "needs": [0], "minutes": 1}
+    ]}"#;
+    let faults = Plan::parse(text).unwrap_err();
+    assert_eq!(
+        faults,
+        vec!["task 0: tasks 1 need it but it does not say what it gives"]
+    );
+    // Two tasks that need it, once, naming both.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "  "},
+      {"title": "t1", "request": "r", "files": ["b.rs"], "needs": [0], "minutes": 1},
+      {"title": "t2", "request": "r", "files": ["c.rs"], "needs": [0], "minutes": 1}
+    ]}"#;
+    let faults = Plan::parse(text).unwrap_err();
+    assert_eq!(
+        faults,
+        vec!["task 0: tasks 1, 2 need it but it does not say what it gives"]
+    );
+    // None when the needed task says what it gives.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "fn a()"},
+      {"title": "t1", "request": "r", "files": ["b.rs"], "needs": [0], "minutes": 1}
+    ]}"#;
+    assert!(Plan::parse(text).is_ok());
+    // A need that is not a lower id already has its fault and does not count.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1},
+      {"title": "t1", "request": "r", "files": ["b.rs"], "needs": [1], "minutes": 1}
+    ]}"#;
+    let faults = Plan::parse(text).unwrap_err();
+    assert_eq!(faults, vec!["task 1: need 1 is not a lower id"]);
+}
+
+#[test]
+fn brief_is_the_text_the_agent_gets() {
+    let text = r#"{"goal": "ship", "tasks": [
+      {"title": "parse", "request": "read it", "files": ["src/a.rs"], "minutes": 1, "gives": "fn parse() -> Plan"},
+      {"title": "check", "request": "check it", "files": ["src/b.rs"], "minutes": 1, "gives": "fn check() -> bool"},
+      {"title": "join", "request": "join them", "files": ["src/c.rs"], "needs": [0, 1], "minutes": 1, "gives": "fn join()"},
+      {"title": "solo", "request": "do it", "files": ["src/d.rs"], "minutes": 1}
+    ]}"#;
+    let plan = Plan::parse(text).unwrap();
+    // A task with two needs and a gives.
+    assert_eq!(
+        plan.brief(2),
+        "goal: ship\n\
+         title: join\n\
+         request: join them\n\
+         files: \"src/c.rs\", and do not change any other file\n\
+         needs task 0: title: parse\n\
+         gives: fn parse() -> Plan\n\
+         needs task 1: title: check\n\
+         gives: fn check() -> bool\n\
+         gives: fn join()"
+    );
+    // A task with no needs and no gives: the parts with nothing to say are
+    // left out.
+    assert_eq!(
+        plan.brief(3),
+        "goal: ship\n\
+         title: solo\n\
+         request: do it\n\
+         files: \"src/d.rs\", and do not change any other file"
+    );
 }

@@ -4,7 +4,8 @@
 //! it finds, so the model can read them and correct its own plan.
 //!
 //! The id of a task is its place in the list, from 0. `needs` may be missing
-//! (empty) and `review` may be missing (true); unknown fields are a fault.
+//! (empty), `review` may be missing (true), `gives` may be missing (empty) and
+//! unknown fields are a fault.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path};
@@ -27,6 +28,10 @@ pub struct PlanTask {
     /// Whether the other agent reviews it; true when missing.
     #[serde(default = "default_review")]
     pub review: bool,
+    /// The exact names and signatures the task leaves for the tasks that
+    /// need it; empty when missing.
+    #[serde(default)]
+    pub gives: String,
 }
 
 fn default_review() -> bool {
@@ -55,6 +60,29 @@ impl Plan {
         for (id, task) in plan.tasks.iter().enumerate() {
             check_task(id, task, &mut faults);
         }
+        // A task that another task needs must say what it gives: one fault on
+        // the needed task, naming the tasks that need it. A need that is not a
+        // lower id already has its fault and does not count here.
+        let mut needers: Vec<Vec<usize>> = vec![Vec::new(); plan.tasks.len()];
+        for (id, task) in plan.tasks.iter().enumerate() {
+            for need in &task.needs {
+                if *need < id {
+                    needers[*need].push(id);
+                }
+            }
+        }
+        for (id, tasks) in needers.iter().enumerate() {
+            if !tasks.is_empty() && plan.tasks[id].gives.trim().is_empty() {
+                let list = tasks
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                faults.push(format!(
+                    "task {id}: tasks {list} need it but it does not say what it gives"
+                ));
+            }
+        }
         if faults.is_empty() {
             Ok(plan)
         } else {
@@ -74,6 +102,41 @@ impl Plan {
             )?;
         }
         Ok(board)
+    }
+
+    /// The text an agent gets to do task `id`: plain English with short
+    /// labelled parts. A part with nothing to say is left out.
+    pub fn brief(&self, id: usize) -> String {
+        let task = &self.tasks[id];
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(format!("goal: {}", self.goal));
+        parts.push(format!(
+            "title: {}\nrequest: {}",
+            task.title, task.request
+        ));
+        if !task.files.is_empty() {
+            let files = task
+                .files
+                .iter()
+                .map(|file| format!("\"{file}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "files: {files}, and do not change any other file"
+            ));
+        }
+        for need in &task.needs {
+            let other = &self.tasks[*need];
+            let mut part = format!("needs task {need}: title: {}", other.title);
+            if !other.gives.trim().is_empty() {
+                part.push_str(&format!("\ngives: {}", other.gives));
+            }
+            parts.push(part);
+        }
+        if !task.gives.trim().is_empty() {
+            parts.push(format!("gives: {}", task.gives));
+        }
+        parts.join("\n")
     }
 
     /// The measure of the plan. Minutes are writing only: reviews and joins
@@ -172,17 +235,18 @@ fn better(a: &(f64, Vec<usize>), b: &(f64, Vec<usize>)) -> bool {
 /// Every fault of task `id`, in field order.
 fn check_task(id: usize, task: &PlanTask, faults: &mut Vec<String>) {
     let mut note = |msg: String| faults.push(format!("task {id}: {msg}"));
-    if task.title.is_empty() {
+    if task.title.trim().is_empty() {
         note("empty title".to_string());
     }
-    if task.request.is_empty() {
+    if task.request.trim().is_empty() {
         note("empty request".to_string());
     }
     if task.files.is_empty() {
         note("no files".to_string());
     }
-    let mut seen_files: HashSet<&str> = HashSet::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
     for (j, file) in task.files.iter().enumerate() {
+        let mut plain: Option<String> = None;
         if file.is_empty() {
             note(format!("file {j} is empty"));
         } else if Path::new(file).is_absolute() {
@@ -192,8 +256,24 @@ fn check_task(id: usize, task: &PlanTask, faults: &mut Vec<String>) {
             .any(|c| c == Component::ParentDir)
         {
             note(format!("file {j} has a .. part"));
+        } else if file.contains('\\') {
+            note(format!("file {j} \"{file}\" is not plain relative"));
+        } else {
+            plain = plain_form(file);
+            match &plain {
+                None => note(format!("file {j} \"{file}\" is not plain relative")),
+                Some(plain) => {
+                    if plain != file {
+                        note(format!(
+                            "file {j} \"{file}\" must be written \"{plain}\""
+                        ));
+                    }
+                }
+            }
         }
-        if !seen_files.insert(file.as_str()) {
+        // The same file seen once under another spelling counts as twice.
+        let key = plain.unwrap_or_else(|| file.to_string());
+        if !seen_files.insert(key) {
             note(format!("file {j} appears twice"));
         }
     }
@@ -212,4 +292,22 @@ fn check_task(id: usize, task: &PlanTask, faults: &mut Vec<String>) {
             task.minutes
         ));
     }
+}
+
+/// The plain relative form of `file`: the parts that are not empty and not
+/// ".", joined with "/". None when there is no plain form: a backslash (a
+/// legal character of a name, so it cannot be removed) or nothing left. The
+/// text itself is checked, because `Path::components` hides these parts.
+fn plain_form(file: &str) -> Option<String> {
+    if file.contains('\\') {
+        return None;
+    }
+    let kept: Vec<&str> = file
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    Some(kept.join("/"))
 }
