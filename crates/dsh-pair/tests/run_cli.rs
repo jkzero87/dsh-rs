@@ -13,6 +13,11 @@ fn fake() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.sh"))
 }
 
+/// The real binary of the tests.
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_dsh-pair"))
+}
+
 /// Runs git in `dir` and panics when it fails.
 fn git(dir: &std::path::Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -291,6 +296,51 @@ fn the_arguments_are_the_one_parser() {
     args.insert(0, plan.clone());
     cmd(args).unwrap();
     assert_eq!(commits(&t.main_repo()), 2, "the agent commit is missing");
+}
+
+/// No global identity in sight: git config user.email exits 1 when nothing
+/// is set, and the run sets the identity of dsh-pair in the copies instead
+/// of failing. The binary runs as a child process with HOME,
+/// XDG_CONFIG_HOME and GIT_CONFIG_NOSYSTEM scrubbed, so no global identity
+/// is seen; any other git error stays an Err.
+#[test]
+fn no_identity_is_set_in_the_copies_not_an_error() {
+    let t = Temp::new("identity");
+    let plan = t.plan("p", &[("one", "a.txt", false)]);
+    let nohome = t.root.join("nohome");
+    std::fs::create_dir_all(&nohome).unwrap();
+    let out = Command::new(bin())
+        .args([
+            "run",
+            "--repo",
+            t.main_repo().to_str().unwrap(),
+            "--home",
+            t.home().to_str().unwrap(),
+            "--agent-bin",
+            fake().to_str().unwrap(),
+            "--url-a",
+            "fake:write",
+            "--url-b",
+            "fake:write",
+            plan.as_str(),
+        ])
+        .env("HOME", &nohome)
+        .env("XDG_CONFIG_HOME", nohome.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The commits of the run carry the identity the copies set.
+    let author = git(&t.main_repo(), &["log", "--pretty=format:%an <%ae>", "-1"]);
+    assert_eq!(
+        author.trim(),
+        "dsh-pair <dsh-pair@localhost>",
+        "the identity of the commits is not the one set"
+    );
 }
 
 /// A home cut halfway must start clean: before the pair starts, a and b

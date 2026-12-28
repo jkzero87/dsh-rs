@@ -63,11 +63,13 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         hands.reset(agent, "origin/main")?;
     }
     // The identity of the commits is the user's: it is set in the copies
-    // only when git config gives nothing there.
+    // only when git config gives nothing there. git config exits 1 when
+    // the key is not set — nothing there — and the identity of dsh-pair
+    // is set then; any other git error stays an Err.
     for name in ["a", "b", "join"] {
         let dir = home.join(name);
-        let email = git(&dir, &["config", "user.email"])?;
-        if email.trim().is_empty() {
+        let email = config_get(&dir, "user.email")?;
+        if email.map(|e| e.trim().is_empty()).unwrap_or(true) {
             git(&dir, &["config", "user.name", "dsh-pair"])?;
             git(&dir, &["config", "user.email", "dsh-pair@localhost"])?;
         }
@@ -166,24 +168,47 @@ fn parse(args: &[String]) -> Result<(String, String, String, String, String, Vec
 
 /// Runs git in `dir`; Ok carries git's stdout, Err carries git's own text.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("git")
+    let out = git_out(dir, args)?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(fail_text(args, &out))
+    }
+}
+
+/// git config <key> in `dir`: Ok(None) when the key is not set — git
+/// exits 1 and says nothing — and Ok(Some) with git's stdout when it is
+/// set. Any other git error is an Err with git's own text.
+fn config_get(dir: &Path, key: &str) -> Result<Option<String>, String> {
+    let out = git_out(dir, &["config", key])?;
+    match out.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
+        Some(1) => Ok(None),
+        _ => Err(fail_text(&["config", key], &out)),
+    }
+}
+
+/// git in `dir` with separate arguments, never through a shell; the output,
+/// and a spawn failure as an Err.
+fn git_out(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    std::process::Command::new("git")
         .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(dir)
         .output()
-        .map_err(|e| format!("cannot run git in {}: {e}", dir.display()))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        .map_err(|e| format!("cannot run git in {}: {e}", dir.display()))
+}
+
+/// The error text of a failed git run: git's own text, with the command.
+fn fail_text(args: &[&str], out: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let text = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
     } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let text = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("exited with {}", out.status)
-        };
-        Err(format!("git {}: {text}", args.join(" ")))
-    }
+        format!("exited with {}", out.status)
+    };
+    format!("git {}: {text}", args.join(" "))
 }
