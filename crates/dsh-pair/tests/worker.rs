@@ -139,3 +139,65 @@ fn verdict_zero_and_words_after_the_number_are_errors() {
     assert!(review_verdict(&format!("{list}FAULTS: 0")).is_err());
     assert!(review_verdict(&format!("{list}FAULTS: 2 extra words")).is_err());
 }
+
+/// The heading in its other forms: with # before it, or with * or `
+/// around it.
+#[test]
+fn verdict_heading_forms() {
+    for heading in ["# REQUESTED:", "#REQUESTED:", "*REQUESTED:*", "`REQUESTED:`"] {
+        let answer = format!("{heading}\n- one => a.txt:1\nFAULTS: none");
+        assert_eq!(review_verdict(&answer), Ok(None), "heading {heading}");
+    }
+}
+
+/// The list in its other forms: a "* " bullet counts like a "- " one, and
+/// an empty line does not end the list.
+#[test]
+fn verdict_list_forms() {
+    let answer = "REQUESTED:\n\n- one => a.txt:1\n* two => b.txt:2\n\nFAULTS: none";
+    assert_eq!(review_verdict(answer), Ok(None));
+    // A bullet without "=>" is a fault, not a thing requested: a list
+    // with only those is still empty.
+    let err =
+        review_verdict("REQUESTED:\n* a.txt:1: the fault\n- one\nFAULTS: none").unwrap_err();
+    assert!(err.contains("empty"), "the reason is missing: {err}");
+}
+
+/// The MISSING tail in its other forms: * or ` around the word, or a full
+/// stop after it.
+#[test]
+fn verdict_missing_forms() {
+    for tail in ["=> *MISSING*", "=> `MISSING`", "=> MISSING."] {
+        let answer = format!("REQUESTED:\n- one {tail}\nFAULTS: none");
+        assert_eq!(
+            review_verdict(&answer),
+            Ok(Some(answer.to_string())),
+            "tail {tail}"
+        );
+    }
+}
+
+/// The last line in its other forms: * or ` around the whole line.
+#[test]
+fn verdict_last_line_forms() {
+    for last in ["*FAULTS: none*", "`FAULTS: none`"] {
+        let answer = format!("REQUESTED:\n- one => a.txt:1\n{last}");
+        assert_eq!(review_verdict(&answer), Ok(None), "last {last}");
+    }
+    for last in ["*FAULTS: 1*", "`FAULTS: 2`"] {
+        let answer = format!("REQUESTED:\n- one => a.txt:1\n{last}");
+        assert_eq!(
+            review_verdict(&answer),
+            Ok(Some(answer.to_string())),
+            "last {last}"
+        );
+    }
+}
+
+/// The forms together: a # heading, an empty line, a "* " bullet with a
+/// *MISSING* tail and a `FAULTS: <number>` line.
+#[test]
+fn verdict_forms_together() {
+    let answer = "# REQUESTED:\n\n* one => *MISSING*\n`FAULTS: 1`";
+    assert_eq!(review_verdict(answer), Ok(Some(answer.to_string())));
+}

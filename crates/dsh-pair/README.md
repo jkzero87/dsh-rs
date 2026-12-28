@@ -176,6 +176,9 @@ main only the work of the plan.
   Ti, one engine shared by both agents): the plan took 1.4 minutes and
   needed no correction; the run wrote, reviewed and joined 2 tasks in about
   10.5 minutes, 2 joins, no fixes, nobody stepped in.
-- That run says nothing about speed: one engine keeps one conversation, so
-  each turn re-reads the whole of it — 15,000 to 45,000 tokens a step, a
-  step taking 6 to 18 seconds; one engine per agent avoids it.
+- Since 2026-12-28 the engine parks the other conversation in RAM. In the
+  first real run both agents, working at once, read again 15,030 tokens a
+  step on average (47 steps); in the second, 2,115 (126 steps). A step took
+  about the same, 5 to 7 seconds, because the agents still take turns on
+  one card. The second run: 2 tasks that share no file, both written at the
+  same time, 16.1 minutes, 2 joins, no fixes.

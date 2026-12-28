@@ -135,13 +135,15 @@ pub fn review_prompt(brief: &str, diff_path: &str) -> String {
     )
 }
 
-/// The verdict of a review answer, judged in this order. The old errors
-/// come first and keep behaving as today: the last line that is not empty,
-/// trimmed, with no FAULTS line, a 0, or words after the number is an Err.
-/// Then the REQUESTED list: an answer with no REQUESTED: line, or with one
-/// that holds no "- " line, is not a verdict either. Then the verdict:
-/// Ok(None) when the last line is exactly "FAULTS: none" and no line ends
-/// in "=> MISSING"; Ok(Some(answer)) when the last line is "FAULTS:
+/// The verdict of a review answer, judged by its content, not its form.
+/// The old errors come first and keep behaving as today: the last line that
+/// is not empty, trimmed, with no FAULTS line, a 0, or words after the
+/// number is an Err. The heading and the last line accept the same content
+/// in other forms: the REQUESTED: line also with # before it, or with * or
+/// ` around it; the FAULTS line also with * or ` around the whole line.
+/// Then the verdict: Ok(None) when the last line is "FAULTS: none" and no
+/// line ends in "=> MISSING" — the tail also with * or ` around the word or
+/// a full stop after it; Ok(Some(answer)) when the last line is "FAULTS:
 /// <number>" with the number at least 1 — the report is the whole answer —
 /// or when the last line is "FAULTS: none" but a line ends in "=> MISSING":
 /// a MISSING thing is a fault, so the review has faults.
@@ -150,11 +152,11 @@ pub fn review_verdict(answer: &str) -> Result<Option<String>, String> {
         .lines()
         .rev()
         .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim())
+        .map(|line| unwrap_mark(line.trim()))
         .unwrap_or("");
     if last == "FAULTS: none" {
         requested(answer)?;
-        if answer.lines().any(|line| line.trim_end().ends_with("=> MISSING")) {
+        if answer.lines().any(|line| ends_in_missing(line)) {
             return Ok(Some(answer.to_string()));
         }
         return Ok(None);
@@ -176,18 +178,70 @@ pub fn review_verdict(answer: &str) -> Result<Option<String>, String> {
     Err("the answer has no FAULTS line".to_string())
 }
 
-/// The REQUESTED list of an answer: Err when there is no "REQUESTED:" line
-/// or when it holds no "- " line.
+/// The line with one pair of * or ` wrapped around it stripped, then
+/// trimmed: a form of the same line, not of its content.
+fn unwrap_mark(line: &str) -> &str {
+    let line = line.trim();
+    let mut chars = line.chars();
+    let (first, last) = match (chars.next(), chars.next_back()) {
+        (Some(first), Some(last)) => (first, last),
+        _ => return line,
+    };
+    if (first == '*' || first == '`') && first == last && line.len() >= 2 {
+        return line[1..line.len() - first.len_utf8()].trim();
+    }
+    line
+}
+
+/// True when the line is the REQUESTED: heading, in any of its forms: the
+/// plain line, with # before it, or with * or ` around it.
+fn is_requested_heading(line: &str) -> bool {
+    let line = line.trim();
+    let line = line.trim_start_matches('#').trim_start();
+    unwrap_mark(line) == "REQUESTED:"
+}
+
+/// True when the line is the FAULTS line that ends the list: its trimmed
+/// content, unwrapped, starts with "FAULTS:".
+fn is_faults_line(line: &str) -> bool {
+    unwrap_mark(line.trim()).starts_with("FAULTS:")
+}
+
+/// True when the line is a thing requested: a bullet of "- " or "* " that
+/// holds "=>". A bullet without "=>" is a fault, not a thing requested.
+fn is_requested_item(line: &str) -> bool {
+    let line = line.trim_start();
+    (line.starts_with("- ") || line.starts_with("* ")) && line.contains("=>")
+}
+
+/// True when the line ends in "=> MISSING", in any of its forms: the tail
+/// also with * or ` around the word, or a full stop after the word.
+fn ends_in_missing(line: &str) -> bool {
+    let line = line.trim_end();
+    let line = line.strip_suffix('.').unwrap_or(line).trim_end();
+    match line.rfind("=>") {
+        Some(i) => {
+            let word = unwrap_mark(line[i + 2..].trim());
+            word == "MISSING"
+        }
+        None => false,
+    }
+}
+
+/// The REQUESTED list of an answer: Err when there is no REQUESTED:
+/// heading or when it holds no item. The list is every line after the
+/// heading and before the FAULTS line that is a bullet with "=>"; empty
+/// lines do not end it.
 fn requested(answer: &str) -> Result<(), String> {
-    let pos = answer
-        .lines()
-        .position(|line| line.trim() == "REQUESTED:")
+    let lines: Vec<&str> = answer.lines().collect();
+    let pos = lines
+        .iter()
+        .position(|line| is_requested_heading(line))
         .ok_or("the answer has no REQUESTED: list")?;
-    let has = answer
-        .lines()
-        .skip(pos + 1)
-        .take_while(|line| !line.trim().is_empty())
-        .any(|line| line.trim_start().starts_with("- "));
+    let has = lines[pos + 1..]
+        .iter()
+        .take_while(|line| !is_faults_line(line))
+        .any(|line| is_requested_item(line));
     if has {
         Ok(())
     } else {
