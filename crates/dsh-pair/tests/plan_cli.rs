@@ -1,0 +1,147 @@
+//! The plan subcommand against the fake agent, never a model: the plan that
+//! passes is written and parses, the faults go back once when the first
+//! answer is bad, the answer inside a fence is taken from its braces, the
+//! second prompt holds the first answer and its faults, an answer that is
+//! never JSON faults after 3 sends, and a missing flag is the usage.
+
+use dsh_pair::plancmd::cmd;
+use std::path::PathBuf;
+
+/// The fake agent of the tests.
+fn fake() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.sh"))
+}
+
+/// A temp folder, removed when the test ends.
+struct Temp {
+    root: PathBuf,
+}
+
+impl Temp {
+    fn new(name: &str) -> Temp {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dsh-pair-plan-cli-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // The plan command compares git status before and after every call:
+        // the repo is a git repo, and the fake's own files are ignored so
+        // they never read as a change of the repo.
+        let st = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        std::fs::write(
+            root.join(".gitignore"),
+            ".fake-count\n.fake-prompts\nfake.txt\n",
+        )
+        .unwrap();
+        Temp { root }
+    }
+
+    fn arg(&self, name: &str) -> String {
+        self.root.join(name).display().to_string()
+    }
+
+    fn args(&self, url: &str) -> Vec<String> {
+        vec![
+            "--repo".into(),
+            self.root.display().to_string(),
+            "--agent-bin".into(),
+            fake().display().to_string(),
+            "--url".into(),
+            url.into(),
+            "--out".into(),
+            self.arg("plan.json"),
+            "ship it".into(),
+        ]
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The plan that passes: written to --out, parses with Plan::parse, and the
+/// goal of the plan is the goal of the file.
+#[test]
+fn the_plan_that_passes_is_written() {
+    let t = Temp::new("plan");
+    cmd(t.args("fake:plan")).unwrap();
+    let text = std::fs::read_to_string(t.root.join("plan.json")).unwrap();
+    let plan = dsh_pair::plan::Plan::parse(&text).unwrap();
+    assert_eq!(plan.goal, "ship");
+    assert_eq!(plan.tasks.len(), 2);
+}
+
+/// The answer inside a fence with words around it: the program takes it from
+/// the first { to the last } and the plan passes.
+#[test]
+fn the_answer_inside_a_fence_is_taken() {
+    let t = Temp::new("fenced");
+    cmd(t.args("fake:plan-fenced")).unwrap();
+    let text = std::fs::read_to_string(t.root.join("plan.json")).unwrap();
+    let plan = dsh_pair::plan::Plan::parse(&text).unwrap();
+    assert_eq!(plan.goal, "ship");
+}
+
+/// The faults of the first answer go back once: the plan written is valid.
+#[test]
+fn the_faults_go_back_once() {
+    let t = Temp::new("once-bad");
+    cmd(t.args("fake:plan-once-bad")).unwrap();
+    let text = std::fs::read_to_string(t.root.join("plan.json")).unwrap();
+    dsh_pair::plan::Plan::parse(&text).unwrap();
+    // The second prompt holds the first answer and its faults, and asks for
+    // the whole plan corrected.
+    let prompts = std::fs::read_to_string(t.root.join(".fake-prompts")).unwrap();
+    let mut calls: Vec<&str> = prompts.split("\n@@@\n").collect();
+    calls.pop(); // the empty part after the last @@@
+    assert_eq!(calls.len(), 2, "the loop ran {} times", calls.len());
+    assert!(calls[1].contains("{"), "the first answer is missing");
+    assert!(
+        calls[1].contains("the answer has no JSON"),
+        "the faults are missing: {}",
+        calls[1]
+    );
+    assert!(
+        calls[1].contains("Correct the whole plan"),
+        "the correction ask is missing"
+    );
+}
+
+/// An answer that is never JSON: Err carrying the faults after 3 sends.
+/// The fake prints the task text, which is the prompt; the schema inside it
+/// is taken as the JSON and faults as invalid JSON.
+#[test]
+fn the_faults_go_back_three_times() {
+    let t = Temp::new("other");
+    let err = cmd(t.args("fake:other")).unwrap_err();
+    assert!(
+        err.contains("expected value"),
+        "the faults are missing: {err}"
+    );
+}
+
+/// A missing flag is the usage.
+#[test]
+fn a_missing_flag_is_the_usage() {
+    let t = Temp::new("usage");
+    let mut args = t.args("fake:plan");
+    let at = args.iter().position(|a| a == "--url").unwrap();
+    args.drain(at..at + 2);
+    let err = cmd(args).unwrap_err();
+    assert_eq!(
+        err,
+        "usage: dsh-pair plan --repo DIR --agent-bin FILE --url URL --out FILE \"GOAL\""
+    );
+}

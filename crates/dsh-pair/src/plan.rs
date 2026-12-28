@@ -10,12 +10,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Board, BoardError};
 
 /// One task of a plan.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanTask {
     pub title: String,
@@ -39,7 +39,7 @@ fn default_review() -> bool {
 }
 
 /// One big goal split into tasks.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
     pub goal: String,

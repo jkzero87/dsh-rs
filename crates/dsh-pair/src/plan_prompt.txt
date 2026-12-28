@@ -1,0 +1,26 @@
+Read the code in this repo first. Change no file.
+Your answer is only the JSON of the plan, nothing else.
+
+GOAL
+{goal}
+
+SCHEMA
+{"goal": string, "tasks": [{"title": string, "request": string, "files": [string], "needs": [number], "minutes": number, "review": boolean, "gives": string}]}
+- goal: the whole goal of the plan, one string.
+- title: the short name of the task.
+- request: what the task builds, how it behaves, which errors it handles and which tests prove it. How the task works inside goes in request, not in gives.
+- files: the paths the task touches, plain and relative to the repo root.
+- needs: the ids of the tasks this one cannot start without; may be missing, then empty.
+- minutes: the writing time of the task, above 0.
+- review: whether the other agent reviews it; may be missing, then true.
+- gives: the exact signatures the task leaves for the tasks that need it; may be missing, then empty.
+
+RULES FOR THE SPLIT
+- An agent starts every task from zero and must read the code first, so a task has to be big enough to be worth that. Join small pieces. Do not split for the sake of splitting; a goal that is one piece is a plan with one task.
+- One task can be finished and tested alone, in files of its own, with its tests in a test file of its own.
+- A file has one owner. When several tasks would touch the same file, one task owns it and the others need that task.
+- When many tasks depend on the same new names, the first task can make the new files with their exact signatures and empty bodies, so everything compiles and the others can start at the same time.
+- gives has the exact signatures, complete enough to write code against them without seeing the other file. How the task works inside goes in request, not in gives.
+- A task needs another one only when it truly cannot start without it.
+- The agent that does the task sees only its title, request, files, what it receives and what it must leave. request says what to build, how it behaves, which errors it handles and which tests prove it.
+- Check every name against the code.

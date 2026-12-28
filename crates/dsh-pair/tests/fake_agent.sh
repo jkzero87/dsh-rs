@@ -2,8 +2,8 @@
 # fake_agent — the fake agent the dsh-pair tests use, never a model.
 # argv: exec --cwd DIR --effort high --base-url URL [--max-steps N] TASK,
 # TASK is the last argument. Behavior by URL substring, in this order:
-# plan-once-bad, plan, review-fault, review-bad, fail, slow, leaves, write;
-# any other URL prints the TASK text.
+# plan-once-bad, plan-fenced, plan, review-fault, review-bad, fail, slow,
+# leaves, write; any other URL prints the TASK text.
 set -u
 
 [ "${1:-}" = "exec" ] || {
@@ -46,11 +46,18 @@ case "$url" in
     n=$(cat "$count_file" 2>/dev/null || echo 0)
     n=$((n + 1))
     echo "$n" >"$count_file"
+    # The prompt of this call, so a test can read what the loop sent back.
+    printf '%s\n@@@\n' "$task" >>"$cwd/.fake-prompts"
     if [ "$n" -eq 1 ]; then
         printf '{\n'
     else
         printf '%s\n' "$PLAN"
     fi
+    ;;
+*plan-fenced*)
+    # The plan inside a fence, with words around it: the program must take
+    # from the first { to the last } of the answer.
+    printf 'Here is the plan:\n```json\n%s\n```\nHope it helps.\n' "$PLAN"
     ;;
 *plan*)
     printf '%s\n' "$PLAN"
