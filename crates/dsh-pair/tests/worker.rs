@@ -66,6 +66,15 @@ fn review_prompt_asks_the_requested_list_before_anything_else() {
     assert!(prompt.contains("counted in the FAULTS line"));
 }
 
+/// The review prompt says an example written in the request is a thing
+/// requested too, wherever it is in the text.
+#[test]
+fn review_prompt_says_examples_are_requested() {
+    let prompt = review_prompt("the brief", "/tmp/review-0.diff");
+    assert!(prompt.contains("An example written in the request is a thing requested too"));
+    assert!(prompt.contains("wherever it is in the text"));
+}
+
 /// A clean answer: a full REQUESTED: list and "FAULTS: none", nothing
 /// MISSING, is clean.
 #[test]
@@ -200,4 +209,56 @@ fn verdict_last_line_forms() {
 fn verdict_forms_together() {
     let answer = "# REQUESTED:\n\n* one => *MISSING*\n`FAULTS: 1`";
     assert_eq!(review_verdict(answer), Ok(Some(answer.to_string())));
+}
+
+/// The heading wrapped in a full bold pair: **REQUESTED:** counts.
+#[test]
+fn verdict_double_mark_heading() {
+    let answer = "**REQUESTED:**\n- one => a.txt:1\nFAULTS: none";
+    assert_eq!(review_verdict(answer), Ok(None));
+}
+
+/// The heading a level-2 mark with a full bold pair: ## **REQUESTED:**
+/// counts.
+#[test]
+fn verdict_h2_double_mark_heading() {
+    let answer = "## **REQUESTED:**\n- one => a.txt:1\nFAULTS: none";
+    assert_eq!(review_verdict(answer), Ok(None));
+}
+
+/// The bold around the word only, the colon outside: **REQUESTED**: counts.
+#[test]
+fn verdict_bold_heading_colon_outside() {
+    let answer = "**REQUESTED**:\n- one => a.txt:1\nFAULTS: none";
+    assert_eq!(review_verdict(answer), Ok(None));
+}
+
+/// The MISSING tail in a full bold pair, with a full stop after it, or the
+/// whole bullet wrapped: each is a MISSING thing, so the review has faults.
+#[test]
+fn verdict_double_mark_missing_forms() {
+    for tail in ["- one => **MISSING**", "- one => **MISSING**.", "- **one => MISSING**"] {
+        let answer = format!("REQUESTED:\n{tail}\nFAULTS: none");
+        assert_eq!(
+            review_verdict(&answer),
+            Ok(Some(answer.to_string())),
+            "tail {tail}"
+        );
+    }
+}
+
+/// The FAULTS line in a full bold pair, the marks only around the word, and
+/// a bold count: each is read as its plain form.
+#[test]
+fn verdict_double_mark_faults_forms() {
+    for last in ["**FAULTS: none**", "**FAULTS:** none"] {
+        let answer = format!("REQUESTED:\n- one => a.txt:1\n{last}");
+        assert_eq!(review_verdict(&answer), Ok(None), "last {last}");
+    }
+    let answer = "REQUESTED:\n- one => a.txt:1\n**FAULTS: 2**";
+    assert_eq!(
+        review_verdict(answer),
+        Ok(Some(answer.to_string())),
+        "last **FAULTS: 2**"
+    );
 }

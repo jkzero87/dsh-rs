@@ -12,7 +12,9 @@ How to review: follow each thing the user can do, from the action to its result,
 - Where do the size, the position and the value of each thing come from, and how often does each piece of work run? Follow each one to the line that gives it.
 Passing tests prove little: ask what they do not check. Do not call a part clean unless you followed it to the end.
 
-Report only faults that a user would notice, that lose data, or that make the program slow, and anything the request asked for that is missing. No style, no names, no ideas for improvement. For each one, the worst first:
+Begin the answer with a list under the line REQUESTED:. One line for each separate thing the request asks for: "- <the thing> => <file>:<line>" when the change does it, and "- <the thing> => MISSING" when it does not. An example written in the request is a thing requested too, wherever it is in the text. A thing that is MISSING is a fault: write it among the faults. If you saw that a case is not handled, look for it in the request before you say that nobody asked for it.
+
+Then report only faults that a user would notice, that lose data, or that make the program slow. No style, no names, no ideas for improvement. For each one, the worst first:
 1. The file and the line.
 2. What the user does, and what goes wrong, with the values.
 3. The proof: the lines of code that cause it.

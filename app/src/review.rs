@@ -416,7 +416,8 @@ mod tests {
         );
     }
 
-    /// Both values are in the text and no `{` placeholder is left.
+    /// Both values are in the text, no `{` placeholder is left, and the
+    /// answer is told to begin with the REQUESTED: list.
     #[test]
     fn review_prompt_carries_both_values_and_no_placeholder() {
         let text = review_prompt("fix the bug", "/tmp/x/session-a-turn-1.diff");
@@ -429,6 +430,19 @@ mod tests {
         assert!(
             text.contains("How to review:"),
             "the review guidance is missing"
+        );
+        assert!(
+            text.contains("Begin the answer with a list under the line REQUESTED:"),
+            "the REQUESTED list rule is missing"
+        );
+        assert!(
+            text.contains("- <the thing> => <file>:<line>")
+                && text.contains("- <the thing> => MISSING"),
+            "the two REQUESTED line forms are missing"
+        );
+        assert!(
+            text.contains("An example written in the request is a thing requested too"),
+            "the examples rule is missing"
         );
         assert!(
             text.trim().ends_with("an empty list is a good answer."),
