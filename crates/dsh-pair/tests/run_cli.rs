@@ -24,6 +24,44 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// Runs git in `dir` and carries the output; the caller decides success.
+fn git_raw(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+/// Puts one state of a home cut halfway in the copy `dir`:
+/// - "detached": a detached HEAD, as a review cut left it.
+/// - "rebase": a rebase in progress that conflicted.
+/// - "cherry-pick": a cherry-pick in progress that conflicted.
+/// - "dirty": uncommitted changes and a new file.
+fn cut(dir: &std::path::Path, state: &str) {
+    match state {
+        "detached" => {
+            git_raw(dir, &["checkout", "-q", "--detach"]);
+        }
+        "rebase" | "cherry-pick" => {
+            let branch = if state == "rebase" { "side" } else { "cp" };
+            std::fs::write(dir.join("README.md"), format!("{state}\n")).unwrap();
+            git_raw(dir, &["commit", "-qam", state]);
+            git_raw(dir, &["checkout", "-q", "main"]);
+            std::fs::write(dir.join("README.md"), "main\n").unwrap();
+            git_raw(dir, &["commit", "-qam", "mainline"]);
+            let op = if state == "rebase" { "rebase" } else { "cherry-pick" };
+            let out = git_raw(dir, &[op, branch]);
+            assert!(!out.status.success(), "the {state} did not conflict");
+        }
+        "dirty" => {
+            std::fs::write(dir.join("README.md"), "dirty\n").unwrap();
+            std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// A temp folder with a main repo on main and a home folder, removed when
 /// the test ends.
 struct Temp {
@@ -214,4 +252,65 @@ fn a_home_of_a_run_that_stopped_is_used_again() {
     assert!(!events.trim().is_empty(), "events.jsonl is empty");
     assert!(!events.contains("one"), "the events of the first run are still there");
     assert!(!events.contains("two"), "the events of the first run are still there");
+}
+
+/// A home cut halfway must start clean: before the pair starts, a and b
+/// come back to branch main at what the main repo has now, with nothing
+/// left over, and ignored files such as target/ stay. Each of the three
+/// states of the cut — detached HEAD (cut during a review), a rebase or a
+/// cherry-pick in progress, uncommitted and new files — in both copies,
+/// and a dirty join copy, which starts clean by itself. Every run ends
+/// with every task Joined, or cmd is Err.
+#[test]
+fn a_home_cut_halfway_starts_clean() {
+    for state in ["detached", "rebase", "cherry-pick", "dirty"] {
+        let t = Temp::new(&format!("cut-{state}"));
+        // The first run makes the home and joins one task.
+        let plan1 = t.plan("p1", &[("one", "a.txt", false)]);
+        cmd(t.args("fake:write", "fake:write", &plan1)).unwrap();
+        // The main repo gains a .gitignore, so target/ is ignored.
+        std::fs::write(t.main_repo().join(".gitignore"), "target/\n").unwrap();
+        git(&t.main_repo(), &["add", ".gitignore"]);
+        git(&t.main_repo(), &["commit", "-qm", "ignore"]);
+        // An ignored file in both copies: it must stay through the reset.
+        for name in ["a", "b"] {
+            let dir = t.home().join(name);
+            std::fs::create_dir_all(dir.join("target")).unwrap();
+            std::fs::write(dir.join("target").join("keep.txt"), "keep\n").unwrap();
+        }
+        // The cut, in both copies.
+        cut(&t.home().join("a"), state);
+        cut(&t.home().join("b"), state);
+        // The join copy starts clean by itself: dirty it and the run must
+        // still end with every task Joined.
+        std::fs::write(t.home().join("join").join("README.md"), "dirty\n").unwrap();
+        std::fs::write(t.home().join("join").join("untracked.txt"), "new\n").unwrap();
+        // The second run over the same home.
+        let plan2 = t.plan("p2", &[("x", "x.txt", false)]);
+        cmd(t.args("fake:write", "fake:write", &plan2)).unwrap();
+        // Every task Joined — or cmd is Err — and main has the work of
+        // both plans, the ignore commit, and the second run's task.
+        assert_eq!(commits(&t.main_repo()), 4, "the commits of the two runs and the ignore");
+        let files = git(&t.main_repo(), &["ls-tree", "--name-only", "HEAD"]);
+        assert!(files.contains("x.txt"), "x.txt is missing from main");
+        // Nothing left over in the copies: branch main, clean, and the
+        // ignored file stayed.
+        for name in ["a", "b", "join"] {
+            let dir = t.home().join(name);
+            let status = git(&dir, &["status", "--porcelain"]);
+            assert!(status.trim().is_empty(), "{name} has leftovers: {status}");
+        }
+        for name in ["a", "b"] {
+            assert_eq!(
+                git(&t.home().join(name), &["branch", "--show-current"]).trim(),
+                "main",
+                "{name} is not on branch main"
+            );
+            assert!(
+                t.home().join(name).join("target").join("keep.txt").exists(),
+                "{name} lost the ignored file"
+            );
+            assert!(!t.home().join(name).join("untracked.txt").exists(), "{name} kept the new file");
+        }
+    }
 }

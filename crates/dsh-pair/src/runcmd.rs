@@ -1,9 +1,9 @@
 //! runcmd — the `run` subcommand: the plan through pair::run. The main repo
 //! is checked before anything starts: on branch main, with no changes in
 //! tracked files, naming them; then nothing has been spent. The copies under
-//! home are reused when a run stopped halfway: their commits that main never
-//! took stay out of the next run, because a step counts only what it adds
-//! on top of the commit it started from. The identity of the commits is the
+//! home are reused when a run stopped halfway, and before the pair starts a
+//! and b are brought back to branch main at what the main repo has now, so
+//! a home cut halfway starts clean. The identity of the commits is the
 //! user's: it is set in the copies only when git config gives nothing there.
 
 use std::path::Path;
@@ -50,6 +50,18 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         .map_err(|e| format!("cannot read {}: {e}", plan_path))?;
     let plan = Plan::parse(&text).map_err(|faults| faults.join("\n"))?;
     let hands = Hands::open(repo, home)?;
+    // A home cut halfway starts clean: a and b come back to branch main at
+    // what the main repo has now, with nothing left over. Each copy first
+    // fetches origin main, so the commit is there; reset then aborts a
+    // rebase or a cherry-pick in progress, checks main out forced, hard
+    // resets to the commit and cleans; ignored files such as target/ stay.
+    // The join copy starts clean by itself: a join checks it out and cleans
+    // it before every pick.
+    for agent in [crate::Agent::A, crate::Agent::B] {
+        let dir = hands.copy(agent);
+        git(&dir, &["fetch", "origin", "main"])?;
+        hands.reset(agent, "origin/main")?;
+    }
     // The identity of the commits is the user's: it is set in the copies
     // only when git config gives nothing there.
     for name in ["a", "b", "join"] {
