@@ -9,16 +9,21 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// One agent step: `bin exec --cwd cwd --effort high --base-url url
-/// --max-steps 1000 task`, the task as the last argument, in its own process
-/// group. Ok(text) only when the exit code is 0; text is stdout. Err on a
-/// spawn failure; on a non-zero exit, the message carries the exit code and
-/// the last 400 characters of stderr; and when `limit` is Some and the step
-/// has not finished by then — the whole group is killed with
-/// `kill -KILL -- -<pid>` and the message is "the step passed its limit".
-/// `limit` None waits with no time bound. The whole group is killed after
-/// every exit too, before joining the readers: an agent that exits by
-/// itself can leave a process behind that holds the pipes.
+/// One agent step: `setpriv --pdeathsig KILL -- bin exec --cwd cwd --effort
+/// high --base-url url --max-steps 1000 task`, the task as the last
+/// argument, in its own process group. The agent is started through
+/// `setpriv` (util-linux) with `--pdeathsig KILL`, so it dies with dsh-pair:
+/// a Ctrl+C or a kill of dsh-pair leaves no agent working and holding the
+/// model. setpriv execs the agent, so the pid stays the agent's and the
+/// group kill keeps working; a missing setpriv is an Err. Ok(text) only when
+/// the exit code is 0; text is stdout. Err on a spawn failure; on a non-zero
+/// exit, the message carries the exit code and the last 400 characters of
+/// stderr; and when `limit` is Some and the step has not finished by then —
+/// the whole group is killed with `kill -KILL -- -<pid>` and the message is
+/// "the step passed its limit". `limit` None waits with no time bound. The
+/// whole group is killed after every exit too, before joining the readers:
+/// an agent that exits by itself can leave a process behind that holds the
+/// pipes.
 pub fn agent_step(
     bin: &Path,
     cwd: &Path,
@@ -26,7 +31,11 @@ pub fn agent_step(
     task: &str,
     limit: Option<Duration>,
 ) -> Result<String, String> {
-    let mut child = Command::new(bin)
+    let mut child = Command::new("setpriv")
+        .arg("--pdeathsig")
+        .arg("KILL")
+        .arg("--")
+        .arg(bin)
         .arg("exec")
         .arg("--cwd")
         .arg(cwd)
@@ -42,7 +51,12 @@ pub fn agent_step(
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("cannot spawn {}: {e}", bin.display()))?;
+        .map_err(|e| {
+            format!(
+                "cannot spawn setpriv --pdeathsig KILL -- {}: {e}",
+                bin.display()
+            )
+        })?;
     let pid = child.id();
     // The two pipes are read in their own threads while the process runs, so
     // a long output never blocks it.

@@ -7,6 +7,7 @@
 use dsh_pair::plan::Plan;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// The real binary of the tests.
 fn bin() -> PathBuf {
@@ -27,6 +28,113 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
         .unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// True when the process `pid` is an agent of a step: its command line has
+/// a "--cwd" argument and one that holds `marker`. The dsh-pair process
+/// itself has no --cwd, so it never matches.
+fn is_agent(pid: u32, marker: &str) -> bool {
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let args: Vec<String> = cmdline
+        .split(|b| *b == 0)
+        .filter(|b| !b.is_empty())
+        .filter_map(|b| String::from_utf8(b.to_vec()).ok())
+        .collect();
+    args.iter().any(|a| a == "--cwd") && args.iter().any(|a| a.contains(marker))
+}
+
+/// The pid of the first agent process whose command line holds `marker`.
+fn find_agent(marker: &str) -> Option<u32> {
+    std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        .filter_map(|s| s.parse::<u32>().ok())
+        .find(|pid| is_agent(*pid, marker))
+}
+
+/// When dsh-pair dies, its agents die too: the agent is started through
+/// `setpriv --pdeathsig KILL`, so a SIGKILL of dsh-pair takes the agent
+/// within 2 s. The child the fake itself leaves behind is outside this test.
+#[test]
+fn the_agent_dies_when_dsh_pair_is_killed() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("dsh-pair-kill-{}-{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let main = root.join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["config", "user.name", "tester"]);
+    git(&main, &["config", "user.email", "tester@localhost"]);
+    std::fs::write(main.join("README.md"), "read me\n").unwrap();
+    git(&main, &["add", "README.md"]);
+    git(&main, &["commit", "-qm", "initial"]);
+    let plan_file = root.join("plan.json");
+    std::fs::write(
+        &plan_file,
+        "{\"goal\": \"ship\", \"tasks\": [\
+{\"title\": \"one\", \"request\": \"r\", \"files\": [\"a.txt\"], \"minutes\": 1, \"review\": false}]}",
+    )
+    .unwrap();
+
+    // The run starts the slow fake: it sleeps 10 s, so dsh-pair can be
+    // killed while the agent works.
+    let mut dsh = Command::new(bin())
+        .args([
+            "run",
+            "--repo",
+            main.to_str().unwrap(),
+            "--home",
+            root.join("home").to_str().unwrap(),
+            "--agent-bin",
+            fake().to_str().unwrap(),
+            "--url-a",
+            "fake:slow",
+            "--url-b",
+            "fake:slow",
+            plan_file.to_str().unwrap(),
+        ])
+        .spawn()
+        .unwrap();
+
+    // Wait for the agent to start; the fake sleeps 10 s, so there is time.
+    let marker = root.display().to_string();
+    let mut agent_pid = None;
+    for _ in 0..200 {
+        if let Some(pid) = find_agent(&marker) {
+            agent_pid = Some(pid);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let agent_pid = agent_pid.expect("the agent never started");
+
+    // SIGKILL of dsh-pair: the agent dies with it, within 2 s.
+    dsh.kill().unwrap();
+    let _ = dsh.wait();
+    let start = Instant::now();
+    let gone = loop {
+        if find_agent(&marker).is_none() {
+            break true;
+        }
+        if start.elapsed() >= Duration::from_secs(2) {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        gone,
+        "the agent {} survived the SIGKILL of dsh-pair",
+        agent_pid
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// No arguments prints the usage on stderr and exits 1.
