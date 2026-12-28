@@ -4893,3 +4893,31 @@ All with the Swift model, the D-PACE draft model and the 14 requests of `scratch
 
 - Basalt main 7dba4eec8 against 0.11.0: 205.7 against 210.3 tok/s, mean ratio 0.972 (95% 0.942 to 1.001), prompt reading 7,333 against 7,110 tok/s. Kept 0.11.0.
 - Copied text in the Rust engine: off 206.2 tok/s, from 16 matching tokens 204.6 (mean ratio 0.964, 95% 0.906 to 1.008), from 8 204.2 (0.961, 95% 0.916 to 0.999). Stays off.
+
+## Draft model: D-PACE, longer training (2026-12-27)
+
+Same data as the 300-step run: 118 agent sequences, 5.76 million tokens. 900 more steps from the 300-step weights, `--pace 0.5 --rate 1e-4 --warm 50 --windows 32 --anchors 64 --seed 1`, about 5.6 s a step.
+
+The exam, held-out sessions, tokens per round:
+
+| model | Swift texts | old texts |
+|---|---|---|
+| v3 | 3.620 | 3.903 |
+| D-PACE 300 steps | 3.779 | 4.081 |
+| D-PACE 300 + 900 steps | 3.872 | 4.187 |
+
+Free writing, 42 requests of `scratch/bench` sent twice: 2.764 tokens per round with the 300-step model and 2.766 with the longer one, with a margin of about 6% because each model writes a different text. The gain is measured in the exam, not in speed.
+
+Real use on the Rust engine that day: v3 210.7 tok/s over 566 replies, D-PACE 300 steps 241.8 tok/s over 276 replies. Different work, so it is not a controlled comparison.
+
+The longer one is in production: `Swift-Qwen4-35B-A3B-NVFP4-draftlong.basalt`.
+
+## How many drafts to verify (2026-12-27)
+
+22,069 windows with all 7 drafts verified (E5_WINDOW_LOG); rules chosen on 28 requests and checked on 14 others.
+
+Basalt's acceptance table was made for another draft model: at a stated chance of 0.8 to 0.9 it assumes 0.75 and the longer model gets 0.66; at 0.2 to 0.3 it assumes 0.12 and the model gets 0.24.
+
+A corrected table is worth +0.1% to +0.4%, depending on the assumed cost of one more row. Not adopted. A rule that knew the future would be worth +13% to +17%.
+
+The weights of both D-PACE models, the exam rows, the token tables and the prepared texts are in "/mnt/hdd/04 Proyectos/dsh-rs/2026-12-27-swift"; the training rows were deleted.
