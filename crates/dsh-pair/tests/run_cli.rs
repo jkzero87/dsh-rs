@@ -40,28 +40,67 @@ fn git_raw(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
 
 /// Puts one state of a home cut halfway in the copy `dir`:
 /// - "detached": a detached HEAD, as a review cut left it.
-/// - "rebase": a rebase in progress that conflicted.
-/// - "cherry-pick": a cherry-pick in progress that conflicted.
+/// - "rebase": a rebase in progress that conflicted: a branch with a commit
+///   that changes a line of README.md, main with a different change to the
+///   same line, then the rebase, stopped on the conflict.
+/// - "cherry-pick": the same branch, then the cherry-pick of it on main,
+///   stopped on the conflict.
 /// - "dirty": uncommitted changes and a new file.
+/// Every setup step fails the test when git fails; only the op that has to
+/// conflict carries its output. After the cut the state is asserted to be
+/// really there: rebase-merge or rebase-apply, CHERRY_PICK_HEAD, an empty
+/// branch name, or the two files in git status --porcelain.
 fn cut(dir: &std::path::Path, state: &str) {
     match state {
         "detached" => {
-            git_raw(dir, &["checkout", "-q", "--detach"]);
+            git(dir, &["checkout", "-q", "--detach"]);
+            assert!(
+                git(dir, &["branch", "--show-current"]).trim().is_empty(),
+                "the detached cut left the copy on a branch"
+            );
         }
         "rebase" | "cherry-pick" => {
             let branch = if state == "rebase" { "side" } else { "cp" };
+            // The branch, with a commit that changes a line of README.md.
+            git(dir, &["checkout", "-q", "-b", branch]);
             std::fs::write(dir.join("README.md"), format!("{state}\n")).unwrap();
-            git_raw(dir, &["commit", "-qam", state]);
-            git_raw(dir, &["checkout", "-q", "main"]);
+            git(dir, &["commit", "-qam", state]);
+            // Back to main, with a different change to the same line.
+            git(dir, &["checkout", "-q", "main"]);
             std::fs::write(dir.join("README.md"), "main\n").unwrap();
-            git_raw(dir, &["commit", "-qam", "mainline"]);
+            git(dir, &["commit", "-qam", "mainline"]);
+            // The op, which has to stop on the conflict.
             let op = if state == "rebase" { "rebase" } else { "cherry-pick" };
             let out = git_raw(dir, &[op, branch]);
             assert!(!out.status.success(), "the {state} did not conflict");
+            // The state is really there, not only that the command failed.
+            let git_dir = dir.join(".git");
+            if state == "rebase" {
+                assert!(
+                    git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists(),
+                    "no rebase is in progress in {}",
+                    dir.display()
+                );
+            } else {
+                assert!(
+                    git_dir.join("CHERRY_PICK_HEAD").exists(),
+                    "no cherry-pick is in progress in {}",
+                    dir.display()
+                );
+            }
         }
         "dirty" => {
             std::fs::write(dir.join("README.md"), "dirty\n").unwrap();
             std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+            let status = git(dir, &["status", "--porcelain"]);
+            assert!(
+                status.contains("README.md"),
+                "the changed file is not in the status: {status}"
+            );
+            assert!(
+                status.contains("untracked.txt"),
+                "the new file is not in the status: {status}"
+            );
         }
         _ => unreachable!(),
     }
