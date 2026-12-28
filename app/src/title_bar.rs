@@ -555,13 +555,26 @@ impl ChatView {
                 }
             })
             .when_some(title_task, |this, task| {
-                // Big centred flames (Juan 2026-12-24): the sign centres
-                // over the whole cell when the free width holds it; too
-                // narrow, it keeps the row's first place (today's order).
-                // With a sign the steps hide: no counter, no seals, no
-                // item text — the jobs text alone may still show.
+                // The end sign fills the title bar: it is centred over the
+                // cell, so to end above the bar's last 2 px — the neon
+                // line — its height is capped at 58 px. The height is the
+                // largest that fits both ways — min(58, free_w * 26 /
+                // width26) — and the width keeps the aspect: width26 *
+                // height / 26. At 26 px or more the sign centres over the
+                // whole cell; below 26 px it keeps the row's first place
+                // at 26 px high. With a sign the steps hide: no counter,
+                // no seals, no item text — the jobs text alone may still
+                // show.
                 let has_sign = task.end_sign.is_some();
-                let sign_centres = task.end_sign.map(|(_, w)| free_w >= w);
+                let sign_box = task.end_sign.map(|(_, w26)| {
+                    let h = 58_f32.min(free_w * 26. / w26);
+                    if h >= 26. {
+                        (w26 * h / 26., h, true)
+                    } else {
+                        (w26, 26., false)
+                    }
+                });
+                let sign_centres = sign_box.map(|(_, _, centred)| centred);
                 let mut row = div()
                     .flex()
                     .flex_row()
@@ -573,14 +586,14 @@ impl ChatView {
                     .min_w_0()
                     .w_full();
             // The fighting-game sign (Rustia redesign 1 point 5): the last
-            // turn's end — FINISHED, KO or STOPPED. Neon over darkness
-            // point 4 (Juan 2026-12-24): its centre is the centre of the
-            // whole cell — an absolute layer over the full cell centres
-            // it and carries no click handler; too narrow for the centred
-            // sign and the time, it keeps the row's first place (today's
-            // order). With a sign the steps hide: no counter, no seals,
-            // no item text.
-            let make_sign = |file: &'static str, w: f32| {
+            // turn's end — FINISHED, KO or STOPPED — drawn at the width and
+            // height sign_box picked, so it fills the bar. Neon over
+            // darkness point 4 (Juan 2026-12-24): its centre is the centre
+            // of the whole cell — an absolute layer over the full cell
+            // centres it and carries no click handler; too short to centre,
+            // it keeps the row's first place at 26 px. With a sign the steps
+            // hide: no counter, no seals, no item text.
+            let make_sign = |file: &'static str, w: f32, h: f32| {
                 div()
                     .flex_shrink_0()
                     .on_prepaint({
@@ -592,14 +605,14 @@ impl ChatView {
                     .child(
                         img(file)
                             .w(px(w))
-                            .h(px(34.))
+                            .h(px(h))
                             .object_fit(ObjectFit::Contain)
                             .with_fallback(|| div().into_any_element()),
                     )
             };
             if sign_centres != Some(true) {
-                if let Some((file, w)) = task.end_sign {
-                    row = row.child(make_sign(file, w));
+                if let (Some((file, _)), Some((w, h, _))) = (task.end_sign, sign_box) {
+                    row = row.child(make_sign(file, w, h));
                 }
             }
             let counter = if has_sign { None } else { task.counter };
@@ -814,7 +827,7 @@ impl ChatView {
             // child, no click handler (Neon over darkness point 4, Juan
             // 2026-12-24).
             if sign_centres == Some(true) {
-                if let Some((file, w)) = task.end_sign {
+                if let (Some((file, _)), Some((w, h, _))) = (task.end_sign, sign_box) {
                     cell_el = cell_el.child(
                         div()
                             .absolute()
@@ -824,7 +837,7 @@ impl ChatView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(make_sign(file, w)),
+                            .child(make_sign(file, w, h)),
                     );
                 }
             }

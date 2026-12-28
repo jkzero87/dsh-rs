@@ -11972,9 +11972,10 @@ async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
 
 /// Neon over darkness point 4 (Juan 2026-12-24): at 1364x900 with a 357 px
 /// sidebar, one GPU card — the real window's room — and a session whose
-/// last turn ended "completed", the end sign centres over the task cell —
-/// its centre within 1 px of the cell's centre on both axes — and the time
-/// and its detail end 14 px from the cell's right edge, 1 px of tolerance.
+/// last turn ended "completed", the end sign fills the bar — 58 px high and
+/// 335 px wide, centred over the task cell within 1 px on both axes, ending
+/// above the cell's last 2 px and clear of the time — and the time and its
+/// detail end 14 px from the cell's right edge, 1 px of tolerance.
 #[gpui_kit::test]
 async fn end_sign_centres_and_time_sits_at_the_right_edge(cx: &mut TestAppContext) {
     let capture = probe();
@@ -12064,6 +12065,153 @@ async fn end_sign_centres_and_time_sits_at_the_right_edge(cx: &mut TestAppContex
         (time_right - (cell_right - 14.)).abs() <= 1.,
         "the time does not end 14 px from the cell's right edge: {time_right} vs {}",
         cell_right - 14.
+    );
+    // The sign fills the bar: 58 px high — the 62 px bar less the 2 px
+    // neon line — within 1 px, and 335 px wide (150.4 * 58 / 26), within
+    // 2 px.
+    assert!(
+        (f32::from(sign.size.height) - 58.).abs() <= 1.,
+        "the end sign is not 58 px high: {:?}",
+        sign.size
+    );
+    assert!(
+        (f32::from(sign.size.width) - 335.).abs() <= 2.,
+        "the end sign is not 335 px wide: {:?}",
+        sign.size
+    );
+    // It ends above the last 2 px of the task cell — the neon line.
+    let sign_bottom = f32::from(sign.origin.y) + f32::from(sign.size.height);
+    let cell_bottom = f32::from(cell.origin.y) + f32::from(cell.size.height);
+    assert!(
+        sign_bottom <= cell_bottom - 2.,
+        "the end sign reaches into the neon line: sign bottom {sign_bottom}, cell bottom {cell_bottom}"
+    );
+    // It does not touch the time column.
+    let sign_left = f32::from(sign.origin.x);
+    let sign_right = f32::from(sign.origin.x) + f32::from(sign.size.width);
+    let sign_top = f32::from(sign.origin.y);
+    let time_left = f32::from(time.origin.x);
+    let time_top = f32::from(time.origin.y);
+    let time_bottom = f32::from(time.origin.y) + f32::from(time.size.height);
+    let touches = sign_left < time_right
+        && time_left < sign_right
+        && sign_top < time_bottom
+        && time_top < sign_bottom;
+    assert!(
+        !touches,
+        "the end sign touches the time: sign ({sign_left}, {sign_top}..{sign_right}, {sign_bottom}) vs time ({time_left}, {time_top}..{time_right}, {time_bottom})"
+    );
+}
+
+/// The end sign fills the bar (this task): the same view in a window narrow
+/// enough that 58 px does not fit but 26 px does — the sign is lower than
+/// 58 px, still centred over the task cell within 1 px on both axes, and
+/// clear of the time column.
+#[gpui_kit::test]
+async fn the_end_sign_shrinks_in_a_narrow_window(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, 1200., 900., move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = Some(357.);
+            view.sidebar = true;
+            // The session's row: one finished turn, 8 s of worked time.
+            view.rows.push(SessionRow {
+                id: "sess-worked".into(),
+                label: "Session".into(),
+                cwd: CWD.into(),
+                updated: 0,
+                running: false,
+                waiting_approval: false,
+                last_end: "completed".into(),
+                worked_ms: 8_000,
+                turns: 1,
+                files_changed: None,
+                added: None,
+                removed: None,
+                archived: false,
+            });
+            view.open_session("sess-worked", cx);
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            // One GPU card, like the title bar test: the cell's width is
+            // the real window's room.
+            view.title_status = Some(super::title_status::TitleStatus {
+                git: Some("main · 3 changed".into()),
+                gpus: vec![super::title_status::GpuCard {
+                    used_mb: 15_155,
+                    total_mb: 16_384,
+                    temp_c: 52,
+                }],
+                model: super::title_status::ModelState::Up {
+                    model: "qwen4-35b-a3b-nvfp4".into(),
+                    engine: "Rust engine".into(),
+                },
+            });
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds for `{name}`; captured: {:?}", bounds.keys().collect::<Vec<_>>()))
+    };
+    let cell = get("task-cell");
+    let sign = get("end-sign");
+    let time = get("task-time");
+    // The sign is lower than 58 px — 58 px does not fit this narrow — and
+    // it did not collapse.
+    let sign_h = f32::from(sign.size.height);
+    assert!(
+        sign.size.width > px(0.) && sign_h > 0.,
+        "the end sign collapsed: {sign:?}"
+    );
+    assert!(
+        sign_h < 58.,
+        "the end sign is not shorter than 58 px in the narrow window: {sign:?}"
+    );
+    // It is still centred over the task cell, 1 px of tolerance.
+    let cell_cx = f32::from(cell.origin.x) + f32::from(cell.size.width) / 2.;
+    let cell_cy = f32::from(cell.origin.y) + f32::from(cell.size.height) / 2.;
+    let sign_cx = f32::from(sign.origin.x) + f32::from(sign.size.width) / 2.;
+    let sign_cy = f32::from(sign.origin.y) + f32::from(sign.size.height) / 2.;
+    assert!(
+        (sign_cx - cell_cx).abs() <= 1. && (sign_cy - cell_cy).abs() <= 1.,
+        "the end sign does not centre over the task cell: sign ({sign_cx}, {sign_cy}) vs cell ({cell_cx}, {cell_cy})"
+    );
+    // It does not touch the time column.
+    let sign_left = f32::from(sign.origin.x);
+    let sign_right = f32::from(sign.origin.x) + f32::from(sign.size.width);
+    let sign_top = f32::from(sign.origin.y);
+    let sign_bottom = f32::from(sign.origin.y) + f32::from(sign.size.height);
+    let time_left = f32::from(time.origin.x);
+    let time_right = f32::from(time.origin.x) + f32::from(time.size.width);
+    let time_top = f32::from(time.origin.y);
+    let time_bottom = f32::from(time.origin.y) + f32::from(time.size.height);
+    let touches = sign_left < time_right
+        && time_left < sign_right
+        && sign_top < time_bottom
+        && time_top < sign_bottom;
+    assert!(
+        !touches,
+        "the end sign touches the time: sign ({sign_left}, {sign_top}..{sign_right}, {sign_bottom}) vs time ({time_left}, {time_top}..{time_right}, {time_bottom})"
     );
 }
 

@@ -1730,10 +1730,11 @@ pub(crate) struct TitleTask {
     /// The background jobs ("2 jobs running") while there are any.
     pub jobs_text: Option<String>,
     /// The fighting-game sign of how the last turn ended: the asset's file
-    /// name and its width in px (the sign's viewBox width, drawn at the
-    /// title bar's height). `Some` only when the turn is not running, not
-    /// waiting and not compacting, from the active row's `last_end` — the
-    /// same field the sidebar's `end_mark` reads.
+    /// name and the sign's width in px at 26 px of height — the sign is
+    /// scaled up to fill the title bar, keeping this aspect. `Some` only
+    /// when the turn is not running, not waiting and not compacting, from
+    /// the active row's `last_end` — the same field the sidebar's
+    /// `end_mark` reads.
     pub end_sign: Option<(&'static str, f32)>,
 }
 
@@ -1879,10 +1880,10 @@ impl ChatView {
             .map(|row| {
                 let worked = (row.turns > 0).then(|| idle_worked_label(row.worked_ms));
                 let end = match row.last_end.as_str() {
-                    "completed" => Some(("end_finished.svg", 161.4)),
-                    "error" => Some(("end_ko.svg", 104.6)),
+                    "completed" => Some(("end_finished.svg", 150.4)),
+                    "error" => Some(("end_ko.svg", 93.6)),
                     "aborted" | "max-tokens" | "step-limit" | "open" => {
-                        Some(("end_stopped.svg", 103.2))
+                        Some(("end_stopped.svg", 102.2))
                     }
                     _ => None,
                 };
