@@ -104,39 +104,50 @@ impl Plan {
         Ok(board)
     }
 
-    /// The text an agent gets to do task `id`: plain English with short
-    /// labelled parts. A part with nothing to say is left out.
+    /// The text an agent gets to do task `id`: labelled parts in a fixed
+    /// order, one empty line between parts; a part with nothing to say is
+    /// left out. The two give parts have different headings, so they cannot
+    /// be mixed up: "ALREADY DONE BY OTHER TASKS" lists what the task
+    /// receives from the tasks it needs, "YOU MUST LEAVE" lists what it
+    /// must leave itself.
     pub fn brief(&self, id: usize) -> String {
         let task = &self.tasks[id];
         let mut parts: Vec<String> = Vec::new();
-        parts.push(format!("goal: {}", self.goal));
-        parts.push(format!(
-            "title: {}\nrequest: {}",
-            task.title, task.request
-        ));
+        parts.push(format!("GOAL OF THE WHOLE PLAN\n{}", self.goal));
+        parts.push(format!("YOUR TASK: {}\n{}", task.title, task.request));
         if !task.files.is_empty() {
             let files = task
                 .files
                 .iter()
-                .map(|file| format!("\"{file}\""))
+                .map(|file| format!("- {file}"))
                 .collect::<Vec<_>>()
-                .join(", ");
+                .join("\n");
             parts.push(format!(
-                "files: {files}, and do not change any other file"
+                "YOUR FILES\n{files}\nChange only these files. Another agent may be changing the others right now."
             ));
         }
-        for need in &task.needs {
-            let other = &self.tasks[*need];
-            let mut part = format!("needs task {need}: title: {}", other.title);
-            if !other.gives.trim().is_empty() {
-                part.push_str(&format!("\ngives: {}", other.gives));
+        if !task.needs.is_empty() {
+            let mut done = String::from(
+                "ALREADY DONE BY OTHER TASKS\nUse these names and signatures exactly as written:",
+            );
+            for need in &task.needs {
+                let other = &self.tasks[*need];
+                // One line per needed task: the first line carries the
+                // title, the lines after it are indented two spaces.
+                let mut lines = other.gives.lines();
+                let first = lines.next().unwrap_or("");
+                let gives = std::iter::once(format!("- {}: {}", other.title, first))
+                    .chain(lines.map(|line| format!("  {line}")))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                done.push_str(&format!("\n{gives}"));
             }
-            parts.push(part);
+            parts.push(done);
         }
         if !task.gives.trim().is_empty() {
-            parts.push(format!("gives: {}", task.gives));
+            parts.push(format!("YOU MUST LEAVE\n{}", task.gives));
         }
-        parts.join("\n")
+        parts.join("\n\n")
     }
 
     /// The measure of the plan. Minutes are writing only: reviews and joins

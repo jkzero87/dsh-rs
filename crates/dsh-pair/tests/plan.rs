@@ -301,29 +301,63 @@ fn brief_is_the_text_the_agent_gets() {
       {"title": "parse", "request": "read it", "files": ["src/a.rs"], "minutes": 1, "gives": "fn parse() -> Plan"},
       {"title": "check", "request": "check it", "files": ["src/b.rs"], "minutes": 1, "gives": "fn check() -> bool"},
       {"title": "join", "request": "join them", "files": ["src/c.rs"], "needs": [0, 1], "minutes": 1, "gives": "fn join()"},
-      {"title": "solo", "request": "do it", "files": ["src/d.rs"], "minutes": 1}
+      {"title": "solo", "request": "do it", "files": ["src/d.rs"], "minutes": 1},
+      {"title": "seed", "request": "make it", "files": ["src/e.rs"], "minutes": 1, "gives": "fn seed() -> Seed\nfn seed_all() -> Vec<Seed>"},
+      {"title": "plant", "request": "plant it", "files": ["src/f.rs"], "needs": [4], "minutes": 1}
     ]}"#;
     let plan = Plan::parse(text).unwrap();
     // A task with two needs and a gives.
     assert_eq!(
         plan.brief(2),
-        "goal: ship\n\
-         title: join\n\
-         request: join them\n\
-         files: \"src/c.rs\", and do not change any other file\n\
-         needs task 0: title: parse\n\
-         gives: fn parse() -> Plan\n\
-         needs task 1: title: check\n\
-         gives: fn check() -> bool\n\
-         gives: fn join()"
+        r#"GOAL OF THE WHOLE PLAN
+ship
+
+YOUR TASK: join
+join them
+
+YOUR FILES
+- src/c.rs
+Change only these files. Another agent may be changing the others right now.
+
+ALREADY DONE BY OTHER TASKS
+Use these names and signatures exactly as written:
+- parse: fn parse() -> Plan
+- check: fn check() -> bool
+
+YOU MUST LEAVE
+fn join()"#
     );
     // A task with no needs and no gives: the parts with nothing to say are
     // left out.
     assert_eq!(
         plan.brief(3),
-        "goal: ship\n\
-         title: solo\n\
-         request: do it\n\
-         files: \"src/d.rs\", and do not change any other file"
+        r#"GOAL OF THE WHOLE PLAN
+ship
+
+YOUR TASK: solo
+do it
+
+YOUR FILES
+- src/d.rs
+Change only these files. Another agent may be changing the others right now."#
+    );
+    // A needed task whose gives has two lines: the line after the first is
+    // indented two spaces.
+    assert_eq!(
+        plan.brief(5),
+        r#"GOAL OF THE WHOLE PLAN
+ship
+
+YOUR TASK: plant
+plant it
+
+YOUR FILES
+- src/f.rs
+Change only these files. Another agent may be changing the others right now.
+
+ALREADY DONE BY OTHER TASKS
+Use these names and signatures exactly as written:
+- seed: fn seed() -> Seed
+  fn seed_all() -> Vec<Seed>"#
     );
 }
