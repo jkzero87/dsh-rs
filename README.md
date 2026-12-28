@@ -117,6 +117,7 @@ The model server is this repo's Rust code on top of Basalt's CUDA code — the G
 - [dsh-llm](crates/dsh-llm): the model client: Basalt stream parser and live client, with retries.
 - [dsh-logs](crates/dsh-logs): fast reader and token-usage reports over dsh session logs.
 - [dsh-pair](crates/dsh-pair): two agents working at the same time, each in its own copy of the repo: the rules they share, the hands, and the loop.
+- [dsh-pair user guide](crates/dsh-pair/README.md): `plan`, `run` and `report` — every option, what lives under home, what to do when a run stops, and the known limits.
 - [dsh-protocol](crates/dsh-protocol): typed session events, lossless and borrowed fast paths.
 - [dsh-runner](crates/dsh-runner): the Linux subprocess runner; contract in [docs/runner-contract.md](docs/runner-contract.md).
 - [dsh-web](crates/dsh-web): `dsh-web fetch` and `dsh-web search`, the web commands the agent uses.
