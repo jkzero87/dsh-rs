@@ -274,12 +274,15 @@ fn park_flow(engine: &Engine, conversation: &mut Conversation, drawer: &mut Draw
 
 /// Parks the conversation now live: its cells at live.len() and its running state into RAM under a fresh id,
 /// the order of session_swap.cpp swap_out (save_cells, then the running state). The save is a copy: the card
-/// keeps the conversation as it is, no kv_trim. The size comes first: an entry larger than the whole budget
-/// never parks and then no save happens at all. A failed save is one line on stderr and the caller goes on
-/// without parking.
+/// keeps the conversation as it is, no kv_trim. The size comes first and it counts everything the entry
+/// holds: the cells, the running state and the bytes of the snapshots the conversation carries. An entry
+/// larger than the whole budget never parks and then no save happens at all. A failed save is one line on
+/// stderr and the caller goes on without parking.
 fn park_current(engine: &Engine, conversation: &mut Conversation, drawer: &mut Drawer) {
     let live = conversation.live().to_vec();
     let snapshots = conversation.snapshots().to_vec();
+    // The bytes the snapshots hold: the drawer keeps them with the entry, so they count in the budget too.
+    let snapshots_bytes: usize = snapshots.iter().map(|s| s.bytes.len()).sum();
     let pos = live.len() as i64;
     let start = Instant::now();
     let sized = engine
@@ -292,7 +295,11 @@ fn park_current(engine: &Engine, conversation: &mut Conversation, drawer: &mut D
             return;
         }
     };
-    if (cells as usize).saturating_add(state_size as usize) > drawer.budget_bytes() {
+    if (cells as usize)
+        .saturating_add(state_size as usize)
+        .saturating_add(snapshots_bytes)
+        > drawer.budget_bytes()
+    {
         // Larger than the whole budget: not parked, and no save at all.
         return;
     }
@@ -324,7 +331,7 @@ fn park_current(engine: &Engine, conversation: &mut Conversation, drawer: &mut D
     }
     state.truncate(written as usize);
     let ms = start.elapsed().as_secs_f64() * 1000.0;
-    let bytes = state.len() + cells as usize;
+    let bytes = state.len() + cells as usize + snapshots_bytes;
     let tokens = live.len();
     let entry = Parked {
         live,

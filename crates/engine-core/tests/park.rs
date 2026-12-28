@@ -59,6 +59,15 @@ fn tail_of(hist: &[i32]) -> Vec<i32> {
     hist[from..].to_vec()
 }
 
+/// The bytes the running state holds: the budget tests' knob, else STATE_BYTES.
+fn state_size_of(fake: &Fake) -> usize {
+    if fake.state_size > 0 {
+        fake.state_size
+    } else {
+        STATE_BYTES
+    }
+}
+
 /// The reply the fake gives over `input` when the run generates `n` tokens: the read fills the cells with the
 /// input but the anchor, the first window takes the anchor, and the fake updates its state with every token it
 /// emits, one window per token here (the drafter gives nothing).
@@ -119,6 +128,9 @@ struct Fake {
     fail_state_restore: bool,
     /// When positive, cells_bytes gives positions * this many MiB (for the budget tests).
     cells_mib_per_pos: i64,
+    /// When positive, the running state and every snapshot hold this many bytes (the budget tests size the
+    /// snapshots against the budget); 0 means STATE_BYTES.
+    state_size: usize,
 }
 
 fn fake_new() -> Fake {
@@ -142,6 +154,7 @@ fn fake_new() -> Fake {
         fail_restore: false,
         fail_state_restore: false,
         cells_mib_per_pos: 0,
+        state_size: 0,
     }
 }
 
@@ -213,7 +226,7 @@ extern "C" fn fake_state_bytes(ctx: *mut c_void, _slot: i32) -> i64 {
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
     fake.calls.push("state_bytes".to_string());
-    STATE_BYTES as i64
+    state_size_of(fake) as i64
 }
 
 extern "C" fn fake_state_save(
@@ -231,20 +244,21 @@ extern "C" fn fake_state_save(
         fake.error = "the fake cannot save the state".to_string();
         return 1;
     }
-    if cap < STATE_BYTES as i64 {
-        fake.error = format!("the fake state is {} bytes, the buffer holds {}", STATE_BYTES, cap);
+    let size = state_size_of(fake);
+    if cap < size as i64 {
+        fake.error = format!("the fake state is {} bytes, the buffer holds {}", size, cap);
         return 1;
     }
-    // The running state: the last STATE_TAIL tokens, four bytes each.
-    let mut pattern = Vec::with_capacity(STATE_BYTES);
-    for value in fake.tail.iter() {
-        pattern.extend_from_slice(&value.to_le_bytes());
+    // The running state: the last STATE_TAIL tokens, four bytes each, zero-padded up to the state's size.
+    let mut pattern = vec![0u8; size];
+    for (at, value) in fake.tail.iter().take(STATE_TAIL).enumerate() {
+        pattern[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
     }
-    // SAFETY: buf holds cap >= STATE_BYTES live bytes the caller owns for the call, and len is the caller's own.
+    // SAFETY: buf holds cap >= size live bytes the caller owns for the call, and len is the caller's own.
     unsafe {
-        std::slice::from_raw_parts_mut(buf, STATE_BYTES).copy_from_slice(&pattern);
+        std::slice::from_raw_parts_mut(buf, size).copy_from_slice(&pattern);
         if !len.is_null() {
-            *len = STATE_BYTES as i64;
+            *len = size as i64;
         }
     }
     0
@@ -264,14 +278,15 @@ extern "C" fn fake_state_restore(
         fake.error = "the fake cannot restore the state".to_string();
         return 1;
     }
-    if len != STATE_BYTES as i64 {
-        fake.error = format!("the fake state is {} bytes, the buffer holds {}", STATE_BYTES, len);
+    let size = state_size_of(fake);
+    if len != size as i64 {
+        fake.error = format!("the fake state is {} bytes, the buffer holds {}", size, len);
         return 1;
     }
     // SAFETY: buf holds len live bytes the caller owns for the call.
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf, len as usize) };
     let mut tail = Vec::with_capacity(STATE_TAIL);
-    for chunk in bytes.chunks(4) {
+    for chunk in bytes.chunks(4).take(STATE_TAIL) {
         tail.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     fake.tail = tail;
@@ -972,7 +987,7 @@ fn a_conversation_that_only_grows_makes_no_new_call() {
     assert_eq!(fake.prefills.last().unwrap(), &a2[live_a.len()..a2.len() - 1], "only what is new is read");
     let new_calls = &fake.calls[before..];
     assert!(
-        !new_calls.iter().any(|c| c.starts_with("cells_") || c.as_str() == "state_save" || c.as_str() == "state_bytes" || c.as_str() == "kv_trim 0"),
+        !new_calls.iter().any(|c| c.starts_with("cells_") || c.starts_with("state_save") || c.starts_with("state_bytes") || c.as_str() == "kv_trim 0"),
         "the growing run makes no new call: {new_calls:?}"
     );
     cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
@@ -1009,7 +1024,7 @@ fn the_budget_off_makes_the_same_calls_in_the_same_order() {
 
     // No call a park would make: no cells call, no state save outside a snapshot, no kv_trim(0).
     assert!(!fake.calls.iter().any(|c| c.starts_with("cells_")), "the calls: {:?}", fake.calls);
-    assert!(!fake.calls.iter().any(|c| c.as_str() == "state_save" || c.as_str() == "state_bytes"), "the calls: {:?}", fake.calls);
+    assert!(!fake.calls.iter().any(|c| c.starts_with("state_save") || c.starts_with("state_bytes")), "the calls: {:?}", fake.calls);
     assert!(!fake.calls.iter().any(|c| c.as_str() == "kv_trim 0"), "the calls: {:?}", fake.calls);
     cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
     drop(cmd_tx);
@@ -1059,8 +1074,122 @@ fn the_budget_drops_the_oldest_and_the_too_large_never_parks() {
     assert_eq!(t2.resume, 0, "the run reads the whole input");
     assert!(fake.calls.iter().any(|c| c.starts_with("cells_bytes")), "the size was asked");
     assert!(!fake.calls.iter().any(|c| c.starts_with("cells_save")), "no save: {:?}", fake.calls);
-    assert!(!fake.calls.iter().any(|c| c.as_str() == "state_save"), "no save: {:?}", fake.calls);
+    assert!(!fake.calls.iter().any(|c| c.starts_with("state_save")), "no save: {:?}", fake.calls);
     assert!(!fake.calls.iter().any(|c| c.as_str() == "kv_trim 0"), "no trim: {:?}", fake.calls);
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    std::env::remove_var("E5_PARK_MIB");
+    handle_join.join().expect("the serve thread ends").expect("serve ends well");
+}
+
+/// The snapshots count in the budget: an entry whose cells and running state fit but whose snapshots push it
+/// over never parks, and no save happens at all — the reply is correct and the run goes on.
+#[test]
+fn the_snapshots_count_in_the_budget_and_an_entry_over_it_never_parks() {
+    let _g = lock();
+    // The budget is 1 MiB and every state and every snapshot holds 700000 bytes: A's cells plus one state fit
+    // the budget, but the state plus one snapshot does not, so A never parks.
+    std::env::set_var("E5_PARK_MIB", "1");
+    let mut tk = Tk::load();
+    // A body with one <|im_start|> past 2048: the run leaves one snapshot at that position.
+    let body_a = format!("{}<|im_start|>{}", "alpha ".repeat(2100), "beta ".repeat(100));
+    let a1 = tk.encode(&body_a);
+    assert!(a1.len() >= MIN_PARK_TOKENS, "body A holds {} tokens", a1.len());
+    let (body_b, b1) = body_b(&mut tk);
+    let mut fake = fake_new();
+    fake.state_size = 700000;
+    let (cmd_tx, mut lines, handle_join) = spawn_serve(&mut fake);
+    let info = lines.next();
+    assert!(info.starts_with("INFO"), "the INFO line: {info:?}");
+    let ready = lines.next();
+    assert!(ready.starts_with("READY"), "the READY line: {ready:?}");
+
+    let _t1 = turn(&cmd_tx, &mut lines, 1, &body_a, 3);
+    // The run left exactly one snapshot: one state_save for it, the only one so far.
+    assert_eq!(
+        fake.calls.iter().filter(|c| c.starts_with("state_save")).count(),
+        1,
+        "the calls: {:?}",
+        fake.calls
+    );
+
+    // B takes the card: A would park, but with its snapshot counted the entry is over the 1 MiB budget.
+    let t2 = turn(&cmd_tx, &mut lines, 2, &body_b, 3);
+    assert_eq!(t2.resume, 0, "the run reads the whole input");
+    assert_eq!(fake.prefills.last().unwrap(), &b1[..b1.len() - 1], "the whole input is read");
+    assert_eq!(t2.bt, simulate_reply(&b1, 3), "the reply is correct");
+    assert!(fake.calls.iter().any(|c| c.starts_with("cells_bytes")), "the size was asked");
+    assert!(!fake.calls.iter().any(|c| c.starts_with("cells_save")), "no save: {:?}", fake.calls);
+    assert_eq!(
+        fake.calls.iter().filter(|c| c.starts_with("state_save")).count(),
+        1,
+        "the park made no save: {:?}",
+        fake.calls
+    );
+    assert!(!fake.calls.iter().any(|c| c.as_str() == "kv_trim 0"), "no trim: {:?}", fake.calls);
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    std::env::remove_var("E5_PARK_MIB");
+    handle_join.join().expect("the serve thread ends").expect("serve ends well");
+}
+
+/// An entry that parks counts its snapshots in its bytes, shown by the drawer's oldest-leaves-first rule: two
+/// entries that fit apart are over the budget once their snapshots count, and the one parked longest ago
+/// leaves when the second one enters.
+#[test]
+fn a_parked_entry_counts_its_snapshots_and_the_oldest_leaves_first() {
+    let _g = lock();
+    // The budget is 1 MiB and every state and every snapshot holds 400000 bytes: each entry with its snapshot
+    // is about 800 KiB and parks alone, but the two together are over the budget once the snapshots count.
+    std::env::set_var("E5_PARK_MIB", "1");
+    let mut tk = Tk::load();
+    // Two bodies, each with one <|im_start|> past 2048: every run leaves one snapshot, and no two bodies
+    // share a first token.
+    let body_a = format!("{}<|im_start|>{}", "alpha ".repeat(2100), "beta ".repeat(100));
+    let body_b = format!("{}<|im_start|>{}", "beta ".repeat(2100), "gamma ".repeat(100));
+    let body_c = "gamma ".repeat(2200);
+    let c = tk.encode(&body_c);
+    let mut fake = fake_new();
+    fake.state_size = 400000;
+    let (cmd_tx, mut lines, handle_join) = spawn_serve(&mut fake);
+    let info = lines.next();
+    assert!(info.starts_with("INFO"), "the INFO line: {info:?}");
+    let ready = lines.next();
+    assert!(ready.starts_with("READY"), "the READY line: {ready:?}");
+
+    let _t1 = turn(&cmd_tx, &mut lines, 1, &body_a, 3);
+    // B takes the card: A parks with its snapshot and stays — one entry is under the budget.
+    let _t2 = turn(&cmd_tx, &mut lines, 2, &body_b, 3);
+    assert!(fake.calls.iter().any(|c| c.starts_with("cells_save")), "A parked: {:?}", fake.calls);
+    assert!(!fake.calls.iter().any(|c| c.starts_with("cells_drop")), "A stays: {:?}", fake.calls);
+    // Three state saves: A's snapshot, A's park, and B's snapshot — both entries carry one snapshot.
+    assert_eq!(
+        fake.calls.iter().filter(|c| c.starts_with("state_save")).count(),
+        3,
+        "the calls: {:?}",
+        fake.calls
+    );
+
+    // C takes the card: B parks too, and the two entries with their snapshots are over the budget: the one
+    // parked longest ago (A, id 0) leaves.
+    let t3 = turn(&cmd_tx, &mut lines, 3, &body_c, 3);
+    assert_eq!(t3.resume, 0, "the run reads the whole input");
+    assert_eq!(fake.prefills.last().unwrap(), &c[..c.len() - 1], "the whole input is read");
+    assert_eq!(t3.bt, simulate_reply(&c, 3), "the reply is correct");
+    assert_eq!(
+        fake.calls.iter().filter(|c| c.starts_with("cells_save")).count(),
+        2,
+        "A and B parked: {:?}",
+        fake.calls
+    );
+    assert!(fake.calls.iter().any(|c| c.as_str() == "cells_drop 0"), "the oldest left: {:?}", fake.calls);
+    assert_eq!(
+        fake.cells.len(),
+        1,
+        "the drawer holds B alone: {:?}",
+        fake.cells.iter().map(|(id, c)| (*id, c.len())).collect::<Vec<_>>()
+    );
+    assert_eq!(fake.cells[0].0, 1, "the held cells are B's save");
     cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
     drop(cmd_tx);
     std::env::remove_var("E5_PARK_MIB");
