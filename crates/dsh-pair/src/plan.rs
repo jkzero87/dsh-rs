@@ -145,7 +145,10 @@ impl Plan {
             parts.push(done);
         }
         if !task.gives.trim().is_empty() {
-            parts.push(format!("YOU MUST LEAVE\n{}", task.gives));
+            parts.push(format!(
+                "YOU MUST LEAVE\n{}\nOther tasks are written against these names and signatures. Leave them exactly as written.",
+                task.gives
+            ));
         }
         parts.join("\n\n")
     }

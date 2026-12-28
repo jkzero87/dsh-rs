@@ -325,7 +325,8 @@ Use these names and signatures exactly as written:
 - check: fn check() -> bool
 
 YOU MUST LEAVE
-fn join()"#
+fn join()
+Other tasks are written against these names and signatures. Leave them exactly as written."#
     );
     // A task with no needs and no gives: the parts with nothing to say are
     // left out.
