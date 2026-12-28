@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Instant;
 
 use crate::api::{top_k, Engine, ImageRows};
-use crate::lookup::Lookup;
 
 /// One checkpoint of the recurrent state: the position it holds the state at and the bytes `state_save` gave for
 /// it. `pos` is the number of tokens the engine had consumed when the save ran, so a restore puts the state back
@@ -90,9 +89,6 @@ pub struct RunOptions<'a> {
     /// How the run samples. `None`, or a temperature of 0 or less, makes every window the greedy call it
     /// always was; otherwise every window carries the run's seed and a counter over the tokens made before it.
     pub sampling: Option<Sampling>,
-    /// The shortest match the text-copy drafter may copy: a window verifies the copied tokens instead of the
-    /// drafter's when the match is at least this long. 0 means off.
-    pub copy_min: usize,
     /// Whether every decode window is noted in `Run::window_log`: the chances of the drafts it offered, what
     /// `own_window` answered, what it offered and accepted, and its milliseconds. Off by default, and then the
     /// calls and their order are exactly the ones the loop always made. On, a window with drafts still calls
@@ -158,12 +154,6 @@ pub struct Run {
     pub windows: usize,
     /// The picks the grammar redrawn (drawn or fallback) replaced, across the windows.
     pub grammar_redraws: usize,
-    /// The windows that verified copied tokens instead of the drafter's.
-    pub copy_windows: usize,
-    /// The rows those copied windows offered.
-    pub copy_offered: usize,
-    /// The rows those copied windows accepted.
-    pub copy_accepted: usize,
     /// One note per decode window when `RunOptions::log_windows` is on, empty when it is off.
     pub window_log: Vec<WindowNote>,
 }
@@ -287,24 +277,22 @@ pub fn check_images(input: &[i32], images: &[ImageBlock<'_>], stops: &[i64]) -> 
     Ok(())
 }
 
-/// One conversation on one slot: the tokens the engine has consumed (`live`), the snapshots of the recurrent
-/// state taken along the way, and the text-copy drafter (`lookup`) that lives across the runs.
+/// One conversation on one slot: the tokens the engine has consumed (`live`) and the snapshots of the recurrent
+/// state taken along the way.
 #[derive(Debug)]
 pub struct Conversation {
     slot: i32,
     live: Vec<i32>,
     snapshots: Vec<Snapshot>,
-    lookup: Lookup,
 }
 
 impl Conversation {
-    /// A new conversation on `slot`: nothing consumed, no snapshot, an empty copy index.
+    /// A new conversation on `slot`: nothing consumed, no snapshot.
     pub fn new(slot: i32) -> Self {
         Self {
             slot,
             live: Vec::new(),
             snapshots: Vec::new(),
-            lookup: Lookup::new(),
         }
     }
 
@@ -360,7 +348,6 @@ impl Conversation {
             drafts: want_drafts,
             grammar,
             sampling,
-            copy_min,
             log_windows,
         } = options;
         check_images(input, images, stops)?;
@@ -387,9 +374,6 @@ impl Conversation {
                 drafts_accepted: 0,
                 windows: 0,
                 grammar_redraws: 0,
-                copy_windows: 0,
-                copy_offered: 0,
-                copy_accepted: 0,
                 window_log: Vec::new(),
             });
         }
@@ -474,12 +458,6 @@ impl Conversation {
         on_event(Event::ReadDone);
         let prompt_ms = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
-        // The text-copy drafter: when it is on, the index aligns with the input now - inside the decode time, so
-        // its cost counts - and every window appends the tokens it sends.
-        let copy = copy_min > 0 && want_drafts && w > 1;
-        if copy {
-            self.lookup.sync(input);
-        }
         // Sampling: with None or a temperature of 0 or less every window is the greedy call it always was.
         // Otherwise every window carries the run's seed - the given one, or one taken from the clock in
         // nanoseconds once per run - and a counter over the tokens made before it (row i of a window draws
@@ -513,10 +491,6 @@ impl Conversation {
         let mut drafts_offered = 0usize;
         let mut drafts_accepted = 0usize;
         let mut grammar_redraws = 0usize;
-        let mut copy_windows = 0usize;
-        let mut copy_offered = 0usize;
-        let mut copy_accepted = 0usize;
-        let mut copy_proposal: Vec<i32> = Vec::new();
         let mut finish = Finish::Length;
         // The window notes, one per decode window, only when the run logs windows.
         let mut window_log: Vec<WindowNote> = Vec::new();
@@ -525,73 +499,36 @@ impl Conversation {
                 finish = Finish::Cancel;
                 break;
             }
-            // The copy window: when the index quotes the history at least copy_min deep, this window verifies
-            // the copied tokens instead of the drafter's. The decision is the match length alone - never the
-            // drafter's tokens or chances, so sampling is not biased - and the proposal is cut at the first
-            // image mark, which no window can verify.
-            let mut copied = false;
-            if copy {
-                let room = (w as usize)
-                    .min(max_new - made)
-                    .min((engine.max_context() - pos).max(0) as usize);
-                copy_proposal.clear();
-                let m = self.lookup.propose(room.saturating_sub(1), &mut copy_proposal);
-                let n_vocab = engine.n_vocab();
-                let mut cut = copy_proposal.len();
-                for (i, &id) in copy_proposal.iter().enumerate() {
-                    if id < 0 || id >= n_vocab {
-                        cut = i;
-                        break;
-                    }
-                }
-                copy_proposal.truncate(cut);
-                if m >= copy_min && !copy_proposal.is_empty() {
-                    copied = true;
-                }
-            }
-            // The window's rows: the carried token alone, or it plus the proposals - the copied tokens when
-            // this window is a copy window, the drafter's own when it sets the length over them.
+            // The window's rows: the carried token alone, or it plus the drafter's proposals when it sets the
+            // length over its own drafts.
             let mut t = 1usize;
             let mut note_own = 0usize;
             let mut note_pruned = false;
-            if copied {
-                // No own_window call: the copied tokens are not the drafter's own proposal.
-                t = copy_proposal.len() + 1;
-                // The grammar prunes the copied proposal the same way it prunes the drafter's.
-                if grammar && t > 1 {
-                    let before = t - 1;
-                    let kept = engine.grammar_refine(&mut copy_proposal[..t - 1])?;
-                    t = kept as usize + 1;
-                    note_pruned |= (kept as usize) < before;
-                }
-                window[0] = last;
-                window[1..t].copy_from_slice(&copy_proposal[..t - 1]);
-            } else {
-                if !drafts.is_empty() {
-                    let room = (drafts.len() + 1)
-                        .min(w as usize)
-                        .min(max_new - made)
-                        .min((engine.max_context() - pos).max(0) as usize)
-                        .max(1);
-                    let own = engine.own_window(slot, &chances, drafts.len() as i32)? as usize;
-                    let own = own.clamp(1, room);
-                    note_own = own;
-                    // The log keeps the answer but verifies all the drafts that fit in room; the rule keeps
-                    // the answer's clamp.
-                    t = if log_windows { room } else { own };
-                }
-                // The grammar prunes the drafter's proposals before the window is built: T shortens to the
-                // kept drafts plus the carried token; the drafts stay the drafter's own.
-                if grammar && t > 1 {
-                    let before = t - 1;
-                    let kept = engine.grammar_refine(&mut drafts[..t - 1])?;
-                    t = kept as usize + 1;
-                    note_pruned |= (kept as usize) < before;
-                }
-                // The window: the carried token plus the first T - 1 drafts, verified in one window.
-                window[0] = last;
-                window[1..t].copy_from_slice(&drafts[..t - 1]);
+            if !drafts.is_empty() {
+                let room = (drafts.len() + 1)
+                    .min(w as usize)
+                    .min(max_new - made)
+                    .min((engine.max_context() - pos).max(0) as usize)
+                    .max(1);
+                let own = engine.own_window(slot, &chances, drafts.len() as i32)? as usize;
+                let own = own.clamp(1, room);
+                note_own = own;
+                // The log keeps the answer but verifies all the drafts that fit in room; the rule keeps
+                // the answer's clamp.
+                t = if log_windows { room } else { own };
             }
+            // The grammar prunes the drafter's proposals before the window is built: T shortens to the
+            // kept drafts plus the carried token; the drafts stay the drafter's own.
+            if grammar && t > 1 {
+                let before = t - 1;
+                let kept = engine.grammar_refine(&mut drafts[..t - 1])?;
+                t = kept as usize + 1;
+                note_pruned |= (kept as usize) < before;
+            }
+            // The window: the carried token plus the first T - 1 drafts, verified in one window; own_drafts tells
+            // the engine those rows are the drafter's own proposal.
+            window[0] = last;
+            window[1..t].copy_from_slice(&drafts[..t - 1]);
             // The window's time runs from just before its kv_back to just after its decode_kept, and only
             // when the run logs windows.
             let note_at = log_windows.then(Instant::now);
@@ -621,9 +558,7 @@ impl Conversation {
                 } else {
                     None
                 },
-                // own_drafts tells the engine those rows are the drafter's own proposal; a copied window's
-                // rows are the text's, so they go as false.
-                !copied && t > 1,
+                t > 1,
                 window_sampling.as_ref(),
             )?;
             // The accepted prefix: while the next draft equals the pick before it, it is accepted.
@@ -659,11 +594,7 @@ impl Conversation {
                             engine.decode_kept(slot, miss.max(1) as i32)?;
                             if let Some(at) = note_at {
                                 window_log.push(WindowNote {
-                                    chances: if copied {
-                                        Vec::new()
-                                    } else {
-                                        chances.iter().take(t - 1).copied().collect()
-                                    },
+                                    chances: chances.iter().take(t - 1).copied().collect(),
                                     own: note_own,
                                     offered: t - 1,
                                     accepted: miss.saturating_sub(1).min(t - 1),
@@ -673,17 +604,9 @@ impl Conversation {
                                 });
                             }
                             tokens.extend_from_slice(&sent);
-                            if copy {
-                                self.lookup.append(&sent);
-                            }
                             on_event(Event::Tokens(sent));
                             drafts_offered += t - 1;
                             drafts_accepted += miss.saturating_sub(1).min(t - 1);
-                            if copied {
-                                copy_windows += 1;
-                                copy_offered += t - 1;
-                                copy_accepted += miss.saturating_sub(1).min(t - 1);
-                            }
                             windows += 1;
                             finish = Finish::Error;
                             break;
@@ -704,11 +627,7 @@ impl Conversation {
             engine.decode_kept(slot, keep as i32)?;
             if let Some(at) = note_at {
                 window_log.push(WindowNote {
-                    chances: if copied {
-                        Vec::new()
-                    } else {
-                        chances.iter().take(t - 1).copied().collect()
-                    },
+                    chances: chances.iter().take(t - 1).copied().collect(),
                     own: note_own,
                     offered: t - 1,
                     accepted: a.min(keep - 1),
@@ -722,17 +641,9 @@ impl Conversation {
             }
             let sent = picks[..keep].to_vec();
             tokens.extend_from_slice(&sent);
-            if copy {
-                self.lookup.append(&sent);
-            }
             on_event(Event::Tokens(sent));
             drafts_offered += t - 1;
             drafts_accepted += a.min(keep - 1);
-            if copied {
-                copy_windows += 1;
-                copy_offered += t - 1;
-                copy_accepted += a.min(keep - 1);
-            }
             windows += 1;
             made += keep;
             last = picks[keep - 1];
@@ -786,9 +697,6 @@ impl Conversation {
             drafts_accepted,
             windows,
             grammar_redraws,
-            copy_windows,
-            copy_offered,
-            copy_accepted,
             window_log,
         })
     }
@@ -900,9 +808,6 @@ impl Conversation {
             drafts_accepted: 0,
             windows: 0,
             grammar_redraws: 0,
-            copy_windows: 0,
-            copy_offered: 0,
-            copy_accepted: 0,
             window_log: Vec::new(),
         })
     }

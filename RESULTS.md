@@ -4892,7 +4892,7 @@ This measures the cost, not whether the note avoids a read.
 All with the Swift model, the D-PACE draft model and the 14 requests of `scratch/bench`.
 
 - Basalt main 7dba4eec8 against 0.11.0: 205.7 against 210.3 tok/s, mean ratio 0.972 (95% 0.942 to 1.001), prompt reading 7,333 against 7,110 tok/s. Kept 0.11.0.
-- Copied text in the Rust engine: off 206.2 tok/s, from 16 matching tokens 204.6 (mean ratio 0.964, 95% 0.906 to 1.008), from 8 204.2 (0.961, 95% 0.916 to 0.999). Stays off.
+- Copied text in the Rust engine: off 206.2 tok/s, from 16 matching tokens 204.6 (mean ratio 0.964, 95% 0.906 to 1.008), from 8 204.2 (0.961, 95% 0.916 to 0.999). Stays off. The code was removed the same day; it is in d8f2438.
 
 ## Draft model: D-PACE, longer training (2026-12-27)
 

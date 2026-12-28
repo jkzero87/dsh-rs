@@ -12,7 +12,6 @@ mod api;
 mod capture;
 mod conversation;
 mod entry;
-pub mod lookup;
 mod serve;
 
 pub use agree::run_with as agree_run_with;

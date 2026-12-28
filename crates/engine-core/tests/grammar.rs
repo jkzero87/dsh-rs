@@ -551,7 +551,6 @@ fn serve(
                 drafts,
                 grammar: true,
                 sampling: None,
-                copy_min: 0,
                 log_windows: false,
             },
             &mut |event| {

@@ -66,8 +66,6 @@ struct Strict {
     pos: i64,
     last_decode: Option<(i64, Vec<i32>)>,
     error: Option<String>,
-    /// The true text when a test needs one that is not the global `TT`; `None` reads `TT`.
-    text: Option<Vec<i32>>,
 }
 
 impl Strict {
@@ -79,28 +77,12 @@ impl Strict {
             pos: 0,
             last_decode: None,
             error: None,
-            text: None,
         }
-    }
-
-    /// The true text this fake checks against.
-    fn with_text(mut self, text: Vec<i32>) -> Strict {
-        self.text = Some(text);
-        self
     }
 
     /// The true text's token at position k, or 9999 past the list's end.
     fn tt(&self, k: i64) -> i32 {
-        match &self.text {
-            Some(text) => {
-                if k >= 0 && (k as usize) < text.len() {
-                    text[k as usize]
-                } else {
-                    9999
-                }
-            }
-            None => tt(k),
-        }
+        tt(k)
     }
 
     /// Records the first violation of the true text; the checks below fail on it.
@@ -457,7 +439,7 @@ fn fake_api(fake: &mut Strict) -> (E5Api, *mut Strict) {
     (api, ptr)
 }
 
-/// One run of `input` over `conv` with these stops, eos, drafts, sampling, copy_min and log_windows word: the
+/// One run of `input` over `conv` with these stops, eos, drafts, sampling and log_windows word: the
 /// run, and every window's sent tokens as events saw them.
 #[allow(clippy::too_many_arguments)]
 fn serve(
@@ -468,7 +450,6 @@ fn serve(
     max_new: usize,
     drafts: bool,
     sampling: Option<Sampling>,
-    copy_min: usize,
     log_windows: bool,
 ) -> (Run, Vec<Vec<i32>>) {
     let (api, _ptr) = fake_api(fake);
@@ -488,7 +469,6 @@ fn serve(
                 drafts,
                 grammar: false,
                 sampling,
-                copy_min,
                 log_windows,
             },
             &mut |event| {
@@ -506,7 +486,7 @@ fn drafts_all_right_some_wrong_all_wrong_and_none_all_give_the_true_text() {
     // All right: the first window carries one token, the second holds it plus the four drafts and accepts all.
     let mut fake = Strict::new(5, vec![slice(9, 13)]);
     let mut conv = Conversation::new(0);
-    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 6, true, None, 0, false);
+    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 6, true, None, false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 14));
@@ -520,7 +500,7 @@ fn drafts_all_right_some_wrong_all_wrong_and_none_all_give_the_true_text() {
     // window is cut to two rows by max_new; the text is still the true text.
     let mut fake = Strict::new(5, vec![vec![1009, 1010, 5555, 1012], slice(12, 16)]);
     let mut conv = Conversation::new(0);
-    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 6, true, None, 0, false);
+    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 6, true, None, false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 14));
@@ -542,7 +522,7 @@ fn drafts_all_right_some_wrong_all_wrong_and_none_all_give_the_true_text() {
         ],
     );
     let mut conv = Conversation::new(0);
-    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 6, true, None, 0, false);
+    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 6, true, None, false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 14));
@@ -554,7 +534,7 @@ fn drafts_all_right_some_wrong_all_wrong_and_none_all_give_the_true_text() {
     // None: the drafter offers nothing, so every window is one row and the text is still the true text.
     let mut fake = Strict::new(5, vec![]);
     let mut conv = Conversation::new(0);
-    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 6, true, None, 0, false);
+    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 6, true, None, false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 14));
@@ -570,7 +550,7 @@ fn an_end_token_in_the_middle_of_an_accepted_window_sends_nothing_after_it() {
     let mut fake = Strict::new(5, vec![slice(9, 13)]);
     let mut conv = Conversation::new(0);
     let eos = vec![1010];
-    let (run, events) = serve(&mut conv, &mut fake, &input(), &eos, 10, true, None, 0, false);
+    let (run, events) = serve(&mut conv, &mut fake, &input(), &eos, 10, true, None, false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Stop);
     assert_eq!(run.tokens, vec![1008, 1009, 1010]);
@@ -588,7 +568,7 @@ fn an_end_token_in_the_middle_of_an_accepted_window_sends_nothing_after_it() {
     let mut input2 = conv.live().to_vec();
     input2.extend_from_slice(&TT[10..12]);
     fake.calls.clear();
-    let (run2, _) = serve(&mut conv, &mut fake, &input2, &eos, 1, true, None, 0, false);
+    let (run2, _) = serve(&mut conv, &mut fake, &input2, &eos, 1, true, None, false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run2.resumed_at, 10);
     assert_eq!(run2.tokens, vec![1012]);
@@ -601,7 +581,7 @@ fn max_new_reached_in_the_middle_of_a_window() {
     // holds the carried token alone although the drafter offered four.
     let mut fake = Strict::new(5, vec![slice(9, 13), slice(14, 18)]);
     let mut conv = Conversation::new(0);
-    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 7, true, None, 0, false);
+    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 7, true, None, false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 15));
@@ -625,7 +605,7 @@ fn max_new_reached_in_the_middle_of_a_window() {
     let mut input2 = conv.live().to_vec();
     input2.extend_from_slice(&TT[14..16]);
     fake.calls.clear();
-    let (run2, _) = serve(&mut conv, &mut fake, &input2, &[], 1, true, None, 0, false);
+    let (run2, _) = serve(&mut conv, &mut fake, &input2, &[], 1, true, None, false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run2.resumed_at, 14);
     assert_eq!(run2.tokens, vec![1016]);
@@ -636,7 +616,7 @@ fn max_new_reached_in_the_middle_of_a_window() {
 fn w_one_makes_no_draft_and_no_own_window_call() {
     let mut fake = Strict::new(1, vec![slice(9, 13)]);
     let mut conv = Conversation::new(0);
-    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 3, true, None, 0, false);
+    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 3, true, None, false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 11));
@@ -654,7 +634,7 @@ fn w_one_makes_no_draft_and_no_own_window_call() {
     // The same with drafts = false over window 8: no draft and no own_window call, and the same text.
     let mut fake = Strict::new(8, vec![slice(9, 13)]);
     let mut conv = Conversation::new(0);
-    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 3, false, None, 0, false);
+    let (run, events) = serve(&mut conv, &mut fake, &input(), &[], 3, false, None, false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.finish, Finish::Length);
     assert_eq!(run.tokens, slice(8, 11));
@@ -683,7 +663,7 @@ fn sampled_windows_carry_the_run_seed_and_a_counter_of_kept_rows() {
         top_k: 20,
         seed: Some(42),
     };
-    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 6, true, Some(sampling), 0, false);
+    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 6, true, Some(sampling), false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.tokens, slice(8, 14));
     assert_eq!(fake.kept_counts(), vec![1, 3, 2]);
@@ -732,7 +712,7 @@ fn no_seed_draws_drafts_and_a_given_seed_does_not() {
     };
     let mut fake = Strict::new(5, vec![]);
     let mut conv = Conversation::new(0);
-    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 3, true, Some(sampling), 0, false);
+    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 3, true, Some(sampling), false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.tokens, slice(8, 11));
     let first = decodes(&fake);
@@ -747,7 +727,7 @@ fn no_seed_draws_drafts_and_a_given_seed_does_not() {
 
     let mut fake = Strict::new(5, vec![]);
     let mut conv = Conversation::new(0);
-    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 3, true, Some(sampling), 0, false);
+    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 3, true, Some(sampling), false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.tokens, slice(8, 11));
     let second = decodes(&fake);
@@ -765,7 +745,7 @@ fn no_seed_draws_drafts_and_a_given_seed_does_not() {
     };
     let mut fake = Strict::new(5, vec![]);
     let mut conv = Conversation::new(0);
-    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 3, true, Some(sampling), 0, false);
+    let (run, _) = serve(&mut conv, &mut fake, &input(), &[], 3, true, Some(sampling), false);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.tokens, slice(8, 11));
     let third = decodes(&fake);
@@ -774,197 +754,6 @@ fn no_seed_draws_drafts_and_a_given_seed_does_not() {
         assert_eq!(s.draw_drafts, 0, "a given seed draws no drafts");
         assert_eq!(s.seed, 9, "the run carries the given seed");
     }
-}
-
-/// The text whose generated part repeats the prompt twice and then ends: the copy path fires on the second
-/// repetition, where the prompt's tail quotes the passage before it.
-fn copy_text() -> Vec<i32> {
-    vec![
-        10, 11, 12, 13, 14, 15, 16, 17, // the prompt
-        10, 11, 12, 13, 14, 15, 16, 17, // the first repetition
-        10, 11, 12, 13, 14, 15, 16, 17, // the second repetition
-        18, 19, 20,
-    ]
-}
-
-/// The drafts the fake drafter answers with at each draft call of the copy run: the second call's drafts go
-/// unused, the copied window takes its tokens from the lookup.
-fn copy_script() -> Vec<Vec<i32>> {
-    vec![vec![11, 12, 13, 14, 15, 16, 17], vec![99], vec![19, 20]]
-}
-
-/// The drafts of the drafter-only run (copy_min 0): every window takes its tokens from the drafter.
-fn copy_script_off() -> Vec<Vec<i32>> {
-    vec![
-        vec![11, 12, 13, 14, 15, 16, 17],
-        vec![11, 12, 13, 14, 15, 16, 17],
-        vec![19, 20],
-    ]
-}
-
-#[test]
-fn copy_min_on_gives_the_same_tokens_as_copy_min_off() {
-    let text = copy_text();
-    let generated = &text[8..];
-
-    let mut fake_off = Strict::new(8, copy_script_off()).with_text(text.clone());
-    let mut conv_off = Conversation::new(0);
-    let (run_off, events_off) = serve(&mut conv_off, &mut fake_off, &text[..8], &[], 19, true, None, 0, false);
-    assert!(fake_off.error.is_none(), "{}", fake_off.error.take().unwrap_or_default());
-    assert_eq!(run_off.finish, Finish::Length);
-    assert_eq!(run_off.tokens, generated);
-
-    let mut fake_on = Strict::new(8, copy_script()).with_text(text.clone());
-    let mut conv_on = Conversation::new(0);
-    let (run_on, events_on) = serve(&mut conv_on, &mut fake_on, &text[..8], &[], 19, true, None, 3, false);
-    assert!(fake_on.error.is_none(), "{}", fake_on.error.take().unwrap_or_default());
-    assert_eq!(run_on.finish, Finish::Length);
-    assert_eq!(run_on.tokens, run_off.tokens);
-    assert_eq!(events_on, events_off);
-    assert_eq!(run_on.copy_windows, 1, "the repeated passage copies once");
-    assert_eq!(run_on.copy_offered, 7);
-    assert_eq!(run_on.copy_accepted, 7);
-    assert_eq!(run_on.drafts_offered, run_off.drafts_offered);
-    assert_eq!(run_on.drafts_accepted, run_off.drafts_accepted);
-}
-
-#[test]
-fn a_copied_window_verifies_with_own_drafts_false_and_makes_no_own_window_call() {
-    let text = copy_text();
-    let mut fake = Strict::new(8, copy_script()).with_text(text.clone());
-    let mut conv = Conversation::new(0);
-    let (run, _) = serve(&mut conv, &mut fake, &text[..8], &[], 19, true, None, 3, false);
-    assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
-    assert_eq!(run.tokens, &text[8..]);
-
-    // The copied window is the one at position 16: it goes with own_drafts = false, and no own_window call
-    // comes between its draft call and its decode. The other two windows are drafter windows as usual.
-    let decodes: Vec<&Call> = fake
-        .calls
-        .iter()
-        .filter(|c| matches!(c, Call::Decode { .. }))
-        .collect();
-    assert_eq!(decodes.len(), 4);
-    assert_eq!(decodes[0], &Call::Decode { pos: 7, rows: 1, own_drafts: false, logits: true, sampling: None });
-    assert_eq!(decodes[1], &Call::Decode { pos: 8, rows: 8, own_drafts: true, logits: false, sampling: None });
-    assert_eq!(decodes[2], &Call::Decode { pos: 16, rows: 8, own_drafts: false, logits: false, sampling: None });
-    assert_eq!(decodes[3], &Call::Decode { pos: 24, rows: 2, own_drafts: true, logits: false, sampling: None });
-    let own_windows: Vec<usize> = fake
-        .calls
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| matches!(c, Call::OwnWindow { .. }))
-        .map(|(i, _)| i)
-        .collect();
-    assert_eq!(own_windows.len(), 2, "only the two drafter windows ask for their own window");
-    // No OwnWindow between the draft at position 16 and the decode at position 16.
-    let draft_idx = fake
-        .calls
-        .iter()
-        .position(|c| matches!(c, Call::Draft { pos: 16, .. }))
-        .unwrap();
-    let decode_idx = fake
-        .calls
-        .iter()
-        .position(|c| matches!(c, Call::Decode { pos: 16, .. }))
-        .unwrap();
-    assert!(
-        !fake.calls[draft_idx..decode_idx].iter().any(|c| matches!(c, Call::OwnWindow { .. })),
-        "the copied window makes no own_window call"
-    );
-    // engine.draft is still called after the copied window.
-    assert!(
-        fake.calls
-            .iter()
-            .any(|c| matches!(c, Call::Draft { pos: 24, .. })),
-        "the draft call after the copied window still goes"
-    );
-}
-
-#[test]
-fn a_wrong_copied_token_is_rejected_and_the_text_stays_right() {
-    // The second repetition diverges from the first at its last token: the copy offers [11,12,13,14,15,16,17]
-    // where the true text says [11,12,13,14,15,16,98]. The window rejects the wrong token and keeps the seven
-    // right ones; the text is still the true text.
-    let mut text = copy_text();
-    text[23] = 98;
-    let mut fake = Strict::new(8, vec![vec![11, 12, 13, 14, 15, 16, 17], vec![99], vec![18, 19, 20]]).with_text(text.clone());
-    let mut conv = Conversation::new(0);
-    let (run, events) = serve(&mut conv, &mut fake, &text[..8], &[], 19, true, None, 3, false);
-    assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
-    assert_eq!(run.tokens, &text[8..]);
-    // The copied window keeps seven rows: the carried token plus the six copies before the wrong one.
-    assert_eq!(fake.kept_counts(), vec![1, 8, 7, 3]);
-    assert_eq!(run.copy_windows, 1);
-    assert_eq!(run.copy_offered, 7);
-    assert_eq!(run.copy_accepted, 6);
-    assert_eq!(events[2].len(), 7);
-}
-
-#[test]
-fn a_copied_proposal_is_cut_before_an_image_mark() {
-    // The first repetition's fifth token is an image mark: it lands inside the copy proposal of the window at
-    // position 15, whose proposal is [10,11,12,13,-7,15,16,17]. The copy cuts the proposal at the mark, so
-    // that window copies the four tokens before it and never offers the mark.
-    let mut text = copy_text();
-    text[12] = -7;
-    let mut fake = Strict::new(
-        8,
-        vec![vec![11, 12, 13, -7, 15, 16], vec![99], vec![15, 16, 17, 18, 19, 20]],
-    )
-    .with_text(text.clone());
-    let mut conv = Conversation::new(0);
-    let (run, events) = serve(&mut conv, &mut fake, &text[..8], &[], 19, true, None, 3, false);
-    assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
-    assert_eq!(run.tokens, &text[8..]);
-    // Two copies: the window at position 15 offers the four tokens before the mark, the window at position 20
-    // offers five clean ones. Without the cut the first window would have offered seven.
-    assert_eq!(run.copy_windows, 2);
-    assert_eq!(run.copy_offered, 9);
-    assert_eq!(run.copy_accepted, 7);
-    // The copied window's sent tokens carry no mark: the four copied ones and the model's pick.
-    assert_eq!(events[2], vec![10, 11, 12, 13, 14]);
-    assert!(events[2].iter().all(|t| *t >= 0));
-}
-
-#[test]
-fn copy_min_zero_keeps_the_call_list_of_the_drafter_only_loop() {
-    // With copy_min 0 the loop makes the calls it makes today: the drafter's windows and nothing else.
-    let text = copy_text();
-    let mut fake = Strict::new(8, copy_script_off()).with_text(text.clone());
-    let mut conv = Conversation::new(0);
-    let (run, _) = serve(&mut conv, &mut fake, &text[..8], &[], 19, true, None, 0, false);
-    assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
-    assert_eq!(run.tokens, &text[8..]);
-    assert_eq!(run.copy_windows, 0);
-    assert_eq!(run.copy_offered, 0);
-    assert_eq!(run.copy_accepted, 0);
-    let kinds: Vec<&str> = fake
-        .calls
-        .iter()
-        .map(|c| match c {
-            Call::Decode { .. } => "decode",
-            Call::Draft { .. } => "draft",
-            Call::OwnWindow { .. } => "own_window",
-            Call::Kept { .. } => "kept",
-            Call::Prefill { .. } => "prefill",
-            Call::StateRestore { .. } => "restore",
-        })
-        .collect();
-    assert_eq!(
-        kinds,
-        ["prefill", "decode", "kept", "draft", "own_window", "decode", "kept", "draft", "own_window", "decode", "kept", "draft", "own_window", "decode", "kept"]
-    );
-    // The copied windows go with own_drafts = false only when a copy fires; here every window after the first
-    // carries the drafter's drafts.
-    assert!(
-        fake.calls
-            .iter()
-            .filter(|c| matches!(c, Call::Decode { .. }))
-            .skip(1)
-            .all(|c| matches!(c, Call::Decode { own_drafts: true, .. })),
-        "every drafter window carries own_drafts = true"
-    );
 }
 
 #[test]
@@ -988,7 +777,7 @@ fn the_window_log_notes_every_window_and_off_keeps_the_call_list() {
     // Off: the call list is the one the loop always made and window_log is empty.
     let mut fake_off = Strict::new(5, script());
     let mut conv_off = Conversation::new(0);
-    let (run_off, events_off) = serve(&mut conv_off, &mut fake_off, &input(), &[], 6, true, None, 0, false);
+    let (run_off, events_off) = serve(&mut conv_off, &mut fake_off, &input(), &[], 6, true, None, false);
     assert!(fake_off.error.is_none(), "{}", fake_off.error.take().unwrap_or_default());
     assert_eq!(run_off.tokens, slice(8, 14));
     assert!(run_off.window_log.is_empty(), "the log off notes no window");
@@ -1000,7 +789,7 @@ fn the_window_log_notes_every_window_and_off_keeps_the_call_list() {
     // On: the same text and the same calls, every draft offered, and the notes right.
     let mut fake_on = Strict::new(5, script());
     let mut conv_on = Conversation::new(0);
-    let (run_on, events_on) = serve(&mut conv_on, &mut fake_on, &input(), &[], 6, true, None, 0, true);
+    let (run_on, events_on) = serve(&mut conv_on, &mut fake_on, &input(), &[], 6, true, None, true);
     assert!(fake_on.error.is_none(), "{}", fake_on.error.take().unwrap_or_default());
     assert_eq!(run_on.tokens, run_off.tokens);
     assert_eq!(events_on, events_off);
@@ -1039,7 +828,7 @@ fn the_window_log_notes_every_window_and_off_keeps_the_call_list() {
     let mut fake = Strict::new(5, vec![slice(9, 13)]);
     let mut conv = Conversation::new(0);
     let eos = vec![1010];
-    let (run, _) = serve(&mut conv, &mut fake, &input(), &eos, 10, true, None, 0, true);
+    let (run, _) = serve(&mut conv, &mut fake, &input(), &eos, 10, true, None, true);
     assert!(fake.error.is_none(), "{}", fake.error.take().unwrap_or_default());
     assert_eq!(run.tokens, vec![1008, 1009, 1010]);
     assert_eq!(run.window_log.len(), 2);
