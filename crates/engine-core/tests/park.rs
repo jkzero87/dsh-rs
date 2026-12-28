@@ -111,6 +111,8 @@ struct Fake {
     prefill_count: usize,
     /// When up, cells_save fails.
     fail_save: bool,
+    /// When up, state_save fails after a good cells_save: the park fails with the cells already saved.
+    fail_state_save: bool,
     /// When up, cells_restore fails.
     fail_restore: bool,
     /// When up, state_restore fails after cells_restore was good: the card holds a mix.
@@ -136,6 +138,7 @@ fn fake_new() -> Fake {
         stop_sent: false,
         prefill_count: 0,
         fail_save: false,
+        fail_state_save: false,
         fail_restore: false,
         fail_state_restore: false,
         cells_mib_per_pos: 0,
@@ -224,6 +227,10 @@ extern "C" fn fake_state_save(
     // SAFETY: ctx is the pointer to the Fake this test owns, kept alive for the call.
     let fake = unsafe { &mut *(ctx as *mut Fake) };
     fake.calls.push(format!("state_save {pos}"));
+    if fake.fail_state_save {
+        fake.error = "the fake cannot save the state".to_string();
+        return 1;
+    }
     if cap < STATE_BYTES as i64 {
         fake.error = format!("the fake state is {} bytes, the buffer holds {}", STATE_BYTES, cap);
         return 1;
@@ -1368,4 +1375,37 @@ fn a_failed_state_restore_drops_the_entry_and_reads_the_whole_input() {
     cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
     drop(cmd_tx);
     handle_join.join().expect("the serve thread ends").expect("serve ends well");
+}
+
+/// A park whose state save fails after the cells save was good: the cells the save gave leave the fake, the
+/// drawer stays empty, and the run goes on with a correct reply.
+#[test]
+fn a_failed_state_save_frees_the_cells_and_the_reply_is_correct() {
+    let _g = lock();
+    std::env::remove_var("E5_PARK_MIB");
+    let mut tk = Tk::load();
+    let (body_a, _a1) = body_a(&mut tk);
+    let (body_b, b1) = body_b(&mut tk);
+    let mut fake = fake_new();
+    let (cmd_tx, mut lines, handle_join) = spawn_serve(&mut fake);
+    let info = lines.next();
+    assert!(info.starts_with("INFO"), "the INFO line: {info:?}");
+    let ready = lines.next();
+    assert!(ready.starts_with("READY"), "the READY line: {ready:?}");
+
+    let _t1 = turn(&cmd_tx, &mut lines, 1, &body_a, 3);
+    // The park of A: the cells save is good, the state save fails.
+    fake.fail_state_save = true;
+    let t2 = turn(&cmd_tx, &mut lines, 2, &body_b, 3);
+    assert_eq!(t2.resume, 0, "the whole input is read");
+    assert_eq!(fake.prefills.last().unwrap(), &b1[..b1.len() - 1]);
+    assert_eq!(t2.bt, simulate_reply(&b1, 3), "the reply is correct");
+    assert!(!fake.calls.iter().any(|c| c.as_str() == "kv_trim 0"), "the card was not trimmed: {:?}", fake.calls);
+    cmd_tx.send(b"QUIT\n".to_vec()).expect("QUIT goes through");
+    drop(cmd_tx);
+    handle_join.join().expect("the serve thread ends").expect("serve ends well");
+    // The cells the save gave: freed, not held. Every drawer entry would hold cells in the fake, so an empty
+    // fake is also an empty drawer.
+    assert!(fake.calls.iter().any(|c| c.as_str() == "cells_drop 0"), "the cells left: {:?}", fake.calls);
+    assert!(fake.cells.is_empty(), "the fake holds no cells: {:?}", fake.cells.iter().map(|(id, c)| (*id, c.len())).collect::<Vec<_>>());
 }

@@ -308,6 +308,8 @@ fn park_current(engine: &Engine, conversation: &mut Conversation, drawer: &mut D
         Ok(written) => written,
         Err(why) => {
             eprintln!("e5: cannot park: {why}");
+            // The cells the save gave leave: the park fails and no entry holds them.
+            let _ = engine.cells_drop(id);
             return;
         }
     };
@@ -316,6 +318,8 @@ fn park_current(engine: &Engine, conversation: &mut Conversation, drawer: &mut D
             "e5: cannot park: state_save: wrote {written} bytes into a buffer of {}",
             state.len()
         );
+        // The same: the cells the save gave leave.
+        let _ = engine.cells_drop(id);
         return;
     }
     state.truncate(written as usize);

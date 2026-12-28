@@ -4921,3 +4921,15 @@ Basalt's acceptance table was made for another draft model: at a stated chance o
 A corrected table is worth +0.1% to +0.4%, depending on the assumed cost of one more row. Not adopted. A rule that knew the future would be worth +13% to +17%.
 
 The weights of both D-PACE models, the exam rows, the token tables and the prepared texts are in "/mnt/hdd/04 Proyectos/dsh-rs/2026-12-27-swift"; the training rows were deleted.
+
+## Parking a conversation in RAM (2026-12-28)
+
+Measured on the card with Swift and draftlong, two real requests of 29,100 and 34,109 tokens taking turns.
+
+- Turns 2 to 4, without parking against with it: tokens read again 29,698 against 13 (median); first token 3.10 against 0.38 s (median); writing 166 against 291 tok/s (all tokens over all time).
+- Each chat alone, no turns: first token 0.09 s, 294 to 298 tok/s.
+- A park takes 101 to 119 ms and 396 to 452 MiB; a return takes 66 to 94 ms.
+
+Replies cannot be compared word for word: two runs without parking differ from each other at temperature 0. No errors.
+
+Memory, 60 sends taking turns: from 19.3 GiB to a peak of 20.9 GiB at send 22, then flat, 20.6 to 20.8 GiB in the last 20. No leak.
