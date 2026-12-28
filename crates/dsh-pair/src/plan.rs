@@ -1,0 +1,215 @@
+//! dsh-pair plan: one big goal split into tasks, read from JSON, checked,
+//! measured and turned into a [`Board`](crate::Board). No model call lives
+//! here: [`Plan::parse`] checks what a model wrote and returns every fault
+//! it finds, so the model can read them and correct its own plan.
+//!
+//! The id of a task is its place in the list, from 0. `needs` may be missing
+//! (empty) and `review` may be missing (true); unknown fields are a fault.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Component, Path};
+
+use serde::Deserialize;
+
+use crate::{Board, BoardError};
+
+/// One task of a plan.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanTask {
+    pub title: String,
+    pub request: String,
+    pub files: Vec<String>,
+    /// Lower ids that must exist before this task; empty when missing.
+    #[serde(default)]
+    pub needs: Vec<usize>,
+    pub minutes: f64,
+    /// Whether the other agent reviews it; true when missing.
+    #[serde(default = "default_review")]
+    pub review: bool,
+}
+
+fn default_review() -> bool {
+    true
+}
+
+/// One big goal split into tasks.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub goal: String,
+    pub tasks: Vec<PlanTask>,
+}
+
+impl Plan {
+    /// Reads the JSON text and checks it. On success the plan; on failure
+    /// every fault found, each one a short sentence that names the task id,
+    /// so a model can read them to correct its plan. Broken JSON is one
+    /// fault with the parser's own message.
+    pub fn parse(text: &str) -> Result<Plan, Vec<String>> {
+        let plan: Plan = serde_json::from_str(text).map_err(|e| vec![e.to_string()])?;
+        let mut faults = Vec::new();
+        if plan.tasks.is_empty() {
+            faults.push("no tasks".to_string());
+        }
+        for (id, task) in plan.tasks.iter().enumerate() {
+            check_task(id, task, &mut faults);
+        }
+        if faults.is_empty() {
+            Ok(plan)
+        } else {
+            Err(faults)
+        }
+    }
+
+    /// One [`Board::add`] per task, in order.
+    pub fn board(&self) -> Result<Board, BoardError> {
+        let mut board = Board::new();
+        for task in &self.tasks {
+            board.add(
+                &task.title,
+                task.files.clone(),
+                task.needs.clone(),
+                task.review,
+            )?;
+        }
+        Ok(board)
+    }
+
+    /// The measure of the plan. Minutes are writing only: reviews and joins
+    /// are not counted.
+    pub fn measure(&self) -> Measure {
+        let total: f64 = self.tasks.iter().map(|t| t.minutes).sum();
+        // ends[id] is the longest chain of minutes that ends at task id: a
+        // task waits for every lower id that it needs or that shares a file
+        // with it, so a chain is a path where each task waits for the one
+        // before it. On a tie the chain with the lower ids wins.
+        let mut ends: Vec<(f64, Vec<usize>)> = Vec::with_capacity(self.tasks.len());
+        for (id, task) in self.tasks.iter().enumerate() {
+            let mut best: Option<(f64, Vec<usize>)> = None;
+            for u in 0..id {
+                if waits(u, task, &self.tasks[u]) {
+                    let (sum, mut chain) = ends[u].clone();
+                    chain.push(id);
+                    let cand = (sum + task.minutes, chain);
+                    if best.as_ref().is_none_or(|b| better(&cand, b)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            match best {
+                Some(pair) => ends.push(pair),
+                None => ends.push((task.minutes, vec![id])),
+            }
+        }
+        let (longest, chain) = ends
+            .into_iter()
+            .reduce(|a, b| if better(&b, &a) { b } else { a })
+            .unwrap_or((0.0, Vec::new()));
+        // The most that two agents can gain.
+        let best = total / longest.max(total / 2.0);
+        // The files that 3 or more tasks touch, with how many, most first,
+        // then by name.
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for task in &self.tasks {
+            let mut seen: HashSet<&str> = HashSet::new();
+            for file in &task.files {
+                if seen.insert(file.as_str()) {
+                    *counts.entry(file.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut hubs: Vec<(String, usize)> = counts
+            .into_iter()
+            .filter(|(_, count)| *count >= 3)
+            .map(|(file, count)| (file.to_string(), count))
+            .collect();
+        hubs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Measure {
+            total,
+            longest,
+            chain,
+            best,
+            hubs,
+        }
+    }
+}
+
+/// What [`Plan::measure`] says. Minutes are writing only: reviews and joins
+/// are not counted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measure {
+    /// The sum of all the minutes.
+    pub total: f64,
+    /// The most minutes along one chain of tasks that wait for each other.
+    pub longest: f64,
+    /// The ids of that chain, in order; on a tie, the chain with the lower
+    /// ids.
+    pub chain: Vec<usize>,
+    /// The most that two agents can gain: `total / max(longest, total / 2)`.
+    pub best: f64,
+    /// The files that 3 or more tasks touch, with how many, most first,
+    /// then by name.
+    pub hubs: Vec<(String, usize)>,
+}
+
+/// True when task `task` waits for task `u` (u lower than its id): it needs
+/// `u` or shares a file with `other`, the task of id `u`.
+fn waits(u: usize, task: &PlanTask, other: &PlanTask) -> bool {
+    task.needs.contains(&u)
+        || task
+            .files
+            .iter()
+            .any(|f| other.files.iter().any(|g| f == g))
+}
+
+/// True when chain candidate `a` is the better one: more minutes, and on a
+/// tie the chain with the lower ids.
+fn better(a: &(f64, Vec<usize>), b: &(f64, Vec<usize>)) -> bool {
+    a.0 > b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+/// Every fault of task `id`, in field order.
+fn check_task(id: usize, task: &PlanTask, faults: &mut Vec<String>) {
+    let mut note = |msg: String| faults.push(format!("task {id}: {msg}"));
+    if task.title.is_empty() {
+        note("empty title".to_string());
+    }
+    if task.request.is_empty() {
+        note("empty request".to_string());
+    }
+    if task.files.is_empty() {
+        note("no files".to_string());
+    }
+    let mut seen_files: HashSet<&str> = HashSet::new();
+    for (j, file) in task.files.iter().enumerate() {
+        if file.is_empty() {
+            note(format!("file {j} is empty"));
+        } else if Path::new(file).is_absolute() {
+            note(format!("file {j} is absolute"));
+        } else if Path::new(file)
+            .components()
+            .any(|c| c == Component::ParentDir)
+        {
+            note(format!("file {j} has a .. part"));
+        }
+        if !seen_files.insert(file.as_str()) {
+            note(format!("file {j} appears twice"));
+        }
+    }
+    let mut seen_needs: HashSet<usize> = HashSet::new();
+    for need in &task.needs {
+        if *need >= id {
+            note(format!("need {need} is not a lower id"));
+        }
+        if !seen_needs.insert(*need) {
+            note(format!("need {need} appears twice"));
+        }
+    }
+    if !task.minutes.is_finite() || task.minutes <= 0.0 {
+        note(format!(
+            "minutes {} must be finite and above 0",
+            task.minutes
+        ));
+    }
+}

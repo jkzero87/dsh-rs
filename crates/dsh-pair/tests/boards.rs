@@ -27,7 +27,7 @@ fn a_task_on_a_file_a_has_open_goes_to_a_and_never_to_b() {
     b.start(Agent::A, Order::Write(1)).unwrap();
     b.written(1, vec![]).unwrap();
     assert_eq!(b.line(Agent::A), &[0, 1]);
-    assert_eq!(b.line(Agent::B), &[]);
+    assert_eq!(b.line(Agent::B), Vec::<usize>::new());
 }
 
 #[test]
@@ -77,7 +77,7 @@ fn a_fault_found_after_a_second_task_was_written_on_top_joins_both_together() {
     b.joined(join).unwrap();
     assert_eq!(b.state(0), State::Joined);
     assert_eq!(b.state(1), State::Joined);
-    assert_eq!(b.line(Agent::A), &[]);
+    assert_eq!(b.line(Agent::A), Vec::<usize>::new());
 }
 
 #[test]

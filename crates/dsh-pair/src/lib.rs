@@ -31,6 +31,7 @@
 
 pub mod hands;
 pub mod pair;
+pub mod plan;
 pub mod replay;
 
 /// One of the two agents.

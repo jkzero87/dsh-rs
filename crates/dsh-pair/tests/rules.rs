@@ -290,7 +290,7 @@ fn joined_makes_the_tasks_joined_and_leaves_the_line() {
     b.joined(join).unwrap();
     assert_eq!(b.state(0), State::Joined);
     assert_eq!(b.state(1), State::ToJoin);
-    assert_eq!(b.line(Agent::A), &[]);
+    assert_eq!(b.line(Agent::A), Vec::<usize>::new());
     assert_eq!(b.line(Agent::B), &[1]);
 }
 

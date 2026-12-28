@@ -3,3 +3,7 @@ name = "dsh-pair"
 version = "0.1.0"
 edition = "2024"
 description = "The rules two agents share to split, review and join their work (piece 12a)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }

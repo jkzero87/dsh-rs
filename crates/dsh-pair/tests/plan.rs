@@ -1,0 +1,219 @@
+//! The plan tests: what `Plan::parse` accepts and rejects, the defaults,
+//! the board a plan makes, the measure, and a whole plan driven through
+//! the board until every task is Joined.
+
+use dsh_pair::plan::Plan;
+use dsh_pair::{Agent, Order, State};
+
+// Two independent tasks of 5 minutes each.
+const GOOD: &str = r#"{"goal": "ship the board", "tasks": [
+  {"title": "parse", "request": "read the plan", "files": ["src/a.rs"], "minutes": 5},
+  {"title": "check", "request": "check the plan", "files": ["src/b.rs"], "minutes": 5}
+]}"#;
+
+#[test]
+fn a_good_plan_parses_and_the_board_gives_the_two_agents_different_tasks() {
+    let plan = Plan::parse(GOOD).unwrap();
+    assert_eq!(plan.goal, "ship the board");
+    assert_eq!(plan.tasks.len(), 2);
+    let mut b = plan.board().unwrap();
+    // At the start A takes task 0; once A is writing it, B takes task 1,
+    // so the two agents work on different tasks from the start.
+    let first = b.next(Agent::A);
+    assert_eq!(first, Order::Write(0));
+    b.start(Agent::A, first).unwrap();
+    assert_eq!(b.next(Agent::B), Order::Write(1));
+}
+
+#[test]
+fn a_plan_with_several_faults_returns_all_of_them() {
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "", "request": "", "files": [], "needs": [5], "minutes": 0},
+      {"title": "t", "request": "r", "files": ["", "/abs.rs", "a/../b.rs", "x.rs", "x.rs"], "needs": [0, 0, 7], "minutes": -1}
+    ]}"#;
+    let faults = Plan::parse(text).unwrap_err();
+    assert_eq!(
+        faults,
+        vec![
+            "task 0: empty title",
+            "task 0: empty request",
+            "task 0: no files",
+            "task 0: need 5 is not a lower id",
+            "task 0: minutes 0 must be finite and above 0",
+            "task 1: file 0 is empty",
+            "task 1: file 1 is absolute",
+            "task 1: file 2 has a .. part",
+            "task 1: file 4 appears twice",
+            "task 1: need 0 appears twice",
+            "task 1: need 7 is not a lower id",
+            "task 1: minutes -1 must be finite and above 0",
+        ]
+    );
+}
+
+#[test]
+fn broken_json_is_one_fault_with_the_parser_message() {
+    let faults = Plan::parse("not json").unwrap_err();
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].contains("line 1"), "{}", faults[0]);
+}
+
+#[test]
+fn needs_and_review_take_their_defaults() {
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t", "request": "r", "files": ["a.rs"], "minutes": 1}
+    ]}"#;
+    let plan = Plan::parse(text).unwrap();
+    assert!(plan.tasks[0].needs.is_empty());
+    assert!(plan.tasks[0].review);
+}
+
+#[test]
+fn an_unknown_field_is_a_fault() {
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t", "request": "r", "files": ["a.rs"], "minutes": 1, "extra": 3}
+    ]}"#;
+    let faults = Plan::parse(text).unwrap_err();
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].contains("extra"), "{}", faults[0]);
+    // Also at the plan level.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t", "request": "r", "files": ["a.rs"], "minutes": 1}
+    ], "extra": 3}"#;
+    let faults = Plan::parse(text).unwrap_err();
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].contains("extra"), "{}", faults[0]);
+}
+
+#[test]
+fn four_tasks_of_five_minutes_with_no_ties_give_best_two() {
+    let tasks: Vec<String> = (0..4)
+        .map(|i| {
+            format!(
+                r#"{{"title": "t{i}", "request": "r", "files": ["f{i}.rs"], "minutes": 5}}"#
+            )
+        })
+        .collect();
+    let text = format!(r#"{{"goal": "g", "tasks": [{}]}}"#, tasks.join(", "));
+    let plan = Plan::parse(&text).unwrap();
+    let m = plan.measure();
+    assert_eq!(m.total, 20.0);
+    assert_eq!(m.longest, 5.0);
+    assert_eq!(m.chain, vec![0]);
+    // 20 / max(5, 20/2) = 20 / 10 = 2.0
+    assert_eq!(m.best, 2.0);
+    assert!(m.hubs.is_empty());
+}
+
+#[test]
+fn four_tasks_of_five_minutes_on_one_file_give_longest_twenty_and_best_one() {
+    let tasks: Vec<String> = (0..4)
+        .map(|_| r#"{"title": "t", "request": "r", "files": ["same.rs"], "minutes": 5}"#.to_string())
+        .collect();
+    let text = format!(r#"{{"goal": "g", "tasks": [{}]}}"#, tasks.join(", "));
+    let plan = Plan::parse(&text).unwrap();
+    let m = plan.measure();
+    // All four share the file, so one chain holds them all: 4 x 5 = 20.
+    assert_eq!(m.total, 20.0);
+    assert_eq!(m.longest, 20.0);
+    assert_eq!(m.chain, vec![0, 1, 2, 3]);
+    // 20 / max(20, 20/2) = 20 / 20 = 1.0
+    assert_eq!(m.best, 1.0);
+}
+
+#[test]
+fn a_mixed_plan_gives_the_longest_chain() {
+    // Worked out by hand:
+    //   0: a.rs,        3 min
+    //   1: b.rs,        4 min
+    //   2: a.rs, c.rs,  2 min  waits for 0 (shares a.rs)
+    //   3: d.rs,        5 min
+    //   4: needs 2,     1 min
+    // Chains: 0->2->4 = 3+2+1 = 6; 1 = 4; 3 = 5. Longest is 6 on [0, 2, 4].
+    // total = 3+4+2+5+1 = 15; best = 15 / max(6, 15/2) = 15 / 7.5 = 2.0.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 3},
+      {"title": "t1", "request": "r", "files": ["b.rs"], "minutes": 4},
+      {"title": "t2", "request": "r", "files": ["a.rs", "c.rs"], "minutes": 2},
+      {"title": "t3", "request": "r", "files": ["d.rs"], "minutes": 5},
+      {"title": "t4", "request": "r", "files": ["e.rs"], "needs": [2], "minutes": 1}
+    ]}"#;
+    let plan = Plan::parse(text).unwrap();
+    let m = plan.measure();
+    assert_eq!(m.total, 15.0);
+    assert_eq!(m.longest, 6.0);
+    assert_eq!(m.chain, vec![0, 2, 4]);
+    assert_eq!(m.best, 2.0);
+}
+
+#[test]
+fn hubs_come_most_first_then_by_name() {
+    // c.rs is touched by 0, 1, 2, 3 (4 tasks); a.rs by 0, 1, 2 (3);
+    // b.rs by 0, 1, 3 (3). The two of 3 come in name order.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["c.rs", "a.rs", "b.rs"], "minutes": 1},
+      {"title": "t1", "request": "r", "files": ["c.rs", "a.rs", "b.rs"], "minutes": 1},
+      {"title": "t2", "request": "r", "files": ["c.rs", "a.rs"], "minutes": 1},
+      {"title": "t3", "request": "r", "files": ["c.rs", "b.rs"], "minutes": 1}
+    ]}"#;
+    let plan = Plan::parse(text).unwrap();
+    let m = plan.measure();
+    assert_eq!(
+        m.hubs,
+        vec![
+            ("c.rs".to_string(), 4),
+            ("a.rs".to_string(), 3),
+            ("b.rs".to_string(), 3),
+        ]
+    );
+}
+
+#[test]
+fn a_whole_plan_driven_through_the_board_ends_with_every_task_joined() {
+    // 0 and 1 on their own files; 2 needs 0. All reviewed (the default).
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1},
+      {"title": "t1", "request": "r", "files": ["b.rs"], "minutes": 1},
+      {"title": "t2", "request": "r", "files": ["c.rs"], "needs": [0], "minutes": 1}
+    ]}"#;
+    let plan = Plan::parse(text).unwrap();
+    let mut b = plan.board().unwrap();
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        assert!(rounds < 50, "the drive does not end");
+        // Each agent takes its order: write, review (no faults) or fix.
+        let mut acted = false;
+        for agent in [Agent::A, Agent::B] {
+            match b.next(agent) {
+                Order::Write(id) => {
+                    b.start(agent, Order::Write(id)).unwrap();
+                    b.written(id, vec![]).unwrap();
+                    acted = true;
+                }
+                Order::Review(id) => {
+                    b.start(agent, Order::Review(id)).unwrap();
+                    b.reviewed(id, false).unwrap();
+                    acted = true;
+                }
+                Order::Fix(id) => {
+                    b.start(agent, Order::Fix(id)).unwrap();
+                    b.fixed(id).unwrap();
+                    acted = true;
+                }
+                Order::Wait => {}
+            }
+        }
+        // When nobody can act, join what is joinable.
+        if !acted {
+            match b.next_join() {
+                Some(join) => b.joined(join).unwrap(),
+                None => break,
+            }
+        }
+    }
+    assert_eq!(b.len(), 3);
+    for id in 0..b.len() {
+        assert_eq!(b.state(id), State::Joined, "task {id} is not Joined");
+    }
+}
