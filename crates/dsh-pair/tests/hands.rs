@@ -612,6 +612,57 @@ fn a_check_past_its_limit_is_red_and_its_child_is_gone() {
     }
     assert!(gone, "the sleep process {pid} is still there");
 }
+
+/// A check never inherits the terminal environment: a variable whose name
+/// contains TOKEN never reaches it. Setting the variable in the test process
+/// is unsafe in this edition and leaks into the other tests, so the test
+/// runs in a child process that carries the variable.
+#[test]
+fn a_token_variable_never_reaches_a_check() {
+    const NAME: &str = "a_token_variable_never_reaches_a_check";
+    if std::env::var_os("DSH_PAIR_TOKEN_CHILD").is_none() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("DSH_PAIR_TOKEN_CHILD", "1")
+            .env("PAIR_TOKEN_SECRET", "leak")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "the child failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    // The child carries PAIR_TOKEN_SECRET: the check below fails when the
+    // variable reaches it.
+    let t = Temp::new("token-check");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    identity(&home.join("a"));
+    identity(&home.join("join"));
+    let a = hands.copy(Agent::A);
+    write(&a, "x.txt", "x\n");
+    add(&a, "x.txt");
+    let c_one = commit(&a, "task one");
+    let check = Check {
+        dir: ".".into(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "test -z \"$PAIR_TOKEN_SECRET\"".into(),
+        ],
+    };
+    let joined = hands
+        .join(Agent::A, 1, 1, &c_one, std::slice::from_ref(&check), Duration::from_secs(60))
+        .unwrap();
+    assert!(
+        matches!(joined, Joined::Done),
+        "the check saw the terminal environment: {joined:?}"
+    );
+    assert!(main_repo.join("x.txt").exists());
+}
 // Fault 1: join counted the commits from the end of the other copy's branch
 // main, so a commit the writer made while the join ran reached main. The
 // writer has t1, counted, and commits t2 without telling; the join with t1's

@@ -25,8 +25,10 @@
 //! may be reviewing, with its copy detached on another commit.
 //!
 //! Git runs with [`std::process::Command`] and separate arguments, never
-//! through a shell. Errors are String and carry git's own text. Only std.
-//! The main repo changes only in the last step of a join; nothing is pushed.
+//! through a shell. Errors are String and carry git's own text. A check
+//! runs with dsh-exec's scrubbed environment (`target_env`), nothing else
+//! leaves std. The main repo changes only in the last step of a join;
+//! nothing is pushed.
 
 use crate::Agent;
 use std::ffi::OsStr;
@@ -529,6 +531,11 @@ fn run_check(join_dir: &Path, log: &Path, check: &Check, limit: Duration) -> Res
     let mut child = Command::new(&check.args[0])
         .args(&check.args[1..])
         .current_dir(&dir)
+        // A Check has no environment, so the check would inherit every
+        // variable of the terminal, keys included: it runs with the
+        // scrubbed parent environment instead.
+        .env_clear()
+        .envs(dsh_exec::target_env(std::env::vars()))
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err))
