@@ -163,7 +163,7 @@ Desktop icon: `tools/install_desktop.sh` installs the `dsh-rs` desktop entry and
 - The turn-grant scan reads the command text, not what a script it runs does: a covered call is covered only for what its text shows.
 - One machine and one model tested: the A/B and the live runs above are this machine, model qwen4-35b-a3b-nvfp4.
 - The GPU work is Basalt's CUDA code: `engine-core` drives the loaded model through the bridge, and `engine-server` can still drive Basalt's engine process.
-- Two agents (`dsh-pair`): the rules, the hands and the loop are done and the loop was tested on the repo's real history (three replay runs, the final code identical every time), but it has never run with a real model and it is paused.
+- Two agents (`dsh-pair`): the rules, the hands and the loop are done; it ran with a real model on 2026-12-28 (Swift-Qwen4-35B-A3B, one RTX 5060 Ti, one engine shared by both agents): the plan took 1.4 minutes with no correction, the run wrote, reviewed and joined 2 tasks in about 10.5 minutes, no fixes, nobody stepped in. The step that is left is measuring with one engine per card.
 
 ## How it is made
 

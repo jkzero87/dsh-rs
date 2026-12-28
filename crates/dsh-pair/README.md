@@ -37,10 +37,16 @@ change is an Err that names the files, never undone.
 | `--out FILE` | where the plan JSON is written |
 | `GOAL` | the one positional: the goal, in words |
 
-Example, the usage line of the code:
+Example — a short form of the goal it was used with; it reads the real repo,
+splits the goal into tasks and writes the plan JSON to `--out`:
 
 ```sh
-dsh-pair plan --repo DIR --agent-bin FILE --url URL --out FILE "GOAL"
+cd ~/dsh-rs && target/release/dsh-pair plan \
+  --repo ~/dsh-rs \
+  --agent-bin ~/dsh-rs/target/release/dsh-rs \
+  --url http://127.0.0.1:8094/v1 \
+  --out scratch/pair/plan-report.json \
+  'A new subcommand, dsh-pair report --home DIR, and a user guide in crates/dsh-pair/README.md'
 ```
 
 ## run
@@ -70,10 +76,19 @@ the run ends, the minutes, the tasks joined, the joins, the reviews, the
 fixes and the stopping reason print; the program exits 1 when the run
 stopped or a task is not joined.
 
-Example, the usage line of the code:
+Example — the run of the report example below; it has A and B write, review
+and join the plan's tasks in their own clones, checking before each join:
 
 ```sh
-dsh-pair run --repo DIR --home DIR --agent-bin FILE --url-a URL --url-b URL [--check "COMMAND"]... [--limit-min N] PLAN
+cd ~/dsh-rs && target/release/dsh-pair run \
+  --repo ~/dsh-rs \
+  --home ~/dsh-pair-home \
+  --agent-bin ~/dsh-rs/target/release/dsh-rs \
+  --url-a http://127.0.0.1:8094/v1 \
+  --url-b http://127.0.0.1:8094/v1 \
+  --check "cargo test --offline -p dsh-pair" \
+  --limit-min 30 \
+  scratch/pair/plan-report.json
 ```
 
 ## report
@@ -135,6 +150,10 @@ main only the work of the plan.
   by fast-forward, and the agents are told not to push.
 - The checks run inside the join copy under dsh-exec, not in the main repo.
 - Two agents only: A and B.
-- The loop has never run with a real model: it was tested on the repo's real
-  history (three replay runs, the final code identical every time) and with
-  a fake agent, and it is paused.
+- It ran with a real model (2026-12-28, Swift-Qwen4-35B-A3B, one RTX 5060
+  Ti, one engine shared by both agents): the plan took 1.4 minutes and
+  needed no correction; the run wrote, reviewed and joined 2 tasks in about
+  10.5 minutes, 2 joins, no fixes, nobody stepped in.
+- That run says nothing about speed: one engine keeps one conversation, so
+  each turn re-reads the whole of it — 15,000 to 45,000 tokens a step, a
+  step taking 6 to 18 seconds; one engine per agent avoids it.
