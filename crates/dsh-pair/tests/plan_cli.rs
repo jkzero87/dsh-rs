@@ -145,3 +145,42 @@ fn a_missing_flag_is_the_usage() {
         "usage: dsh-pair plan --repo DIR --agent-bin FILE --url URL --out FILE \"GOAL\""
     );
 }
+
+/// The arguments of plan: the positional is the one word that is not an
+/// option or its value — none is the usage, two is an Err naming the
+/// second; a word that starts with "--" and is not a known option is an
+/// Err naming it with the usage; an option without its value is the usage;
+/// and options may come after the positional.
+#[test]
+fn the_arguments_are_the_one_parser() {
+    let t = Temp::new("args");
+    let usage = "usage: dsh-pair plan --repo DIR --agent-bin FILE --url URL --out FILE \"GOAL\"";
+    // No positional: the usage.
+    let mut args = t.args("fake:plan");
+    args.pop();
+    assert_eq!(cmd(args).unwrap_err(), usage);
+    // Two positionals: an Err naming the second, with the usage.
+    let mut args = t.args("fake:plan");
+    args.push("ship it two".into());
+    let err = cmd(args).unwrap_err();
+    assert!(err.contains("ship it two"), "the second is not named: {err}");
+    assert!(err.contains("usage: dsh-pair plan"), "the usage is missing: {err}");
+    // An unknown option: an Err naming it, with the usage.
+    let mut args = t.args("fake:plan");
+    args.push("--bogus".into());
+    let err = cmd(args).unwrap_err();
+    assert!(err.contains("--bogus"), "the option is not named: {err}");
+    assert!(err.contains("usage: dsh-pair plan"), "the usage is missing: {err}");
+    // An option without its value: the usage.
+    let mut args = t.args("fake:plan");
+    args.truncate(args.len() - 1);
+    args.push("--out".into());
+    assert_eq!(cmd(args).unwrap_err(), usage);
+    // Options after the positional: the plan is written.
+    let mut args = t.args("fake:plan");
+    args.pop(); // the positional, moved to the front
+    args.insert(0, "ship it".to_string());
+    cmd(args).unwrap();
+    let text = std::fs::read_to_string(t.root.join("plan.json")).unwrap();
+    dsh_pair::plan::Plan::parse(&text).unwrap();
+}

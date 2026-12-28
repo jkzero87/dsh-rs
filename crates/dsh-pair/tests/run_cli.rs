@@ -254,6 +254,45 @@ fn a_home_of_a_run_that_stopped_is_used_again() {
     assert!(!events.contains("two"), "the events of the first run are still there");
 }
 
+/// The arguments of run: the positional is the one word that is not an
+/// option or its value — none is the usage, two is an Err naming the
+/// second; a word that starts with "--" and is not a known option is an
+/// Err naming it with the usage; an option without its value is the usage;
+/// and options may come after the positional.
+#[test]
+fn the_arguments_are_the_one_parser() {
+    let t = Temp::new("args");
+    let usage = "usage: dsh-pair run --repo DIR --home DIR --agent-bin FILE --url-a URL --url-b URL [--check \"COMMAND\"]... [--limit-min N] PLAN";
+    // No positional: the usage.
+    let plan = t.plan("p", &[("one", "a.txt", false)]);
+    let mut args = t.args("fake:write", "fake:write", &plan);
+    args.pop();
+    assert_eq!(cmd(args).unwrap_err(), usage);
+    // Two positionals: an Err naming the second, with the usage.
+    let mut args = t.args("fake:write", "fake:write", &plan);
+    args.push("extra.json".into());
+    let err = cmd(args).unwrap_err();
+    assert!(err.contains("extra.json"), "the second is not named: {err}");
+    assert!(err.contains("usage: dsh-pair run"), "the usage is missing: {err}");
+    // An unknown option: an Err naming it, with the usage.
+    let mut args = t.args("fake:write", "fake:write", &plan);
+    args.push("--bogus".into());
+    let err = cmd(args).unwrap_err();
+    assert!(err.contains("--bogus"), "the option is not named: {err}");
+    assert!(err.contains("usage: dsh-pair run"), "the usage is missing: {err}");
+    // An option without its value: the usage.
+    let mut args = t.args("fake:write", "fake:write", &plan);
+    args.truncate(args.len() - 1);
+    args.push("--home".into());
+    assert_eq!(cmd(args).unwrap_err(), usage);
+    // Options after the positional: the plan runs and joins.
+    let mut args = t.args("fake:write", "fake:write", &plan);
+    args.pop(); // the positional, moved to the front
+    args.insert(0, plan.clone());
+    cmd(args).unwrap();
+    assert_eq!(commits(&t.main_repo()), 2, "the agent commit is missing");
+}
+
 /// A home cut halfway must start clean: before the pair starts, a and b
 /// come back to branch main at what the main repo has now, with nothing
 /// left over, and ignored files such as target/ stay. Each of the three

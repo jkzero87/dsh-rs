@@ -65,37 +65,25 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
 }
 
 /// The five arguments: --repo DIR, --agent-bin FILE, --url URL, --out FILE
-/// and one positional GOAL, the last argument. Err with the usage when a
-/// flag is missing, its value is missing, or there is no goal.
+/// and one positional GOAL. The one parser of [`crate::args`] reads them:
+/// Err with the usage when a flag is missing or its value is missing, an
+/// Err naming the second positional when there are two, and an Err naming
+/// an unknown option with the usage.
 fn parse(args: &[String]) -> Result<(String, String, String, String, String), String> {
-    let usage = || USAGE.to_string();
-    let mut repo = None;
-    let mut bin = None;
-    let mut url = None;
-    let mut out = None;
-    let mut i = 0;
-    while i < args.len() {
-        let value = |i: &mut usize| -> Result<String, String> {
-            *i += 1;
-            args.get(*i)
-                .cloned()
-                .ok_or_else(|| USAGE.to_string())
-        };
-        match args[i].as_str() {
-            "--repo" => repo = Some(value(&mut i)?),
-            "--agent-bin" => bin = Some(value(&mut i)?),
-            "--url" => url = Some(value(&mut i)?),
-            "--out" => out = Some(value(&mut i)?),
-            _ => i += 1,
-        }
-    }
-    let goal = args.last().cloned().ok_or_else(|| USAGE.to_string())?;
+    let parsed = crate::args::parse(
+        args,
+        &["--repo", "--agent-bin", "--url", "--out"],
+        USAGE,
+    )?;
+    let take = |flag: &str| -> Result<String, String> {
+        crate::args::last_of(&parsed, flag).ok_or_else(|| USAGE.to_string())
+    };
     Ok((
-        repo.ok_or_else(usage)?,
-        bin.ok_or_else(usage)?,
-        url.ok_or_else(usage)?,
-        out.ok_or_else(usage)?,
-        goal,
+        take("--repo")?,
+        take("--agent-bin")?,
+        take("--url")?,
+        take("--out")?,
+        parsed.positional,
     ))
 }
 

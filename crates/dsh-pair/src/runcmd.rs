@@ -125,50 +125,42 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
 
 /// The arguments: --repo DIR, --home DIR, --agent-bin FILE, --url-a URL,
 /// --url-b URL, --check COMMAND (repeatable), --limit-min N (default 60 when
-/// missing), and one positional PLAN, the last argument.
+/// missing), and one positional PLAN. The one parser of [`crate::args`]
+/// reads them: Err with the usage when a flag is missing or its value is
+/// missing, an Err naming the second positional when there are two, and an
+/// Err naming an unknown option with the usage.
 fn parse(args: &[String]) -> Result<(String, String, String, String, String, Vec<String>, u64, String), String> {
-    let usage = || USAGE.to_string();
-    let mut repo = None;
-    let mut home = None;
-    let mut bin = None;
-    let mut url_a = None;
-    let mut url_b = None;
-    let mut checks: Vec<String> = Vec::new();
-    let mut limit_min = 60;
-    let mut i = 0;
-    while i < args.len() {
-        let value = |i: &mut usize| -> Result<String, String> {
-            *i += 1;
-            args.get(*i)
-                .cloned()
-                .ok_or_else(|| USAGE.to_string())
-        };
-        match args[i].as_str() {
-            "--repo" => repo = Some(value(&mut i)?),
-            "--home" => home = Some(value(&mut i)?),
-            "--agent-bin" => bin = Some(value(&mut i)?),
-            "--url-a" => url_a = Some(value(&mut i)?),
-            "--url-b" => url_b = Some(value(&mut i)?),
-            "--check" => checks.push(value(&mut i)?),
-            "--limit-min" => {
-                let v = value(&mut i)?;
-                limit_min = v
-                    .parse()
-                    .map_err(|e| format!("--limit-min {v}: {e}"))?;
-            }
-            _ => i += 1,
-        }
-    }
-    let plan_path = args.last().cloned().ok_or_else(usage)?;
+    let parsed = crate::args::parse(
+        args,
+        &[
+            "--repo",
+            "--home",
+            "--agent-bin",
+            "--url-a",
+            "--url-b",
+            "--check",
+            "--limit-min",
+        ],
+        USAGE,
+    )?;
+    let take = |flag: &str| -> Result<String, String> {
+        crate::args::last_of(&parsed, flag).ok_or_else(|| USAGE.to_string())
+    };
+    let limit_min = match crate::args::last_of(&parsed, "--limit-min") {
+        Some(v) => v
+            .parse()
+            .map_err(|e| format!("--limit-min {v}: {e}"))?,
+        None => 60,
+    };
     Ok((
-        repo.ok_or_else(usage)?,
-        home.ok_or_else(usage)?,
-        bin.ok_or_else(usage)?,
-        url_a.ok_or_else(usage)?,
-        url_b.ok_or_else(usage)?,
-        checks,
+        take("--repo")?,
+        take("--home")?,
+        take("--agent-bin")?,
+        take("--url-a")?,
+        take("--url-b")?,
+        crate::args::values_of(&parsed, "--check"),
         limit_min,
-        plan_path,
+        parsed.positional,
     ))
 }
 
