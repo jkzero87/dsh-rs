@@ -20,7 +20,7 @@ pub use api::{generate, CapturedRows, Engine, E5Api, E5Sampling, Generated, Imag
 pub use capture::{fp8_e4m3, run_with};
 pub use conversation::{
     check_images, image_mark, resume_at, Conversation, Event, Finish, ImageBlock, Run, RunOptions, Sampling,
-    Snapshot,
+    Snapshot, WindowNote,
 };
 pub use entry::e5_main;
 pub use serve::{im_start_stops, serve, StopIds};

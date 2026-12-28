@@ -552,6 +552,7 @@ fn serve(
                 grammar: true,
                 sampling: None,
                 copy_min: 0,
+                log_windows: false,
             },
             &mut |event| {
                 if let engine_core::Event::Tokens(tokens) = event {

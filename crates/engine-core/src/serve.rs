@@ -267,6 +267,11 @@ where
         .ok()
         .and_then(|raw| raw.trim().parse().ok())
         .unwrap_or(0);
+    // The window log's path is read once, when serve starts: missing or empty means off. When it holds a
+    // path, every run that ends appends one JSON line to that file.
+    let window_log_path: Option<String> = std::env::var("E5_WINDOW_LOG")
+        .ok()
+        .filter(|raw| !raw.is_empty());
     // The image cache: key -> the rows and the mark of the bytes, in the order of last use.
     let mut cache = ImageCache::new();
     // The <|image_pad|> id is looked up once, when serve starts, not in every request.
@@ -522,6 +527,7 @@ where
                         grammar: grammar_on,
                         sampling,
                         copy_min,
+                        log_windows: window_log_path.is_some(),
                     },
                     &mut |event| match event {
                         Event::Resumed(position) => {
@@ -570,6 +576,13 @@ where
                             "{}",
                             run_line(&run, n, conversation.snapshots().len())
                         );
+                        // The window log: one JSON line per logged run, appended to the path E5_WINDOW_LOG
+                        // gave. A write error is one line on stderr and never stops the server.
+                        if let Some(path) = &window_log_path {
+                            if let Err(why) = append_window_log(path, &window_log_line(&run, n)) {
+                                eprintln!("e5: cannot write the window log: {why}");
+                            }
+                        }
                         // The run ended: MORE may extend its handle's prompt with its tokens.
                         last_run = Some(LastRun {
                             handle,
@@ -1145,6 +1158,48 @@ fn run_line(run: &Run, n: usize, snapshots: usize) -> String {
         run.copy_offered,
         run.copy_windows
     )
+}
+
+/// The one JSON line a logged run appends to the window log: `{"prompt": n, "tokens": t, "decode_ms": x,
+/// "windows": [...]}`, one object per window note in the order of the windows.
+fn window_log_line(run: &Run, n: usize) -> String {
+    let mut s = format!(
+        "{{\"prompt\": {n}, \"tokens\": {}, \"decode_ms\": {:.1}, \"windows\": [",
+        run.tokens.len(),
+        run.decode_ms
+    );
+    for (index, note) in run.window_log.iter().enumerate() {
+        if index > 0 {
+            s.push_str(", ");
+        }
+        let chances: Vec<String> = note.chances.iter().map(|c| format!("{c}")).collect();
+        s.push_str(&format!(
+            "{{\"chances\": [{}], \"own\": {}, \"offered\": {}, \"accepted\": {}, \"pruned\": {}, \
+             \"ended\": {}, \"ms\": {:.3}}}",
+            chances.join(", "),
+            note.own,
+            note.offered,
+            note.accepted,
+            note.pruned,
+            note.ended,
+            note.ms
+        ));
+    }
+    s.push_str("]}");
+    s
+}
+
+/// Appends one line to the window log's file, creating it when it does not exist yet; the failure text goes
+/// back for the caller's stderr line.
+fn append_window_log(path: &str, line: &str) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("{path}: {e}"))?;
+    std::io::Write::write_all(&mut file, line.as_bytes())
+        .and_then(|()| std::io::Write::write_all(&mut file, b"\n"))
+        .map_err(|e| format!("{path}: {e}"))
 }
 
 /// Writes one line and flushes: the driver reads line by line, so every line must reach it at once.

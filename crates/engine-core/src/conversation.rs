@@ -93,6 +93,33 @@ pub struct RunOptions<'a> {
     /// The shortest match the text-copy drafter may copy: a window verifies the copied tokens instead of the
     /// drafter's when the match is at least this long. 0 means off.
     pub copy_min: usize,
+    /// Whether every decode window is noted in `Run::window_log`: the chances of the drafts it offered, what
+    /// `own_window` answered, what it offered and accepted, and its milliseconds. Off by default, and then the
+    /// calls and their order are exactly the ones the loop always made. On, a window with drafts still calls
+    /// `own_window` and keeps its answer, but verifies all the drafts that fit in room.
+    pub log_windows: bool,
+}
+
+/// What one decode window was worth, for the window rule study: the chances of the drafts it offered, what
+/// `own_window` answered (after the clamp to room, 0 when the window made no such call), the rows it offered
+/// and the ones it accepted, whether the grammar pruned or redrew it, whether it ended at an end token or at
+/// max_new, and its milliseconds from just before `kv_back` to just after `decode_kept`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowNote {
+    /// The chances of the drafts the window offered, in the order it offered them.
+    pub chances: Vec<f32>,
+    /// What `own_window` answered, after the clamp to room; 0 when the window made no own_window call.
+    pub own: usize,
+    /// The rows the window offered past the carried token.
+    pub offered: usize,
+    /// The drafts the window accepted, at most the ones it offered.
+    pub accepted: usize,
+    /// True when grammar_refine removed any draft or the grammar redrew a pick in this window.
+    pub pruned: bool,
+    /// True when the window stopped at an end token or at max_new.
+    pub ended: bool,
+    /// The milliseconds from just before the window's `kv_back` to just after its `decode_kept`.
+    pub ms: f64,
 }
 
 /// Whether the cancel flag is set (`None` never cancels).
@@ -137,6 +164,8 @@ pub struct Run {
     pub copy_offered: usize,
     /// The rows those copied windows accepted.
     pub copy_accepted: usize,
+    /// One note per decode window when `RunOptions::log_windows` is on, empty when it is off.
+    pub window_log: Vec<WindowNote>,
 }
 
 /// The most snapshots one conversation keeps.
@@ -332,6 +361,7 @@ impl Conversation {
             grammar,
             sampling,
             copy_min,
+            log_windows,
         } = options;
         check_images(input, images, stops)?;
         if input.is_empty() {
@@ -360,6 +390,7 @@ impl Conversation {
                 copy_windows: 0,
                 copy_offered: 0,
                 copy_accepted: 0,
+                window_log: Vec::new(),
             });
         }
 
@@ -487,6 +518,8 @@ impl Conversation {
         let mut copy_accepted = 0usize;
         let mut copy_proposal: Vec<i32> = Vec::new();
         let mut finish = Finish::Length;
+        // The window notes, one per decode window, only when the run logs windows.
+        let mut window_log: Vec<WindowNote> = Vec::new();
         while made < max_new {
             if cancelled(cancel) {
                 finish = Finish::Cancel;
@@ -519,13 +552,17 @@ impl Conversation {
             // The window's rows: the carried token alone, or it plus the proposals - the copied tokens when
             // this window is a copy window, the drafter's own when it sets the length over them.
             let mut t = 1usize;
+            let mut note_own = 0usize;
+            let mut note_pruned = false;
             if copied {
                 // No own_window call: the copied tokens are not the drafter's own proposal.
                 t = copy_proposal.len() + 1;
                 // The grammar prunes the copied proposal the same way it prunes the drafter's.
                 if grammar && t > 1 {
+                    let before = t - 1;
                     let kept = engine.grammar_refine(&mut copy_proposal[..t - 1])?;
                     t = kept as usize + 1;
+                    note_pruned |= (kept as usize) < before;
                 }
                 window[0] = last;
                 window[1..t].copy_from_slice(&copy_proposal[..t - 1]);
@@ -537,18 +574,27 @@ impl Conversation {
                         .min((engine.max_context() - pos).max(0) as usize)
                         .max(1);
                     let own = engine.own_window(slot, &chances, drafts.len() as i32)? as usize;
-                    t = own.clamp(1, room);
+                    let own = own.clamp(1, room);
+                    note_own = own;
+                    // The log keeps the answer but verifies all the drafts that fit in room; the rule keeps
+                    // the answer's clamp.
+                    t = if log_windows { room } else { own };
                 }
                 // The grammar prunes the drafter's proposals before the window is built: T shortens to the
                 // kept drafts plus the carried token; the drafts stay the drafter's own.
                 if grammar && t > 1 {
+                    let before = t - 1;
                     let kept = engine.grammar_refine(&mut drafts[..t - 1])?;
                     t = kept as usize + 1;
+                    note_pruned |= (kept as usize) < before;
                 }
                 // The window: the carried token plus the first T - 1 drafts, verified in one window.
                 window[0] = last;
                 window[1..t].copy_from_slice(&drafts[..t - 1]);
             }
+            // The window's time runs from just before its kv_back to just after its decode_kept, and only
+            // when the run logs windows.
+            let note_at = log_windows.then(Instant::now);
             engine.kv_back(slot, pos + t as i64)?;
             // Basalt's TierStep runs the model's upkeep before every window but the request's first: the experts
             // take the VRAM and the expert cache its room back, with one slot running.
@@ -602,6 +648,7 @@ impl Conversation {
                     let miss = miss as usize;
                     let (token, verdict) = engine.grammar_redraw(slot, miss as i32)?;
                     grammar_redraws += 1;
+                    note_pruned = true;
                     match verdict {
                         0 | 1 => {
                             picks[miss] = token;
@@ -610,6 +657,21 @@ impl Conversation {
                         _ => {
                             let sent = picks[..miss].to_vec();
                             engine.decode_kept(slot, miss.max(1) as i32)?;
+                            if let Some(at) = note_at {
+                                window_log.push(WindowNote {
+                                    chances: if copied {
+                                        Vec::new()
+                                    } else {
+                                        chances.iter().take(t - 1).copied().collect()
+                                    },
+                                    own: note_own,
+                                    offered: t - 1,
+                                    accepted: miss.saturating_sub(1).min(t - 1),
+                                    pruned: note_pruned,
+                                    ended: false,
+                                    ms: at.elapsed().as_secs_f64() * 1000.0,
+                                });
+                            }
                             tokens.extend_from_slice(&sent);
                             if copy {
                                 self.lookup.append(&sent);
@@ -640,6 +702,21 @@ impl Conversation {
                 }
             }
             engine.decode_kept(slot, keep as i32)?;
+            if let Some(at) = note_at {
+                window_log.push(WindowNote {
+                    chances: if copied {
+                        Vec::new()
+                    } else {
+                        chances.iter().take(t - 1).copied().collect()
+                    },
+                    own: note_own,
+                    offered: t - 1,
+                    accepted: a.min(keep - 1),
+                    pruned: note_pruned,
+                    ended: ends || made + keep >= max_new,
+                    ms: at.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
             if tokens.is_empty() && want_logits {
                 top20 = top_k(&logits, 20);
             }
@@ -712,6 +789,7 @@ impl Conversation {
             copy_windows,
             copy_offered,
             copy_accepted,
+            window_log,
         })
     }
 
@@ -825,6 +903,7 @@ impl Conversation {
             copy_windows: 0,
             copy_offered: 0,
             copy_accepted: 0,
+            window_log: Vec::new(),
         })
     }
 

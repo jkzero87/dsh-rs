@@ -75,6 +75,7 @@ fn run_resume(
                 grammar: false,
                 sampling: None,
                 copy_min: 0,
+                log_windows: false,
             },
             &mut |_event: Event| {},
         )?;
@@ -93,6 +94,7 @@ fn run_resume(
                 grammar: false,
                 sampling: None,
                 copy_min: 0,
+                log_windows: false,
             },
             &mut |_event: Event| {},
         )?;
@@ -121,6 +123,7 @@ fn run_resume(
                 grammar: false,
                 sampling: None,
                 copy_min: 0,
+                log_windows: false,
             },
             &mut |_event: Event| {},
         )?;
@@ -139,6 +142,7 @@ fn run_resume(
                 grammar: false,
                 sampling: None,
                 copy_min: 0,
+                log_windows: false,
             },
             &mut |_event: Event| {},
         )?;
@@ -172,6 +176,7 @@ fn run_resume(
                 grammar: false,
                 sampling: None,
                 copy_min: 0,
+                log_windows: false,
             },
             &mut |_event: Event| {},
         );
@@ -204,6 +209,7 @@ fn run_resume(
                 grammar: false,
                 sampling: None,
                 copy_min: 0,
+                log_windows: false,
             },
             &mut |_event: Event| {},
         )?;
