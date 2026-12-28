@@ -1,4 +1,6 @@
-//! step — one agent process: one step of the work, killed with its group.
+//! step — one agent process: one step of the work, killed with its group
+//! after every exit, so a process the agent leaves behind never holds the
+//! pipes past it.
 
 use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -14,7 +16,9 @@ use std::time::{Duration, Instant};
 /// the last 400 characters of stderr; and when `limit` is Some and the step
 /// has not finished by then — the whole group is killed with
 /// `kill -KILL -- -<pid>` and the message is "the step passed its limit".
-/// `limit` None waits with no time bound.
+/// `limit` None waits with no time bound. The whole group is killed after
+/// every exit too, before joining the readers: an agent that exits by
+/// itself can leave a process behind that holds the pipes.
 pub fn agent_step(
     bin: &Path,
     cwd: &Path,
@@ -65,23 +69,26 @@ pub fn agent_step(
         if let Some(limit) = limit
             && start.elapsed() >= limit
         {
-            // The step passed its limit: kill the whole group with
-            // `kill -KILL -- -<pid>`. The kill comes before the wait for
-            // the readers: a process the agent left behind still holds the
-            // pipes, and the readers end only when every holder is dead.
+            // The step passed its limit: stop waiting; the group kill below
+            // kills it with everything it started.
             past_limit = true;
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = child.wait();
             break None;
         }
         thread::sleep(Duration::from_millis(5));
     };
-    // The readers end when every pipe holder is dead: the step exited, or
-    // the group kill above killed everything the agent left behind.
+    // Kill the whole group with `kill -KILL -- -<pid>`, after every exit and
+    // before joining the readers: an agent that exits by itself can leave a
+    // process behind that holds the pipes, and the readers end only when
+    // every holder is dead. On the limit the kill takes the step itself; on
+    // a normal exit the agent is already dead and the kill only takes what
+    // it left behind.
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.wait();
+    // The readers end when every pipe holder is dead.
     let stdout = out.join().expect("the stdout reader thread died");
     let stderr = err.join().expect("the stderr reader thread died");
     let stdout = String::from_utf8_lossy(&stdout).into_owned();

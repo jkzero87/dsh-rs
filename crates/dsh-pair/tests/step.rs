@@ -1,6 +1,6 @@
 //! The step against the fake agent, never a model: the text of exit 0, the
-//! exit code and stderr of a failure, and the limit kill with the whole
-//! group.
+//! exit code and stderr of a failure, the limit kill with the whole group,
+//! and the group kill after an exit that leaves a process behind.
 
 use dsh_pair::step::agent_step;
 use std::path::PathBuf;
@@ -76,5 +76,21 @@ fn the_limit_kills_the_whole_group() {
     assert!(
         !t.root.join("SLOW_DONE").exists(),
         "the background child survived the group kill"
+    );
+}
+
+/// An agent that exits by itself but leaves a process behind that holds the
+/// pipes: the group kill after the exit takes it, so the step returns its
+/// text right away, well under the 30 s the background process sleeps.
+#[test]
+fn an_exit_leaves_no_process_holding_the_pipes() {
+    let t = Temp::new("leaves");
+    let start = Instant::now();
+    let text = agent_step(&fake(), &t.root, "fake:leaves", "do the thing", None).unwrap();
+    assert_eq!(text, "done\n");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "the step waited for the background process: {:?}",
+        start.elapsed()
     );
 }

@@ -2,8 +2,8 @@
 # fake_agent — the fake agent the dsh-pair tests use, never a model.
 # argv: exec --cwd DIR --effort high --base-url URL [--max-steps N] TASK,
 # TASK is the last argument. Behavior by URL substring, in this order:
-# plan-once-bad, plan, review-fault, review-bad, fail, slow, write; any
-# other URL prints the TASK text.
+# plan-once-bad, plan, review-fault, review-bad, fail, slow, leaves, write;
+# any other URL prints the TASK text.
 set -u
 
 [ "${1:-}" = "exec" ] || {
@@ -70,6 +70,13 @@ case "$url" in
     # kills it too, so SLOW_DONE never appears.
     cd "$cwd" && sh -c 'sleep 2; touch SLOW_DONE' &
     sleep 10
+    exit 0
+    ;;
+*leaves*)
+    # A background process that outlives the agent: it holds the pipes, so
+    # the readers would end only when the group kill of the step takes it.
+    cd "$cwd" && sleep 30 &
+    printf 'done\n'
     exit 0
     ;;
 *write*)
