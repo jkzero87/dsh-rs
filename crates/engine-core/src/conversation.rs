@@ -306,6 +306,20 @@ impl Conversation {
         &self.snapshots
     }
 
+    /// Takes a conversation that left the drawer back as this one: its live tokens and its snapshots, the engine
+    /// already holding its state and cells (the caller restores them before the call).
+    pub fn take_back(&mut self, live: Vec<i32>, snapshots: Vec<Snapshot>) {
+        self.live = live;
+        self.snapshots = snapshots;
+    }
+
+    /// Empties the conversation: live and snapshots leave, the engine keeps whatever it holds. The drawer's rule
+    /// for a restore that failed: the whole input is read again on the empty conversation.
+    pub fn empty(&mut self) {
+        self.live.clear();
+        self.snapshots.clear();
+    }
+
     /// Runs `input` on the conversation, reading only what the resume point leaves, taking a snapshot at every
     /// stop between the resume point and the end of the read, generating `max_new` tokens and leaving the
     /// conversation at the tokens the engine consumed. `on_event` sees the resume point before the read,

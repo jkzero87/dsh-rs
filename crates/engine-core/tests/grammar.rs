@@ -520,6 +520,11 @@ fn fake_api(fake: &mut GFake) -> (E5Api, *mut GFake) {
         last_error: Some(gfake_last_error),
         capture_on: Some(fake_capture_on),
         capture_rows: Some(fake_capture_rows),
+        cells_bytes: None,
+        cells_save: None,
+        cells_restore: None,
+        cells_drop: None,
+        set_history: None,
     };
     (api, ptr)
 }
@@ -847,6 +852,11 @@ fn sfake_api(fake: &mut SFake) -> (E5Api, *mut SFake) {
         last_error: Some(sfake_last_error),
         capture_on: Some(fake_capture_on),
         capture_rows: Some(fake_capture_rows),
+        cells_bytes: None,
+        cells_save: None,
+        cells_restore: None,
+        cells_drop: None,
+        set_history: None,
     };
     (api, ptr)
 }

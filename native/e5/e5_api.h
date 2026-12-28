@@ -122,6 +122,19 @@ typedef struct E5Api {
                                                      ///< copies the rows out (cap floats at most) and clears
                                                      ///< them; *pos the first position kept, *n the rows, *width
                                                      ///< the floats each row holds
+    int64_t (*cells_bytes)(void*, int32_t slot, int64_t positions);
+                                                     ///< how much RAM the cells save at `positions` would take;
+                                                     ///< negative: error (last_error)
+    int32_t (*cells_save)(void*, int32_t slot, int64_t positions, int64_t* id);
+                                                     ///< copies the cells at `positions` to RAM; the C side keeps
+                                                     ///< them under the fresh `*id` it writes
+    int32_t (*cells_restore)(void*, int32_t slot, int64_t id, int64_t positions);
+                                                     ///< the cells under `id` back onto the card at `positions`
+    int32_t (*cells_drop)(void*, int64_t id);        ///< frees the cells under `id`; unknown id: ok
+    int32_t (*set_history)(void*, int32_t slot, const int32_t* tokens, int64_t n);
+                                                     ///< the tokens the session holds from now on, position by
+                                                     ///< position: a restored conversation's set_history, the
+                                                     ///< last call of session_swap.cpp's swap_in
 } E5Api;
 
 /// Drives the generation over the api's sessions. Returns 0 when ok; on an error its text goes to stderr and the

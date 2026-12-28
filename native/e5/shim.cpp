@@ -5,6 +5,7 @@
 #include "e5_api.h"
 
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
@@ -12,9 +13,11 @@
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/program/options.hpp"
 
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,8 +28,9 @@ namespace {
 
 /// What the api's ctx points at: the started model with its sessions, the text of the last error, the vocabulary the
 /// grammar walks (built once at start when --grammar is on), the request's Guard (grammar_begin makes one), the
-/// rows the last encode_image left (image_encode fills them, image_rows copies them out and frees them) and the
-/// draft model's rows the drafter's hook appends (capture_on installs the hook, capture_rows copies them out).
+/// rows the last encode_image left (image_encode fills them, image_rows copies them out and frees them), the draft
+/// model's rows the drafter's hook appends (capture_on installs the hook, capture_rows copies them out) and the
+/// parked conversations' cells (cells_save holds them under an id until cells_restore or cells_drop frees them).
 struct ShimCtx {
     basalt::model::Started* started = nullptr;
     std::string error;
@@ -40,6 +44,11 @@ struct ShimCtx {
     int64_t capture_pos = 0;
     int capture_width = 0;
     std::string capture_error;
+    // The parked conversations: the cells each save left in RAM under its id. set_history comes from the Rust
+    // side after state_restore, the order of session_swap.cpp's swap_in. The map dies with the ctx, so every
+    // cell still held is freed when the engine ends.
+    std::map<int64_t, std::vector<basalt::core::ConversationKv>> cells;
+    int64_t next_cells_id = 1;
 };
 
 /// The session of `slot`, or null with the error text set when the slot is out of range.
@@ -110,7 +119,8 @@ int32_t shim_prefill(void* vctx, int32_t slot, const int32_t* tokens, int32_t n,
         ctx.error = "prefill: null tokens";
         return 1;
     }
-    return on_session(ctx, slot, [tokens, n, pos, rows_after, total, more, stop](basalt::model::ModelSession& s) {
+    const int32_t code = on_session(ctx, slot, [tokens, n, pos, rows_after, total, more, stop](
+                                                   basalt::model::ModelSession& s) {
         basalt::model::PrefillRequest pr;
         pr.tokens = tokens;
         pr.n_tokens = n;
@@ -126,6 +136,7 @@ int32_t shim_prefill(void* vctx, int32_t slot, const int32_t* tokens, int32_t n,
         }
         return s.prefill_chunk(pr);
     });
+    return code;
 }
 
 int32_t shim_end_prompt(void* vctx, int32_t slot) {
@@ -149,7 +160,8 @@ int32_t shim_decode(void* vctx, int32_t slot, const int32_t* tokens, int32_t n, 
         ctx.error = "decode: null tokens or row_tokens";
         return 1;
     }
-    return on_session(ctx, slot, [tokens, n, pos, row_tokens, logits, own_drafts, sampling](basalt::model::ModelSession& s) {
+    const int32_t code = on_session(ctx, slot, [tokens, n, pos, row_tokens, logits, own_drafts, sampling](
+                                                   basalt::model::ModelSession& s) {
         basalt::model::DecodeRequest dr;
         dr.tokens = tokens;
         dr.n_tokens = n;
@@ -178,6 +190,7 @@ int32_t shim_decode(void* vctx, int32_t slot, const int32_t* tokens, int32_t n, 
         dr.drawn_drafts = own_drafts != 0;  // the rows after the first are the drafter's own proposal
         return s.decode_window(dr);
     });
+    return code;
 }
 
 int32_t shim_draft(void* vctx, int32_t slot, int32_t anchor, int64_t pos, int32_t want, int32_t* ids, float* chance,
@@ -320,6 +333,72 @@ int32_t shim_state_restore(void* vctx, int32_t slot, int64_t pos, const uint8_t*
             return basalt::model::Result{basalt::model::Status::Error, e};
         }
         return s.running_restored(pos, buf);
+    });
+}
+
+int64_t shim_cells_bytes(void* vctx, int32_t slot, int64_t positions) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    try {
+        if (basalt::model::ModelSession* s = session_at(ctx, slot)) return static_cast<int64_t>(s->cells_bytes(positions));
+    } catch (const std::exception& e) {
+        ctx.error = e.what();
+    } catch (...) {
+        ctx.error = "an unknown C++ exception";
+    }
+    return -1;  // a negative answer is the error; its text is in last_error
+}
+
+int32_t shim_cells_save(void* vctx, int32_t slot, int64_t positions, int64_t* id) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    if (id == nullptr) {
+        ctx.error.clear();
+        ctx.error = "cells_save: null id";
+        return 1;
+    }
+    const int64_t fresh = ctx.next_cells_id++;
+    return on_session(ctx, slot, [positions, fresh, &ctx, id](basalt::model::ModelSession& s) {
+        std::vector<basalt::core::ConversationKv> kv;
+        if (const basalt::model::Result r = s.save_cells(kv, positions); !r.ok()) return r;
+        ctx.cells.emplace(fresh, std::move(kv));
+        *id = fresh;
+        return basalt::model::Result{};
+    });
+}
+
+int32_t shim_cells_restore(void* vctx, int32_t slot, int64_t id, int64_t positions) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    const auto found = ctx.cells.find(id);
+    if (found == ctx.cells.end()) {
+        ctx.error.clear();
+        ctx.error = "cells_restore: no cells under id " + std::to_string(id);
+        return 1;
+    }
+    const auto& saved = found->second;
+    // Basalt's order at this point (session_swap.cpp swap_in): restore_cells, the running state, then set_history.
+    // This call restores the cells only: the running state comes from the Rust side's state_restore after it, and
+    // set_history from the Rust side's set_history over the last two tokens of live, after that.
+    return on_session(ctx, slot, [&saved, positions](basalt::model::ModelSession& s) {
+        return s.restore_cells(saved, positions);
+    });
+}
+
+int32_t shim_cells_drop(void* vctx, int64_t id) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    ctx.error.clear();
+    ctx.cells.erase(id);  // an unknown id is ok
+    return 0;
+}
+
+int32_t shim_set_history(void* vctx, int32_t slot, const int32_t* tokens, int64_t n) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    if (n < 0 || (n > 0 && tokens == nullptr)) {
+        ctx.error.clear();
+        ctx.error = "set_history: null tokens";
+        return 1;
+    }
+    return on_session(ctx, slot, [tokens, n](basalt::model::ModelSession& s) {
+        return s.set_history(tokens, n);
     });
 }
 
@@ -709,6 +788,11 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     api.last_error = &shim_last_error;
     api.capture_on = &shim_capture_on;
     api.capture_rows = &shim_capture_rows;
+    api.cells_bytes = &shim_cells_bytes;
+    api.cells_save = &shim_cells_save;
+    api.cells_restore = &shim_cells_restore;
+    api.cells_drop = &shim_cells_drop;
+    api.set_history = &shim_set_history;
     return e5_main(&api);
 }
 

@@ -23,6 +23,7 @@ use crate::api::{Engine, ImageRows};
 use crate::conversation::{
     image_mark, resume_at, Conversation, Event, Finish, ImageBlock, Run, RunOptions, Sampling,
 };
+use crate::park::{self, Drawer, Parked};
 
 /// The most bytes one IMAGE body may carry: past it the listener reads and drops the bytes and the worker answers
 /// `IMAGE ERR <why>`.
@@ -218,6 +219,138 @@ struct LastRun {
     more_done: bool,
 }
 
+/// The drawer's move when a run's input does not continue the conversation now live: the current conversation
+/// parks before it is replaced or cut below half of its length, the parked one `brings_back` admits comes back,
+/// and the answer says whether the flow ran (the prefix drop after the run follows it). A park saves the cells,
+/// then the running state, the order of session_swap.cpp's swap_out (save_cells, then the state copy); the save
+/// is a copy, so the card keeps the conversation as it is and a run that does not continue it still resumes at
+/// the shared beginning or at a snapshot, exactly as today. A bring back restores the cells, then the running
+/// state, then set_history over the last two tokens of live, the order of session_swap.cpp's swap_in
+/// (restore_cells, running_restored, set_history). A failed save is one line on stderr and the run goes on
+/// without parking; a failed restore is one line on stderr, drops the entry, empties the conversation, and the
+/// whole input is read.
+fn park_flow(engine: &Engine, conversation: &mut Conversation, drawer: &mut Drawer, input: &[i32]) -> bool {
+    let live_len = conversation.live().len();
+    let cur = resume_at(conversation.live(), conversation.snapshots(), input);
+    // The parked one that brings_back admits, if any: it comes back.
+    let bring = drawer.best_resume(input, cur);
+    if cur == live_len && bring.is_none() {
+        // The input continues the conversation and nothing parked resumes it later: the common case, and
+        // exactly what is done today happens.
+        return false;
+    }
+    // The current conversation parks before it is replaced or cut below half of its length, when it holds at
+    // least MIN_PARK_TOKENS.
+    let parks_now = drawer.budget_bytes() > 0 && live_len >= park::MIN_PARK_TOKENS && (bring.is_some() || cur < live_len / 2);
+    if parks_now {
+        park_current(engine, conversation, drawer);
+    }
+    if let Some((_, at)) = bring {
+        let entry = drawer.take(at);
+        let start = Instant::now();
+        let tail = entry.live.len().saturating_sub(2);
+        let restored = engine
+            .cells_restore(0, entry.cells_id, entry.live.len() as i64)
+            .and_then(|()| engine.state_restore(0, entry.live.len() as i64, &entry.state))
+            .and_then(|()| engine.set_history(0, &entry.live[tail..]));
+        match restored {
+            Ok(()) => {
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                eprintln!("e5: back {} tokens in {:.1} ms", entry.live.len(), ms);
+                conversation.take_back(entry.live, entry.snapshots);
+            }
+            Err(why) => {
+                // The restore failed: the entry leaves, the conversation empties, the whole input is read.
+                eprintln!("e5: cannot bring back: {}", oneline(&why));
+                conversation.empty();
+            }
+        }
+        // The cells leave the drawer's RAM whether the restore was good or not: the card holds them now, or the
+        // conversation empties and reads the whole input.
+        let _ = engine.cells_drop(entry.cells_id);
+    }
+    true
+}
+
+/// Parks the conversation now live: its cells at live.len() and its running state into RAM under a fresh id,
+/// the order of session_swap.cpp swap_out (save_cells, then the running state). The save is a copy: the card
+/// keeps the conversation as it is, no kv_trim. The size comes first: an entry larger than the whole budget
+/// never parks and then no save happens at all. A failed save is one line on stderr and the caller goes on
+/// without parking.
+fn park_current(engine: &Engine, conversation: &mut Conversation, drawer: &mut Drawer) {
+    let live = conversation.live().to_vec();
+    let snapshots = conversation.snapshots().to_vec();
+    let pos = live.len() as i64;
+    let start = Instant::now();
+    let sized = engine
+        .cells_bytes(0, pos)
+        .and_then(|cells| engine.state_bytes(0).map(|state| (cells, state)));
+    let (cells, state_size) = match sized {
+        Ok(pair) => pair,
+        Err(why) => {
+            eprintln!("e5: cannot park: {why}");
+            return;
+        }
+    };
+    if (cells as usize).saturating_add(state_size as usize) > drawer.budget_bytes() {
+        // Larger than the whole budget: not parked, and no save at all.
+        return;
+    }
+    let id = match engine.cells_save(0, pos) {
+        Ok(id) => id,
+        Err(why) => {
+            eprintln!("e5: cannot park: {why}");
+            return;
+        }
+    };
+    let mut state = vec![0u8; state_size as usize];
+    let written = match engine.state_save(0, pos, &mut state) {
+        Ok(written) => written,
+        Err(why) => {
+            eprintln!("e5: cannot park: {why}");
+            return;
+        }
+    };
+    if written < 0 || written as usize > state.len() {
+        eprintln!(
+            "e5: cannot park: state_save: wrote {written} bytes into a buffer of {}",
+            state.len()
+        );
+        return;
+    }
+    state.truncate(written as usize);
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    let bytes = state.len() + cells as usize;
+    let tokens = live.len();
+    let entry = Parked {
+        live,
+        snapshots,
+        state,
+        cells_id: id,
+        bytes,
+        tick: 0,
+    };
+    match drawer.admit(entry) {
+        park::Admitted::In { evicted } => {
+            eprintln!(
+                "e5: parked {tokens} tokens, {:.1} MiB, in {:.1} ms",
+                bytes as f64 / (1i64 << 20) as f64,
+                ms
+            );
+            for gone in evicted {
+                if let Err(why) = engine.cells_drop(gone.cells_id) {
+                    eprintln!("e5: cannot drop the evicted cells: {why}");
+                }
+                eprintln!("e5: dropped a parked conversation of {} tokens", gone.live.len());
+            }
+        }
+        park::Admitted::TooBig => {
+            // Cannot happen: the size was checked before the save. The cells would leave.
+            let _ = engine.cells_drop(id);
+        }
+    }
+}
+
 /// Serves one request at a time: `engine` on slot 0 over `reader`/`writer`, `tokenizer` for the prompt bodies,
 /// `context` the slot's room, `eos` the end tokens and `drafts` whether the decode loop drafts. The listener
 /// thread owns `reader`; the worker (this thread) owns `writer` and the engine. Returns when `QUIT` or end of
@@ -252,6 +385,10 @@ where
 
     // The worker: the calling thread, the only one that touches the engine, one Conversation on slot 0.
     let mut conversation = Conversation::new(0);
+    // The drawer: conversations parked in RAM when another one takes the card's place. E5_PARK_MIB is the budget:
+    // missing means 4096, and 0 turns parking off - the drawer stays empty and no engine call is ever made for
+    // it, so the calls are the ones of today, in the same order.
+    let mut drawer = Drawer::new(park::park_budget_mib());
     let mut held: HashMap<u64, HeldPrompt> = HashMap::new();
     let mut next_handle: u64 = 1;
     // The last run that ended, for MORE: it is cleared when a run fails to end.
@@ -353,7 +490,14 @@ where
             ),
             Command::Pmatch(handle) => match held.get(&handle) {
                 Some(prompt) => {
-                    let reuse = resume_at(conversation.live(), conversation.snapshots(), &prompt.ids);
+                    let mut reuse = resume_at(conversation.live(), conversation.snapshots(), &prompt.ids);
+                    // The best point among the current one and the parked ones: the driver reads PMATCH before
+                    // BGEN, so a parked conversation that resumes the input later must show its point here, under
+                    // the same brings_back rule the run follows. The drawer is pure RAM: no engine call, and an
+                    // empty drawer changes nothing.
+                    if let Some((point, _)) = drawer.best_resume(&prompt.ids, reuse) {
+                        reuse = reuse.max(point);
+                    }
                     send(&mut writer, &mut write_ok, &format!("PMATCH {handle} 0:{reuse}"));
                 }
                 None => send(
@@ -504,6 +648,9 @@ where
                         rows,
                     })
                     .collect();
+                // The drawer's move, before anything of the current conversation is cut: when the input
+                // continues it, no new call happens at all.
+                let parked_flow = park_flow(engine, &mut conversation, &mut drawer, input);
                 let run_start = Instant::now();
                 let mut read_done = false;
                 let mut resumed = 0usize;
@@ -590,6 +737,15 @@ where
                         eprintln!("e5: error {}", oneline(&text));
                         // The run never ended: MORE has no last run to extend.
                         last_run = None;
+                    }
+                }
+                // A parked one that is a prefix of the conversation now live is dropped: the run read past it.
+                if parked_flow {
+                    for gone in drawer.drop_prefixes(conversation.live()) {
+                        if let Err(why) = engine.cells_drop(gone.cells_id) {
+                            eprintln!("e5: cannot drop the cells: {why}");
+                        }
+                        eprintln!("e5: dropped a parked conversation of {} tokens", gone.live.len());
                     }
                 }
                 // The Guard goes after every run, also after an error or a cancel.

@@ -12,6 +12,7 @@ mod api;
 mod capture;
 mod conversation;
 mod entry;
+mod park;
 mod serve;
 
 pub use agree::run_with as agree_run_with;
@@ -22,4 +23,5 @@ pub use conversation::{
     Snapshot, WindowNote,
 };
 pub use entry::e5_main;
+pub use park::{park_budget_mib, Admitted, Drawer, Parked, DEFAULT_PARK_MIB, MIN_PARK_TOKENS};
 pub use serve::{im_start_stops, serve, StopIds};

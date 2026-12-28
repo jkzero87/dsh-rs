@@ -128,6 +128,18 @@ pub struct E5Api {
     /// `width` the floats each row holds.
     pub capture_rows:
         Option<unsafe extern "C" fn(*mut c_void, *mut f32, i64, *mut i64, *mut i32, *mut i32) -> i32>,
+    /// How much RAM the cells save at `positions` would take; a negative answer is an error whose text is in
+    /// `last_error`.
+    pub cells_bytes: Option<unsafe extern "C" fn(*mut c_void, i32, i64) -> i64>,
+    /// Copies the cells at `positions` to RAM; the C side keeps them under the fresh `*id` it writes.
+    pub cells_save: Option<unsafe extern "C" fn(*mut c_void, i32, i64, *mut i64) -> i32>,
+    /// The cells under `id` back onto the card at `positions`.
+    pub cells_restore: Option<unsafe extern "C" fn(*mut c_void, i32, i64, i64) -> i32>,
+    /// Frees the cells under `id`; an unknown id is ok.
+    pub cells_drop: Option<unsafe extern "C" fn(*mut c_void, i64) -> i32>,
+    /// The tokens the session holds from now on, position by position: a restored conversation's set_history,
+    /// the last call of session_swap.cpp's swap_in, over the last two tokens of the live.
+    pub set_history: Option<unsafe extern "C" fn(*mut c_void, i32, *const i32, i64) -> i32>,
 }
 
 /// What `Engine::capture_rows` gave: the rows the drafter's hook collected, their first position and the floats
@@ -557,6 +569,79 @@ impl Engine {
         // SAFETY: buf is a plain &[u8] the engine only reads over this call; the call checks the slot and catches
         // every C++ exception.
         let code = unsafe { state_restore(self.api.ctx, slot, pos, buf.as_ptr(), buf.len() as i64) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
+    }
+
+    /// How much RAM the cells save at `positions` on `slot` would take; a negative answer from the engine is an
+    /// error.
+    pub fn cells_bytes(&self, slot: i32, positions: i64) -> Result<i64, String> {
+        let cells_bytes = self
+            .api
+            .cells_bytes
+            .ok_or_else(|| "the engine carries no cells_bytes call".to_string())?;
+        // SAFETY: the call checks the slot itself and catches every C++ exception; ctx stays alive for the call.
+        let bytes = unsafe { cells_bytes(self.api.ctx, slot, positions) };
+        if bytes < 0 {
+            return Err(self.error_text());
+        }
+        Ok(bytes)
+    }
+
+    /// Copies the cells at `positions` on `slot` to RAM; the engine keeps them under the id it answers with.
+    pub fn cells_save(&self, slot: i32, positions: i64) -> Result<i64, String> {
+        let cells_save = self
+            .api
+            .cells_save
+            .ok_or_else(|| "the engine carries no cells_save call".to_string())?;
+        let mut id: i64 = 0;
+        // SAFETY: id is this frame's own; the call checks the slot and catches every C++ exception.
+        let code = unsafe { cells_save(self.api.ctx, slot, positions, &mut id) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(id)
+    }
+
+    /// Puts the cells under `id` back onto the card at `positions` on `slot`.
+    pub fn cells_restore(&self, slot: i32, id: i64, positions: i64) -> Result<(), String> {
+        let cells_restore = self
+            .api
+            .cells_restore
+            .ok_or_else(|| "the engine carries no cells_restore call".to_string())?;
+        // SAFETY: the call checks the slot and catches every C++ exception; ctx stays alive for the call.
+        let code = unsafe { cells_restore(self.api.ctx, slot, id, positions) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
+    }
+
+    /// Frees the cells under `id`; an unknown id is ok.
+    pub fn cells_drop(&self, id: i64) -> Result<(), String> {
+        let cells_drop = self
+            .api
+            .cells_drop
+            .ok_or_else(|| "the engine carries no cells_drop call".to_string())?;
+        // SAFETY: the call only reads the ctx's own map; ctx stays alive for the call.
+        let code = unsafe { cells_drop(self.api.ctx, id) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(())
+    }
+
+    /// The tokens the session holds from now on on `slot`, position by position: the last two of a restored
+    /// conversation's live, the last call of session_swap.cpp's swap_in.
+    pub fn set_history(&self, slot: i32, tokens: &[i32]) -> Result<(), String> {
+        let set_history = self
+            .api
+            .set_history
+            .ok_or_else(|| "the engine carries no set_history call".to_string())?;
+        // SAFETY: the call reads the caller's own slice of tokens; an empty slice reads nothing.
+        let code = unsafe { set_history(self.api.ctx, slot, tokens.as_ptr(), tokens.len() as i64) };
         if code != 0 {
             return Err(self.error_text());
         }

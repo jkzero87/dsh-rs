@@ -185,6 +185,11 @@ fn fake_api(fake: &mut Fake) -> E5Api {
         last_error: Some(fake_last_error),
         capture_on: Some(fake_capture_on),
         capture_rows: Some(fake_capture_rows),
+        cells_bytes: None,
+        cells_save: None,
+        cells_restore: None,
+        cells_drop: None,
+        set_history: None,
     }
 }
 
