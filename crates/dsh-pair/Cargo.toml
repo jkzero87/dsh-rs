@@ -7,3 +7,4 @@ description = "The rules two agents share to split, review and join their work (
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+dsh-exec = { path = "../dsh-exec" }

@@ -33,6 +33,12 @@ pub mod hands;
 pub mod pair;
 pub mod plan;
 pub mod replay;
+pub mod checks;
+pub mod events;
+pub mod plancmd;
+pub mod runcmd;
+pub mod step;
+pub mod worker;
 
 /// One of the two agents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
