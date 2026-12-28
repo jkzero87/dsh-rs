@@ -3,7 +3,8 @@
 # argv: exec --cwd DIR --effort high --base-url URL [--max-steps N] TASK,
 # TASK is the last argument. Behavior by URL substring, in this order:
 # plan-once-bad, plan-fenced, plan, fault-write, review-fault, review-bad,
-# fail, slow, leaves, write-once, write; any other URL prints the TASK text.
+# review-once-bad, review-twice-bad, fail, slow, leaves, write-once, write;
+# any other URL prints the TASK text.
 set -u
 
 [ "${1:-}" = "exec" ] || {
@@ -64,12 +65,13 @@ case "$url" in
     ;;
 *fault-write*)
     # Writes like write, and a review prompt — the one that starts with
-    # "Another agent has just made" — gets a fault verdict. The same URL
-    # writes and reviews with a fault, so a test never depends on which
-    # agent wins the write of a task.
+    # "Another agent has just made" — gets a fault verdict in the new
+    # form: the REQUESTED list with the thing MISSING, counted in FAULTS.
+    # The same URL writes and reviews with a fault, so a test never
+    # depends on which agent wins the write of a task.
     case "$task" in
         "Another agent has just made"*)
-            printf '%s\n' '- fake fault' 'FAULTS: 1'
+            printf '%s\n' 'REQUESTED:' '- the request => MISSING' 'FAULTS: 1'
             ;;
         *)
             file=$(printf '%s\n' "$task" | sed -n '/^YOUR FILES$/,/^Change only/s/^- //p' | head -n1)
@@ -82,10 +84,61 @@ case "$url" in
     exit 0
     ;;
 *review-fault*)
-    printf '%s\n' '- fake fault' 'FAULTS: 1'
+    # A fault verdict in the new form: the REQUESTED list with the thing
+    # MISSING, counted in FAULTS.
+    printf '%s\n' 'REQUESTED:' '- the request => MISSING' 'FAULTS: 1'
     ;;
 *review-bad*)
-    printf 'all clean\n'
+    # A bad review: the answer has no REQUESTED: list, so it is not a
+    # verdict under the new rule, whatever its last line says.
+    printf '%s\n' 'the diff is clean' 'FAULTS: none'
+    ;;
+*review-once-bad*)
+    # Writes like write. A review is answered badly once — no FAULTS
+    # line — and well after: the second review call is the retry, and it
+    # gets the clean verdict in the new form. The review calls count in
+    # .fake-reviews beside the copies, in home: hide() cleans the copy
+    # with git clean -fd after the review, so the count cannot live
+    # inside it.
+    case "$task" in
+        "Another agent has just made"*)
+            count_file="$cwd/../.fake-reviews"
+            n=$(cat "$count_file" 2>/dev/null || echo 0)
+            n=$((n + 1))
+            echo "$n" >"$count_file"
+            if [ "$n" -eq 1 ]; then
+                printf '%s\n' 'the diff is clean'
+            else
+                printf '%s\n' 'REQUESTED:' '- the request => a.txt:1' 'FAULTS: none'
+            fi
+            ;;
+        *)
+            file=$(printf '%s\n' "$task" | sed -n '/^YOUR FILES$/,/^Change only/s/^- //p' | head -n1)
+            [ -n "$file" ] || file="fake.txt"
+            printf 'fake\n' >>"$cwd/$file"
+            git -C "$cwd" add -A
+            git -C "$cwd" commit -qm fake
+            ;;
+    esac
+    exit 0
+    ;;
+*review-twice-bad*)
+    # Writes like write, and every review is answered badly: no
+    # REQUESTED: list. A review of this URL never becomes a verdict, so a
+    # task reviewed with it fails twice and the run stops.
+    case "$task" in
+        "Another agent has just made"*)
+            printf '%s\n' 'the diff is clean'
+            ;;
+        *)
+            file=$(printf '%s\n' "$task" | sed -n '/^YOUR FILES$/,/^Change only/s/^- //p' | head -n1)
+            [ -n "$file" ] || file="fake.txt"
+            printf 'fake\n' >>"$cwd/$file"
+            git -C "$cwd" add -A
+            git -C "$cwd" commit -qm fake
+            ;;
+    esac
+    exit 0
     ;;
 *fail*)
     echo "boom" >&2

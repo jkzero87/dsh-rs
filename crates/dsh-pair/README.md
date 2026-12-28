@@ -91,6 +91,28 @@ cd ~/dsh-rs && target/release/dsh-pair run \
   scratch/pair/plan-report.json
 ```
 
+### How a review is judged
+
+The reviewer reads the diff of the task at `home/review-N.diff` and the
+request the change must do. Its answer has a fixed form: before anything
+else it lists every separate thing the request asks for, one per line,
+under the line `REQUESTED:` — each line `- <the thing> => <file>:<line>`
+when the change does it, and `- <the thing> => MISSING` when it does not
+— then the faults, and it ends with one line: `FAULTS: none`, or
+`FAULTS: <number>` with the list of faults above it. A thing that is
+MISSING is a fault and is counted in the FAULTS line.
+
+The program judges the answer against that rule. A complete REQUESTED:
+list ending in `FAULTS: none` is clean. `FAULTS: <number>` of 1 or more
+is a review with faults, and the whole answer is kept as the report for
+the fix. `FAULTS: none` with any line ending in `=> MISSING` is a review
+with faults too. An answer with no REQUESTED: list, or with an empty
+one, is not a verdict, and neither is one with no FAULTS line, a 0, or
+words after the number: such an answer is sent back to the reviewer once
+more, with its own answer and what is wrong with it; a second answer
+that is not a verdict fails the review — the task is dropped and
+counted, and the second failure of the same task stops the run.
+
 ## report
 
 It reads `home/events.jsonl` of a finished or running run and prints where

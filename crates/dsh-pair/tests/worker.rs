@@ -31,8 +31,8 @@ fn fix_prompt_has_the_report() {
     assert!(prompt.contains(&write_prompt("the brief")));
 }
 
-/// The review prompt holds the brief, the path of the diff and the FAULTS
-/// rule, in the order the corrections ask for.
+/// The review prompt holds the brief, the path of the diff, the REQUESTED
+/// list rule and the FAULTS rule, in the order the corrections ask for.
 #[test]
 fn review_prompt_has_the_brief_the_path_and_the_rule() {
     let brief = plan().brief(0);
@@ -47,25 +47,79 @@ fn review_prompt_has_the_brief_the_path_and_the_rule() {
         .expect("the no-change rule");
     let path = prompt.find("/tmp/review-0.diff").expect("the path");
     let request = prompt.find("<request>").expect("the tags");
+    let list = prompt.find("REQUESTED:").expect("the REQUESTED rule");
     let fault = prompt.find("A fault is").expect("the fault");
     let rule = prompt.find("FAULTS: none").expect("the rule");
-    assert!(change < quiet && quiet < path && path < request && request < fault && fault < rule);
+    assert!(change < quiet && quiet < path && path < request && request < list && list < fault && fault < rule);
 }
 
-/// An answer ending in "FAULTS: none" is clean.
+/// The review prompt asks for the list before anything else, one thing per
+/// line under REQUESTED:, with the two line forms and the MISSING fault.
+#[test]
+fn review_prompt_asks_the_requested_list_before_anything_else() {
+    let prompt = review_prompt("the brief", "/tmp/review-0.diff");
+    assert!(prompt.contains("Before anything else"));
+    assert!(prompt.contains("under the line REQUESTED:"));
+    assert!(prompt.contains("- <the thing> => <file>:<line>"));
+    assert!(prompt.contains("- <the thing> => MISSING"));
+    assert!(prompt.contains("A thing that is MISSING is a fault"));
+    assert!(prompt.contains("counted in the FAULTS line"));
+}
+
+/// A clean answer: a full REQUESTED: list and "FAULTS: none", nothing
+/// MISSING, is clean.
 #[test]
 fn verdict_none() {
-    assert_eq!(review_verdict("the diff is clean\nFAULTS: none"), Ok(None));
+    let answer = "REQUESTED:\n- one => a.txt:1\n- two => b.txt:2\nthe diff is clean\nFAULTS: none";
+    assert_eq!(review_verdict(answer), Ok(None));
 }
 
 /// An answer ending in "FAULTS: <number>" keeps the whole answer as the
-/// report, even with empty lines after it.
+/// report, even with empty lines after it, when its REQUESTED: list is
+/// there.
 #[test]
 fn verdict_faults() {
-    let answer = "- a.txt:1: the fault\nFAULTS: 1";
+    let answer = "REQUESTED:\n- one => MISSING\n- a.txt:1: the fault\nFAULTS: 1";
     assert_eq!(review_verdict(answer), Ok(Some(answer.to_string())));
-    let trailing = "- a.txt:1: the fault\nFAULTS: 1\n\n";
+    let trailing = "REQUESTED:\n- one => MISSING\n- a.txt:1: the fault\nFAULTS: 1\n\n";
     assert_eq!(review_verdict(trailing), Ok(Some(trailing.to_string())));
+}
+
+/// "FAULTS: none" with a line ending in "=> MISSING" is a review with
+/// faults: a MISSING thing is a fault, and the report is the whole answer.
+#[test]
+fn verdict_none_with_a_missing_line_is_faults() {
+    let answer = "REQUESTED:\n- one => a.txt:1\n- two => MISSING\nFAULTS: none";
+    assert_eq!(review_verdict(answer), Ok(Some(answer.to_string())));
+    // The MISSING line is found wherever it is, not only in the list.
+    let elsewhere =
+        "REQUESTED:\n- one => a.txt:1\nthe rest of the review\n- two => MISSING\nFAULTS: none";
+    assert_eq!(review_verdict(elsewhere), Ok(Some(elsewhere.to_string())));
+}
+
+/// An answer with no REQUESTED: list is not a verdict, even when its last
+/// line would be one.
+#[test]
+fn verdict_no_requested_list_is_an_error() {
+    let err = review_verdict("the diff is clean\nFAULTS: none").unwrap_err();
+    assert!(err.contains("REQUESTED"), "the reason is missing: {err}");
+    let err = review_verdict("- a.txt:1: the fault\nFAULTS: 1").unwrap_err();
+    assert!(err.contains("REQUESTED"), "the reason is missing: {err}");
+    // With a list, no FAULTS line stays the old error.
+    let err = review_verdict("REQUESTED:\n- one => a.txt:1").unwrap_err();
+    assert!(err.contains("no FAULTS line"), "the reason is missing: {err}");
+}
+
+/// An empty REQUESTED: list is not a verdict either.
+#[test]
+fn verdict_empty_requested_list_is_an_error() {
+    let err = review_verdict("REQUESTED:\nFAULTS: none").unwrap_err();
+    assert!(err.contains("empty"), "the reason is missing: {err}");
+    let err = review_verdict("REQUESTED:\n\nFAULTS: none").unwrap_err();
+    assert!(err.contains("empty"), "the reason is missing: {err}");
+    // Lines that are not "- " lines do not fill the list.
+    let err = review_verdict("REQUESTED:\nnothing to list\nFAULTS: none").unwrap_err();
+    assert!(err.contains("empty"), "the reason is missing: {err}");
 }
 
 /// An answer without a FAULTS line is an error, never a clean review.
@@ -75,9 +129,13 @@ fn verdict_no_faults_line_is_an_error() {
     assert!(review_verdict("").is_err());
 }
 
-/// A 0, or words after the number, is an error.
+/// A 0, or words after the number, is an error — as today, before the
+/// REQUESTED: list is even looked at.
 #[test]
 fn verdict_zero_and_words_after_the_number_are_errors() {
     assert!(review_verdict("FAULTS: 0").is_err());
     assert!(review_verdict("- x\nFAULTS: 2 extra words").is_err());
+    let list = "REQUESTED:\n- one => a.txt:1\n";
+    assert!(review_verdict(&format!("{list}FAULTS: 0")).is_err());
+    assert!(review_verdict(&format!("{list}FAULTS: 2 extra words")).is_err());
 }

@@ -233,6 +233,38 @@ fn the_review_fault_sends_the_task_to_fix_and_it_joins() {
     assert_eq!(commits(&t.main_repo()), 4, "the write, the fix and task 1 commits are missing");
 }
 
+/// A review answered badly once is asked again: the reviewer answers two
+/// review calls — the bad one and the retry — and the run goes on: the
+/// task joins and main takes its commit. The fake counts the review
+/// calls in home/.fake-reviews, beside the copies, because hide()
+/// cleans a copy after the review.
+#[test]
+fn a_review_answered_badly_once_is_asked_again_and_the_run_goes_on() {
+    let t = Temp::new("review-retry");
+    let plan = t.plan("p", &[("one", "a.txt", true)]);
+    cmd(t.args("fake:review-once-bad", "fake:review-once-bad", &plan)).unwrap();
+    assert_eq!(commits(&t.main_repo()), 2, "the task did not join");
+    let calls: usize = std::fs::read_to_string(t.home().join(".fake-reviews"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(calls, 2, "the review was not asked again");
+}
+
+/// A review answered badly twice stops the run with the Err: the review
+/// fails, the task is dropped and counted, the second failure of the same
+/// task stops the run, and main takes nothing.
+#[test]
+fn a_review_answered_badly_twice_stops_the_run() {
+    let t = Temp::new("review-bad-twice");
+    let plan = t.plan("p", &[("one", "a.txt", true)]);
+    let err = cmd(t.args("fake:review-twice-bad", "fake:review-twice-bad", &plan)).unwrap_err();
+    assert!(err.contains("failed twice"), "the run did not stop: {err}");
+    assert!(err.contains("the review failed"), "the reason is missing: {err}");
+    assert_eq!(commits(&t.main_repo()), 1, "main took the work of the dropped task");
+}
+
 /// A plan file with faults returns Err naming them.
 #[test]
 fn a_plan_with_faults_is_refused() {
