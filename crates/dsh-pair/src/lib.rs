@@ -37,6 +37,7 @@ pub mod replay;
 pub mod checks;
 pub mod events;
 pub mod plancmd;
+pub mod reportcmd;
 pub mod runcmd;
 pub mod step;
 pub mod worker;
