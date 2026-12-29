@@ -144,3 +144,36 @@ pub(crate) fn find_server_above(dir: &std::path::Path) -> Option<std::path::Path
         }
     }
 }
+
+/// Where to find dsh-pair, the way [`resolve_server`] finds dsh-rs: walk up
+/// from the executable's directory for target/release/dsh-pair, then
+/// target/debug/dsh-pair (the app lives in app/, the program in the repo
+/// root's target/), first hit wins; else the bare name on PATH. Launched
+/// from the desktop menu there is no terminal PATH, so the walk-up from the
+/// executable — which does not need PATH — is what finds it.
+pub fn resolve_pair() -> std::path::PathBuf {
+    let start: std::path::PathBuf = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    find_pair_above(&start).unwrap_or_else(|| std::path::PathBuf::from("dsh-pair"))
+}
+
+/// Walk `dir` and its parents for `target/{release,debug}/dsh-pair`; the
+/// first hit wins. Pure — it takes the starting directory (the executable's
+/// own), so a test can feed it a synthetic tree, like
+/// [`find_server_above`] does for the engine.
+pub fn find_pair_above(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut dir = dir.to_path_buf();
+    loop {
+        for sub in ["release", "debug"] {
+            let candidate = dir.join("target").join(sub).join("dsh-pair");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}

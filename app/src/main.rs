@@ -97,6 +97,10 @@ mod settings;
 // over a dsh-pair run, pure from the home's texts, and the screen itself.
 mod pair_run;
 mod pair_view;
+// Two agents screen flow (Juan 2026-12-29): the file and process side —
+// read the phase of the pair home, start plan and run in a session of
+// their own, discard a plan and stop a run by its process group.
+mod pair_launch;
 // File panel part 1 (Juan 2026-12-24): a click on a file in the chat opens
 // it, read only, at the right of the chat.
 mod file_panel;

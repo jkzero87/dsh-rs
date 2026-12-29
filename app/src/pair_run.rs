@@ -478,6 +478,185 @@ fn task_state(mine: &[&Event]) -> TaskState {
     }
 }
 
+// ------------------------------------------------------------------
+// The Two agents flow (Juan 2026-12-29): planning.json, plan.json, the
+// phase decision and the run.log tail — pure, from the texts of the home.
+// A bad or missing text never fails the screen.
+// ------------------------------------------------------------------
+
+/// planning.json: what the plan command is doing — planning, ready or
+/// failed — when it started, its pid, the goal and the error or none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Planning {
+    pub state: String,
+    pub started_at_ms: u64,
+    pub pid: i32,
+    pub goal: String,
+    pub error: Option<String>,
+}
+
+/// planning.json, or None when the text is missing or does not parse. A
+/// missing state is no planning text: the screen falls to the next phase.
+pub fn parse_planning_json(text: &str) -> Option<Planning> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let state = value["state"].as_str()?.to_string();
+    let started_at_ms = value["started_at_ms"].as_u64().unwrap_or(0);
+    let pid = value["pid"].as_i64().unwrap_or(0) as i32;
+    let goal = value["goal"].as_str().unwrap_or_default().to_string();
+    let error = value["error"].as_str().map(str::to_string);
+    Some(Planning {
+        state,
+        started_at_ms,
+        pid,
+        goal,
+        error,
+    })
+}
+
+/// One task of plan.json, as the plan view shows it: its id in the
+/// needs/proves lists, its title, its files, the ids it needs and the id
+/// it proves. The 1-based number the view shows is the id plus one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanRow {
+    pub id: usize,
+    pub title: String,
+    pub files: Vec<String>,
+    pub needs: Vec<usize>,
+    pub proves: Option<usize>,
+}
+
+/// The tasks of plan.json, in order, as [`PlanRow`]s. A bad or missing
+/// text gives none — the screen never fails.
+pub fn parse_plan_json(text: &str) -> Vec<PlanRow> {
+    let value: Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    value["tasks"]
+        .as_array()
+        .map(|tasks| {
+            tasks
+                .iter()
+                .enumerate()
+                .map(|(id, task)| PlanRow {
+                    id,
+                    title: task["title"].as_str().unwrap_or_default().to_string(),
+                    files: task["files"]
+                        .as_array()
+                        .map(|files| {
+                            files
+                                .iter()
+                                .filter_map(|file| file.as_str())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    needs: task["needs"]
+                        .as_array()
+                        .map(|needs| {
+                            needs
+                                .iter()
+                                .filter_map(|need| need.as_u64())
+                                .map(|need| need as usize)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    proves: task["proves"].as_u64().map(|prove| prove as usize),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The last `max` lines of a text, in order; fewer lines than `max` gives
+/// them all. The run.log tail of a cut run: the screen shows these when
+/// run.json exists, result.json is missing and the pid is gone. A missing
+/// file is none — the caller passes no text and gets none.
+pub fn log_tail(text: &str, max: usize) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max);
+    lines[start..].iter().map(|line| line.to_string()).collect()
+}
+
+/// What the Two agents screen shows, in the order of precedence.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Phase {
+    /// Run data exists — events.jsonl or run.json in the home: today's
+    /// screen — the lanes, the agent cards, the task list, the header —
+    /// plus Stop while the state is Running.
+    Run,
+    /// run.json exists, result.json is missing and the pid of run.json is
+    /// gone: the last lines of run.log in the home instead of the lanes.
+    Died { log: Vec<String> },
+    /// planning.json says "planning": the word "planning" and the minutes
+    /// since its started_at_ms.
+    Planning { started_at_ms: u64 },
+    /// planning.json says "failed": the error text, with the goal still
+    /// in the goal box.
+    Failed { error: String, goal: String },
+    /// planning.json says "ready": the tasks of plan.json in order, with
+    /// the buttons Start and Discard.
+    Ready { rows: Vec<PlanRow> },
+    /// Nothing of the above: the idle box — the goal, the repo folder and
+    /// the Plan button.
+    Idle,
+}
+
+/// The phase of the home, in the order of precedence: (1) run data
+/// exists — events.jsonl or run.json — the run screen, with the special
+/// case that run.json exists, result.json is missing and the pid is
+/// gone: the last 10 lines of run.log instead of the lanes; (2)
+/// planning.json "planning"; (3) "failed"; (4) "ready"; (5) nothing of
+/// the above: [`Phase::Idle`]. Any of the texts may be missing; a bad or
+/// missing text never fails the screen.
+pub fn phase(
+    run_text: Option<&str>,
+    events_text: Option<&str>,
+    planning_text: Option<&str>,
+    plan_text: Option<&str>,
+    result_text: Option<&str>,
+    run_log: Option<&str>,
+    pid_alive: impl Fn(u32) -> bool,
+) -> Phase {
+    // (1) Run data exists.
+    if run_text.is_some() || events_text.is_some() {
+        // The special case: run.json exists, result.json is missing and
+        // the pid of run.json is gone — the run.log tail.
+        if let Some(run) = run_text.and_then(parse_run_json) {
+            if result_text.is_none() && !pid_alive(run.pid) {
+                return Phase::Died {
+                    log: run_log.map(|text| log_tail(text, 10)).unwrap_or_default(),
+                };
+            }
+        }
+        return Phase::Run;
+    }
+    // (2)-(4) planning.json.
+    if let Some(planning) = planning_text.and_then(parse_planning_json) {
+        match planning.state.as_str() {
+            "planning" => {
+                return Phase::Planning {
+                    started_at_ms: planning.started_at_ms,
+                };
+            }
+            "failed" => {
+                return Phase::Failed {
+                    error: planning.error.unwrap_or_default(),
+                    goal: planning.goal,
+                };
+            }
+            "ready" => {
+                return Phase::Ready {
+                    rows: plan_text.map(parse_plan_json).unwrap_or_default(),
+                };
+            }
+            _ => {}
+        }
+    }
+    // (5) Nothing of the above: the idle box.
+    Phase::Idle
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

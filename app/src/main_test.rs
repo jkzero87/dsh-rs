@@ -7,8 +7,10 @@ use super::{
     action_under_way, failed_is_out_of_date, format_count, FailedKind, ModelAction, WidthDrag,
     WidthHandle,
 };
-use crate::cli::find_server_above;
+use crate::cli::{find_pair_above, find_server_above};
 use crate::model_control::Engine;
+use crate::pair_launch;
+use crate::pair_run;
 use crate::title_status::ModelState;
 use crate::clock::{
     civil_from_days, clock_label, elapsed_label, idle_worked_label, local_day_number,
@@ -669,4 +671,248 @@ fn failed_is_out_of_date_only_when_the_state_moved() {
             engine: "Basalt".into(),
         }
     ));
+}
+
+// ------------------------------------------------------------------
+// Two agents screen flow (Juan 2026-12-29): finding dsh-pair, the phase
+// decision from the texts, the run.log tail, the comm check and one
+// spawn test with the fake script and a temp home. No test touches a
+// real engine, ~/dsh-pair-home, chao or any manifiestate_* command.
+// ------------------------------------------------------------------
+
+/// A synthetic tree: the repo root's `target/release/dsh-pair` exists,
+/// the app's own `target` carries none. Walking up from the app's
+/// directory finds dsh-pair — the way the app finds the program, like
+/// [`find_server_above`] finds the engine above.
+#[test]
+fn pair_found_by_walking_up_from_the_app_directory() {
+    let root = std::env::temp_dir().join(format!(
+        "dsh-app-resolve-{}-pair-{}",
+        std::process::id(),
+        nanos()
+    ));
+    let bin = root.join("target/release/dsh-pair");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, b"").unwrap();
+    let _folder = TempFolder::new(root.clone());
+    let start = root.join("app/target/release");
+    assert_eq!(find_pair_above(&start), Some(bin));
+}
+
+/// No dsh-pair anywhere in the tree: the walk returns None, and the
+/// caller falls back to the bare name on PATH.
+#[test]
+fn no_pair_in_the_tree_is_none() {
+    let root = std::env::temp_dir().join(format!(
+        "dsh-app-resolve-{}-pair-none-{}",
+        std::process::id(),
+        nanos()
+    ));
+    std::fs::create_dir_all(root.join("app/target/release")).unwrap();
+    let _folder = TempFolder::new(root.clone());
+    assert_eq!(find_pair_above(&root.join("app/target/release")), None);
+}
+
+/// The phase decision from the texts, in the order of precedence: run
+/// data first — with the run.json/result.json/pid-gone special case —
+/// then planning.json "planning", "failed" and "ready", then nothing:
+/// the idle box. A bad text never fails the screen.
+#[test]
+fn the_phase_follows_the_order_of_precedence() {
+    use pair_run::{Phase, PlanRow};
+    // Nothing of the above: the idle box.
+    assert_eq!(pair_run::phase(None, None, None, None, None, None, |_| true), Phase::Idle);
+    // events.jsonl alone: the run screen.
+    assert_eq!(pair_run::phase(None, Some(""), None, None, None, None, |_| false), Phase::Run);
+    // Run data wins over planning.json.
+    let planning = r#"{"state":"planning","started_at_ms":1000,"pid":7,"goal":"ship","error":null}"#;
+    let run = r#"{"started_at_ms":0,"pid":424242,"plan":{"goal":"ship","tasks":[{"title":"one"}]}}"#;
+    assert_eq!(
+        pair_run::phase(Some(run), Some(""), Some(planning), None, None, None, |_| true),
+        Phase::Run
+    );
+    // The pid of run.json alive and no result.json: the run screen.
+    assert_eq!(pair_run::phase(Some(run), None, None, None, None, None, |_| true), Phase::Run);
+    // result.json stands between: the run screen, not Died.
+    assert_eq!(pair_run::phase(Some(run), None, None, None, Some("{}"), None, |_| false), Phase::Run);
+    // The special case: run.json exists, result.json is missing and the
+    // pid is gone — the last 10 lines of run.log instead of the lanes.
+    let log = (1..=12).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+    assert_eq!(
+        pair_run::phase(Some(run), None, None, None, None, Some(&log), |_| false),
+        Phase::Died {
+            log: (3..=12).map(|n| format!("line {n}")).collect()
+        }
+    );
+    // planning.json "planning": the word and the minutes since the start.
+    assert_eq!(
+        pair_run::phase(None, None, Some(planning), None, None, None, |_| false),
+        Phase::Planning { started_at_ms: 1000 }
+    );
+    // "failed": the error text, with the goal still in the goal box —
+    // the task's own example.
+    let failed = r#"{"state":"failed","started_at_ms":1000,"pid":7,"goal":"ship","error":"no engine for A at http://127.0.0.1:8094/v1"}"#;
+    assert_eq!(
+        pair_run::phase(None, None, Some(failed), None, None, None, |_| false),
+        Phase::Failed {
+            error: "no engine for A at http://127.0.0.1:8094/v1".into(),
+            goal: "ship".into()
+        }
+    );
+    // "ready": the tasks of plan.json in order — id, title, files, needs
+    // and proves.
+    let ready = r#"{"state":"ready","started_at_ms":2000,"pid":7,"goal":"ship","error":null}"#;
+    let plan = r#"{"goal":"ship","tasks":[{"title":"one","request":"r","files":["a.txt"],"needs":[],"minutes":1,"review":false,"gives":"a.txt","proves":null},{"title":"two","request":"r","files":["b.txt"],"needs":[0],"minutes":1,"review":true,"gives":"b.txt","proves":0}]}"#;
+    assert_eq!(
+        pair_run::phase(None, None, Some(ready), Some(plan), None, None, |_| false),
+        Phase::Ready {
+            rows: vec![
+                PlanRow {
+                    id: 0,
+                    title: "one".into(),
+                    files: vec!["a.txt".into()],
+                    needs: vec![],
+                    proves: None
+                },
+                PlanRow {
+                    id: 1,
+                    title: "two".into(),
+                    files: vec!["b.txt".into()],
+                    needs: vec![0],
+                    proves: Some(0)
+                },
+            ]
+        }
+    );
+    // A bad planning.json is no planning text: the idle box.
+    assert_eq!(pair_run::phase(None, None, Some("{"), None, None, None, |_| false), Phase::Idle);
+}
+
+/// The run.log tail: the last lines in order; fewer lines than the cap
+/// gives them all. A missing file is none — the caller passes no text.
+#[test]
+fn the_run_log_tail_takes_the_last_lines() {
+    let text = "a\nb\nc\nd\ne\n";
+    assert_eq!(
+        pair_run::log_tail(text, 3),
+        vec!["c".to_string(), "d".to_string(), "e".to_string()]
+    );
+    assert_eq!(
+        pair_run::log_tail(text, 10),
+        vec![
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "d".to_string(),
+            "e".to_string()
+        ]
+    );
+    assert_eq!(pair_run::log_tail("", 10), Vec::<String>::new());
+}
+
+/// The comm check: true for a copy of /bin/sleep named dsh-pair in a
+/// temp folder — /proc/PID/comm is the name the process was exec'd
+/// under — and false for the test's own pid.
+#[test]
+fn the_comm_check_takes_dsh_pair_and_refuses_the_rest() {
+    // The test's own pid: not dsh-pair.
+    assert!(!pair_launch::pid_is_pair(std::process::id()));
+    let sleep = std::path::Path::new("/bin/sleep");
+    if !sleep.is_file() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!(
+        "dsh-app-pair-comm-{}-{}",
+        std::process::id(),
+        nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let fake = root.join("dsh-pair");
+    std::fs::copy(sleep, &fake).unwrap();
+    let _folder = TempFolder::new(root.clone());
+    // The copy: coreutils refuses the unknown name and exits at once, so
+    // the child stands as a zombie until waited — and /proc keeps the
+    // comm of a zombie readable. Either way the check reads "dsh-pair".
+    let mut child = std::process::Command::new(&fake).arg("5").spawn().unwrap();
+    assert!(pair_launch::pid_is_pair(child.id()));
+    let _ = child.wait();
+}
+
+/// One spawn test with the fake script and a temp home: Start writes
+/// run.log and run.json, and Stop with the comm check kills the process
+/// group. The fake script is copied under the name dsh-pair — a script
+/// carries the name it was exec'd under as its comm — so the comm check
+/// of Stop takes it. Never a real engine, never ~/dsh-pair-home.
+#[test]
+fn start_writes_the_run_files_and_stop_kills_the_group() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest.join("tests/fake_pair.sh");
+    assert!(
+        script.is_file(),
+        "the fake script is missing at {}",
+        script.display()
+    );
+    let root = std::env::temp_dir().join(format!(
+        "dsh-app-pair-start-{}-{}",
+        std::process::id(),
+        nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let bin = root.join("dsh-pair");
+    std::fs::copy(&script, &bin).unwrap();
+    let home = root.join("dsh-pair-home");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let _folder = TempFolder::new(root.clone());
+
+    pair_launch::start_run(&bin, &home, &repo).expect("the fake run starts");
+
+    // run.log exists from the Start — truncated at every Start.
+    assert!(home.join("run.log").is_file(), "run.log is missing");
+
+    // run.json appears — the test waits for the receipt, not for time.
+    let run_json = home.join("run.json");
+    let mut tries = 0;
+    let pid = loop {
+        if let Ok(text) = std::fs::read_to_string(&run_json) {
+            if let Some(info) = pair_run::parse_run_json(&text) {
+                break info.pid;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        tries += 1;
+        assert!(tries < 200, "run.json never appeared in {}", home.display());
+    };
+
+    // Stop with the comm check kills the process group.
+    assert!(
+        pair_launch::stop(&home).expect("stop reads the home"),
+        "the group kill succeeded"
+    );
+
+    // The pid is gone — not a zombie that looks alive: the reaper thread
+    // of the spawn took it.
+    let mut tries = 0;
+    while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        tries += 1;
+        assert!(tries < 200, "the pid {pid} never went away");
+    }
+
+    // A comm that is not dsh-pair sends nothing: the test's own pid.
+    let home2 = root.join("home2");
+    std::fs::create_dir_all(&home2).unwrap();
+    std::fs::write(
+        home2.join("run.json"),
+        format!(
+            r#"{{"started_at_ms":0,"pid":{},"plan":{{"goal":"g","tasks":[]}}}}"#,
+            std::process::id()
+        ),
+    )
+    .unwrap();
+    assert!(
+        !pair_launch::stop(&home2).expect("stop reads the home"),
+        "a comm that is not dsh-pair sends nothing"
+    );
+    // The test process stands — nothing was sent to it.
 }
