@@ -35,9 +35,8 @@ echo "GPU 0: $(grep -m1 '^Qwen4 ready on' <<< "$out")"
 # Inkling 2 Mini on GPU 1 :8093: the engine, pack and settings of
 # ~/bin/manifiestate_inkling (read, never edited); only the card changes, so
 # the VRAM wait reads card 1 and the serve command carries --gpu 1.
-SRC=$(grep -m1 '^SRC=' "$MANIFEST" | cut -d= -f2-)
-MODEL=$(grep -m1 '^MODEL=' "$MANIFEST" | cut -d= -f2-)
-KEYFILE=$(grep -m1 '^KEYFILE=' "$MANIFEST" | cut -d= -f2-)
+SRC= MODEL= KEYFILE=
+eval "$(grep -E '^(SRC|MODEL|KEYFILE)=' "$MANIFEST")"
 if [[ -z $SRC || -z $MODEL || -z $KEYFILE ]]; then
   echo "$MANIFEST carries no SRC=, MODEL= or KEYFILE= line" >&2
   exit 1
