@@ -5435,7 +5435,7 @@ async fn the_number_is_the_real_rate_while_writing_and_x_while_falling(
 /// reuses the cached chat.
 #[gpui_kit::test]
 async fn a_needle_tick_does_not_render_the_chat_view(cx: &mut TestAppContext) {
-    let (view, _needle, handle) = open_shell_view(cx, 1700., 800.).await;
+    let (view, needle, handle) = open_shell_view(cx, 1700., 800.).await;
 
     // One frame: the wide dock's gauge draws and the needle sits on top.
     cx.update_window(handle, |_, window, cx| {
@@ -5488,6 +5488,9 @@ async fn a_needle_tick_does_not_render_the_chat_view(cx: &mut TestAppContext) {
         view.update(app, |v, cx| {
             let now = Instant::now();
             let chat = v.active_chat_mut().expect("the chat");
+            // The yin-yang task: the turn runs, so the ticks advance the
+            // symbol's angle — the view on top draws it turning.
+            chat.running = true;
             chat.state.apply_delta(
                 1,
                 "text",
@@ -5528,6 +5531,14 @@ async fn a_needle_tick_does_not_render_the_chat_view(cx: &mut TestAppContext) {
         renders, 0,
         "13 needle ticks rendered the chat {renders} times; it must render it 0 times"
     );
+    // The yin-yang task: the ticks advanced the symbol's angle, and the
+    // view on top holds it — the chat never rendered, so the view got the
+    // angle from the tick's push alone.
+    let angle = cx.update(|app| needle.read(app).yinyang_angle);
+    assert!(
+        angle > 0.0,
+        "13 ticks did not advance the symbol's angle on the view on top: {angle}"
+    );
 
     // A text delta still renders the chat: the delta path notifies it.
     cx.update(|app| {
@@ -5556,6 +5567,83 @@ async fn a_needle_tick_does_not_render_the_chat_view(cx: &mut TestAppContext) {
         renders, 1,
         "a text delta must render the chat once more, got {renders}"
     );
+}
+
+/// The yin-yang task (Juan 2026-12-28): when the needle loop stops, the
+/// symbol stays at the same angle in both views — the view on top holds
+/// the angle its last tick pushed and ChatView holds the same one, so no
+/// frame jumps back. The turn runs, the ticks advance the angle, the turn
+/// ends, the loop exits at its next wake: both views hold one angle.
+#[gpui_kit::test]
+async fn the_symbol_holds_the_same_angle_when_the_loop_stops(cx: &mut TestAppContext) {
+    let (view, needle, handle) = open_shell_view(cx, 1700., 800.).await;
+
+    // One frame: the wide dock's gauge draws and the needle sits on top.
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    assert!(
+        cx.update(|app| view.update(app, |v, _| v.needle_on_top())),
+        "the wide dock's gauge with nothing over it must be on top"
+    );
+
+    // A turn runs and the ignition sweep keeps the loop alive while the
+    // ticks advance the symbol's angle — the sweep's target stays near 0
+    // for the test's real time, so the needle rests under it.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.active_chat_mut().expect("the chat").running = true;
+            v.needle_sweep = Some(Instant::now());
+            v.ensure_needle_loop(cx);
+        })
+    });
+    for _ in 0..13 {
+        cx.executor().advance_clock(super::NEEDLE_TICK);
+        cx.run_until_parked();
+    }
+    let advanced = cx.update(|app| view.read(app).yinyang_angle);
+    assert!(
+        advanced > 0.0,
+        "the ticks did not advance the angle while the turn ran: {advanced}"
+    );
+
+    // The turn and the sweep end: the next wake finds the needle still
+    // and the loop exits — its last tick pushed the angle it left behind.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            v.active_chat_mut().expect("the chat").running = false;
+            v.needle_sweep = None;
+            // The needle rests on its target whatever the sweep's short
+            // rise left it at, so the loop exits on the next wake with no
+            // wait on real time.
+            v.needle.x = 0.0;
+            v.needle.v = 0.0;
+        })
+    });
+    cx.executor().advance_clock(super::NEEDLE_TICK);
+    cx.run_until_parked();
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            assert!(
+                !v.needle_loop_alive,
+                "the loop must exit with no turn running and the needle still"
+            );
+        })
+    });
+
+    // Both views hold the same angle: no jump back.
+    let (chat_angle, top_angle) = cx.update(|app| {
+        (
+            view.read(app).yinyang_angle,
+            needle.read(app).yinyang_angle,
+        )
+    });
+    assert_eq!(
+        chat_angle, top_angle,
+        "the views hold different angles: chat {chat_angle}, top {top_angle}"
+    );
+    assert!(chat_angle > 0.0, "the angle must have advanced while it ran");
 }
 
 /// The 2026-12-26 task: the needle lands on the gauge's bounds — the

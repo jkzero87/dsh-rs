@@ -228,6 +228,60 @@ fn stroke_curve(window: &mut Window, origin: Point<Pixels>) {
     }
 }
 
+/// The symbol that turns — the two halves, their 1 px outlines and the
+/// eyes — in window space at `origin`. Apart splits the halves 4 px and the
+/// symbol stays still at angle 0. [`paint`] calls it for ChatView's cell,
+/// and the needle's own view (needle_view.rs) calls it over the same cell
+/// while it is on top — one function, so both paint the same shape at the
+/// same angle.
+pub(crate) fn paint_symbol(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    angle: f32,
+    apart: bool,
+    c1: &GpuCard,
+    c2: &GpuCard,
+) {
+    // Apart: the white half 4 px left, the black 4 px right, and the symbol
+    // stays still at angle 0.
+    let (dx1, dx2, sym_angle) = if apart {
+        (-4.0, 4.0, 0.0)
+    } else {
+        (0.0, 0.0, angle)
+    };
+    let white = white_half();
+    let black = black_half();
+    gauge::fill_polygon(window, &symbol_pts(&white, sym_angle, dx1), origin, Hsla::from(rgb(0xF2F6F7)));
+    gauge::fill_polygon(window, &symbol_pts(&black, sym_angle, dx2), origin, Hsla::from(rgb(0x050607)));
+    // The 1 px #F2F6F7 outline on both halves.
+    stroke_polygon(window, &symbol_pts(&white, sym_angle, dx1), origin, 1.0, Hsla::from(rgb(0xF2F6F7)));
+    stroke_polygon(window, &symbol_pts(&black, sym_angle, dx2), origin, 1.0, Hsla::from(rgb(0xF2F6F7)));
+    // The eyes: black in the white half, white in the black half; hot turns
+    // them #E07A00 (white half) or #FFB347 (black half).
+    let eye1 = if is_hot(c1.temp_c) {
+        Hsla::from(rgb(0xE07A00))
+    } else {
+        Hsla::from(rgb(0x050607))
+    };
+    let eye2 = if is_hot(c2.temp_c) {
+        Hsla::from(rgb(0xFFB347))
+    } else {
+        Hsla::from(rgb(0xF2F6F7))
+    };
+    gauge::fill_polygon(
+        window,
+        &symbol_pts(&circle_pts(0.0, -HEAD_R, EYE_R), sym_angle, dx1),
+        origin,
+        eye1,
+    );
+    gauge::fill_polygon(
+        window,
+        &symbol_pts(&circle_pts(0.0, HEAD_R, EYE_R), sym_angle, dx2),
+        origin,
+        eye2,
+    );
+}
+
 /// Paints the whole cell — background, ring and symbol — in window space.
 fn paint(window: &mut Window, origin: Point<Pixels>, angle: f32, apart: bool, c1: &GpuCard, c2: &GpuCard) {
     // 1. The background: left #06191F, right #1E0816, the 1 px curve.
@@ -277,44 +331,9 @@ fn paint(window: &mut Window, origin: Point<Pixels>, angle: f32, apart: bool, c1
         );
     }
 
-    // 3. The symbol. Apart: the white half 4 px left, the black 4 px right,
-    //    and the symbol stays still at angle 0.
-    let (dx1, dx2, sym_angle) = if apart {
-        (-4.0, 4.0, 0.0)
-    } else {
-        (0.0, 0.0, angle)
-    };
-    let white = white_half();
-    let black = black_half();
-    gauge::fill_polygon(window, &symbol_pts(&white, sym_angle, dx1), origin, Hsla::from(rgb(0xF2F6F7)));
-    gauge::fill_polygon(window, &symbol_pts(&black, sym_angle, dx2), origin, Hsla::from(rgb(0x050607)));
-    // The 1 px #F2F6F7 outline on both halves.
-    stroke_polygon(window, &symbol_pts(&white, sym_angle, dx1), origin, 1.0, Hsla::from(rgb(0xF2F6F7)));
-    stroke_polygon(window, &symbol_pts(&black, sym_angle, dx2), origin, 1.0, Hsla::from(rgb(0xF2F6F7)));
-    // The eyes: black in the white half, white in the black half; hot turns
-    // them #E07A00 (white half) or #FFB347 (black half).
-    let eye1 = if is_hot(c1.temp_c) {
-        Hsla::from(rgb(0xE07A00))
-    } else {
-        Hsla::from(rgb(0x050607))
-    };
-    let eye2 = if is_hot(c2.temp_c) {
-        Hsla::from(rgb(0xFFB347))
-    } else {
-        Hsla::from(rgb(0xF2F6F7))
-    };
-    gauge::fill_polygon(
-        window,
-        &symbol_pts(&circle_pts(0.0, -HEAD_R, EYE_R), sym_angle, dx1),
-        origin,
-        eye1,
-    );
-    gauge::fill_polygon(
-        window,
-        &symbol_pts(&circle_pts(0.0, HEAD_R, EYE_R), sym_angle, dx2),
-        origin,
-        eye2,
-    );
+    // 3. The symbol — the shared function, the same one the needle's own
+    //    view paints over this cell while it is on top.
+    paint_symbol(window, origin, angle, apart, c1, c2);
 }
 
 /// One line of the cell's text: a left part and a right part, pushed apart.

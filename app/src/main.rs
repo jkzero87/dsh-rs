@@ -1463,11 +1463,16 @@ impl ChatView {
                     gauge::tremble_amplitude(live)
                 };
                 let tremble_t = self.needle_epoch.elapsed().as_secs_f32();
+                // The yin-yang task: the tick pushes the angle it just
+                // advanced, so the sibling draws the symbol turning —
+                // ChatView, cached behind, never renders for it.
+                let yin_angle = self.yinyang_angle;
                 needle.update(cx, move |n, cx| {
                     n.x = x;
                     n.number = number;
                     n.tremble_amp = tremble_amp;
                     n.tremble_t = tremble_t;
+                    n.yinyang_angle = yin_angle;
                     cx.notify();
                 });
             }
@@ -3021,12 +3026,31 @@ impl Render for ChatView {
                 gauge::tremble_amplitude(live)
             };
             let tremble_t = self.needle_epoch.elapsed().as_secs_f32();
+            // The yin-yang task (Juan 2026-12-28): the symbol's state the
+            // sibling draws over the title-bar cell — the angle every
+            // render writes here and every tick pushes, the apart flag,
+            // and the two cards (the eyes' colours) or `None` with any
+            // other number, when the cell does not draw.
+            let yinyang_angle = self.yinyang_angle;
+            let yinyang_apart = self
+                .title_status
+                .as_ref()
+                .is_some_and(|status| status.separate);
+            let yinyang_cards = self.title_status.as_ref().and_then(|status| {
+                match status.gpus.as_slice() {
+                    [c1, c2] => Some((c1.clone(), c2.clone())),
+                    _ => None,
+                }
+            });
             needle.update(cx, move |n, _| {
                 n.on_top = needle_on_top;
                 n.x = x;
                 n.number = number;
                 n.tremble_amp = tremble_amp;
                 n.tremble_t = tremble_t;
+                n.yinyang_angle = yinyang_angle;
+                n.yinyang_apart = yinyang_apart;
+                n.yinyang_cards = yinyang_cards;
             });
         }
         // Status strip task STEP 3: the empty session carries its status
