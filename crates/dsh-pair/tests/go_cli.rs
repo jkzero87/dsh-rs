@@ -1,0 +1,564 @@
+//! go_cli — the `go` subcommand against the fake `dsh-rs serve`, never a
+//! real engine: the built `dsh-pair go` runs with `--agent-bin` pointing at
+//! `tests/fake_serve.sh`, a temporary `--home` and a temporary repo on
+//! branch main. Every test spawns the binary as a child and reads the wire
+//! off its stdout: stdout carries only the wire, one JSON object per line.
+//! The fake is steered only by the environment variables of the child
+//! (`Command::env`, inherited by the serve children), never with
+//! std::env::set_var — the tests run at the same time. Every git command of
+//! these tests is `git -C` with the full path, in a temporary folder only.
+
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The fake serve script of task 5, beside this test file.
+fn fake() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_serve.sh"))
+}
+
+/// The real binary of the tests.
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_dsh-pair"))
+}
+
+/// Runs git with -C and the full path of `dir`, and panics when it fails.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git -C {} {args:?}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The count of commits on HEAD of a repo.
+fn commits(dir: &Path) -> usize {
+    git(dir, &["rev-list", "--count", "HEAD"])
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// A temp folder with a repo on branch main (one commit) and an empty home
+/// folder beside it, removed when the test ends.
+struct Temp {
+    root: PathBuf,
+}
+
+impl Temp {
+    fn new(name: &str) -> Temp {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dsh-pair-go-cli-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "tester"]);
+        git(&repo, &["config", "user.email", "tester@localhost"]);
+        std::fs::write(repo.join("README.md"), "read me\n").unwrap();
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-qm", "initial"]);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        Temp { root }
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.root.join("repo")
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    /// The `go` command of this temp: the temp repo on main, the temp home,
+    /// the fake serve as the agent bin, the two fake URLs (a non-http URL
+    /// skips the engine precheck, and no real engine is touched) and the
+    /// goal. The caller sets the fake's mode with env and the stdios it
+    /// needs.
+    fn go(&self) -> Command {
+        let mut cmd = Command::new(bin());
+        cmd.arg("go")
+            .arg("--repo")
+            .arg(self.repo())
+            .arg("--home")
+            .arg(self.home())
+            .arg("--agent-bin")
+            .arg(fake())
+            .arg("--url-a")
+            .arg("fake:a")
+            .arg("--url-b")
+            .arg("fake:b")
+            .arg("ship");
+        cmd
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Every line of go's stdout as one JSON object; a line that is not one
+/// panics — stdout carries only the wire, one JSON object per line.
+fn wire_lines<R: BufRead>(reader: R) -> Vec<Value> {
+    let mut out = Vec::new();
+    for line in reader.lines() {
+        let line = line.unwrap();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("the wire line is not JSON: {line}: {e}"));
+        assert!(v.is_object(), "the wire line is not an object: {line}");
+        out.push(v);
+    }
+    out
+}
+
+/// The kind word of one wire line.
+fn kind(v: &Value) -> &str {
+    v["kind"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the wire line has no kind: {v}"))
+}
+
+/// The lines of one kind, in order.
+fn of_kind<'a>(lines: &'a [Value], want: &str) -> Vec<&'a Value> {
+    lines.iter().filter(|v| kind(v) == want).collect()
+}
+
+/// "a plan of two tasks emits a `plan` line, `step` lines at each start and
+/// end for write/review/fix/join, `frame` lines from the fake serve, and
+/// exactly one last `final` line with `ok:true` and a text naming the done
+/// tasks, files, checks, minutes and stopped reason."
+#[test]
+fn the_two_task_plan_emits_the_wire_and_ends_ok() {
+    let t = Temp::new("full");
+    let mut child = t
+        .go()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // Every line is a wire line of one kind: stdout carries only the wire.
+    for v in &lines {
+        assert!(
+            matches!(kind(v), "plan" | "step" | "frame" | "final"),
+            "the wire line is not of a kind: {v}"
+        );
+    }
+
+    // The plan line: the two tasks of the plan, and no task in a need.
+    let plans = of_kind(&lines, "plan");
+    assert_eq!(plans.len(), 1, "not one plan line: {lines:?}");
+    let tasks = plans[0]["plan"]["tasks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tasks in the plan line: {}", plans[0]));
+    assert_eq!(tasks.len(), 2, "the plan is not of two tasks: {}", plans[0]);
+    for (i, title) in ["one", "two"].iter().enumerate() {
+        assert_eq!(
+            tasks[i]["title"], *title,
+            "the plan task {i} is not {title}: {}",
+            plans[0]
+        );
+        let needs = &tasks[i]["needs"];
+        assert!(
+            needs.is_null() || needs.as_array().is_none_or(Vec::is_empty),
+            "the plan task carries a need: {}",
+            tasks[i]
+        );
+    }
+
+    // The step lines: write, review, fix and join, each started and ended,
+    // and paired per agent, task and word.
+    let steps = of_kind(&lines, "step");
+    assert!(!steps.is_empty(), "no step line: {lines:?}");
+    let mut counts: HashMap<(String, usize, String), [usize; 2]> = HashMap::new();
+    for s in &steps {
+        let agent = s["agent"].as_str().unwrap_or_else(|| panic!("no agent: {s}"));
+        assert!(agent == "A" || agent == "B", "the step names {agent}: {s}");
+        let task = s["task"].as_u64().unwrap_or_else(|| panic!("no task: {s}")) as usize;
+        let word = s["step"].as_str().unwrap_or_else(|| panic!("no step word: {s}"));
+        assert!(
+            matches!(word, "write" | "review" | "fix" | "join"),
+            "the step word is {word}: {s}"
+        );
+        let started = s["started"].as_bool().unwrap_or_else(|| panic!("no started: {s}"));
+        *counts
+            .entry((agent.to_string(), task, word.to_string()))
+            .or_default()
+            .get_mut(started as usize)
+            .unwrap() += 1;
+    }
+    let words: HashSet<&str> = steps
+        .iter()
+        .map(|s| s["step"].as_str().unwrap())
+        .collect();
+    for word in ["write", "review", "fix", "join"] {
+        assert!(words.contains(word), "no {word} step line: {steps:?}");
+    }
+    for ((_, _, word), [starts, ends]) in &counts {
+        assert_eq!(
+            starts, ends,
+            "the {word} steps do not pair at each start and end: {steps:?}"
+        );
+    }
+    let write_tasks: HashSet<usize> = steps
+        .iter()
+        .filter(|s| s["step"] == "write" && s["started"] == true)
+        .map(|s| s["task"].as_u64().unwrap() as usize)
+        .collect();
+    assert!(
+        write_tasks.contains(&0) && write_tasks.contains(&1),
+        "the two tasks were not both written: {steps:?}"
+    );
+
+    // The frame lines from the fake serve: the planner's frames with no
+    // task, and the run steps' frames with their task, every frame an
+    // object as it came.
+    let frames = of_kind(&lines, "frame");
+    assert!(!frames.is_empty(), "no frame line: {lines:?}");
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["agent"] == "A" && f["task"].is_null()),
+        "no planner frame of agent A: {frames:?}"
+    );
+    assert!(
+        frames.iter().any(|f| f["task"].is_number()),
+        "no frame of a run step: {frames:?}"
+    );
+    for f in &frames {
+        assert!(f["frame"].is_object(), "the frame is not an object: {f}");
+    }
+
+    // Exactly one final line, last, with ok:true and a text naming the done
+    // tasks, their files, the checks, the minutes and why it stopped.
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(
+        kind(lines.last().unwrap()),
+        "final",
+        "the final line is not the last: {lines:?}"
+    );
+    let last = finals[0];
+    assert_eq!(last["ok"], true, "the final is not ok: {last}");
+    let text = last["text"].as_str().unwrap_or_else(|| panic!("no final text: {last}"));
+    for piece in [
+        "tasks done",
+        "one",
+        "two",
+        "a.txt",
+        "b.txt",
+        "checks",
+        "minutes:",
+        "ran to its end",
+    ] {
+        assert!(
+            text.contains(piece),
+            "the final text does not name {piece}: {text}"
+        );
+    }
+}
+
+/// "a planner answer `{"answer":TEXT}` ends with that text and no run."
+#[test]
+fn the_planner_answer_ends_the_run_with_that_text_and_no_run() {
+    let t = Temp::new("answer");
+    let answer = "nothing to do here";
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "answer")
+        .env("FAKE_SERVE_ANSWER", format!("{{\"answer\":\"{answer}\"}}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // The planner frames only: no plan line, no step line, every frame of
+    // the planner with no task.
+    assert!(
+        of_kind(&lines, "plan").is_empty(),
+        "a plan line was emitted for an answer: {lines:?}"
+    );
+    assert!(
+        of_kind(&lines, "step").is_empty(),
+        "a run ran for an answer: {lines:?}"
+    );
+    let frames = of_kind(&lines, "frame");
+    assert!(!frames.is_empty(), "no planner frame: {lines:?}");
+    for f in &frames {
+        assert!(f["task"].is_null(), "a frame of a run step: {f}");
+    }
+
+    // Exactly one final line, ok, and its text is the answer text.
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(
+        kind(lines.last().unwrap()),
+        "final",
+        "the final line is not the last: {lines:?}"
+    );
+    let last = finals[0];
+    assert_eq!(last["ok"], true, "the final is not ok: {last}");
+    assert_eq!(
+        last["text"], answer,
+        "the final text is not the answer text: {last}"
+    );
+
+    // No run: the repo keeps its one commit and the home holds no copy.
+    assert_eq!(commits(&t.repo()), 1, "the run committed into the repo");
+    assert!(!t.home().join("a").exists(), "the copies were made");
+}
+
+/// "an approval is read from stdin and answered to the fake serve." The
+/// fake's approval mode asks an approval/request before every turn and
+/// completes the turn only after one stdin line carries its result: with
+/// stdin kept open and every ask answered as it arrives on the wire, the
+/// turns complete — the fake's completion text reaches the wire — and go
+/// ends. Had go not read stdin, the ask would wait forever and no turn
+/// would complete.
+#[test]
+fn the_approval_is_read_from_stdin_and_answered_to_the_fake_serve() {
+    let t = Temp::new("approval");
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "approval")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let done = Arc::new(AtomicBool::new(false));
+    // The watchdog: a go that never ends cannot hang the test.
+    {
+        let done = Arc::clone(&done);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(120));
+            if !done.load(Ordering::SeqCst) {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        });
+    }
+    let mut stdin = child.stdin.take().unwrap();
+    let reader = BufReader::new(child.stdout.take().unwrap());
+    let mut answered = 0;
+    let mut completed = 0;
+    let mut final_line: Option<Value> = None;
+    for line in reader.lines() {
+        let line = line.unwrap();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&line).expect("the wire line is not JSON");
+        match kind(&v) {
+            "frame" => {
+                let frame = &v["frame"];
+                if frame["method"] == "approval/request" {
+                    // The answer on stdin: the agent the frame names, the
+                    // id of the request, and an outcome.
+                    writeln!(
+                        stdin,
+                        "{}",
+                        json!({"kind": "approval", "agent": v["agent"], "id": frame["id"], "outcome": "approved"})
+                    )
+                    .unwrap();
+                    answered += 1;
+                }
+                // The fake completes a turn with this text only after the
+                // stdin answer reached it: its arrival proves the ask was
+                // answered to the fake serve.
+                if line.contains("done after approval") {
+                    completed += 1;
+                }
+            }
+            "final" => {
+                assert!(final_line.is_none(), "two final lines: {v}");
+                final_line = Some(v);
+            }
+            _ => {}
+        }
+    }
+    done.store(true, Ordering::SeqCst);
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "go ended Ok in approval mode");
+
+    // Every ask of the wire was answered from stdin, and the fake served
+    // turns after the answers: the wire carries its completion text.
+    assert!(answered >= 1, "no approval/request was asked on the wire");
+    assert!(completed >= 1, "no turn completed after an approval");
+    let last = final_line.expect("no final line");
+    // In approval mode the planner answers text, never a plan: go ends with
+    // the fault of that text, ok:false.
+    assert_eq!(last["ok"], false, "the final is ok: {last}");
+    let text = last["text"].as_str().unwrap_or_else(|| panic!("no final text: {last}"));
+    assert!(
+        text.contains("the answer has no JSON"),
+        "the final text is not the planner's fault: {text}"
+    );
+}
+
+/// "a failed turn stops the run with `ok:false`." The fake's error mode
+/// ends the planner's turn in error: go stops there with the one final
+/// line, ok:false, naming the reason.
+#[test]
+fn a_failed_turn_stops_the_run_with_ok_false() {
+    let t = Temp::new("error");
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "error")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+
+    // No plan line, no step line: the failed turn stopped the run.
+    assert!(
+        of_kind(&lines, "plan").is_empty(),
+        "a plan line was emitted for a failed turn: {lines:?}"
+    );
+    assert!(
+        of_kind(&lines, "step").is_empty(),
+        "a run ran for a failed turn: {lines:?}"
+    );
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(
+        kind(lines.last().unwrap()),
+        "final",
+        "the final line is not the last: {lines:?}"
+    );
+    let last = finals[0];
+    assert_eq!(last["ok"], false, "the final is ok: {last}");
+    let text = last["text"].as_str().unwrap_or_else(|| panic!("no final text: {last}"));
+    assert!(
+        text.contains("fake boom"),
+        "the final text does not name the reason: {text}"
+    );
+    // The Err of main: the process exits 1, with the reason on stderr.
+    assert_eq!(status.code(), Some(1), "go did not exit 1: {stderr}");
+}
+
+/// "SIGTERM to `go` while a step runs still prints the final line with
+/// `ok:false` and the process exits." The fake's slow mode sleeps 30
+/// seconds before answering a prompt: the signal lands while the planner
+/// step sleeps, the run stops and the final line still goes.
+#[test]
+fn sigterm_during_a_step_still_prints_the_final_line_and_exits() {
+    let t = Temp::new("sigterm");
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "slow")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    // Wait for the lock file: go passed the prechecks and is planning, so a
+    // step runs now — the slow child is asleep in its 30-second answer.
+    let lock = t.home().join("go.lock");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !lock.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(lock.exists(), "go never took the home lock");
+    thread::sleep(Duration::from_millis(500));
+    let out = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "the kill failed");
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+
+    // No plan line, no step line: the signal stopped the run.
+    assert!(
+        of_kind(&lines, "plan").is_empty(),
+        "a plan line was emitted for a stopped run: {lines:?}"
+    );
+    assert!(
+        of_kind(&lines, "step").is_empty(),
+        "a run ran for a stopped run: {lines:?}"
+    );
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(
+        kind(lines.last().unwrap()),
+        "final",
+        "the final line is not the last: {lines:?}"
+    );
+    let last = finals[0];
+    assert_eq!(last["ok"], false, "the final is ok: {last}");
+    let text = last["text"].as_str().unwrap_or_else(|| panic!("no final text: {last}"));
+    assert!(
+        text.contains("SIGTERM"),
+        "the final text does not name the stop: {text}"
+    );
+    // The process exits: the Err of main, exit 1.
+    assert_eq!(status.code(), Some(1), "the process did not exit");
+}
