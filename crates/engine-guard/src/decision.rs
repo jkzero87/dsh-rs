@@ -38,6 +38,10 @@ pub struct Decision {
     pub card_low: HashMap<u32, u32>,
     pub pending: Option<Pending>,
     pub tick: u64,
+    /// Last display state seen for each card. The loop and nvidia-smi are
+    /// not in step, so a tick can carry no samples; the stop order must
+    /// still know which cards drew a monitor.
+    last_display: HashMap<u32, bool>,
 }
 
 impl Decision {
@@ -47,6 +51,7 @@ impl Decision {
             card_low: HashMap::new(),
             pending: None,
             tick: 0,
+            last_display: HashMap::new(),
         }
     }
 
@@ -75,6 +80,12 @@ impl Decision {
             } else {
                 self.ram_low = 0;
             }
+        }
+
+        // Remember the display state of every card seen in this tick; a
+        // tick with no samples for a card leaves its last state alone.
+        for sample in cards {
+            self.last_display.insert(sample.index, sample.display);
         }
 
         // Card counters: only display cards are tracked. A card with no
@@ -120,7 +131,7 @@ impl Decision {
         // Normal RAM rule: at ram_low >= 2 stop the first engine; with more
         // than one engine the other goes pending at tick + 5.
         if self.ram_low >= 2 && !engines.is_empty() {
-            let ordered = order_engines(cards, engines);
+            let ordered = order_engines(&self.last_display, engines);
             if ordered.len() >= 2 {
                 self.pending = Some(Pending {
                     pid_engine: ordered[1].pid_engine,
@@ -137,9 +148,10 @@ impl Decision {
     }
 }
 
-/// True if the card with this index is a display card in this tick's samples.
-fn display_of(cards: &[CardSample], index: u32) -> bool {
-    cards.iter().any(|c| c.index == index && c.display)
+/// True if the card with this index drew a monitor the last time it was
+/// seen; a card never seen counts as no monitor.
+fn display_of(last_display: &HashMap<u32, bool>, index: u32) -> bool {
+    last_display.get(&index).copied().unwrap_or(false)
 }
 
 fn first_gpu(engine: &Engine) -> u32 {
@@ -148,17 +160,32 @@ fn first_gpu(engine: &Engine) -> u32 {
 
 /// Engines in stop order: the one with no display (monitor) cards first,
 /// then fewest display cards, ties by smaller gpus[0] then smaller
-/// pid_engine.
-fn order_engines<'a>(cards: &[CardSample], engines: &'a [Engine]) -> Vec<&'a Engine> {
+/// pid_engine. The display state of each card is the last one seen for
+/// that card, not only the samples of this tick.
+fn order_engines<'a>(last_display: &HashMap<u32, bool>, engines: &'a [Engine]) -> Vec<&'a Engine> {
     let mut ordered: Vec<&Engine> = engines.iter().collect();
     ordered.sort_by(|a, b| {
-        let a_has_display = a.gpus.iter().any(|g| display_of(cards, *g));
-        let b_has_display = b.gpus.iter().any(|g| display_of(cards, *g));
+        let a_has_display = a
+            .gpus
+            .iter()
+            .any(|g| display_of(last_display, *g));
+        let b_has_display = b
+            .gpus
+            .iter()
+            .any(|g| display_of(last_display, *g));
         a_has_display
             .cmp(&b_has_display)
             .then_with(|| {
-                let a_count = a.gpus.iter().filter(|g| display_of(cards, **g)).count();
-                let b_count = b.gpus.iter().filter(|g| display_of(cards, **g)).count();
+                let a_count = a
+                    .gpus
+                    .iter()
+                    .filter(|g| display_of(last_display, **g))
+                    .count();
+                let b_count = b
+                    .gpus
+                    .iter()
+                    .filter(|g| display_of(last_display, **g))
+                    .count();
                 a_count.cmp(&b_count)
             })
             .then_with(|| first_gpu(a).cmp(&first_gpu(b)))

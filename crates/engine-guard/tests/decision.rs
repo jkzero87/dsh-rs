@@ -341,6 +341,34 @@ fn unused_low_card_does_not_hide_ram_stop() {
     );
 }
 
+/// Fault 1: order_engines must remember the last display state seen for
+/// each card. Engine 100 on gpu 0 (display true), engine 200 on gpu 1
+/// (display false); tick 1 with both samples and RAM low gives None;
+/// tick 2 with no samples (the loop and nvidia-smi are not in step) and
+/// RAM low must stop engine 200 first, not the gpu-0 engine.
+#[test]
+fn no_samples_tick_keeps_last_display_state() {
+    let mut d = Decision::new();
+    let l = limits();
+    let engines = vec![eng(100, &[0]), eng(200, &[1])];
+    let cards = vec![card(0, 5000, true), card(1, 5000, false)];
+    expect_none(
+        d.decide(Some(3000), &cards, &engines, &l),
+        "tick 1: both samples, RAM low",
+    );
+    expect_stop_ram(
+        d.decide(Some(3000), &[], &engines, &l),
+        200,
+        false,
+        "tick 2: no samples, RAM low",
+    );
+    assert_eq!(
+        d.pending.as_ref().map(|p| p.pid_engine),
+        Some(100),
+        "the display engine is the pending second"
+    );
+}
+
 /// Empty engines yields None (RAM rule and card rule both need an engine).
 #[test]
 fn empty_engines_yields_none() {

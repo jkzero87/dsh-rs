@@ -23,6 +23,15 @@ enum SmiEvent {
     Down,
 }
 
+/// Whether the main loop has card samples from the reader: never saw any,
+/// sees them now, or is blind (the stream went down after the first line,
+/// or no sample came in the first 10 s).
+enum StreamState {
+    NoSamples,
+    Up,
+    Blind,
+}
+
 /// The home directory, from $HOME.
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
@@ -105,15 +114,18 @@ fn take_lock() -> std::fs::File {
 }
 
 /// The card samples of the tick: everything the reader thread sent since
-/// the last collection. Down events only matter to the supervisor thread.
-fn collect_samples(rx: &Receiver<SmiEvent>) -> Vec<CardSample> {
+/// the last collection, and whether a Down event came in with them (Down
+/// events only matter to the supervisor thread and to the state lines).
+fn collect_samples(rx: &Receiver<SmiEvent>) -> (Vec<CardSample>, bool) {
     let mut out = Vec::new();
+    let mut saw_down = false;
     while let Ok(event) = rx.try_recv() {
-        if let SmiEvent::Sample(sample) = event {
-            out.push(sample);
+        match event {
+            SmiEvent::Sample(sample) => out.push(sample),
+            SmiEvent::Down => saw_down = true,
         }
     }
-    out
+    (out, saw_down)
 }
 
 /// Spawn nvidia-smi once; the caller owns the child and its pipe.
@@ -246,11 +258,37 @@ fn append_log(log: &std::path::Path, line: &str) {
     }
 }
 
-/// One notify-send per stop; its failure is ignored.
+/// The one line written when the first samples of a run arrive: every
+/// card, its free MiB and whether it draws a monitor.
+fn cards_first_line(cards: &[CardSample]) -> String {
+    let mut seen: BTreeMap<u32, &CardSample> = BTreeMap::new();
+    for sample in cards {
+        seen.insert(sample.index, sample);
+    }
+    let parts: Vec<String> = seen
+        .iter()
+        .map(|(index, s)| {
+            format!(
+                "card {}: {} MiB {}",
+                index,
+                s.free_mib,
+                if s.display { "display" } else { "no display" }
+            )
+        })
+        .collect();
+    format!("{} cards: {}", now_str(), parts.join(", "))
+}
+
+/// One notify-send per stop; its failure is ignored. The command runs in
+/// its own thread: notify-send can hang when the desktop is stuck, and
+/// the loop must never wait for it.
 fn notify(body: &str) {
-    let _ = Command::new("notify-send")
-        .args(["engine-guard", body])
-        .status();
+    let body = body.to_string();
+    thread::spawn(move || {
+        let _ = Command::new("notify-send")
+            .args(["engine-guard", body.as_str()])
+            .status();
+    });
 }
 
 fn main() {
@@ -271,6 +309,7 @@ fn main() {
     let mut decision = Decision::new();
     let mut engines: Vec<Engine> = Vec::new();
     let mut engines_ever = false;
+    let mut stream_state = StreamState::NoSamples;
     let stopping: Arc<Mutex<HashSet<i32>>> = Arc::new(Mutex::new(HashSet::new()));
     // The lowest RAM and the lowest free memory of each card, for the one
     // summary line written at the end.
@@ -301,11 +340,40 @@ fn main() {
 
         // Collect the card samples of the tick and decide. The engines
         // being stopped are left out of the list given to decide.
-        let cards = collect_samples(&rx);
+        let (cards, saw_down) = collect_samples(&rx);
         for sample in &cards {
             let entry = min_free.entry(sample.index).or_insert(u64::MAX);
             if sample.free_mib < *entry {
                 *entry = sample.free_mib;
+            }
+        }
+        // Stream health in guard.log: one line per change of state, never
+        // one per second or per failed retry. A Down before the first
+        // sample is silent: the 10 s rule is what says the guard is blind.
+        match stream_state {
+            StreamState::NoSamples => {
+                if !cards.is_empty() {
+                    append_log(&log, &cards_first_line(&cards));
+                    stream_state = StreamState::Up;
+                } else if start.elapsed() >= Duration::from_secs(10) {
+                    append_log(
+                        &log,
+                        &format!("{} cards: no sample in first 10 s", now_str()),
+                    );
+                    stream_state = StreamState::Blind;
+                }
+            }
+            StreamState::Up => {
+                if saw_down {
+                    append_log(&log, &format!("{} cards: stream down", now_str()));
+                    stream_state = StreamState::Blind;
+                }
+            }
+            StreamState::Blind => {
+                if !cards.is_empty() {
+                    append_log(&log, &format!("{} cards: samples back", now_str()));
+                    stream_state = StreamState::Up;
+                }
             }
         }
         let ram_mib = meminfo_available_mib(&root);
@@ -330,7 +398,10 @@ fn main() {
                 Action::StopCard { pid_engine, .. } => *pid_engine,
             };
             let fresh = find_engines(&root);
-            if let Some(found) = fresh.iter().find(|eng| eng.pid_engine == pid_engine) {
+            // The fresh list is the current list from now on: the next
+            // ticks must not use an engine that was just stopped.
+            engines = fresh;
+            if let Some(found) = engines.iter().find(|eng| eng.pid_engine == pid_engine) {
                 let eng = engine_copy(found);
                 let (reason, numbers) = match action {
                     Action::StopRam { second, .. } => (
