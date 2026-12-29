@@ -243,6 +243,11 @@ fn card(
     if let Some(error) = &view.pair_spawn_error {
         card = card.child(error_line(error));
     }
+    // The planner ended before it wrote planning.json: one amber line
+    // under the card, like the spawn error.
+    if view.pair_planner_ended {
+        card = card.child(planner_ended_line());
+    }
     card.into_any_element()
 }
 
@@ -623,7 +628,8 @@ fn failed_body(
 /// The ready card: the tasks of plan.json in order — each with its number,
 /// title, files, what it needs and which one it proves — in a list that
 /// scrolls, with the buttons Start and Discard. Start is off while a click
-/// is pending.
+/// is pending. Under the plan list, the run.log tail of a Start whose
+/// child ended without writing run.json.
 fn ready_body(
     rows: &[pair_run::PlanRow],
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
@@ -646,7 +652,7 @@ fn ready_body(
     for row in rows {
         list = list.child(plan_task_row(row));
     }
-    div()
+    let mut ready = div()
         .id("pair-ready")
         .flex()
         .flex_col()
@@ -659,38 +665,43 @@ fn ready_body(
             move |bounds, _, _| {
                 probe.borrow_mut().insert("pair-ready".into(), bounds);
             }
-        })
-        .child(list)
-        .child(
-            div()
-                .id("pair-actions")
-                .flex()
-                .flex_row()
-                .flex_shrink_0()
-                .gap(px(8.))
-                .on_prepaint({
-                    let probe = probe.clone();
-                    move |bounds, _, _| {
-                        probe.borrow_mut().insert("pair-actions".into(), bounds);
-                    }
-                })
-                .child(pair_button(
-                    "pair-start",
-                    "Start",
-                    weak,
-                    probe,
-                    !view.pair_action_pending,
-                    |view, cx| view.pair_start(cx),
-                ))
-                .child(pair_button(
-                    "pair-discard",
-                    "Discard",
-                    weak,
-                    probe,
-                    true,
-                    |view, cx| view.pair_discard(cx),
-                )),
-        )
+        });
+    ready = ready.child(list);
+    // The run.log tail of a Start whose child ended without writing
+    // run.json, under the plan list.
+    if let Some(tail) = &view.pair_run_log_tail {
+        ready = ready.child(run_log_tail(tail));
+    }
+    ready.child(
+        div()
+            .id("pair-actions")
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .gap(px(8.))
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("pair-actions".into(), bounds);
+                }
+            })
+            .child(pair_button(
+                "pair-start",
+                "Start",
+                weak,
+                probe,
+                !view.pair_action_pending,
+                |view, cx| view.pair_start(cx),
+            ))
+            .child(pair_button(
+                "pair-discard",
+                "Discard",
+                weak,
+                probe,
+                true,
+                |view, cx| view.pair_discard(cx),
+            )),
+    )
 }
 
 /// One task of the plan in the ready list: the 1-based number, the title,
@@ -807,6 +818,51 @@ fn error_line(error: &str) -> Stateful<Div> {
         .text_color(theme::nn_amber())
         .pt(px(4.))
         .child(error.to_string())
+}
+
+/// One amber line: the planner ended before it wrote planning.json — under
+/// the card like the spawn error.
+fn planner_ended_line() -> Stateful<Div> {
+    div()
+        .id("pair-planner-ended")
+        .text_size(theme::TEXT_SMALL)
+        .text_color(theme::nn_amber())
+        .pt(px(4.))
+        .child("the planner ended")
+}
+
+/// The run.log tail of a Start whose child ended without writing run.json:
+/// the last lines under the plan list of the ready card. An empty log is
+/// one dim line, "no run.log", like the died card.
+fn run_log_tail(log: &[String]) -> Stateful<Div> {
+    let mut body = div()
+        .id("pair-run-log-tail")
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .max_h(px(120.))
+        .overflow_y_scroll()
+        .pt(px(2.));
+    if log.is_empty() {
+        body = body.child(
+            div()
+                .text_size(theme::TEXT_SMALL)
+                .text_color(theme::nn_dim_ink())
+                .child("no run.log"),
+        );
+    } else {
+        for line in log {
+            body = body.child(
+                div()
+                    .text_size(theme::TEXT_SMALL)
+                    .text_color(theme::nn_dim_ink())
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(line.clone()),
+            );
+        }
+    }
+    body
 }
 
 /// The three lanes on one time scale: A, B and the joins of both, under

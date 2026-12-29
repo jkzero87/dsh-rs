@@ -8,6 +8,16 @@
 # home, so a test's temp folder as home is the temp folder/dsh-pair-home.
 set -u
 
+# die mode: when the script's name carries "die" it prints one line of
+# error and exits 1 at once, writing nothing — the child that ends before
+# it writes its file. Before the subcommand parse.
+case "$(basename "$0")" in
+    *die*)
+        echo "boom" >&2
+        exit 1
+        ;;
+esac
+
 sub="${1:-}"
 [ $# -gt 0 ] && shift
 

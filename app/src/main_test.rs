@@ -921,6 +921,83 @@ fn start_writes_the_run_files_and_stop_kills_the_group() {
     // The test process stands — nothing was sent to it.
 }
 
+/// The child that dies at once with the Start button: the fake copied
+/// under the name die-pair prints one line of error and exits 1 without
+/// writing. `start_run` returns Ok, the receipt fires true, run.log holds
+/// the error and run.json does not exist. The test waits for the receipt,
+/// never for time. Never a real engine, never ~/dsh-pair-home.
+#[test]
+fn start_with_the_die_fake_fires_true_and_keeps_the_run_log() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest.join("tests/fake_pair.sh");
+    assert!(
+        script.is_file(),
+        "the fake script is missing at {}",
+        script.display()
+    );
+    let root = std::env::temp_dir().join(format!(
+        "dsh-app-pair-die-start-{}-{}",
+        std::process::id(),
+        nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let bin = root.join("die-pair");
+    std::fs::copy(&script, &bin).unwrap();
+    let home = root.join("dsh-pair-home");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let _folder = TempFolder::new(root.clone());
+
+    let rx = pair_launch::start_run(&bin, &home, &repo).expect("the die fake starts");
+    // The receipt fires when the child exits: a generous guard keeps a
+    // broken child from hanging the test.
+    let died = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the receipt fires");
+    assert!(died, "the child died without writing run.json");
+    let log =
+        std::fs::read_to_string(home.join("run.log")).expect("run.log exists from the Start");
+    assert!(log.contains("boom"), "run.log holds the error: {log}");
+    assert!(!home.join("run.json").exists(), "run.json does not exist");
+}
+
+/// The child that dies at once with the Plan button: the same fake under
+/// the name die-pair — the receipt fires true and planning.json does not
+/// exist. The test waits for the receipt, never for time. Never a real
+/// engine, never ~/dsh-pair-home.
+#[test]
+fn plan_with_the_die_fake_fires_true_and_writes_no_planning_json() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest.join("tests/fake_pair.sh");
+    assert!(
+        script.is_file(),
+        "the fake script is missing at {}",
+        script.display()
+    );
+    let root = std::env::temp_dir().join(format!(
+        "dsh-app-pair-die-plan-{}-{}",
+        std::process::id(),
+        nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let bin = root.join("die-pair");
+    std::fs::copy(&script, &bin).unwrap();
+    let home = root.join("dsh-pair-home");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let _folder = TempFolder::new(root.clone());
+
+    let rx = pair_launch::start_plan(&bin, &home, &repo, "ship").expect("the die fake starts");
+    let died = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the receipt fires");
+    assert!(died, "the child died without writing planning.json");
+    assert!(
+        !home.join("planning.json").exists(),
+        "planning.json does not exist"
+    );
+}
+
 /// The whole path of a second run in a temp home, with files and the app's
 /// own functions only — never a real engine, never ~/dsh-pair-home: idle,
 /// planning, ready, running, finished, New goal (nothing deleted),

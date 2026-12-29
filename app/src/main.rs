@@ -698,6 +698,18 @@ struct ChatView {
     /// button is off from the click until the phase changes or an error
     /// comes back.
     pair_action_pending: bool,
+    /// Two agents screen flow: the last 10 lines of home/run.log after a
+    /// Start whose child ended without writing run.json — the ready card
+    /// shows them under the plan list, "no run.log" when empty. A new
+    /// Plan or Start click, a phase change in [`ChatView::start_pair_read`]
+    /// and the panel closing clear it; it is never written while the
+    /// panel is closed or after another opening took the token.
+    pair_run_log_tail: Option<Vec<String>>,
+    /// Two agents screen flow: the planner ended before it wrote
+    /// planning.json — the card says "the planner ended" in one amber
+    /// line under the card, like the spawn error. Cleared like
+    /// [`ChatView::pair_run_log_tail`].
+    pair_planner_ended: bool,
     /// The context detail task: whether the CONTEXT cell's detail block is
     /// open, inside the dock directly above the two cells. A click on the
     /// CONTEXT cell toggles it; closed is the default, and then nothing
@@ -1047,6 +1059,8 @@ impl ChatView {
             pair_goal_box_open: false,
             pair_goal_empty: true,
             pair_action_pending: false,
+            pair_run_log_tail: None,
+            pair_planner_ended: false,
             // The context detail task: the detail block starts closed.
             context_detail_open: false,
             // File panel part 1: the panel starts closed.
@@ -2042,15 +2056,17 @@ impl ChatView {
                 let keep = weak.update(cx, |view, cx| {
                     if view.pair_open && view.pair_token == token {
                         // A phase change turns the Plan and Start buttons
-                        // back on, and the goal box goes away when a new
-                        // plan starts — any phase that is not the run or
-                        // the died tail.
+                        // back on, clears the ended-child lines, and the
+                        // goal box goes away when a new plan starts — any
+                        // phase that is not the run or the died tail.
                         if view
                             .pair_data
                             .as_ref()
                             .is_some_and(|old| old.phase != data.phase)
                         {
                             view.pair_action_pending = false;
+                            view.pair_run_log_tail = None;
+                            view.pair_planner_ended = false;
                             if !matches!(
                                 data.phase,
                                 pair_run::Phase::Run | pair_run::Phase::Died { .. }
@@ -2083,7 +2099,8 @@ impl ChatView {
     /// error line in the card and the goal stays in the box. The click
     /// works once: the button is off from the click until the phase
     /// changes or an error comes back, and it is off while the goal is
-    /// empty.
+    /// empty. When the planner ends before it writes planning.json the
+    /// card says "the planner ended" and the Plan button is on again.
     fn pair_plan(&mut self, cx: &mut Context<Self>) {
         let goal = self.pair_goal_input.read(cx).value().to_string();
         if goal.is_empty() || self.pair_action_pending {
@@ -2091,6 +2108,9 @@ impl ChatView {
         }
         self.pair_spawn_error = None;
         self.pair_action_pending = true;
+        self.pair_run_log_tail = None;
+        self.pair_planner_ended = false;
+        let token = self.pair_token;
         let home = pair_home();
         let repo = std::path::PathBuf::from(self.pair_folder.clone());
         let bin = cli::resolve_pair();
@@ -2099,14 +2119,43 @@ impl ChatView {
                 .background_executor()
                 .spawn(async move { pair_launch::start_plan(&bin, &home, &repo, &goal) })
                 .await;
+            let (spawn_err, rx) = match result {
+                Ok(rx) => (None, Some(rx)),
+                Err(e) => (Some(e), None),
+            };
+            // Block on the receipt — the child's exit — on the background
+            // executor, never on the UI thread.
+            let ended = match rx {
+                Some(rx) => cx
+                    .background_executor()
+                    .spawn(async move { rx.recv().ok() })
+                    .await,
+                None => None,
+            };
             let Some(view) = weak.upgrade() else {
                 return;
             };
             view.update(cx, |view, cx| {
-                if let Err(e) = result {
-                    view.pair_spawn_error = Some(e);
-                    // An error came back: the button is on again.
-                    view.pair_action_pending = false;
+                // The panel closed or another opening took the token:
+                // the receipt is dropped.
+                if !view.pair_open || view.pair_token != token {
+                    return;
+                }
+                match spawn_err {
+                    Some(e) => {
+                        view.pair_spawn_error = Some(e);
+                        // An error came back: the button is on again.
+                        view.pair_action_pending = false;
+                    }
+                    None => {
+                        if ended == Some(true) {
+                            // The planner ended before it wrote
+                            // planning.json: one amber line under the
+                            // card and Plan on again.
+                            view.pair_planner_ended = true;
+                            view.pair_action_pending = false;
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -2118,29 +2167,76 @@ impl ChatView {
     /// `dsh-pair run --repo FOLDER` in a session of its own, its output in
     /// the home's run.log. A spawn failure is one error line in the card.
     /// The click works once: the button is off from the click until the
-    /// phase changes or an error comes back.
+    /// phase changes or an error comes back. When the run ends before it
+    /// writes run.json the ready card shows the last 10 lines of run.log
+    /// under the plan list and the Start button is on again.
     fn pair_start(&mut self, cx: &mut Context<Self>) {
         if self.pair_action_pending {
             return;
         }
         self.pair_spawn_error = None;
         self.pair_action_pending = true;
+        self.pair_run_log_tail = None;
+        self.pair_planner_ended = false;
+        let token = self.pair_token;
         let home = pair_home();
         let repo = std::path::PathBuf::from(self.pair_folder.clone());
         let bin = cli::resolve_pair();
+        let log = home.join("run.log");
         cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
             let result = cx
                 .background_executor()
                 .spawn(async move { pair_launch::start_run(&bin, &home, &repo) })
                 .await;
+            let (spawn_err, rx) = match result {
+                Ok(rx) => (None, Some(rx)),
+                Err(e) => (Some(e), None),
+            };
+            // Block on the receipt — the child's exit — on the background
+            // executor, never on the UI thread; when the child ended
+            // without writing run.json, read the last 10 lines of run.log
+            // there too.
+            let (ended, tail) = match rx {
+                Some(rx) => cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ended = rx.recv().ok();
+                        let tail = if ended == Some(true) {
+                            std::fs::read_to_string(&log)
+                                .ok()
+                                .map(|text| pair_run::log_tail(&text, 10))
+                        } else {
+                            None
+                        };
+                        (ended, tail)
+                    })
+                    .await,
+                None => (None, None),
+            };
             let Some(view) = weak.upgrade() else {
                 return;
             };
             view.update(cx, |view, cx| {
-                if let Err(e) = result {
-                    view.pair_spawn_error = Some(e);
-                    // An error came back: the button is on again.
-                    view.pair_action_pending = false;
+                // The panel closed or another opening took the token:
+                // the receipt is dropped.
+                if !view.pair_open || view.pair_token != token {
+                    return;
+                }
+                match spawn_err {
+                    Some(e) => {
+                        view.pair_spawn_error = Some(e);
+                        // An error came back: the button is on again.
+                        view.pair_action_pending = false;
+                    }
+                    None => {
+                        if ended == Some(true) {
+                            // The child ended before it wrote run.json:
+                            // the last lines of run.log under the plan
+                            // list and Start on again.
+                            view.pair_run_log_tail = Some(tail.unwrap_or_default());
+                            view.pair_action_pending = false;
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -3906,12 +4002,15 @@ impl Render for ChatView {
                 self.pair_data = None;
                 self.pair_token += 1;
                 // A fresh opening starts without a Stop ask, without an
-                // old spawn error, without the goal box over a run and
-                // without a pending Plan or Start click.
+                // old spawn error, without the goal box over a run,
+                // without an ended-child line and without a pending Plan
+                // or Start click.
                 self.pair_stop_ask = false;
                 self.pair_spawn_error = None;
                 self.pair_goal_box_open = false;
                 self.pair_action_pending = false;
+                self.pair_run_log_tail = None;
+                self.pair_planner_ended = false;
                 if self.client.is_some() {
                     self.start_pair_read(cx);
                 }
@@ -3922,10 +4021,13 @@ impl Render for ChatView {
         } else if self.pair_panel_open {
             self.pair_panel_open = false;
             // Closing the panel cancels the Stop ask and goes back to the
-            // run: the goal box closes with it.
+            // run: the goal box closes with it, and so do the ended-child
+            // lines.
             self.pair_stop_ask = false;
             self.pair_goal_box_open = false;
             self.pair_action_pending = false;
+            self.pair_run_log_tail = None;
+            self.pair_planner_ended = false;
         }
 
         // File panel part 1: the panel's place — a child of `body` after

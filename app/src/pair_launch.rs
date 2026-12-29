@@ -9,10 +9,15 @@
 //! The children are spawned with `process_group(0)` — a session of their
 //! own, so closing Rustia does not stop them — and the finished child is
 //! reaped by a thread, so it never stays as a zombie that looks alive.
+//! That thread also sends the decision for the caller — whether the child
+//! ended without writing the file the phase reads — through the receiver
+//! [`spawn`] returns, so the app sees the child end.
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::mpsc::{self, Receiver};
+use std::time::SystemTime;
 
 use super::pair_run::{self, Phase};
 
@@ -63,25 +68,54 @@ fn pid_alive(pid: u32) -> bool {
 
 /// Start `dsh-pair plan --repo REPO GOAL` in a session of its own: the
 /// child gets none of stdout and stderr. A spawn failure (no binary) is
-/// one error line, as `Err`.
-pub fn start_plan(bin: &Path, home: &Path, repo: &Path, goal: &str) -> Result<(), String> {
-    spawn(bin, home, plan_argv(bin, repo, goal), None)
+/// one error line, as `Err`. The receiver fires when the child exits and
+/// carries the decision: `true` when planning.json was not written since
+/// before the spawn (missing or unchanged mtime), `false` when it is
+/// newer.
+pub fn start_plan(bin: &Path, home: &Path, repo: &Path, goal: &str) -> Result<Receiver<bool>, String> {
+    spawn(
+        bin,
+        home,
+        plan_argv(bin, repo, goal),
+        None,
+        home.join("planning.json"),
+    )
 }
 
 /// Start `dsh-pair run --repo REPO` in a session of its own: the child's
 /// stdout and stderr go to home/run.log, truncated at every Start. A
-/// spawn failure (no binary) is one error line, as `Err`.
-pub fn start_run(bin: &Path, home: &Path, repo: &Path) -> Result<(), String> {
-    spawn(bin, home, run_argv(bin, repo), Some(home.join("run.log")))
+/// spawn failure (no binary) is one error line, as `Err`. The receiver
+/// fires when the child exits and carries the decision: `true` when
+/// run.json was not written since before the spawn (missing or unchanged
+/// mtime), `false` when it is newer.
+pub fn start_run(bin: &Path, home: &Path, repo: &Path) -> Result<Receiver<bool>, String> {
+    spawn(
+        bin,
+        home,
+        run_argv(bin, repo),
+        Some(home.join("run.log")),
+        home.join("run.json"),
+    )
 }
 
 /// Spawn one dsh-pair command: its own process group (`process_group(0)`),
 /// so closing Rustia does not stop it; HOME set to the parent of the pair
 /// home, so the child's own default $HOME/dsh-pair-home is this home.
 /// `log` is the file the child's stdout and stderr go to, truncated —
-/// none for the plan. The finished child is reaped by a thread, so it
-/// never stays as a zombie that looks alive.
-fn spawn(bin: &Path, home: &Path, argv: Vec<String>, log: Option<std::path::PathBuf>) -> Result<(), String> {
+/// none for the plan. `watch` is the file the phase reads after the
+/// command — run.json for run, planning.json for plan. The finished child
+/// is reaped by a thread, so it never stays as a zombie that looks
+/// alive; that thread sends the decision — `true` when `watch` was not
+/// written since before the spawn (missing or unchanged mtime, read with
+/// [`std::fs::metadata`] before spawning and after the exit), `false`
+/// when it is newer — through the returned receiver.
+fn spawn(
+    bin: &Path,
+    home: &Path,
+    argv: Vec<String>,
+    log: Option<std::path::PathBuf>,
+    watch: std::path::PathBuf,
+) -> Result<Receiver<bool>, String> {
     std::fs::create_dir_all(home)
         .map_err(|e| format!("cannot create {}: {e}", home.display()))?;
     let mut cmd = std::process::Command::new(&argv[0]);
@@ -107,14 +141,36 @@ fn spawn(bin: &Path, home: &Path, argv: Vec<String>, log: Option<std::path::Path
             cmd.stdout(Stdio::null()).stderr(Stdio::null());
         }
     }
+    let before = mtime_of(&watch);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", bin.display()))?;
-    // Reap the finished child so it does not stay as a zombie.
+    let (tx, rx) = mpsc::channel();
+    // Reap the finished child so it does not stay as a zombie, and send
+    // the decision: whether `watch` was written since before the spawn.
     std::thread::spawn(move || {
         let _ = child.wait();
+        let after = mtime_of(&watch);
+        let _ = tx.send(!written_since(before, after));
     });
-    Ok(())
+    Ok(rx)
+}
+
+/// The modification time of a file: `None` when it cannot be read —
+/// missing or no access.
+fn mtime_of(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Whether the file was written since `before`: missing before and there
+/// now, or a newer mtime. A file missing after the exit was not written;
+/// an equal mtime is unchanged.
+fn written_since(before: Option<SystemTime>, after: Option<SystemTime>) -> bool {
+    match (before, after) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(before), Some(after)) => after > before,
+    }
 }
 
 /// Discard a plan: remove plan.json and planning.json from the home. A
