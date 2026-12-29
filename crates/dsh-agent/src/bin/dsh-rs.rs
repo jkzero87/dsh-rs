@@ -33,7 +33,7 @@ use dsh_agent::local_tools::LocalTools;
 use dsh_agent::notebook::Notebook;
 use dsh_agent::live::{
     self, LiveModel, LiveSummarizer, TimedTools, DEFAULT_BASE_URL, DEFAULT_MAX_STEPS,
-    MAX_COMPLETION_TOKENS, MODEL, SERVE_DEFAULT_MAX_STEPS,
+    MAX_COMPLETION_TOKENS, SERVE_DEFAULT_MAX_STEPS,
 };
 use dsh_agent::serve::{self, OutWriter, ServeConfig};
 use dsh_agent::session_log::{self, SessionWriter};
@@ -79,7 +79,17 @@ struct Args {
     /// trial passed; `--no-fold-edits` turns it off. `--fold-edits` is
     /// still accepted and changes nothing.
     fold_edits: bool,
+    /// `--model NAME` (2026-12-29, exec only): the model name the request
+    /// carries and the session log records. Without it the run keeps
+    /// [`live::MODEL`], so the request bytes and the log stay as they were.
+    model: Option<String>,
     task: String,
+}
+
+/// The model name the run asks for and logs: `--model NAME` when given,
+/// else [`live::MODEL`], so a run without the flag is unchanged.
+fn model_name(model: Option<&str>) -> &str {
+    model.unwrap_or(live::MODEL)
 }
 
 fn run() -> Result<(), String> {
@@ -198,8 +208,9 @@ fn run_exec(args: &Args) -> Result<(), String> {
     // conversation they open; the same helper `serve` uses per session.
     // Piece B3: the binary decides where the library is and passes it down.
     let library = library_folder();
+    let model = model_name(args.model.as_deref());
     let head = RequestHead {
-        model: MODEL.to_string(),
+        model: model.to_string(),
         max_completion_tokens: MAX_COMPLETION_TOKENS,
         reasoning_effort: args.effort.clone(),
     };
@@ -219,7 +230,7 @@ fn run_exec(args: &Args) -> Result<(), String> {
     let mut log = SessionWriter::open(session_log::WriterOptions {
         sessions_root: args.sessions_dir.as_deref(),
         cwd: &cwd,
-        model: MODEL,
+        model,
         reasoning_effort: &args.effort,
         max_completion_tokens: MAX_COMPLETION_TOKENS,
         session_id: None,
@@ -352,6 +363,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
         notebook: true,
         keep_thinking: false,
         fold_edits: true,
+        model: None,
         task: String::new(),
     };
     let mut task_given = false;
@@ -377,13 +389,14 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
                 parsed.notebook = false;
             }
             "--cwd" | "--effort" | "--max-steps" | "--base-url" | "--sessions-dir"
-            | "--compact-at" => {
+            | "--compact-at" | "--model" => {
                 let Some(value) = args.next() else {
                     return Err(format!("{arg} needs a value"));
                 };
                 match arg.as_str() {
                     "--cwd" => parsed.cwd = PathBuf::from(value),
                     "--effort" => parsed.effort = value,
+                    "--model" => parsed.model = Some(value),
                     "--max-steps" => {
                         max_steps_given = true;
                         parsed.max_steps = value
@@ -414,6 +427,11 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
     if matches!(command, Command::Exec) && !task_given {
         return Err("exec needs a TASK".to_string());
     }
+    // `--model` is exec's (2026-12-29): serve keeps its sessions on the
+    // default model, so the flag there is an error, not a silence.
+    if matches!(command, Command::Serve) && parsed.model.is_some() {
+        return Err("--model is for exec".to_string());
+    }
     // `serve` gets its own step default; `--max-steps` overrides both.
     if !max_steps_given && matches!(command, Command::Serve) {
         parsed.max_steps = SERVE_DEFAULT_MAX_STEPS;
@@ -422,7 +440,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
 }
 
 fn usage() -> String {
-    "usage: dsh-rs exec [--cwd DIR] [--effort low] [--max-steps 50] \
+    "usage: dsh-rs exec [--cwd DIR] [--effort low] [--model NAME] [--max-steps 50] \
      [--base-url http://127.0.0.1:8094/v1] [--sessions-dir DIR] \
      [--compact-at 107520] [--no-keep-user-messages] [--no-notebook] [--keep-thinking] \
      [--no-fold-edits] \"TASK\"\n\
@@ -434,7 +452,7 @@ fn usage() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_args_from;
+    use super::{live, model_name, parse_args_from};
 
     fn argv(args: &[&str]) -> impl Iterator<Item = String> {
         args.iter().map(|s| s.to_string())
@@ -458,5 +476,23 @@ mod tests {
         assert_eq!(serve.max_steps, 7);
         let exec = parse_args_from(argv(&["exec", "--max-steps", "9", "task"])).unwrap();
         assert_eq!(exec.max_steps, 9);
+    }
+
+    /// Without `--model` the run keeps [`live::MODEL`]: the request head and
+    /// the session log carry the same name as before, so the bytes do not
+    /// change.
+    #[test]
+    fn exec_without_model_keeps_the_default() {
+        let args = parse_args_from(argv(&["exec", "task"])).unwrap();
+        assert_eq!(model_name(args.model.as_deref()), live::MODEL);
+    }
+
+    /// With `--model NAME` the name goes into the request head and the
+    /// session log (both read [`model_name`]), so both carry NAME.
+    #[test]
+    fn exec_with_model_names_it_in_request_and_log() {
+        let args =
+            parse_args_from(argv(&["exec", "--model", "inkling-2-mini-basalt", "task"])).unwrap();
+        assert_eq!(model_name(args.model.as_deref()), "inkling-2-mini-basalt");
     }
 }

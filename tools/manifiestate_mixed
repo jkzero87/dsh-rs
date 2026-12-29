@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Start one engine per card: Qwen4 on GPU 0 :8094 (tools/manifiestate_rust the way
+# tools/manifiestate_two starts it), and when it is ready Inkling 2 Mini on GPU 1
+# :8093 — ~/bin/manifiestate_inkling's engine, pack and settings, only the card
+# changes. Refuses to start when :8094 is already listening (run chao first).
+#
+# Prints one line for each engine when it is ready. If one does not start, the
+# error names its log; the other engine, when it is up, is left running. The
+# engines keep running until `chao` stops them: the pid files chao expects are
+# $RUN/qwen4.pid (written by manifiestate_rust) and $RUN/basalt.pid (written
+# below, as ~/bin/manifiestate_inkling writes it).
+set -u
+RUN=~/.local/state/llmstack
+DIR=$(dirname "$(readlink -f "$0")")
+MANIFEST=$HOME/bin/manifiestate_inkling
+STAMP=$(date +%Y%m%d_%H%M)
+
+port_pid() { ss -Htlnp "sport = :$1" | grep -oP 'pid=\K[0-9]+' | head -1; }
+listening() { [[ -n $(port_pid "$1") ]]; }
+
+# The check that refuses to start: :8094 listening means an engine is already
+# up there; chao stops it first.
+if listening 8094; then
+  echo "port 8094 is already in use (pid $(port_pid 8094)); run chao first" >&2
+  exit 1
+fi
+
+# Qwen4 first: the same call tools/manifiestate_two makes for GPU 0 :8094.
+out=$(ENGINE_GPU=0 ENGINE_PORT=8094 ENGINE_FOLLOW=0 "$DIR/manifiestate_rust") || {
+  echo "GPU 0: the engine on :8094 did not start; GPU 1 was not tried" >&2
+  exit 1
+}
+echo "GPU 0: $(grep -m1 '^Qwen4 ready on' <<< "$out")"
+
+# Inkling 2 Mini on GPU 1 :8093: the engine, pack and settings of
+# ~/bin/manifiestate_inkling (read, never edited); only the card changes, so
+# the VRAM wait reads card 1 and the serve command carries --gpu 1.
+SRC=$(grep -m1 '^SRC=' "$MANIFEST" | cut -d= -f2-)
+MODEL=$(grep -m1 '^MODEL=' "$MANIFEST" | cut -d= -f2-)
+KEYFILE=$(grep -m1 '^KEYFILE=' "$MANIFEST" | cut -d= -f2-)
+if [[ -z $SRC || -z $MODEL || -z $KEYFILE ]]; then
+  echo "$MANIFEST carries no SRC=, MODEL= or KEYFILE= line" >&2
+  exit 1
+fi
+mkdir -p "$RUN" ~/logs
+LOG=~/logs/basalt_$STAMP.log
+cd "$SRC" || exit 1
+# Wait for VRAM on card 1 to be free (a stopping server releases it after
+# closing its port).
+used=-1
+for ((i = 0; i < 240; i++)); do
+  used=$(nvidia-smi -i 1 --query-gpu=memory.used --format=csv,noheader,nounits)
+  (( used < 500 )) && break
+  sleep 1
+done
+if (( used >= 500 )); then
+  echo "VRAM on GPU 1 still at ${used} MiB after 240s; run chao first" >&2
+  exit 1
+fi
+
+setsid nohup bin/basalt serve "$MODEL" \
+  --alias inkling-2-mini-basalt \
+  --max-context 131072 --kv fp8 \
+  --reasoning-effort high --answer-room 0 --spec 8 \
+  --fit-max-tokens \
+  --vision dynamic --max-running 1 \
+  --gpu 1 \
+  --host 0.0.0.0 --port 8093 --api-key-file "$KEYFILE" \
+  > "$LOG" 2>&1 < /dev/null &
+echo "loading Inkling on GPU 1 (log: $LOG)..."
+
+# The key goes to curl through a header file on stdin, never on argv or stdout.
+model_ready() {
+  printf 'Authorization: Bearer %s\n' "$(head -1 "$KEYFILE")" |
+    curl -sf -H @- http://127.0.0.1:8093/v1/models >/dev/null
+}
+# /v1/models answers while the weights are still loading; the log's "weights  loaded"
+# line marks the end of the load.
+weights_loaded() { grep -q '\[server\] weights  loaded' "$LOG"; }
+server_ready() { weights_loaded && model_ready; }
+
+for ((i = 0; i < 600; i++)); do
+  server_ready && break
+  if (( i > 5 )) && ! pgrep -f -- 'basalt serve.*--port 8093' >/dev/null && ! listening 8093; then
+    echo "GPU 1: Basalt exited during load, see $LOG" >&2
+    echo "the engine on GPU 0 (:8094) is still running" >&2
+    exit 1
+  fi
+  sleep 1
+done
+if ! server_ready; then
+  echo "GPU 1: Basalt failed to come up in 600s, see $LOG" >&2
+  echo "the engine on GPU 0 (:8094) is still running" >&2
+  exit 1
+fi
+# The pid file chao reads for `stop basalt 8093`: the listener on :8093.
+port_pid 8093 > "$RUN/basalt.pid"
+echo "GPU 1: Inkling ready on :8093 (pid $(<"$RUN/basalt.pid")): $(grep -m1 '\[server\] weights  loaded' "$LOG")"
