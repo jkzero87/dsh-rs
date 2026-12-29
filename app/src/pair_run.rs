@@ -568,6 +568,125 @@ pub fn parse_plan_json(text: &str) -> Vec<PlanRow> {
         .unwrap_or_default()
 }
 
+/// The measure of a plan, from the text of plan.json — the rule of
+/// [`Plan::measure`] in crates/dsh-pair/src/plan.rs: a task waits for every
+/// lower id that it needs or that shares a file with it, so a chain is a
+/// path where each task waits for the one before it; the longest chain is
+/// the one with the most minutes and on a tie the chain with the lower ids
+/// wins; the best is total / max(longest, total / 2). Minutes are writing
+/// only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanMeasure {
+    /// The sum of every task's minutes.
+    pub total: f64,
+    /// The most minutes along one chain of tasks that wait for each other.
+    pub longest: f64,
+    /// The ids of that chain, in order; on a tie, the chain with the lower
+    /// ids.
+    pub chain: Vec<usize>,
+    /// The most that two agents can gain: `total / max(longest, total / 2)`.
+    pub best: f64,
+}
+
+/// The measure of the text of plan.json, by the rule of [`PlanMeasure`]. A
+/// task whose minutes are missing or not a number counts 0; an empty or bad
+/// task list gives total 0, longest 0 and best 0. The function never fails
+/// and never divides by zero.
+pub fn plan_measure(text: &str) -> PlanMeasure {
+    let zeros = || PlanMeasure {
+        total: 0.0,
+        longest: 0.0,
+        chain: Vec::new(),
+        best: 0.0,
+    };
+    let value: Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(_) => return zeros(),
+    };
+    let tasks = match value["tasks"].as_array() {
+        Some(tasks) if !tasks.is_empty() => tasks,
+        _ => return zeros(),
+    };
+    // Per task: the minutes (0 when missing or not a number), the files and
+    // the needs.
+    let minutes: Vec<f64> = tasks
+        .iter()
+        .map(|task| task["minutes"].as_f64().unwrap_or(0.0))
+        .collect();
+    let files: Vec<Vec<&str>> = tasks
+        .iter()
+        .map(|task| {
+            task["files"]
+                .as_array()
+                .map(|files| {
+                    files
+                        .iter()
+                        .filter_map(|file| file.as_str())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let needs: Vec<Vec<usize>> = tasks
+        .iter()
+        .map(|task| {
+            task["needs"]
+                .as_array()
+                .map(|needs| {
+                    needs
+                        .iter()
+                        .filter_map(|need| need.as_u64())
+                        .map(|need| need as usize)
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let total: f64 = minutes.iter().sum();
+    // ends[id] is the longest chain of minutes that ends at task id, and the
+    // ids of it: a task waits for every lower id that it needs or that
+    // shares a file with it.
+    let mut ends: Vec<(f64, Vec<usize>)> = Vec::with_capacity(tasks.len());
+    for (id, minutes) in minutes.iter().enumerate() {
+        let mut best: Option<(f64, Vec<usize>)> = None;
+        for u in 0..id {
+            let waits = needs[id].contains(&u)
+                || files[id].iter().any(|f| files[u].iter().any(|g| f == g));
+            if waits {
+                let (sum, mut chain) = ends[u].clone();
+                chain.push(id);
+                let cand = (sum + minutes, chain);
+                if best.as_ref().is_none_or(|b| chain_better(&cand, b)) {
+                    best = Some(cand);
+                }
+            }
+        }
+        match best {
+            Some(pair) => ends.push(pair),
+            None => ends.push((*minutes, vec![id])),
+        }
+    }
+    let (longest, chain) = ends
+        .into_iter()
+        .reduce(|a, b| if chain_better(&b, &a) { b } else { a })
+        .unwrap_or((0.0, Vec::new()));
+    // The most that two agents can gain; a zero denominator gives 0.
+    let denom = longest.max(total / 2.0);
+    let best = if denom != 0.0 { total / denom } else { 0.0 };
+    PlanMeasure {
+        total,
+        longest,
+        chain,
+        best,
+    }
+}
+
+/// True when chain candidate `a` is the better one: more minutes, and on a
+/// tie the chain with the lower ids.
+fn chain_better(a: &(f64, Vec<usize>), b: &(f64, Vec<usize>)) -> bool {
+    a.0 > b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
 /// The last `max` lines of a text, in order; fewer lines than `max` gives
 /// them all. The run.log tail of a cut run: the screen shows these when
 /// run.json exists, result.json is missing and the pid is gone. A missing
@@ -795,5 +914,87 @@ mod tests {
         assert_eq!(screen.state, RunState::Cut);
         assert_eq!(screen.minutes, 3.0);
         assert_eq!(screen.lanes[0].blocks[0].to, 3.0);
+    }
+
+    // The measure of the plan, from plan.json — the rule of Plan::measure.
+
+    /// "Three tasks with minutes 3, 3 and 2, the third needing the first
+    /// two, gives total 8, longest 5 and best 8 / max(5, 4) = 1.6."
+    #[test]
+    fn the_measure_of_the_example() {
+        let text = r#"{"goal":"g","tasks":[
+            {"title":"one","files":["a.rs"],"needs":[],"minutes":3.0},
+            {"title":"two","files":["b.rs"],"needs":[],"minutes":3.0},
+            {"title":"three","files":["c.rs"],"needs":[0,1],"minutes":2.0}
+        ]}"#;
+        let measure = plan_measure(text);
+        assert_eq!(measure.total, 8.0);
+        assert_eq!(measure.longest, 5.0);
+        assert_eq!(measure.best, 1.6);
+    }
+
+    /// "A task waits for every lower id it needs or that shares a file with
+    /// it" — a chain made through a shared file and not needs: the two
+    /// tasks share one file, so the chain is 2 + 3 = 5 and the best is
+    /// 5 / max(5, 2.5) = 1.
+    #[test]
+    fn a_chain_made_through_a_shared_file_and_not_needs() {
+        let text = r#"{"tasks":[
+            {"title":"one","files":["same.rs"],"minutes":2.0},
+            {"title":"two","files":["same.rs"],"minutes":3.0}
+        ]}"#;
+        let measure = plan_measure(text);
+        assert_eq!(measure.total, 5.0);
+        assert_eq!(measure.longest, 5.0);
+        assert_eq!(measure.best, 1.0);
+    }
+
+    /// "On a tie the chain with the lower ids wins": both chains 3 + 2, so
+    /// the chain [0, 2] wins over [1, 2].
+    #[test]
+    fn on_a_tie_the_chain_with_the_lower_ids_wins() {
+        let text = r#"{"tasks":[
+            {"title":"one","files":["a.rs"],"minutes":3.0},
+            {"title":"two","files":["b.rs"],"minutes":3.0},
+            {"title":"three","files":["c.rs"],"needs":[0,1],"minutes":2.0}
+        ]}"#;
+        let measure = plan_measure(text);
+        assert_eq!(measure.chain, vec![0, 2]);
+    }
+
+    /// "A task whose minutes are missing or not a number counts 0": the
+    /// first task has no minutes and the second a string — both count 0,
+    /// and the chain of the third is 0 + 0 + 2 = 2.
+    #[test]
+    fn a_missing_or_bad_minutes_count_zero() {
+        let text = r#"{"tasks":[
+            {"title":"one","files":["a.rs"]},
+            {"title":"two","files":["b.rs"],"minutes":"three"},
+            {"title":"three","files":["c.rs"],"needs":[0,1],"minutes":2.0}
+        ]}"#;
+        let measure = plan_measure(text);
+        assert_eq!(measure.total, 2.0);
+        assert_eq!(measure.longest, 2.0);
+        // 2 / max(2, 1) = 1.
+        assert_eq!(measure.best, 1.0);
+    }
+
+    /// "An empty or bad task list gives total 0, longest 0 and best 0 — the
+    /// function never fails and never divides by zero": an empty list, a
+    /// missing list, a list that is not a list and broken text all give the
+    /// three zeros.
+    #[test]
+    fn an_empty_or_bad_task_list_gives_the_three_zeros() {
+        for text in [
+            r#"{"tasks":[]}"#,
+            r#"{"goal":"g"}"#,
+            r#"{"tasks":5}"#,
+            r#"not json at all"#,
+        ] {
+            let measure = plan_measure(text);
+            assert_eq!(measure.total, 0.0, "text {text}");
+            assert_eq!(measure.longest, 0.0, "text {text}");
+            assert_eq!(measure.best, 0.0, "text {text}");
+        }
     }
 }

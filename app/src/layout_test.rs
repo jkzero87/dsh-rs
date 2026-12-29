@@ -6574,6 +6574,7 @@ fn pair_run_data() -> super::pair_view::PairData {
     super::pair_view::PairData {
         phase: super::pair_run::Phase::Run,
         screen: Some(pair_data_8_tasks()),
+        measure: None,
     }
 }
 
@@ -6591,6 +6592,7 @@ fn pair_idle_data() -> super::pair_view::PairData {
     super::pair_view::PairData {
         phase: super::pair_run::Phase::Idle,
         screen: None,
+        measure: None,
     }
 }
 
@@ -6601,6 +6603,7 @@ fn pair_planning_data() -> super::pair_view::PairData {
             started_at_ms: pair_now_ms().saturating_sub(120_000),
         },
         screen: None,
+        measure: None,
     }
 }
 
@@ -6613,10 +6616,12 @@ fn pair_failed_data() -> super::pair_view::PairData {
             goal: "ship".into(),
         },
         screen: None,
+        measure: None,
     }
 }
 
-/// The ready phase: 8 plan tasks, enough to scroll the list at 600x400.
+/// The ready phase: 8 plan tasks with minutes, enough to scroll the list
+/// at 600x400, and the measure of the plan from the plan text.
 fn pair_ready_data() -> super::pair_view::PairData {
     let mut tasks = String::new();
     for id in 0..8usize {
@@ -6634,7 +6639,8 @@ fn pair_ready_data() -> super::pair_view::PairData {
             (id - 1).to_string()
         };
         tasks.push_str(&format!(
-            r#"{{"title":"task {id} with a long title to cut","files":["f{id}.rs"],"needs":{needs},"proves":{proves}}}"#
+            r#"{{"title":"task {id} with a long title to cut","files":["f{id}.rs"],"needs":{needs},"proves":{proves},"minutes":{}}}"#,
+            (id + 1) as f64
         ));
     }
     let plan = format!(r#"{{"goal":"ship","tasks":[{tasks}]}}"#);
@@ -6643,6 +6649,7 @@ fn pair_ready_data() -> super::pair_view::PairData {
             rows: super::pair_run::parse_plan_json(&plan),
         },
         screen: None,
+        measure: Some(super::pair_run::plan_measure(&plan)),
     }
 }
 
@@ -6665,6 +6672,7 @@ fn pair_running_data() -> super::pair_view::PairData {
     super::pair_view::PairData {
         phase: super::pair_run::Phase::Run,
         screen: Some(screen),
+        measure: None,
     }
 }
 
@@ -6674,6 +6682,7 @@ fn pair_finished_data() -> super::pair_view::PairData {
     super::pair_view::PairData {
         phase: super::pair_run::Phase::Run,
         screen: Some(pair_data_8_tasks()),
+        measure: None,
     }
 }
 
@@ -6819,8 +6828,9 @@ async fn the_pair_failed_card_fits_at_1200x800_and_at_600x400(cx: &mut TestAppCo
     }
 }
 
-/// Two agents screen flow: the ready card — the tasks in a list that
-/// scrolls, with Start and Discard — at 1200x800 and at 600x400.
+/// Two agents screen flow: the ready card — the measure line over the
+/// tasks, the tasks in a list that scrolls, with Start and Discard — at
+/// 1200x800 and at 600x400.
 #[gpui_kit::test]
 async fn the_pair_ready_card_fits_at_1200x800_and_at_600x400(cx: &mut TestAppContext) {
     for (width, height) in [(1200., 800.), (600., 400.)] {
@@ -6833,12 +6843,18 @@ async fn the_pair_ready_card_fits_at_1200x800_and_at_600x400(cx: &mut TestAppCon
                 "pair-panel",
                 "pair-header",
                 "pair-ready",
+                "pair-measure",
                 "pair-plan-tasks",
                 "pair-actions",
                 "pair-start",
                 "pair-discard",
             ],
-            &["pair-header", "pair-plan-tasks", "pair-actions"],
+            &[
+                "pair-header",
+                "pair-measure",
+                "pair-plan-tasks",
+                "pair-actions",
+            ],
         )
         .await;
     }

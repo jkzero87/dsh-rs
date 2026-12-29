@@ -36,14 +36,19 @@ fn state_word(state: pair_run::RunState) -> &'static str {
     }
 }
 
-/// What the Two agents screen shows: the phase of the pair home and, when
-/// the phase is a run, the full screen data (lanes, cards, tasks). The
+/// What the Two agents screen shows: the phase of the pair home, when the
+/// phase is a run the full screen data (lanes, cards, tasks), and — only
+/// when the phase is Ready — the measure of the plan from plan.json. The
 /// phase is [`super::pair_launch::read_phase`]'s; the screen is
-/// [`pair_run::screen`]'s.
+/// [`pair_run::screen`]'s; the measure is [`pair_run::plan_measure`]'s.
 #[derive(Clone)]
 pub struct PairData {
     pub phase: pair_run::Phase,
     pub screen: Option<pair_run::Screen>,
+    /// The measure of the plan: some only when the phase is Ready and
+    /// plan.json exists and parses — none when plan.json is missing or bad,
+    /// and then the ready card shows no measure line.
+    pub measure: Option<pair_run::PlanMeasure>,
 }
 
 /// The pair home: ~/dsh-pair-home. Reads the phase and, when it is a run,
@@ -57,7 +62,17 @@ pub fn read_pair(home: &std::path::Path) -> PairData {
         pair_run::Phase::Run => Some(read_run_screen(home)),
         _ => None,
     };
-    PairData { phase, screen }
+    // The measure of the plan: only when the phase is Ready. A missing or
+    // bad plan.json gives none — the ready card then shows no measure
+    // line, and the screen never fails.
+    let measure = match &phase {
+        pair_run::Phase::Ready { .. } => std::fs::read_to_string(home.join("plan.json"))
+            .ok()
+            .filter(|text| serde_json::from_str::<serde_json::Value>(text).is_ok())
+            .map(|text| pair_run::plan_measure(&text)),
+        _ => None,
+    };
+    PairData { phase, screen, measure }
 }
 
 /// The run screen: reads run.json, events.jsonl and result.json — any may
@@ -230,9 +245,16 @@ fn card(
             pair_run::Phase::Failed { error, .. } => {
                 card = card.child(failed_body(error, view, weak, probe));
             }
-            // (4) planning.json says "ready": the tasks, Start and Discard.
+            // (4) planning.json says "ready": the measure line over the
+            // tasks, the tasks, Start and Discard.
             pair_run::Phase::Ready { rows } => {
-                card = card.child(ready_body(rows, probe, view, weak));
+                card = card.child(ready_body(
+                    rows,
+                    data.measure.as_ref(),
+                    probe,
+                    view,
+                    weak,
+                ));
             }
             // (5) Nothing of the above: the idle box.
             pair_run::Phase::Idle => card = card.child(idle_box(view, weak, probe)),
@@ -627,11 +649,14 @@ fn failed_body(
 
 /// The ready card: the tasks of plan.json in order — each with its number,
 /// title, files, what it needs and which one it proves — in a list that
-/// scrolls, with the buttons Start and Discard. Start is off while a click
+/// scrolls, with the buttons Start and Discard. Over the list, one line
+/// with the measure of the plan — total minutes, longest chain and best
+/// speedup — when plan.json exists and parses. Start is off while a click
 /// is pending. Under the plan list, the run.log tail of a Start whose
 /// child ended without writing run.json.
 fn ready_body(
     rows: &[pair_run::PlanRow],
+    measure: Option<&pair_run::PlanMeasure>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     view: &ChatView,
     weak: &WeakEntity<ChatView>,
@@ -666,6 +691,11 @@ fn ready_body(
                 probe.borrow_mut().insert("pair-ready".into(), bounds);
             }
         });
+    // The measure of the plan, over the tasks. A missing or bad plan.json
+    // gives none: no line, and the screen never fails.
+    if let Some(measure) = measure {
+        ready = ready.child(measure_line(measure, probe));
+    }
     ready = ready.child(list);
     // The run.log tail of a Start whose child ended without writing
     // run.json, under the plan list.
@@ -702,6 +732,32 @@ fn ready_body(
                 |view, cx| view.pair_discard(cx),
             )),
     )
+}
+
+/// The measure line of the ready card, over the tasks: one line, in a
+/// fixed order — the total minutes, the longest chain and the best
+/// speedup.
+fn measure_line(
+    measure: &pair_run::PlanMeasure,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Stateful<Div> {
+    div()
+        .id("pair-measure")
+        .flex_shrink_0()
+        .text_size(theme::TEXT_SMALL)
+        .text_color(theme::nn_dim_ink())
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .on_prepaint({
+            let probe = probe.clone();
+            move |bounds, _, _| {
+                probe.borrow_mut().insert("pair-measure".into(), bounds);
+            }
+        })
+        .child(format!(
+            "total {:.1} min · longest chain {:.1} min · best {:.1}×",
+            measure.total, measure.longest, measure.best
+        ))
 }
 
 /// One task of the plan in the ready list: the 1-based number, the title,
