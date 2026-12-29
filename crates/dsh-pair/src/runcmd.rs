@@ -1,4 +1,7 @@
-//! runcmd — the `run` subcommand: the plan through pair::run. The main repo
+//! runcmd — the `run` subcommand: the plan through pair::run. Before
+//! anything starts, the two engines answer on their URLs: each URL that
+//! starts with http:// gets a TCP connection to its host and port, with a
+//! limit of 2 seconds, port 80 when the URL has none. The main repo
 //! is checked before anything starts: on branch main, with no changes in
 //! tracked files, naming them; then nothing has been spent. The copies under
 //! home are reused when a run stopped halfway, and before the pair starts a
@@ -6,6 +9,7 @@
 //! a home cut halfway starts clean. The identity of the commits is the
 //! user's: it is set in the copies only when git config gives nothing there.
 
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -25,6 +29,25 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     let (repo, home, bin, url_a, url_b, checks, limit_min, plan_path) = parse(&args)?;
     let repo = Path::new(&repo);
     let home = Path::new(&home);
+    // Before anything starts and before the copies are touched, the two
+    // engines must answer: each URL that starts with http:// gets a TCP
+    // connection to its host and port, with a limit of 2 seconds, port 80
+    // when the URL has none. A URL that does not start with http:// is not
+    // checked: the tests use fake ones.
+    let mut missing: Vec<String> = Vec::new();
+    for (name, url) in [("A", &url_a), ("B", &url_b)] {
+        if let Some(target) = http_target(url)
+            && let Err(e) = connect(&target)
+        {
+            missing.push(format!("no engine for {name} at {url}: {e}"));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "{}; start it with tools/manifiestate_two",
+            missing.join("; ")
+        ));
+    }
     // Before anything starts: the main repo must be on branch main with no
     // changes in tracked files, naming them. Then nothing has been spent.
     let branch = git(repo, &["branch", "--show-current"])?;
@@ -211,4 +234,36 @@ fn fail_text(args: &[&str], out: &std::process::Output) -> String {
         format!("exited with {}", out.status)
     };
     format!("git {}: {text}", args.join(" "))
+}
+
+/// The host and port of a URL that starts with http://, port 80 when the
+/// URL has none. None for any other URL: those are not checked.
+fn http_target(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let hostport = rest.split(['/', '?', '#']).next()?.to_string();
+    if hostport.is_empty() {
+        return None;
+    }
+    let has_port = hostport.rsplit_once(':').is_some_and(|(_, port)| {
+        !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())
+    });
+    Some(if has_port {
+        hostport
+    } else {
+        format!("{hostport}:80")
+    })
+}
+
+/// A TCP connection to `target` ("host:port"), with a limit of 2 seconds
+/// per address; Ok when one answers, Err with the reason when none does.
+fn connect(target: &str) -> Result<(), String> {
+    let addrs = target.to_socket_addrs().map_err(|e| e.to_string())?;
+    let mut last = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = Some(e.to_string()),
+        }
+    }
+    Err(last.unwrap_or_else(|| "no address".to_string()))
 }

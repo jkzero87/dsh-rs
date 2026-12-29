@@ -93,9 +93,10 @@ impl Plan {
         }
         // The faults of proves, one per proving task in id order: the proved
         // task must be a lower id, must not be in needs, must not prove
-        // another task itself, and must not share a file with this one. A
-        // prove that is not a lower id already has its fault and the other
-        // checks of that task are skipped.
+        // another task itself, and must not share a file with this one. The
+        // proving task also needs every task the proved task needs that
+        // shares a file with it. A prove that is not a lower id already has
+        // its fault and the other checks of that task are skipped.
         for (id, task) in plan.tasks.iter().enumerate() {
             let Some(n) = task.proves else {
                 continue;
@@ -112,6 +113,26 @@ impl Plan {
             }
             for file in task.files.iter().filter(|f| plan.tasks[n].files.contains(f)) {
                 faults.push(format!("task {id}: shares file {file} with task {n}"));
+            }
+            // The proving task writes the tests of the proved one from the
+            // signatures alone, in a copy without what the proved task needs:
+            // when the proved task needs a task that shares a file with it,
+            // the proving task needs that task too, or the tests start
+            // without the file and do not compile. One fault per missing
+            // need, in id order.
+            let mut needs = plan.tasks[n].needs.clone();
+            needs.sort_unstable();
+            for u in needs {
+                if !task.needs.contains(&u)
+                    && plan.tasks[u]
+                        .files
+                        .iter()
+                        .any(|f| plan.tasks[n].files.iter().any(|g| f == g))
+                {
+                    faults.push(format!(
+                        "task {id}: proves {n} but does not need task {u}, which leaves the files of {n}"
+                    ));
+                }
             }
         }
         // Only one task may prove a task, and a task that another task proves

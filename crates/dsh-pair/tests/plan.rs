@@ -529,3 +529,40 @@ fn the_two_briefs_carry_their_new_proves_parts() {
     assert!(!plain.contains("ANOTHER AGENT WRITES THE CODE"), "{plain}");
     assert!(!plain.contains("THE TESTS OF THIS TASK"), "{plain}");
 }
+
+// The proving task writes the tests from the signatures alone, in a copy
+// without what the proved task needs: when the proved task needs a task
+// that shares a file with it, the proving task needs that task too.
+#[test]
+fn a_proving_task_needs_the_task_that_leaves_a_file_of_the_proved_one() {
+    // One missing need: the tests prove the code, the code needs the sign
+    // task, and the sign task leaves src/x.rs, which the code writes too.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "sign", "request": "r", "files": ["src/x.rs"], "minutes": 1, "gives": "fn a()"},
+      {"title": "code", "request": "r", "files": ["src/x.rs", "src/y.rs"], "needs": [0], "minutes": 1, "gives": "fn b()"},
+      {"title": "tests", "request": "r", "files": ["tests/x.rs"], "proves": 1, "minutes": 1}
+    ]}"#;
+    assert_eq!(
+        Plan::parse(text).unwrap_err(),
+        vec!["task 2: proves 1 but does not need task 0, which leaves the files of 1"]
+    );
+    // The same plan with the need in the tests task is right: signatures,
+    // code and tests.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "sign", "request": "r", "files": ["src/x.rs"], "minutes": 1, "gives": "fn a()"},
+      {"title": "code", "request": "r", "files": ["src/x.rs", "src/y.rs"], "needs": [0], "minutes": 1, "gives": "fn b()"},
+      {"title": "tests", "request": "r", "files": ["tests/x.rs"], "needs": [0], "proves": 1, "minutes": 1}
+    ]}"#;
+    assert!(Plan::parse(text).is_ok());
+}
+
+// A proved task that needs only a task with no file in common gives no fault.
+#[test]
+fn a_proved_task_that_needs_only_a_task_with_no_file_in_common_is_no_fault() {
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "sign", "request": "r", "files": ["src/x.rs"], "minutes": 1, "gives": "fn a()"},
+      {"title": "code", "request": "r", "files": ["src/y.rs"], "needs": [0], "minutes": 1, "gives": "fn b()"},
+      {"title": "tests", "request": "r", "files": ["tests/x.rs"], "proves": 1, "minutes": 1}
+    ]}"#;
+    assert!(Plan::parse(text).is_ok());
+}

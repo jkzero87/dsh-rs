@@ -474,3 +474,40 @@ fn a_home_cut_halfway_starts_clean() {
         }
     }
 }
+
+/// A closed port: bind port 0 and drop the listener.
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// With a listener for A and a closed port for B, the run stops before
+/// anything starts: the error names B and its URL, and the home folder is
+/// not created.
+#[test]
+fn a_run_stops_when_the_engine_of_one_agent_does_not_answer() {
+    let t = Temp::new("engine");
+    let plan = t.plan("p", &[("one", "a.txt", false)]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url_a = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+    let url_b = format!("http://127.0.0.1:{}/v1", closed_port());
+    let err = cmd(t.args(&url_a, &url_b, &plan)).unwrap_err();
+    assert!(err.contains("B"), "{err}");
+    assert!(err.contains(&url_b), "{err}");
+    assert!(!err.contains(&url_a), "{err}");
+    assert!(!t.home().exists(), "the home folder was created");
+}
+
+/// With both ports closed, the error names both agents and both URLs.
+#[test]
+fn a_run_stops_when_both_engines_do_not_answer_and_names_both() {
+    let t = Temp::new("engines");
+    let plan = t.plan("p", &[("one", "a.txt", false)]);
+    let url_a = format!("http://127.0.0.1:{}/v1", closed_port());
+    let url_b = format!("http://127.0.0.1:{}/v1", closed_port());
+    let err = cmd(t.args(&url_a, &url_b, &plan)).unwrap_err();
+    assert!(err.contains("A"), "{err}");
+    assert!(err.contains("B"), "{err}");
+    assert!(err.contains(&url_a), "{err}");
+    assert!(err.contains(&url_b), "{err}");
+}
