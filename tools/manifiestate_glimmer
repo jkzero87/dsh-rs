@@ -37,17 +37,17 @@ LOG=~/logs/basalt_$STAMP.log
 cd "$SRC" || exit 1
 
 # Wait for VRAM on both cards to be free (a stopping server releases it after
-# closing its port). Card 0 also draws the monitors, which stay under the same
-# 500 MiB bar (manifiestate_inkling waited on card 0 alone with it).
+# closing its port). Card 0 also draws the monitors and
+# Rustia, about 2.1 GiB with no model, so its bar is 3000 MiB; card 1's is 500.
 used0=-1
 used1=-1
 for ((i = 0; i < 240; i++)); do
   used0=$(nvidia-smi -i 0 --query-gpu=memory.used --format=csv,noheader,nounits)
   used1=$(nvidia-smi -i 1 --query-gpu=memory.used --format=csv,noheader,nounits)
-  (( used0 < 500 && used1 < 500 )) && break
+  (( used0 < 3000 && used1 < 500 )) && break
   sleep 1
 done
-if (( used0 >= 500 || used1 >= 500 )); then
+if (( used0 >= 3000 || used1 >= 500 )); then
   echo "VRAM still at ${used0} MiB (GPU 0) / ${used1} MiB (GPU 1) after 240s; run chao first" >&2
   exit 1
 fi
