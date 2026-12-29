@@ -1,0 +1,663 @@
+//! Two-agent turns in the main chat: one line per agent step.
+//!
+//! A pair turn arrives as `pair/plan`, `pair/step` and `pair/event`
+//! envelopes whose `data` is the pair line (agent and task added by
+//! `pair_event`), plus `session.delta` / `approval/request` frames that
+//! carry an `agent`. Each step is a fresh inner session, so the inner
+//! events go to a step's own [`ChatState`] — the same reader as the main
+//! chat — and the main list only grows with one `ItemKind::AgentStep`
+//! item per step, its title as text. The step itself lives in
+//! [`ChatState::pair_steps`], keyed by the item's index.
+
+use serde_json::Value;
+use std::time::Instant;
+
+use crate::state::{
+    AppMsg, Changes, DeltaEffect, Item, ItemKind, TodoEntry, TodoStatus,
+};
+
+/// One step of a two-agent turn: the agent, its task, the word of the
+/// step (`write`, `review`, `fix`, `join`, or `plan` for the planner's
+/// implicit step), the task title, the start and end times in epoch
+/// milliseconds, whether it is still running, and its own inner session
+/// state with the session's cwd.
+pub struct AgentStep {
+    pub agent: String,
+    pub task: Option<usize>,
+    pub word: String,
+    pub title: String,
+    pub start: Option<u64>,
+    pub end: Option<u64>,
+    pub running: bool,
+    pub inner: Box<crate::state::ChatState>,
+}
+
+impl AgentStep {
+    /// How long the step took, when both times are known.
+    pub fn duration_ms(&self) -> Option<u64> {
+        let (start, end) = (self.start?, self.end?);
+        end.checked_sub(start)
+    }
+}
+
+impl crate::state::ChatState {
+    /// The step behind the `AgentStep` item at `index`, if any.
+    pub(crate) fn agent_step(&self, index: usize) -> Option<&AgentStep> {
+        self.pair_steps.get(&index)
+    }
+
+    /// The context tokens of the open step of each agent, in item order
+    /// (the order the steps opened). `None` for a step with no usage yet.
+    pub fn open_agent_context_tokens(&self) -> Vec<(String, Option<u64>)> {
+        let mut open: Vec<(usize, String, Option<u64>)> = self
+            .pair_open
+            .iter()
+            .filter_map(|(agent, &index)| {
+                self.pair_steps
+                    .get(&index)
+                    .map(|step| (index, agent.clone(), step.inner.context_tokens))
+            })
+            .collect();
+        open.sort_by_key(|(index, _, _)| *index);
+        open.into_iter()
+            .map(|(_, agent, tokens)| (agent, tokens))
+            .collect()
+    }
+
+    fn note_agent_step_changed(ch: &mut Changes, index: usize) {
+        if !ch.agent_steps_changed.contains(&index) {
+            ch.agent_steps_changed.push(index);
+        }
+    }
+
+    /// Open a step for `agent` and append its one main-list item.
+    /// A step already open for the agent closes first.
+    fn open_agent_step(
+        &mut self,
+        agent: &str,
+        task: Option<usize>,
+        word: &str,
+        title: &str,
+        ch: &mut Changes,
+    ) -> usize {
+        if self.pair_open.contains_key(agent) {
+            self.close_agent_step_for(agent, ch);
+        }
+        let index = self.items.len();
+        self.push_item(
+            Item {
+                kind: ItemKind::AgentStep,
+                text: title.to_string(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: self.last_event_millis,
+            },
+            ch,
+        );
+        let step = AgentStep {
+            agent: agent.to_string(),
+            task,
+            word: word.to_string(),
+            title: title.to_string(),
+            start: self.last_event_millis,
+            end: None,
+            running: true,
+            inner: Box::new(crate::state::ChatState::new(self.cwd.clone())),
+        };
+        self.pair_steps.insert(index, step);
+        self.pair_open.insert(agent.to_string(), index);
+        Self::note_agent_step_changed(ch, index);
+        index
+    }
+
+    /// Close the open step of `agent`, stamping its end time.
+    fn close_agent_step_for(&mut self, agent: &str, ch: &mut Changes) {
+        let Some(index) = self.pair_open.remove(agent) else {
+            return;
+        };
+        if let Some(step) = self.pair_steps.get_mut(&index) {
+            step.running = false;
+            step.end = self.last_event_millis;
+        }
+        Self::note_agent_step_changed(ch, index);
+    }
+
+    /// Close every open step: `turn/end` and the death of the server.
+    pub(crate) fn close_all_agent_steps(&mut self, ch: &mut Changes) {
+        let indices: Vec<usize> = self.pair_open.values().cloned().collect();
+        self.pair_open.clear();
+        for index in indices {
+            if let Some(step) = self.pair_steps.get_mut(&index) {
+                step.running = false;
+                step.end = self.last_event_millis;
+            }
+            Self::note_agent_step_changed(ch, index);
+        }
+    }
+
+    fn close_plan_steps(&mut self, ch: &mut Changes) {
+        let agents: Vec<String> = self
+            .pair_open
+            .iter()
+            .filter(|(_, &index)| {
+                self.pair_steps
+                    .get(&index)
+                    .is_some_and(|step| step.word == "plan")
+            })
+            .map(|(agent, _)| agent.clone())
+            .collect();
+        for agent in agents {
+            self.close_agent_step_for(&agent, ch);
+        }
+    }
+
+    fn set_todo_status(&mut self, task: usize, status: TodoStatus, ch: &mut Changes) {
+        if let Some(todos) = self.todos.as_mut() {
+            if let Some(entry) = todos.get_mut(task) {
+                if entry.status != status {
+                    entry.status = status;
+                    ch.todos_changed = true;
+                }
+            }
+        }
+    }
+
+    /// One `pair/step`: started opens a step; not started closes it.
+    /// A write, review or fix starting puts its task in progress; the
+    /// end of a join puts it completed.
+    pub(crate) fn apply_pair_step(&mut self, data: &Value, ch: &mut Changes) {
+        let Some(agent) = data
+            .get("agent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(word) = data.get("step").and_then(Value::as_str) else {
+            return;
+        };
+        let started = data.get("started").and_then(Value::as_bool).unwrap_or(false);
+        let task = data.get("task").and_then(Value::as_u64).map(|n| n as usize);
+        let title = data.get("title").and_then(Value::as_str).unwrap_or_default();
+        if started {
+            if matches!(word, "write" | "review" | "fix") {
+                if let Some(task) = task {
+                    self.set_todo_status(task, TodoStatus::InProgress, ch);
+                }
+            }
+            self.open_agent_step(agent, task, word, title, ch);
+        } else {
+            self.close_agent_step_for(agent, ch);
+            if word == "join" {
+                if let Some(task) = task {
+                    self.set_todo_status(task, TodoStatus::Completed, ch);
+                }
+            }
+        }
+    }
+
+    /// One `pair/plan`: close the plan step and fill the main todos
+    /// with the tasks' titles, all pending.
+    pub(crate) fn apply_pair_plan(&mut self, data: &Value, ch: &mut Changes) {
+        self.close_plan_steps(ch);
+        let tasks = data
+            .get("tasks")
+            .and_then(Value::as_array)
+            .or_else(|| data.get("plan").and_then(|plan| plan.get("tasks")).and_then(Value::as_array));
+        let Some(tasks) = tasks else {
+            return;
+        };
+        self.todos = Some(
+            tasks
+                .iter()
+                .filter_map(|task| {
+                    task.get("title")
+                        .and_then(Value::as_str)
+                        .map(|title| TodoEntry {
+                            content: title.to_string(),
+                            status: TodoStatus::Pending,
+                        })
+                })
+                .collect(),
+        );
+        self.todos_stale = false;
+        ch.todos_changed = true;
+    }
+
+    /// One `pair/event`: a `session.event` frame goes to the open step
+    /// of its agent — with no open step, a plan step opens — except
+    /// `user/message`, the agent's instructions, which is dropped.
+    /// Other methods are ignored. An inner `assistant/message` also
+    /// adds its usage to the main token totals, once.
+    pub(crate) fn apply_pair_event(&mut self, data: &Value, ch: &mut Changes) {
+        let Some(agent) = data
+            .get("agent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if data.get("method").and_then(Value::as_str) != Some("session.event") {
+            return;
+        }
+        let Some(inner_env) = data
+            .get("params")
+            .and_then(|params| params.get("event"))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(inner_ty) = inner_env.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        if inner_ty == "user/message" {
+            return;
+        }
+        let index = match self.pair_open.get(agent) {
+            Some(&index) => index,
+            None => self.open_agent_step(agent, None, "plan", "Planning", ch),
+        };
+        if let Some(step) = self.pair_steps.get_mut(&index) {
+            step.inner.apply(AppMsg::Event(inner_env.clone()));
+        }
+        if inner_ty == "assistant/message" {
+            if let Some(inner_data) = inner_env.get("data") {
+                self.fold_usage_totals(inner_data);
+            }
+        }
+        Self::note_agent_step_changed(ch, index);
+    }
+
+    /// One `session.delta` of an agent: it goes to the inner state of
+    /// the agent's open step, opening a plan step when there is none —
+    /// the same rule as `pair/event`. Returns the main `Changes` (an
+    /// appended plan step, or an `agent_steps_changed` mark).
+    pub fn apply_agent_delta(
+        &mut self,
+        agent: &str,
+        step: u64,
+        kind: &str,
+        text: &str,
+        now: Instant,
+    ) -> Changes {
+        let mut ch = Changes::default();
+        if agent.is_empty() {
+            return ch;
+        }
+        let index = match self.pair_open.get(agent) {
+            Some(&index) => index,
+            None => self.open_agent_step(agent, None, "plan", "Planning", &mut ch),
+        };
+        let (inner_ch, effect) = match self.pair_steps.get_mut(&index) {
+            Some(agent_step) => agent_step.inner.apply_delta(step, kind, text, now),
+            None => return ch,
+        };
+        if !matches!(effect, DeltaEffect::Ignored) || inner_ch.appended > 0 {
+            Self::note_agent_step_changed(&mut ch, index);
+        }
+        ch
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{AppMsg, ApprovalStatus, ChatState, ItemKind, TodoStatus};
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn env(time: u64, ty: &str, data: Value) -> Value {
+        json!({ "type": ty, "seq": 1, "time": time, "data": data })
+    }
+
+    fn inner_env(ty: &str, data: Value) -> Value {
+        json!({ "type": ty, "seq": 1, "time": 1000, "data": data })
+    }
+
+    fn pair_event(time: u64, agent: &str, task: Option<usize>, inner: Value) -> Value {
+        let task = match task {
+            Some(task) => json!(task),
+            None => Value::Null,
+        };
+        env(
+            time,
+            "pair/event",
+            json!({
+                "method": "session.event",
+                "params": { "sessionId": "dsh-pair", "event": inner },
+                "agent": agent,
+                "task": task,
+            }),
+        )
+    }
+
+    fn pair_step(time: u64, agent: &str, task: usize, title: &str, word: &str, started: bool) -> Value {
+        env(
+            time,
+            "pair/step",
+            json!({
+                "agent": agent, "task": task, "title": title, "step": word, "started": started,
+            }),
+        )
+    }
+
+    fn assistant(text: &str, input: u64, output: u64, cached: u64) -> Value {
+        inner_env(
+            "assistant/message",
+            json!({
+                "message": { "content": [{ "type": "text", "text": text }] },
+                "usage": { "inputTokens": input, "outputTokens": output, "cacheReadTokens": cached },
+            }),
+        )
+    }
+
+    fn tool_call(call_id: &str, name: &str, step: u64) -> Value {
+        inner_env(
+            "tool/call",
+            json!({ "turn": 1, "step": step, "callId": call_id, "name": name, "arguments": {} }),
+        )
+    }
+
+    fn summary(state: &ChatState) -> Vec<(ItemKind, String)> {
+        state
+            .items
+            .iter()
+            .map(|item| (item.kind, item.text.clone()))
+            .collect()
+    }
+
+    fn agent_summaries(state: &ChatState) -> Vec<(String, String, String, Option<usize>, bool)> {
+        state
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, _item)| {
+                state.agent_step(index).map(|step| {
+                    (
+                        step.agent.clone(),
+                        step.word.clone(),
+                        step.title.clone(),
+                        step.task,
+                        step.running,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_agents_at_once_keep_their_own_rows() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "B", 1, "two", "write", true)));
+        // Same call id and step number in both agents, mixed.
+        st.apply(AppMsg::Event(pair_event(
+            400,
+            "A",
+            Some(0),
+            inner_env("step/start", json!({ "step": 1 })),
+        )));
+        st.apply(AppMsg::Event(pair_event(
+            500,
+            "B",
+            Some(1),
+            inner_env("step/start", json!({ "step": 1 })),
+        )));
+        st.apply(AppMsg::Event(pair_event(600, "A", Some(0), tool_call("c1", "read", 1))));
+        st.apply(AppMsg::Event(pair_event(700, "B", Some(1), tool_call("c1", "bash", 1))));
+        st.apply(AppMsg::Event(pair_event(800, "A", Some(0), assistant("A text", 10, 20, 5))));
+        st.apply(AppMsg::Event(pair_event(900, "B", Some(1), assistant("B text", 30, 40, 7))));
+
+        assert_eq!(
+            agent_summaries(&st),
+            vec![
+                ("A".into(), "write".into(), "one".into(), Some(0), true),
+                ("B".into(), "write".into(), "two".into(), Some(1), true),
+            ]
+        );
+        let a = st.agent_step(0).unwrap();
+        assert_eq!(
+            summary(&a.inner),
+            vec![
+                (ItemKind::ToolCall, String::new()),
+                (ItemKind::AssistantText, "A text".into()),
+            ]
+        );
+        assert_eq!(a.inner.items[0].tool.as_ref().unwrap().name, "read");
+        let b = st.agent_step(1).unwrap();
+        assert_eq!(
+            summary(&b.inner),
+            vec![
+                (ItemKind::ToolCall, String::new()),
+                (ItemKind::AssistantText, "B text".into()),
+            ]
+        );
+        assert_eq!(b.inner.items[0].tool.as_ref().unwrap().name, "bash");
+        // Each inner usage counted in the main totals exactly once.
+        assert_eq!(st.tokens_read, 40);
+        assert_eq!(st.tokens_written, 60);
+        assert_eq!(st.tokens_cached, 12);
+        assert_eq!(
+            st.open_agent_context_tokens(),
+            vec![("A".to_string(), Some(35)), ("B".to_string(), Some(77))]
+        );
+    }
+
+    #[test]
+    fn planner_plan_and_one_task_run_through_join() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_event(
+            200,
+            "A",
+            None,
+            inner_env(
+                "user/message",
+                json!({ "content": [{ "type": "text", "text": "plan it" }] }),
+            ),
+        )));
+        st.apply(AppMsg::Event(pair_event(
+            300,
+            "A",
+            None,
+            assistant("planning done", 1, 2, 0),
+        )));
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items[0].kind, ItemKind::AgentStep);
+        assert_eq!(st.agent_step(0).unwrap().word, "plan");
+        assert_eq!(st.agent_step(0).unwrap().inner.items.len(), 1);
+        st.apply(AppMsg::Event(env(
+            400,
+            "pair/plan",
+            json!({ "goal": "ship", "tasks": [{ "title": "one" }], "agent": "", "task": null }),
+        )));
+        assert!(!st.agent_step(0).unwrap().running);
+        assert_eq!(st.agent_step(0).unwrap().end, Some(400));
+        assert_eq!(
+            st.todos.as_ref().unwrap()[0].status,
+            TodoStatus::Pending
+        );
+        for (time, agent, word, started) in [
+            (500, "A", "write", true),
+            (600, "A", "write", false),
+            (700, "B", "review", true),
+            (800, "B", "review", false),
+            (900, "A", "fix", true),
+            (1000, "A", "fix", false),
+            (1100, "B", "join", true),
+            (1200, "B", "join", false),
+        ] {
+            st.apply(AppMsg::Event(pair_step(time, agent, 0, "one", word, started)));
+            if started {
+                assert_eq!(
+                    st.todos.as_ref().unwrap()[0].status,
+                    TodoStatus::InProgress
+                );
+            }
+        }
+        assert_eq!(
+            agent_summaries(&st),
+            vec![
+                ("A".into(), "plan".into(), "Planning".into(), None, false),
+                ("A".into(), "write".into(), "one".into(), Some(0), false),
+                ("B".into(), "review".into(), "one".into(), Some(0), false),
+                ("A".into(), "fix".into(), "one".into(), Some(0), false),
+                ("B".into(), "join".into(), "one".into(), Some(0), false),
+            ]
+        );
+        assert_eq!(st.todos.as_ref().unwrap()[0].status, TodoStatus::Completed);
+    }
+
+    #[test]
+    fn planner_with_no_plan_leaves_a_plan_step_and_final_message() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_event(
+            200,
+            "A",
+            None,
+            assistant("just an answer", 1, 1, 0),
+        )));
+        st.apply(AppMsg::Event(env(
+            300,
+            "assistant/message",
+            json!({ "message": { "content": [{ "type": "text", "text": "just an answer" }] } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            400,
+            "turn/end",
+            json!({ "reason": { "kind": "completed" } }),
+        )));
+        assert_eq!(
+            summary(&st),
+            vec![
+                (ItemKind::AgentStep, "Planning".into()),
+                (ItemKind::AssistantText, "just an answer".into()),
+            ]
+        );
+        assert!(!st.agent_step(0).unwrap().running);
+        assert_eq!(st.todos, None);
+    }
+
+    #[test]
+    fn turn_end_closes_an_open_step() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(env(
+            300,
+            "turn/end",
+            json!({ "reason": { "kind": "completed" } }),
+        )));
+        let step = st.agent_step(0).unwrap();
+        assert!(!step.running);
+        assert_eq!(step.start, Some(200));
+        assert_eq!(step.end, Some(300));
+        assert!(st.pair_open.is_empty());
+    }
+
+    #[test]
+    fn folded_without_deltas_matches_live() {
+        let mut live = ChatState::new("/work");
+        live.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        live.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        live.apply(AppMsg::Event(pair_event(300, "A", Some(0), tool_call("c1", "read", 1))));
+        let now = Instant::now();
+        live.apply_agent_delta("A", 1, "text", "don", now);
+        live.apply_agent_delta("A", 1, "text", "e", now);
+        live.apply(AppMsg::Event(pair_event(400, "A", Some(0), assistant("done", 5, 5, 0))));
+
+        let mut folded = ChatState::new("/work");
+        folded.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        folded.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        folded.apply(AppMsg::Event(pair_event(300, "A", Some(0), tool_call("c1", "read", 1))));
+        folded.apply(AppMsg::Event(pair_event(400, "A", Some(0), assistant("done", 5, 5, 0))));
+
+        assert_eq!(summary(&live), summary(&folded));
+        assert_eq!(
+            summary(&live.agent_step(0).unwrap().inner),
+            summary(&folded.agent_step(0).unwrap().inner)
+        );
+        assert_eq!(live.tokens_written, folded.tokens_written);
+    }
+
+    #[test]
+    fn one_agent_turn_is_unchanged() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(env(
+            200,
+            "user/message",
+            json!({ "turn": 1, "step": 1, "source": { "kind": "user" }, "content": [{ "type": "text", "text": "hi" }] }),
+        )));
+        st.apply(AppMsg::Event(env(
+            300,
+            "assistant/message",
+            json!({ "message": { "content": [{ "type": "text", "text": "hello" }] } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            400,
+            "turn/end",
+            json!({ "reason": { "kind": "completed" } }),
+        )));
+        assert_eq!(
+            summary(&st),
+            vec![
+                (ItemKind::User, "hi".into()),
+                (ItemKind::AssistantText, "hello".into()),
+            ]
+        );
+        assert!(st.pair_steps.is_empty());
+    }
+
+    #[test]
+    fn approval_names_its_agent() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::ApprovalRequest {
+            id: 7,
+            params: json!({
+                "toolName": "bash", "target": "ls", "mode": "sandbox",
+                "justification": "need it", "rule": "defer.x", "agent": "B",
+            }),
+        });
+        let info = st.items[0].approval.as_ref().unwrap();
+        assert_eq!(info.agent.as_deref(), Some("B"));
+        assert_eq!(info.status, ApprovalStatus::Pending);
+        let mut plain = ChatState::new("/work");
+        plain.apply(AppMsg::ApprovalRequest {
+            id: 8,
+            params: json!({
+                "toolName": "bash", "target": "ls", "mode": "sandbox",
+                "justification": "need it", "rule": "defer.x",
+            }),
+        });
+        assert_eq!(plain.items[0].approval.as_ref().unwrap().agent, None);
+    }
+
+    #[test]
+    fn live_rate_sums_the_open_steps() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "B", 1, "two", "write", true)));
+        let start = Instant::now();
+        for (agent, step) in [("A", 1u64), ("B", 1u64)] {
+            st.apply_agent_delta(agent, step, "text", "abcd", start);
+            st.apply_agent_delta(
+                agent,
+                step,
+                "text",
+                "abcd",
+                start + Duration::from_millis(300),
+            );
+        }
+        let rate = st
+            .live_rate(start + Duration::from_millis(300))
+            .expect("both steps stream");
+        // Each step: 8 chars over 300 ms at the default 0.28 tokens/char.
+        assert!((rate - 2.0 * 8.0 * 0.28 / 0.3).abs() < 0.01);
+    }
+}

@@ -468,11 +468,29 @@ impl ChatView {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
-                    let (ch, effect) = {
-                        let chat = self.ensure_session(&session_id);
-                        chat.state.apply_delta(step, &kind, &text, Instant::now())
-                    };
-                    self.sync_delta(&session_id, ch, effect, cx);
+                    // Two-agent turns: a delta with an agent goes to the
+                    // inner state of that agent's open step (opening a plan
+                    // step when there is none). The main list only gains a
+                    // plan-step item, so `sync` — not `sync_delta` — fits:
+                    // no main text state is touched.
+                    if let Some(agent) = params
+                        .get("agent")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let ch = {
+                            let chat = self.ensure_session(&session_id);
+                            chat.state
+                                .apply_agent_delta(agent, step, &kind, &text, Instant::now())
+                        };
+                        self.sync(&session_id, ch, cx);
+                    } else {
+                        let (ch, effect) = {
+                            let chat = self.ensure_session(&session_id);
+                            chat.state.apply_delta(step, &kind, &text, Instant::now())
+                        };
+                        self.sync_delta(&session_id, ch, effect, cx);
+                    }
                 }
                 _ => {}
                 }

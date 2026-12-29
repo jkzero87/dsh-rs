@@ -27,6 +27,11 @@ pub enum ItemKind {
     /// Piece 11: the end-of-turn file-changes card — which files the turn
     /// changed, with their diffs. The row lives in `Item::changes`.
     FileChanges,
+    /// One step of a two-agent turn: one line in the main list for each
+    /// `pair/step` (and the planner's implicit plan step). The step itself
+    /// lives in `ChatState::pair_steps` keyed by this item's index; the
+    /// item's text is the step's title.
+    AgentStep,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -240,6 +245,9 @@ pub struct ApprovalInfo {
     pub rule: String,
     /// The session folder the call runs in.
     pub folder: String,
+    /// The agent that asked, when the request came from a two-agent turn
+    /// (`"A"` or `"B"`); `None` for a plain session.
+    pub agent: Option<String>,
     /// The turn grant ("Allow for this task"): true only when the request's
     /// `canGrantTurn` said the rule may cover this ask. The card then shows
     /// the third button and the muted line under the buttons.
@@ -545,6 +553,9 @@ pub struct Changes {
     /// A `todo_write` call replaced the session's task list: the card above
     /// the composer redraws from [`ChatState::todos`].
     pub todos_changed: bool,
+    /// Agent-step items whose step changed (opened, closed, or inner work
+    /// arrived): the next task redraws only these rows.
+    pub agent_steps_changed: Vec<usize>,
 }
 
 /// Effect of one `session.delta` frame on the item list.
@@ -739,7 +750,7 @@ pub struct ChatState {
     /// Window dock task STEP 4: the event time (epoch milliseconds) of the
     /// last event `apply_event` saw. Rows created by a delta take it as
     /// their time — a delta carries no envelope of its own.
-    last_event_millis: Option<u64>,
+    pub(crate) last_event_millis: Option<u64>,
     /// The 2026-12-26 task: the live rate. A delta carries text, not
     /// tokens: the characters of every delta that is not a "reset", with
     /// the instant they arrived, over the last 1000 ms — the window
@@ -755,6 +766,13 @@ pub struct ChatState {
     /// the live rate's ratio denominator, beside `rate_tokens` the
     /// numerator. Both stay 0 until one step has finished with a rate.
     finished_chars: u64,
+    /// Two-agent turns: the step behind each `ItemKind::AgentStep` item,
+    /// keyed by the item's index. The item list only grows, so the key is
+    /// stable. See [`crate::pair_state::AgentStep`].
+    pub(crate) pair_steps: HashMap<usize, crate::pair_state::AgentStep>,
+    /// Two-agent turns: the open step of each agent, by agent name
+    /// (`"A"` / `"B"`) to the item index of its `AgentStep` item.
+    pub(crate) pair_open: HashMap<String, usize>,
 }
 
 impl ChatState {
@@ -799,6 +817,8 @@ impl ChatState {
             live_window: VecDeque::new(),
             step_chars: 0,
             finished_chars: 0,
+            pair_steps: HashMap::new(),
+            pair_open: HashMap::new(),
         }
     }
 
@@ -924,6 +944,8 @@ impl ChatState {
                 ch.error_changed = true;
                 // A dead server can never answer: every pending card ends.
                 self.cancel_pending_approvals(&mut ch);
+                // Two-agent turns: a dead server closes every open step.
+                self.close_all_agent_steps(&mut ch);
             }
         }
         ch
@@ -1175,6 +1197,8 @@ impl ChatState {
                 self.todos_stale = false;
             }
             "turn/end" => {
+                // Two-agent turns: the end closes every open step.
+                self.close_all_agent_steps(ch);
                 self.turn_active = false;
                 // The 2026-12-26 task: the turn is over — the live rate's
                 // window and the step's character count clear with it.
@@ -1335,6 +1359,11 @@ impl ChatState {
                     self.user_turns.push(self.current_turn);
                 }
             }
+            // Two-agent turns: one line per agent step, the inner work in
+            // each step's own state. See `crate::pair_state`.
+            "pair/step" => self.apply_pair_step(&data, ch),
+            "pair/event" => self.apply_pair_event(&data, ch),
+            "pair/plan" => self.apply_pair_plan(&data, ch),
             "assistant/message" => {
                 // Step 7: the status bar's context, cache and tok/s come from
                 // this message's usage (and the step's first-delta mark).
@@ -1647,7 +1676,7 @@ impl ChatState {
     /// token totals only — `tokens_read` (new tokens), `tokens_written` and
     /// `tokens_cached`. The context figure, the cache share and the rates are
     /// untouched: a compaction's usage is not a step's prompt.
-    fn fold_usage_totals(&mut self, data: &Value) {
+    pub(crate) fn fold_usage_totals(&mut self, data: &Value) {
         let Some(usage) = data.get("usage").filter(|u| u.is_object()) else {
             return;
         };
@@ -1762,6 +1791,21 @@ impl ChatState {
     /// than 600 ms — the stream paused. The time is an argument, so the
     /// tests need no sleeping.
     pub fn live_rate(&self, now: Instant) -> Option<f32> {
+        // Two-agent turns: the main rate is the sum of the open steps'
+        // rates (the main state itself gets no deltas while they run).
+        if !self.pair_open.is_empty() {
+            let mut total = 0.0f32;
+            let mut any = false;
+            for &index in self.pair_open.values() {
+                if let Some(step) = self.pair_steps.get(&index) {
+                    if let Some(rate) = step.inner.live_rate(now) {
+                        total += rate;
+                        any = true;
+                    }
+                }
+            }
+            return if any { Some(total) } else { None };
+        }
         // The last delta older than 600 ms: the stream paused.
         let last = self.live_window.back()?.0;
         if now.duration_since(last).as_secs_f32() > 0.6 {
@@ -1850,7 +1894,7 @@ impl ChatState {
         }
     }
 
-    fn push_item(&mut self, mut item: Item, ch: &mut Changes) {
+    pub(crate) fn push_item(&mut self, mut item: Item, ch: &mut Changes) {
         // Window dock task STEP 4: a row created without a time of its own
         // takes the last event's time.
         if item.time.is_none() {
@@ -1906,6 +1950,11 @@ impl ChatState {
                     .get("canGrantTurn")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                agent: params
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
                 status: ApprovalStatus::Pending,
             }),
             changes: None,
@@ -2847,7 +2896,7 @@ fn build_step_run(items: &[Item], start: usize, len: usize) -> StepRun {
 /// Window dock task STEP 4: a run's worked time — "4m 12s" below an hour
 /// (the seconds go out at whole minutes), "1h 5m" above, "12s" under a
 /// minute.
-fn run_duration_label(ms: u64) -> String {
+pub(crate) fn run_duration_label(ms: u64) -> String {
     let total_seconds = ms / 1_000;
     let hours = total_seconds / 3_600;
     let minutes = (total_seconds % 3_600) / 60;

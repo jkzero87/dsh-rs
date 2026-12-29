@@ -775,7 +775,14 @@ impl ChatView {
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::nn_amber())
-                                    .child(format!("Approval needed · {}", info.tool)),
+                                    .child(match info.agent.as_deref() {
+                                        Some(agent) => {
+                                            format!("Agent {agent} asks · {}", info.tool)
+                                        }
+                                        None => {
+                                            format!("Approval needed · {}", info.tool)
+                                        }
+                                    }),
                             )
                             .child(
                                 // The full command, escaped on the way in:
@@ -1144,6 +1151,47 @@ impl ChatView {
                 // Design task step 5: the cyan HUD corners close the card.
                 card = card.child(theme::hud_corners());
                 div().child(card)
+            }
+            // Two-agent turns: one line per agent step, with the look of
+            // the folded step runs — marker, agent, word, title, and the
+            // time it took, or a running mark while it is open. The inner
+            // work is not drawn here (next task).
+            ItemKind::AgentStep => {
+                let Some(step) = chat.state.agent_step(index) else {
+                    return div();
+                };
+                let agent_color = match step.agent.as_str() {
+                    "A" => theme::nn_cyan(),
+                    "B" => theme::nn_magenta(),
+                    _ => theme::nn_dim_ink(),
+                };
+                let marker = if step.running { "▾" } else { "▸" };
+                let tail = if step.running {
+                    "⋯".to_string()
+                } else {
+                    step.duration_ms()
+                        .map(state::run_duration_label)
+                        .unwrap_or_default()
+                };
+                let row = div()
+                    .w_full()
+                    .px_4()
+                    .text_base()
+                    .text_color(theme::nn_dim_ink())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(marker_box(marker))
+                    .child(div().text_color(agent_color).child(format!("Agent {}", step.agent)))
+                    .child(format!("{} · {}", step.word, step.title));
+                if tail.is_empty() {
+                    row
+                } else {
+                    row.child(tail)
+                }
             }
         }
     }
