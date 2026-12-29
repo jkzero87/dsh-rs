@@ -21,6 +21,7 @@ pub mod jobs;
 pub mod live;
 pub mod local_tools;
 pub mod notebook;
+pub mod pairturn;
 pub mod read_output;
 pub mod repeat;
 pub mod serve;

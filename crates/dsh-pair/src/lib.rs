@@ -49,10 +49,13 @@ pub mod plan;
 pub mod replay;
 pub mod checks;
 pub mod events;
+pub mod gocmd;
 pub mod plancmd;
 pub mod reportcmd;
 pub mod runcmd;
+pub mod serve_client;
 pub mod step;
+pub mod wire;
 pub mod worker;
 
 /// One of the two agents.
