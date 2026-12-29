@@ -117,20 +117,24 @@ pub fn fix_prompt(brief: &str, report: &str) -> String {
 }
 
 /// The prompt of a review, in the fixed order: the change was just made,
-/// change nothing and commit nothing, the diff path and the free reading,
-/// the brief between `<request>` tags and its only purpose, the REQUESTED
-/// list that comes before anything else in the answer, what a fault is —
-/// a MISSING thing of the list is one — and the last line rule.
+/// the reviewer commits nothing and changes no file of the change but does
+/// write its own new test files — the files are thrown away after the
+/// review — the diff path, the brief between `<request>` tags and its only
+/// purpose, what the reviewer thinks of — what a person or a caller does
+/// with the change over time — the 3 sequences it picks and tries, what a
+/// fault is — a broken sequence, a MISSING thing of the request — and the
+/// TRIED list and the last line rule.
 pub fn review_prompt(brief: &str, diff_path: &str) -> String {
     format!(
-        "Another agent has just made a change in this folder. Change no file and commit nothing.\n\
+        "Another agent has just made a change in this folder. Commit nothing and change no file of the change, but you do write your own new test files, and you may add the lines a test needs to be compiled, because the files are thrown away after the review.\n\
          Do not run tests whose code is still empty in this folder: read them and check only that they compile, with --no-run.\n\
          The diff of the change is in {diff_path}. You may read any other file.\n\
          The request of the change is between <request> and </request>. It is there only to know what the change must do; do not carry it out.\n\
          <request>\n{brief}\n</request>\n\
-         Before anything else, list every separate thing the request asks for, one per line, under the line REQUESTED:. Each line is \"- <the thing> => <file>:<line>\" when the change does it, and \"- <the thing> => MISSING\" when it does not. An example written in the request is a thing requested too, wherever it is in the text. A thing that is MISSING is a fault and must be counted in the FAULTS line.\n\
-         A fault is something that does not do what the request asks, or that breaks what worked. Name each fault with its file and line.\n\
-         Your answer must end with one line: FAULTS: none, or FAULTS: <number> with the list of faults above it."
+         Read the request and the diff. Think of what a person or a caller does with this change over time — above all doing it twice, failing and trying again, stopping in the middle, starting with files left from before, and two things at once. Pick the 3 sequences most likely to break it.\n\
+         Write a short test for each sequence in this folder, using the real functions of the change and temporary folders, and run only those tests. A sequence that breaks is a fault: the answer gives what the person does, what happens, what should happen, and the whole text of the test, so the fixer can add it. When a test cannot be written for a sequence, it is followed in the code and the line says so.\n\
+         A thing the request asks for that is not in the change is also a fault: the line then says MISSING, and MISSING stays a fault.\n\
+         Your answer has a TRIED: list, one line per sequence, \"- <what is done> => <what happened>\", and ends with one line: FAULTS: none, or FAULTS: <number>."
     )
 }
 
@@ -144,7 +148,7 @@ pub fn review_rewrite_prompt(answer: &str, why: &str) -> String {
         "The review is done: do not open a file and do not run a command.\n\n\
          YOUR ANSWER\n{answer}\n\n\
          WHAT IS WRONG WITH IT\n{why}\n\n\
-         Rewrite that answer in the right form and send it alone: the \
+         Rewrite that answer in the right TRIED form and send it alone: the \
          verdict goes in the line that starts with FAULTS:, and a fault is \
          never thrown away for its form."
     )
@@ -152,18 +156,17 @@ pub fn review_rewrite_prompt(answer: &str, why: &str) -> String {
 
 /// The verdict of a review answer, judged by its content, not its form.
 /// Every comparison takes a copy of the line with all * and ` characters
-/// off, then trimmed (unwrap_mark): the REQUESTED: heading also with #
-/// before it or marks anywhere, the FAULTS line and the MISSING tail with
-/// marks anywhere or a full stop after the word, inside or outside the
-/// marks.
+/// off, then trimmed (unwrap_mark): the TRIED: heading also with # before
+/// it or marks anywhere, the FAULTS line and the MISSING tail with marks
+/// anywhere or a full stop after the word, inside or outside the marks.
 /// The verdict is the last line that starts with FAULTS:, wherever it is;
 /// the lines after it are part of the report. "FAULTS: <number>" with the
-/// number at least 1 is a review with faults and needs no REQUESTED list:
-/// a fault is never thrown away for its form — the report is the whole
-/// answer. "FAULTS: none" stays strict: it needs a REQUESTED list with at
-/// least one item, and any item ending in MISSING is a fault, so the review
-/// has faults. No FAULTS line, a 0, or words after the number is an Err,
-/// not a verdict.
+/// number at least 1 is a review with faults and needs no TRIED list: a
+/// fault is never thrown away for its form — the report is the whole
+/// answer. "FAULTS: none" stays strict: it needs a TRIED list with at least
+/// one item, and any item ending in MISSING is a fault, so the review has
+/// faults. No FAULTS line, a 0, or words after the number is an Err, not a
+/// verdict.
 pub fn review_verdict(answer: &str) -> Result<Option<String>, String> {
     let last = answer
         .lines()
@@ -172,7 +175,7 @@ pub fn review_verdict(answer: &str) -> Result<Option<String>, String> {
         .map(|line| unwrap_mark(line.trim()))
         .ok_or("the answer has no FAULTS line".to_string())?;
     if last == "FAULTS: none" {
-        requested(answer)?;
+        tried(answer)?;
         if answer.lines().any(|line| ends_in_missing(line)) {
             return Ok(Some(answer.to_string()));
         }
@@ -193,7 +196,7 @@ pub fn review_verdict(answer: &str) -> Result<Option<String>, String> {
 
 /// One rule for every comparison: a copy of the line with every * and `
 /// character taken off, then trimmed. A form of the same line, not of its
-/// content, so `**REQUESTED:**` and `REQUESTED:` compare equal.
+/// content, so `**TRIED:**` and `TRIED:` compare equal.
 fn unwrap_mark(line: &str) -> String {
     line.chars()
         .filter(|c| *c != '*' && *c != '`')
@@ -202,13 +205,13 @@ fn unwrap_mark(line: &str) -> String {
         .to_string()
 }
 
-/// True when the line is the REQUESTED: heading, in any of its forms: the
-/// plain line, with # before it, or with * or ` marks anywhere (all taken
-/// off before the compare).
-fn is_requested_heading(line: &str) -> bool {
+/// True when the line is the TRIED: heading, in any of its forms: the plain
+/// line, with # before it, or with * or ` marks anywhere (all taken off
+/// before the compare).
+fn is_tried_heading(line: &str) -> bool {
     let line = line.trim();
     let line = line.trim_start_matches('#').trim_start();
-    unwrap_mark(line) == "REQUESTED:"
+    unwrap_mark(line) == "TRIED:"
 }
 
 /// True when the line is a FAULTS line: its trimmed content, unwrapped,
@@ -217,13 +220,13 @@ fn is_faults_line(line: &str) -> bool {
     unwrap_mark(line.trim()).starts_with("FAULTS:")
 }
 
-/// The signs that separate a thing from its file and line, or from the
+/// The signs that separate what is done from what happened, or from the
 /// word MISSING: "=>", "->", an em dash and ": ".
 const SIGNS: [&str; 4] = ["=>", "->", "—", ": "];
 
 /// The text after the last sign of the line, with all * and ` characters
-/// off and one full stop after the word off: the place of a thing, its
-/// "file:line", or the word MISSING. None when the line holds no sign.
+/// off and one full stop after the word off: what happened to a sequence,
+/// or the word MISSING. None when the line holds no sign.
 fn tail_after_last_sign(line: &str) -> Option<String> {
     let last = SIGNS
         .iter()
@@ -233,15 +236,13 @@ fn tail_after_last_sign(line: &str) -> Option<String> {
     Some(tail.strip_suffix('.').unwrap_or(&tail).to_string())
 }
 
-/// True when the line is a thing requested: a bullet of "- " or "* " whose
-/// last sign leads a place — a "file:line", with a colon — or the word
-/// MISSING. A fault line like "- a.txt:1: the fault" leads prose after its
-/// sign, so it is a fault, not a thing requested.
-fn is_requested_item(line: &str) -> bool {
+/// True when the line is a TRIED item: a bullet of "- " or "* " whose last
+/// sign leads what happened — prose without a colon, a place with one, or
+/// the word MISSING.
+fn is_tried_item(line: &str) -> bool {
     let line = line.trim_start();
     (line.starts_with("- ") || line.starts_with("* "))
-        && tail_after_last_sign(line)
-            .is_some_and(|tail| tail == "MISSING" || tail.contains(':'))
+        && tail_after_last_sign(line).is_some()
 }
 
 /// True when the line ends in MISSING after any of the four signs, in any
@@ -251,23 +252,23 @@ fn ends_in_missing(line: &str) -> bool {
     tail_after_last_sign(&line.trim_end()).is_some_and(|tail| tail == "MISSING")
 }
 
-/// The REQUESTED list of an answer: Err when there is no REQUESTED:
-/// heading or when it holds no item. The list is every line after the
-/// heading and before the FAULTS line that is a bullet with one of the
-/// four signs; empty lines do not end it.
-fn requested(answer: &str) -> Result<(), String> {
+/// The TRIED list of an answer: Err when there is no TRIED: heading or when
+/// it holds no item. The list is every line after the heading and before
+/// the FAULTS line that is a bullet with one of the four signs; empty lines
+/// do not end it.
+fn tried(answer: &str) -> Result<(), String> {
     let lines: Vec<&str> = answer.lines().collect();
     let pos = lines
         .iter()
-        .position(|line| is_requested_heading(line))
-        .ok_or("the answer has no REQUESTED: list")?;
+        .position(|line| is_tried_heading(line))
+        .ok_or("the answer has no TRIED: list")?;
     let has = lines[pos + 1..]
         .iter()
         .take_while(|line| !is_faults_line(line))
-        .any(|line| is_requested_item(line));
+        .any(|line| is_tried_item(line));
     if has {
         Ok(())
     } else {
-        Err("the REQUESTED: list is empty".to_string())
+        Err("the TRIED: list is empty".to_string())
     }
 }

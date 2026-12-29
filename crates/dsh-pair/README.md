@@ -93,30 +93,35 @@ cd ~/dsh-rs && target/release/dsh-pair run \
 
 ### How a review is judged
 
-The reviewer reads the diff of the task at `home/review-N.diff` and the
-request the change must do. Its answer has a fixed form: before anything
-else it lists every separate thing the request asks for, one per line,
-under the line `REQUESTED:` — each line `- <the thing> => <file>:<line>`
-when the change does it, and `- <the thing> => MISSING` when it does not
-— then the faults, and it ends with one line: `FAULTS: none`, or
-`FAULTS: <number>` with the list of faults above it. A thing that is
-MISSING is a fault and is counted in the FAULTS line.
+The reviewer reads the request and the diff of the task at
+`home/review-N.diff`, and thinks of what a person or a caller does with
+the change over time — above all doing it twice, failing and trying
+again, stopping in the middle, starting with files left from before, and
+two things at once. It picks the 3 sequences most likely to break it,
+writes a short test for each one in its folder, with the real functions
+of the change and temporary folders, and runs only those tests; the
+files are thrown away after the review. A sequence that breaks is a
+fault, and a thing the request asks for that is not in the change is a
+fault too: the line then says MISSING, and MISSING stays a fault. Its
+answer has a fixed form: a `TRIED:` list, one line per sequence,
+`- <what is done> => <what happened>`, ending with one line:
+`FAULTS: none`, or `FAULTS: <number>`.
 
 The program judges the content, not the form. The verdict is the last
 line that starts with `FAULTS:`, wherever it is; the lines after it are
 part of the report. `FAULTS: <number>` of 1 or more is a review with
-faults and needs no REQUESTED list: the whole answer is kept as the
-report for the fix, and a fault is never thrown away for its form.
-`FAULTS: none` stays strict: it needs a REQUESTED list with at least one
-item — an item may use `=>`, `->`, an em dash or `: ` before the file and
-line — and any item ending in MISSING is a fault, so the review has
+faults and needs no TRIED list: the whole answer is kept as the report
+for the fix, and a fault is never thrown away for its form.
+`FAULTS: none` stays strict: it needs a TRIED list with at least one
+item — an item may use `=>`, `->`, an em dash or `: ` before what
+happened — and any item ending in MISSING is a fault, so the review has
 faults. No FAULTS line, a 0, or words after the number is not a verdict:
 the answer is sent back to the reviewer once more — the review is not
 started again: the answer and what is wrong with it go back, and the
-agent is asked only to rewrite that answer in the right form, without
-opening files or running commands; a second answer that is not a verdict
-fails the review — the task is dropped and counted, and the second
-failure of the same task stops the run.
+agent is asked only to rewrite that answer in the right TRIED form,
+without opening files or running commands; a second answer that is not a
+verdict fails the review — the task is dropped and counted, and the
+second failure of the same task stops the run.
 
 ## report
 

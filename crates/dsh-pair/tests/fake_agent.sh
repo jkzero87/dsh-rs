@@ -95,13 +95,13 @@ case "$url" in
     ;;
 *fault-write*)
     # Writes like write, and a review prompt — the one that starts with
-    # "Another agent has just made" — gets a fault verdict in the new
-    # form: the REQUESTED list with the thing MISSING, counted in FAULTS.
+    # "Another agent has just made" — gets a fault verdict in the TRIED
+    # form: the TRIED line ending in MISSING, counted in FAULTS: 1.
     # The same URL writes and reviews with a fault, so a test never
     # depends on which agent wins the write of a task.
     case "$task" in
         "Another agent has just made"*)
-            printf '%s\n' 'REQUESTED:' '- the request => MISSING' 'FAULTS: 1'
+            printf '%s\n' 'TRIED:' '- the request => MISSING' 'FAULTS: 1'
             ;;
         *)
             file=$(printf '%s\n' "$task" | sed -n '/^YOUR FILES$/,/^Change only/s/^- //p' | head -n1)
@@ -114,19 +114,20 @@ case "$url" in
     exit 0
     ;;
 *review-fault*)
-    # A fault verdict in the new form: the REQUESTED list with the thing
-    # MISSING, counted in FAULTS.
-    printf '%s\n' 'REQUESTED:' '- the request => MISSING' 'FAULTS: 1'
+    # A fault verdict in the TRIED form: the TRIED line ending in
+    # MISSING, counted in FAULTS: 1.
+    printf '%s\n' 'TRIED:' '- the request => MISSING' 'FAULTS: 1'
     ;;
 *review-bad*)
-    # A bad review: the answer has no REQUESTED: list, so it is not a
+    # A bad review: the answer has no TRIED: list, so it is not a
     # verdict under the new rule, whatever its last line says.
     printf '%s\n' 'the diff is clean' 'FAULTS: none'
     ;;
 *review-once-bad*)
     # Writes like write. A review is answered badly once — no FAULTS
     # line — and well after: the second review call is the retry, and it
-    # gets the clean verdict in the new form. The review calls count in
+    # gets the clean verdict in the TRIED form: a TRIED list with no
+    # MISSING and FAULTS: none. The review calls count in
     # .fake-reviews beside the copies, in home: hide() cleans the copy
     # with git clean -fd after the review, so the count cannot live
     # inside it.
@@ -139,7 +140,7 @@ case "$url" in
             if [ "$n" -eq 1 ]; then
                 printf '%s\n' 'the diff is clean'
             else
-                printf '%s\n' 'REQUESTED:' '- the request => a.txt:1' 'FAULTS: none'
+                printf '%s\n' 'TRIED:' '- the request => a.txt:1' 'FAULTS: none'
             fi
             ;;
         *)
@@ -154,7 +155,7 @@ case "$url" in
     ;;
 *review-twice-bad*)
     # Writes like write, and every review is answered badly: no
-    # REQUESTED: list. A review of this URL never becomes a verdict, so a
+    # TRIED: list. A review of this URL never becomes a verdict, so a
     # task reviewed with it fails twice and the run stops.
     case "$task" in
         "Another agent has just made"*)
