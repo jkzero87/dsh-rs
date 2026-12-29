@@ -660,14 +660,31 @@ struct ChatView {
     /// data; the open → closed one forgets them, so nothing is read while
     /// the panel is closed.
     pair_panel_open: bool,
-    /// Two agents screen: what the screen shows, read from ~/dsh-pair-home
-    /// on the background executor when the panel opened and then once a
-    /// second while it is open. `None` shows "…" until the first read
-    /// answers; [`ChatView::start_pair_read`] is the only writer.
-    pair_data: Option<pair_run::Screen>,
+    /// Two agents screen: what the screen shows — the phase of the pair
+    /// home and, for a run, its screen data — read from ~/dsh-pair-home on
+    /// the background executor when the panel opened and then once a second
+    /// while it is open. `None` shows "…" until the first read answers;
+    /// [`ChatView::start_pair_read`] is the only writer.
+    pair_data: Option<pair_view::PairData>,
     /// Two agents screen: the number of the last panel opening — every
     /// open bumps it, so a read of an earlier opening is dropped.
     pair_token: usize,
+    /// Two agents screen flow: the goal text box of the idle box, an
+    /// editable kit input. Its text survives a failed plan — the goal
+    /// stays in the box.
+    pair_goal_input: Entity<InputState>,
+    /// Two agents screen flow: the folder of the repo the Plan and Start
+    /// buttons use. It starts as the folder of the active session (the
+    /// SessionChat folder on screen, else the settings folder, else the app
+    /// cwd) and changes with the folders-only picker.
+    pair_folder: String,
+    /// Two agents screen flow: whether the Stop button is asking — the
+    /// first click asks, the confirming click stops. Closing the panel or
+    /// clicking elsewhere cancels the ask.
+    pair_stop_ask: bool,
+    /// Two agents screen flow: one error line of a failed spawn (no
+    /// binary), in the card; `None` shows none.
+    pair_spawn_error: Option<String>,
     /// The context detail task: whether the CONTEXT cell's detail block is
     /// open, inside the dock directly above the two cells. A click on the
     /// CONTEXT cell toggles it; closed is the default, and then nothing
@@ -929,6 +946,9 @@ impl ChatView {
             InputState::new(window, cx).placeholder("Search sessions…  (Ctrl+K)")
         });
         let rename_input = cx.new(|cx| InputState::new(window, cx));
+        // Two agents screen flow: the goal text box of the idle box.
+        let pair_goal_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("The goal…"));
 
         // The first session: created here, empty, no resume (piece 10 step
         // 4b). Its id has the UUID form the server adopts as the log id.
@@ -949,6 +969,14 @@ impl ChatView {
             settings.effort.clone(),
         );
         first.auto_approve = settings.auto_approve;
+        // Two agents screen flow: the repo folder starts as the folder of
+        // the active session (the SessionChat folder on screen, else the
+        // settings folder, else the app cwd).
+        let pair_folder = first
+            .folder
+            .clone()
+            .or_else(|| settings.folder.clone())
+            .unwrap_or_else(|| cwd.clone());
         sessions.insert(first_id.clone(), first);
 
         let mut view = Self {
@@ -994,6 +1022,12 @@ impl ChatView {
             pair_panel_open: false,
             pair_data: None,
             pair_token: 0,
+            // Two agents screen flow: the goal box starts empty, the folder
+            // as computed above, no Stop ask and no spawn error.
+            pair_goal_input,
+            pair_folder,
+            pair_stop_ask: false,
+            pair_spawn_error: None,
             // The context detail task: the detail block starts closed.
             context_detail_open: false,
             // File panel part 1: the panel starts closed.
@@ -1969,13 +2003,13 @@ impl ChatView {
                     Ok(true) => {}
                     _ => return,
                 }
-                let screen = cx
+                let data = cx
                     .background_executor()
-                    .spawn(async { pair_view::read_screen() })
+                    .spawn(async { pair_view::read_pair(&pair_home()) })
                     .await;
                 let keep = weak.update(cx, |view, cx| {
                     if view.pair_open && view.pair_token == token {
-                        view.pair_data = Some(screen);
+                        view.pair_data = Some(data);
                         cx.notify();
                         true
                     } else {
@@ -1990,6 +2024,154 @@ impl ChatView {
                 }
                 cx.background_executor().timer(TICK_INTERVAL).await;
             }
+        })
+        .detach();
+    }
+
+    /// Two agents screen flow: the Plan button — `dsh-pair plan --repo
+    /// FOLDER GOAL` in a session of its own (the spawn is pair_launch's).
+    /// The goal rides from the text box; a spawn failure (no binary) is one
+    /// error line in the card and the goal stays in the box.
+    fn pair_plan(&mut self, cx: &mut Context<Self>) {
+        let goal = self.pair_goal_input.read(cx).value().to_string();
+        self.pair_spawn_error = None;
+        let home = pair_home();
+        let repo = std::path::PathBuf::from(self.pair_folder.clone());
+        let bin = cli::resolve_pair();
+        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { pair_launch::start_plan(&bin, &home, &repo, &goal) })
+                .await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            view.update(cx, |view, cx| {
+                if let Err(e) = result {
+                    view.pair_spawn_error = Some(e);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Two agents screen flow: the Start button of the ready card —
+    /// `dsh-pair run --repo FOLDER` in a session of its own, its output in
+    /// the home's run.log. A spawn failure is one error line in the card.
+    fn pair_start(&mut self, cx: &mut Context<Self>) {
+        self.pair_spawn_error = None;
+        let home = pair_home();
+        let repo = std::path::PathBuf::from(self.pair_folder.clone());
+        let bin = cli::resolve_pair();
+        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { pair_launch::start_run(&bin, &home, &repo) })
+                .await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            view.update(cx, |view, cx| {
+                if let Err(e) = result {
+                    view.pair_spawn_error = Some(e);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Two agents screen flow: the Discard button — removes plan.json and
+    /// planning.json from the home and returns to the idle box (the next
+    /// read shows it; the read here forces it at once).
+    fn pair_discard(&mut self, cx: &mut Context<Self>) {
+        self.pair_spawn_error = None;
+        let home = pair_home();
+        let token = self.pair_token;
+        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
+            let home2 = home.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { pair_launch::discard(&home2) })
+                .await;
+            let data = cx
+                .background_executor()
+                .spawn(async move { pair_view::read_pair(&home) })
+                .await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            view.update(cx, |view, cx| {
+                if view.pair_open && view.pair_token == token {
+                    if let Err(e) = result {
+                        view.pair_spawn_error = Some(e);
+                    }
+                    view.pair_data = Some(data);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Two agents screen flow: the Stop button of a running run. The first
+    /// click asks — the button becomes a confirmation; the confirming click
+    /// stops (pair_launch reads the pid from run.json, checks /proc comm and
+    /// sends SIGTERM to the process group only for dsh-pair). Closing the
+    /// panel or clicking elsewhere cancels the ask.
+    fn pair_stop(&mut self, cx: &mut Context<Self>) {
+        if !self.pair_stop_ask {
+            self.pair_stop_ask = true;
+            cx.notify();
+            return;
+        }
+        self.pair_stop_ask = false;
+        self.pair_spawn_error = None;
+        let home = pair_home();
+        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { pair_launch::stop(&home) })
+                .await;
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            view.update(cx, |view, cx| {
+                if let Err(e) = result {
+                    view.pair_spawn_error = Some(e);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Two agents screen flow: the repo folder of the idle box, with the
+    /// existing folders-only picker (PathPromptOptions, like pick_folder).
+    fn pair_pick_folder(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose the repo folder".into()),
+        };
+        let answer = cx.prompt_for_paths(options);
+        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
+            let Ok(Ok(Some(paths))) = answer.await else {
+                return;
+            };
+            let Some(path) = paths.first() else {
+                return;
+            };
+            let folder = path.to_string_lossy().into_owned();
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            view.update(cx, |view, cx| {
+                view.pair_folder = folder;
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -3648,6 +3830,10 @@ impl Render for ChatView {
                 self.pair_panel_open = true;
                 self.pair_data = None;
                 self.pair_token += 1;
+                // A fresh opening starts without a Stop ask and without an
+                // old spawn error.
+                self.pair_stop_ask = false;
+                self.pair_spawn_error = None;
                 if self.client.is_some() {
                     self.start_pair_read(cx);
                 }
@@ -3657,6 +3843,8 @@ impl Render for ChatView {
                 chat_column.child(pair_view::panel(self, &weak, &probe, window_width));
         } else if self.pair_panel_open {
             self.pair_panel_open = false;
+            // Closing the panel cancels the Stop ask.
+            self.pair_stop_ask = false;
         }
 
         // File panel part 1: the panel's place — a child of `body` after
@@ -3825,6 +4013,15 @@ fn marker_box(marker: &'static str) -> impl IntoElement {
 /// (piece 10 step 4b).
 fn new_session_id() -> String {
     format!("session-{}", Uuid::new_v4())
+}
+
+/// Two agents screen flow: the pair home — `~/dsh-pair-home` in production.
+/// The read and spawn functions take it as a parameter, so tests pass a temp
+/// folder and never touch `~/dsh-pair-home`.
+fn pair_home() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(|home| std::path::Path::new(&home).join("dsh-pair-home"))
+        .unwrap_or_else(|| std::path::PathBuf::from("dsh-pair-home"))
 }
 
 // ---------------------------------------------------------------------------

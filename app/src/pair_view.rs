@@ -1,14 +1,17 @@
-//! The Two agents screen (Juan 2026-12-29): a read-only view over a
-//! dsh-pair run, live or finished, in the place of the settings panel — the
-//! overlay over the chat column, Esc closes it, opening the settings closes
-//! it and opening it closes the settings. The title bar's menu opens it
-//! ("Two agents" under "Settings"); it has no keyboard shortcut.
+//! The Two agents screen (Juan 2026-12-29): the flow — write the goal, see
+//! the plan, press Start, follow the run — in the place of the settings
+//! panel: the overlay over the chat column, Esc closes it, opening the
+//! settings closes it and opening it closes the settings. The title bar's
+//! menu opens it ("Two agents" under "Settings"); it has no keyboard
+//! shortcut.
 //!
-//! It reads ~/dsh-pair-home on the background executor when it opens and
-//! then once a second while it is open; while it is closed nothing is read,
-//! and a read that arrives after it closed is dropped. The data itself is
-//! [`super::pair_run`]'s — this file draws it, soft neon on dark like the
-//! settings panel. No animation.
+//! The phase decides what the card shows — the idle box, planning, failed,
+//! ready, the run and the died tail — from the texts of the pair home
+//! ([`super::pair_launch::read_phase`]); this file draws it, soft neon on
+//! dark like the settings panel. It reads the home on the background
+//! executor when it opens and then once a second while it is open; while it
+//! is closed nothing is read, and a read that arrives after it closed is
+//! dropped. No animation.
 
 use super::*;
 
@@ -33,29 +36,50 @@ fn state_word(state: pair_run::RunState) -> &'static str {
     }
 }
 
-/// The pair home: ~/dsh-pair-home. Reads the three texts — any may be
-/// missing — with "now" and whether the pid of run.json is alive, and hands
-/// them to [`pair_run::screen`]. Runs on the background executor, never on
-/// the UI thread.
-pub fn read_screen() -> pair_run::Screen {
-    let home = std::env::var_os("HOME").map(|home| {
-        std::path::Path::new(&home).join("dsh-pair-home")
-    });
-    let read = |name: &str| {
-        home.as_ref()
-            .and_then(|home| std::fs::read_to_string(home.join(name)).ok())
+/// What the Two agents screen shows: the phase of the pair home and, when
+/// the phase is a run, the full screen data (lanes, cards, tasks). The
+/// phase is [`super::pair_launch::read_phase`]'s; the screen is
+/// [`pair_run::screen`]'s.
+#[derive(Clone)]
+pub struct PairData {
+    pub phase: pair_run::Phase,
+    pub screen: Option<pair_run::Screen>,
+}
+
+/// The pair home: ~/dsh-pair-home. Reads the phase and, when it is a run,
+/// the three texts — any may be missing — with "now" and whether the pid of
+/// run.json is alive. Runs on the background executor, never on the UI
+/// thread. The home is a parameter so tests pass a temp folder and never
+/// touch ~/dsh-pair-home.
+pub fn read_pair(home: &std::path::Path) -> PairData {
+    let phase = pair_launch::read_phase(home);
+    let screen = match phase {
+        pair_run::Phase::Run => Some(read_run_screen(home)),
+        _ => None,
     };
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    PairData { phase, screen }
+}
+
+/// The run screen: reads run.json, events.jsonl and result.json — any may
+/// be missing — with "now" and whether the pid of run.json is alive, and
+/// hands them to [`pair_run::screen`].
+fn read_run_screen(home: &std::path::Path) -> pair_run::Screen {
+    let read = |name: &str| std::fs::read_to_string(home.join(name)).ok();
     pair_run::screen(
         read("run.json").as_deref(),
         read("events.jsonl").as_deref(),
         read("result.json").as_deref(),
-        now_ms,
+        now_ms(),
         pid_alive,
     )
+}
+
+/// "Now" in unix milliseconds, for the minutes since a start.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Whether a pid is alive: on Linux /proc carries a folder per process.
@@ -92,6 +116,8 @@ pub fn panel(
                 if let Some(view) = weak.upgrade() {
                     view.update(cx, |view, cx| {
                         view.pair_open = false;
+                        // Clicking elsewhere cancels the Stop ask.
+                        view.pair_stop_ask = false;
                         cx.notify();
                     });
                 }
@@ -151,40 +177,121 @@ fn card(
                 .pt(px(8.))
                 .child("…"),
         ),
-        Some(screen) => {
-            // With no events.jsonl there is no run to show: one line.
-            if !screen.has_events {
-                card = card.child(
+        Some(data) => match &data.phase {
+            // (1) Run data exists: today's screen — the lanes, the agent
+            // cards, the task list, the header — exactly as they are.
+            pair_run::Phase::Run => match &data.screen {
+                None => card = card.child(
                     div()
                         .text_size(theme::TEXT_SMALL)
                         .text_color(theme::nn_dim_ink())
                         .pt(px(8.))
-                        .child("No run yet. Start one with dsh-pair run."),
-                );
-            } else {
-                card = card
-                    .child(lanes(screen, probe))
-                    .child(legend(probe))
-                    .child(agent_cards(screen, probe, stacked))
-                    .child(task_list(screen, probe));
+                        .child("…"),
+                ),
+                Some(screen) => {
+                    // With no events.jsonl there is no run to show: one line.
+                    if !screen.has_events {
+                        card = card.child(
+                            div()
+                                .text_size(theme::TEXT_SMALL)
+                                .text_color(theme::nn_dim_ink())
+                                .pt(px(8.))
+                                .child("No run yet. Start one with dsh-pair run."),
+                        );
+                    } else {
+                        card = card
+                            .child(lanes(screen, probe))
+                            .child(legend(probe))
+                            .child(agent_cards(screen, probe, stacked))
+                            .child(task_list(screen, probe));
+                    }
+                }
+            },
+            // The special case: the last lines of run.log instead of the
+            // lanes.
+            pair_run::Phase::Died { log } => card = card.child(died_body(log)),
+            // (2) planning.json says "planning".
+            pair_run::Phase::Planning { started_at_ms } => {
+                card = card.child(planning_body(*started_at_ms, probe));
             }
-        }
+            // (3) planning.json says "failed": the error, the goal still in
+            // the box.
+            pair_run::Phase::Failed { error, .. } => {
+                card = card.child(failed_body(error, view, weak, probe));
+            }
+            // (4) planning.json says "ready": the tasks, Start and Discard.
+            pair_run::Phase::Ready { rows } => {
+                card = card.child(ready_body(rows, probe, weak));
+            }
+            // (5) Nothing of the above: the idle box.
+            pair_run::Phase::Idle => card = card.child(idle_box(view, weak, probe)),
+        },
+    }
+    // A spawn failure (no binary): one error line in the card; the goal
+    // stays in the box.
+    if let Some(error) = &view.pair_spawn_error {
+        card = card.child(error_line(error));
     }
     card.into_any_element()
 }
 
-/// The head of the card: "Two agents", the state of the run, its minutes
-/// and the goal of the plan on at most 2 lines, and the ✕.
+/// The head of the card: "Two agents", the state of the phase — for a run,
+/// its state, minutes and goal on at most 2 lines — the Stop button while
+/// the run runs, and the ✕.
 fn header(
     view: &ChatView,
     weak: &WeakEntity<ChatView>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Stateful<Div> {
-    let (state, minutes) = match &view.pair_data {
-        Some(screen) => (state_word(screen.state), Some(screen.minutes)),
-        None => ("…", None),
+    let (status, minutes, goal, show_stop) = match &view.pair_data {
+        None => ("…".to_string(), None, None, false),
+        Some(data) => match &data.phase {
+            pair_run::Phase::Run => match &data.screen {
+                Some(screen) => (
+                    state_word(screen.state).to_string(),
+                    Some(screen.minutes),
+                    screen.goal.clone(),
+                    screen.state == pair_run::RunState::Running,
+                ),
+                None => ("…".to_string(), None, None, false),
+            },
+            pair_run::Phase::Died { .. } => ("died".to_string(), None, None, false),
+            pair_run::Phase::Planning { .. } => ("planning".to_string(), None, None, false),
+            pair_run::Phase::Failed { .. } => ("failed".to_string(), None, None, false),
+            pair_run::Phase::Ready { .. } => ("ready".to_string(), None, None, false),
+            pair_run::Phase::Idle => ("idle".to_string(), None, None, false),
+        },
     };
-    let goal = view.pair_data.as_ref().and_then(|screen| screen.goal.clone());
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            div()
+                .text_size(px(18.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme::nn_ink())
+                .whitespace_nowrap()
+                .child("Two agents"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(theme::TEXT_LABEL)
+                .text_color(theme::nn_cyan())
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(match minutes {
+                    Some(minutes) => format!("{status} · {minutes:.1} min"),
+                    None => status.clone(),
+                }),
+        );
+    if show_stop {
+        row = row.child(stop_button(view.pair_stop_ask, weak, probe));
+    }
+    row = row.child(close_button(weak));
     let mut head = div()
         .id("pair-header")
         .flex()
@@ -197,35 +304,7 @@ fn header(
                 probe.borrow_mut().insert("pair-header".into(), bounds);
             }
         })
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_size(px(18.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::nn_ink())
-                        .whitespace_nowrap()
-                        .child("Two agents"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(theme::TEXT_LABEL)
-                        .text_color(theme::nn_cyan())
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(match minutes {
-                            Some(minutes) => format!("{state} · {minutes:.1} min"),
-                            None => state.to_string(),
-                        }),
-                )
-                .child(close_button(weak)),
-        );
+        .child(row);
     if let Some(goal) = goal {
         head = head.child(
             div()
@@ -255,12 +334,436 @@ fn close_button(weak: &WeakEntity<ChatView>) -> Stateful<Div> {
                 if let Some(view) = weak.upgrade() {
                     view.update(cx, |view, cx| {
                         view.pair_open = false;
+                        // Closing the panel cancels the Stop ask.
+                        view.pair_stop_ask = false;
                         cx.notify();
                     });
                 }
             }
         })
         .child("✕")
+}
+
+/// The Stop button of a running run: the first click asks — the button
+/// becomes a confirmation — and the confirming click stops. The ask lives
+/// in [`ChatView::pair_stop_ask`]; [`ChatView::pair_stop`] carries the
+/// two clicks and the comm check of the kill.
+fn stop_button(
+    asking: bool,
+    weak: &WeakEntity<ChatView>,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Stateful<Div> {
+    let (label, color) = if asking {
+        ("Stop — really?", theme::nn_amber())
+    } else {
+        ("Stop", theme::nn_dim_ink())
+    };
+    div()
+        .id("pair-stop")
+        .cursor_pointer()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(if asking { color } else { theme::nn_start_card_border() })
+        .bg(Hsla::from(rgb(0x02060A)))
+        .px(px(10.))
+        .py(px(4.))
+        .text_size(theme::TEXT_LABEL)
+        .text_color(color)
+        .whitespace_nowrap()
+        .on_prepaint({
+            let probe = probe.clone();
+            move |bounds, _, _| {
+                probe.borrow_mut().insert("pair-stop".into(), bounds);
+            }
+        })
+        .on_click({
+            let weak = weak.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |view, cx| view.pair_stop(cx));
+                }
+            }
+        })
+        .child(label)
+}
+
+/// A button of the pair card: the settings card's own — radius 8, `#02060A`
+/// fill, `#124752` border, cyan ink — with an id for the layout tests and
+/// the view's method as its click.
+fn pair_button(
+    id: &'static str,
+    label: &'static str,
+    weak: &WeakEntity<ChatView>,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    action: impl Fn(&mut ChatView, &mut Context<ChatView>) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme::nn_start_card_border())
+        .bg(Hsla::from(rgb(0x02060A)))
+        .px(px(12.))
+        .py(px(6.))
+        .text_size(px(14.))
+        .text_color(theme::nn_ink())
+        .whitespace_nowrap()
+        .on_prepaint({
+            let probe = probe.clone();
+            move |bounds, _, _| {
+                probe.borrow_mut().insert(id.to_string(), bounds);
+            }
+        })
+        .on_click({
+            let weak = weak.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |view, cx| action(view, cx));
+                }
+            }
+        })
+        .child(label)
+}
+
+/// The idle box: an editable text box for the goal, the folder of the repo
+/// with the folders-only picker, and the Plan button.
+fn idle_box(
+    view: &ChatView,
+    weak: &WeakEntity<ChatView>,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Stateful<Div> {
+    div()
+        .id("pair-idle")
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(6.))
+        .pt(px(6.))
+        .on_prepaint({
+            let probe = probe.clone();
+            move |bounds, _, _| {
+                probe.borrow_mut().insert("pair-idle".into(), bounds);
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(theme::TEXT_LABEL)
+                        .text_color(theme::nn_dim_ink())
+                        .child("Goal"),
+                )
+                .child(
+                    div()
+                        .id("pair-goal")
+                        .w_full()
+                        .on_prepaint({
+                            let probe = probe.clone();
+                            move |bounds, _, _| {
+                                probe.borrow_mut().insert("pair-goal".into(), bounds);
+                            }
+                        })
+                        .child(Input::new(&view.pair_goal_input).appearance(false)),
+                ),
+        )
+        .child(
+            div()
+                .id("pair-folder")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("pair-folder".into(), bounds);
+                    }
+                })
+                .child(
+                    div()
+                        .text_size(theme::TEXT_LABEL)
+                        .text_color(theme::nn_dim_ink())
+                        .whitespace_nowrap()
+                        .child("Repo"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(theme::TEXT_SMALL)
+                        .text_color(theme::nn_ink())
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(view.pair_folder.clone()),
+                )
+                .child(pair_button(
+                    "pair-folder-pick",
+                    "Choose…",
+                    weak,
+                    probe,
+                    |view, cx| view.pair_pick_folder(cx),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .child(pair_button(
+                    "pair-plan",
+                    "Plan",
+                    weak,
+                    probe,
+                    |view, cx| view.pair_plan(cx),
+                )),
+        )
+}
+
+/// The planning card: the word "planning" and the minutes since its
+/// started_at_ms.
+fn planning_body(
+    started_at_ms: u64,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Stateful<Div> {
+    let minutes = now_ms().saturating_sub(started_at_ms) as f64 / 60_000.0;
+    div()
+        .id("pair-planning")
+        .text_size(theme::TEXT_LABEL)
+        .text_color(theme::nn_cyan())
+        .pt(px(8.))
+        .on_prepaint({
+            let probe = probe.clone();
+            move |bounds, _, _| {
+                probe.borrow_mut().insert("pair-planning".into(), bounds);
+            }
+        })
+        .child(format!("planning · {minutes:.1} min"))
+}
+
+/// The failed card: the error text, with the goal still in the goal box —
+/// the idle box under the error, so the user can fix and press Plan again.
+fn failed_body(
+    error: &str,
+    view: &ChatView,
+    weak: &WeakEntity<ChatView>,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> gpui::AnyElement {
+    div()
+        .id("pair-failed")
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(4.))
+        .pt(px(6.))
+        .on_prepaint({
+            let probe = probe.clone();
+            move |bounds, _, _| {
+                probe.borrow_mut().insert("pair-failed".into(), bounds);
+            }
+        })
+        .child(
+            div()
+                .id("pair-error")
+                .text_size(theme::TEXT_SMALL)
+                .text_color(theme::nn_amber())
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("pair-error".into(), bounds);
+                    }
+                })
+                .child(error.to_string()),
+        )
+        .child(idle_box(view, weak, probe))
+        .into_any_element()
+}
+
+/// The ready card: the tasks of plan.json in order — each with its number,
+/// title, files, what it needs and which one it proves — in a list that
+/// scrolls, with the buttons Start and Discard.
+fn ready_body(
+    rows: &[pair_run::PlanRow],
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    weak: &WeakEntity<ChatView>,
+) -> Stateful<Div> {
+    let mut list = div()
+        .id("pair-plan-tasks")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(40.))
+        .overflow_y_scroll()
+        .on_prepaint({
+            let probe = probe.clone();
+            move |bounds, _, _| {
+                probe.borrow_mut().insert("pair-plan-tasks".into(), bounds);
+            }
+        });
+    for row in rows {
+        list = list.child(plan_task_row(row));
+    }
+    div()
+        .id("pair-ready")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.))
+        .pt(px(6.))
+        .gap(px(6.))
+        .on_prepaint({
+            let probe = probe.clone();
+            move |bounds, _, _| {
+                probe.borrow_mut().insert("pair-ready".into(), bounds);
+            }
+        })
+        .child(list)
+        .child(
+            div()
+                .id("pair-actions")
+                .flex()
+                .flex_row()
+                .flex_shrink_0()
+                .gap(px(8.))
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("pair-actions".into(), bounds);
+                    }
+                })
+                .child(pair_button(
+                    "pair-start",
+                    "Start",
+                    weak,
+                    probe,
+                    |view, cx| view.pair_start(cx),
+                ))
+                .child(pair_button(
+                    "pair-discard",
+                    "Discard",
+                    weak,
+                    probe,
+                    |view, cx| view.pair_discard(cx),
+                )),
+        )
+}
+
+/// One task of the plan in the ready list: the 1-based number, the title,
+/// the files, what it needs and which one it proves.
+fn plan_task_row(row: &pair_run::PlanRow) -> Div {
+    let needs = if row.needs.is_empty() {
+        "—".to_string()
+    } else {
+        format!(
+            "needs {}",
+            row.needs
+                .iter()
+                .map(|need| need + 1)
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let proves = match row.proves {
+        Some(prove) => format!("proves {}", prove + 1),
+        None => "—".to_string(),
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .py(px(3.))
+        .child(
+            div()
+                .w(px(22.))
+                .text_right()
+                .text_size(theme::TEXT_SMALL)
+                .text_color(theme::nn_dim_ink())
+                .whitespace_nowrap()
+                .child((row.id + 1).to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(theme::TEXT_SMALL)
+                .text_color(theme::nn_ink())
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(row.title.clone()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(theme::TEXT_SMALL)
+                .text_color(theme::nn_dim_ink())
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(row.files.join(", ")),
+        )
+        .child(
+            div()
+                .text_size(theme::TEXT_LABEL)
+                .text_color(theme::nn_dim_ink())
+                .whitespace_nowrap()
+                .child(needs),
+        )
+        .child(
+            div()
+                .text_size(theme::TEXT_LABEL)
+                .text_color(theme::nn_dim_ink())
+                .whitespace_nowrap()
+                .child(proves),
+        )
+}
+
+/// The died card: the last lines of run.log in the home instead of the
+/// lanes — the run.json exists, its result.json is missing and its pid is
+/// gone. A missing run.log is none: one dim line.
+fn died_body(log: &[String]) -> Stateful<Div> {
+    let mut body = div()
+        .id("pair-died")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(20.))
+        .overflow_y_scroll()
+        .pt(px(6.));
+    if log.is_empty() {
+        body = body.child(
+            div()
+                .text_size(theme::TEXT_SMALL)
+                .text_color(theme::nn_dim_ink())
+                .child("no run.log"),
+        );
+    } else {
+        for line in log {
+            body = body.child(
+                div()
+                    .text_size(theme::TEXT_SMALL)
+                    .text_color(theme::nn_dim_ink())
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(line.clone()),
+            );
+        }
+    }
+    body
+}
+
+/// One error line of a failed spawn (no binary), in the card; the goal
+/// stays in the box.
+fn error_line(error: &str) -> Stateful<Div> {
+    div()
+        .id("pair-spawn-error")
+        .text_size(theme::TEXT_SMALL)
+        .text_color(theme::nn_amber())
+        .pt(px(4.))
+        .child(error.to_string())
 }
 
 /// The three lanes on one time scale: A, B and the joins of both, under

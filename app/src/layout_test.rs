@@ -6568,6 +6568,310 @@ fn pair_data_8_tasks() -> super::pair_run::Screen {
     super::pair_run::screen(Some(&run), Some(&events), Some(&result), 0, |_| false)
 }
 
+/// The Two agents screen data of a run: the 8-task screen wrapped in the
+/// run phase, as [`super::pair_view::read_pair`] produces it.
+fn pair_run_data() -> super::pair_view::PairData {
+    super::pair_view::PairData {
+        phase: super::pair_run::Phase::Run,
+        screen: Some(pair_data_8_tasks()),
+    }
+}
+
+/// "Now" in unix milliseconds, for the planning phase's started_at_ms.
+fn pair_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The idle phase: nothing of the above — the goal box, the folder and the
+/// Plan button.
+fn pair_idle_data() -> super::pair_view::PairData {
+    super::pair_view::PairData {
+        phase: super::pair_run::Phase::Idle,
+        screen: None,
+    }
+}
+
+/// The planning phase: planning.json says "planning", two minutes ago.
+fn pair_planning_data() -> super::pair_view::PairData {
+    super::pair_view::PairData {
+        phase: super::pair_run::Phase::Planning {
+            started_at_ms: pair_now_ms().saturating_sub(120_000),
+        },
+        screen: None,
+    }
+}
+
+/// The failed phase: the task's own example — the error text, the goal
+/// still in the box.
+fn pair_failed_data() -> super::pair_view::PairData {
+    super::pair_view::PairData {
+        phase: super::pair_run::Phase::Failed {
+            error: "no engine for A at http://127.0.0.1:8094/v1".into(),
+            goal: "ship".into(),
+        },
+        screen: None,
+    }
+}
+
+/// The ready phase: 8 plan tasks, enough to scroll the list at 600x400.
+fn pair_ready_data() -> super::pair_view::PairData {
+    let mut tasks = String::new();
+    for id in 0..8usize {
+        if id > 0 {
+            tasks.push(',');
+        }
+        let needs = if id == 0 {
+            "[]".to_string()
+        } else {
+            format!("[{}]", id - 1)
+        };
+        let proves = if id == 0 {
+            "null".to_string()
+        } else {
+            (id - 1).to_string()
+        };
+        tasks.push_str(&format!(
+            r#"{{"title":"task {id} with a long title to cut","files":["f{id}.rs"],"needs":{needs},"proves":{proves}}}"#
+        ));
+    }
+    let plan = format!(r#"{{"goal":"ship","tasks":[{tasks}]}}"#);
+    super::pair_view::PairData {
+        phase: super::pair_run::Phase::Ready {
+            rows: super::pair_run::parse_plan_json(&plan),
+        },
+        screen: None,
+    }
+}
+
+/// The running phase: a live run — run.json and events.jsonl, no
+/// result.json, the pid alive — so the Stop button shows.
+fn pair_running_data() -> super::pair_view::PairData {
+    let now = pair_now_ms();
+    let run = format!(
+        r#"{{"started_at_ms":{},"pid":1,"plan":{{"goal":"A goal","tasks":[{{"title":"one"}},{{"title":"two"}}]}}}}"#,
+        now.saturating_sub(120_000)
+    );
+    let events = concat!(
+        r#"{"minute":0.0,"agent":"A","step":"write","started":true,"id":0,"title":"one"}"#,
+        "\n",
+        r#"{"minute":1.0,"agent":"B","step":"write","started":true,"id":1,"title":"two"}"#,
+        "\n",
+    );
+    let screen =
+        super::pair_run::screen(Some(&run), Some(events), None, now, |_| true);
+    super::pair_view::PairData {
+        phase: super::pair_run::Phase::Run,
+        screen: Some(screen),
+    }
+}
+
+/// The Two agents screen flow layout: a phase's pieces render at one window
+/// size with nothing outside the window and nothing over another one. The
+/// data is injected as [`pair_run_data`] injects the run's. `keys` are the
+/// regions that must exist inside the window; `overlap_keys` the sibling
+/// regions compared pairwise (nested regions are left out, as the lanes and
+/// cards are in the run screen).
+async fn pair_phase_fits(
+    cx: &mut TestAppContext,
+    width: f32,
+    height: f32,
+    data: super::pair_view::PairData,
+    keys: &[&str],
+    overlap_keys: &[&str],
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, width, height, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.pair_open = true;
+            view.pair_panel_open = true;
+            view.pair_data = Some(data.clone());
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    for key in keys {
+        let Some(b) = bounds.get(*key) else {
+            panic!(
+                "no bounds captured for `{key}` at {width}x{height}; captured: {:?}",
+                bounds.keys().collect::<Vec<_>>()
+            );
+        };
+        assert!(
+            b.size.width > px(0.) && b.size.height > px(0.),
+            "`{key}` collapsed to zero size at {width}x{height}: {b:?}"
+        );
+        assert!(
+            b.origin.x >= px(0.)
+                && b.origin.y >= px(0.)
+                && b.origin.x + b.size.width <= px(width)
+                && b.origin.y + b.size.height <= px(height),
+            "`{key}` extends outside the window at {width}x{height}: {b:?}"
+        );
+    }
+    for i in 0..overlap_keys.len() {
+        for j in i + 1..overlap_keys.len() {
+            let a = bounds.get(overlap_keys[i]).expect(overlap_keys[i]);
+            let b = bounds.get(overlap_keys[j]).expect(overlap_keys[j]);
+            let over = a.origin.x < b.origin.x + b.size.width
+                && b.origin.x < a.origin.x + a.size.width
+                && a.origin.y < b.origin.y + b.size.height
+                && b.origin.y < a.origin.y + a.size.height;
+            assert!(
+                !over,
+                "`{}` is over `{}` at {width}x{height}: {a:?} vs {b:?}",
+                overlap_keys[i],
+                overlap_keys[j]
+            );
+        }
+    }
+}
+
+/// Two agents screen flow (Juan 2026-12-29): the idle box — the goal, the
+/// folder and the Plan button — at 1200x800 and at 600x400.
+#[gpui_kit::test]
+async fn the_pair_idle_box_fits_at_1200x800_and_at_600x400(cx: &mut TestAppContext) {
+    for (width, height) in [(1200., 800.), (600., 400.)] {
+        pair_phase_fits(
+            cx,
+            width,
+            height,
+            pair_idle_data(),
+            &[
+                "pair-panel",
+                "pair-header",
+                "pair-idle",
+                "pair-goal",
+                "pair-folder",
+                "pair-plan",
+            ],
+            &["pair-header", "pair-goal", "pair-folder", "pair-plan"],
+        )
+        .await;
+    }
+}
+
+/// Two agents screen flow: the planning card — the word "planning" and the
+/// minutes — at 1200x800 and at 600x400.
+#[gpui_kit::test]
+async fn the_pair_planning_card_fits_at_1200x800_and_at_600x400(
+    cx: &mut TestAppContext,
+) {
+    for (width, height) in [(1200., 800.), (600., 400.)] {
+        pair_phase_fits(
+            cx,
+            width,
+            height,
+            pair_planning_data(),
+            &["pair-panel", "pair-header", "pair-planning"],
+            &["pair-header", "pair-planning"],
+        )
+        .await;
+    }
+}
+
+/// Two agents screen flow: the failed card — the error text, the goal still
+/// in the box — at 1200x800 and at 600x400.
+#[gpui_kit::test]
+async fn the_pair_failed_card_fits_at_1200x800_and_at_600x400(cx: &mut TestAppContext) {
+    for (width, height) in [(1200., 800.), (600., 400.)] {
+        pair_phase_fits(
+            cx,
+            width,
+            height,
+            pair_failed_data(),
+            &[
+                "pair-panel",
+                "pair-header",
+                "pair-failed",
+                "pair-error",
+                "pair-goal",
+                "pair-folder",
+                "pair-plan",
+            ],
+            &[
+                "pair-header",
+                "pair-error",
+                "pair-goal",
+                "pair-folder",
+                "pair-plan",
+            ],
+        )
+        .await;
+    }
+}
+
+/// Two agents screen flow: the ready card — the tasks in a list that
+/// scrolls, with Start and Discard — at 1200x800 and at 600x400.
+#[gpui_kit::test]
+async fn the_pair_ready_card_fits_at_1200x800_and_at_600x400(cx: &mut TestAppContext) {
+    for (width, height) in [(1200., 800.), (600., 400.)] {
+        pair_phase_fits(
+            cx,
+            width,
+            height,
+            pair_ready_data(),
+            &[
+                "pair-panel",
+                "pair-header",
+                "pair-ready",
+                "pair-plan-tasks",
+                "pair-actions",
+                "pair-start",
+                "pair-discard",
+            ],
+            &["pair-header", "pair-plan-tasks", "pair-actions"],
+        )
+        .await;
+    }
+}
+
+/// Two agents screen flow: the running screen — the lanes, the agent cards,
+/// the task list and the Stop button — at 1200x800 and at 600x400.
+#[gpui_kit::test]
+async fn the_pair_running_screen_fits_at_1200x800_and_at_600x400(
+    cx: &mut TestAppContext,
+) {
+    for (width, height) in [(1200., 800.), (600., 400.)] {
+        pair_phase_fits(
+            cx,
+            width,
+            height,
+            pair_running_data(),
+            &[
+                "pair-panel",
+                "pair-header",
+                "pair-lanes",
+                "pair-lane-a",
+                "pair-lane-b",
+                "pair-legend",
+                "pair-card-a",
+                "pair-card-b",
+                "pair-tasks",
+                "pair-stop",
+            ],
+            &[
+                "pair-header",
+                "pair-lanes",
+                "pair-legend",
+                "pair-card-a",
+                "pair-card-b",
+                "pair-tasks",
+            ],
+        )
+        .await;
+    }
+}
+
 /// Two agents screen (Juan 2026-12-29): the screen with 8 tasks at
 /// 1200x800 and at 600x400 has no element outside the window or over
 /// another one.
@@ -6584,7 +6888,7 @@ async fn the_pair_screen_fits_at_1200x800_and_at_600x400(cx: &mut TestAppContext
                 // open one clears it for the background read, which the
                 // tests never run (no client).
                 view.pair_panel_open = true;
-                view.pair_data = Some(pair_data_8_tasks());
+                view.pair_data = Some(pair_run_data());
                 view
             })
         })
@@ -6751,7 +7055,7 @@ async fn a_click_on_the_pair_card_header_leaves_the_screen_open(cx: &mut TestApp
             let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
             view.pair_open = true;
             view.pair_panel_open = true;
-            view.pair_data = Some(pair_data_8_tasks());
+            view.pair_data = Some(pair_run_data());
             view
         })
     })
