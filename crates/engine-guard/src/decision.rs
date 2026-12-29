@@ -88,11 +88,15 @@ impl Decision {
             self.last_display.insert(sample.index, sample.display);
         }
 
-        // Card counters: only display cards are tracked. A card with no
+        // Card counters: only display cards are counted. A card with no
         // sample in this tick leaves its counter untouched; a display card
-        // below the limit raises its counter, at-or-above resets it to 0.
+        // below the limit raises its counter, at-or-above resets it to 0;
+        // a sample with display false resets the counter of that card to
+        // 0, so a stale count cannot stop an engine that appears on it
+        // later.
         for sample in cards {
             if !sample.display {
+                self.card_low.insert(sample.index, 0);
                 continue;
             }
             let counter = self.card_low.entry(sample.index).or_insert(0);

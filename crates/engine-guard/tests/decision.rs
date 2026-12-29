@@ -369,6 +369,36 @@ fn no_samples_tick_keeps_last_display_state() {
     );
 }
 
+/// Fault 1: a sample with display false must reset the counter of that
+/// card. Card 0 is display and low in ticks 1 and 2 while no engine uses
+/// it; the display-false sample of tick 3 must drop its count to 0, so
+/// the second engine appearing on card 0 in tick 4 (no samples that tick)
+/// is not stopped by the stale count. Before the fix, tick 4 gives
+/// StopCard.
+#[test]
+fn display_false_sample_resets_card_counter() {
+    let mut d = Decision::new();
+    let l = limits();
+    // Ticks 1 and 2: card 0 low and display; one engine uses only card 1.
+    for i in 0..2 {
+        expect_none(
+            d.decide(Some(8000), &[card(0, 299, true)], &[eng(100, &[1])], &l),
+            &format!("tick {}: card 0 low, display", i + 1),
+        );
+    }
+    // Tick 3: card 0 with display false must reset its counter to 0.
+    expect_none(
+        d.decide(Some(8000), &[card(0, 5000, false)], &[eng(100, &[1])], &l),
+        "tick 3: display false sample",
+    );
+    // Tick 4: no samples; a second engine on card 0 must not be stopped.
+    let engines = vec![eng(100, &[1]), eng(200, &[0])];
+    expect_none(
+        d.decide(Some(8000), &[], &engines, &l),
+        "tick 4: second engine on card 0",
+    );
+}
+
 /// Empty engines yields None (RAM rule and card rule both need an engine).
 #[test]
 fn empty_engines_yields_none() {

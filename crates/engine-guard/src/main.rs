@@ -354,7 +354,15 @@ fn main() {
             StreamState::NoSamples => {
                 if !cards.is_empty() {
                     append_log(&log, &cards_first_line(&cards));
-                    stream_state = StreamState::Up;
+                    if saw_down {
+                        // The stream went down in the same tick as the
+                        // first samples: say the cards, say the down, and
+                        // end blind.
+                        append_log(&log, &format!("{} cards: stream down", now_str()));
+                        stream_state = StreamState::Blind;
+                    } else {
+                        stream_state = StreamState::Up;
+                    }
                 } else if start.elapsed() >= Duration::from_secs(10) {
                     append_log(
                         &log,
@@ -370,7 +378,11 @@ fn main() {
                 }
             }
             StreamState::Blind => {
-                if !cards.is_empty() {
+                // Samples back only when the stream is really up again: a
+                // Down in the same tick as samples keeps the guard blind
+                // and writes nothing, so a stream that keeps failing does
+                // not fill the log.
+                if !cards.is_empty() && !saw_down {
                     append_log(&log, &format!("{} cards: samples back", now_str()));
                     stream_state = StreamState::Up;
                 }
