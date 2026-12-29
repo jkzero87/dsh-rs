@@ -1,0 +1,211 @@
+#!/bin/sh
+# fake_serve — the fake `dsh-rs serve` the go_serve tests use: never a real
+# engine. It is spawned as
+# `setpriv --pdeathsig KILL -- <script> serve --cwd DIR --effort high
+# --base-url URL --sessions-dir DIR --max-steps 1000`. It reads JSON-RPC
+# lines on stdin and writes one JSON object per line on stdout and nothing
+# else there; everything else goes to stderr. It writes no file outside
+# --cwd and FAKE_SERVE_STATE. It is steered only by environment variables,
+# which each test sets in a wrapper script of its own temporary folder,
+# never with std::env::set_var, because the tests run at the same time:
+#
+# FAKE_SERVE_MODE (default `auto`):
+#   complete  answers every prompt with assistant text `done` and a
+#             completed turn/end.
+#   approval  first sends an approval/request of id 99, reads one stdin line
+#             (the client's result; it must carry `"id":99` and `"result"`,
+#             else `fake serve: no approval answer` on stderr and exit 1),
+#             then completes with assistant text `done after approval`.
+#   error     ends the turn with turn/end kind `error`, message `fake boom`,
+#             code UNKNOWN.
+#   exit      exits 3 after `initialize`, with no turn/end.
+#   slow      sleeps 30 seconds before answering `session/prompt`.
+#   answer    answers every prompt with assistant text
+#             `{"answer":"no change needed"}`; FAKE_SERVE_ANSWER overrides
+#             the text.
+#   auto      classifies the prompt before the mode applies: a prompt
+#             containing SCHEMA and GOAL is the planner; a prompt starting
+#             `Another agent has just made` is a review; any other prompt is
+#             a write or fix.
+#             The planner answers FAKE_SERVE_PLAN or the default two-task
+#             plan (goal `ship`, tasks `one` on a.txt and `two` on b.txt,
+#             10 minutes each, review true, no needs); a write or fix takes
+#             the first `- <file>` under `YOUR FILES` in the prompt, appends
+#             `fake` to <cwd>/<file>, runs `git -C <cwd> add -A` and
+#             `git -C <cwd> commit -qm fake`, and answers `done`; a review
+#             uses the counter file $FAKE_SERVE_STATE/.fake-reviews
+#             (FAKE_SERVE_STATE default: the parent of --cwd, created when
+#             missing): the first review answers `TRIED:` then
+#             `- the request => MISSING` then `FAULTS: 1`, and later reviews
+#             answer `TRIED:` then `- the request => a.txt:1` then
+#             `FAULTS: none`.
+#
+# Every turn answers the receipt of `session/prompt` first (the real server
+# sends it before the turn runs, so it does not end the step), then emits,
+# in order: one `session.status` running, one `session.delta` (step 1, kind
+# text), one `session.event` assistant/message with the turn's text, and one
+# `session.event` turn/end of the mode's kind. The client's lines are the
+# compact ones dsh-pair's serve client writes: `{"jsonrpc":"2.0","id":N,
+# "method":...,"params":{...}}`, so the id is read from the head and the
+# prompt text from `"text":"` up to the closing `"}]}}`.
+set -u
+
+[ "${1:-}" = "serve" ] || {
+    echo "usage: serve --cwd DIR --effort E --base-url U --sessions-dir D --max-steps N" >&2
+    exit 2
+}
+shift
+
+cwd=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --cwd)
+            cwd="${2:-}"
+            shift 2
+            ;;
+        --sessions-dir | --effort | --base-url | --max-steps)
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
+mode="${FAKE_SERVE_MODE:-auto}"
+
+# One JSON object per line on stdout, and nothing else there.
+emit() {
+    printf '%s\n' "$1"
+}
+
+# The text as a JSON string: backslash and quote escaped.
+escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+# The two turn/end events: the completed one and the error one, as the real
+# server's session_log writes them (the reason's kind in data.reason.kind,
+# an error's message in data.reason.error.message).
+end_completed='{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"fake","event":{"type":"turn/end","data":{"turn":1,"reason":{"kind":"completed"}}}}}'
+end_error='{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"fake","event":{"type":"turn/end","data":{"turn":1,"reason":{"kind":"error","error":{"message":"fake boom","code":"UNKNOWN"}}}}}}'
+
+# The frames of one turn after its receipt: the status, one delta, the
+# assistant message with $1 (already escaped) and the turn/end of $2.
+turn_frames() {
+    emit '{"jsonrpc":"2.0","method":"session.status","params":{"sessionId":"fake","status":"running"}}'
+    emit '{"jsonrpc":"2.0","method":"session.delta","params":{"sessionId":"fake","step":1,"kind":"text","text":"working"}}'
+    emit "{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"fake\",\"event\":{\"type\":\"assistant/message\",\"data\":{\"turn\":1,\"step\":1,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"$1\"}]}}}}}"
+    emit "$2"
+}
+
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*)
+            # The id of the request: the client's compact line puts it right
+            # after the jsonrpc version, before the method.
+            rid=${line#*'"id":'}
+            rid=${rid%%,*}
+            case "$rid" in ''|*[!0-9]*) rid=1 ;; esac
+            emit "{\"jsonrpc\":\"2.0\",\"id\":${rid},\"result\":{\"serverInfo\":{\"name\":\"fake-serve\",\"version\":\"0\"}}}"
+            if [ "$mode" = "exit" ]; then
+                # The child exits after initialize with no turn/end.
+                exit 3
+            fi
+            ;;
+        *'"method":"session/prompt"'*)
+            pid=${line#*'"id":'}
+            pid=${pid%%,*}
+            case "$pid" in ''|*[!0-9]*) pid=2 ;; esac
+            # The receipt goes out before the turn runs, as the real server does.
+            emit "{\"jsonrpc\":\"2.0\",\"id\":${pid},\"result\":{\"messageId\":\"fake\"}}"
+            # The prompt text as it arrived, JSON escapes kept: from
+            # `"text":"` to the closing `"}]}}` of the content blocks.
+            prompt=$(printf '%s' "$line" | sed -e 's/^.*"text":"//' -e 's/"}]}}$//')
+            case "$mode" in
+                complete)
+                    turn_frames "done" "$end_completed"
+                    ;;
+                approval)
+                    emit '{"jsonrpc":"2.0","id":99,"method":"approval/request","params":{"sessionId":"fake","toolName":"bash","callId":"fake-call","reason":"fake","arguments":{}}}'
+                    # One stdin line: the client's result for id 99.
+                    answer=""
+                    IFS= read -r answer || answer=""
+                    case "$answer" in
+                        *'"id":99'*'"result"'*) ;;
+                        *)
+                            echo "fake serve: no approval answer" >&2
+                            exit 1
+                            ;;
+                    esac
+                    turn_frames "done after approval" "$end_completed"
+                    ;;
+                error)
+                    turn_frames "done" "$end_error"
+                    ;;
+                slow)
+                    sleep 30
+                    turn_frames "done" "$end_completed"
+                    ;;
+                answer)
+                    if [ -n "${FAKE_SERVE_ANSWER:-}" ]; then
+                        text="$FAKE_SERVE_ANSWER"
+                    else
+                        text='{"answer":"no change needed"}'
+                    fi
+                    turn_frames "$(escape "$text")" "$end_completed"
+                    ;;
+                auto)
+                    planner=no
+                    case "$prompt" in
+                        *SCHEMA*)
+                            case "$prompt" in
+                                *GOAL*) planner=yes ;;
+                            esac
+                            ;;
+                    esac
+                    review=no
+                    case "$prompt" in
+                        "Another agent has just made"*) review=yes ;;
+                    esac
+                    if [ "$planner" = "yes" ]; then
+                        if [ -n "${FAKE_SERVE_PLAN:-}" ]; then
+                            text="$FAKE_SERVE_PLAN"
+                        else
+                            text='{"goal":"ship","tasks":[{"title":"one","request":"write a.txt","files":["a.txt"],"minutes":10,"review":true},{"title":"two","request":"write b.txt","files":["b.txt"],"minutes":10,"review":true}]}'
+                        fi
+                        turn_frames "$(escape "$text")" "$end_completed"
+                    elif [ "$review" = "yes" ]; then
+                        # The counter file of the reviews, in the state folder.
+                        state="${FAKE_SERVE_STATE:-}"
+                        [ -n "$state" ] || state=$(dirname "$cwd")
+                        mkdir -p "$state"
+                        count_file="$state/.fake-reviews"
+                        n=0
+                        [ -f "$count_file" ] && n=$(cat "$count_file")
+                        if [ "$n" -eq 0 ]; then
+                            text='TRIED:\n- the request => MISSING\nFAULTS: 1'
+                        else
+                            text='TRIED:\n- the request => a.txt:1\nFAULTS: none'
+                        fi
+                        echo "$((n + 1))" >"$count_file"
+                        turn_frames "$text" "$end_completed"
+                    else
+                        # A write or fix: the first file of the YOUR FILES
+                        # part, the word fake appended to it, and the commit.
+                        file=$(printf '%s' "$prompt" | sed -e 's/^.*YOUR FILES\\n//' -e 's/\\.*$//')
+                        file="${file#- }"
+                        printf '%s\n' "fake" >>"$cwd/$file"
+                        git -C "$cwd" add -A
+                        git -C "$cwd" commit -qm fake
+                        turn_frames "done" "$end_completed"
+                    fi
+                    ;;
+                *)
+                    echo "fake serve: unknown mode $mode" >&2
+                    exit 2
+                    ;;
+            esac
+            ;;
+    esac
+done
