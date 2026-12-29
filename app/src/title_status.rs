@@ -39,6 +39,11 @@ pub struct TitleStatus {
     pub git: Option<String>,
     pub gpus: Vec<GpuCard>,
     pub model: ModelState,
+    /// The yin-yang task (Juan 2026-12-28): whether the engine serves one
+    /// card per engine — true when `127.0.0.1:8095` accepts a connection,
+    /// the tensor-mode "both" engine's own port. Read in the background
+    /// with the model state, never on the UI thread.
+    pub separate: bool,
 }
 
 const TIMEOUT: &str = "timeout";
@@ -225,6 +230,27 @@ pub fn model_state() -> ModelState {
     }
     let reply = String::from_utf8_lossy(&reply);
     parse_models(&reply)
+}
+
+/// The tensor-mode engine's own address (Juan 2026-12-28): the "both"
+/// engine (`--gpu 0,1 --gpu-mode tensor`) listens there, one engine per
+/// card. The yin-yang reads it to know when the two cards run apart.
+const ENGINE_ADDR: &str = "127.0.0.1:8095";
+
+/// Whether the engine serves one card per engine (Juan 2026-12-28): true
+/// when [`ENGINE_ADDR`] accepts a TCP connection within
+/// [`CONNECT_LIMIT`], false when the connect fails. The yin-yang then moves
+/// the two halves apart. Read in the background with the model state —
+/// never on the UI thread.
+pub fn engine_apart() -> bool {
+    let addr: SocketAddr = match ENGINE_ADDR.parse() {
+        Ok(addr) => addr,
+        Err(_) => return false,
+    };
+    match TcpStream::connect_timeout(&addr, CONNECT_LIMIT) {
+        Ok(_stream) => true,
+        Err(_) => false,
+    }
 }
 
 /// The reply split into its header block and its body at the first empty

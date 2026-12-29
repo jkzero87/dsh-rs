@@ -5137,6 +5137,7 @@ async fn the_model_control_says_which_action_failed(cx: &mut TestAppContext) {
                 git: None,
                 gpus: vec![],
                 model: super::title_status::ModelState::Off,
+                separate: false,
             });
         })
     });
@@ -5253,6 +5254,7 @@ async fn the_ignition_sweep_starts_on_not_up_to_up(cx: &mut TestAppContext) {
                 git: None,
                 gpus: vec![],
                 model: super::title_status::ModelState::NotAnswering,
+                separate: false,
             });
             v.note_model_state(&up(), cx);
             assert!(v.needle_sweep.is_some(), "not Up -> Up must sweep");
@@ -11880,6 +11882,7 @@ async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
                         model: "qwen4-35b-a3b-nvfp4".into(),
                         engine: "Rust engine".into(),
                     },
+                    separate: false,
                 });
                 view
             })
@@ -11970,6 +11973,99 @@ async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
     check_cells(&capture, 960., 700.);
 }
 
+/// The yin-yang task (Juan 2026-12-28): with exactly two cards the two GPU
+/// cells become one taijitu cell — 400 px wide and TITLE_H high, the same
+/// total width as the two cells it replaces. With any other number of cards
+/// the old per-card cells stay.
+#[gpui_kit::test]
+async fn the_yinyang_cell_replaces_the_two_gpu_cards(cx: &mut TestAppContext) {
+    let build = move |cap: Probe, gpus: Vec<super::title_status::GpuCard>| {
+        move |window: &mut Window, cx: &mut App| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.reading_width_pref = None;
+                view.sidebar = true;
+                view.title_status = Some(super::title_status::TitleStatus {
+                    git: None,
+                    gpus,
+                    model: super::title_status::ModelState::Off,
+                    separate: false,
+                });
+                view
+            })
+        }
+    };
+    // Two cards: one yin-yang cell, 400 px wide and TITLE_H high; the old
+    // per-card cells are gone.
+    let capture = probe();
+    let two = vec![
+        super::title_status::GpuCard {
+            used_mb: 8_192,
+            total_mb: 16_384,
+            temp_c: 52,
+        },
+        super::title_status::GpuCard {
+            used_mb: 4_096,
+            total_mb: 16_384,
+            temp_c: 61,
+        },
+    ];
+    let (view, handle) = open_bare_view(cx, 1364., 900., build(capture.clone(), two)).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    {
+        let bounds = capture.borrow();
+        let yy = bounds
+            .get("gpu-yinyang")
+            .cloned()
+            .expect("no yin-yang cell with two cards");
+        assert!(
+            (f32::from(yy.size.width) - 400.).abs() <= 1.,
+            "the yin-yang cell is not 400 px wide: {yy:?}"
+        );
+        assert!(
+            (f32::from(yy.size.height) - f32::from(super::theme::TITLE_H)).abs() <= 1.,
+            "the yin-yang cell is not TITLE_H high: {yy:?}"
+        );
+        assert!(
+            bounds.get("gpu-card-0").is_none(),
+            "the old per-card cells stay with two cards"
+        );
+    }
+    // The view must stay alive until the frame is drawn; drop it so the
+    // second window opens cleanly.
+    drop(view);
+    // One card: the old cell is still there, and no yin-yang cell.
+    let capture = probe();
+    let one = vec![super::title_status::GpuCard {
+        used_mb: 15_155,
+        total_mb: 16_384,
+        temp_c: 52,
+    }];
+    let (_view, handle) = open_bare_view(cx, 1364., 900., build(capture.clone(), one)).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    {
+        let bounds = capture.borrow();
+        let c0 = bounds
+            .get("gpu-card-0")
+            .cloned()
+            .expect("the old cell is gone with one card");
+        assert!(
+            (f32::from(c0.size.width) - 200.).abs() <= 1.,
+            "the old cell is not 200 px wide with one card: {c0:?}"
+        );
+        assert!(
+            bounds.get("gpu-yinyang").is_none(),
+            "a yin-yang cell draws with one card"
+        );
+    }
+}
+
 /// Neon over darkness point 4 (Juan 2026-12-24): at 1364x900 with a 357 px
 /// sidebar, one GPU card — the real window's room — and a session whose
 /// last turn ended "completed", the end sign fills the bar — 58 px high and
@@ -12026,6 +12122,7 @@ async fn end_sign_centres_and_time_sits_at_the_right_edge(cx: &mut TestAppContex
                     model: "qwen4-35b-a3b-nvfp4".into(),
                     engine: "Rust engine".into(),
                 },
+                separate: false,
             });
             view
         })
@@ -12157,6 +12254,7 @@ async fn the_end_sign_shrinks_in_a_narrow_window(cx: &mut TestAppContext) {
                     model: "qwen4-35b-a3b-nvfp4".into(),
                     engine: "Rust engine".into(),
                 },
+                separate: false,
             });
             view
         })
@@ -12276,6 +12374,7 @@ async fn the_steps_group_centres_and_keeps_clear_of_the_time(cx: &mut TestAppCon
                     model: "qwen4-35b-a3b-nvfp4".into(),
                     engine: "Rust engine".into(),
                 },
+                separate: false,
             });
             view
         })

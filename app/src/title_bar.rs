@@ -377,10 +377,27 @@ impl ChatView {
         // Rustia redesign 1 point 6: one cell per graphics card — the
         // label, the memory figure and the temperature in one row, the
         // used/total bar below it. The bar at the bottom edge goes away.
-        let gpu_cells: Vec<gpui::Stateful<Div>> = gpu_cards
-            .iter()
-            .enumerate()
-            .map(|(index, card)| {
+        let gpu_cells: Vec<gpui::Stateful<Div>> = if gpu_cards.len() == 2 {
+            // The yin-yang task (Juan 2026-12-28): with exactly two cards the
+            // two GPU cells become one taijitu cell whose halves are the two
+            // cards — 400 px, the same total width as the two cells it
+            // replaces, so the width sums below do not change.
+            let apart = self
+                .title_status
+                .as_ref()
+                .map_or(false, |status| status.separate);
+            vec![yinyang::yinyang_cell(
+                &gpu_cards[0],
+                &gpu_cards[1],
+                self.yinyang_angle,
+                apart,
+                &probe,
+            )]
+        } else {
+            gpu_cards
+                .iter()
+                .enumerate()
+                .map(|(index, card)| {
                 // Every card gets a label: "GPU" alone, "GPU 1", "GPU 2" ...
                 // with two or more cards.
                 let label = if gpu_cards.len() >= 2 {
@@ -469,8 +486,9 @@ impl ChatView {
                                     .blur_radius(px(8.))]),
                             ),
                     )
-            })
-            .collect();
+                })
+                .collect()
+        };
         // Window task: the time and the steps leave the bottom dock for the
         // title bar. Big centred flames (Juan 2026-12-24): the time column
         // on the right, its width from the text it holds; the steps group

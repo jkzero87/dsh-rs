@@ -84,6 +84,9 @@ mod needle_view;
 // Title status task (Juan 2026-12-23): the title-bar git and GPU reads.
 mod title_bar;
 mod title_status;
+// The yin-yang task (Juan 2026-12-28): the two GPU cells become one taijitu
+// cell whose halves are the two cards.
+mod yinyang;
 // Model control task (Juan 2026-12-24): the model's state in the text box;
 // from there the model starts and stops.
 mod model_control;
@@ -783,6 +786,14 @@ struct ChatView {
     /// background read answers; [`ChatView::start_title_status`] is the
     /// only writer.
     title_status: Option<title_status::TitleStatus>,
+    /// The yin-yang task (Juan 2026-12-28): the symbol's angle in degrees,
+    /// clockwise. It advances while a turn runs — the time comes from the
+    /// needle tick — and stops where it is when the work ends. It does not
+    /// turn under [`App::reduce_motion`]. The ring and the texts never turn.
+    yinyang_angle: f32,
+    /// The yin-yang task: when the angle last advanced, so the needle tick
+    /// can take the elapsed time. `None` until the first tick.
+    yinyang_last: Option<Instant>,
     /// Model control task (Juan 2026-12-24): what the model control in the
     /// text box is doing — starting, stopping, or the last start's or
     /// stop's failure. `None` when idle; [`ChatView::start_model`] and
@@ -1008,6 +1019,10 @@ impl ChatView {
             // tests never start the reads (only `main` calls
             // `start_title_status`).
             title_status: None,
+            // The yin-yang task: the symbol starts still at angle 0; the
+            // needle tick advances it while a turn runs.
+            yinyang_angle: 0.0,
+            yinyang_last: None,
             // Model control task: idle until the user starts or stops.
             model_action: None,
             // ASK-resume bug fix: no draft stored for a resume yet.
@@ -1353,6 +1368,9 @@ impl ChatView {
     fn ensure_needle_loop(&mut self, cx: &mut Context<Self>) {
         self.needle_generation += 1;
         self.needle_loop_alive = true;
+        // The yin-yang task: the loop's first tick starts the angle's time
+        // from here, so a restart after idle cannot jump the symbol.
+        self.yinyang_last = None;
         let generation = self.needle_generation;
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             loop {
@@ -1407,6 +1425,18 @@ impl ChatView {
         }
         self.needle_last = now;
         self.needle_last_target = target;
+        // The yin-yang task (Juan 2026-12-28): the symbol's angle takes its
+        // time from this tick — no timer or animation of its own. It advances
+        // while a turn runs and motion is on, and stops where it is when the
+        // work ends or under reduce motion. The ring and the texts never turn.
+        let yin_elapsed = self
+            .yinyang_last
+            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+        self.yinyang_last = Some(now);
+        let yin_running = self.active_running();
+        let yin_motion = !cx.reduce_motion();
+        self.yinyang_angle =
+            yinyang::advance_angle(self.yinyang_angle, yin_elapsed, yin_running, yin_motion);
         let still = self.active_live_rate(now).is_none()
             && self.needle_sweep.is_none()
             && (target - self.needle.x).abs() < 0.3
@@ -1664,12 +1694,20 @@ impl ChatView {
                     .background_executor()
                     .spawn(async move { title_status::model_state() })
                     .await;
+                // The yin-yang task (Juan 2026-12-28): the tensor-mode
+                // engine's port is read in the background with the model
+                // state — never on the UI thread.
+                let separate = cx
+                    .background_executor()
+                    .spawn(async move { title_status::engine_apart() })
+                    .await;
                 // The read ends here: since_last counts from this end.
                 last_read = Instant::now();
                 let status = title_status::TitleStatus {
                     git,
                     gpus,
                     model,
+                    separate,
                 };
                 // A failure out of date is cleared after every read of
                 // the model (Juan 2026-12-25): the fresh state differs
