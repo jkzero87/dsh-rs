@@ -35,8 +35,10 @@
 //! when it has nothing else to write, so nobody is ever blocked by this rule.
 //! The proved task never ties a proving task in 3 and 4: a proving task is
 //! written and reviewed while what it proves is still open. A proving task
-//! joins only after what it proves has joined, or in the same join with it
-//! before it ([`Board::next_join`]).
+//! joins only after what it proves has joined, or anywhere in the same join:
+//! the order inside one join does not matter, because the checks run once at
+//! the end ([`Board::next_joins`]). When no single line has a start, two
+//! parts, one per line, that prove each other can join together.
 
 pub mod args;
 pub mod hands;
@@ -394,61 +396,135 @@ impl Board {
         Ok(())
     }
 
-    /// The join to run now: for each line, the longest start where every
-    /// task is ToJoin, no id appears again after it, and a proving task has
-    /// what it proves Joined or before it in the same start; of the two
-    /// lines, the one whose first id is lower. None when no line has such a
-    /// start.
-    pub fn next_join(&self) -> Option<Join> {
+    /// The joins to run now, as a list of parts, at most one per line. When a
+    /// line has a start it is that one part, exactly as [`Board::next_join`]
+    /// gives; only when no line has a start are two parts looked for, one per
+    /// line, that prove each other. A normal join is a list of one part.
+    pub fn next_joins(&self) -> Option<Vec<Join>> {
         let starts = [
             longest_start(&self.lines[0], &self.states, &self.tasks),
             longest_start(&self.lines[1], &self.states, &self.tasks),
         ];
         match starts {
-            [0, 0] => None,
-            [ka, 0] => Some(Join {
+            [0, 0] => self.two_parts(),
+            [ka, 0] => Some(vec![Join {
                 agent: Agent::A,
                 count: ka,
-            }),
-            [0, kb] => Some(Join {
+            }]),
+            [0, kb] => Some(vec![Join {
                 agent: Agent::B,
                 count: kb,
-            }),
+            }]),
             [ka, kb] => {
                 let agent = if self.lines[0][0] <= self.lines[1][0] {
                     Agent::A
                 } else {
                     Agent::B
                 };
-                Some(Join {
+                Some(vec![Join {
                     agent,
                     count: if agent == Agent::A { ka } else { kb },
-                })
+                }])
             }
         }
+    }
+
+    /// Keeps its signature: the single part of [`Board::next_joins`], or None
+    /// when only a two-part join is possible or none is.
+    pub fn next_join(&self) -> Option<Join> {
+        match self.next_joins()? {
+            parts if parts.len() == 1 => Some(parts[0]),
+            _ => None,
+        }
+    }
+
+    /// Two parts, one per line, that join together: a start of each line with
+    /// at least one entry, every task ToJoin, no id repeated after its start
+    /// in its line, and every proving task has what it proves Joined or in
+    /// either part. The pair with the fewest entries in total, the part whose
+    /// first id is lower put first.
+    fn two_parts(&self) -> Option<Vec<Join>> {
+        let mut best: Option<(usize, usize, usize)> = None; // (total, ka, kb)
+        for ka in 1..=self.lines[0].len() {
+            if !self.part_ok(Agent::A, ka) {
+                continue;
+            }
+            for kb in 1..=self.lines[1].len() {
+                if !self.part_ok(Agent::B, kb) || !self.pair_ok(ka, kb) {
+                    continue;
+                }
+                let total = ka + kb;
+                if best.map(|(t, _, _)| total < t).unwrap_or(true) {
+                    best = Some((total, ka, kb));
+                }
+            }
+        }
+        let (_, ka, kb) = best?;
+        let a = Join {
+            agent: Agent::A,
+            count: ka,
+        };
+        let b = Join {
+            agent: Agent::B,
+            count: kb,
+        };
+        // The part whose first id is lower goes first.
+        if self.lines[0][0] <= self.lines[1][0] {
+            Some(vec![a, b])
+        } else {
+            Some(vec![b, a])
+        }
+    }
+
+    /// True when the first `count` entries of the agent's line are a part: all
+    /// ToJoin and no id of the part again after it in the line.
+    fn part_ok(&self, agent: Agent, count: usize) -> bool {
+        let line = &self.lines[agent.index()];
+        line[..count].iter().all(|id| self.states[*id] == State::ToJoin)
+            && !line[count..].iter().any(|id| line[..count].contains(id))
+    }
+
+    /// True when every proving task of the two parts has what it proves Joined
+    /// or in either part.
+    fn pair_ok(&self, ka: usize, kb: usize) -> bool {
+        let a = &self.lines[0][..ka];
+        let b = &self.lines[1][..kb];
+        a.iter().chain(b.iter()).all(|id| match self.tasks[*id].proves {
+            None => true,
+            Some(n) => self.states[n] == State::Joined || a.contains(&n) || b.contains(&n),
+        })
     }
 
     /// Joins the tasks of the join and takes their entries off the line,
     /// which may have grown since. Err when a task of the start is no longer
     /// ToJoin.
     pub fn joined(&mut self, join: Join) -> Result<(), BoardError> {
-        // The line can only have grown since the join was taken, so its
-        // first `count` entries are still the tasks of the join.
-        debug_assert!(join.count <= self.lines[join.agent.index()].len());
-        let mut ids = Vec::with_capacity(join.count);
-        for i in 0..join.count {
-            let id = self.lines[join.agent.index()][i];
-            if self.states[id] != State::ToJoin {
-                return Err(BoardError::State {
-                    id,
-                    state: self.states[id],
-                });
+        self.joined_parts(&[join])
+    }
+
+    /// Joins the tasks of every part and takes their entries off the lines,
+    /// which may have grown since. Err when a task of a start is no longer
+    /// ToJoin.
+    pub fn joined_parts(&mut self, parts: &[Join]) -> Result<(), BoardError> {
+        for join in parts {
+            // The line can only have grown since the join was taken, so its
+            // first `count` entries are still the tasks of the join.
+            debug_assert!(join.count <= self.lines[join.agent.index()].len());
+            let mut ids = Vec::with_capacity(join.count);
+            for i in 0..join.count {
+                let id = self.lines[join.agent.index()][i];
+                if self.states[id] != State::ToJoin {
+                    return Err(BoardError::State {
+                        id,
+                        state: self.states[id],
+                    });
+                }
+                ids.push(id);
             }
-            ids.push(id);
-        }
-        self.lines[join.agent.index()].drain(..join.count);
-        for id in ids {
-            self.states[id] = State::Joined;
+            self.lines[join.agent.index()].drain(..join.count);
+            for id in ids {
+                self.states[id] = State::Joined;
+            }
         }
         Ok(())
     }
@@ -456,21 +532,42 @@ impl Board {
     /// A join failed: the last task of that start goes to ToFix, or to
     /// Stuck on its second failure. The other tasks of the start stay ToJoin.
     pub fn join_failed(&mut self, join: Join) -> Result<(), BoardError> {
-        debug_assert!(join.count >= 1);
-        let last = self.lines[join.agent.index()][join.count - 1];
-        if self.states[last] != State::ToJoin {
+        self.join_failed_parts(&[join]).map(|_| ())
+    }
+
+    /// A join failed: only one task takes it, to ToFix or to Stuck on its
+    /// second failure, and the others stay ToJoin. For one part it is the
+    /// last task of the start, as before; for two parts it is the last
+    /// proving task of the parts. Returns the task that takes the failure.
+    pub fn join_failed_parts(&mut self, parts: &[Join]) -> Result<usize, BoardError> {
+        let target = if parts.len() == 1 {
+            let join = &parts[0];
+            debug_assert!(join.count >= 1);
+            self.lines[join.agent.index()][join.count - 1]
+        } else {
+            let mut ids = Vec::new();
+            for join in parts {
+                ids.extend_from_slice(&self.lines[join.agent.index()][..join.count]);
+            }
+            ids.iter()
+                .rev()
+                .find(|id| self.tasks[**id].proves.is_some())
+                .copied()
+                .unwrap_or_else(|| *ids.last().expect("a join carries a task"))
+        };
+        if self.states[target] != State::ToJoin {
             return Err(BoardError::State {
-                id: last,
-                state: self.states[last],
+                id: target,
+                state: self.states[target],
             });
         }
-        self.join_fails[last] += 1;
-        self.states[last] = if self.join_fails[last] == 1 {
+        self.join_fails[target] += 1;
+        self.states[target] = if self.join_fails[target] == 1 {
             State::ToFix
         } else {
             State::Stuck
         };
-        Ok(())
+        Ok(target)
     }
 
     /// A person fixed a Stuck task in its writer's copy: the same as
@@ -575,8 +672,8 @@ impl Board {
 
 /// The longest start of the line where every task is ToJoin, no id appears
 /// again after the start, and a proving task has what it proves Joined or
-/// before it in the start: a proving task joins only after what it proves
-/// has joined, or in the same start with it before it.
+/// anywhere in the start: the order inside one join does not matter, because
+/// the checks run once at the end.
 fn longest_start(line: &[usize], states: &[State], tasks: &[Task]) -> usize {
     (0..=line.len())
         .filter(|&count| {
@@ -584,11 +681,9 @@ fn longest_start(line: &[usize], states: &[State], tasks: &[Task]) -> usize {
                 && !line[count..]
                     .iter()
                     .any(|id| line[..count].contains(id))
-                && line[..count].iter().enumerate().all(|(i, id)| {
-                    match tasks[*id].proves {
-                        None => true,
-                        Some(n) => states[n] == State::Joined || line[..i].contains(&n),
-                    }
+                && line[..count].iter().all(|id| match tasks[*id].proves {
+                    None => true,
+                    Some(n) => states[n] == State::Joined || line[..count].contains(&n),
                 })
         })
         .max()

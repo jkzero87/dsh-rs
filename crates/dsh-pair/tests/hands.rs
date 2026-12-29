@@ -2,7 +2,7 @@
 //! One test per duty of the hands — the copies, the line on top of main,
 //! the review, the join with its checks.
 
-use dsh_pair::hands::{Check, Hands, Joined};
+use dsh_pair::hands::{Check, Hands, Joined, Part};
 use dsh_pair::Agent;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -738,6 +738,107 @@ fn a_commit_already_in_main_joins_done_and_the_next_join_works() {
     assert!(matches!(joined, Joined::Done), "the next join was {joined:?}");
     assert!(main_repo.join("next.txt").exists());
     assert_eq!(read(&main_repo.join("same.txt")), "same\n");
+}
+
+// Fault 2: a join is a list of parts, at most one part per line. Two parts
+// pick their commits in order, run the checks once, and main takes all of it.
+#[test]
+fn a_join_of_two_parts_gives_main_both_lines() {
+    let t = Temp::new("join-two-parts");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    for name in ["a", "b", "join"] {
+        identity(&home.join(name));
+    }
+    let a = hands.copy(Agent::A);
+    let b = hands.copy(Agent::B);
+    // Line A: two tasks.
+    write(&a, "a1.txt", "a1\n");
+    add(&a, "a1.txt");
+    commit(&a, "a one");
+    write(&a, "a2.txt", "a2\n");
+    add(&a, "a2.txt");
+    let tip_a = commit(&a, "a two");
+    // Line B: one task.
+    write(&b, "b1.txt", "b1\n");
+    add(&b, "b1.txt");
+    let tip_b = commit(&b, "b one");
+    let joined = hands
+        .join_parts(
+            &[
+                Part {
+                    agent: Agent::A,
+                    commits: 2,
+                    open: 2,
+                    tip: tip_a,
+                },
+                Part {
+                    agent: Agent::B,
+                    commits: 1,
+                    open: 1,
+                    tip: tip_b,
+                },
+            ],
+            &[],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert!(matches!(joined, Joined::Done), "join was {joined:?}");
+    for f in ["a1.txt", "a2.txt", "b1.txt"] {
+        assert!(main_repo.join(f).exists(), "{f} did not join");
+    }
+}
+
+// The same join with a failing check: main takes nothing.
+#[test]
+fn a_join_of_two_parts_with_a_failing_check_gives_main_nothing() {
+    let t = Temp::new("join-two-parts-red");
+    let main_repo = repo(&t, "main");
+    let home = t.path("home");
+    let hands = Hands::open(&main_repo, &home).unwrap();
+    for name in ["a", "b", "join"] {
+        identity(&home.join(name));
+    }
+    let a = hands.copy(Agent::A);
+    let b = hands.copy(Agent::B);
+    write(&a, "a1.txt", "a1\n");
+    add(&a, "a1.txt");
+    let tip_a = commit(&a, "a one");
+    write(&b, "b1.txt", "b1\n");
+    add(&b, "b1.txt");
+    let tip_b = commit(&b, "b one");
+    let check = Check {
+        dir: ".".into(),
+        args: vec!["/bin/sh".into(), "-c".into(), "exit 1".into()],
+    };
+    let joined = hands
+        .join_parts(
+            &[
+                Part {
+                    agent: Agent::A,
+                    commits: 1,
+                    open: 1,
+                    tip: tip_a,
+                },
+                Part {
+                    agent: Agent::B,
+                    commits: 1,
+                    open: 1,
+                    tip: tip_b,
+                },
+            ],
+            std::slice::from_ref(&check),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert!(matches!(joined, Joined::Red { .. }), "join was {joined:?}");
+    for f in ["a1.txt", "b1.txt"] {
+        assert!(
+            !main_repo.join(f).exists(),
+            "{f} joined though the check failed"
+        );
+    }
 }
 
 // Fault 3: git ran the hooks found in a copy, so a hook an agent wrote ran

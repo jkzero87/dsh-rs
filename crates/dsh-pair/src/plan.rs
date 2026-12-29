@@ -114,9 +114,9 @@ impl Plan {
                 faults.push(format!("task {id}: shares file {file} with task {n}"));
             }
         }
-        // A task that another task proves must say what it gives, the way a
-        // task that another task needs must: one fault on the proved task,
-        // naming the tasks that prove it.
+        // Only one task may prove a task, and a task that another task proves
+        // must say what it gives, the way a task that another task needs must:
+        // one fault on the proved task, naming the tasks that prove it.
         let mut provers: Vec<Vec<usize>> = vec![Vec::new(); plan.tasks.len()];
         for (id, task) in plan.tasks.iter().enumerate() {
             if let Some(n) = task.proves
@@ -126,6 +126,16 @@ impl Plan {
             }
         }
         for (id, tasks) in provers.iter().enumerate() {
+            if tasks.len() > 1 {
+                let list = tasks
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                faults.push(format!(
+                    "task {id}: tasks {list} prove it, only one may"
+                ));
+            }
             if !tasks.is_empty() && plan.tasks[id].gives.trim().is_empty() {
                 let list = tasks
                     .iter()
@@ -170,8 +180,9 @@ impl Plan {
     /// be mixed up: "ALREADY DONE BY OTHER TASKS" lists what the task
     /// receives from the tasks it needs, "YOU MUST LEAVE" lists what it
     /// must leave itself. A task that proves another is told the code of
-    /// that task is written now from the same signatures, and a task that
-    /// is proved is told which test file to leave alone.
+    /// that task is written now from the same signatures, that every test
+    /// carries the sentence it checks, and a task that is proved is told
+    /// which test file to leave alone.
     pub fn brief(&self, id: usize) -> String {
         let task = &self.tasks[id];
         let mut parts: Vec<String> = Vec::new();
@@ -219,7 +230,7 @@ impl Plan {
         if let Some(n) = task.proves {
             let other = &self.tasks[n];
             parts.push(format!(
-                "ANOTHER AGENT WRITES THE CODE\nAnother agent is writing the code of task {n} right now, from the same signatures.\nTask {n}: {}\n{}\nThe signatures it leaves:\n{}\nWrite the tests of task {n}: they must compile and check what its request promises, not how it works inside. They may fail until the code of task {n} is joined, and that is expected. Never write the code of task {n}.",
+                "ANOTHER AGENT WRITES THE CODE\nAnother agent is writing the code of task {n} right now, from the same signatures.\nTask {n}: {}\n{}\nThe signatures it leaves:\n{}\nWrite the tests of task {n}: they must compile and check what its request promises, not how it works inside. They may fail until the code of task {n} is joined, and that is expected. Never write the code of task {n}. Every test has a short comment with the sentence of the request or the gives it checks. A behaviour the text does not promise is not tested.",
                 other.title, other.request, other.gives
             ));
         }

@@ -34,7 +34,7 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::hands::{Check, Hands, Joined};
+use crate::hands::{Check, Hands, Joined, Part};
 use crate::{Agent, Board, Join, Order, State, Task};
 
 /// What the model behind a pair does. The three calls block: the loop runs
@@ -172,7 +172,7 @@ impl Shared {
         }
         self.board.next(Agent::A) == Order::Wait
             && self.board.next(Agent::B) == Order::Wait
-            && self.board.next_join().is_none()
+            && self.board.next_joins().is_none()
     }
 }
 
@@ -606,19 +606,49 @@ fn fail(st: &mut Shared, agent: Agent, id: usize, title: &str, why: &str) {
     }
 }
 
-/// The job the join thread takes under the lock: the join and what its line
-/// entries turn into.
-struct Job {
-    join: Join,
+/// One part of the job the join thread takes under the lock: the agent, the
+/// entries it joins and what they turn into.
+struct PartJob {
+    agent: Agent,
+    /// The number of entries of this part.
+    count: usize,
+    /// The commits of those entries: what the hands take.
+    commits: usize,
     /// The commits of the line now.
     open: usize,
     /// The tip of the line: the last commit its caller counted.
     tip: String,
-    /// The first task of the join, for the event line.
+    /// The first task of the part, for the event line.
     head: usize,
     title: String,
-    /// The last task of the join: the one a failed join reports to.
-    last: usize,
+}
+
+/// The job the join thread takes under the lock: a join, a list of parts, at
+/// most one part per line. A normal join is a list of one part.
+struct Job {
+    parts: Vec<PartJob>,
+}
+
+/// The note a failed join gives the fix of a proving task: it replaces, for
+/// this fix only, the two rules of the house that block the fix from
+/// touching what it proves.
+fn proves_note(n: usize) -> String {
+    format!(
+        "THIS TASK PROVES TASK {n}\n\
+         This fix replaces, for this fix only, the two rules \"Change only these files\" and \"Never write the code of task {n}\".\n\
+         For each failing test, first quote the sentence of the request or the gives of task {n} that supports what the test expects.\n\
+         If no sentence supports it, the test is wrong: correct the test. If a sentence supports it, the code is wrong: correct the code.\n\
+         Never weaken a test only to make it pass."
+    )
+}
+
+/// Puts the proves note at the start of the report when the task that takes
+/// it proves another. The note is only for a failed join, never for a review.
+fn with_proves_note(board: &Board, target: usize, body: String) -> String {
+    match board.task(target).proves {
+        Some(n) => format!("{}\n{}", proves_note(n), body),
+        None => body,
+    }
 }
 
 /// The join thread: joins the lines.
@@ -641,43 +671,54 @@ fn join_thread<E>(
                 if st.stop.is_some() || st.over() {
                     return;
                 }
-                match st.board.next_join() {
-                    // next_join gives count >= 1, and the entries mirror the
-                    // board's line, so both ends of the start are there.
-                    Some(join) if st.busy[join.agent.index()] => {
-                        // The agent is in a write or a fix step on this
-                        // line: wait for it to end, then look again.
+                match st.board.next_joins() {
+                    // Wait while the agent of any part is busy on its line.
+                    Some(parts) if parts.iter().any(|j| st.busy[j.agent.index()]) => {
                         st = cv
                             .wait_while(st, |st| {
-                                st.stop.is_none() && st.busy[join.agent.index()]
+                                st.stop.is_none()
+                                    && st
+                                        .board
+                                        .next_joins()
+                                        .map(|ps| ps.iter().any(|j| st.busy[j.agent.index()]))
+                                        .unwrap_or(false)
                             })
                             .expect("a thread panicked while holding the lock");
                     }
-                    Some(join) => {
-                        st.running += 1;
-                        st.joins_running[join.agent.index()] += 1;
+                    Some(parts) => {
+                        // Mark a join as running on the line of every part.
+                        for j in &parts {
+                            st.running += 1;
+                            st.joins_running[j.agent.index()] += 1;
+                        }
                         cv.notify_all();
-                        let entries = &st.entries[join.agent.index()];
-                        let (head, _) = entries[0];
-                        let (last, _) = entries[join.count - 1];
-                        let title = st.board.task(head).title.clone();
-                        break Job {
-                            join,
-                            open: st.open_commits(join.agent),
-                            tip: st.tips[join.agent.index()]
-                                .clone()
-                                .expect("a line with a join has a tip"),
-                            head,
-                            title,
-                            last,
-                        };
+                        let part_jobs = parts
+                            .iter()
+                            .map(|j| {
+                                let entries = &st.entries[j.agent.index()];
+                                let (head, _) = entries[0];
+                                let title = st.board.task(head).title.clone();
+                                PartJob {
+                                    agent: j.agent,
+                                    count: j.count,
+                                    commits: entries[..j.count].iter().map(|(_, c)| *c).sum(),
+                                    open: st.open_commits(j.agent),
+                                    tip: st.tips[j.agent.index()]
+                                        .clone()
+                                        .expect("a line with a join has a tip"),
+                                    head,
+                                    title,
+                                }
+                            })
+                            .collect();
+                        break Job { parts: part_jobs };
                     }
                     None => {
                         st = cv
                             .wait_while(st, |st| {
                                 st.stop.is_none()
                                     && !st.over()
-                                    && st.board.next_join().is_none()
+                                    && st.board.next_joins().is_none()
                             })
                             .expect("a thread panicked while holding the lock");
                     }
@@ -685,48 +726,69 @@ fn join_thread<E>(
             }
         };
         // The join runs with the lock released.
+        let head = &job.parts[0];
         on_event(&Event {
-            agent: job.join.agent,
+            agent: head.agent,
             what: What::Join,
             started: true,
-            id: job.head,
-            title: job.title.clone(),
+            id: head.head,
+            title: head.title.clone(),
         });
-        let result = hands.join(
-            job.join.agent,
-            job.join.count,
-            job.open,
-            &job.tip,
+        let result = hands.join_parts(
+            &job
+                .parts
+                .iter()
+                .map(|p| Part {
+                    agent: p.agent,
+                    commits: p.commits,
+                    open: p.open,
+                    tip: p.tip.clone(),
+                })
+                .collect::<Vec<Part>>(),
             checks,
             limit,
         );
         {
             let mut st = lock.lock().unwrap();
-            st.running -= 1;
-            st.joins_running[job.join.agent.index()] -= 1;
+            for p in &job.parts {
+                st.running -= 1;
+                st.joins_running[p.agent.index()] -= 1;
+            }
+            let joins: Vec<Join> = job
+                .parts
+                .iter()
+                .map(|p| Join {
+                    agent: p.agent,
+                    count: p.count,
+                })
+                .collect();
             match result {
                 Ok(Joined::Done) => {
                     st.board
-                        .joined(job.join)
+                        .joined_parts(&joins)
                         .expect("a ToJoin start joins");
-                    st.entries[job.join.agent.index()].drain(..job.join.count);
+                    for p in &job.parts {
+                        st.entries[p.agent.index()].drain(..p.count);
+                    }
                     st.joins += 1;
                 }
                 Ok(Joined::Conflict(files)) => {
-                    st.board
-                        .join_failed(job.join)
+                    // Only one task takes the failure, and the files become
+                    // its report.
+                    let target = st
+                        .board
+                        .join_failed_parts(&joins)
                         .expect("a ToJoin start fails the join");
-                    // The files become the report for the fix of the last
-                    // task of that join.
-                    st.reports[job.last] = Some(files.join(", "));
+                    st.reports[target] = Some(with_proves_note(&st.board, target, files.join(", ")));
                 }
                 Ok(Joined::Red { tail, .. }) => {
-                    st.board
-                        .join_failed(job.join)
+                    // Only one task takes the failure, and the tail becomes
+                    // its report.
+                    let target = st
+                        .board
+                        .join_failed_parts(&joins)
                         .expect("a ToJoin start fails the join");
-                    // The tail becomes the report for the fix of the last
-                    // task of that join.
-                    st.reports[job.last] = Some(tail);
+                    st.reports[target] = Some(with_proves_note(&st.board, target, tail));
                 }
                 Ok(Joined::Blocked(why)) => {
                     // The main repo could not take the join: stop.
@@ -738,11 +800,11 @@ fn join_thread<E>(
             }
         }
         on_event(&Event {
-            agent: job.join.agent,
+            agent: head.agent,
             what: What::Join,
             started: false,
-            id: job.head,
-            title: job.title,
+            id: head.head,
+            title: head.title.clone(),
         });
         cv.notify_all();
     }

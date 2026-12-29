@@ -94,16 +94,7 @@ impl Worker for PairWorker {
     }
 
     fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<(), String> {
-        let mut prompt = fix_prompt(&self.plan.brief(task.id), report);
-        // The fix of a proving task may change the tests or the files of
-        // what it proves: the request and the gives of that task decide
-        // which of the two is wrong, and a test is never weakened to make
-        // it pass.
-        if let Some(n) = self.plan.tasks[task.id].proves {
-            prompt.push_str(&format!(
-                "\n\nTHIS TASK PROVES TASK {n}\nThis task proves task {n}, whose code is written from the same signatures. The fix may change the tests or the files of task {n}. Decide by the request and the gives of task {n} which of the two is wrong. Never weaken a test to make it pass."
-            ));
-        }
+        let prompt = fix_prompt(&self.plan.brief(task.id), report);
         agent_step(
             &self.bin,
             copy,

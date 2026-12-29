@@ -529,3 +529,171 @@ fn a_join_of_an_approved_task_does_not_wait_for_the_workers_next_task() {
     assert!(msgs[1].starts_with("0 written by "), "log: {log}");
     assert!(msgs[2].starts_with("1 written by "), "log: {log}");
 }
+
+/// A worker that leaves two commits in the one task it is given.
+struct TwoCommitWorker;
+
+impl Worker for TwoCommitWorker {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<(), String> {
+        append(
+            copy,
+            &task.files[0],
+            &format!("first line of {} written by {agent:?}\n", task.id),
+        );
+        append(
+            copy,
+            &task.files[0],
+            &format!("second line of {} written by {agent:?}\n", task.id),
+        );
+        Ok(())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_task_with_two_commits_joins_both_of_them() {
+    let t = Temp::new("two-commits");
+    let (main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    let base = git(&main_repo, &["rev-parse", "HEAD"]).trim().to_string();
+    let summary = run(
+        &hands,
+        board,
+        &TwoCommitWorker,
+        &[],
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Joined);
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    // The line entry carries two commits; main must take both of them.
+    let count = git(&main_repo, &["rev-list", "--count", &format!("{base}..HEAD")])
+        .trim()
+        .parse::<usize>()
+        .unwrap();
+    assert_eq!(count, 2, "main took {count} commits of the task");
+    let text = read(&main_repo.join("one.txt"));
+    assert!(text.contains("first line"), "one.txt was: {text}");
+    assert!(text.contains("second line"), "one.txt was: {text}");
+}
+// Fault 3: a failed join gives the fix of a proving task a note that
+// replaces, for this fix only, the two house rules; a review with faults does
+// not. The worker of the first half leaves a marker the check rejects, so the
+// join of the proving task fails once, and its fix removes the marker.
+struct NoteWorker {
+    reports: Mutex<Vec<String>>,
+}
+
+impl Worker for NoteWorker {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<(), String> {
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        if task.id == 1 {
+            append(copy, "fail.marker", "x\n");
+        }
+        Ok(())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, copy: &Path, _task: &Task, report: &str) -> Result<(), String> {
+        self.reports.lock().unwrap().push(report.to_string());
+        // The fix removes the marker, so the join passes the second time.
+        let marker = copy.join("fail.marker");
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap();
+            git(copy, &["add", "-A"]);
+            git(copy, &["commit", "-qm", "remove marker"]);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failed_join_gives_the_note_and_a_review_with_faults_does_not() {
+    // The failed join: the proving task's join fails, its fix gets the note.
+    let t = Temp::new("join-note");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("code", vec!["code.txt".into()], vec![], false).unwrap();
+    board.add("tests", vec!["tests.txt".into()], vec![], false).unwrap();
+    board.set_proves(1, 0).unwrap();
+    let worker = NoteWorker {
+        reports: Mutex::new(Vec::new()),
+    };
+    let check = Check {
+        dir: ".".into(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "if [ -f fail.marker ]; then echo marker present >&2; exit 1; else exit 0; fi"
+                .into(),
+        ],
+    };
+    let (_saw, on_event) = events();
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        std::slice::from_ref(&check),
+        Duration::from_secs(60),
+        on_event,
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Joined);
+    assert_eq!(summary.board.state(1), State::Joined);
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    let reports = worker.reports.lock().unwrap().clone();
+    assert_eq!(reports.len(), 1, "fixes: {reports:?}");
+    assert!(
+        reports[0].starts_with("THIS TASK PROVES TASK 0"),
+        "report was: {}",
+        reports[0]
+    );
+    // The review with faults: the fix gets the report, without the note.
+    let t2 = Temp::new("review-note");
+    let (_main2, hands2) = setup(&t2);
+    let mut board2 = Board::new();
+    board2.add("code", vec!["code.txt".into()], vec![], false).unwrap();
+    board2.add("tests", vec!["tests.txt".into()], vec![], true).unwrap();
+    board2.set_proves(1, 0).unwrap();
+    let mut script = Script::new(2);
+    script.verdicts[1] = Some("fault: the test is wrong".into());
+    let (_saw2, on_event2) = events();
+    let summary2 = run(&hands2, board2, &script, &[], Duration::from_secs(60), on_event2).unwrap();
+    assert_eq!(summary2.board.state(1), State::Joined);
+    let fixes = script.calls(What::Fix, 1);
+    assert_eq!(fixes.len(), 1, "fixes: {fixes:?}");
+    assert_eq!(fixes[0].1, "fault: the test is wrong");
+    assert!(
+        !fixes[0].1.contains("THIS TASK PROVES"),
+        "report was: {}",
+        fixes[0].1
+    );
+}

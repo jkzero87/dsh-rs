@@ -352,3 +352,197 @@ fn the_tests_never_join_before_what_they_prove_also_when_it_fails_its_join() {
     b.joined(Join { agent: Agent::A, count: 1 }).unwrap();
     assert_eq!(b.state(1), State::Joined);
 }
+
+/// The crossed-lines example of the fault: code 1, tests 2 proves 1, code 3,
+/// tests 4 proves 3, with ids shifted to start at 0 (0=code, 1=tests proves 0,
+/// 2=code, 3=tests proves 2). Line A is [0, 3, 0] because 0 was fixed after
+/// its review, line B is [1, 2], all ToJoin. No single line has a start, so
+/// [`Board::next_join`] is None forever; the two parts join together and every
+/// task ends Joined.
+#[test]
+fn the_crossed_lines_example_ends_with_every_task_joined() {
+    let mut b = Board::new();
+    add(&mut b, &["c0"], vec![], true);    // 0 code, reviewed
+    add(&mut b, &["t1"], vec![], false);   // 1 tests proves 0
+    add(&mut b, &["c2"], vec![1], false);  // 2 code, needs 1 so A writes 3 first
+    add(&mut b, &["t3"], vec![], false);   // 3 tests proves 2
+    b.set_proves(1, 0).unwrap();
+    b.set_proves(3, 2).unwrap();
+    let seq: &[(Agent, Order)] = &[
+        (Agent::A, Order::Write(0)),
+        (Agent::A, Order::Write(3)),
+        (Agent::B, Order::Review(0)),
+        (Agent::A, Order::Fix(0)),
+        (Agent::B, Order::Write(1)),
+        (Agent::B, Order::Write(2)),
+    ];
+    for (agent, order) in seq {
+        assert_eq!(b.next(*agent), *order, "next({agent:?})");
+        b.start(*agent, *order).unwrap();
+        match order {
+            Order::Write(id) => b.written(*id, vec![]).unwrap(),
+            Order::Review(id) => b.reviewed(*id, true).unwrap(),
+            Order::Fix(id) => b.fixed(*id).unwrap(),
+            Order::Wait => {}
+        }
+    }
+    assert_eq!(b.line(Agent::A), &[0, 3, 0]);
+    assert_eq!(b.line(Agent::B), &[1, 2]);
+    // The deadlock: no single line has a start.
+    assert_eq!(b.next_join(), None);
+    // The two parts: A's [0, 3, 0] and B's [1, 2], A first (its first id is
+    // lower). Every proving task has what it proves in the other part.
+    assert_eq!(
+        b.next_joins(),
+        Some(vec![
+            Join { agent: Agent::A, count: 3 },
+            Join { agent: Agent::B, count: 2 },
+        ])
+    );
+    let joins = b.next_joins().unwrap();
+    b.joined_parts(&joins).unwrap();
+    for id in 0..4 {
+        assert_eq!(b.state(id), State::Joined, "task {id}");
+    }
+}
+
+/// The line [tests, code] of one agent joins: B writes a tests task that
+/// proves a code task already Joined, then a code task, so B's line is
+/// [tests, code]. The order inside the join does not matter, and the single
+/// part joins.
+#[test]
+fn the_tests_and_code_line_of_one_agent_joins() {
+    let mut b = Board::new();
+    add(&mut b, &["c0"], vec![], false);  // 0 code
+    add(&mut b, &["t1"], vec![], false);  // 1 tests proves 0
+    add(&mut b, &["c2"], vec![], false);  // 2 code
+    b.set_proves(1, 0).unwrap();
+    // A writes and joins the code; B then writes the tests and a code task.
+    assert_eq!(b.next(Agent::A), Order::Write(0));
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    b.written(0, vec![]).unwrap();
+    assert_eq!(b.next_join(), Some(Join { agent: Agent::A, count: 1 }));
+    b.joined(Join { agent: Agent::A, count: 1 }).unwrap();
+    assert_eq!(b.next(Agent::B), Order::Write(1));
+    b.start(Agent::B, Order::Write(1)).unwrap();
+    b.written(1, vec![]).unwrap();
+    assert_eq!(b.next(Agent::B), Order::Write(2));
+    b.start(Agent::B, Order::Write(2)).unwrap();
+    b.written(2, vec![]).unwrap();
+    // B's line is [tests, code]: the tests prove a code already Joined.
+    assert_eq!(b.line(Agent::B), &[1, 2]);
+    assert_eq!(b.next_join(), Some(Join { agent: Agent::B, count: 2 }));
+    b.joined(Join { agent: Agent::B, count: 2 }).unwrap();
+    assert_eq!(b.state(1), State::Joined);
+    assert_eq!(b.state(2), State::Joined);
+}
+
+
+
+
+
+// A second random run, this time with proves in it: reviews that find faults
+// and joins that fail at most once per task. Every task ends Joined.
+#[test]
+fn ten_thousand_random_boards_with_proves_end_every_task_joined() {
+    let mut rng = Rng::new(0x2026_1226);
+    for run in 0..10_000 {
+        let count = 1 + rng.below(14) as usize; // 1 to 14 tasks
+        let mut board = Board::new();
+        let mut task_files: Vec<Vec<String>> = Vec::new();
+        // Decide the proves relations first: 30% of the tasks prove a lower id.
+        // A task that is proved gets no needs, so it stays foundational code
+        // and is never blocked behind a prover that waits for it.
+        let mut proves: Vec<Option<usize>> = vec![None; count];
+        let mut proved = vec![false; count];
+        for id in 1..count {
+            if rng.chance(30) {
+                let n = rng.below(id as u64) as usize;
+                // No proves chains: the task proved is not itself a prover, so
+                // a proving task never waits behind another proving task.
+                if proves[n].is_none() {
+                    proves[id] = Some(n);
+                    proved[n] = true;
+                }
+            }
+        }
+        for id in 0..count {
+            // One or two files among the six.
+            let want = 1 + rng.below(2) as usize;
+            let mut fs: Vec<String> = Vec::new();
+            while fs.len() < want {
+                let f = format!("f{}", rng.below(6));
+                if !fs.contains(&f) {
+                    fs.push(f);
+                }
+            }
+            // Needs among up to four ids before this one, except for a proved
+            // task, which stays unblocked.
+            let mut needs: Vec<usize> = Vec::new();
+            if id > 0 && !proved[id] && rng.chance(40) {
+                let lo = id.saturating_sub(4);
+                let span = id - lo;
+                let want = (1 + rng.below(2) as usize).min(span);
+                while needs.len() < want {
+                    let c = lo + rng.below(span as u64) as usize;
+                    if !needs.contains(&c) {
+                        needs.push(c);
+                    }
+                }
+            }
+            board
+                .add(&format!("task {id}"), fs.clone(), needs, true)
+                .unwrap();
+            task_files.push(fs);
+        }
+        for id in 0..count {
+            if let Some(n) = proves[id] {
+                board.set_proves(id, n).unwrap();
+            }
+        }
+        // Drive the board: each agent takes one order at a time, then the joins
+        // run. A join fails at most once per task, so no task reaches Stuck.
+        let mut join_failed = vec![false; count];
+        let mut steps = 0usize;
+        while !(0..count).all(|id| board.state(id) == State::Joined) {
+            steps += 1;
+            assert!(steps < 1000, "run {run}: the board made no progress");
+            for agent in [Agent::A, Agent::B] {
+                match board.next(agent) {
+                    Order::Write(id) => {
+                        board.start(agent, Order::Write(id)).unwrap();
+                        board.written(id, task_files[id].clone()).unwrap();
+                    }
+                    Order::Review(id) => {
+                        board.start(agent, Order::Review(id)).unwrap();
+                        board.reviewed(id, rng.chance(40)).unwrap();
+                    }
+                    Order::Fix(id) => {
+                        board.start(agent, Order::Fix(id)).unwrap();
+                        board.fixed(id).unwrap();
+                    }
+                    Order::Wait => {}
+                }
+            }
+            if let Some(joins) = board.next_joins() {
+                let ids: Vec<usize> = joins
+                    .iter()
+                    .flat_map(|j| board.line(j.agent)[..j.count].to_vec())
+                    .collect();
+                if ids.iter().all(|id| !join_failed[*id]) && rng.chance(20) {
+                    let target = board.join_failed_parts(&joins).unwrap();
+                    join_failed[target] = true;
+                } else {
+                    board.joined_parts(&joins).unwrap();
+                }
+            }
+        }
+        for id in 0..count {
+            assert_eq!(
+                board.state(id),
+                State::Joined,
+                "run {run}: task {id} did not join"
+            );
+        }
+    }
+}

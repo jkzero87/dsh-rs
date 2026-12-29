@@ -89,6 +89,16 @@ pub struct Work {
     pub head: String,
 }
 
+/// One part of a join: the first `commits` of the `open` commits of one
+/// agent's line, ending at `tip`. A join is a list of parts, at most one part
+/// per line; a normal join is a list of one part.
+pub struct Part {
+    pub agent: Agent,
+    pub commits: usize,
+    pub open: usize,
+    pub tip: String,
+}
+
 /// The hands: the main repo and the folder that holds the three clones.
 pub struct Hands {
     main_repo: PathBuf,
@@ -303,16 +313,17 @@ impl Hands {
         Ok(())
     }
 
-    /// Joins the first `count` of the `open` commits of one agent's line:
+    /// Joins the commits of every part, in order, and runs the checks once:
     ///
     /// 1. In the join copy: fetch origin main, forced detached checkout of
     ///    it, `git clean -fd`.
-    /// 2. Fetch tip — the last commit the caller counted — from the agent's
-    ///    copy and cherry-pick the first `count` of the `open` commits that
-    ///    end there, oldest first. The fetch works even after a rebase left
-    ///    tip off the branch. On a conflict note the files, abort and
-    ///    return [`Joined::Conflict`]; every failure path aborts the
-    ///    cherry-pick. `--allow-empty --keep-redundant-commits` keep a
+    /// 2. For each part: fetch its tip — the last commit the caller counted —
+    ///    from its agent's copy and collect the first `commits` of the
+    ///    `open` commits that end there, oldest first. The fetch works even
+    ///    after a rebase left tip off the branch. The picks of every part go
+    ///    into one cherry-pick, in part order. On a conflict note the files,
+    ///    abort and return [`Joined::Conflict`]; every failure path aborts
+    ///    the cherry-pick. `--allow-empty --keep-redundant-commits` keep a
     ///    commit whose change is already in main from stopping the pick as
     ///    empty.
     /// 3. Run each check in order, its output appended to home/join.log.
@@ -328,12 +339,9 @@ impl Hands {
     /// 5. [`Joined::Done`].
     ///
     /// The main repo changes only in step 4. Nothing is pushed.
-    pub fn join(
+    pub fn join_parts(
         &self,
-        agent: Agent,
-        count: usize,
-        open: usize,
-        tip: &str,
+        parts: &[Part],
         checks: &[Check],
         limit: Duration,
     ) -> Result<Joined, String> {
@@ -346,34 +354,39 @@ impl Hands {
             let base = git(&join_dir, &["rev-parse", "FETCH_HEAD"])?.trim().to_string();
             git(&join_dir, &["checkout", "--detach", "--force", &base])?;
             git(&join_dir, &["clean", "-fd"])?;
-            // 2. Cherry-pick the first `count` of the open commits that
-            // end at the tip the caller counted, oldest first. The fetch
-            // reads the tip itself, never the end of the agent's branch
-            // main, that agent may have committed since the count.
-            let agent_dir = self.copy(agent);
-            git(
-                &join_dir,
-                &[OsStr::new("fetch"), agent_dir.as_os_str(), OsStr::new(tip)],
-            )?;
-            let line_head = tip.to_string();
+            // 2. Collect the commits of every part, in part order, oldest
+            // first. The fetch reads each tip itself, never the end of the
+            // agent's branch main, that agent may have committed since the
+            // count.
             let mut picks: Vec<String> = Vec::new();
-            if open > 0 && count > 0 {
-                let list = git(
+            for part in parts {
+                let agent_dir = self.copy(part.agent);
+                git(
                     &join_dir,
                     &[
-                        "rev-list",
-                        "--reverse",
-                        "--max-count",
-                        &open.to_string(),
-                        &line_head,
+                        OsStr::new("fetch"),
+                        agent_dir.as_os_str(),
+                        OsStr::new(&part.tip),
                     ],
                 )?;
-                picks = list
-                    .lines()
-                    .map(|l| l.trim().to_string())
-                    .filter(|l| !l.is_empty())
-                    .take(count)
-                    .collect();
+                if part.open > 0 && part.commits > 0 {
+                    let list = git(
+                        &join_dir,
+                        &[
+                            "rev-list",
+                            "--reverse",
+                            "--max-count",
+                            &part.open.to_string(),
+                            &part.tip,
+                        ],
+                    )?;
+                    picks.extend(
+                        list.lines()
+                            .map(|l| l.trim().to_string())
+                            .filter(|l| !l.is_empty())
+                            .take(part.commits),
+                    );
+                }
             }
             if !picks.is_empty() {
                 let mut args: Vec<String> = vec![
@@ -442,6 +455,29 @@ impl Hands {
             git(&self.main_repo, &["merge", "--ff-only", "FETCH_HEAD"])?;
             return Ok(Joined::Done);
         }
+    }
+
+    /// Joins the first `count` of the `open` commits of one agent's line,
+    /// ending at `tip`: a join of one part. See [`Hands::join_parts`].
+    pub fn join(
+        &self,
+        agent: Agent,
+        count: usize,
+        open: usize,
+        tip: &str,
+        checks: &[Check],
+        limit: Duration,
+    ) -> Result<Joined, String> {
+        self.join_parts(
+            &[Part {
+                agent,
+                commits: count,
+                open,
+                tip: tip.to_string(),
+            }],
+            checks,
+            limit,
+        )
     }
 }
 

@@ -14,7 +14,7 @@ SCHEMA
 - minutes: the writing time of the task, above 0.
 - review: whether the other agent reviews it; may be missing, then true.
 - gives: the exact signatures the task leaves for the tasks that need it; may be missing, then empty.
-- proves: the id of the task whose code this one tests; may be missing, then none. The proved task must be a lower id, must not be in needs, must not prove another task itself, must not share a file with this one and must say what it gives.
+- proves: the id of the task whose code this one tests; may be missing, then none. The proved task must be a lower id, must not be in needs, must not prove another task itself, must not share a file with this one, must be proved by only one task and must say what it gives.
 
 RULES FOR THE SPLIT
 - An agent starts every task from zero and must read the code first, so a task has to be big enough to be worth that. Join small pieces. Do not split for the sake of splitting; a goal that is one piece is a plan with one task.
@@ -22,6 +22,7 @@ RULES FOR THE SPLIT
 - A file has one owner. When several tasks would touch the same file, one task owns it and the others need that task.
 - When many tasks depend on the same new names, the first task can make the new files with their exact signatures and empty bodies, so everything compiles and the others can start at the same time.
 - A task may prove another one: it writes the tests of the proved task, from the signatures the proved task leaves. First a short task with the exact signatures and empty bodies; then, for each piece big enough, one task for the code and one that proves it. The code task still runs the existing tests but does not write the new ones. A small piece stays one task with its own tests.
+- The proved task is read by two agents that never see each other, so signatures alone are not enough: its request names the exact data structures and fields it uses, says what happens in the edge cases and in each error, and gives at least one example with input and expected output.
 - gives has the exact signatures, complete enough to write code against them without seeing the other file. How the task works inside goes in request, not in gives.
 - A task needs another one only when it truly cannot start without it.
 - The agent that does the task sees only its title, request, files, what it receives and what it must leave. request says what to build, how it behaves, which errors it handles and which tests prove it.

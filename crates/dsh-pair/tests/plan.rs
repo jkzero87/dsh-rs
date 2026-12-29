@@ -421,6 +421,20 @@ fn every_prove_fault_is_found() {
     assert!(Plan::parse(text).is_ok());
 }
 
+// Fault 4: two tasks that prove the same task are a fault.
+#[test]
+fn two_tasks_that_prove_the_same_task_are_a_fault() {
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "fn a()"},
+      {"title": "t1", "request": "r", "files": ["b.rs"], "minutes": 1, "proves": 0},
+      {"title": "t2", "request": "r", "files": ["c.rs"], "minutes": 1, "proves": 0}
+    ]}"#;
+    assert_eq!(
+        Plan::parse(text).unwrap_err(),
+        vec!["task 0: tasks 1, 2 prove it, only one may"]
+    );
+}
+
 #[test]
 fn one_agent_alone_still_finishes_a_plan_with_a_proving_task() {
     let text = r#"{"goal": "g", "tasks": [
