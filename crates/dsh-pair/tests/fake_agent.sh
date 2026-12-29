@@ -2,9 +2,9 @@
 # fake_agent — the fake agent the dsh-pair tests use, never a model.
 # argv: exec --cwd DIR --effort high --base-url URL [--max-steps N] TASK,
 # TASK is the last argument. Behavior by URL substring, in this order:
-# plan-once-bad, plan-fenced, plan, fault-write, review-fault, review-bad,
-# review-once-bad, review-twice-bad, fail, slow, leaves, write-once, write;
-# any other URL prints the TASK text.
+# plan-chained-once, plan-chained, plan-once-bad, plan-fenced, plan,
+# fault-write, review-fault, review-bad, review-once-bad, review-twice-bad,
+# fail, slow, leaves, write-once, write; any other URL prints the TASK text.
 set -u
 
 [ "${1:-}" = "exec" ] || {
@@ -40,8 +40,38 @@ while [ $# -gt 0 ]; do
 done
 
 PLAN='{"goal": "ship", "tasks": [{"title": "one", "request": "r", "files": ["a.txt"], "minutes": 1, "review": false}, {"title": "two", "request": "r", "files": ["b.txt"], "minutes": 1, "review": false}]}'
+# The chained plan: two tasks of one minute each, the second needing the
+# first. It parses with no fault other than the waiting one: total 2,
+# longest 2, ratio 1.0, under 1.6.
+CHAIN='{"goal": "ship", "tasks": [{"title": "one", "request": "r", "files": ["a.txt"], "minutes": 1, "review": false, "gives": "a.txt"}, {"title": "two", "request": "r", "files": ["b.txt"], "needs": [0], "minutes": 1, "review": false, "gives": "b.txt"}]}'
 
 case "$url" in
+*plan-chained-once*)
+    # The first answer is the chained plan, which parses with only the
+    # waiting fault; every later answer is the normal PLAN, which the
+    # loop accepts without the fault.
+    count_file="$cwd/.fake-count"
+    n=$(cat "$count_file" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" >"$count_file"
+    # The prompt of this call, so a test can read what the loop sent back.
+    printf '%s\n@@@\n' "$task" >>"$cwd/.fake-prompts"
+    if [ "$n" -eq 1 ]; then
+        printf '%s\n' "$CHAIN"
+    else
+        printf '%s\n' "$PLAN"
+    fi
+    ;;
+*plan-chained*)
+    # Every answer is the chained plan: the loop keeps the candidate and
+    # accepts it with the warning when the tries run out.
+    count_file="$cwd/.fake-count"
+    n=$(cat "$count_file" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" >"$count_file"
+    printf '%s\n@@@\n' "$task" >>"$cwd/.fake-prompts"
+    printf '%s\n' "$CHAIN"
+    ;;
 *plan-once-bad*)
     count_file="$cwd/.fake-count"
     n=$(cat "$count_file" 2>/dev/null || echo 0)

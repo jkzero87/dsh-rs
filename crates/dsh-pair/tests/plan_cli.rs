@@ -2,8 +2,10 @@
 //! passes is written and parses, the faults go back once when the first
 //! answer is bad, the answer inside a fence is taken from its braces, the
 //! second prompt holds the first answer and its faults, an answer that is
-//! never JSON faults after 3 sends, and an option without its value is the
-//! usage — every option is optional with the default of `defaults`.
+//! never JSON faults after 3 sends, the chained plan that leaves one agent
+//! waiting is repaired by the second answer or accepted with the warning
+//! when it never improves, and an option without its value is the usage —
+//! every option is optional with the default of `defaults`.
 
 use dsh_pair::plancmd::cmd;
 use std::path::PathBuf;
@@ -11,6 +13,11 @@ use std::path::PathBuf;
 /// The fake agent of the tests.
 fn fake() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.sh"))
+}
+
+/// The real binary of the tests.
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_dsh-pair"))
 }
 
 /// A temp folder, removed when the test ends.
@@ -44,6 +51,8 @@ impl Temp {
             ".fake-count\n.fake-prompts\nfake.txt\n",
         )
         .unwrap();
+        // The home of the tests, temporary: never the real ~/dsh-pair-home.
+        std::fs::create_dir_all(root.join("home")).unwrap();
         Temp { root }
     }
 
@@ -55,6 +64,8 @@ impl Temp {
         vec![
             "--repo".into(),
             self.root.display().to_string(),
+            "--home".into(),
+            self.root.join("home").display().to_string(),
             "--agent-bin".into(),
             fake().display().to_string(),
             "--url".into(),
@@ -131,6 +142,85 @@ fn the_faults_go_back_three_times() {
         err.contains("expected value"),
         "the faults are missing: {err}"
     );
+}
+
+/// The chained plan — two tasks of one minute each, the second needing the
+/// first — parses with only the waiting fault: the fault goes back once
+/// with the chain named and the repair guidance, and the second answer,
+/// the normal plan, is accepted.
+#[test]
+fn the_chained_plan_is_repaired_in_the_second_try() {
+    let t = Temp::new("chained-once");
+    cmd(t.args("fake:plan-chained-once")).unwrap();
+    let text = std::fs::read_to_string(t.root.join("plan.json")).unwrap();
+    let plan = dsh_pair::plan::Plan::parse(&text).unwrap();
+    assert_eq!(plan.goal, "ship");
+    assert_eq!(plan.tasks.len(), 2);
+    let prompts = std::fs::read_to_string(t.root.join(".fake-prompts")).unwrap();
+    let mut calls: Vec<&str> = prompts.split("\n@@@\n").collect();
+    calls.pop(); // the empty part after the last @@@
+    assert_eq!(calls.len(), 2, "the loop ran {} times", calls.len());
+    assert!(
+        calls[1].contains("task 0 (one)") && calls[1].contains("task 1 (two)"),
+        "the fault does not name the chain: {}",
+        calls[1]
+    );
+    assert!(
+        calls[1].contains("empty bodies"),
+        "the repair guidance is missing: {}",
+        calls[1]
+    );
+}
+
+/// The chained plan every time: the loop keeps the candidate and, when the
+/// tries run out, accepts it with one warning line on stderr — the plan
+/// written is the chained plan. The same temp repo then runs the real
+/// binary, which ends the same way.
+#[test]
+fn the_plan_that_never_improves_is_accepted_with_the_warning() {
+    let t = Temp::new("chained");
+    cmd(t.args("fake:plan-chained")).unwrap();
+    let prompts = std::fs::read_to_string(t.root.join(".fake-prompts")).unwrap();
+    let mut calls: Vec<&str> = prompts.split("\n@@@\n").collect();
+    calls.pop(); // the empty part after the last @@@
+    assert_eq!(calls.len(), 4, "the loop ran {} times", calls.len());
+    let text = std::fs::read_to_string(t.root.join("plan.json")).unwrap();
+    let plan = dsh_pair::plan::Plan::parse(&text).unwrap();
+    assert_eq!(plan.goal, "ship");
+    assert_eq!(plan.tasks.len(), 2);
+    assert_eq!(plan.tasks[1].needs, vec![0]);
+    // The real binary in the same temp repo: exit success, the one warning
+    // line on stderr, and the plan it writes parses.
+    let out = std::process::Command::new(bin())
+        .args([
+            "plan",
+            "--repo",
+            t.root.to_str().unwrap(),
+            "--home",
+            t.root.join("home").to_str().unwrap(),
+            "--agent-bin",
+            fake().to_str().unwrap(),
+            "--url",
+            "fake:plan-chained",
+            "--out",
+            t.arg("plan.json").as_str(),
+            "ship it",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "plan failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.trim(),
+        "dsh-pair: the plan leaves one agent waiting, accepted anyway at best 1.00x",
+        "the one warning line is missing or there is more: {stderr}"
+    );
+    let text = std::fs::read_to_string(t.root.join("plan.json")).unwrap();
+    dsh_pair::plan::Plan::parse(&text).unwrap();
 }
 
 /// Every option of plan is optional; an option without its value is the
