@@ -102,16 +102,21 @@ when the change does it, and `- <the thing> => MISSING` when it does not
 `FAULTS: <number>` with the list of faults above it. A thing that is
 MISSING is a fault and is counted in the FAULTS line.
 
-The program judges the answer against that rule. A complete REQUESTED:
-list ending in `FAULTS: none` is clean. `FAULTS: <number>` of 1 or more
-is a review with faults, and the whole answer is kept as the report for
-the fix. `FAULTS: none` with any line ending in `=> MISSING` is a review
-with faults too. An answer with no REQUESTED: list, or with an empty
-one, is not a verdict, and neither is one with no FAULTS line, a 0, or
-words after the number: such an answer is sent back to the reviewer once
-more, with its own answer and what is wrong with it; a second answer
-that is not a verdict fails the review — the task is dropped and
-counted, and the second failure of the same task stops the run.
+The program judges the content, not the form. The verdict is the last
+line that starts with `FAULTS:`, wherever it is; the lines after it are
+part of the report. `FAULTS: <number>` of 1 or more is a review with
+faults and needs no REQUESTED list: the whole answer is kept as the
+report for the fix, and a fault is never thrown away for its form.
+`FAULTS: none` stays strict: it needs a REQUESTED list with at least one
+item — an item may use `=>`, `->`, an em dash or `: ` before the file and
+line — and any item ending in MISSING is a fault, so the review has
+faults. No FAULTS line, a 0, or words after the number is not a verdict:
+the answer is sent back to the reviewer once more — the review is not
+started again: the answer and what is wrong with it go back, and the
+agent is asked only to rewrite that answer in the right form, without
+opening files or running commands; a second answer that is not a verdict
+fails the review — the task is dropped and counted, and the second
+failure of the same task stops the run.
 
 ## report
 

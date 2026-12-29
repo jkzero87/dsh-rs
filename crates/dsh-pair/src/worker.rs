@@ -62,10 +62,6 @@ impl Worker for PairWorker {
         std::fs::write(&path, diff)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         let prompt = review_prompt(&self.plan.brief(task.id), &path.display().to_string());
-        // An answer that is not a valid verdict is asked once more, in the
-        // same copy, under the same URL and limit, with its own answer and
-        // what is wrong with it, the way plancmd sends the faults of a plan
-        // back; a second bad answer is the Err that drops the task.
         let answer = agent_step(
             &self.bin,
             copy,
@@ -76,11 +72,13 @@ impl Worker for PairWorker {
         match review_verdict(&answer) {
             Ok(verdict) => Ok(verdict),
             Err(why) => {
-                let again = format!(
-                    "{prompt}\n\nYOUR ANSWER\n{answer}\n\nFAULTS\n{why}\n\n\
-                     Answer the review again in the same form: the REQUESTED \
-                     list first, then the faults, then the FAULTS line last."
-                );
+                // The answer is not a verdict: the review is not started
+                // again. The answer and what is wrong with it are given
+                // back, and the agent is asked only to rewrite that answer
+                // in the right form, without opening files or running
+                // commands; a second bad answer is the Err that drops the
+                // task.
+                let again = review_rewrite_prompt(&answer, &why);
                 let answer = agent_step(
                     &self.bin,
                     copy,
@@ -136,26 +134,43 @@ pub fn review_prompt(brief: &str, diff_path: &str) -> String {
     )
 }
 
+/// The second question of a review, when the answer is not a verdict: the
+/// review is not started again — no diff, no rules to read — the answer and
+/// what is wrong with it are given back, and the agent is asked only to
+/// rewrite that answer in the right form, without opening files or running
+/// commands.
+pub fn review_rewrite_prompt(answer: &str, why: &str) -> String {
+    format!(
+        "The review is done: do not open a file and do not run a command.\n\n\
+         YOUR ANSWER\n{answer}\n\n\
+         WHAT IS WRONG WITH IT\n{why}\n\n\
+         Rewrite that answer in the right form and send it alone: the \
+         verdict goes in the line that starts with FAULTS:, and a fault is \
+         never thrown away for its form."
+    )
+}
+
 /// The verdict of a review answer, judged by its content, not its form.
-/// The old errors come first and keep behaving as today: the last line that
-/// is not empty, trimmed, with no FAULTS line, a 0, or words after the
-/// number is an Err. Every comparison takes a copy of the line with all *
-/// and ` characters off, then trimmed (unwrap_mark): the REQUESTED: heading
-/// also with # before it or marks anywhere, the FAULTS line and the "=>
-/// MISSING" tail with marks anywhere or a full stop after the word, inside
-/// or outside the marks.
-/// Then the verdict: Ok(None) when the last line is "FAULTS: none" and no
-/// line ends in "=> MISSING"; Ok(Some(answer)) when the last line is "FAULTS:
-/// <number>" with the number at least 1 — the report is the whole answer —
-/// or when the last line is "FAULTS: none" but a line ends in "=> MISSING":
-/// a MISSING thing is a fault, so the review has faults.
+/// Every comparison takes a copy of the line with all * and ` characters
+/// off, then trimmed (unwrap_mark): the REQUESTED: heading also with #
+/// before it or marks anywhere, the FAULTS line and the MISSING tail with
+/// marks anywhere or a full stop after the word, inside or outside the
+/// marks.
+/// The verdict is the last line that starts with FAULTS:, wherever it is;
+/// the lines after it are part of the report. "FAULTS: <number>" with the
+/// number at least 1 is a review with faults and needs no REQUESTED list:
+/// a fault is never thrown away for its form — the report is the whole
+/// answer. "FAULTS: none" stays strict: it needs a REQUESTED list with at
+/// least one item, and any item ending in MISSING is a fault, so the review
+/// has faults. No FAULTS line, a 0, or words after the number is an Err,
+/// not a verdict.
 pub fn review_verdict(answer: &str) -> Result<Option<String>, String> {
     let last = answer
         .lines()
         .rev()
-        .find(|line| !line.trim().is_empty())
+        .find(|line| is_faults_line(line))
         .map(|line| unwrap_mark(line.trim()))
-        .unwrap_or_default();
+        .ok_or("the answer has no FAULTS line".to_string())?;
     if last == "FAULTS: none" {
         requested(answer)?;
         if answer.lines().any(|line| ends_in_missing(line)) {
@@ -168,16 +183,12 @@ pub fn review_verdict(answer: &str) -> Result<Option<String>, String> {
         if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) {
             return match number.parse::<usize>() {
                 Ok(0) => Err("FAULTS: 0 is not a fault count".to_string()),
-                Ok(_) => {
-                    requested(answer)?;
-                    Ok(Some(answer.to_string()))
-                }
+                Ok(_) => Ok(Some(answer.to_string())),
                 Err(e) => Err(format!("FAULTS: {number}: {e}")),
             };
         }
-        return Err(format!("the FAULTS line is not plain: {last}"));
     }
-    Err("the answer has no FAULTS line".to_string())
+    Err(format!("the FAULTS line is not plain: {last}"))
 }
 
 /// One rule for every comparison: a copy of the line with every * and `
@@ -200,37 +211,50 @@ fn is_requested_heading(line: &str) -> bool {
     unwrap_mark(line) == "REQUESTED:"
 }
 
-/// True when the line is the FAULTS line that ends the list: its trimmed
-/// content, unwrapped, starts with "FAULTS:".
+/// True when the line is a FAULTS line: its trimmed content, unwrapped,
+/// starts with "FAULTS:".
 fn is_faults_line(line: &str) -> bool {
     unwrap_mark(line.trim()).starts_with("FAULTS:")
 }
 
-/// True when the line is a thing requested: a bullet of "- " or "* " that
-/// holds "=>". A bullet without "=>" is a fault, not a thing requested.
-fn is_requested_item(line: &str) -> bool {
-    let line = line.trim_start();
-    (line.starts_with("- ") || line.starts_with("* ")) && line.contains("=>")
+/// The signs that separate a thing from its file and line, or from the
+/// word MISSING: "=>", "->", an em dash and ": ".
+const SIGNS: [&str; 4] = ["=>", "->", "—", ": "];
+
+/// The text after the last sign of the line, with all * and ` characters
+/// off and one full stop after the word off: the place of a thing, its
+/// "file:line", or the word MISSING. None when the line holds no sign.
+fn tail_after_last_sign(line: &str) -> Option<String> {
+    let last = SIGNS
+        .iter()
+        .filter_map(|sign| line.rfind(sign).map(|i| (*sign, i)))
+        .max_by_key(|(_, i)| *i)?;
+    let tail = unwrap_mark(&line[last.1 + last.0.len()..]);
+    Some(tail.strip_suffix('.').unwrap_or(&tail).to_string())
 }
 
-/// True when the line ends in "=> MISSING", in any of its forms: the tail
-/// also with * or ` marks anywhere (all taken off), or a full stop after
-/// the word, inside or outside the marks.
+/// True when the line is a thing requested: a bullet of "- " or "* " whose
+/// last sign leads a place — a "file:line", with a colon — or the word
+/// MISSING. A fault line like "- a.txt:1: the fault" leads prose after its
+/// sign, so it is a fault, not a thing requested.
+fn is_requested_item(line: &str) -> bool {
+    let line = line.trim_start();
+    (line.starts_with("- ") || line.starts_with("* "))
+        && tail_after_last_sign(line)
+            .is_some_and(|tail| tail == "MISSING" || tail.contains(':'))
+}
+
+/// True when the line ends in MISSING after any of the four signs, in any
+/// of its forms: the word also with * or ` marks anywhere (all taken off),
+/// or a full stop after the word, inside or outside the marks.
 fn ends_in_missing(line: &str) -> bool {
-    match line.trim_end().rfind("=>") {
-        Some(i) => {
-            let word = unwrap_mark(line[i + 2..].trim());
-            let word = word.strip_suffix('.').unwrap_or(&word);
-            word == "MISSING"
-        }
-        None => false,
-    }
+    tail_after_last_sign(&line.trim_end()).is_some_and(|tail| tail == "MISSING")
 }
 
 /// The REQUESTED list of an answer: Err when there is no REQUESTED:
 /// heading or when it holds no item. The list is every line after the
-/// heading and before the FAULTS line that is a bullet with "=>"; empty
-/// lines do not end it.
+/// heading and before the FAULTS line that is a bullet with one of the
+/// four signs; empty lines do not end it.
 fn requested(answer: &str) -> Result<(), String> {
     let lines: Vec<&str> = answer.lines().collect();
     let pos = lines

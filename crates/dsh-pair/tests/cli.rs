@@ -1,8 +1,8 @@
 //! The program against the fake agent, never a model: the usage with no
 //! argument and with an unknown subcommand, -h and --help with the usage and
-//! exit 0, `run` missing --repo with a dsh-pair error, and one test that
-//! runs the real binary from start to end: `plan` writes a plan and `run`
-//! takes that same file and joins it.
+//! exit 0, `run` with closed engine ports exits 1 with a dsh-pair error, and
+//! one test that runs the real binary from start to end: `plan` writes a
+//! plan and `run` takes that same file and joins it.
 
 use dsh_pair::plan::Plan;
 use std::path::PathBuf;
@@ -173,11 +173,31 @@ fn help_prints_the_usage_and_exits_0() {
     }
 }
 
-/// `run` missing --repo exits 1 with a dsh-pair error.
+/// `run` exits 1 with a dsh-pair error when neither engine answers: the
+/// fixed closed ports 1 and 2 of 127.0.0.1 that tests/run_cli.rs uses, and
+/// a temporary home, so the test never reaches the real ports 8094 and
+/// 8095 nor writes in ~/dsh-pair-home. --repo is missing — the default repo
+/// is the current folder — but the engine check comes first, so nothing is
+/// touched and the home is never made.
 #[test]
-fn run_missing_repo_exits_1() {
+fn run_with_closed_engine_ports_exits_1() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let home = std::env::temp_dir().join(format!("dsh-pair-noengine-{}-{nanos}", std::process::id()));
     let out = Command::new(bin())
-        .args(["run", "--home", "/tmp/none", "--agent-bin", "/bin/true"])
+        .args([
+            "run",
+            "--home",
+            home.to_str().unwrap(),
+            "--agent-bin",
+            "/bin/true",
+            "--url-a",
+            "http://127.0.0.1:1/v1",
+            "--url-b",
+            "http://127.0.0.1:2/v1",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -206,12 +226,14 @@ fn plan_then_run_from_start_to_end() {
     git(&main, &["add", "README.md"]);
     git(&main, &["commit", "-qm", "initial"]);
 
-    // plan: the fake:plan agent answers with the plan in JSON.
+    // plan: the fake:plan agent answers with the plan in JSON. The home is
+    // the temporary one of the test, never the real ~/dsh-pair-home.
     let plan_file = root.join("plan.json");
     let out = Command::new(bin())
         .args([
             "plan",
             "--repo", main.to_str().unwrap(),
+            "--home", root.join("home").to_str().unwrap(),
             "--agent-bin", fake().to_str().unwrap(),
             "--url", "fake:plan",
             "--out", plan_file.to_str().unwrap(),

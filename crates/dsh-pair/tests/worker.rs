@@ -1,7 +1,7 @@
 //! The worker's prompts and verdict parser, pure: no agent, no model.
 
 use dsh_pair::plan::Plan;
-use dsh_pair::worker::{fix_prompt, review_prompt, review_verdict, write_prompt};
+use dsh_pair::worker::{fix_prompt, review_prompt, review_rewrite_prompt, review_verdict, write_prompt};
 
 /// A small valid plan, for its brief.
 fn plan() -> Plan {
@@ -107,13 +107,13 @@ fn verdict_none_with_a_missing_line_is_faults() {
     assert_eq!(review_verdict(elsewhere), Ok(Some(elsewhere.to_string())));
 }
 
-/// An answer with no REQUESTED: list is not a verdict, even when its last
-/// line would be one.
+/// An answer with no REQUESTED: list is not a verdict when its FAULTS
+/// line is "FAULTS: none", and with a list and no FAULTS line the old
+/// error stays. A count of 1 or more needs no list: see
+/// verdict_a_count_needs_no_requested_list.
 #[test]
-fn verdict_no_requested_list_is_an_error() {
+fn verdict_none_needs_a_requested_list() {
     let err = review_verdict("the diff is clean\nFAULTS: none").unwrap_err();
-    assert!(err.contains("REQUESTED"), "the reason is missing: {err}");
-    let err = review_verdict("- a.txt:1: the fault\nFAULTS: 1").unwrap_err();
     assert!(err.contains("REQUESTED"), "the reason is missing: {err}");
     // With a list, no FAULTS line stays the old error.
     let err = review_verdict("REQUESTED:\n- one => a.txt:1").unwrap_err();
@@ -166,8 +166,8 @@ fn verdict_heading_forms() {
 fn verdict_list_forms() {
     let answer = "REQUESTED:\n\n- one => a.txt:1\n* two => b.txt:2\n\nFAULTS: none";
     assert_eq!(review_verdict(answer), Ok(None));
-    // A bullet without "=>" is a fault, not a thing requested: a list
-    // with only those is still empty.
+    // A bullet whose sign leads prose is a fault, not a thing requested:
+    // a list with only those is still empty.
     let err =
         review_verdict("REQUESTED:\n* a.txt:1: the fault\n- one\nFAULTS: none").unwrap_err();
     assert!(err.contains("empty"), "the reason is missing: {err}");
@@ -291,4 +291,71 @@ fn verdict_double_mark_faults_forms() {
         Ok(Some(answer.to_string())),
         "last **FAULTS: 2**"
     );
+}
+
+/// The verdict is the last line that starts with FAULTS:, wherever it is,
+/// and the lines after it are part of the report: today's answers that
+/// listed the faults after the "FAULTS: 2" line.
+#[test]
+fn verdict_the_faults_line_wherever_it_is() {
+    let answer = "The change does what the request asks.\n\
+                  FAULTS: 2\n\
+                  - a.txt:1: the fault\n\
+                  - b.txt:2: the other fault";
+    assert_eq!(review_verdict(answer), Ok(Some(answer.to_string())));
+}
+
+/// "FAULTS: <number>" of 1 or more needs no REQUESTED list: a fault is
+/// never thrown away for its form, whatever the answer holds before the
+/// line.
+#[test]
+fn verdict_a_count_needs_no_requested_list() {
+    let answer = "- a.txt:1: the fault\nFAULTS: 1";
+    assert_eq!(review_verdict(answer), Ok(Some(answer.to_string())));
+    let answer = "nothing else at all\nFAULTS: 3";
+    assert_eq!(review_verdict(answer), Ok(Some(answer.to_string())));
+}
+
+/// "FAULTS: none" stays strict: the items of the REQUESTED list may use
+/// "=>", "->", an em dash or ": " before the file and line, and any item
+/// ending in MISSING is a fault, with any of those signs.
+#[test]
+fn verdict_none_takes_the_four_signs() {
+    let answer = "REQUESTED:\n- one => a.txt:1\n- two -> b.txt:2\n- three — c.txt:3\n- four: d.txt:4\nFAULTS: none";
+    assert_eq!(review_verdict(answer), Ok(None));
+    for sign in ["=>", "->", "—", ": "] {
+        let answer = format!("REQUESTED:\n- one {sign} a.txt:1\n- two {sign} MISSING\nFAULTS: none");
+        assert_eq!(
+            review_verdict(&answer),
+            Ok(Some(answer.to_string())),
+            "sign {sign}"
+        );
+    }
+}
+
+/// No FAULTS line, and a count of 0, are not a verdict — whatever the
+/// rest of the answer holds.
+#[test]
+fn verdict_no_line_or_zero_is_not_a_verdict() {
+    let err = review_verdict("all clean\n- a.txt:1: the fault").unwrap_err();
+    assert!(err.contains("no FAULTS line"), "the reason is missing: {err}");
+    let err = review_verdict("REQUESTED:\n- one => a.txt:1\nFAULTS: 0").unwrap_err();
+    assert!(err.contains("FAULTS: 0"), "the reason is missing: {err}");
+}
+
+/// The second question does not start the review again: it holds the
+/// answer, what is wrong with it, and the ask to rewrite that answer in
+/// the right form, without opening files or running commands.
+#[test]
+fn the_second_question_asks_only_the_rewrite() {
+    let answer = "all clean, with no FAULTS line";
+    let prompt = review_rewrite_prompt(answer, "the answer has no FAULTS line");
+    assert!(prompt.contains(answer));
+    assert!(prompt.contains("the answer has no FAULTS line"));
+    assert!(prompt.contains("Rewrite that answer in the right form"));
+    assert!(prompt.contains("do not open a file"));
+    assert!(prompt.contains("do not run a command"));
+    // The review is not started again: no diff path and no list rule.
+    assert!(!prompt.contains("diff"));
+    assert!(!prompt.contains("REQUESTED"));
 }
