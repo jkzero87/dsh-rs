@@ -10,7 +10,8 @@
 #   tools/gpu_check.sh --starter-for CMDLINE  # which starter that command line needs
 #
 # Steps: take the lock (refuse if another run is active) -> write the starter of the engine that is
-# running to $GPU_ROOT/.starter -> ~/bin/chao -> wait until the GPU is free -> run COMMAND in its
+# running to $GPU_ROOT/.starter -> ~/bin/chao -> wait until the GPU is free (no compute process left
+# on GPU 0; desktop processes do not count, see tools/gpu_compute.sh) -> run COMMAND in its
 # own session -> restore production (the starter of the engine that was running: GPU_CHECK_START if
 # set, else $GPU_ROOT/.starter, else the default ~/bin/manifiestate_rust) and wait until :8094
 # answers /v1/models.
@@ -56,8 +57,10 @@ prod_up() {
     curl -sf -m 5 -H @- "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1
 }
 port_pid() { ss -Htlnp "sport = :$1" | grep -oP 'pid=\K[0-9]+' | head -1; }
-vram_used() { nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1; }
-gpu_pids() { nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' '; }
+. "$REPO/tools/gpu_compute.sh"
+GPU=0                   # production's card
+# never the desktop's own processes: clear_gpu kills what this lists
+gpu_pids() { compute_procs "$GPU" | cut -d' ' -f1; }
 
 # starter_for CMDLINE: the starter that starts the engine this command line belongs to.
 # "engine-server" -> the Rust starter; "basalt" -> the Basalt starter; anything else or empty ->
@@ -161,10 +164,10 @@ clear_gpu() {
     elif (( i == 10 )); then say "leftover GPU processes: $left; SIGKILL"; kill -9 $left 2>/dev/null; fi
     sleep 1
   done
-  say "GPU still used by: $(gpu_pids | tr '\n' ' ')"
+  say "GPU still used by: $(compute_holders "$GPU")"
 }
 
-usage() { sed -n '2,16p' "$0" >&2; exit 91; }
+usage() { sed -n '2,17p' "$0" >&2; exit 91; }
 
 # ---- --starter-for / --restore / --status / --guardian -------------------------------------------
 case ${1:-} in
@@ -291,15 +294,15 @@ say "starter for the restore: $RUN_STARTER ($GPU_ROOT/.starter)"
 say "stopping production"
 "$CHAO" >>"$LOGF" 2>&1 9>&-
 for ((i = 0; i < 240; i++)); do
-  used=$(vram_used)
-  (( used < 500 )) && [[ -z $(gpu_pids) ]] && break
+  holders=$(compute_holders "$GPU")
+  [[ -z $holders ]] && break
   sleep 1
 done
-if (( used >= 500 )) || [[ -n $(gpu_pids) ]]; then
-  say "GPU not free after 240 s (${used} MiB used); not running the command"
+if [[ -n $holders ]]; then
+  say "GPU $GPU still held after 240 s by: $holders; not running the command"
   REASON="gpu busy"; finish "$CMDLINE"; exit 92
 fi
-say "GPU free (${used} MiB used)"
+say "GPU $GPU free (no compute process)"
 
 # ---- run the command in its own session, with the time limit ----------------------------------------
 T0=$(date +%s.%N)
