@@ -22,7 +22,8 @@
 //! runs in the prepaint phase, after ChatView's prepaints have written the
 //! bounds; the sibling's own render runs earlier, in the layout phase, so
 //! it must not read them there. The element is laid out with
-//! `layout_as_root` and `prepaint_at` at the bounds it fills. It carries no
+//! `layout_as_root` at the window's size and `prepaint_at` at the window's
+//! origin, so the children's window coordinates are right. It carries no
 //! mouse listeners: no clicks, no hover.
 
 use std::cell::RefCell;
@@ -30,6 +31,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::{gauge, theme, title_status, ChatView};
+use gpui::base::ElementExt as _;
 use gpui::*;
 
 /// The window's root view: the chat cached behind, the needle's own view
@@ -136,81 +138,110 @@ impl Render for NeedleView {
                         )
                     };
                     // Off the top, or with no gauge to sit on: nothing —
-                    // and the marker the tests read goes away, so no frame
+                    // and the markers the tests read go away, so no frame
                     // carries two needles or none.
                     if !on_top {
                         probe.borrow_mut().remove("needle");
+                        probe.borrow_mut().remove("needle-yinyang");
                         return None;
                     }
-                    // The borrow ends before the `else` below, which writes
-                    // the map.
+                    // The borrow ends here, before the map is written
+                    // below.
                     let gauge = probe.borrow().get("speed-gauge").copied();
                     let Some(gauge) = gauge else {
                         probe.borrow_mut().remove("needle");
+                        probe.borrow_mut().remove("needle-yinyang");
                         return None;
                     };
                     // The element carries no mouse listeners: no clicks,
                     // no hover — events pass through to the chat behind.
                     let mut root = div().relative().size_full();
                     let layers = needle_layers(drawn, number, window);
+                    // The marker the tests read: the box the needle sits in,
+                    // written from the element's own bounds in its prepaint —
+                    // not by hand from the gauge's bounds, which would say
+                    // where the needle should be, not where it is. Written
+                    // every frame the sibling draws, removed when it does
+                    // not, so exactly one of "needle" and "gauge-needle" is
+                    // present per frame.
+                    let needle_marker = probe.clone();
                     root = root.child(
                         div()
                             .absolute()
                             .top(gauge.origin.y)
                             .left(gauge.origin.x)
+                            .on_prepaint(move |bounds, _, _| {
+                                needle_marker.borrow_mut().insert("needle".into(), bounds);
+                            })
                             .child(layers),
-                    );
-                    // The marker the tests read: the box the needle sits
-                    // in — the gauge's bounds. Written every frame the
-                    // sibling draws, removed when it does not, so exactly
-                    // one of "needle" and "gauge-needle" is present per
-                    // frame.
-                    probe.borrow_mut().insert(
-                        "needle".into(),
-                        Bounds::new(gauge.origin, size(px(200.), px(200.))),
                     );
                     // The yin-yang symbol over the title-bar cell: only
                     // while the cell draws — exactly two cards — and the
                     // halves are not apart. The cell's bounds ride the
                     // probe map ChatView's cell writes in its prepaint;
                     // with no bounds there, or apart, the sibling draws no
-                    // symbol and ChatView's is the one seen. The symbol is
-                    // the same opaque disc ChatView paints over its own,
-                    // one shared function — no hole, no flicker.
+                    // symbol and ChatView's is the one seen — and the
+                    // marker goes away with it. The symbol is the same
+                    // opaque disc ChatView paints over its own, one shared
+                    // function — no hole, no flicker.
                     let cell = probe.borrow().get("gpu-yinyang").copied();
-                    if let (Some((c1, c2)), Some(cell)) = (yin_cards, cell) {
-                        if !yin_apart {
-                            let sym = canvas(
-                                move |_, _, _| {},
-                                move |bounds, _state, window, _| {
-                                    super::yinyang::paint_symbol(
-                                        window,
-                                        bounds.origin,
-                                        yin_angle,
-                                        false,
-                                        &c1,
-                                        &c2,
-                                    );
-                                },
-                            )
-                            .absolute()
-                            .top(cell.origin.y)
-                            .left(cell.origin.x)
-                            .w(px(super::yinyang::CELL_W))
-                            .h(theme::TITLE_H);
+                    if !yin_apart {
+                        if let (Some((c1, c2)), Some(cell)) = (yin_cards, cell) {
+                            // The marker the tests read: the symbol's own
+                            // bounds, written in its prepaint — the cell's
+                            // position when the root is laid out right.
+                            let sym_marker = probe.clone();
+                            let sym = div()
+                                .absolute()
+                                .top(cell.origin.y)
+                                .left(cell.origin.x)
+                                .w(px(super::yinyang::CELL_W))
+                                .h(theme::TITLE_H)
+                                .on_prepaint(move |bounds, _, _| {
+                                    sym_marker.borrow_mut().insert("needle-yinyang".into(), bounds);
+                                })
+                                .child(
+                                    canvas(
+                                        move |_, _, _| {},
+                                        move |bounds, _state, window, _| {
+                                            super::yinyang::paint_symbol(
+                                                window,
+                                                bounds.origin,
+                                                yin_angle,
+                                                false,
+                                                &c1,
+                                                &c2,
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                );
                             root = root.child(sym);
+                        } else {
+                            probe.borrow_mut().remove("needle-yinyang");
                         }
+                    } else {
+                        probe.borrow_mut().remove("needle-yinyang");
                     }
+                    // The window's own size and origin: the children are
+                    // placed in window coordinates — the gauge's and the
+                    // cell's bounds from the probe map — so the root fills
+                    // the window and is prepainted at its origin (0, 0).
+                    // Laying it out and prepainting it at the canvas's own
+                    // bounds shifts every child one window down, because
+                    // the chat behind is full size and the canvas sits
+                    // below it.
+                    let viewport = window.viewport_size();
                     let mut root = root.into_any_element();
                     root.layout_as_root(
                         size(
-                            AvailableSpace::Definite(_bounds.size.width),
-                            AvailableSpace::Definite(_bounds.size.height),
+                            AvailableSpace::Definite(viewport.width),
+                            AvailableSpace::Definite(viewport.height),
                         ),
                         window,
                         cx,
                     );
-                    root.prepaint_at(_bounds.origin, window, cx);
+                    root.prepaint_at(point(px(0.), px(0.)), window, cx);
                     Some(root)
                 },
                 move |_bounds, state, window, cx| {

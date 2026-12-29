@@ -5700,6 +5700,69 @@ async fn the_needle_lands_on_the_gauges_bounds(cx: &mut TestAppContext) {
     assert_eq!(placed, gauge, "with the sidebar hidden the needle left the gauge");
 }
 
+/// The needle's own markers carry the real bounds of the elements that
+/// draw them — written in their prepaints, not by hand from the gauge's
+/// bounds — so a frame that paints them at the wrong place shows it: at
+/// 1700x800 with two cards, "needle" has the gauge's origin and
+/// "needle-yinyang" the title-bar cell's, both in window coordinates.
+#[gpui_kit::test]
+async fn the_needle_and_symbol_markers_land_on_their_cells(cx: &mut TestAppContext) {
+    let (view, _needle, handle) = open_shell_view(cx, 1700., 800.).await;
+    let capture = view_probe(&view, cx);
+
+    // Two cards: the title bar's two GPU cells become the yin-yang cell,
+    // and the sibling draws the symbol over it.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.title_status = Some(super::title_status::TitleStatus {
+                git: None,
+                gpus: vec![
+                    super::title_status::GpuCard {
+                        used_mb: 8_192,
+                        total_mb: 16_384,
+                        temp_c: 52,
+                    },
+                    super::title_status::GpuCard {
+                        used_mb: 4_096,
+                        total_mb: 16_384,
+                        temp_c: 61,
+                    },
+                ],
+                model: super::title_status::ModelState::Off,
+                separate: false,
+            });
+            cx.notify();
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+
+    let bounds = capture.borrow();
+    let gauge = bounds
+        .get("speed-gauge")
+        .cloned()
+        .expect("no speed-gauge bounds");
+    let needle = bounds.get("needle").cloned().expect("no needle marker");
+    assert_eq!(
+        needle.origin, gauge.origin,
+        "the needle marker is not at the gauge's origin: needle {needle:?}, gauge {gauge:?}"
+    );
+    let cell = bounds
+        .get("gpu-yinyang")
+        .cloned()
+        .expect("no gpu-yinyang bounds");
+    let symbol = bounds
+        .get("needle-yinyang")
+        .cloned()
+        .expect("no needle-yinyang marker");
+    assert_eq!(
+        symbol.origin, cell.origin,
+        "the symbol marker is not at the cell's origin: symbol {symbol:?}, cell {cell:?}"
+    );
+}
+
 /// The 2026-12-26 task: `needle_on_top()` is false in each overlap case —
 /// the settings panel, the row tooltip, the context detail, the file panel
 /// and the `@`/`/` popup — and the gauge is then complete: ChatView draws
