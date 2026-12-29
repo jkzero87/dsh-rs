@@ -52,11 +52,144 @@ impl Decision {
 
     pub fn decide(
         &mut self,
-        _ram_mib: Option<u64>,
-        _cards: &[CardSample],
-        _engines: &[Engine],
-        _limits: &Limits,
+        ram_mib: Option<u64>,
+        cards: &[CardSample],
+        engines: &[Engine],
+        limits: &Limits,
     ) -> Option<Action> {
+        // tick counts every call, including calls with a None ram_mib.
+        self.tick += 1;
+
+        // A pending whose engine is no longer in the list is dropped at once.
+        if let Some(p) = &self.pending {
+            if !engines.iter().any(|e| e.pid_engine == p.pid_engine) {
+                self.pending = None;
+            }
+        }
+
+        // RAM counter: strictly below the limit raises it, at-or-above resets
+        // it to 0; a None reading leaves it untouched.
+        if let Some(ram) = ram_mib {
+            if ram < limits.ram_mib {
+                self.ram_low = self.ram_low.saturating_add(1);
+            } else {
+                self.ram_low = 0;
+            }
+        }
+
+        // Card counters: only display cards are tracked. A card with no
+        // sample in this tick leaves its counter untouched; a display card
+        // below the limit raises its counter, at-or-above resets it to 0.
+        for sample in cards {
+            if !sample.display {
+                continue;
+            }
+            let counter = self.card_low.entry(sample.index).or_insert(0);
+            if sample.free_mib < limits.card_mib {
+                *counter = counter.saturating_add(1);
+            } else {
+                *counter = 0;
+            }
+        }
+
+        // A card stop outranks a RAM stop within one tick.
+        if let Some((card, pid_engine)) = pick_card_stop(&self.card_low, engines) {
+            self.card_low.insert(card, 0);
+            return Some(Action::StopCard { pid_engine, card });
+        }
+
+        // While pending is set there is no RAM stop before due_tick; at
+        // due_tick the second engine is stopped if it is still there and RAM
+        // is again >= 2, otherwise pending is dropped. Either way the normal
+        // rule applies again from the next tick on.
+        if let Some(p) = &self.pending {
+            let pid = p.pid_engine;
+            let due = p.due_tick;
+            if self.tick >= due {
+                self.pending = None;
+                if engines.iter().any(|e| e.pid_engine == pid) && self.ram_low >= 2 {
+                    return Some(Action::StopRam {
+                        pid_engine: pid,
+                        second: true,
+                    });
+                }
+            }
+            return None;
+        }
+
+        // Normal RAM rule: at ram_low >= 2 stop the first engine; with more
+        // than one engine the other goes pending at tick + 5.
+        if self.ram_low >= 2 && !engines.is_empty() {
+            let ordered = order_engines(cards, engines);
+            if ordered.len() >= 2 {
+                self.pending = Some(Pending {
+                    pid_engine: ordered[1].pid_engine,
+                    due_tick: self.tick + 5,
+                });
+            }
+            return Some(Action::StopRam {
+                pid_engine: ordered[0].pid_engine,
+                second: false,
+            });
+        }
+
         None
     }
+}
+
+/// True if the card with this index is a display card in this tick's samples.
+fn display_of(cards: &[CardSample], index: u32) -> bool {
+    cards.iter().any(|c| c.index == index && c.display)
+}
+
+fn first_gpu(engine: &Engine) -> u32 {
+    engine.gpus.first().copied().unwrap_or(u32::MAX)
+}
+
+/// Engines in stop order: the one with no display (monitor) cards first,
+/// then fewest display cards, ties by smaller gpus[0] then smaller
+/// pid_engine.
+fn order_engines<'a>(cards: &[CardSample], engines: &'a [Engine]) -> Vec<&'a Engine> {
+    let mut ordered: Vec<&Engine> = engines.iter().collect();
+    ordered.sort_by(|a, b| {
+        let a_has_display = a.gpus.iter().any(|g| display_of(cards, *g));
+        let b_has_display = b.gpus.iter().any(|g| display_of(cards, *g));
+        a_has_display
+            .cmp(&b_has_display)
+            .then_with(|| {
+                let a_count = a.gpus.iter().filter(|g| display_of(cards, **g)).count();
+                let b_count = b.gpus.iter().filter(|g| display_of(cards, **g)).count();
+                a_count.cmp(&b_count)
+            })
+            .then_with(|| first_gpu(a).cmp(&first_gpu(b)))
+            .then_with(|| a.pid_engine.cmp(&b.pid_engine))
+    });
+    ordered
+}
+
+/// The lowest card index whose counter is >= 2 and that some engine uses;
+/// None when no such card exists (e.g. no engine uses it).
+fn pick_card_stop(card_low: &HashMap<u32, u32>, engines: &[Engine]) -> Option<(u32, i32)> {
+    let mut best: Option<(u32, i32)> = None;
+    for (&card, &count) in card_low {
+        if count < 2 {
+            continue;
+        }
+        let mut pid: Option<i32> = None;
+        for engine in engines {
+            if engine.gpus.contains(&card) {
+                pid = Some(match pid {
+                    Some(p) if p <= engine.pid_engine => p,
+                    _ => engine.pid_engine,
+                });
+            }
+        }
+        if let Some(pid) = pid {
+            match best {
+                Some((c, _)) if c <= card => {}
+                _ => best = Some((card, pid)),
+            }
+        }
+    }
+    best
 }
