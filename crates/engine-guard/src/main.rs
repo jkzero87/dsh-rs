@@ -1,1 +1,396 @@
-fn main() {}
+use engine_guard::decision::{Action, CardSample, Decision, Engine, Limits};
+use engine_guard::readers::{
+    find_engines, meminfo_available_mib, parse_smi_line, watcher_running, write_oom_score_adj,
+};
+use engine_guard::stop::stop_engine;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{Read, Write};
+use std::os::unix::io::AsRawFd;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Events the nvidia-smi reader thread sends to the main loop.
+enum SmiEvent {
+    /// One parsed card sample.
+    Sample(CardSample),
+    /// The stream went down (process exit, spawn failure, one unreadable
+    /// line or five seconds without a line): the RAM limit keeps working
+    /// and nvidia-smi is restarted five seconds later.
+    Down,
+}
+
+/// The home directory, from $HOME.
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// One line "YYYY-MM-DD HH:MM:SS" from gettimeofday plus localtime, the
+/// house style of the date engine_watch.sh prints.
+fn now_str() -> String {
+    let tv = unsafe {
+        let mut tv = std::mem::zeroed::<libc::timeval>();
+        libc::gettimeofday(&mut tv, std::ptr::null_mut());
+        tv
+    };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&tv.tv_sec, &mut tm);
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+/// One error naming the variable and the value, then exit 1.
+fn bad_limit(name: &str, value: &str) -> ! {
+    eprintln!("engine-guard: {} must be a number, got {}", name, value);
+    std::process::exit(1);
+}
+
+/// GUARD_RAM_MIB (default 3072) and GUARD_CARD_MIB (default 300); a value
+/// that is not a number prints one error to stderr and exits 1.
+fn limits_from_env() -> Limits {
+    let ram = match std::env::var("GUARD_RAM_MIB") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => bad_limit("GUARD_RAM_MIB", &v),
+        },
+        Err(_) => 3072,
+    };
+    let card = match std::env::var("GUARD_CARD_MIB") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => bad_limit("GUARD_CARD_MIB", &v),
+        },
+        Err(_) => 300,
+    };
+    Limits {
+        ram_mib: ram,
+        card_mib: card,
+    }
+}
+
+/// mkdir -p ~/.local/state/llmstack, open guard.lock there and flock it
+/// LOCK_EX|LOCK_NB. Held: print one line and exit 0. The file is kept for
+/// the whole run (main holds it until the process ends).
+fn take_lock() -> std::fs::File {
+    let dir = home_dir().join(".local/state/llmstack");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("guard.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|_| {
+            eprintln!("engine-guard: cannot open {}", path.display());
+            std::process::exit(1);
+        });
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if locked != 0 {
+        println!("engine-guard: already running");
+        std::process::exit(0);
+    }
+    file
+}
+
+/// The card samples of the tick: everything the reader thread sent since
+/// the last collection. Down events only matter to the supervisor thread.
+fn collect_samples(rx: &Receiver<SmiEvent>) -> Vec<CardSample> {
+    let mut out = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let SmiEvent::Sample(sample) = event {
+            out.push(sample);
+        }
+    }
+    out
+}
+
+/// Spawn nvidia-smi once; the caller owns the child and its pipe.
+fn spawn_smi() -> std::io::Result<Child> {
+    Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=index,memory.free,display_active",
+            "--format=csv,noheader,nounits",
+            "-l",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+/// Read the pipe until the stream goes down: EOF (the process exited), one
+/// unreadable line, a read error, or five seconds without a line. The
+/// caller kills the child and restarts it five seconds after the down.
+fn read_smi_loop(child: &mut Child, tx: &Sender<SmiEvent>) {
+    let Some(stdout) = child.stdout.take() else {
+        let _ = tx.send(SmiEvent::Down);
+        return;
+    };
+    let fd = stdout.as_raw_fd();
+    let mut stream = stdout;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last_line = Instant::now();
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 500) };
+        if ready < 0 {
+            break;
+        }
+        if ready == 0 {
+            // No data: five seconds without a line marks the stream down.
+            if last_line.elapsed() >= Duration::from_secs(5) {
+                break;
+            }
+            continue;
+        }
+        let mut tmp = [0u8; 4096];
+        match stream.read(&mut tmp) {
+            Ok(0) => break, // EOF: the process exited.
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                last_line = Instant::now();
+                let mut down = false;
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&buf[..pos]).trim_end().to_string();
+                    buf.drain(..=pos);
+                    match parse_smi_line(&line) {
+                        Some(sample) => {
+                            if tx.send(SmiEvent::Sample(sample)).is_err() {
+                                return; // main is gone.
+                            }
+                        }
+                        None => {
+                            // One unreadable line marks the stream down.
+                            down = true;
+                            break;
+                        }
+                    }
+                }
+                if down {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = tx.send(SmiEvent::Down);
+}
+
+/// The nvidia-smi side: spawn once, read the pipe, send samples and Down
+/// events; five seconds after the stream went down (kill the old child
+/// first) start it again. A spawn failure also marks the stream down.
+fn smi_supervisor(tx: Sender<SmiEvent>) {
+    loop {
+        let mut child = match spawn_smi() {
+            Ok(child) => child,
+            Err(_) => {
+                let _ = tx.send(SmiEvent::Down);
+                thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+        };
+        read_smi_loop(&mut child, &tx);
+        let _ = child.kill();
+        let _ = child.wait();
+        thread::sleep(Duration::from_secs(5));
+    }
+}
+
+/// A copy of an engine (Engine has no Clone).
+fn engine_copy(e: &Engine) -> Engine {
+    Engine {
+        pid_watch: e.pid_watch,
+        pid_server: e.pid_server,
+        pid_engine: e.pid_engine,
+        gpus: e.gpus.clone(),
+        start_watch: e.start_watch,
+        start_server: e.start_server,
+        start_engine: e.start_engine,
+    }
+}
+
+/// Write 1000 to the three pids of every engine; failures are ignored (the
+/// process may be gone by the time the write runs).
+fn set_oom_score_adj(engines: &[Engine]) {
+    for eng in engines {
+        for pid in [eng.pid_watch, eng.pid_server, eng.pid_engine] {
+            let _ = write_oom_score_adj(pid, 1000);
+        }
+    }
+}
+
+/// Append one line to ~/logs/guard.log.
+fn append_log(log: &std::path::Path, line: &str) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+    {
+        let _ = writeln!(file, "{}", line);
+    }
+}
+
+/// One notify-send per stop; its failure is ignored.
+fn notify(body: &str) {
+    let _ = Command::new("notify-send")
+        .args(["engine-guard", body])
+        .status();
+}
+
+fn main() {
+    let limits = limits_from_env();
+    let _lock = take_lock();
+
+    let root = PathBuf::from("/proc");
+    let logs = home_dir().join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let log = logs.join("guard.log");
+
+    // The nvidia-smi reader: one thread feeds the channel; the supervisor
+    // restarts the process five seconds after it went down.
+    let (tx, rx) = channel::<SmiEvent>();
+    thread::spawn(move || smi_supervisor(tx));
+
+    let start = Instant::now();
+    let mut decision = Decision::new();
+    let mut engines: Vec<Engine> = Vec::new();
+    let mut engines_ever = false;
+    let stopping: Arc<Mutex<HashSet<i32>>> = Arc::new(Mutex::new(HashSet::new()));
+    // The lowest RAM and the lowest free memory of each card, for the one
+    // summary line written at the end.
+    let mut min_ram: Option<u64> = None;
+    let mut min_free: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut tick = 0u64;
+
+    loop {
+        // Every 5 s (and at start) re-find the engines, guard their pids and
+        // check whether the guard can leave.
+        if tick % 5 == 0 {
+            let found = find_engines(&root);
+            if !found.is_empty() {
+                engines_ever = true;
+            }
+            set_oom_score_adj(&found);
+            engines = found;
+            if engines.is_empty()
+                && (start.elapsed() >= Duration::from_secs(30) || engines_ever)
+                && !watcher_running(&root)
+            {
+                // No engine and no engine_watch.sh: the watcher may be
+                // about to start the engine again, so leave only when both
+                // are gone.
+                break;
+            }
+        }
+
+        // Collect the card samples of the tick and decide. The engines
+        // being stopped are left out of the list given to decide.
+        let cards = collect_samples(&rx);
+        for sample in &cards {
+            let entry = min_free.entry(sample.index).or_insert(u64::MAX);
+            if sample.free_mib < *entry {
+                *entry = sample.free_mib;
+            }
+        }
+        let ram_mib = meminfo_available_mib(&root);
+        if let Some(ram) = ram_mib {
+            if min_ram.map_or(true, |m| ram < m) {
+                min_ram = Some(ram);
+            }
+        }
+        let stopping_guard = stopping.lock().unwrap();
+        let available: Vec<Engine> = engines
+            .iter()
+            .filter(|eng| !stopping_guard.contains(&eng.pid_engine))
+            .map(engine_copy)
+            .collect();
+        drop(stopping_guard);
+        if let Some(action) = decision.decide(ram_mib, &cards, &available, &limits) {
+            // Before acting, re-run find_engines and stop the matching
+            // engine. stop_engine takes up to 3 s, so it runs in its own
+            // thread and the loop keeps one tick per second.
+            let pid_engine = match &action {
+                Action::StopRam { pid_engine, .. } => *pid_engine,
+                Action::StopCard { pid_engine, .. } => *pid_engine,
+            };
+            let fresh = find_engines(&root);
+            if let Some(found) = fresh.iter().find(|eng| eng.pid_engine == pid_engine) {
+                let eng = engine_copy(found);
+                let (reason, numbers) = match action {
+                    Action::StopRam { second, .. } => (
+                        "ram".to_string(),
+                        format!(
+                            "engine {} ram {} MiB limit {} MiB{}",
+                            eng.pid_engine,
+                            ram_mib.unwrap_or(0),
+                            limits.ram_mib,
+                            if second { " (second)" } else { "" }
+                        ),
+                    ),
+                    Action::StopCard { card, .. } => {
+                        let free = cards
+                            .iter()
+                            .find(|sample| sample.index == card)
+                            .map(|sample| sample.free_mib.to_string())
+                            .unwrap_or_else(|| "?".to_string());
+                        (
+                            format!("card {}", card),
+                            format!(
+                                "engine {} card {} free {} MiB limit {} MiB",
+                                eng.pid_engine, card, free, limits.card_mib
+                            ),
+                        )
+                    }
+                };
+                stopping.lock().unwrap().insert(eng.pid_engine);
+                let stop_root = root.clone();
+                let stop_stopping = stopping.clone();
+                thread::spawn(move || {
+                    stop_engine(&eng, &stop_root);
+                    stop_stopping.lock().unwrap().remove(&eng.pid_engine);
+                });
+                append_log(&log, &format!("{} stop: {} {}", now_str(), reason, numbers));
+                notify(&format!("{} {}", reason, numbers));
+            }
+        }
+
+        tick += 1;
+        thread::sleep(Duration::from_secs(1));
+    }
+
+    // One line at the end with the lowest RAM and the lowest free memory
+    // of each card.
+    let mut summary = format!(
+        "{} guard exit: lowest ram {}",
+        now_str(),
+        min_ram
+            .map(|m| format!("{} MiB", m))
+            .unwrap_or_else(|| "none".to_string())
+    );
+    if min_free.is_empty() {
+        summary.push_str("; lowest free card: none");
+    } else {
+        let parts: Vec<String> = min_free
+            .iter()
+            .map(|(index, free)| format!("card {}: {} MiB", index, free))
+            .collect();
+        summary.push_str(&format!("; lowest free {}", parts.join(", ")));
+    }
+    append_log(&log, &summary);
+}
