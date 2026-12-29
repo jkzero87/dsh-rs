@@ -1121,6 +1121,15 @@ pub fn replay_log(path: &Path) -> Result<Replay, String> {
             }
             Record::Event(event) => {
                 last_seq = last_seq.max(event.seq);
+                // Pair events (two-agent turn) replay as nothing: no
+                // message, no notebook fold, no turn state change. The
+                // pair turn's user message and final assistant text are
+                // ordinary events and replay as usual, so a resumed
+                // session keeps them and the next prompt knows what the
+                // pair did.
+                if event.ty.starts_with("pair/") {
+                    continue;
+                }
                 notebook.fold(&event.ty, &event.data);
                 match &event.data {
                     EventData::TurnStart(data) => {

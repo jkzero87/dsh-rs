@@ -177,6 +177,7 @@ use crate::session_store;
 use crate::snapshot::{Snapshotter, SNAPSHOT_TIMEOUT};
 use crate::todo::{deployed_reminder_config, TodoState};
 use crate::notebook::Notebook;
+use crate::pairturn::{PairLine, PairRun, run_pair_turn};
 use crate::todo_tools::TodoTools;
 use crate::{Message, RequestHead, ToolCall};
 use dsh_protocol::{EventData, Record, parse_line};
@@ -272,11 +273,26 @@ struct State {
     /// spawns the worker and false when the thread ends, so a pulse says
     /// `workerAlive: false` once the thread that runs the turns has ended.
     worker_alive: HashMap<String, Arc<AtomicBool>>,
+    /// The two-agent turn's control: client session id -> the pair control
+    /// the running pair turn shares with `session/interrupt`. The entry is
+    /// made when a pair turn starts; its stop flag is cleared at the start
+    /// of every turn, so a stale interrupt cannot abort a pair turn.
+    pair_controls: HashMap<String, Arc<Mutex<PairControl>>>,
     /// Piece 10 step 1: whether the client asked for live deltas
     /// (`initialize`'s `deltas`). Off means no `session.delta` notifications
     /// go out and the rest of the wire is byte-identical to before.
     deltas: bool,
     stdin_closed: bool,
+}
+
+/// The two-agent turn's control, shared with the reader: the stop flag the
+/// pair pump polls — and `session/interrupt` sets — and the process group
+/// id of the pair child, which the interrupt SIGTERMs at once. The pump
+/// leads its own group and SIGTERMs it within its poll slice when `stop` is
+/// set, so an unknown `pid` only delays the kill by that slice.
+struct PairControl {
+    stop: Arc<AtomicBool>,
+    pid: Option<u32>,
 }
 
 struct Shared {
@@ -303,6 +319,7 @@ impl Shared {
                 turn_grants: HashMap::new(),
                 pulses: HashMap::new(),
                 worker_alive: HashMap::new(),
+                pair_controls: HashMap::new(),
                 deltas: false,
                 stdin_closed: false,
             }),
@@ -340,6 +357,11 @@ enum WorkItem {
         session_id: String,
         text: String,
         effort: Option<String>,
+        /// The number of agents the prompt runs with (1 or 2): `2` runs the
+        /// turn as a pair turn — `dsh-pair` plans and runs without stopping
+        /// over the wire, no model call — `1` (the default, when the prompt
+        /// carries no `agents`) runs the model turn as before.
+        agents: u8,
     },
     Resume { session_id: String, request_id: Value },
     /// `session/compact`: the worker applies [`Compactor::compact_now`] to the
@@ -1284,6 +1306,25 @@ fn handle_prompt(
             return;
         }
     };
+    // The two-agent turn: the optional `agents` count. It validates before
+    // anything is created or queued, like the folder and the effort: any
+    // value but 1 or 2 answers the error and leaves the session map, the
+    // queue and the notifications untouched. Absent means 1 — the wire and
+    // the log stay byte-identical to the single-agent turn.
+    let agents = match params.get("agents") {
+        None | Some(Value::Null) => 1,
+        Some(Value::Number(value)) if value.as_u64() == Some(1) => 1,
+        Some(Value::Number(value)) if value.as_u64() == Some(2) => 2,
+        Some(_) => {
+            drop(state_guard);
+            output.send(&error_frame(
+                id,
+                INTERNAL_ERROR,
+                "session/prompt: agents must be 1 or 2".to_string(),
+            ));
+            return;
+        }
+    };
     // The first prompt of a session id creates it (dsh creates the session
     // on the first prompt too); the worker opens the conversation and the
     // log when it claims the prompt. The folder (piece 10 step 6): the
@@ -1337,6 +1378,7 @@ fn handle_prompt(
         session_id: session_id.clone(),
         text: texts.join("\n"),
         effort: requested_effort,
+        agents,
     };
     // The receipt goes out before the worker is woken. Waking it first lets a
     // fast turn race ahead and put its first event in front of the receipt;
@@ -1496,6 +1538,21 @@ fn handle_interrupt(
             .entry(session_id.clone())
             .or_default()
             .store(true, Ordering::SeqCst);
+        // The two-agent turn's control: when the session has one (a pair
+        // turn is running), set its stop flag so the pair pump SIGTERMs the
+        // group at its next poll, and SIGTERM the group at once when the
+        // id is known.
+        if let Some(control) = state.pair_controls.get(&session_id) {
+            let control = control.lock().unwrap_or_else(|p| p.into_inner());
+            control.stop.store(true, Ordering::SeqCst);
+            if let Some(pid) = control.pid {
+                let _ = Command::new("kill")
+                    .args(["-TERM", "--", &format!("-{pid}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
     }
     // Reject the session's pending approval asks, so a tool waiting on an
     // answer fails closed and the loop's stop check ends the turn.
@@ -3584,6 +3641,7 @@ fn worker_loop(
                 session_id,
                 text,
                 effort,
+                agents,
             } => {
                 // The prompt left the queue: it is claimed now.
                 {
@@ -3678,45 +3736,63 @@ fn worker_loop(
                 // also when the turn is stopped or fails. A failure of either
                 // snapshot is one line on stderr and the turn simply carries
                 // no report: a turn never fails for it.
-                let turn_folder = session_folder(&shared, &session_id);
-                let start_tree = take_turn_snapshot(snapshots.as_deref(), turn_folder.as_deref(), "start");
-
-                run_turn(
-                    runtime,
-                    &session_id,
-                    turn,
-                    &opening,
-                    &shared,
-                    &output,
-                    &config,
-                    &pending_calls,
-                    &interrupted,
-                );
-
-                // Without a start tree there is nothing to diff, and the
-                // start's failure line already told the story: no end
-                // snapshot, no second line.
-                let end_tree = if start_tree.is_some() {
-                    take_turn_snapshot(snapshots.as_deref(), turn_folder.as_deref(), "end")
-                } else {
-                    None
-                };
-                if let (Some(snapshotter), Some(folder), Some(start), Some(end)) = (
-                    snapshots.as_deref(),
-                    turn_folder.as_deref(),
-                    start_tree.as_deref(),
-                    end_tree.as_deref(),
-                ) {
-                    report_turn_changes(
-                        snapshotter,
-                        folder,
-                        start,
-                        end,
+                //
+                // The two-agent turn runs no model and no tools here: the
+                // pair does the work in its own process, so the turn carries
+                // no snapshots either.
+                if agents == 2 {
+                    run_pair_turn_for_session(
+                        runtime,
                         &session_id,
                         turn,
-                        runtime,
+                        &text,
+                        &shared,
                         &output,
+                        &config,
+                        &pending_calls,
                     );
+                } else {
+                    let turn_folder = session_folder(&shared, &session_id);
+                    let start_tree =
+                        take_turn_snapshot(snapshots.as_deref(), turn_folder.as_deref(), "start");
+
+                    run_turn(
+                        runtime,
+                        &session_id,
+                        turn,
+                        &opening,
+                        &shared,
+                        &output,
+                        &config,
+                        &pending_calls,
+                        &interrupted,
+                    );
+
+                    // Without a start tree there is nothing to diff, and the
+                    // start's failure line already told the story: no end
+                    // snapshot, no second line.
+                    let end_tree = if start_tree.is_some() {
+                        take_turn_snapshot(snapshots.as_deref(), turn_folder.as_deref(), "end")
+                    } else {
+                        None
+                    };
+                    if let (Some(snapshotter), Some(folder), Some(start), Some(end)) = (
+                        snapshots.as_deref(),
+                        turn_folder.as_deref(),
+                        start_tree.as_deref(),
+                        end_tree.as_deref(),
+                    ) {
+                        report_turn_changes(
+                            snapshotter,
+                            folder,
+                            start,
+                            end,
+                            &session_id,
+                            turn,
+                            runtime,
+                            &output,
+                        );
+                    }
                 }
 
                 // Piece: background commands: the runtime the turn used, kept
@@ -4629,6 +4705,283 @@ fn run_turn(
     // The 2026-12-26 task: the steer inbox empties when the turn ends, so
     // a text that queued for a turn that is over is never joined.
     steer_inbox.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+/// Runs one prompt as a two-agent turn: the turn's log is the ordinary
+/// `turn/start` and the user message, then `dsh-pair` plans and runs the
+/// goal in the session folder over the wire — its lines ride the log as
+/// `pair/` events, its deltas and approval asks go to the client, and the
+/// turn ends with the pair's final text as the one assistant message and a
+/// `turn/end` of the outcome. The model is never called.
+#[allow(clippy::too_many_arguments)]
+fn run_pair_turn_for_session(
+    runtime: &mut SessionRuntime,
+    session_id: &str,
+    turn: u64,
+    text: &str,
+    shared: &Arc<Shared>,
+    output: &Arc<OutWriter>,
+    _config: &ServeConfig,
+    pending_calls: &Arc<PendingCalls>,
+) {
+    // The pair control of this turn: a fresh stop flag and no group id, so
+    // an interrupt that landed while the session waited cannot abort it.
+    // The session's interrupt flag clears too, like every turn's start.
+    let (stop, approval_enabled, cwd) = {
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let flag = state
+            .interrupts
+            .entry(session_id.to_string())
+            .or_default()
+            .clone();
+        flag.store(false, Ordering::SeqCst);
+        let control = state
+            .pair_controls
+            .entry(session_id.to_string())
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(PairControl {
+                    stop: Arc::new(AtomicBool::new(false)),
+                    pid: None,
+                }))
+            })
+            .clone();
+        let stop = {
+            let mut control = control.lock().unwrap_or_else(|p| p.into_inner());
+            control.stop.store(false, Ordering::SeqCst);
+            control.pid = None;
+            Arc::clone(&control.stop)
+        };
+        let approval_enabled = state
+            .route
+            .as_ref()
+            .map(|route| route.approval_requests)
+            .unwrap_or(false);
+        let cwd = state
+            .sessions
+            .get(session_id)
+            .cloned()
+            .or_else(|| state.route.as_ref().map(|route| route.cwd.clone()))
+            .unwrap_or_default();
+        (stop, approval_enabled, cwd)
+    };
+
+    // The goal: the session's earlier messages, the new message prepended
+    // after them, the whole prefix capped keeping the newest.
+    let history = pair_history(&mut runtime.conversation, turn);
+    let goal = build_pair_goal(&history, text, 8000);
+
+    // The turn opens as every turn does: `turn/start`, then the user
+    // message. The pair's work follows, over the wire.
+    runtime.writer.turn_start(turn);
+    runtime.writer.user_message(turn, text, "user");
+
+    // The pair binary: the pump finds it beside the running program; the
+    // run carries the same path.
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("dsh-pair")))
+        .unwrap_or_else(|| PathBuf::from("dsh-pair"));
+    let run = PairRun {
+        bin,
+        cwd,
+        goal,
+        stop: Arc::clone(&stop),
+    };
+
+    // The wire lines as they come: the plan and the steps ride the log as
+    // `pair/plan` and `pair/step` (the listener streams them to the client),
+    // an agent's delta goes out as a `session.delta` notification — never
+    // logged — and every other frame rides the log as `pair/event`. An
+    // approval ask leaves nothing here: [`run_pair_turn`] calls
+    // `on_approval` right after the line, and the ask goes to the client
+    // there.
+    let mut on_line = |line: PairLine| match line {
+        PairLine::Plan(plan) => {
+            runtime.writer.pair_event("pair/plan", "", None, plan);
+        }
+        PairLine::Step {
+            agent,
+            task,
+            title,
+            step,
+            started,
+        } => {
+            runtime.writer.pair_event(
+                "pair/step",
+                &agent,
+                Some(task),
+                json!({"title": title, "step": step, "started": started}),
+            );
+        }
+        PairLine::Frame { agent, task, frame } => {
+            match frame.get("method").and_then(Value::as_str) {
+                Some("approval/request") => {}
+                Some("session.delta") => {
+                    let mut params = frame
+                        .get("params")
+                        .cloned()
+                        .filter(|params| params.is_object())
+                        .unwrap_or_else(|| json!({}));
+                    if let Some(object) = params.as_object_mut() {
+                        object.insert("sessionId".to_string(), json!(session_id));
+                        object.insert("agent".to_string(), json!(agent));
+                        object.insert(
+                            "task".to_string(),
+                            match task {
+                                Some(task) => json!(task),
+                                None => Value::Null,
+                            },
+                        );
+                    }
+                    output.send(&notification("session.delta", params));
+                }
+                _ => {
+                    runtime.writer.pair_event("pair/event", &agent, task, frame);
+                }
+            }
+        }
+        // The final line ends the run; the outcome is logged after it.
+        PairLine::Final { .. } => {}
+    };
+
+    // The answer of an approval ask: the server's `approval/request` with
+    // the inner frame's params and the session id and the agent added,
+    // answered through [`PendingCalls`] like [`JsonRpcApprover`]; the answer
+    // rides back to the pair as the result value. Without an answerer, or on
+    // a rejection (stdin closed, an error frame, an interrupt), the ask
+    // fails closed, as dsh does without an answerer.
+    let mut on_approval = |frame: &serde_json::Value, agent: &str| -> Option<serde_json::Value> {
+        if !approval_enabled {
+            return None;
+        }
+        let id = Value::Number(pending_calls.next_id.fetch_add(1, Ordering::SeqCst).into());
+        let (tx, rx) = mpsc::channel();
+        pending_calls
+            .waiters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.clone(), (session_id.to_string(), tx));
+        let mut params = frame
+            .get("params")
+            .cloned()
+            .filter(|params| params.is_object())
+            .unwrap_or_else(|| json!({}));
+        if let Some(object) = params.as_object_mut() {
+            object.insert("sessionId".to_string(), json!(session_id));
+            object.insert("agent".to_string(), json!(agent));
+        }
+        output.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "approval/request",
+            "params": params,
+        }));
+        match rx.recv() {
+            Ok(Ok(result)) => Some(result),
+            Ok(Err(())) | Err(_) => None,
+        }
+    };
+
+    let result = run_pair_turn(&run, &mut on_line, &mut on_approval);
+
+    match result {
+        Ok(outcome) => {
+            // The pair's final text is the turn's one assistant message,
+            // whatever the outcome was; the turn/end says how it ended:
+            // `completed` when ok, `error` with the reason otherwise,
+            // `aborted` when the interrupt stopped it.
+            runtime.writer.pair_assistant_message(turn, &outcome.text);
+            let end = if outcome.aborted {
+                TurnEnd::Aborted
+            } else if outcome.ok {
+                TurnEnd::Completed
+            } else {
+                TurnEnd::Error(outcome.text)
+            };
+            runtime.writer.turn_end(turn, end);
+        }
+        Err(fault) => {
+            eprintln!("dsh-rs serve: pair turn {turn} of {session_id} ended with an error: {fault}");
+            runtime.writer.turn_end(turn, TurnEnd::Error(fault));
+        }
+    }
+
+    // The pair control ends with the turn: its stop flag is cleared and its
+    // group id dropped, so the next turn starts fresh.
+    {
+        let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(control) = state.pair_controls.get(session_id) {
+            let mut control = control.lock().unwrap_or_else(|p| p.into_inner());
+            control.stop.store(false, Ordering::SeqCst);
+            control.pid = None;
+        }
+    }
+}
+
+/// The session's earlier messages for a pair goal, in order: the user
+/// message texts and the assistant text blocks of `conversation`. The new
+/// message of the turn is excluded: at the first turn it is the task inside
+/// the opening, so nothing is earlier; at a later turn it is the last
+/// message of the conversation.
+fn pair_history(conversation: &mut Conversation, turn: u64) -> Vec<(String, String)> {
+    let mut history: Vec<(String, String)> = Vec::new();
+    if turn == 1 {
+        return history;
+    }
+    let Ok(request) = serde_json::from_str::<Value>(conversation.request()) else {
+        return history;
+    };
+    let Some(messages) = request.get("messages").and_then(Value::as_array) else {
+        return history;
+    };
+    for message in messages {
+        let role = message.get("role").and_then(Value::as_str).unwrap_or_default();
+        let Some(content) = message.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        match role {
+            "user" => history.push(("user".to_string(), content.to_string())),
+            "assistant" => history.push(("assistant".to_string(), content.to_string())),
+            _ => {}
+        }
+    }
+    // The new message is the last user entry: the turn pushed it last.
+    if history.last().is_some_and(|(role, _)| role == "user") {
+        history.pop();
+    }
+    history
+}
+
+/// Builds the goal sent to `dsh-pair`: the session's earlier messages —
+/// the user texts and the assistant texts of `history`, in order —
+/// prepended before the new message `text`, one line each with the role
+/// first, the whole prefix capped at `max_chars` characters keeping the
+/// newest.
+pub fn build_pair_goal(history: &[(String, String)], text: &str, max_chars: usize) -> String {
+    let lines: Vec<String> = history
+        .iter()
+        .map(|(role, item)| format!("{role}: {item}"))
+        .collect();
+    // The newest entries first, while the prefix fits the cap.
+    let mut prefix = String::new();
+    let mut used = 0usize;
+    for line in lines.iter().rev() {
+        let extra = line.chars().count() + usize::from(!prefix.is_empty());
+        if used + extra > max_chars {
+            break;
+        }
+        prefix = if prefix.is_empty() {
+            line.clone()
+        } else {
+            format!("{line}\n{prefix}")
+        };
+        used += extra;
+    }
+    if prefix.is_empty() {
+        text.to_string()
+    } else {
+        format!("{prefix}\n{text}")
+    }
 }
 
 /// The session's turn ended: idle when nothing is queued for it. A session

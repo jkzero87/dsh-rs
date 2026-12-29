@@ -408,6 +408,63 @@ impl SessionWriter {
         }));
         self.emit(record);
     }
+
+    /// A pair event (two-agent turn): a dsh-rs own `pair/*` type, the data
+    /// raw with the agent and the task the wire line rides on added to it,
+    /// in the data's own key order. The listener streams every logged line
+    /// as `session.event`, so these reach the client too; the replay skips
+    /// every `pair/` event ([`crate::session_store::replay_log`]).
+    pub fn pair_event(&mut self, ty: &str, agent: &str, task: Option<usize>, mut data: Value) {
+        if let Some(object) = data.as_object_mut() {
+            object.insert("agent".to_string(), json!(agent));
+            object.insert(
+                "task".to_string(),
+                match task {
+                    Some(task) => json!(task),
+                    None => Value::Null,
+                },
+            );
+        }
+        let keys: Vec<String> = data
+            .as_object()
+            .map(|object| object.keys().cloned().collect())
+            .unwrap_or_default();
+        self.event(ty, EventData::Unknown(data), keys);
+    }
+
+    /// The one assistant message of a pair turn: the pair's final text as a
+    /// single text block, the turn's reply in the log the way a model turn's
+    /// reply is, so a resumed session keeps it and the next prompt knows
+    /// what was done. A pair turn has no steps: the message carries step 0.
+    pub fn pair_assistant_message(&mut self, turn: u64, text: &str) {
+        let message = json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
+            // No provider and no replayState: dsh-rs has neither.
+            "source": {"kind": "model", "model": self.model},
+            "id": uuid_v4().unwrap_or_default(),
+        });
+        let data_keys = vec![
+            "turn".into(),
+            "step".into(),
+            "message".into(),
+            // Not interrupted: the pair's final text is the whole reply, and
+            // an abort rides the turn/end reason. stream is empty: dsh-rs
+            // does not record chunks.
+            "stream".into(),
+        ];
+        let data = AssistantMessageData {
+            turn,
+            step: 0,
+            message,
+            usage: None,
+            interrupted: None,
+            stream: json!([]),
+            extra: Extra::new(),
+            keys: data_keys.clone(),
+        };
+        self.event("assistant/message", EventData::AssistantMessage(data), data_keys);
+    }
 }
 
 impl SessionLog for SessionWriter {
