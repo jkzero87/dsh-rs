@@ -14,6 +14,11 @@
 //! tasks touch an extra file, which joins fail and which sessions die. A
 //! dead session comes back [`BACK_MIN`] minutes later; a person resolves a
 //! Stuck task [`RESOLVE_MIN`] minutes after it became Stuck.
+//!
+//! The run also measures the time: per agent, the minutes working, waiting
+//! and dead, and the waits of each agent by [`Cause`], with the count, the
+//! median and the state split of the behind_other waits. The rules are only
+//! read to measure, never changed.
 
 use crate::{Agent, Board, Join, Order, State};
 
@@ -101,6 +106,149 @@ pub struct Event {
     pub subject: String,
 }
 
+/// Why an alive agent that is not writing, reviewing or fixing waits. The
+/// first cause that applies, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// A Ready task it could write, tied to an open task of the other agent.
+    BehindOther,
+    /// A Ready task held back by an older Ready or Stuck task, or a need.
+    InOrder,
+    /// No task is Ready and some are left to prepare.
+    NoReady,
+    /// No task is Ready and none is left to prepare.
+    TheEnd,
+}
+
+impl Cause {
+    /// The word the report prints.
+    pub fn word(self) -> &'static str {
+        match self {
+            Cause::BehindOther => "behind_other",
+            Cause::InOrder => "in_order",
+            Cause::NoReady => "no_ready",
+            Cause::TheEnd => "the_end",
+        }
+    }
+
+    /// The place of the cause in the per-cause arrays.
+    pub fn index(self) -> usize {
+        match self {
+            Cause::BehindOther => 0,
+            Cause::InOrder => 1,
+            Cause::NoReady => 2,
+            Cause::TheEnd => 3,
+        }
+    }
+}
+
+/// The state group of the open task a behind_other wait is about: Writing,
+/// ToReview or Reviewing, ToFix or Fixing, or ToJoin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitState {
+    Writing,
+    Review,
+    Fix,
+    ToJoin,
+}
+
+impl WaitState {
+    /// The word the report prints.
+    pub fn word(self) -> &'static str {
+        match self {
+            WaitState::Writing => "Writing",
+            WaitState::Review => "ToReview/Reviewing",
+            WaitState::Fix => "ToFix/Fixing",
+            WaitState::ToJoin => "ToJoin",
+        }
+    }
+
+    /// The place of the group in the per-state arrays.
+    pub fn index(self) -> usize {
+        match self {
+            WaitState::Writing => 0,
+            WaitState::Review => 1,
+            WaitState::Fix => 2,
+            WaitState::ToJoin => 3,
+        }
+    }
+
+    /// The group of a task state; an open state only.
+    pub fn of(state: State) -> WaitState {
+        match state {
+            State::Writing => WaitState::Writing,
+            State::ToReview | State::Reviewing => WaitState::Review,
+            State::ToFix | State::Fixing => WaitState::Fix,
+            _ => WaitState::ToJoin,
+        }
+    }
+}
+
+/// The waits of one agent: the minutes per cause, and for behind_other the
+/// number of separate waits, their median length, and the minutes split by
+/// the state of the task it waits for.
+#[derive(Debug, Clone, Default)]
+pub struct Waits {
+    /// The minutes per cause, in the order of [`Cause`].
+    pub minutes: [f64; 4],
+    /// How many separate behind_other waits there were.
+    pub behind_other_waits: usize,
+    /// The median length, in minutes, of the behind_other waits.
+    pub behind_other_median: f64,
+    /// The minutes of behind_other per state group, in the order of
+    /// [`WaitState`].
+    pub behind_other_states: [f64; 4],
+    /// The lengths of the behind_other waits, for the median.
+    lengths: Vec<f64>,
+}
+
+impl Waits {
+    /// The total minutes waiting.
+    pub fn total(&self) -> f64 {
+        self.minutes.iter().sum()
+    }
+
+    /// One wait segment of `minutes` minutes: the cause, and for
+    /// behind_other the state group of the open task it waits for.
+    fn add(&mut self, cause: Cause, minutes: f64, state: Option<WaitState>) {
+        self.minutes[cause.index()] += minutes;
+        if let Some(state) = state {
+            self.behind_other_states[state.index()] += minutes;
+        }
+    }
+
+    /// A new behind_other wait begins.
+    fn begin(&mut self) {
+        self.behind_other_waits += 1;
+    }
+
+    /// A behind_other wait ends: its length goes to the median.
+    fn note_wait(&mut self, length: f64) {
+        self.lengths.push(length);
+    }
+
+    /// The median of the behind_other wait lengths, once the run is over.
+    fn finish(&mut self) {
+        self.lengths.sort_by(|a, b| a.total_cmp(b));
+        self.behind_other_median = match self.lengths.len() {
+            0 => 0.0,
+            n if n % 2 == 1 => self.lengths[n / 2],
+            n => (self.lengths[n / 2 - 1] + self.lengths[n / 2]) / 2.0,
+        };
+    }
+}
+
+/// What one agent did during a run, in minutes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AgentTime {
+    /// Minutes writing, reviewing and fixing.
+    pub working: f64,
+    /// Minutes waiting, the sum of the causes.
+    pub waiting: f64,
+    /// Minutes dead.
+    pub dead: f64,
+}
+
 /// The result of a run.
 #[derive(Debug)]
 pub struct Run {
@@ -112,6 +260,10 @@ pub struct Run {
     pub join_failures: usize,
     pub deaths: usize,
     pub resolved: usize,
+    /// Per agent (A then B): the minutes working, waiting and dead.
+    pub agent_time: [AgentTime; 2],
+    /// Per agent (A then B): the waits and their causes.
+    pub waits: [Waits; 2],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -152,6 +304,50 @@ pub fn run(tasks: &[ReplayTask], choices: &Choices) -> Run {
     let mut resolved = 0usize;
     let mut now = 0.0;
 
+    // The time accounting, one slot per agent. work_from: when the work of
+    // the slot started. wait_seg: the open wait segment, (start, cause,
+    // state group). wait_run: the open wait run, (start, cause), a run is a
+    // maximal stretch of the same cause. dead_from: when the dead spell of
+    // the slot started. The sums end in agent_time and waits.
+    let mut work_from = [f64::NAN; 2];
+    // At minute 0 the board is empty and no task is Ready: both agents wait
+    // from the start, until the first instant gives them an order. The first
+    // instant can be later than 0 when an event is pending there.
+    let init_cause = if tasks.is_empty() {
+        Cause::TheEnd
+    } else {
+        Cause::NoReady
+    };
+    let mut wait_seg: [Option<(f64, Cause, Option<WaitState>)>; 2] =
+        [Some((0.0, init_cause, None)), Some((0.0, init_cause, None))];
+    let mut wait_run: [Option<(f64, Cause)>; 2] = [Some((0.0, init_cause)), Some((0.0, init_cause))];
+    let mut dead_from = [f64::NAN; 2];
+    let mut agent_time = [AgentTime::default(); 2];
+    let mut waits = [Waits::default(), Waits::default()];
+
+    // Close the open wait segment of `slot` at minute `at`: its minutes go
+    // to the cause the segment began with.
+    macro_rules! close_seg {
+        ($slot:expr, $at:expr) => {
+            if let Some((start, cause, state)) = wait_seg[$slot] {
+                waits[$slot].add(cause, $at - start, state);
+                wait_seg[$slot] = None;
+            }
+        };
+    }
+    // Close the open wait run of `slot` at minute `at`: the length of a
+    // behind_other run goes to its median, and the run ends here.
+    macro_rules! close_run {
+        ($slot:expr, $at:expr) => {
+            if let Some((start, cause)) = wait_run[$slot] {
+                if cause == Cause::BehindOther {
+                    waits[$slot].note_wait($at - start);
+                }
+                wait_run[$slot] = None;
+            }
+        };
+    }
+
     loop {
         let all_joined = (0..board.len())
             .all(|id| board.state(id) == State::Joined);
@@ -163,6 +359,18 @@ pub fn run(tasks: &[ReplayTask], choices: &Choices) -> Run {
             && resolves.is_empty()
             && deaths.is_empty();
         if done {
+            // The open waits and the open dead spell end at the end of the
+            // run: there is no next event.
+            for slot in 0..2 {
+                close_seg!(slot, now);
+                close_run!(slot, now);
+                if !dead_from[slot].is_nan() {
+                    agent_time[slot].dead += now.min(dead_until[slot]) - dead_from[slot];
+                    dead_from[slot] = f64::NAN;
+                }
+                agent_time[slot].waiting = waits[slot].total();
+                waits[slot].finish();
+            }
             break;
         }
         // The next instant: the earliest pending event.
@@ -200,6 +408,15 @@ pub fn run(tasks: &[ReplayTask], choices: &Choices) -> Run {
             ),
         };
         now = t.max(now);
+
+        // A dead spell that ended at this minute counts its minutes: the
+        // agent is no longer dead when now reaches dead_until.
+        for slot in 0..2 {
+            if !dead_from[slot].is_nan() && now >= dead_until[slot] {
+                agent_time[slot].dead += dead_until[slot] - dead_from[slot];
+                dead_from[slot] = f64::NAN;
+            }
+        }
 
         // First close what ended: join, new task, A, B. A person resolves a
         // Stuck task RESOLVE_MIN minutes after it became Stuck.
@@ -254,6 +471,8 @@ pub fn run(tasks: &[ReplayTask], choices: &Choices) -> Run {
         for (agent, slot) in [(Agent::A, 0usize), (Agent::B, 1)] {
             if let Some(d) = doing[slot] && d.end <= now {
                 doing[slot] = None;
+                agent_time[slot].working += now - work_from[slot];
+                work_from[slot] = f64::NAN;
                 match d.kind {
                     WorkKind::Write => {
                         let task = &tasks[d.id];
@@ -289,13 +508,25 @@ pub fn run(tasks: &[ReplayTask], choices: &Choices) -> Run {
             }
         }
 
-        // Sessions that died at this minute: their work went back.
+        // Sessions that died at this minute: their work went back. The wait
+        // and the work that were open end at the death, and the dead spell
+        // starts here.
         deaths.retain(|(agent, at)| {
             if *at <= now {
                 let slot = agent.index();
                 board.dropped(*agent);
+                close_seg!(slot, now);
+                close_run!(slot, now);
+                if doing[slot].is_some() {
+                    agent_time[slot].working += now - work_from[slot];
+                    work_from[slot] = f64::NAN;
+                }
                 doing[slot] = None;
+                let was_dead = now < dead_until[slot];
                 dead_until[slot] = (*at + BACK_MIN).max(dead_until[slot]);
+                if !was_dead {
+                    dead_from[slot] = now;
+                }
                 deaths_done += 1;
                 false
             } else {
@@ -313,8 +544,32 @@ pub fn run(tasks: &[ReplayTask], choices: &Choices) -> Run {
                 Order::Write(id) => (id, WorkKind::Write, tasks[id].write_min),
                 Order::Review(id) => (id, WorkKind::Review, tasks[id].review_min),
                 Order::Fix(id) => (id, WorkKind::Fix, FIX_MIN),
-                Order::Wait => continue,
+                Order::Wait => {
+                    // The agent waits until the next event: the minutes of
+                    // this segment go to the first cause that applies.
+                    let prep_left = next_prep < tasks.len() || prep_end.is_some();
+                    let (cause, state) = classify(&board, agent, prep_left);
+                    close_seg!(slot, now);
+                    let new_run = match wait_run[slot] {
+                        None => true,
+                        Some((_, c)) => c != cause,
+                    };
+                    if new_run {
+                        // The run of another cause ends here: its length,
+                        // when it was behind_other, goes to the median.
+                        close_run!(slot, now);
+                        wait_run[slot] = Some((now, cause));
+                        if cause == Cause::BehindOther {
+                            waits[slot].begin();
+                        }
+                    }
+                    wait_seg[slot] = Some((now, cause, state));
+                    continue;
+                }
             };
+            // The wait ended here: the agent takes an order.
+            close_seg!(slot, now);
+            close_run!(slot, now);
             // The rules keep two writes off the same declared file: a task
             // that shares a file with an open task is writable only by the
             // agent that wrote it, and an agent that writes gets no order.
@@ -338,6 +593,7 @@ pub fn run(tasks: &[ReplayTask], choices: &Choices) -> Run {
                 kind,
                 end: now + minutes,
             });
+            work_from[slot] = now;
         }
 
         // Then start a join, one at a time.
@@ -365,5 +621,80 @@ pub fn run(tasks: &[ReplayTask], choices: &Choices) -> Run {
         join_failures,
         deaths: deaths_done,
         resolved,
+        agent_time,
+        waits,
     }
+}
+
+/// The cause of the wait of `agent`, which is alive and takes no order, and
+/// for behind_other the state group of the open task it waits for.
+/// `prep_left`: a task is still to be prepared or is being prepared now.
+/// The rules of the board are only read here, to measure, never changed.
+fn classify(board: &Board, agent: Agent, prep_left: bool) -> (Cause, Option<WaitState>) {
+    let ready = (0..board.len()).filter(|t| board.state(*t) == State::Ready).count();
+    if ready == 0 {
+        return if prep_left {
+            (Cause::NoReady, None)
+        } else {
+            (Cause::TheEnd, None)
+        };
+    }
+    // behind_other: a Ready task this agent could write if it were not tied
+    // to an open task written by the other agent. The task it waits for is
+    // the open task of the other with the lowest id.
+    let mut waited_for: Option<usize> = None;
+    for t in 0..board.len() {
+        if board.state(t) != State::Ready || blocked(board, t) {
+            continue;
+        }
+        for u in tied(board, t) {
+            if board.state(u).is_open() && board.writer(u) == Some(agent.other()) {
+                waited_for = Some(waited_for.map_or(u, |w: usize| w.min(u)));
+            }
+        }
+    }
+    if let Some(u) = waited_for {
+        return (Cause::BehindOther, Some(WaitState::of(board.state(u))));
+    }
+    // A Ready task is left and none is behind_other: an older Ready or
+    // Stuck task, or a need, holds it back.
+    (Cause::InOrder, None)
+}
+
+/// True when a Ready task must wait: something it needs is Ready or Stuck,
+/// or an older task that is Ready or Stuck shares a file with it. The same
+/// rule the board applies, read here to measure, never changed.
+fn blocked(board: &Board, id: usize) -> bool {
+    let task = board.task(id);
+    if task
+        .needs
+        .iter()
+        .any(|n| matches!(board.state(*n), State::Ready | State::Stuck))
+    {
+        return true;
+    }
+    (0..id).any(|u| {
+        matches!(board.state(u), State::Ready | State::Stuck)
+            && board
+                .task(u)
+                .files
+                .iter()
+                .any(|f| task.files.contains(f))
+    })
+}
+
+/// The tasks tied to `id`: they share a file or one needs the other. The
+/// same rule the board applies, read here to measure, never changed.
+fn tied(board: &Board, id: usize) -> Vec<usize> {
+    (0..board.len())
+        .filter(|u| {
+            *u != id
+                && (board.task(*u)
+                    .files
+                    .iter()
+                    .any(|f| board.task(id).files.contains(f))
+                    || board.task(id).needs.contains(u)
+                    || board.task(*u).needs.contains(&id))
+        })
+        .collect()
 }
