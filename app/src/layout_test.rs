@@ -3642,6 +3642,140 @@ async fn tool_and_reasoning_rows_stay_visually_adjacent(cx: &mut TestAppContext)
     }
 }
 
+/// Agent-block layout (this task): two running agent steps, each with a
+/// text row and a tool row, drawn as two open blocks in the normal
+/// window. The helpers below feed the real pair events and deltas.
+fn agent_pair_env(time: u64, ty: &str, data: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "type": ty, "seq": 1, "time": time, "data": data })
+}
+
+fn agent_pair_step(time: u64, agent: &str, task: usize, title: &str, word: &str, started: bool) -> serde_json::Value {
+    agent_pair_env(
+        time,
+        "pair/step",
+        serde_json::json!({
+            "agent": agent, "task": task, "title": title, "step": word, "started": started,
+        }),
+    )
+}
+
+fn agent_pair_event(time: u64, agent: &str, task: usize, inner: serde_json::Value) -> serde_json::Value {
+    agent_pair_env(
+        time,
+        "pair/event",
+        serde_json::json!({
+            "method": "session.event",
+            "params": { "sessionId": "dsh-pair", "event": inner },
+            "agent": agent,
+            "task": task,
+        }),
+    )
+}
+
+fn agent_tool_call(call_id: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "tool/call", "seq": 1, "time": 1000,
+        "data": { "turn": 1, "step": 1, "callId": call_id, "name": name, "arguments": {} },
+    })
+}
+
+/// Two running steps (A task 0, B task 1), each with one text row and
+/// one tool row, fed through the real state entry points.
+fn feed_two_running_agent_steps(state: &mut super::state::ChatState) {
+    state.apply(super::state::AppMsg::Event(agent_pair_step(100, "A", 0, "Write the thing", "write", true)));
+    state.apply(super::state::AppMsg::Event(agent_pair_step(110, "B", 1, "Review the thing", "review", true)));
+    state.apply_agent_delta("A", Some(0), 1, "text", "Working on the thing.", Instant::now());
+    state.apply(super::state::AppMsg::Event(agent_pair_event(120, "A", 0, agent_tool_call("c1", "read"))));
+    state.apply_agent_delta("B", Some(1), 1, "text", "Reviewing the thing.", Instant::now());
+    state.apply(super::state::AppMsg::Event(agent_pair_event(130, "B", 1, agent_tool_call("c1", "bash"))));
+}
+
+/// Create the inner markdown states for every assistant-text row of
+/// every agent step, the way `sync_agent_delta` does for live deltas.
+fn seed_agent_text_states(view: &mut ChatView, cx: &mut Context<ChatView>) {
+    let texts: Vec<((usize, usize), String)> = {
+        let chat = view.active_chat().expect("the active session");
+        chat.state
+            .pair_steps
+            .iter()
+            .flat_map(|(&step, agent_step)| {
+                agent_step.inner.items.iter().enumerate().filter_map(move |(inner, item)| {
+                    if item.kind == ItemKind::AssistantText {
+                        Some(((step, inner), item.text.clone()))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect()
+    };
+    let chat = view.active_chat_mut().expect("the active session");
+    for (key, text) in texts {
+        chat.agent_text_states
+            .insert(key, cx.new(|cx| gpui_kit::component::text::TextViewState::markdown(&text, cx)));
+    }
+}
+
+fn build_agent_blocks_view(cap: Probe, finish: bool) -> impl FnOnce(&mut Window, &mut App) -> Entity<ChatView> {
+    move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            {
+                let state = view.active_state_mut().unwrap();
+                feed_two_running_agent_steps(state);
+                if finish {
+                    state.apply(super::state::AppMsg::Event(agent_pair_step(200, "A", 0, "Write the thing", "write", false)));
+                    state.apply(super::state::AppMsg::Event(agent_pair_step(210, "B", 1, "Review the thing", "review", false)));
+                }
+            }
+            seed_agent_text_states(&mut view, cx);
+            view.scroller.update(cx, |s, cx| s.append(2, cx));
+            view
+        })
+    }
+}
+
+/// Two running agent blocks are both visible in the normal window,
+/// one under the other, with nothing out of the window.
+#[gpui_kit::test]
+async fn two_running_agent_blocks_are_both_visible(cx: &mut TestAppContext) {
+    let capture = probe();
+    open_draw_and_check(cx, build_agent_blocks_view(capture.clone(), false)).await;
+    assert_regions_inside_window(&capture);
+    let bounds = capture.borrow();
+    let a = bounds.get("agent-row-0-1").expect("agent A's inner tool row was never drawn");
+    let b = bounds.get("agent-row-1-1").expect("agent B's inner tool row was never drawn");
+    for (name, r) in [("A", a), ("B", b)] {
+        assert!(
+            r.origin.y >= px(0.) && r.origin.y + r.size.height <= px(HEIGHT),
+            "agent {name}'s inner tool row is outside the window: {r:?}"
+        );
+    }
+    assert!(
+        b.origin.y > a.origin.y,
+        "agent B's block is not under agent A's: A {a:?}, B {b:?}"
+    );
+}
+
+/// A finished agent step folds to its one line: the header is one
+/// line high and no inner row is drawn.
+#[gpui_kit::test]
+async fn a_finished_agent_step_is_one_line_high(cx: &mut TestAppContext) {
+    let capture = probe();
+    open_draw_and_check(cx, build_agent_blocks_view(capture.clone(), true)).await;
+    let bounds = capture.borrow();
+    let header = bounds.get("agent-step-0").expect("the finished step's header was never drawn");
+    assert!(
+        f32::from(header.size.height) <= 30.0,
+        "the finished step's header is {} px tall, over one line",
+        f32::from(header.size.height)
+    );
+    assert!(
+        !bounds.contains_key("agent-row-0-1"),
+        "a finished, folded step drew its inner tool row"
+    );
+}
+
 /// Fake server for the sidebar wire tests (piece 10 step 4b): it records
 /// every frame it reads into `record`, answers `initialize`, `session/list`
 /// (the session ids seen in the recorded frames plus `sess-loaded`),

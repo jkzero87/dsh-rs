@@ -15,44 +15,75 @@ pub(crate) enum RowMark {
     Hidden,
 }
 
+/// Where a row lives: a main item, or an inner item of the agent step
+/// behind the main item at `step`. The shared row functions take this
+/// address; the toggles take it too.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RowAddr {
+    Main(usize),
+    Step { step: usize, inner: usize },
+}
+
+impl RowAddr {
+    fn row_probe(&self) -> String {
+        match self {
+            RowAddr::Main(index) => format!("row-{index}"),
+            RowAddr::Step { step, inner } => format!("agent-row-{step}-{inner}"),
+        }
+    }
+    fn element_id(&self, kind: &str) -> String {
+        match self {
+            RowAddr::Main(index) => format!("{kind}-{index}"),
+            RowAddr::Step { step, inner } => format!("agent-{kind}-{step}-{inner}"),
+        }
+    }
+}
+
 impl ChatView {
 
-    /// Window dock task STEP 4: one item's row. A closed run's head draws
-    /// only its fold line; an open run's head draws the fold line plus the
-    /// item's row as today; a hidden member draws nothing.
+    /// One item's row. A closed run's head draws only its fold line; an
+    /// open run's head draws the fold line plus the item's row as today;
+    /// a hidden member draws nothing.
     pub(crate) fn render_item(
         &self,
         index: usize,
         weak: &WeakEntity<ChatView>,
         cx: &App,
     ) -> AnyElement {
-        match self.row_mark(index) {
+        self.render_row(RowAddr::Main(index), weak, cx)
+    }
+
+    fn render_row(&self, addr: RowAddr, weak: &WeakEntity<ChatView>, cx: &App) -> AnyElement {
+        let mark = match addr {
+            RowAddr::Main(index) => self.row_mark(index),
+            RowAddr::Step { step, inner } => self.inner_row_mark(step, inner),
+        };
+        match mark {
             RowMark::Hidden => div().into_any_element(),
             RowMark::ClosedRunHead(run) => {
-                self.step_run_fold_line(&run, false, weak).into_any_element()
+                self.step_run_fold_line(&run, false, addr, weak).into_any_element()
             }
             RowMark::OpenRunHead(run) => div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(self.step_run_fold_line(&run, true, weak))
-                .child(self.render_item_body(index, weak, cx))
+                .child(self.step_run_fold_line(&run, true, addr, weak))
+                .child(self.render_item_body_addr(addr, weak, cx))
                 .into_any_element(),
-            RowMark::Normal => self.render_item_body(index, weak, cx).into_any_element(),
+            RowMark::Normal => self.render_item_body_addr(addr, weak, cx).into_any_element(),
         }
     }
 
-    /// Window dock task STEP 4: what `index` draws — from the active
-    /// session's grouped agent steps. A run's open state lives on the
-    /// session (keyed by the run's start), so it survives new messages.
-    pub(crate) fn row_mark(&self, index: usize) -> RowMark {
-        let Some(chat) = self.active_chat() else {
-            return RowMark::Normal;
-        };
-        let runs = agent_step_runs(&chat.state.items, chat.state.turn_running());
+    /// What `index` draws in `state` — from its grouped agent-step runs.
+    /// A run's open state lives on the state (keyed by the run's start),
+    /// so it survives new messages. `turn_active` decides whether a run
+    /// at the end still grows: for a main list it is the turn running,
+    /// for an inner list the step running.
+    fn row_mark_in(state: &ChatState, index: usize, turn_active: bool) -> RowMark {
+        let runs = agent_step_runs(&state.items, turn_active);
         for run in &runs {
             if index == run.start {
-                return if chat.state.step_run_open(run.start) {
+                return if state.step_run_open(run.start) {
                     RowMark::OpenRunHead(run.clone())
                 } else {
                     RowMark::ClosedRunHead(run.clone())
@@ -65,20 +96,57 @@ impl ChatView {
         RowMark::Normal
     }
 
-    /// Window dock task STEP 4: the fold line of a grouped run — the ▸/▾
-    /// marker box and the run's text, muted. Clicking it opens the run (the
-    /// rows as today appear under the line) and closes it again.
+    pub(crate) fn row_mark(&self, index: usize) -> RowMark {
+        let Some(chat) = self.active_chat() else {
+            return RowMark::Normal;
+        };
+        Self::row_mark_in(&chat.state, index, chat.state.turn_running())
+    }
+
+    fn inner_row_mark(&self, step: usize, inner: usize) -> RowMark {
+        let Some(chat) = self.active_chat() else {
+            return RowMark::Normal;
+        };
+        let Some(agent_step) = chat.state.agent_step(step) else {
+            return RowMark::Normal;
+        };
+        Self::row_mark_in(&agent_step.inner, inner, agent_step.running)
+    }
+
+    /// The item a row address reads.
+    fn row_item<'a>(&self, chat: &'a SessionChat, addr: RowAddr) -> Option<&'a Item> {
+        match addr {
+            RowAddr::Main(index) => chat.state.items.get(index),
+            RowAddr::Step { step, inner } => chat
+                .state
+                .agent_step(step)
+                .and_then(|agent_step| agent_step.inner.items.get(inner)),
+        }
+    }
+
+    /// The markdown state a row address reads, if one was made.
+    fn row_text_state(&self, chat: &SessionChat, addr: RowAddr) -> Option<Entity<TextViewState>> {
+        match addr {
+            RowAddr::Main(index) => chat.text_states.get(&index).cloned(),
+            RowAddr::Step { step, inner } => chat.agent_text_states.get(&(step, inner)).cloned(),
+        }
+    }
+
+    /// The fold line of a grouped run — the ▸/▾ marker box and the run's
+    /// text, muted. Clicking it opens the run (the rows as today appear
+    /// under the line) and closes it again. Shared by the main chat and
+    /// the agent blocks: the click toggles the run of the address.
     fn step_run_fold_line(
         &self,
         run: &StepRun,
         open: bool,
+        addr: RowAddr,
         weak: &WeakEntity<ChatView>,
     ) -> impl IntoElement {
-        let start = run.start;
         let text = run.text.clone();
         let marker = if open { "▾" } else { "▸" };
         div()
-            .id(format!("step-run-{start}"))
+            .id(addr.element_id("step-run"))
             .flex()
             .flex_row()
             .items_center()
@@ -95,7 +163,7 @@ impl ChatView {
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     if let Some(view) = weak.upgrade() {
                         view.update(cx, |v, cx| {
-                            v.toggle_step_run(start, cx);
+                            v.toggle_step_run_addr(addr, cx);
                         });
                     }
                 }
@@ -109,9 +177,9 @@ impl ChatView {
             )
     }
 
-    fn render_item_body(
+    fn render_item_body_addr(
         &self,
-        index: usize,
+        addr: RowAddr,
         weak: &WeakEntity<ChatView>,
         cx: &App,
     ) -> impl IntoElement {
@@ -121,8 +189,27 @@ impl ChatView {
         let Some(chat) = self.active_chat() else {
             return div();
         };
-        let Some(item) = chat.state.items.get(index) else {
+        let Some(item) = self.row_item(chat, addr) else {
             return div();
+        };
+        // Inner rows are text, thinking, tool calls and notices only;
+        // the main-only kinds never appear inside a step.
+        if matches!(addr, RowAddr::Step { .. })
+            && !matches!(
+                item.kind,
+                ItemKind::Reasoning
+                    | ItemKind::AssistantText
+                    | ItemKind::ToolCall
+                    | ItemKind::Notice
+            )
+        {
+            return div();
+        }
+        // Only the main arms below use a plain index; inner rows go
+        // through the shared functions or the Notice arm.
+        let index = match addr {
+            RowAddr::Main(index) => index,
+            RowAddr::Step { .. } => usize::MAX,
         };
         let tokens = cx.theme().semantic_tokens();
         match item.kind {
@@ -267,343 +354,9 @@ impl ChatView {
             // Reasoning row: left-aligned with the same left edge, size and
             // muted colour as the tool rows (Juan 2026-12-18); a plain div,
             // not a centred button. Clicking toggles the collapsed preview.
-            ItemKind::Reasoning => {
-                let preview = first_line_preview(&item.text, 90);
-                let marker = if item.open { "▾" } else { "▸" };
-                let row = div()
-                    .id(format!("reasoning-{index}"))
-                    // Layout probe (layout_test): the row's painted bounds,
-                    // so the test can measure row heights and the gaps
-                    // between consecutive rows. Zero-cost in normal use.
-                    .on_prepaint({
-                        let probe = self.bounds_probe.clone();
-                        move |bounds, _, _| {
-                            probe
-                                .borrow_mut()
-                                .insert(format!("row-{index}"), bounds);
-                        }
-                    })
-                    .w_full()
-                    .px_4()
-                    .text_base()
-                    // Design task step 3: reasoning rows are the most muted
-                    // tone in the transcript.
-                    .text_color(theme::nn_dim_ink().alpha(0.85))
-                    .cursor_pointer()
-                    .on_click({
-                        let weak = weak.clone();
-                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                            if let Some(view) = weak.upgrade() {
-                                view.update(cx, |v, cx| {
-                                    v.toggle_reasoning(index, cx);
-                                });
-                            }
-                        }
-                    })
-                    // Design task step 3: the ▸/▾ marker is a fixed-width
-                    // MONO box (Dosis lacks it); the preview is one line, cut
-                    // with an ellipsis.
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .mr(theme::SP_XS)
-                                    .child(marker_box(marker)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(format!("reasoning · {preview}")),
-                            ),
-                    );
-                if item.open {
-                    div()
-                        .child(row)
-                        .child(
-                            div()
-                                .px_6()
-                                .pb_2()
-                                .text_base()
-                                .text_color(theme::nn_dim_ink().alpha(0.85))
-                                .child(item.text.clone()),
-                        )
-                } else {
-                    div().child(row)
-                }
-            }
-            ItemKind::AssistantText => {
-                let text_view: AnyElement = chat
-                    .text_states
-                    .get(&index)
-                    // Design task step 1: the MONO/13 px code style and a
-                    // 1.55 line height for the assistant prose. gpui's
-                    // line height is a rem/px length, not a pure font
-                    // multiplier, so 1.55 is expressed in rems.
-                    .map(|ts| {
-                        TextView::new(ts)
-                            .selectable(true)
-                            .stream_fade(true)
-                            .style(text_view_style())
-                            // Design task step 3: bullet/number markers get
-                            // the dim ink through the kit's list_style (a
-                            // kit refinement, not a patch), so lists read
-                            // as one calm surface.
-                            .list_style(
-                                StyleRefinement::default()
-                                    .text_color(theme::nn_dim_ink()),
-                            )
-                            .line_height(rems(1.55))
-                            .into_any_element()
-                    })
-                    .unwrap_or_else(|| div().into_any_element());
-                let mut col = div().w_full().px_4().child(text_view);
-                // ASK task (Juan 2026-12-23): an end-of-reply ASK block is
-                // drawn under the text as the question and its answer
-                // buttons — while the turn is not running. The buttons live
-                // only while no user message follows this item; after an
-                // answer, the question stays and the buttons go.
-                if let Some((_, question, options)) = ask::split_ask(&item.text) {
-                    if !chat.state.turn_running() {
-                        col = col.child(
-                            div()
-                                .mt(px(10.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_size(px(16.))
-                                .text_color(theme::nn_ink())
-                                .child(question),
-                        );
-                        let answered = chat.state.items[index + 1..]
-                            .iter()
-                            .any(|item| item.kind == ItemKind::User);
-                        if !answered {
-                            col = col.child(
-                                div()
-                                    .mt(px(8.))
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(8.))
-                                    .children(options.into_iter().enumerate().map(
-                                        |(oi, option)| {
-                                            div()
-                                                .id(format!("ask-option-{index}-{oi}"))
-                                                .max_w_full()
-                                                .whitespace_normal()
-                                                .cursor_pointer()
-                                                .px_3()
-                                                .py_1()
-                                                .rounded(px(8.))
-                                                .border_1()
-                                                .border_color(Hsla::from(rgb(0x1D5561)))
-                                                .bg(Hsla::from(rgb(0x0E2F38)))
-                                                .text_color(Hsla::from(rgb(0x7FD6DE)))
-                                                .text_size(px(15.))
-                                                .hover(|style| {
-                                                    style.bg(Hsla::from(rgb(0x12303A)))
-                                                })
-                                                .on_click({
-                                                    let weak = weak.clone();
-                                                    let option = option.clone();
-                                                    move |_: &ClickEvent,
-                                                          window: &mut Window,
-                                                          cx: &mut App| {
-                                                        if let Some(view) =
-                                                            weak.upgrade()
-                                                        {
-                                                            view.update(cx, |view, cx| {
-                                                                view.answer_ask(
-                                                                    &option, window, cx,
-                                                                );
-                                                            });
-                                                        }
-                                                    }
-                                                })
-                                                .child(option)
-                                        },
-                                    )),
-                            );
-                        }
-                    }
-                }
-                // Fix task (Juan 2026-12-25): a review report — the last
-                // assistant text of a turn answering a review request —
-                // draws a small "Fix" button under the text while no turn
-                // runs. Its click opens a new session with the fix prompt
-                // of the report ready in the composer; it does not send
-                // it. The look is the ASK option buttons'.
-                if review::is_review_report(&chat.state.items, index)
-                    && !chat.state.turn_running()
-                {
-                    col = col.child(
-                        div()
-                            .mt(px(8.))
-                            .flex()
-                            .flex_row()
-                            .child(
-                                div()
-                                    .id(format!("fix-report-{index}"))
-                                    .max_w_full()
-                                    .whitespace_normal()
-                                    .cursor_pointer()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(8.))
-                                    .border_1()
-                                    .border_color(Hsla::from(rgb(0x1D5561)))
-                                    .bg(Hsla::from(rgb(0x0E2F38)))
-                                    .text_color(Hsla::from(rgb(0x7FD6DE)))
-                                    .text_size(px(15.))
-                                    .hover(|style| {
-                                        style.bg(Hsla::from(rgb(0x12303A)))
-                                    })
-                                    .on_click({
-                                        let weak = weak.clone();
-                                        move |_: &ClickEvent,
-                                              _: &mut Window,
-                                              cx: &mut App| {
-                                            if let Some(view) =
-                                                weak.upgrade()
-                                            {
-                                                view.update(cx, |view, cx| {
-                                                    view.start_fix(index, cx);
-                                                });
-                                            }
-                                        }
-                                    })
-                                    .child("Fix"),
-                            ),
-                    );
-                }
-                col
-            }
-            ItemKind::ToolCall => {
-                let Some(tool) = &item.tool else {
-                    return div();
-                };
-                let (mut marker, mut failed) = match tool.status {
-                    state::ToolStatus::Running => ("⋯", false),
-                    // A ran bash call is never an error in dsh, but a
-                    // non-zero exit or a killed command still reads as a
-                    // failure: the trailing marker in the result text (the
-                    // `result_note`) turns the tick into a cross.
-                    state::ToolStatus::Ok if tool.result_note.is_some() => ("✗", true),
-                    state::ToolStatus::Ok => ("✓", false),
-                    state::ToolStatus::Error => ("✗", true),
-                };
-                let mut note = tool.result_note.clone();
-                // Piece: background commands — a background job row with a job
-                // is driven by the job's state: ⋯ "running" while it runs, and
-                // ✓/✗ with its exit code when it ends. Rows without a job (the
-                // cap refusal, a spawn failure) and every other row keep the
-                // result-driven marker and note above.
-                if tool.background {
-                    if let Some(job) = &tool.job {
-                        marker = job.marker();
-                        failed = !(job.running || job.ok);
-                        note = Some(job.text());
-                    }
-                }
-                // Design task step 3: the tick is cyan while the call is ok or
-                // running and stays red when it failed (red = failed). The
-                // tool name reads in the dim ink and its argument in a more
-                // muted tone; the row is one line, cut with an ellipsis.
-                let tick_color = if failed {
-                    tokens.colors.destructive_foreground
-                } else {
-                    theme::nn_cyan()
-                };
-                let mut argument = String::new();
-                if !tool.args.is_empty() {
-                    argument.push_str(&tool.args);
-                }
-                if let Some(note) = &note {
-                    if !argument.is_empty() {
-                        argument.push(' ');
-                    }
-                    argument.push_str(&format!("— {note}"));
-                }
-                // File panel part 1: when the call names a file (`read`,
-                // `edit` or `write` with a `file_path`), the argument is
-                // clickable — pointer cursor, underlined and cyan on hover —
-                // and the click opens the file beside the chat at the
-                // call's first line. The other rows stay as they are.
-                let file = tool.file.clone();
-                // File panel part 3: an `edit` row passes a clone of its
-                // edit with the click; the background read finds the line
-                // to open at — the first line of that edit's own range,
-                // with 3 lines above it, or the row's line without a
-                // range. No file is read while the row is drawn. Rows
-                // without an edit carry None, as every other caller does.
-                let edit = tool.edit.clone();
-                let argument_row: AnyElement = match file {
-                    Some((file_path, line)) => div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(theme::nn_dim_ink())
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(argument)
-                        .id(format!("tool-file-{index}"))
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(theme::nn_cyan()).underline())
-                        .on_click({
-                            let weak = weak.clone();
-                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                if let Some(view) = weak.upgrade() {
-                                    view.update(cx, |view, cx| {
-                                        view.open_file(file_path.clone(), line, edit.clone(), cx);
-                                    });
-                                }
-                            }
-                        })
-                        .into_any_element(),
-                    None => div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(theme::nn_dim_ink())
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(argument)
-                        .into_any_element(),
-                };
-                div()
-                    .w_full()
-                    .px_4()
-                    .text_base()
-                    // Layout probe (layout_test): see the reasoning row.
-                    .on_prepaint({
-                        let probe = self.bounds_probe.clone();
-                        move |bounds, _, _| {
-                            probe
-                                .borrow_mut()
-                                .insert(format!("row-{index}"), bounds);
-                        }
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_color(tick_color)
-                                    .mr(theme::SP_XS)
-                                    .child(marker_box(marker)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme::nn_ink())
-                                    .flex_shrink_0()
-                                    .child(format!("{} ", tool.name)),
-                            )
-                            .child(argument_row),
-                    )
-            }
+            ItemKind::Reasoning => div().child(self.render_reasoning_row(addr, weak, cx)),
+            ItemKind::AssistantText => div().child(self.render_text_row(addr, weak, cx)),
+            ItemKind::ToolCall => div().child(self.render_tool_row(addr, weak, cx)),
             ItemKind::Notice => div()
                 .w_full()
                 .px_4()
@@ -1152,64 +905,630 @@ impl ChatView {
                 card = card.child(theme::hud_corners());
                 div().child(card)
             }
-            // Two-agent turns: one line per agent step, with the look of
-            // the folded step runs — marker, agent, word, title, and the
-            // time it took, or a running mark while it is open. The inner
-            // work is not drawn here (next task).
-            ItemKind::AgentStep => {
-                let Some(step) = chat.state.agent_step(index) else {
-                    return div();
-                };
-                let agent_color = match step.agent.as_str() {
-                    "A" => theme::nn_cyan(),
-                    "B" => theme::nn_magenta(),
-                    _ => theme::nn_dim_ink(),
-                };
-                let marker = if step.running { "▾" } else { "▸" };
-                let tail = if step.running {
-                    "⋯".to_string()
-                } else {
-                    step.duration_ms()
-                        .map(state::run_duration_label)
-                        .unwrap_or_default()
-                };
-                let row = div()
-                    .w_full()
+            // Two-agent turns: the step's line, with the look of the
+            // folded step runs — marker, agent, word, title, and the
+            // time it took, or a running mark while it runs. An open
+            // step draws its inner work under the line.
+            ItemKind::AgentStep => div().child(self.render_agent_step(index, weak, cx)),
+        }
+    }
+
+    /// One agent step: its line, and — while the step runs, or when
+    /// the person opened it — its inner rows under a thin left border
+    /// in the agent's colour, drawn with the shared row functions. A
+    /// running block shows only its last rows; the rest sit behind an
+    /// "N earlier rows" line. A step with no inner rows has only its
+    /// line and no click.
+    fn render_agent_step(
+        &self,
+        index: usize,
+        weak: &WeakEntity<ChatView>,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(chat) = self.active_chat() else {
+            return div().into_any_element();
+        };
+        let Some(step) = chat.state.agent_step(index) else {
+            return div().into_any_element();
+        };
+        let agent = step.agent.clone();
+        let word = step.word.clone();
+        let title = step.title.clone();
+        let running = step.running;
+        let open = step.is_open();
+        let inner_items = step.inner.items.clone();
+        let window_start = step.inner_window_start();
+        let earlier = step.earlier_inner_rows();
+        let show_all = step.show_all;
+        let has_inner = !inner_items.is_empty();
+        let agent_color = match agent.as_str() {
+            "A" => theme::nn_cyan(),
+            "B" => theme::nn_magenta(),
+            _ => theme::nn_dim_ink(),
+        };
+        let marker = if open { "▾" } else { "▸" };
+        let tail = if running {
+            "⋯".to_string()
+        } else {
+            step.duration_ms()
+                .map(state::run_duration_label)
+                .unwrap_or_default()
+        };
+        let mut header = div()
+            .w_full()
+            .px_4()
+            .text_base()
+            // Layout probe (layout_test): the header's painted bounds, so
+            // the test can measure a finished block's height.
+            .on_prepaint({
+                let probe = self.bounds_probe.clone();
+                move |bounds, _, _| {
+                    probe
+                        .borrow_mut()
+                        .insert(format!("agent-step-{index}"), bounds);
+                }
+            })
+            .text_color(theme::nn_dim_ink())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .child(marker_box(marker))
+            .child(div().text_color(agent_color).child(format!("Agent {agent}")))
+            .child(format!("{word} · {title}"));
+        if !tail.is_empty() {
+            header = header.child(tail);
+        }
+        let mut header: AnyElement = header.into_any_element();
+        if has_inner {
+            header = div()
+                .id(format!("agent-step-{index}"))
+                .cursor_pointer()
+                .on_click({
+                    let weak = weak.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |v, cx| {
+                                v.toggle_agent_step(index, cx);
+                            });
+                        }
+                    }
+                })
+                .child(header)
+                .into_any_element();
+        }
+        if !open || !has_inner {
+            return header;
+        }
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(agent_color)
+            .pl_2();
+        if earlier > 0 && running && !show_all {
+            block = block.child(
+                div()
+                    .id(format!("agent-earlier-{index}"))
                     .px_4()
                     .text_base()
+                    .text_color(theme::nn_dim_ink().alpha(0.85))
+                    .cursor_pointer()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |v, cx| {
+                                    v.toggle_agent_show_all(index, cx);
+                                });
+                            }
+                        }
+                    })
+                    .child(format!("{earlier} earlier rows")),
+            );
+        }
+        for inner in window_start..inner_items.len() {
+            if matches!(
+                self.inner_row_mark(index, inner),
+                RowMark::Hidden
+            ) {
+                continue;
+            }
+            let gap = if inner == window_start {
+                px(4.)
+            } else {
+                row_gap(&inner_items, inner)
+            };
+            block = block.child(
+                div()
+                    .mt(gap)
+                    .child(self.render_row(
+                        RowAddr::Step { step: index, inner },
+                        weak,
+                        cx,
+                    )),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(block)
+            .into_any_element()
+    }
+
+    /// Shared row drawing: the main chat and the agent blocks call
+    /// these with the row's address. `chat` is read through the
+    /// address, so the same row draws the same way in both places.
+    fn render_reasoning_row(
+        &self,
+        addr: RowAddr,
+        weak: &WeakEntity<ChatView>,
+        _cx: &App,
+    ) -> AnyElement {
+        let Some(chat) = self.active_chat() else {
+            return div().into_any_element();
+        };
+        let Some(item) = self.row_item(chat, addr) else {
+            return div().into_any_element();
+        };
+        // Reasoning row: left-aligned with the same left edge, size and
+        // muted colour as the tool rows (Juan 2026-12-18); a plain div,
+        // not a centred button. Clicking toggles the collapsed preview.
+            let preview = first_line_preview(&item.text, 90);
+            let marker = if item.open { "▾" } else { "▸" };
+            let probe_key = addr.row_probe();
+                let row = div()
+                .id(addr.element_id("reasoning"))
+                // Layout probe (layout_test): the row's painted bounds,
+                // so the test can measure row heights and the gaps
+                // between consecutive rows. Zero-cost in normal use.
+                .on_prepaint({
+                    let probe = self.bounds_probe.clone();
+                    move |bounds, _, _| {
+                        probe
+                            .borrow_mut()
+                            .insert(probe_key, bounds);
+                    }
+                })
+                .w_full()
+                .px_4()
+                .text_base()
+                // Design task step 3: reasoning rows are the most muted
+                // tone in the transcript.
+                .text_color(theme::nn_dim_ink().alpha(0.85))
+                .cursor_pointer()
+                .on_click({
+                    let weak = weak.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |v, cx| {
+                                v.toggle_reasoning_addr(addr, cx);
+                            });
+                        }
+                    }
+                })
+                // Design task step 3: the ▸/▾ marker is a fixed-width
+                // MONO box (Dosis lacks it); the preview is one line, cut
+                // with an ellipsis.
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .mr(theme::SP_XS)
+                                .child(marker_box(marker)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(format!("reasoning · {preview}")),
+                        ),
+                );
+            if item.open {
+                div()
+                    .child(row)
+                    .child(
+                        div()
+                            .px_6()
+                            .pb_2()
+                            .text_base()
+                            .text_color(theme::nn_dim_ink().alpha(0.85))
+                            .child(item.text.clone()),
+                    ).into_any_element()
+            } else {
+                div().child(row).into_any_element()
+            }
+    }
+
+    /// Assistant text: the markdown view of the row's state. The
+    /// ASK and Fix extras below belong to the main chat only.
+    fn render_text_row(
+        &self,
+        addr: RowAddr,
+        weak: &WeakEntity<ChatView>,
+        _cx: &App,
+    ) -> AnyElement {
+        let Some(chat) = self.active_chat() else {
+            return div().into_any_element();
+        };
+        let Some(item) = self.row_item(chat, addr) else {
+            return div().into_any_element();
+        };
+            let text_view: AnyElement = self
+                .row_text_state(chat, addr)
+                .as_ref()
+                // Design task step 1: the MONO/13 px code style and a
+                // 1.55 line height for the assistant prose. gpui's
+                // line height is a rem/px length, not a pure font
+                // multiplier, so 1.55 is expressed in rems.
+                .map(|ts| {
+                    TextView::new(ts)
+                        .selectable(true)
+                        .stream_fade(true)
+                        .style(text_view_style())
+                        // Design task step 3: bullet/number markers get
+                        // the dim ink through the kit's list_style (a
+                        // kit refinement, not a patch), so lists read
+                        // as one calm surface.
+                        .list_style(
+                            StyleRefinement::default()
+                                .text_color(theme::nn_dim_ink()),
+                        )
+                        .line_height(rems(1.55))
+                        .into_any_element()
+                })
+                .unwrap_or_else(|| div().into_any_element());
+            let mut col = div().w_full().px_4().child(text_view);
+            if let RowAddr::Main(index) = addr {
+            // ASK task (Juan 2026-12-23): an end-of-reply ASK block is
+            // drawn under the text as the question and its answer
+            // buttons — while the turn is not running. The buttons live
+            // only while no user message follows this item; after an
+            // answer, the question stays and the buttons go.
+            if let Some((_, question, options)) = ask::split_ask(&item.text) {
+                if !chat.state.turn_running() {
+                    col = col.child(
+                        div()
+                            .mt(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(16.))
+                            .text_color(theme::nn_ink())
+                            .child(question),
+                    );
+                    let answered = chat.state.items[index + 1..]
+                        .iter()
+                        .any(|item| item.kind == ItemKind::User);
+                    if !answered {
+                        col = col.child(
+                            div()
+                                .mt(px(8.))
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .children(options.into_iter().enumerate().map(
+                                    |(oi, option)| {
+                                        div()
+                                            .id(format!("ask-option-{index}-{oi}"))
+                                            .max_w_full()
+                                            .whitespace_normal()
+                                            .cursor_pointer()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(Hsla::from(rgb(0x1D5561)))
+                                            .bg(Hsla::from(rgb(0x0E2F38)))
+                                            .text_color(Hsla::from(rgb(0x7FD6DE)))
+                                            .text_size(px(15.))
+                                            .hover(|style| {
+                                                style.bg(Hsla::from(rgb(0x12303A)))
+                                            })
+                                            .on_click({
+                                                let weak = weak.clone();
+                                                let option = option.clone();
+                                                move |_: &ClickEvent,
+                                                      window: &mut Window,
+                                                      cx: &mut App| {
+                                                    if let Some(view) =
+                                                        weak.upgrade()
+                                                    {
+                                                        view.update(cx, |view, cx| {
+                                                            view.answer_ask(
+                                                                &option, window, cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }
+                                            })
+                                            .child(option)
+                                    },
+                                )),
+                        );
+                    }
+                }
+            }
+            // Fix task (Juan 2026-12-25): a review report — the last
+            // assistant text of a turn answering a review request —
+            // draws a small "Fix" button under the text while no turn
+            // runs. Its click opens a new session with the fix prompt
+            // of the report ready in the composer; it does not send
+            // it. The look is the ASK option buttons'.
+            if review::is_review_report(&chat.state.items, index)
+                && !chat.state.turn_running()
+            {
+                col = col.child(
+                    div()
+                        .mt(px(8.))
+                        .flex()
+                        .flex_row()
+                        .child(
+                            div()
+                                .id(format!("fix-report-{index}"))
+                                .max_w_full()
+                                .whitespace_normal()
+                                .cursor_pointer()
+                                .px_3()
+                                .py_1()
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(Hsla::from(rgb(0x1D5561)))
+                                .bg(Hsla::from(rgb(0x0E2F38)))
+                                .text_color(Hsla::from(rgb(0x7FD6DE)))
+                                .text_size(px(15.))
+                                .hover(|style| {
+                                    style.bg(Hsla::from(rgb(0x12303A)))
+                                })
+                                .on_click({
+                                    let weak = weak.clone();
+                                    move |_: &ClickEvent,
+                                          _: &mut Window,
+                                          cx: &mut App| {
+                                        if let Some(view) =
+                                            weak.upgrade()
+                                        {
+                                            view.update(cx, |view, cx| {
+                                                view.start_fix(index, cx);
+                                            });
+                                        }
+                                    }
+                                })
+                                .child("Fix"),
+                        ),
+                );
+            }
+                }
+            col.into_any_element()
+    }
+
+    /// A tool call row with its result marker. File names open the
+    /// file beside the chat, as in the main chat.
+    fn render_tool_row(
+        &self,
+        addr: RowAddr,
+        weak: &WeakEntity<ChatView>,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(chat) = self.active_chat() else {
+            return div().into_any_element();
+        };
+        let Some(item) = self.row_item(chat, addr) else {
+            return div().into_any_element();
+        };
+        let tokens = cx.theme().semantic_tokens();
+            let Some(tool) = &item.tool else {
+                return div().into_any_element();
+            };
+            let (mut marker, mut failed) = match tool.status {
+                state::ToolStatus::Running => ("⋯", false),
+                // A ran bash call is never an error in dsh, but a
+                // non-zero exit or a killed command still reads as a
+                // failure: the trailing marker in the result text (the
+                // `result_note`) turns the tick into a cross.
+                state::ToolStatus::Ok if tool.result_note.is_some() => ("✗", true),
+                state::ToolStatus::Ok => ("✓", false),
+                state::ToolStatus::Error => ("✗", true),
+            };
+            let mut note = tool.result_note.clone();
+            // Piece: background commands — a background job row with a job
+            // is driven by the job's state: ⋯ "running" while it runs, and
+            // ✓/✗ with its exit code when it ends. Rows without a job (the
+            // cap refusal, a spawn failure) and every other row keep the
+            // result-driven marker and note above.
+            if tool.background {
+                if let Some(job) = &tool.job {
+                    marker = job.marker();
+                    failed = !(job.running || job.ok);
+                    note = Some(job.text());
+                }
+            }
+            // Design task step 3: the tick is cyan while the call is ok or
+            // running and stays red when it failed (red = failed). The
+            // tool name reads in the dim ink and its argument in a more
+            // muted tone; the row is one line, cut with an ellipsis.
+            let tick_color = if failed {
+                tokens.colors.destructive_foreground
+            } else {
+                theme::nn_cyan()
+            };
+            let mut argument = String::new();
+            if !tool.args.is_empty() {
+                argument.push_str(&tool.args);
+            }
+            if let Some(note) = &note {
+                if !argument.is_empty() {
+                    argument.push(' ');
+                }
+                argument.push_str(&format!("— {note}"));
+            }
+            // File panel part 1: when the call names a file (`read`,
+            // `edit` or `write` with a `file_path`), the argument is
+            // clickable — pointer cursor, underlined and cyan on hover —
+            // and the click opens the file beside the chat at the
+            // call's first line. The other rows stay as they are.
+            let file = tool.file.clone();
+            // File panel part 3: an `edit` row passes a clone of its
+            // edit with the click; the background read finds the line
+            // to open at — the first line of that edit's own range,
+            // with 3 lines above it, or the row's line without a
+            // range. No file is read while the row is drawn. Rows
+            // without an edit carry None, as every other caller does.
+            let edit = tool.edit.clone();
+            let argument_row: AnyElement = match file {
+                Some((file_path, line)) => div()
+                    .flex_1()
+                    .min_w_0()
                     .text_color(theme::nn_dim_ink())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
                     .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(marker_box(marker))
-                    .child(div().text_color(agent_color).child(format!("Agent {}", step.agent)))
-                    .child(format!("{} · {}", step.word, step.title));
-                if tail.is_empty() {
-                    row
-                } else {
-                    row.child(tail)
+                    .text_ellipsis()
+                    .child(argument)
+                    .id(addr.element_id("tool-file"))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme::nn_cyan()).underline())
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.open_file(file_path.clone(), line, edit.clone(), cx);
+                                });
+                            }
+                        }
+                    })
+                    .into_any_element(),
+                None => div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(theme::nn_dim_ink())
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(argument)
+                    .into_any_element(),
+            };
+            let probe_key = addr.row_probe();
+            // Layout probe (layout_test): see the reasoning row.
+            div()
+                .w_full()
+                .px_4()
+                .text_base()
+                .on_prepaint({
+                    let probe = self.bounds_probe.clone();
+                    move |bounds, _, _| {
+                        probe
+                            .borrow_mut()
+                            .insert(probe_key, bounds);
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_color(tick_color)
+                                .mr(theme::SP_XS)
+                                .child(marker_box(marker)),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme::nn_ink())
+                                .flex_shrink_0()
+                                .child(format!("{} ", tool.name)),
+                        )
+                        .child(argument_row),
+                ).into_any_element()
+    }
+
+    /// Toggle a thinking row's preview, in the main chat or inside an
+    /// agent step.
+    pub(crate) fn toggle_reasoning_addr(&mut self, addr: RowAddr, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            match addr {
+                RowAddr::Main(index) => chat.state.toggle_reasoning(index),
+                RowAddr::Step { step, inner } => {
+                    if let Some(agent_step) = chat.state.agent_step_mut(step) {
+                        agent_step.inner.toggle_reasoning(inner);
+                    }
                 }
             }
         }
+        cx.notify();
     }
 
-    pub(crate) fn toggle_reasoning(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// Fold or unfold a grouped run, in the main chat or inside an
+    /// agent step.
+    pub(crate) fn toggle_step_run_addr(&mut self, addr: RowAddr, cx: &mut Context<Self>) {
         if let Some(chat) = self.active_chat_mut() {
-            chat.state.toggle_reasoning(index);
+            match addr {
+                RowAddr::Main(index) => {
+                    chat.state.toggle_step_run(index);
+                }
+                RowAddr::Step { step, inner } => {
+                    if let Some(agent_step) = chat.state.agent_step_mut(step) {
+                        agent_step.inner.toggle_step_run(inner);
+                    }
+                }
+            }
         }
         cx.notify();
     }
 
-    /// Window dock task STEP 4: fold or unfold the agent-step run whose
-    /// first item sits at `index`.
-    pub(crate) fn toggle_step_run(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// A click on an agent step's line: toggle the person's open mark.
+    /// Opening a block of a session loaded from its log makes the
+    /// inner markdown states then, not all at once at load.
+    pub(crate) fn toggle_agent_step(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(chat) = self.active_chat_mut() {
-            chat.state.toggle_step_run(index);
+            chat.state.toggle_agent_step(index);
+        }
+        if self
+            .active_chat()
+            .and_then(|chat| chat.state.agent_step(index))
+            .is_some_and(|step| step.is_open())
+        {
+            self.ensure_agent_text_states(index, cx);
         }
         cx.notify();
+    }
+
+    /// A click on "N earlier rows": show every inner row.
+    pub(crate) fn toggle_agent_show_all(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            chat.state.toggle_agent_show_all(index);
+        }
+        cx.notify();
+    }
+
+    /// Make the markdown states of a step's inner assistant-text
+    /// items that do not have one yet, from their stored text.
+    fn ensure_agent_text_states(&mut self, step: usize, cx: &mut Context<Self>) {
+        let Some(chat) = self.active_chat_mut() else {
+            return;
+        };
+        let Some(agent_step) = chat.state.agent_step(step) else {
+            return;
+        };
+        let texts: Vec<(usize, String)> = agent_step
+            .inner
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(idx, item)| {
+                item.kind == ItemKind::AssistantText && !chat.agent_text_states.contains_key(&(step, *idx))
+            })
+            .map(|(idx, item)| (idx, item.text.clone()))
+            .collect();
+        for (inner, text) in texts {
+            let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
+            chat.agent_text_states.insert((step, inner), ts);
+        }
     }
 
     /// Piece 11: fold or unfold the file-changes card at `index`.

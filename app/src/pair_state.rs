@@ -29,8 +29,20 @@ pub struct AgentStep {
     pub start: Option<u64>,
     pub end: Option<u64>,
     pub running: bool,
+    /// The person opened the block by hand. A running block is open
+    /// regardless; when the step ends it folds unless this is set.
+    pub user_expanded: bool,
+    /// The person clicked "N earlier rows": show every inner row, not
+    /// only the last [`AGENT_BLOCK_LAST_ROWS`].
+    pub show_all: bool,
     pub inner: Box<crate::state::ChatState>,
+    /// The inner `Changes` of the last `pair/event` applied to this
+    /// step, for the UI to sync inner markdown states. Taken by `sync`.
+    pub(crate) pending_inner: Changes,
 }
+
+/// A running block shows its last this many rendered rows.
+pub const AGENT_BLOCK_LAST_ROWS: usize = 8;
 
 impl AgentStep {
     /// How long the step took, when both times are known.
@@ -38,12 +50,85 @@ impl AgentStep {
         let (start, end) = (self.start?, self.end?);
         end.checked_sub(start)
     }
+
+    /// Whether the block is open: a running step always is, a finished
+    /// one only when the person opened it.
+    pub fn is_open(&self) -> bool {
+        self.running || self.user_expanded
+    }
+
+    /// The inner item index the block starts drawing at: the last
+    /// [`AGENT_BLOCK_LAST_ROWS`] rendered rows while the step runs
+    /// (unless the person showed them all), everything once it ends
+    /// or when `show_all` is set. Hidden members of a closed run do
+    /// not count as rows.
+    pub fn inner_window_start(&self) -> usize {
+        if !self.running || self.show_all {
+            return 0;
+        }
+        let rendered: Vec<usize> = (0..self.inner.items.len())
+            .filter(|&index| !self.inner_hidden().contains(&index))
+            .collect();
+        if rendered.len() <= AGENT_BLOCK_LAST_ROWS {
+            0
+        } else {
+            rendered[rendered.len() - AGENT_BLOCK_LAST_ROWS]
+        }
+    }
+
+    /// How many rendered rows sit above the window — the count the
+    /// "N earlier rows" line says. Zero when the window starts at 0.
+    pub fn earlier_inner_rows(&self) -> usize {
+        let start = self.inner_window_start();
+        if start == 0 {
+            0
+        } else {
+            (0..start)
+                .filter(|index| !self.inner_hidden().contains(index))
+                .count()
+        }
+    }
+
+    /// Inner item indices hidden inside a closed run.
+    fn inner_hidden(&self) -> std::collections::HashSet<usize> {
+        let mut hidden = std::collections::HashSet::new();
+        for run in crate::state::agent_step_runs(&self.inner.items, self.running) {
+            if !self.inner.step_run_open(run.start) {
+                for index in run.start + 1..run.start + run.len {
+                    hidden.insert(index);
+                }
+            }
+        }
+        hidden
+    }
 }
 
 impl crate::state::ChatState {
     /// The step behind the `AgentStep` item at `index`, if any.
     pub(crate) fn agent_step(&self, index: usize) -> Option<&AgentStep> {
         self.pair_steps.get(&index)
+    }
+
+    pub(crate) fn agent_step_mut(&mut self, index: usize) -> Option<&mut AgentStep> {
+        self.pair_steps.get_mut(&index)
+    }
+
+    /// A click on a step's line: toggle the person's open mark. A
+    /// running block stays open regardless; the mark decides whether
+    /// it stays open when the step ends.
+    pub(crate) fn toggle_agent_step(&mut self, index: usize) -> bool {
+        let Some(step) = self.pair_steps.get_mut(&index) else {
+            return false;
+        };
+        step.user_expanded = !step.user_expanded;
+        step.user_expanded
+    }
+
+    /// A click on "N earlier rows": show every inner row.
+    pub(crate) fn toggle_agent_show_all(&mut self, index: usize) {
+        if let Some(step) = self.pair_steps.get_mut(&index) {
+            step.show_all = !step.show_all;
+        }
     }
 
     /// The context tokens of the open step of each agent, in item order
@@ -104,7 +189,10 @@ impl crate::state::ChatState {
             start: self.last_event_millis,
             end: None,
             running: true,
+            user_expanded: false,
+            show_all: false,
             inner: Box::new(crate::state::ChatState::new(self.cwd.clone())),
+            pending_inner: Changes::default(),
         };
         self.pair_steps.insert(index, step);
         self.pair_open.insert(agent.to_string(), index);
@@ -227,10 +315,13 @@ impl crate::state::ChatState {
     }
 
     /// One `pair/event`: a `session.event` frame goes to the open step
-    /// of its agent — with no open step, a plan step opens — except
-    /// `user/message`, the agent's instructions, which is dropped.
-    /// Other methods are ignored. An inner `assistant/message` also
-    /// adds its usage to the main token totals, once.
+    /// of its agent — with no open step, a plan step opens, but only
+    /// for a frame with `task: null` (the planner's frames); a frame
+    /// carrying a task with no open step, such as one that arrives
+    /// after its step ended, is ignored. `user/message`, the agent's
+    /// instructions, is dropped. Other methods are ignored. An inner
+    /// `assistant/message` also adds its usage to the main token
+    /// totals, once.
     pub(crate) fn apply_pair_event(&mut self, data: &Value, ch: &mut Changes) {
         let Some(agent) = data
             .get("agent")
@@ -257,10 +348,19 @@ impl crate::state::ChatState {
         }
         let index = match self.pair_open.get(agent) {
             Some(&index) => index,
-            None => self.open_agent_step(agent, None, "plan", "Planning", ch),
+            None => {
+                // Only a frame with `task: null` may open the implicit
+                // plan step; a frame with a task and no open step is
+                // late and is ignored.
+                let task_is_null = matches!(data.get("task"), None | Some(Value::Null));
+                if !task_is_null {
+                    return;
+                }
+                self.open_agent_step(agent, None, "plan", "Planning", ch)
+            }
         };
         if let Some(step) = self.pair_steps.get_mut(&index) {
-            step.inner.apply(AppMsg::Event(inner_env.clone()));
+            step.pending_inner = step.inner.apply(AppMsg::Event(inner_env.clone()));
         }
         if inner_ty == "assistant/message" {
             if let Some(inner_data) = inner_env.get("data") {
@@ -272,32 +372,42 @@ impl crate::state::ChatState {
 
     /// One `session.delta` of an agent: it goes to the inner state of
     /// the agent's open step, opening a plan step when there is none —
-    /// the same rule as `pair/event`. Returns the main `Changes` (an
-    /// appended plan step, or an `agent_steps_changed` mark).
+    /// only when `task` is `None` (`task: null`), the same rule as
+    /// `pair/event`. A delta with a task and no open step is late and
+    /// is ignored. Returns the step's main item index, the main
+    /// `Changes` (an appended plan step, or an `agent_steps_changed`
+    /// mark) and the inner delta's effect, or `None` when the delta
+    /// was ignored.
     pub fn apply_agent_delta(
         &mut self,
         agent: &str,
+        task: Option<usize>,
         step: u64,
         kind: &str,
         text: &str,
         now: Instant,
-    ) -> Changes {
+    ) -> Option<(usize, Changes, DeltaEffect)> {
         let mut ch = Changes::default();
         if agent.is_empty() {
-            return ch;
+            return None;
         }
         let index = match self.pair_open.get(agent) {
             Some(&index) => index,
-            None => self.open_agent_step(agent, None, "plan", "Planning", &mut ch),
+            None => {
+                if task.is_some() {
+                    return None;
+                }
+                self.open_agent_step(agent, None, "plan", "Planning", &mut ch)
+            }
         };
         let (inner_ch, effect) = match self.pair_steps.get_mut(&index) {
             Some(agent_step) => agent_step.inner.apply_delta(step, kind, text, now),
-            None => return ch,
+            None => return None,
         };
         if !matches!(effect, DeltaEffect::Ignored) || inner_ch.appended > 0 {
             Self::note_agent_step_changed(&mut ch, index);
         }
-        ch
+        Some((index, ch, effect))
     }
 }
 
@@ -566,8 +676,8 @@ mod tests {
         live.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
         live.apply(AppMsg::Event(pair_event(300, "A", Some(0), tool_call("c1", "read", 1))));
         let now = Instant::now();
-        live.apply_agent_delta("A", 1, "text", "don", now);
-        live.apply_agent_delta("A", 1, "text", "e", now);
+        live.apply_agent_delta("A", Some(0), 1, "text", "don", now);
+        live.apply_agent_delta("A", Some(0), 1, "text", "e", now);
         live.apply(AppMsg::Event(pair_event(400, "A", Some(0), assistant("done", 5, 5, 0))));
 
         let mut folded = ChatState::new("/work");
@@ -645,9 +755,10 @@ mod tests {
         st.apply(AppMsg::Event(pair_step(300, "B", 1, "two", "write", true)));
         let start = Instant::now();
         for (agent, step) in [("A", 1u64), ("B", 1u64)] {
-            st.apply_agent_delta(agent, step, "text", "abcd", start);
+            st.apply_agent_delta(agent, Some(0), step, "text", "abcd", start);
             st.apply_agent_delta(
                 agent,
+                Some(0),
                 step,
                 "text",
                 "abcd",
@@ -659,5 +770,79 @@ mod tests {
             .expect("both steps stream");
         // Each step: 8 chars over 300 ms at the default 0.28 tokens/char.
         assert!((rate - 2.0 * 8.0 * 0.28 / 0.3).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_late_frame_with_a_task_opens_nothing() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "A", 0, "one", "write", false)));
+        // A frame for the ended step, and a delta for it, open nothing.
+        st.apply(AppMsg::Event(pair_event(
+            400,
+            "A",
+            Some(0),
+            assistant("late", 1, 1, 0),
+        )));
+        assert_eq!(st.items.len(), 1);
+        assert!(
+            st.apply_agent_delta("A", Some(0), 1, "text", "late", Instant::now())
+                .is_none()
+        );
+        assert_eq!(st.items.len(), 1);
+        // A task-null frame still opens the implicit plan step.
+        st.apply(AppMsg::Event(pair_event(
+            500,
+            "B",
+            None,
+            assistant("planning", 1, 1, 0),
+        )));
+        assert_eq!(st.items.len(), 2);
+        assert_eq!(st.agent_step(1).unwrap().word, "plan");
+    }
+
+    #[test]
+    fn a_running_block_shows_the_last_8_rows_and_counts_the_earlier() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        let now = Instant::now();
+        for i in 0..12 {
+            // Each delta step starts a fresh text row in the inner state.
+            let (idx, _ch, _effect) = st
+                .apply_agent_delta("A", Some(0), (i + 1) as u64, "text", "x", now)
+                .expect("open step takes the delta");
+            assert_eq!(idx, 0);
+        }
+        let step = st.agent_step(0).unwrap();
+        assert_eq!(step.inner.items.len(), 12);
+        assert_eq!(step.inner_window_start(), 4);
+        assert_eq!(step.earlier_inner_rows(), 4);
+        // Showing them all drops the window.
+        st.toggle_agent_show_all(0);
+        assert_eq!(st.agent_step(0).unwrap().inner_window_start(), 0);
+        assert_eq!(st.agent_step(0).unwrap().earlier_inner_rows(), 0);
+    }
+
+    #[test]
+    fn a_step_folds_when_it_ends_and_one_opened_stays_open() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "B", 1, "two", "write", true)));
+        assert!(st.agent_step(0).unwrap().is_open());
+        assert!(st.agent_step(1).unwrap().is_open());
+        // The person opens B's block while it runs.
+        st.toggle_agent_step(1);
+        st.apply(AppMsg::Event(pair_step(400, "A", 0, "one", "write", false)));
+        st.apply(AppMsg::Event(pair_step(500, "B", 1, "two", "write", false)));
+        assert!(!st.agent_step(0).unwrap().is_open());
+        assert!(st.agent_step(1).unwrap().is_open());
+        // A click on the folded line opens it, and another folds it.
+        st.toggle_agent_step(0);
+        assert!(st.agent_step(0).unwrap().is_open());
+        st.toggle_agent_step(0);
+        assert!(!st.agent_step(0).unwrap().is_open());
     }
 }

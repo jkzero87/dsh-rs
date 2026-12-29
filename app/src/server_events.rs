@@ -470,20 +470,32 @@ impl ChatView {
                         .to_string();
                     // Two-agent turns: a delta with an agent goes to the
                     // inner state of that agent's open step (opening a plan
-                    // step when there is none). The main list only gains a
-                    // plan-step item, so `sync` — not `sync_delta` — fits:
-                    // no main text state is touched.
+                    // step only when `task` is null). The inner text state
+                    // is updated by `sync_agent_delta` alone, never the
+                    // full `sync` for each delta.
                     if let Some(agent) = params
                         .get("agent")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        let ch = {
+                        let task = params
+                            .get("task")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize);
+                        let result = {
                             let chat = self.ensure_session(&session_id);
-                            chat.state
-                                .apply_agent_delta(agent, step, &kind, &text, Instant::now())
+                            chat.state.apply_agent_delta(
+                                agent,
+                                task,
+                                step,
+                                &kind,
+                                &text,
+                                Instant::now(),
+                            )
                         };
-                        self.sync(&session_id, ch, cx);
+                        if let Some((step_index, ch, effect)) = result {
+                            self.sync_agent_delta(&session_id, step_index, ch, effect, cx);
+                        }
                     } else {
                         let (ch, effect) = {
                             let chat = self.ensure_session(&session_id);
@@ -786,6 +798,29 @@ impl ChatView {
                 }
             }
         }
+        // Two-agent turns: an agent step changed. Sync its inner
+        // markdown states from the pending inner changes, re-measure
+        // the step's row, and stay at the end while it grows — only
+        // when the person was already at the end.
+        if !ch.agent_steps_changed.is_empty() {
+            let was_following = is_active
+                && self
+                    .scroller
+                    .read_with(cx, |s, _| s.is_following_tail());
+            for step_index in &ch.agent_steps_changed {
+                self.sync_agent_pending(session, *step_index, cx);
+            }
+            if is_active {
+                for step_index in &ch.agent_steps_changed {
+                    self.scroller.update(cx, |s, cx| {
+                        s.remeasure_items(*step_index..*step_index + 1, cx);
+                    });
+                }
+                if was_following {
+                    self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+                }
+            }
+        }
         if is_active && ch.approval_shown {
             // The new card sits at the end of the list: follow it even when
             // the user had scrolled up to read older messages.
@@ -885,6 +920,147 @@ impl ChatView {
             // The 2026-12-26 task: the delta moves the live rate — the
             // needle's target — so refresh it; the loop starts when a turn
             // starts, when the target changes or with the sweep.
+            self.refresh_needle(cx);
+        }
+        self.refresh_row(session);
+        cx.notify();
+    }
+
+    /// Sync one agent step's pending inner changes (from a
+    /// `pair/event`): create inner markdown states for appended
+    /// assistant-text rows, set a finished text once, empty a
+    /// cleared one.
+    fn sync_agent_pending(&mut self, session: &str, step_index: usize, cx: &mut Context<Self>) {
+        let Some(data) = self.sessions.get_mut(session).and_then(|chat| {
+            let agent_step = chat.state.agent_step_mut(step_index)?;
+            let inner_ch = std::mem::take(&mut agent_step.pending_inner);
+            let appended_texts: Vec<(usize, String)> = if inner_ch.appended > 0 {
+                let start = agent_step.inner.items.len() - inner_ch.appended;
+                (start..agent_step.inner.items.len())
+                    .filter(|&idx| agent_step.inner.items[idx].kind == ItemKind::AssistantText)
+                    .map(|idx| (idx, agent_step.inner.items[idx].text.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let finalized: Vec<(usize, String)> = inner_ch
+                .finalized
+                .iter()
+                .filter_map(|&idx| {
+                    agent_step
+                        .inner
+                        .items
+                        .get(idx)
+                        .map(|item| (idx, item.text.clone()))
+                })
+                .collect();
+            Some((inner_ch, appended_texts, finalized))
+        }) else {
+            return;
+        };
+        let (inner_ch, appended_texts, finalized) = data;
+        if let Some(chat) = self.sessions.get_mut(session) {
+            for (inner, text) in appended_texts {
+                if !chat.agent_text_states.contains_key(&(step_index, inner)) {
+                    let ts = cx.new(|cx| TextViewState::markdown(&text, cx));
+                    chat.agent_text_states.insert((step_index, inner), ts);
+                }
+            }
+            for (inner, text) in finalized {
+                if let Some(ts) = chat
+                    .agent_text_states
+                    .get(&(step_index, inner))
+                    .cloned()
+                {
+                    ts.update(cx, |s, cx| s.set_text(&text, cx));
+                }
+            }
+            for inner in inner_ch.cleared {
+                if let Some(ts) = chat
+                    .agent_text_states
+                    .get(&(step_index, inner))
+                    .cloned()
+                {
+                    ts.update(cx, |s, cx| s.set_text("", cx));
+                }
+            }
+        }
+    }
+
+    /// Fold one agent delta: update only that step's inner text
+    /// state and re-measure only that step's row. Never the full
+    /// `sync` for each delta.
+    pub(crate) fn sync_agent_delta(
+        &mut self,
+        session: &str,
+        step_index: usize,
+        ch: Changes,
+        effect: DeltaEffect,
+        cx: &mut Context<Self>,
+    ) {
+        let is_active = self.active.as_deref() == Some(session);
+        if ch.appended > 0 && is_active {
+            // A plan step was appended to the main list.
+            self.scroller.update(cx, |s, cx| s.append(ch.appended, cx));
+        }
+        match effect {
+            DeltaEffect::Text {
+                index,
+                text,
+                created,
+            } => {
+                if created {
+                    if let Some(chat) = self.sessions.get_mut(session) {
+                        let inner_text = chat
+                            .state
+                            .agent_step(step_index)
+                            .and_then(|step| step.inner.items.get(index))
+                            .map(|item| item.text.clone());
+                        if let Some(inner_text) = inner_text {
+                            if !chat.agent_text_states.contains_key(&(step_index, index)) {
+                                let ts = cx.new(|cx| TextViewState::markdown(&inner_text, cx));
+                                chat.agent_text_states.insert((step_index, index), ts);
+                            }
+                        }
+                    }
+                } else if let Some(chat) = self.sessions.get_mut(session) {
+                    if let Some(ts) = chat
+                        .agent_text_states
+                        .get(&(step_index, index))
+                        .cloned()
+                    {
+                        let text = text.clone();
+                        ts.update(cx, |s, cx| s.push_str(&text, cx));
+                    }
+                }
+            }
+            DeltaEffect::Reset { indices } => {
+                if let Some(chat) = self.sessions.get_mut(session) {
+                    for inner in indices {
+                        if let Some(ts) = chat
+                            .agent_text_states
+                            .get(&(step_index, inner))
+                            .cloned()
+                        {
+                            ts.update(cx, |s, cx| s.set_text("", cx));
+                        }
+                    }
+                }
+            }
+            DeltaEffect::Reasoning { .. } | DeltaEffect::Ignored => {}
+        }
+        if is_active && !ch.agent_steps_changed.is_empty() {
+            let was_following = self
+                .scroller
+                .read_with(cx, |s, _| s.is_following_tail());
+            for step in &ch.agent_steps_changed {
+                self.scroller.update(cx, |s, cx| {
+                    s.remeasure_items(*step..*step + 1, cx);
+                });
+            }
+            if was_following {
+                self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            }
             self.refresh_needle(cx);
         }
         self.refresh_row(session);

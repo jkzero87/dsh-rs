@@ -250,6 +250,11 @@ struct SessionChat {
     /// Markdown state per assistant-text item, keyed by item index
     /// (items are append-only, so indices stay stable).
     text_states: HashMap<usize, Entity<TextViewState>>,
+    /// Markdown state per inner assistant-text item of an agent step,
+    /// keyed by (step item index, inner item index). Made when the
+    /// inner item appears; for a session loaded from its log, made
+    /// when the block is opened.
+    agent_text_states: HashMap<(usize, usize), Entity<TextViewState>>,
     /// When each approval card was appended, keyed by item index. The
     /// "Allow once" button ignores clicks within 500 ms of this: a click
     /// landing right as the card appears is a misclick (piece 10 step 3).
@@ -356,6 +361,7 @@ impl SessionChat {
             started: None,
             prompt_id: None,
             text_states: HashMap::new(),
+            agent_text_states: HashMap::new(),
             approval_shown_at: HashMap::new(),
             open_diff_file: HashMap::new(),
             resumed: false,
