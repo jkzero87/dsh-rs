@@ -112,21 +112,50 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         home.to_path_buf(),
         Some(limit),
     );
-    // events.jsonl starts empty in each run.
+    // events.jsonl starts empty in each run. The old result of a former run
+    // goes away at this same point: this run has no result until pair::run
+    // returns Ok.
     std::fs::create_dir_all(home).map_err(|e| format!("cannot make {}: {e}", home.display()))?;
+    let _ = std::fs::remove_file(home.join("result.json"));
     std::fs::write(home.join("events.jsonl"), b"")
         .map_err(|e| format!("cannot write events.jsonl: {e}"))?;
+    // run.json describes this run: when it started, its pid and the plan as
+    // read from the plan file. A failure to write is one warning on stderr
+    // and the run goes on.
+    let started_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let run_json = serde_json::json!({
+        "started_at_ms": started_at_ms,
+        "pid": std::process::id(),
+        "plan": serde_json::to_value(&plan).unwrap_or(serde_json::Value::Null),
+    });
+    write_json_atomic(&home.join("run.json"), &run_json, "run.json");
     let start = Instant::now();
     let on_event = events::sink(home, start);
     let summary = pair::run(&hands, board, &worker, &checks, limit, &on_event)?;
+    // result.json describes the run that just ended: the minutes, the ids
+    // that joined, the counts and the stopped text or null. Written when
+    // pair::run returns Ok, through a temporary file and a rename; a failure
+    // to write is one warning on stderr and the run goes on.
+    let joined: Vec<usize> = (0..summary.board.len())
+        .filter(|&t| summary.board.state(t) == State::Joined)
+        .collect();
+    let result_json = serde_json::json!({
+        "minutes": start.elapsed().as_secs_f64() / 60.0,
+        "joined": joined,
+        "joins": summary.joins,
+        "reviews": summary.reviews,
+        "fixes": summary.fixes,
+        "stopped": summary.stopped,
+    });
+    write_json_atomic(&home.join("result.json"), &result_json, "result.json");
     println!(
         "minutes {:.1}",
         start.elapsed().as_secs_f64() / 60.0
     );
-    let joined = (0..summary.board.len())
-        .filter(|&t| summary.board.state(t) == State::Joined)
-        .count();
-    println!("tasks joined {joined}");
+    println!("tasks joined {}", joined.len());
     println!("joins {}", summary.joins);
     println!("reviews {}", summary.reviews);
     println!("fixes {}", summary.fixes);
@@ -146,6 +175,25 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         return Err(format!("tasks not joined: {}", not_joined.join(", ")));
     }
     Ok(())
+}
+
+/// Writes `json` to `path` through a temporary file beside it and a rename,
+/// so a crash mid-write never leaves half a file behind. A failure to write
+/// is one warning on stderr and the run goes on.
+fn write_json_atomic(path: &Path, json: &serde_json::Value, what: &str) {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    let result = serde_json::to_string(json)
+        .map_err(|e| e.to_string())
+        .and_then(|text| {
+            std::fs::write(&tmp, text)
+                .map_err(|e| e.to_string())
+                .and_then(|_| std::fs::rename(&tmp, path).map_err(|e| e.to_string()))
+        });
+    if let Err(e) = result {
+        eprintln!("dsh-pair: cannot write {what}: {e}");
+    }
 }
 
 /// The arguments: --repo DIR, --home DIR, --agent-bin FILE, --url-a URL,

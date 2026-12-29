@@ -6521,6 +6521,140 @@ async fn the_settings_panel_stays_inside_the_chat_column(cx: &mut TestAppContext
     }
 }
 
+/// The data of the pair layout test: a finished run of 8 tasks — two per
+/// agent, each written, reviewed by the other and joined — with a goal long
+/// enough to take 2 lines in the header. Built from the same texts the
+/// screen reads, through [`super::pair_run::screen`].
+fn pair_data_8_tasks() -> super::pair_run::Screen {
+    let mut tasks = String::new();
+    let mut events = String::new();
+    let mut joined = String::new();
+    let mut minute = 0.0f64;
+    for id in 0..8usize {
+        let agent = if id % 2 == 0 { 'A' } else { 'B' };
+        let other = if agent == 'A' { 'B' } else { 'A' };
+        let title = format!("task {id} with a long title to cut with an ellipsis");
+        if id > 0 {
+            tasks.push(',');
+            joined.push(',');
+        }
+        tasks.push_str(&format!(r#"{{"title":"{title}"}}"#));
+        joined.push_str(&id.to_string());
+        events.push_str(&format!(
+            r#"{{"minute":{minute},"agent":"{agent}","step":"write","started":true,"id":{id},"title":"{title}"}}"#
+        ));
+        events.push('\n');
+        minute += 1.0;
+        events.push_str(&format!(
+            r#"{{"minute":{minute},"agent":"{agent}","step":"write","started":false,"id":{id},"title":"{title}"}}"#
+        ));
+        events.push('\n');
+        events.push_str(&format!(
+            r#"{{"minute":{minute},"agent":"{other}","step":"review","started":true,"id":{id},"title":"{title}"}}"#
+        ));
+        events.push('\n');
+        minute += 0.5;
+        events.push_str(&format!(
+            r#"{{"minute":{minute},"agent":"{other}","step":"review","started":false,"id":{id},"title":"{title}"}}"#
+        ));
+        events.push('\n');
+    }
+    let run = format!(
+        r#"{{"started_at_ms":0,"pid":1,"plan":{{"goal":"A goal long enough to take two lines in the header of the Two agents screen.","tasks":[{tasks}]}}}}"#
+    );
+    let result = format!(
+        r#"{{"minutes":{minute},"joined":[{joined}],"joins":8,"reviews":8,"fixes":0,"stopped":null}}"#
+    );
+    super::pair_run::screen(Some(&run), Some(&events), Some(&result), 0, |_| false)
+}
+
+/// Two agents screen (Juan 2026-12-29): the screen with 8 tasks at
+/// 1200x800 and at 600x400 has no element outside the window or over
+/// another one.
+#[gpui_kit::test]
+async fn the_pair_screen_fits_at_1200x800_and_at_600x400(cx: &mut TestAppContext) {
+    for (width, height) in [(1200., 800.), (600., 400.)] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (_view, handle) = open_bare_view(cx, width, height, move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.pair_open = true;
+                // The open → open transition keeps the data; the closed →
+                // open one clears it for the background read, which the
+                // tests never run (no client).
+                view.pair_panel_open = true;
+                view.pair_data = Some(pair_data_8_tasks());
+                view
+            })
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // No element outside the window: every region has a positive size
+        // and lies inside the window.
+        let bounds = capture.borrow();
+        for key in [
+            "pair-panel",
+            "pair-header",
+            "pair-lanes",
+            "pair-lane-a",
+            "pair-lane-b",
+            "pair-legend",
+            "pair-card-a",
+            "pair-card-b",
+            "pair-tasks",
+        ] {
+            let Some(b) = bounds.get(key) else {
+                panic!(
+                    "no bounds captured for `{key}` at {width}x{height}; captured: {:?}",
+                    bounds.keys().collect::<Vec<_>>()
+                );
+            };
+            assert!(
+                b.size.width > px(0.) && b.size.height > px(0.),
+                "`{key}` collapsed to zero size at {width}x{height}: {b:?}"
+            );
+            assert!(
+                b.origin.x >= px(0.)
+                    && b.origin.y >= px(0.)
+                    && b.origin.x + b.size.width <= px(width)
+                    && b.origin.y + b.size.height <= px(height),
+                "`{key}` extends outside the window at {width}x{height}: {b:?}"
+            );
+        }
+        // None over another: the sibling regions do not overlap. The lanes
+        // sit inside their pair and the cards inside their row, so those
+        // are not compared with each other.
+        let keys = [
+            "pair-header",
+            "pair-lanes",
+            "pair-legend",
+            "pair-card-a",
+            "pair-card-b",
+            "pair-tasks",
+        ];
+        for i in 0..keys.len() {
+            for j in i + 1..keys.len() {
+                let a = bounds.get(keys[i]).expect(keys[i]);
+                let b = bounds.get(keys[j]).expect(keys[j]);
+                let over = a.origin.x < b.origin.x + b.size.width
+                    && b.origin.x < a.origin.x + a.size.width
+                    && a.origin.y < b.origin.y + b.size.height
+                    && b.origin.y < a.origin.y + a.size.height;
+                assert!(
+                    !over,
+                    "`{}` is over `{}` at {width}x{height}: {a:?} vs {b:?}",
+                    keys[i],
+                    keys[j]
+                );
+            }
+        }
+    }
+}
+
 /// Settings fix (Juan 2026-12-24): a dragged reading width matches none of
 /// the three buttons, so the row shows a fourth "Custom …" button, lit; a
 /// width among the three (960) shows no fourth button.

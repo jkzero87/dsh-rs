@@ -93,6 +93,10 @@ mod model_control;
 // Settings task part 1 (Juan 2026-12-24): the new-session defaults, the look
 // preferences, and the settings panel over the chat column.
 mod settings;
+// Two agents screen (Juan 2026-12-29): the data of the read-only screen
+// over a dsh-pair run, pure from the home's texts, and the screen itself.
+mod pair_run;
+mod pair_view;
 // File panel part 1 (Juan 2026-12-24): a click on a file in the chat opens
 // it, read only, at the right of the chat.
 mod file_panel;
@@ -128,7 +132,7 @@ use model_control::Engine;
 use widths::{WidthDrag, WidthHandle};
 use transcript::{first_line_preview, row_gap, RowMark};
 
-actions!(chat, [Stop, FocusSessionSearch, NewSession, OpenSettings, ToggleSidebar]);
+actions!(chat, [Stop, FocusSessionSearch, NewSession, OpenSettings, OpenPair, ToggleSidebar]);
 
 /// Context for app-level key bindings (Escape -> Stop when the input is not
 /// focused; the input's own "Input" context handles Escape while focused and
@@ -643,6 +647,23 @@ struct ChatView {
     settings_engine_built: Option<SystemTime>,
     /// Settings task part 3: a size read is in flight.
     settings_storage_pending: bool,
+    /// Two agents screen (Juan 2026-12-29): whether the read-only screen
+    /// over a dsh-pair run is open over the chat column. Esc closes it;
+    /// opening the settings closes it, and opening it closes the settings.
+    pair_open: bool,
+    /// Two agents screen: whether the panel was open at the last render.
+    /// The closed → open transition starts the home read and clears the old
+    /// data; the open → closed one forgets them, so nothing is read while
+    /// the panel is closed.
+    pair_panel_open: bool,
+    /// Two agents screen: what the screen shows, read from ~/dsh-pair-home
+    /// on the background executor when the panel opened and then once a
+    /// second while it is open. `None` shows "…" until the first read
+    /// answers; [`ChatView::start_pair_read`] is the only writer.
+    pair_data: Option<pair_run::Screen>,
+    /// Two agents screen: the number of the last panel opening — every
+    /// open bumps it, so a read of an earlier opening is dropped.
+    pair_token: usize,
     /// The context detail task: whether the CONTEXT cell's detail block is
     /// open, inside the dock directly above the two cells. A click on the
     /// CONTEXT cell toggles it; closed is the default, and then nothing
@@ -964,6 +985,11 @@ impl ChatView {
             settings_storage: None,
             settings_engine_built: None,
             settings_storage_pending: false,
+            // Two agents screen: the panel starts closed.
+            pair_open: false,
+            pair_panel_open: false,
+            pair_data: None,
+            pair_token: 0,
             // The context detail task: the detail block starts closed.
             context_detail_open: false,
             // File panel part 1: the panel starts closed.
@@ -1920,6 +1946,46 @@ impl ChatView {
                 view.settings_engine_built = built;
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    /// Two agents screen (Juan 2026-12-29): read ~/dsh-pair-home on the
+    /// background executor when the panel opened, then once a second while
+    /// it is open; while it is closed nothing is read. A read that arrives
+    /// after the panel closed — or after another opening took its number —
+    /// is dropped.
+    fn start_pair_read(&mut self, cx: &mut Context<Self>) {
+        let token = self.pair_token;
+        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
+            loop {
+                // Once a second while the panel is open; the loop ends the
+                // moment it closed.
+                match weak.update(cx, |view, _| view.pair_open) {
+                    Ok(true) => {}
+                    _ => return,
+                }
+                let screen = cx
+                    .background_executor()
+                    .spawn(async { pair_view::read_screen() })
+                    .await;
+                let keep = weak.update(cx, |view, cx| {
+                    if view.pair_open && view.pair_token == token {
+                        view.pair_data = Some(screen);
+                        cx.notify();
+                        true
+                    } else {
+                        // The panel closed or another opening took over:
+                        // this read is dropped.
+                        false
+                    }
+                });
+                match keep {
+                    Ok(true) => {}
+                    _ => return,
+                }
+                cx.background_executor().timer(TICK_INTERVAL).await;
+            }
         })
         .detach();
     }
@@ -3568,6 +3634,27 @@ impl Render for ChatView {
             self.settings_panel_open = false;
         }
 
+        // Two agents screen (Juan 2026-12-29): the read-only screen over a
+        // dsh-pair run, in the place of the settings panel. The panel just
+        // opened — read ~/dsh-pair-home on the background executor, not
+        // here; until the first read answers the card shows "…", as the
+        // settings do.
+        if self.pair_open {
+            if !self.pair_panel_open {
+                self.pair_panel_open = true;
+                self.pair_data = None;
+                self.pair_token += 1;
+                if self.client.is_some() {
+                    self.start_pair_read(cx);
+                }
+            }
+            let window_width = f32::from(window.bounds().size.width);
+            chat_column =
+                chat_column.child(pair_view::panel(self, &weak, &probe, window_width));
+        } else if self.pair_panel_open {
+            self.pair_panel_open = false;
+        }
+
         // File panel part 1: the panel's place — a child of `body` after
         // the chat column. Its room is the window width minus the sidebar
         // (0 when the sidebar is hidden); the width is the smaller of 45%
@@ -3634,6 +3721,9 @@ impl Render for ChatView {
             // Rustia settings part 1 (Juan 2026-12-24): Ctrl+, opens the
             // settings panel; Ctrl+B shows or hides the sidebar.
             .on_action(cx.listener(Self::on_open_settings))
+            // Two agents screen (Juan 2026-12-29): the menu opens it; no
+            // keyboard shortcut.
+            .on_action(cx.listener(Self::on_open_pair))
             // The bigger New session button task: Ctrl+N starts a new
             // session from anywhere in the window.
             .on_action(cx.listener(Self::on_new_session))

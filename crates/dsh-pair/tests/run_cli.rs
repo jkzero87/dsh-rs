@@ -206,6 +206,79 @@ fn the_plan_runs_and_both_tasks_join() {
     assert!(!events.trim().is_empty(), "events.jsonl is empty");
 }
 
+/// The run leaves run.json and result.json in the home. run.json holds the
+/// start moment, the pid of the run — the test process, since cmd runs
+/// in-process — and the plan as read from the plan file. result.json holds
+/// the minutes, the joined ids, the counts and no stopped text.
+#[test]
+fn run_json_and_result_json_hold_the_plan_ids_and_the_pid() {
+    let t = Temp::new("json-files");
+    let plan = t.plan("p", &[("one", "a.txt", false), ("two", "b.txt", false)]);
+    cmd(t.args("fake:write", "fake:write", &plan)).unwrap();
+    let run_text = std::fs::read_to_string(t.home().join("run.json")).expect("no run.json");
+    let run: serde_json::Value = serde_json::from_str(&run_text).expect("run.json does not parse");
+    assert!(
+        run["started_at_ms"].as_u64().is_some(),
+        "no started_at_ms: {run}"
+    );
+    assert_eq!(
+        run["pid"].as_u64(),
+        Some(std::process::id() as u64),
+        "the pid is not the run's: {run}"
+    );
+    assert_eq!(run["plan"]["goal"], "ship", "the plan goal is missing: {run}");
+    let titles: Vec<String> = run["plan"]["tasks"]
+        .as_array()
+        .expect("no plan tasks")
+        .iter()
+        .map(|task| task["title"].as_str().expect("no title").to_string())
+        .collect();
+    assert_eq!(
+        titles,
+        vec!["one".to_string(), "two".to_string()],
+        "the plan tasks are not the plan's: {run}"
+    );
+    let result_text = std::fs::read_to_string(t.home().join("result.json"))
+        .expect("no result.json");
+    let result: serde_json::Value =
+        serde_json::from_str(&result_text).expect("result.json does not parse");
+    assert!(
+        result["minutes"].as_f64().is_some(),
+        "no minutes: {result}"
+    );
+    assert_eq!(result["joined"], serde_json::json!([0, 1]), "the joined ids are wrong: {result}");
+    assert_eq!(result["joins"], serde_json::json!(2), "the joins count is wrong: {result}");
+    assert_eq!(result["reviews"], serde_json::json!(0), "the reviews count is wrong: {result}");
+    assert_eq!(result["fixes"], serde_json::json!(0), "the fixes count is wrong: {result}");
+    assert!(result["stopped"].is_null(), "the stopped text is not null: {result}");
+}
+
+/// The old result.json is gone when the run fails before pair::run returns
+/// Ok: the second run cannot empty events.jsonl — a folder sits in its
+/// place — so the run fails at that point, before any pair runs, and the
+/// result of the first run is already removed.
+#[test]
+fn an_old_result_json_is_gone_when_the_run_fails_before_pair_run() {
+    let t = Temp::new("stale-result");
+    let plan = t.plan("p", &[("one", "a.txt", false)]);
+    cmd(t.args("fake:write", "fake:write", &plan)).unwrap();
+    assert!(
+        t.home().join("result.json").exists(),
+        "the first run left no result.json"
+    );
+    std::fs::remove_file(t.home().join("events.jsonl")).unwrap();
+    std::fs::create_dir(t.home().join("events.jsonl")).unwrap();
+    let err = cmd(t.args("fake:write", "fake:write", &plan)).unwrap_err();
+    assert!(
+        err.contains("events.jsonl"),
+        "the run did not fail at the events: {err}"
+    );
+    assert!(
+        !t.home().join("result.json").exists(),
+        "the old result.json is still there"
+    );
+}
+
 /// A review fault sends the task to fix and it joins: the fix event is in
 /// events.jsonl and the task joins. Both URLs are the fault-write fake: it
 /// writes like write and reviews with a fault, so whichever agent wins the

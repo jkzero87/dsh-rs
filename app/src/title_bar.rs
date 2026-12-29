@@ -26,9 +26,10 @@ impl ChatView {
         // project, the task, the badges, the GPU cells and the window
         // buttons the kit draws at the end.
         // Rustia settings part 1 (Juan 2026-12-24): the toggle opens a small
-        // menu — "Settings" (Ctrl+,) and "Hide/Show sidebar" (Ctrl+B) — made
-        // with the same dropdown code as the effort control. The probe stays
-        // on the button so the layout test keeps its bounds.
+        // menu — "Settings" (Ctrl+,), "Two agents" (Juan 2026-12-29, no
+        // shortcut) and "Hide/Show sidebar" (Ctrl+B) — made with the same
+        // dropdown code as the effort control. The probe stays on the
+        // button so the layout test keeps its bounds.
         let sidebar_label = if self.sidebar {
             "Hide sidebar"
         } else {
@@ -76,6 +77,7 @@ impl ChatView {
         let sidebar_button = sidebar_button.dropdown_menu(move |menu, _, _| {
             menu
                 .item(PopupMenuItem::new("Settings").action(Box::new(OpenSettings)))
+                .item(PopupMenuItem::new("Two agents").action(Box::new(OpenPair)))
                 .item(PopupMenuItem::new(sidebar_label).action(Box::new(ToggleSidebar)))
         });
         // The brand cell (Rustia name, Juan 2026-12-24): the two text lines

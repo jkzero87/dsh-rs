@@ -1,0 +1,538 @@
+//! The data of the Two agents screen (Juan 2026-12-29): pure functions from
+//! the texts of run.json, events.jsonl and result.json in the pair home —
+//! plus "now" and "is the pid alive" — to what the screen shows. No GPUI in
+//! this file: [`super::pair_view`] draws what [`screen`] computes. Any of
+//! the three texts may be missing; a bad line of events.jsonl — the last
+//! one half written, a run cut mid-line — is skipped, never fails the
+//! screen.
+
+use serde_json::Value;
+
+/// The four steps of a pair run, in the order the legend shows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Write,
+    Review,
+    Fix,
+    Join,
+}
+
+impl Step {
+    /// The four steps in legend order.
+    pub const ALL: [Step; 4] = [Step::Write, Step::Review, Step::Fix, Step::Join];
+
+    /// The word an event line carries.
+    pub fn word(self) -> &'static str {
+        match self {
+            Step::Write => "write",
+            Step::Review => "review",
+            Step::Fix => "fix",
+            Step::Join => "join",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Step> {
+        match word {
+            "write" => Some(Step::Write),
+            "review" => Some(Step::Review),
+            "fix" => Some(Step::Fix),
+            "join" => Some(Step::Join),
+            _ => None,
+        }
+    }
+}
+
+/// One line of events.jsonl: the minute it happened, the agent, the step,
+/// whether the step starts or ends, and the task it is about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub minute: f64,
+    pub agent: char,
+    pub step: Step,
+    pub started: bool,
+    pub id: usize,
+    pub title: String,
+}
+
+/// The lines of events.jsonl, in order. The last line may be half written —
+/// a run cut mid-line — and any other bad line is skipped too: a bad line
+/// never fails the screen.
+pub fn parse_events(text: &str) -> Vec<Event> {
+    text.lines().filter_map(parse_event).collect()
+}
+
+fn parse_event(line: &str) -> Option<Event> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    let minute = value["minute"].as_f64()?;
+    let agent = match value["agent"].as_str()? {
+        "A" => 'A',
+        "B" => 'B',
+        _ => return None,
+    };
+    let step = Step::from_word(value["step"].as_str()?)?;
+    let started = value["started"].as_bool()?;
+    let id = value["id"].as_u64()? as usize;
+    let title = value["title"].as_str()?.to_string();
+    Some(Event {
+        minute,
+        agent,
+        step,
+        started,
+        id,
+        title,
+    })
+}
+
+/// run.json: when the run started, its pid and the plan as read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunInfo {
+    pub started_at_ms: u64,
+    pub pid: u32,
+    pub goal: String,
+    /// The task titles of the plan, in order.
+    pub tasks: Vec<String>,
+}
+
+/// run.json, or None when the text is missing or does not parse. A missing
+/// plan field leaves the goal empty and no tasks: the screen then takes the
+/// tasks from the events.
+pub fn parse_run_json(text: &str) -> Option<RunInfo> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let started_at_ms = value["started_at_ms"].as_u64()?;
+    let pid = value["pid"].as_u64()? as u32;
+    let goal = value["plan"]["goal"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let tasks = value["plan"]["tasks"]
+        .as_array()
+        .map(|tasks| {
+            tasks
+                .iter()
+                .map(|task| task["title"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(RunInfo {
+        started_at_ms,
+        pid,
+        goal,
+        tasks,
+    })
+}
+
+/// result.json: the minutes of the run, the ids that joined and the stopped
+/// text or none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResultInfo {
+    pub minutes: f64,
+    pub joined: Vec<usize>,
+    pub stopped: Option<String>,
+}
+
+/// result.json, or None when the text is missing or does not parse.
+pub fn parse_result_json(text: &str) -> Option<ResultInfo> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let minutes = value["minutes"].as_f64()?;
+    let joined = value["joined"]
+        .as_array()
+        .map(|ids| {
+            ids
+                .iter()
+                .filter_map(|id| id.as_u64())
+                .map(|id| id as usize)
+                .collect()
+        })
+        .unwrap_or_default();
+    let stopped = value["stopped"].as_str().map(str::to_string);
+    Some(ResultInfo {
+        minutes,
+        joined,
+        stopped,
+    })
+}
+
+/// One block of a lane: the step, the task, its title and the minutes it
+/// ran, from `from` to `to`. `open` says the step still runs — a start
+/// without its end.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub step: Step,
+    pub id: usize,
+    pub title: String,
+    pub from: f64,
+    pub to: f64,
+    pub open: bool,
+}
+
+/// The blocks of one agent: a start pairs with the next end of the same
+/// agent, step and id; a block with no end runs to the end of the time
+/// line.
+fn blocks(agent: char, events: &[Event], end: f64) -> Vec<Block> {
+    // Per (step, id): the starts left without an end, in order.
+    let mut queues: Vec<((Step, usize), Vec<(f64, String)>)> = Vec::new();
+    let mut blocks: Vec<Block> = Vec::new();
+    for event in events.iter().filter(|event| event.agent == agent) {
+        let key = (event.step, event.id);
+        if event.started {
+            match queues.iter_mut().find(|(entry, _)| *entry == key) {
+                Some((_, queue)) => queue.push((event.minute, event.title.clone())),
+                None => queues.push((key, vec![(event.minute, event.title.clone())])),
+            }
+        } else if let Some((_, queue)) = queues.iter_mut().find(|(entry, _)| *entry == key) {
+            if let Some((from, title)) = queue.first().cloned() {
+                queue.remove(0);
+                blocks.push(Block {
+                    step: event.step,
+                    id: event.id,
+                    title,
+                    from,
+                    to: event.minute.max(from),
+                    open: false,
+                });
+            }
+        }
+        // An end with no start is skipped.
+    }
+    // The starts left without an end run to the end of the time line.
+    for ((step, id), queue) in queues {
+        for (from, title) in queue {
+            blocks.push(Block {
+                step,
+                id,
+                title,
+                from,
+                to: end.max(from),
+                open: true,
+            });
+        }
+    }
+    blocks.sort_by(|a, b| a.from.total_cmp(&b.from));
+    blocks
+}
+
+/// The minutes of the union of the blocks: overlapping blocks count once.
+fn working(blocks: &[Block]) -> f64 {
+    let mut spans: Vec<(f64, f64)> = blocks
+        .iter()
+        .map(|block| (block.from, block.to))
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut total = 0.0;
+    let mut current: Option<(f64, f64)> = None;
+    for (from, to) in spans {
+        match current {
+            Some((start, end)) if from <= end => {
+                current = Some((start, end.max(to)));
+            }
+            _ => {
+                if let Some((start, end)) = current {
+                    total += end - start;
+                }
+                current = Some((from, to));
+            }
+        }
+    }
+    if let Some((start, end)) = current {
+        total += end - start;
+    }
+    total
+}
+
+/// The state of the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    /// No result.json and the pid of run.json is alive.
+    Running,
+    /// result.json without a stopped text.
+    Finished,
+    /// result.json with a stopped text.
+    Stopped,
+    /// No result.json and the pid is gone or there is no run.json.
+    Cut,
+}
+
+/// The state of one task.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TaskState {
+    /// Its id is in result.json.
+    Joined,
+    /// The step open now, with its agent.
+    Open { agent: char, step: Step },
+    /// The last step that ended.
+    Ended(Step),
+    /// Nothing seen yet.
+    NotStarted,
+}
+
+/// One row of the task list: the number, the title, the state and the
+/// agent that wrote it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskRow {
+    /// The 1-based number in the list.
+    pub number: usize,
+    pub title: String,
+    pub state: TaskState,
+    /// The agent that wrote it — the agent of its first event; none when
+    /// the task has no event.
+    pub agent: Option<char>,
+}
+
+/// One agent's lane: its blocks and its working and waiting minutes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lane {
+    pub name: char,
+    pub blocks: Vec<Block>,
+    pub working: f64,
+    pub waiting: f64,
+}
+
+/// What the screen shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    /// False when events.jsonl is missing: the screen then shows one line,
+    /// "No run yet. Start one with dsh-pair run."
+    pub has_events: bool,
+    pub state: RunState,
+    /// The end of the time line, in minutes.
+    pub minutes: f64,
+    /// The stopped text when the run stopped.
+    pub stopped: Option<String>,
+    /// The goal of the plan; none when there is no run.json.
+    pub goal: Option<String>,
+    pub lanes: [Lane; 2],
+    pub tasks: Vec<TaskRow>,
+}
+
+/// What the screen shows, from the texts of run.json, events.jsonl and
+/// result.json — any of the three may be missing — "now" in unix
+/// milliseconds, and whether the pid of run.json is alive.
+pub fn screen(
+    run_text: Option<&str>,
+    events_text: Option<&str>,
+    result_text: Option<&str>,
+    now_ms: u64,
+    pid_alive: impl Fn(u32) -> bool,
+) -> Screen {
+    let run = run_text.and_then(parse_run_json);
+    let result = result_text.and_then(parse_result_json);
+    let events = events_text.map(parse_events).unwrap_or_default();
+    // The end of the time line: the minutes of result.json when it exists;
+    // else, the pid alive, now minus started_at_ms; else the greatest
+    // minute of the events.
+    let minutes = if let Some(result) = &result {
+        result.minutes
+    } else if let Some(run) = &run {
+        if pid_alive(run.pid) {
+            now_ms.saturating_sub(run.started_at_ms) as f64 / 60_000.0
+        } else {
+            events
+                .iter()
+                .map(|event| event.minute)
+                .fold(0.0, f64::max)
+        }
+    } else {
+        events
+            .iter()
+            .map(|event| event.minute)
+            .fold(0.0, f64::max)
+    };
+    // The state of the run.
+    let state = match (&result, &run) {
+        (Some(result), _) => {
+            if result.stopped.is_some() {
+                RunState::Stopped
+            } else {
+                RunState::Finished
+            }
+        }
+        (None, Some(run)) if pid_alive(run.pid) => RunState::Running,
+        (None, _) => RunState::Cut,
+    };
+    // The lanes: the blocks of each agent on the time line, its working
+    // minutes and its waiting minutes — the end of the time line minus the
+    // union of its blocks, so blocks that overlap are not counted twice.
+    let lanes = ['A', 'B'].map(|name| {
+        let blocks = blocks(name, &events, minutes);
+        let working = working(&blocks);
+        Lane {
+            name,
+            blocks,
+            working,
+            waiting: (minutes - working).max(0.0),
+        }
+    });
+    // The tasks: every task of the plan in order, or only those seen in
+    // events when there is no run.json.
+    let task_ids: Vec<usize> = match &run {
+        Some(run) => (0..run.tasks.len()).collect(),
+        None => {
+            let mut ids: Vec<usize> = Vec::new();
+            for event in &events {
+                if !ids.contains(&event.id) {
+                    ids.push(event.id);
+                }
+            }
+            ids
+        }
+    };
+    let tasks = task_ids
+        .iter()
+        .enumerate()
+        .map(|(ix, &id)| {
+            let mine: Vec<&Event> = events.iter().filter(|event| event.id == id).collect();
+            let state = if result
+                .as_ref()
+                .is_some_and(|result| result.joined.contains(&id))
+            {
+                TaskState::Joined
+            } else {
+                task_state(&mine)
+            };
+            let title = match &run {
+                Some(run) => run.tasks.get(id).cloned(),
+                None => None,
+            }
+            .or_else(|| mine.first().map(|event| event.title.clone()))
+            .unwrap_or_default();
+            TaskRow {
+                number: ix + 1,
+                title,
+                state,
+                agent: mine.first().map(|event| event.agent),
+            }
+        })
+        .collect();
+    Screen {
+        has_events: events_text.is_some(),
+        state,
+        minutes,
+        stopped: result.and_then(|result| result.stopped),
+        goal: run.map(|run| run.goal),
+        lanes,
+        tasks,
+    }
+}
+
+/// The state of a task that did not join: the step open now with its agent,
+/// else the last step that ended, else not started.
+fn task_state(mine: &[&Event]) -> TaskState {
+    // Per (agent, step): the starts left without an end, in order.
+    let mut queues: Vec<((char, Step), Vec<f64>)> = Vec::new();
+    for event in mine {
+        let key = (event.agent, event.step);
+        if event.started {
+            match queues.iter_mut().find(|(entry, _)| *entry == key) {
+                Some((_, queue)) => queue.push(event.minute),
+                None => queues.push((key, vec![event.minute])),
+            }
+        } else if let Some((_, queue)) = queues.iter_mut().find(|(entry, _)| *entry == key) {
+            if !queue.is_empty() {
+                queue.remove(0);
+            }
+        }
+    }
+    let open = queues
+        .iter()
+        .find_map(|((agent, step), queue)| queue.last().map(|_| (*agent, *step)));
+    if let Some((agent, step)) = open {
+        return TaskState::Open { agent, step };
+    }
+    match mine
+        .iter()
+        .filter(|event| !event.started)
+        .max_by(|a, b| a.minute.total_cmp(&b.minute))
+    {
+        Some(event) => TaskState::Ended(event.step),
+        None => TaskState::NotStarted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn events_text(lines: &[&str]) -> String {
+        lines.join("\n")
+    }
+
+    /// A gap in the middle and one at the end count as waiting: the waiting
+    /// minutes are the end of the time line minus the union of the blocks.
+    #[test]
+    fn a_gap_in_the_middle_and_one_at_the_end_count_as_waiting() {
+        let text = events_text(&[
+            r#"{"minute":0.0,"agent":"A","step":"write","started":true,"id":0,"title":"one"}"#,
+            r#"{"minute":2.0,"agent":"A","step":"write","started":false,"id":0,"title":"one"}"#,
+            r#"{"minute":5.0,"agent":"A","step":"write","started":true,"id":1,"title":"two"}"#,
+            r#"{"minute":7.0,"agent":"A","step":"write","started":false,"id":1,"title":"two"}"#,
+        ]);
+        let result = r#"{"minutes":10.0,"joined":[0,1],"joins":2,"reviews":0,"fixes":0,"stopped":null}"#;
+        let screen = screen(None, Some(&text), Some(result), 0, |_| false);
+        // Union [0,2] + [5,7] = 4 worked; 10 - 4 = 6 waiting: the gap
+        // 2..5 and the end 7..10.
+        assert_eq!(screen.lanes[0].working, 4.0);
+        assert_eq!(screen.lanes[0].waiting, 6.0);
+    }
+
+    /// Overlapping blocks count once: the union of [0,5] and [3,8] is [0,8].
+    #[test]
+    fn overlapping_blocks_count_once() {
+        let text = events_text(&[
+            r#"{"minute":0.0,"agent":"A","step":"write","started":true,"id":0,"title":"one"}"#,
+            r#"{"minute":5.0,"agent":"A","step":"write","started":false,"id":0,"title":"one"}"#,
+            r#"{"minute":3.0,"agent":"A","step":"fix","started":true,"id":0,"title":"one"}"#,
+            r#"{"minute":8.0,"agent":"A","step":"fix","started":false,"id":0,"title":"one"}"#,
+        ]);
+        let result = r#"{"minutes":10.0,"joined":[0],"joins":1,"reviews":0,"fixes":0,"stopped":null}"#;
+        let screen = screen(None, Some(&text), Some(result), 0, |_| false);
+        assert_eq!(screen.lanes[0].working, 8.0);
+        assert_eq!(screen.lanes[0].waiting, 2.0);
+    }
+
+    /// A half line at the end is skipped: the last full line stands and the
+    /// open start runs to the end of the time line.
+    #[test]
+    fn a_half_line_at_the_end_is_skipped() {
+        let text = "{\"minute\":1.0,\"agent\":\"A\",\"step\":\"write\",\"started\":true,\"id\":0,\"title\":\"one\"}\n{\"minute\":2.0,\"agent\":\"A\",\"step\":\"write\",\"started\":tru";
+        let screen = screen(None, Some(text), None, 0, |_| false);
+        // No run.json: cut, and the end of the time line is the greatest
+        // minute of the events — the half line does not count.
+        assert_eq!(screen.state, RunState::Cut);
+        assert_eq!(screen.minutes, 1.0);
+        assert_eq!(screen.lanes[0].blocks.len(), 1);
+        assert_eq!(screen.lanes[0].blocks[0].to, 1.0);
+    }
+
+    /// No run.json: the run is cut, the end of the time line is the greatest
+    /// minute of the events and the tasks are only those seen in events.
+    #[test]
+    fn no_run_json_is_cut_and_the_tasks_come_from_events() {
+        let text = events_text(&[
+            r#"{"minute":1.0,"agent":"A","step":"write","started":true,"id":0,"title":"one"}"#,
+            r#"{"minute":2.0,"agent":"A","step":"write","started":false,"id":0,"title":"one"}"#,
+            r#"{"minute":1.5,"agent":"B","step":"write","started":true,"id":1,"title":"two"}"#,
+        ]);
+        let screen = screen(None, Some(&text), None, u64::MAX, |_| true);
+        assert_eq!(screen.state, RunState::Cut);
+        assert!(screen.goal.is_none());
+        assert_eq!(screen.minutes, 2.0);
+        assert_eq!(screen.tasks.len(), 2);
+        assert_eq!(screen.tasks[0].title, "one");
+        assert_eq!(screen.tasks[1].title, "two");
+    }
+
+    /// A pid that is gone: no result.json and the pid of run.json is dead —
+    /// the run is cut and the end of the time line is the greatest minute
+    /// of the events, not now minus the start.
+    #[test]
+    fn a_pid_that_is_gone_is_cut() {
+        let run = r#"{"started_at_ms":0,"pid":424242,"plan":{"goal":"ship","tasks":[{"title":"one"}]}}"#;
+        let text = events_text(&[
+            r#"{"minute":3.0,"agent":"A","step":"write","started":true,"id":0,"title":"one"}"#,
+        ]);
+        let screen = screen(Some(run), Some(&text), None, 1_000_000_000_000, |_| false);
+        assert_eq!(screen.state, RunState::Cut);
+        assert_eq!(screen.minutes, 3.0);
+        assert_eq!(screen.lanes[0].blocks[0].to, 3.0);
+    }
+}

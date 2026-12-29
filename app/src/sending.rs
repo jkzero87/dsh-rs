@@ -869,6 +869,13 @@ impl ChatView {
             cx.notify();
             return;
         }
+        // Two agents screen (Juan 2026-12-29): Escape with the Two agents
+        // panel open closes it and does NOT stop a running turn.
+        if self.pair_open {
+            self.pair_open = false;
+            cx.notify();
+            return;
+        }
         // File panel part 1 (Juan 2026-12-24): the settings panel is
         // checked first, as now; with the file panel open, Escape closes
         // it and does NOT stop a running turn.
@@ -899,7 +906,26 @@ impl ChatView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Two agents screen (Juan 2026-12-29): opening the settings closes
+        // the Two agents panel, and the other way round: the two panels
+        // never sit over each other.
+        self.pair_open = false;
         self.settings_open = true;
+        cx.notify();
+    }
+
+    /// Two agents screen (Juan 2026-12-29): the menu's "Two agents" — open
+    /// the read-only screen over a dsh-pair run over the chat column. No
+    /// keyboard shortcut; opening it closes the settings panel, and the
+    /// other way round.
+    pub(crate) fn on_open_pair(
+        &mut self,
+        _action: &OpenPair,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pair_open = true;
+        self.settings_open = false;
         cx.notify();
     }
 
