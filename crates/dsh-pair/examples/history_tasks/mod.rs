@@ -9,7 +9,8 @@ pub const DEFAULT_RANGE: &str = "6caccf1^..ef0e9d4";
 
 /// One commit of the range, with the files it keeps after the filter.
 pub struct Commit {
-    /// The commit hash; pair_history reads it, history does not.
+    /// The commit hash; pair_history and history_waits read it, history
+    /// does not.
     #[allow(dead_code)]
     pub hash: String,
     pub subject: String,

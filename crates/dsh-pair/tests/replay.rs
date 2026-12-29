@@ -167,6 +167,23 @@ fn behind_other_counts_the_wait_behind_the_other_agent() {
     assert!(
         (b.behind_other_states[replay::WaitState::Writing.index()] - 1.7).abs() < 1e-9
     );
+    // The behind_other segments of the run: one segment of B, 1.7 minutes
+    // (6.6 to 8.3), the waiting task 1, held by the open task 0 of A while
+    // A writes it; A has none. The minutes add up to the behind_other total.
+    assert_eq!(run.behind_other_segments.len(), 1);
+    let seg = &run.behind_other_segments[0];
+    assert_eq!(seg.agent, dsh_pair::Agent::B);
+    assert!((seg.minutes - 1.7).abs() < 1e-9, "minutes: {}", seg.minutes);
+    assert_eq!(seg.task, 1);
+    assert_eq!(seg.holders, vec![0]);
+    assert_eq!(seg.state, replay::WaitState::Writing);
+    let seg_sum: f64 = run.behind_other_segments.iter().map(|s| s.minutes).sum();
+    let total: f64 = run
+        .waits
+        .iter()
+        .map(|w| w.minutes[replay::Cause::BehindOther.index()])
+        .sum();
+    assert!((seg_sum - total).abs() < 1e-9, "segments {seg_sum}, total {total}");
 }
 
 #[test]

@@ -17,8 +17,9 @@
 //!
 //! The run also measures the time: per agent, the minutes working, waiting
 //! and dead, and the waits of each agent by [`Cause`], with the count, the
-//! median and the state split of the behind_other waits. The rules are only
-//! read to measure, never changed.
+//! median and the state split of the behind_other waits, and every
+//! behind_other wait segment with its waiting task and holders
+//! ([`BehindOtherWait`]). The rules are only read to measure, never changed.
 
 use crate::{Agent, Board, Join, Order, State};
 
@@ -184,6 +185,25 @@ impl WaitState {
     }
 }
 
+/// One behind_other wait segment: the agent that waits, its minutes, the
+/// Ready task it waits for and the open tasks of the other agent that hold
+/// it. The minutes of the segments of an agent add up to its behind_other
+/// total.
+#[derive(Debug, Clone)]
+pub struct BehindOtherWait {
+    /// The agent that waits.
+    pub agent: Agent,
+    /// The minutes of the segment.
+    pub minutes: f64,
+    /// The waiting task: the lowest-id Ready task held by open tasks of the
+    /// other agent.
+    pub task: usize,
+    /// The open tasks of the other agent that hold the waiting task.
+    pub holders: Vec<usize>,
+    /// The state group of the lowest-id holder.
+    pub state: WaitState,
+}
+
 /// The waits of one agent: the minutes per cause, and for behind_other the
 /// number of separate waits, their median length, and the minutes split by
 /// the state of the task it waits for.
@@ -264,6 +284,8 @@ pub struct Run {
     pub agent_time: [AgentTime; 2],
     /// Per agent (A then B): the waits and their causes.
     pub waits: [Waits; 2],
+    /// Every behind_other wait segment of the run, in the order it closed.
+    pub behind_other_segments: Vec<BehindOtherWait>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -318,19 +340,35 @@ pub fn run(tasks: &[ReplayTask], choices: &Choices) -> Run {
     } else {
         Cause::NoReady
     };
-    let mut wait_seg: [Option<(f64, Cause, Option<WaitState>)>; 2] =
-        [Some((0.0, init_cause, None)), Some((0.0, init_cause, None))];
+    let mut wait_seg: [Option<(f64, Cause, Option<WaitState>, Option<(usize, Vec<usize>)>)>; 2] =
+        [
+            Some((0.0, init_cause, None, None)),
+            Some((0.0, init_cause, None, None)),
+        ];
     let mut wait_run: [Option<(f64, Cause)>; 2] = [Some((0.0, init_cause)), Some((0.0, init_cause))];
     let mut dead_from = [f64::NAN; 2];
     let mut agent_time = [AgentTime::default(); 2];
     let mut waits = [Waits::default(), Waits::default()];
+    let mut behind_other_segments: Vec<BehindOtherWait> = Vec::new();
 
     // Close the open wait segment of `slot` at minute `at`: its minutes go
-    // to the cause the segment began with.
+    // to the cause the segment began with, and a behind_other segment is
+    // listed with its waiting task and holders.
     macro_rules! close_seg {
         ($slot:expr, $at:expr) => {
-            if let Some((start, cause, state)) = wait_seg[$slot] {
+            if let Some((start, cause, state, detail)) = wait_seg[$slot].as_ref() {
+                let (start, cause, state, detail) = (*start, *cause, *state, detail.clone());
                 waits[$slot].add(cause, $at - start, state);
+                if cause == Cause::BehindOther {
+                    let (task, holders) = detail.expect("a behind_other segment names its task");
+                    behind_other_segments.push(BehindOtherWait {
+                        agent: [Agent::A, Agent::B][$slot],
+                        minutes: $at - start,
+                        task,
+                        holders,
+                        state: state.expect("a behind_other segment has a state"),
+                    });
+                }
                 wait_seg[$slot] = None;
             }
         };
@@ -548,7 +586,7 @@ pub fn run(tasks: &[ReplayTask], choices: &Choices) -> Run {
                     // The agent waits until the next event: the minutes of
                     // this segment go to the first cause that applies.
                     let prep_left = next_prep < tasks.len() || prep_end.is_some();
-                    let (cause, state) = classify(&board, agent, prep_left);
+                    let (cause, state, detail) = classify(&board, agent, prep_left);
                     close_seg!(slot, now);
                     let new_run = match wait_run[slot] {
                         None => true,
@@ -563,7 +601,7 @@ pub fn run(tasks: &[ReplayTask], choices: &Choices) -> Run {
                             waits[slot].begin();
                         }
                     }
-                    wait_seg[slot] = Some((now, cause, state));
+                    wait_seg[slot] = Some((now, cause, state, detail));
                     continue;
                 }
             };
@@ -623,42 +661,60 @@ pub fn run(tasks: &[ReplayTask], choices: &Choices) -> Run {
         resolved,
         agent_time,
         waits,
+        behind_other_segments,
     }
 }
 
 /// The cause of the wait of `agent`, which is alive and takes no order, and
-/// for behind_other the state group of the open task it waits for.
-/// `prep_left`: a task is still to be prepared or is being prepared now.
-/// The rules of the board are only read here, to measure, never changed.
-fn classify(board: &Board, agent: Agent, prep_left: bool) -> (Cause, Option<WaitState>) {
+/// for behind_other the state group of the open task it waits for, the
+/// waiting task and its holders. `prep_left`: a task is still to be
+/// prepared or is being prepared now. The rules of the board are only read
+/// here, to measure, never changed.
+fn classify(
+    board: &Board,
+    agent: Agent,
+    prep_left: bool,
+) -> (Cause, Option<WaitState>, Option<(usize, Vec<usize>)>) {
     let ready = (0..board.len()).filter(|t| board.state(*t) == State::Ready).count();
     if ready == 0 {
         return if prep_left {
-            (Cause::NoReady, None)
+            (Cause::NoReady, None, None)
         } else {
-            (Cause::TheEnd, None)
+            (Cause::TheEnd, None, None)
         };
     }
     // behind_other: a Ready task this agent could write if it were not tied
     // to an open task written by the other agent. The task it waits for is
-    // the open task of the other with the lowest id.
+    // the open task of the other with the lowest id; the waiting task is the
+    // lowest-id Ready task held by open tasks of the other agent, and its
+    // holders are those open tasks.
     let mut waited_for: Option<usize> = None;
+    let mut waiting: Option<(usize, Vec<usize>)> = None;
     for t in 0..board.len() {
         if board.state(t) != State::Ready || blocked(board, t) {
             continue;
         }
-        for u in tied(board, t) {
-            if board.state(u).is_open() && board.writer(u) == Some(agent.other()) {
-                waited_for = Some(waited_for.map_or(u, |w: usize| w.min(u)));
-            }
+        let holders: Vec<usize> = tied(board, t)
+            .into_iter()
+            .filter(|u| board.state(*u).is_open() && board.writer(*u) == Some(agent.other()))
+            .collect();
+        if holders.is_empty() {
+            continue;
+        }
+        if waiting.as_ref().is_none_or(|(w, _)| t < *w) {
+            waiting = Some((t, holders.clone()));
+        }
+        for u in holders {
+            waited_for = Some(waited_for.map_or(u, |w: usize| w.min(u)));
         }
     }
     if let Some(u) = waited_for {
-        return (Cause::BehindOther, Some(WaitState::of(board.state(u))));
+        let detail = waiting.expect("a behind_other wait names its task");
+        return (Cause::BehindOther, Some(WaitState::of(board.state(u))), Some(detail));
     }
     // A Ready task is left and none is behind_other: an older Ready or
     // Stuck task, or a need, holds it back.
-    (Cause::InOrder, None)
+    (Cause::InOrder, None, None)
 }
 
 /// True when a Ready task must wait: something it needs is Ready or Stuck,
