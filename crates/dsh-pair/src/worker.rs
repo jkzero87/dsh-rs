@@ -141,7 +141,8 @@ pub fn review_prompt(brief: &str, diff_path: &str) -> String {
 /// number is an Err. Every comparison takes a copy of the line with all *
 /// and ` characters off, then trimmed (unwrap_mark): the REQUESTED: heading
 /// also with # before it or marks anywhere, the FAULTS line and the "=>
-/// MISSING" tail with marks anywhere or a full stop after the word.
+/// MISSING" tail with marks anywhere or a full stop after the word, inside
+/// or outside the marks.
 /// Then the verdict: Ok(None) when the last line is "FAULTS: none" and no
 /// line ends in "=> MISSING"; Ok(Some(answer)) when the last line is "FAULTS:
 /// <number>" with the number at least 1 — the report is the whole answer —
@@ -213,13 +214,12 @@ fn is_requested_item(line: &str) -> bool {
 
 /// True when the line ends in "=> MISSING", in any of its forms: the tail
 /// also with * or ` marks anywhere (all taken off), or a full stop after
-/// the word.
+/// the word, inside or outside the marks.
 fn ends_in_missing(line: &str) -> bool {
-    let line = line.trim_end();
-    let line = line.strip_suffix('.').unwrap_or(line).trim_end();
-    match line.rfind("=>") {
+    match line.trim_end().rfind("=>") {
         Some(i) => {
             let word = unwrap_mark(line[i + 2..].trim());
+            let word = word.strip_suffix('.').unwrap_or(&word);
             word == "MISSING"
         }
         None => false,

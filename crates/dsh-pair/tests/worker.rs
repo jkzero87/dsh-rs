@@ -247,6 +247,35 @@ fn verdict_double_mark_missing_forms() {
     }
 }
 
+/// The MISSING tail in a full bold pair with the full stop inside the bold
+/// marks: **MISSING.** is a MISSING thing too, and a fault count line
+/// keeps its handling.
+#[test]
+fn verdict_bold_missing_with_full_stop_inside() {
+    let answer = "REQUESTED:\n- a => **MISSING.**\nFAULTS: none";
+    assert_eq!(
+        review_verdict(answer),
+        Ok(Some(answer.to_string())),
+        "the **MISSING.** tail is a fault"
+    );
+    let answer = "REQUESTED:\n- a => **MISSING.**\nFAULTS: 1";
+    assert_eq!(
+        review_verdict(answer),
+        Ok(Some(answer.to_string())),
+        "the FAULTS: 1 handling is unchanged"
+    );
+}
+
+/// The word in the middle of the bullet is not a MISSING tail: the text
+/// after the last "=>" must be the word alone, unwrapped, with at most a
+/// trailing full stop.
+#[test]
+fn verdict_missing_word_in_prose_is_not_a_tail() {
+    let answer =
+        "REQUESTED:\n- one => a.txt:1\n- note => MISSING in prose\n- note => not MISSING\nFAULTS: none";
+    assert_eq!(review_verdict(answer), Ok(None));
+}
+
 /// The FAULTS line in a full bold pair, the marks only around the word, and
 /// a bold count: each is read as its plain form.
 #[test]
