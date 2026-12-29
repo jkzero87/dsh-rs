@@ -749,14 +749,16 @@ fn normalize_time_line(body: &str) -> String {
     out
 }
 
+/// dsh's generated ids (session_log::uuid_v4): 36 chars, hex with the
+/// dashes at 6, 11, 16 and 21 — the 6-4-4-4-14 shape of the house uuid.
 fn looks_like_uuid(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() == 36
-        && [8, 13, 18, 23].iter().all(|&i| bytes[i] == b'-')
+        && [6, 11, 16, 21].iter().all(|&i| bytes[i] == b'-')
         && bytes
             .iter()
             .enumerate()
-            .all(|(i, c)| c.is_ascii_hexdigit() || [8, 13, 18, 23].contains(&i))
+            .all(|(i, c)| c.is_ascii_hexdigit() || [6, 11, 16, 21].contains(&i))
 }
 
 /// One value with the wall-clock stamps, the generated ids and the time
@@ -779,6 +781,11 @@ fn normalize_value(value: &Value) -> Value {
             let s = normalize_time_line(s);
             if looks_like_uuid(&s) {
                 Value::String("<uuid>".to_string())
+            } else if let Some(rest) = s.strip_prefix("session-")
+                && looks_like_uuid(rest)
+            {
+                // The session id: the house uuid behind the `session-` prefix.
+                Value::String("session-<uuid>".to_string())
             } else {
                 Value::String(s)
             }
@@ -1257,7 +1264,7 @@ fn the_inner_approval_goes_out_with_the_agent_and_its_answer_reaches_the_pair() 
 #[test]
 fn a_session_interrupt_during_a_pair_turn_ends_the_turn_aborted() {
     let _lock = PAIR_BIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let _fake = plant_fake_pair(&[]);
+    let _fake = plant_fake_pair(&[("FAKE_PAIR_MODE", "slow")]);
     let dir = workspace("pair-serve-interrupt");
     let mut server = spawn_server(vec![], dir.join("sessions"));
     initialize(&mut server, &dir, false);
@@ -1381,4 +1388,62 @@ fn a_prompt_without_agents_and_one_agent_stay_byte_identical() {
     server_x.join();
     server_y.close_stdin();
     server_y.join();
+}
+
+// ---------------------------------------------------------------------------
+// 6. The second pair turn's goal carries the first turn's final text
+// ---------------------------------------------------------------------------
+
+/// The request: "the pair reply folds into the conversation, so the next
+/// goal carries it". Two two-agent turns of one session: the second turn's
+/// goal — the plan the pair runs, which the fake carries in its plan line —
+/// keeps the first turn's user message, the first turn's final text as the
+/// assistant reply, and the new prompt.
+#[test]
+fn the_second_pair_turns_goal_carries_the_first_turns_final_text() {
+    let _lock = PAIR_BIN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _fake = plant_fake_pair(&[
+        ("FAKE_PAIR_MODE", "wire"),
+        ("FAKE_PAIR_FINAL_TEXT", "FIRST-PAIR-FINAL"),
+    ]);
+    let dir = workspace("pair-serve-goal2");
+    let mut server = spawn_server(vec![], dir.join("sessions"));
+    initialize(&mut server, &dir, false);
+
+    const FIRST: &str = "PAIRGOAL-ALPHA";
+    const SECOND: &str = "PAIRGOAL-BRAVO";
+    prompt_agents(&server, 2, "s1", FIRST, Some(2));
+    collect_until_idle(&server, "s1");
+
+    // The second turn of the same session: its pair/plan carries the goal.
+    prompt_agents(&server, 4, "s1", SECOND, Some(2));
+    let frames = collect_until_idle(&server, "s1");
+    let plan: Option<&Value> = frames
+        .iter()
+        .filter(|frame| frame["method"] == json!("session.event"))
+        .map(|frame| &frame["params"]["event"])
+        .find(|event| event["type"] == json!("pair/plan"));
+    let plan = match plan {
+        Some(plan) => plan,
+        None => panic!("the second turn ran a pair: {:?}", event_types(&frames)),
+    };
+    // The plan's data is the plan JSON: its goal is the goal the pair runs.
+    let goal = plan["data"]["goal"]
+        .as_str()
+        .expect("the plan carries a goal");
+    assert!(
+        goal.contains(FIRST),
+        "the second goal keeps the first user message: {goal}"
+    );
+    assert!(
+        goal.contains("FIRST-PAIR-FINAL"),
+        "the second goal carries the first turn's final text: {goal}"
+    );
+    assert!(
+        goal.contains(SECOND),
+        "the second goal carries the new prompt: {goal}"
+    );
+
+    server.close_stdin();
+    server.join();
 }

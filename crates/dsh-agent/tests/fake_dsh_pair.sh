@@ -54,8 +54,11 @@ done
 
 mode="${FAKE_PAIR_MODE:-wire}"
 
-# The goal as a JSON string: backslash and quote escaped.
-goal_json=$(printf '%s' "$goal" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+# The goal as a JSON string: backslash, quote and newline escaped — the
+# wire is one compact JSON object per line, and a later turn's goal
+# carries the history over newlines.
+goal_json=$(printf '%s' "$goal" \
+    | awk '{gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); if (NR > 1) printf "\\n"; printf "%s", $0}')
 
 # The one line of each kind of the wire, as out_line_json builds it.
 plan_line() {
