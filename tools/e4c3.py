@@ -41,6 +41,25 @@ def vram():
                                         "--format=csv,noheader,nounits"]).split()[0])
 
 
+def compute_holders():
+    """The type-C processes of GPU 0 as "PID NAME" strings (the rule of tools/gpu_compute.sh): only type C
+    counts, the desktop processes are type G or C+G and do not count. As vram(), an error propagates."""
+    out = subprocess.check_output(["nvidia-smi", "-i", "0", "-q", "-d", "PIDS"], text=True)
+    pid = type_ = ""
+    holders = []
+    for line in out.splitlines():
+        v = re.sub(r"^[^:]*: *", "", line)
+        if re.match(r"^ *Process ID +:", line):
+            pid = v
+        elif re.match(r"^ *Type +:", line):
+            type_ = v
+        elif re.match(r"^ *Name +:", line):
+            if type_ == "C":
+                w = v.split()
+                holders.append(f"{pid} {w[0] if w else ''}")
+    return holders
+
+
 class Server:
     def __init__(self, side, out, tee=None):
         os.makedirs(out, exist_ok=True)
@@ -86,11 +105,13 @@ class Server:
             except subprocess.TimeoutExpired:
                 self.p.kill()
                 self.p.wait()
+        holders = []
         for _ in range(120):           # the engine child ends on its stdin's EOF
-            if vram() < 500:
+            holders = compute_holders()
+            if not holders:
                 return
             time.sleep(0.5)
-        sys.exit(f"the GPU was not released: {vram()} MiB")
+        sys.exit(f"the GPU was not released: still held by {', '.join(holders)}")
 
 
 # ---- client --------------------------------------------------------------------------------------

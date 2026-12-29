@@ -4,7 +4,7 @@
 # What it does: tools/e5_ref.py starts Basalt's own server once (--serve; one-shot refuses this model with
 # --spec 0) and records what it generates for p500, p4k and p32k of scratch/e5/c1/reference/requests.jsonl
 # (--max-new 128; greedy GEN requests, their "T <id>" lines are the output) into OUT/requests.jsonl, its
-# stderr going to OUT/ref.err; then, once that engine is gone and the card holds under 500 MiB, it runs
+# stderr going to OUT/ref.err; then, once that engine is gone and no type-C process holds the card, it runs
 # basalt-e5 once (stdin from /dev/null, E5_REQUESTS/E5_NAMES/E5_OUT in the environment) so Rust's
 # e5_main drives the same three requests through the bridge into OUT/e5.jsonl; then it prints one line per
 # name with equal/total, first_diff, prompt_ms and decode_ms. The last line is BRIDGE OK when every request
@@ -108,20 +108,22 @@ if [ $code -ne 0 ]; then
   exit 1
 fi
 
-# a2. Before basalt-e5 loads: the reference engine is gone and the card holds under 500 MiB; at most 60s.
+# The rule of a free card: tools/gpu_compute.sh (compute_procs/compute_holders, type C only; the desktop
+# processes are type G or C+G and do not count).
+. "$REPO/tools/gpu_compute.sh"
+
+# a2. Before basalt-e5 loads: the reference engine is gone and no type-C process holds the card; at most 60s.
 end=$((SECONDS + 60))
 while :; do
-  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 0 2>/dev/null | head -n1 | tr -d ' ')
+  holders=$(compute_holders 0)
   free=no
-  case "$used" in
-    ''|*[!0-9]*) ;;
-    *) [ "$used" -lt 500 ] && free=yes ;;
-  esac
+  # nvidia-smi itself cannot answer (command fails or empty output): not free, keep waiting.
+  out=$(nvidia-smi -i 0 -q -d PIDS 2>/dev/null) && [ -n "$out" ] && [ -z "$holders" ] && free=yes
   if [ "$free" = yes ] && ! pgrep -f "$BIN/basalt " >/dev/null 2>&1; then
     break
   fi
   if [ "$SECONDS" -ge "$end" ]; then
-    echo "e5_check: 60s after the reference engine the card still holds ${used:-unknown} MiB; basalt-e5 not started" >&2
+    echo "e5_check: 60s after the reference engine the card is still held by ${holders:-unknown}; basalt-e5 not started" >&2
     exit 1
   fi
   sleep 1

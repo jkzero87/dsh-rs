@@ -11,8 +11,8 @@ Per step it records n, resumed (the RESUME line), read ms (the third figure of t
 (all ids of the T and BT lines, in order; several per line are possible), tokens per second (from the BDONE
 line) and the draft figures of BDONE (accepted, offered, windows). It runs four engines in order: Basalt with
 --spec 0, basalt-e5 with --spec 0, Basalt with --spec 8 --suffix-draft 0 and basalt-e5 with --spec 8
---suffix-draft 0 (E5_MODE=serve and DSH_TOKENIZER_DIR for the rust ones), waiting for the card to hold under
-500 MiB between them. On stdout it prints one line per step (n, resumed and tok/s of the four, accepted/
+--suffix-draft 0 (E5_MODE=serve and DSH_TOKENIZER_DIR for the rust ones), waiting for the card to hold no
+compute process (type C only) between them. On stdout it prints one line per step (n, resumed and tok/s of the four, accepted/
 offered/windows of the two with drafts, and three equal counts: rust 0 vs basalt 0, rust 8 vs rust 0, rust 8
 vs basalt 8) and ends with TALK OK when every n and every resumed are the same in the four and Rust ended
 every step with BDONE, else TALK DIFFERS. The rust 8 vs rust 0 count no longer counts in the verdict, since
@@ -328,21 +328,45 @@ def daily_flags(model):
             "--max-running", "1", "--gpu", "0", "--grammar", "on", "--prompt-cache", "6", "--serve"]
 
 
+def _compute_holders(text):
+    """The type-C processes of tools/gpu_compute.sh's rule in the -q -d PIDS output: one "PID NAME" string
+    per Process ID/Type/Name block whose Type is C. Only type C counts; the desktop processes are type G
+    or C+G and do not count."""
+    pid = type_ = ""
+    holders = []
+    for line in text.splitlines():
+        v = re.sub(r"^[^:]*: *", "", line)
+        if re.match(r"^ *Process ID +:", line):
+            pid = v
+        elif re.match(r"^ *Type +:", line):
+            type_ = v
+        elif re.match(r"^ *Name +:", line):
+            if type_ == "C":
+                w = v.split()
+                holders.append(f"{pid} {w[0] if w else ''}")
+    return holders
+
+
 def wait_card_free(max_s=60):
-    """Wait until the card holds under 500 MiB, at most max_s seconds (as tools/e5_check.sh does)."""
+    """Wait until no type-C process holds the card (the rule of tools/gpu_compute.sh), at most max_s
+    seconds. When nvidia-smi cannot answer (OSError, subprocess.SubprocessError or a non-zero exit, or
+    empty output) the card counts as not free and the wait goes on."""
     end = time.time() + max_s
     while True:
-        used = ""
+        answered, holders = False, []
         try:
-            done = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits",
-                                   "-i", "0"], capture_output=True, text=True, timeout=10)
-            used = done.stdout.strip().splitlines()[0].strip() if done.stdout else ""
+            done = subprocess.run(["nvidia-smi", "-i", "0", "-q", "-d", "PIDS"],
+                                  capture_output=True, text=True, timeout=10)
+            if done.returncode == 0 and done.stdout:
+                answered = True
+                holders = _compute_holders(done.stdout)
         except (OSError, subprocess.SubprocessError):
-            used = ""
-        if used.isdigit() and int(used) < 500:
+            pass
+        if answered and not holders:
             return
         if time.time() >= end:
-            raise Fail(f"the card still holds {used or 'unknown'} MiB after {max_s}s; not starting the next engine")
+            raise Fail(f"the card is still held by {', '.join(holders) or 'unknown'} "
+                       f"after {max_s}s; not starting the next engine")
         time.sleep(1)
 
 
