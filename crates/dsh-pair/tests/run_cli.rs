@@ -548,22 +548,17 @@ fn a_home_cut_halfway_starts_clean() {
     }
 }
 
-/// A closed port: bind port 0 and drop the listener.
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 /// With a listener for A and a closed port for B, the run stops before
 /// anything starts: the error names B and its URL, and the home folder is
-/// not created.
+/// not created. The closed port is 1 of 127.0.0.1, fixed: a parallel test
+/// cannot take it, unlike a port 0 that the kernel frees again.
 #[test]
 fn a_run_stops_when_the_engine_of_one_agent_does_not_answer() {
     let t = Temp::new("engine");
     let plan = t.plan("p", &[("one", "a.txt", false)]);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url_a = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
-    let url_b = format!("http://127.0.0.1:{}/v1", closed_port());
+    let url_b = "http://127.0.0.1:1/v1".to_string();
     let err = cmd(t.args(&url_a, &url_b, &plan)).unwrap_err();
     assert!(err.contains("B"), "{err}");
     assert!(err.contains(&url_b), "{err}");
@@ -571,13 +566,14 @@ fn a_run_stops_when_the_engine_of_one_agent_does_not_answer() {
     assert!(!t.home().exists(), "the home folder was created");
 }
 
-/// With both ports closed, the error names both agents and both URLs.
+/// With both ports closed, the error names both agents and both URLs. The
+/// closed ports are 1 and 2 of 127.0.0.1, fixed, for the reason above.
 #[test]
 fn a_run_stops_when_both_engines_do_not_answer_and_names_both() {
     let t = Temp::new("engines");
     let plan = t.plan("p", &[("one", "a.txt", false)]);
-    let url_a = format!("http://127.0.0.1:{}/v1", closed_port());
-    let url_b = format!("http://127.0.0.1:{}/v1", closed_port());
+    let url_a = "http://127.0.0.1:1/v1".to_string();
+    let url_b = "http://127.0.0.1:2/v1".to_string();
     let err = cmd(t.args(&url_a, &url_b, &plan)).unwrap_err();
     assert!(err.contains("A"), "{err}");
     assert!(err.contains("B"), "{err}");

@@ -6739,6 +6739,34 @@ async fn a_click_outside_the_settings_card_closes_it_and_inside_leaves_it_open(
     );
 }
 
+/// Two agents fix (Juan 2026-12-29): a click on the header of the card
+/// leaves the screen open — the click stops in the card, it must not reach
+/// the overlay's close handler.
+#[gpui_kit::test]
+async fn a_click_on_the_pair_card_header_leaves_the_screen_open(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.pair_open = true;
+            view.pair_panel_open = true;
+            view.pair_data = Some(pair_data_8_tasks());
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click_at("pair-header", gpui::point(px(100.), px(10.)), cx);
+    })
+    .unwrap();
+    assert!(
+        cx.update(|app| view.update(app, |v, _| v.pair_open)),
+        "a click on the card header closed the Two agents screen"
+    );
+}
+
 /// Piece 10 step 6: a loaded session takes its folder from the sidebar row
 /// — the log's header carries it — and the folder locks once the session
 /// has messages, because the server records the folder on the first prompt.

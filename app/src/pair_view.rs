@@ -129,14 +129,19 @@ fn card(
         .border_1()
         .border_color(theme::nn_start_card_border())
         .shadow(vec![BoxShadow::new(px(0.), px(0.), glow).blur_radius(px(14.))])
-        .p(px(12.))
+        .p(px(8.))
+        // A click inside the card stops here: it must not reach the
+        // overlay's close handler.
+        .on_click(|_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+        })
         .on_prepaint({
             let probe = probe.clone();
             move |bounds, _, _| {
                 probe.borrow_mut().insert("pair-panel".into(), bounds);
             }
         })
-        .child(header(view, weak, probe));
+        .child(header(view, weak, probe).test_support());
     match &view.pair_data {
         // The first read has not answered yet: "…", like the settings.
         None => card = card.child(
@@ -185,7 +190,7 @@ fn header(
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .pb(px(4.))
+        .pb(px(2.))
         .on_prepaint({
             let probe = probe.clone();
             move |bounds, _, _| {
@@ -258,30 +263,64 @@ fn close_button(weak: &WeakEntity<ChatView>) -> Stateful<Div> {
         .child("✕")
 }
 
-/// The two lanes on one time scale, A and B.
+/// The three lanes on one time scale: A, B and the joins of both, under
+/// them. The names share one width, so the three lanes start at the same x.
 fn lanes(screen: &pair_run::Screen, probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>) -> Stateful<Div> {
     div()
         .id("pair-lanes")
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .gap(px(2.))
-        .pb(px(4.))
+        .gap(px(1.))
+        .pb(px(2.))
         .on_prepaint({
             let probe = probe.clone();
             move |bounds, _, _| {
                 probe.borrow_mut().insert("pair-lanes".into(), bounds);
             }
         })
-        .child(lane_row(&screen.lanes[0], screen.minutes, probe, "pair-lane-a"))
-        .child(lane_row(&screen.lanes[1], screen.minutes, probe, "pair-lane-b"))
+        .child(lane_row(
+            "A",
+            &screen.lanes[0].blocks,
+            &format!(
+                "working {:.1} min, waiting {:.1} min",
+                screen.lanes[0].working, screen.lanes[0].waiting
+            ),
+            screen.minutes,
+            probe,
+            "pair-lane-a",
+        ))
+        .child(lane_row(
+            "B",
+            &screen.lanes[1].blocks,
+            &format!(
+                "working {:.1} min, waiting {:.1} min",
+                screen.lanes[1].working, screen.lanes[1].waiting
+            ),
+            screen.minutes,
+            probe,
+            "pair-lane-b",
+        ))
+        .child(lane_row(
+            "Joins",
+            &screen.joins.blocks,
+            &format!("{} joins, {:.1} min", screen.joins.count, screen.joins.minutes),
+            screen.minutes,
+            probe,
+            "pair-lane-joins",
+        ))
 }
 
+/// The width of the three lane names: wide enough for "Joins" at the label
+/// size, so the three lanes start at the same x.
+const LANE_NAME_W: Pixels = px(38.);
+
 /// One lane: the name at the left, the blocks at their place in time, and
-/// "working X min, waiting Y min" at the right. A block narrower than 2 px
-/// is drawn 2 px wide; the waiting time is the dark lane showing through.
+/// its minutes at the right.
 fn lane_row(
-    lane: &pair_run::Lane,
+    name: &str,
+    blocks: &[pair_run::Block],
+    right: &str,
     end: f64,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     key: &'static str,
@@ -293,13 +332,13 @@ fn lane_row(
         .gap(px(8.))
         .child(
             div()
-                .w(px(14.))
+                .w(LANE_NAME_W)
                 .text_size(theme::TEXT_LABEL)
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme::nn_ink())
-                .child(lane.name.to_string()),
+                .child(name.to_string()),
         )
-        .child(lane_area(lane, end, probe, key))
+        .child(lane_area(blocks, end, probe, key))
         .child(
             div()
                 .w(px(200.))
@@ -308,28 +347,37 @@ fn lane_row(
                 .text_color(theme::nn_dim_ink())
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .child(format!(
-                    "working {:.1} min, waiting {:.1} min",
-                    lane.working, lane.waiting
-                )),
+                .child(right.to_string()),
         )
 }
 
-/// The lane's blocks: a spacer and the block itself per block, each with a
-/// flex-grow of its minutes — the free width splits in the same proportion
-/// as the time line.
+/// The place of a block in the lane, as fractions of the lane: left and
+/// width. A block shorter than the lane's minimum shows at 2 px wide.
+fn block_fraction(block: &pair_run::Block, end: f64) -> (f32, f32) {
+    (
+        (block.from / end) as f32,
+        ((block.to - block.from) / end).max(0.0) as f32,
+    )
+}
+
+/// The lane's blocks, each in an absolute position inside the lane: left =
+/// from / end and width = (to - from) / end, as fractions of the lane, with
+/// a minimum width of 2 px. Overlapping blocks sit where they are; a run
+/// shorter than 1 minute still fills its place. With end 0 no block is
+/// drawn. The waiting time is the dark lane showing through.
 fn lane_area(
-    lane: &pair_run::Lane,
+    blocks: &[pair_run::Block],
     end: f64,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     key: &'static str,
 ) -> Stateful<Div> {
     let mut area = div()
         .id(key)
+        .relative()
         .flex()
         .flex_row()
         .flex_1()
-        .h(px(20.))
+        .h(px(18.))
         .rounded(px(5.))
         .overflow_hidden()
         .bg(Hsla::from(rgb(0x03090D)))
@@ -339,24 +387,21 @@ fn lane_area(
                 probe.borrow_mut().insert(key.into(), bounds);
             }
         });
-    let mut cursor = 0.0f64;
-    for block in &lane.blocks {
-        // The gap before the block is the waiting time: the dark lane shows
-        // through it.
-        if block.from > cursor {
-            area = area.child(div().flex_grow((block.from - cursor) as f32));
+    if end > 0.0 {
+        for block in blocks {
+            let (left, width) = block_fraction(block, end);
+            area = area.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(Length::Definite(DefiniteLength::Fraction(left)))
+                    .h(px(18.))
+                    .w(DefiniteLength::Fraction(width))
+                    .min_w(px(2.))
+                    .rounded(px(3.))
+                    .bg(step_color(block.step)),
+            );
         }
-        area = area.child(
-            div()
-                .flex_grow((block.to - block.from).max(0.0) as f32)
-                .min_w(px(2.))
-                .rounded(px(3.))
-                .bg(step_color(block.step)),
-        );
-        cursor = cursor.max(block.to);
-    }
-    if end > cursor {
-        area = area.child(div().flex_grow((end - cursor) as f32));
     }
     area
 }
@@ -371,7 +416,7 @@ fn legend(
         .flex_row()
         .flex_shrink_0()
         .gap(px(12.))
-        .pb(px(4.))
+        .pb(px(2.))
         .on_prepaint({
             let probe = probe.clone();
             move |bounds, _, _| {
@@ -413,7 +458,7 @@ fn agent_cards(
         agent_card(screen, 'A', &screen.lanes[0], probe, "pair-card-a"),
         agent_card(screen, 'B', &screen.lanes[1], probe, "pair-card-b"),
     ];
-    let mut row = div().id("pair-cards").flex().flex_shrink_0().pb(px(4.));
+    let mut row = div().id("pair-cards").flex().flex_shrink_0().pb(px(2.));
     if stacked {
         row = row.flex_col().gap(px(6.));
     } else {
@@ -575,5 +620,55 @@ fn state_text(state: &pair_run::TaskState) -> String {
         pair_run::TaskState::Open { step, .. } => format!("{} (now)", step.word()),
         pair_run::TaskState::Ended(step) => step.word().to_string(),
         pair_run::TaskState::NotStarted => "not started".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::block_fraction;
+    use crate::pair_run;
+
+    fn block(from: f64, to: f64) -> pair_run::Block {
+        pair_run::Block {
+            step: pair_run::Step::Write,
+            id: 0,
+            title: "one".into(),
+            from,
+            to,
+            open: false,
+        }
+    }
+
+    /// The blocks sit at their place in time: a lane with blocks 0 to 4 and
+    /// 2 to 3, then 6 to 8, with end 8 — the last one starts at 75 % of the
+    /// lane and ends at its right edge, within 2 px.
+    #[test]
+    fn the_last_block_starts_at_75_percent_and_ends_at_the_right_edge() {
+        let lane_w = 800.0f32;
+        let end = 8.0f64;
+        let blocks = [block(0.0, 4.0), block(2.0, 3.0), block(6.0, 8.0)];
+        for (i, b) in blocks.iter().enumerate() {
+            let (left, width) = block_fraction(b, end);
+            let left_px = left * lane_w;
+            let width_px = (width * lane_w).max(2.0);
+            let want_left = (b.from / end) as f32 * lane_w;
+            assert!(
+                (left_px - want_left).abs() <= 2.0,
+                "block {i} ({}..{}) does not start at its place: {left_px} vs {want_left}",
+                b.from,
+                b.to
+            );
+            if i == 2 {
+                assert!(
+                    (left_px - 0.75 * lane_w).abs() <= 2.0,
+                    "the last block does not start at 75 %: {left_px}"
+                );
+                assert!(
+                    (left_px + width_px - lane_w).abs() <= 2.0,
+                    "the last block does not end at the right edge: {}",
+                    left_px + width_px
+                );
+            }
+        }
     }
 }

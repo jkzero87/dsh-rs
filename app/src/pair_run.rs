@@ -165,14 +165,17 @@ pub struct Block {
     pub open: bool,
 }
 
-/// The blocks of one agent: a start pairs with the next end of the same
-/// agent, step and id; a block with no end runs to the end of the time
-/// line.
-fn blocks(agent: char, events: &[Event], end: f64) -> Vec<Block> {
+/// The blocks of one agent among the steps `want` keeps: a start pairs with
+/// the next end of the same agent, step and id; a block with no end runs to
+/// the end of the time line.
+fn blocks(agent: char, events: &[Event], end: f64, want: impl Fn(Step) -> bool) -> Vec<Block> {
     // Per (step, id): the starts left without an end, in order.
     let mut queues: Vec<((Step, usize), Vec<(f64, String)>)> = Vec::new();
     let mut blocks: Vec<Block> = Vec::new();
-    for event in events.iter().filter(|event| event.agent == agent) {
+    for event in events
+        .iter()
+        .filter(|event| event.agent == agent && want(event.step))
+    {
         let key = (event.step, event.id);
         if event.started {
             match queues.iter_mut().find(|(entry, _)| *entry == key) {
@@ -273,8 +276,8 @@ pub struct TaskRow {
     pub number: usize,
     pub title: String,
     pub state: TaskState,
-    /// The agent that wrote it — the agent of its first event; none when
-    /// the task has no event.
+    /// The agent that wrote it — the agent of its first write event; none
+    /// when the task has no write event.
     pub agent: Option<char>,
 }
 
@@ -285,6 +288,16 @@ pub struct Lane {
     pub blocks: Vec<Block>,
     pub working: f64,
     pub waiting: f64,
+}
+
+/// The joins lane: the join blocks of both agents, in order of time, the
+/// number of joins and the minutes they cover — a join is the work of the
+/// join thread, not of an agent, so it is not in the lanes of A and B.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinLane {
+    pub blocks: Vec<Block>,
+    pub count: usize,
+    pub minutes: f64,
 }
 
 /// What the screen shows.
@@ -301,6 +314,8 @@ pub struct Screen {
     /// The goal of the plan; none when there is no run.json.
     pub goal: Option<String>,
     pub lanes: [Lane; 2],
+    /// The joins of both agents, in order of time.
+    pub joins: JoinLane,
     pub tasks: Vec<TaskRow>,
 }
 
@@ -349,11 +364,12 @@ pub fn screen(
         (None, Some(run)) if pid_alive(run.pid) => RunState::Running,
         (None, _) => RunState::Cut,
     };
-    // The lanes: the blocks of each agent on the time line, its working
-    // minutes and its waiting minutes — the end of the time line minus the
-    // union of its blocks, so blocks that overlap are not counted twice.
+    // The lanes: the blocks of each agent on the time line — write, review
+    // and fix only, a join runs in its own thread — its working minutes and
+    // its waiting minutes: the end of the time line minus the union of its
+    // blocks, so blocks that overlap are not counted twice.
     let lanes = ['A', 'B'].map(|name| {
-        let blocks = blocks(name, &events, minutes);
+        let blocks = blocks(name, &events, minutes, |step| step != Step::Join);
         let working = working(&blocks);
         Lane {
             name,
@@ -362,6 +378,15 @@ pub fn screen(
             waiting: (minutes - working).max(0.0),
         }
     });
+    // The joins lane: the join blocks of both agents, in order of time.
+    let mut join_blocks = blocks('A', &events, minutes, |step| step == Step::Join);
+    join_blocks.extend(blocks('B', &events, minutes, |step| step == Step::Join));
+    join_blocks.sort_by(|a, b| a.from.total_cmp(&b.from));
+    let joins = JoinLane {
+        count: join_blocks.len(),
+        minutes: working(&join_blocks),
+        blocks: join_blocks,
+    };
     // The tasks: every task of the plan in order, or only those seen in
     // events when there is no run.json.
     let task_ids: Vec<usize> = match &run {
@@ -399,7 +424,11 @@ pub fn screen(
                 number: ix + 1,
                 title,
                 state,
-                agent: mine.first().map(|event| event.agent),
+                agent: mine
+                    .iter()
+                    .filter(|event| event.step == Step::Write)
+                    .map(|event| event.agent)
+                    .next(),
             }
         })
         .collect();
@@ -410,6 +439,7 @@ pub fn screen(
         stopped: result.and_then(|result| result.stopped),
         goal: run.map(|run| run.goal),
         lanes,
+        joins,
         tasks,
     }
 }
@@ -487,6 +517,27 @@ mod tests {
         let screen = screen(None, Some(&text), Some(result), 0, |_| false);
         assert_eq!(screen.lanes[0].working, 8.0);
         assert_eq!(screen.lanes[0].waiting, 2.0);
+    }
+
+    /// Joins are not work of an agent: an agent ends a write at minute 2,
+    /// its join runs from 2 to 5 and nothing else until the end at 6 — it
+    /// worked 2 and waited 4, and the joins lane holds the one block.
+    #[test]
+    fn a_join_is_not_work_of_an_agent() {
+        let text = events_text(&[
+            r#"{"minute":0.0,"agent":"A","step":"write","started":true,"id":0,"title":"one"}"#,
+            r#"{"minute":2.0,"agent":"A","step":"write","started":false,"id":0,"title":"one"}"#,
+            r#"{"minute":2.0,"agent":"A","step":"join","started":true,"id":0,"title":"one"}"#,
+            r#"{"minute":5.0,"agent":"A","step":"join","started":false,"id":0,"title":"one"}"#,
+        ]);
+        let result = r#"{"minutes":6.0,"joined":[0],"joins":1,"reviews":0,"fixes":0,"stopped":null}"#;
+        let screen = screen(None, Some(&text), Some(result), 0, |_| false);
+        assert_eq!(screen.lanes[0].working, 2.0);
+        assert_eq!(screen.lanes[0].waiting, 4.0);
+        assert_eq!(screen.lanes[0].blocks.len(), 1);
+        assert_eq!(screen.joins.count, 1);
+        assert_eq!(screen.joins.blocks.len(), 1);
+        assert_eq!(screen.joins.minutes, 3.0);
     }
 
     /// A half line at the end is skipped: the last full line stands and the
