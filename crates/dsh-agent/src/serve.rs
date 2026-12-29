@@ -4891,6 +4891,17 @@ fn run_pair_turn_for_session(
             // `completed` when ok, `error` with the reason otherwise,
             // `aborted` when the interrupt stopped it.
             runtime.writer.pair_assistant_message(turn, &outcome.text);
+            // The reply also enters the conversation the way a model turn's
+            // does (agent_loop pushes the assistant message): the next
+            // prompt's goal carries what the pair did. An empty final text
+            // stays out, as the model turn's empty reply does.
+            if !outcome.text.is_empty() {
+                runtime.conversation.push(&Message::Assistant {
+                    content: Some(outcome.text.clone()),
+                    reasoning_content: String::new(),
+                    tool_calls: Vec::new(),
+                });
+            }
             let end = if outcome.aborted {
                 TurnEnd::Aborted
             } else if outcome.ok {
