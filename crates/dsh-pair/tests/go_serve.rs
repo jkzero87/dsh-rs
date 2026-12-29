@@ -88,7 +88,9 @@ fn turn_frames(text: Value, end: Value) -> Vec<Value> {
         json!({"jsonrpc":"2.0","method":"session.status","params":{"sessionId":"fake","status":"running"}}),
         json!({"jsonrpc":"2.0","method":"session.delta","params":{"sessionId":"fake","step":1,"kind":"text","text":"working"}}),
         json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"fake","event":{"type":"assistant/message","data":{"turn":1,"step":1,"message":{"role":"assistant","content":[{"type":"text","text":text}]}}}}}),
-        end,
+        // The turn/end as the fake emits it: the inner event wrapped in the
+        // session.event frame, as the call sites pass it.
+        json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"fake","event":end}}),
     ]
 }
 
