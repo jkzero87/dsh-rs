@@ -8,6 +8,9 @@
 //! and b are brought back to branch main at what the main repo has now, so
 //! a home cut halfway starts clean. The identity of the commits is the
 //! user's: it is set in the copies only when git config gives nothing there.
+//! Every option is optional with the default of [`crate::defaults`], and the
+//! positional PLAN is home/plan.json when it is missing: with no --check,
+//! the join checks come from .dsh-pair.json in the repo root.
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
@@ -22,7 +25,7 @@ use crate::worker::PairWorker;
 use crate::State;
 
 /// The usage of the subcommand.
-const USAGE: &str = "usage: dsh-pair run --repo DIR --home DIR --agent-bin FILE --url-a URL --url-b URL [--check \"COMMAND\"]... [--limit-min N] PLAN";
+const USAGE: &str = "usage: dsh-pair run [--repo DIR] [--home DIR] [--agent-bin FILE] [--url-a URL] [--url-b URL] [--check \"COMMAND\"]... [--limit-min N] [PLAN]";
 
 /// The `run` subcommand.
 pub fn cmd(args: Vec<String>) -> Result<(), String> {
@@ -179,8 +182,9 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
 
 /// Writes `json` to `path` through a temporary file beside it and a rename,
 /// so a crash mid-write never leaves half a file behind. A failure to write
-/// is one warning on stderr and the run goes on.
-fn write_json_atomic(path: &Path, json: &serde_json::Value, what: &str) {
+/// is one warning on stderr and the run goes on. Shared with plancmd for
+/// planning.json.
+pub(crate) fn write_json_atomic(path: &Path, json: &serde_json::Value, what: &str) {
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
@@ -197,13 +201,17 @@ fn write_json_atomic(path: &Path, json: &serde_json::Value, what: &str) {
 }
 
 /// The arguments: --repo DIR, --home DIR, --agent-bin FILE, --url-a URL,
-/// --url-b URL, --check COMMAND (repeatable), --limit-min N (default 60 when
-/// missing), and one positional PLAN. The one parser of [`crate::args`]
-/// reads them: Err with the usage when a flag is missing or its value is
-/// missing, an Err naming the second positional when there are two, and an
-/// Err naming an unknown option with the usage.
+/// --url-b URL, --check COMMAND (repeatable) and --limit-min N, all
+/// optional with the defaults of [`crate::defaults`], and one optional
+/// positional PLAN: home/plan.json when it is missing. The one parser of
+/// [`crate::args`] reads them: an Err naming the second positional when
+/// there are two, an Err naming an unknown option with the usage, and the
+/// usage when a flag's value is missing. The checks: --check given wins and
+/// the file is not read at all; with no --check, the checks of
+/// .dsh-pair.json in the repo root become the join checks, and its
+/// limit_min replaces the default 60 only when --limit-min is not given.
 fn parse(args: &[String]) -> Result<(String, String, String, String, String, Vec<String>, u64, String), String> {
-    let parsed = crate::args::parse(
+    let parsed = crate::args::parse_optional(
         args,
         &[
             "--repo",
@@ -216,25 +224,58 @@ fn parse(args: &[String]) -> Result<(String, String, String, String, String, Vec
         ],
         USAGE,
     )?;
-    let take = |flag: &str| -> Result<String, String> {
-        crate::args::last_of(&parsed, flag).ok_or_else(|| USAGE.to_string())
+    let home = match crate::args::last_of(&parsed, "--home") {
+        Some(home) => home,
+        None => crate::defaults::default_home(std::env::var("HOME").ok())?.display().to_string(),
     };
+    let repo = match crate::args::last_of(&parsed, "--repo") {
+        Some(repo) => repo,
+        None => crate::defaults::default_repo(&current_dir()?).display().to_string(),
+    };
+    let bin = match crate::args::last_of(&parsed, "--agent-bin") {
+        Some(bin) => bin,
+        None => crate::defaults::default_agent_bin(&current_exe()?).display().to_string(),
+    };
+    let url_a = crate::args::last_of(&parsed, "--url-a")
+        .unwrap_or_else(|| crate::defaults::DEFAULT_URL_A.to_string());
+    let url_b = crate::args::last_of(&parsed, "--url-b")
+        .unwrap_or_else(|| crate::defaults::DEFAULT_URL_B.to_string());
+    let given = crate::args::values_of(&parsed, "--check");
+    let (file_checks, file_limit) = if given.is_empty() {
+        crate::defaults::read_checks(Path::new(&repo))?
+    } else {
+        (Vec::new(), None)
+    };
+    let checks = if given.is_empty() { file_checks } else { given };
     let limit_min = match crate::args::last_of(&parsed, "--limit-min") {
         Some(v) => v
             .parse()
             .map_err(|e| format!("--limit-min {v}: {e}"))?,
-        None => 60,
+        None => file_limit.unwrap_or(crate::defaults::DEFAULT_LIMIT_MIN),
     };
+    let plan_path = parsed.positional.unwrap_or_else(|| {
+        crate::defaults::default_plan_out(Path::new(&home)).display().to_string()
+    });
     Ok((
-        take("--repo")?,
-        take("--home")?,
-        take("--agent-bin")?,
-        take("--url-a")?,
-        take("--url-b")?,
-        crate::args::values_of(&parsed, "--check"),
+        repo,
+        home,
+        bin,
+        url_a,
+        url_b,
+        checks,
         limit_min,
-        parsed.positional,
+        plan_path,
     ))
+}
+
+/// The current dir, a failure as an Err naming it.
+fn current_dir() -> Result<std::path::PathBuf, String> {
+    std::env::current_dir().map_err(|e| format!("current_dir: {e}"))
+}
+
+/// The running program, a failure as an Err naming it.
+fn current_exe() -> Result<std::path::PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("current_exe: {e}"))
 }
 
 /// Runs git in `dir`; Ok carries git's stdout, Err carries git's own text.

@@ -2,7 +2,8 @@
 //! passes is written and parses, the faults go back once when the first
 //! answer is bad, the answer inside a fence is taken from its braces, the
 //! second prompt holds the first answer and its faults, an answer that is
-//! never JSON faults after 3 sends, and a missing flag is the usage.
+//! never JSON faults after 3 sends, and an option without its value is the
+//! usage — every option is optional with the default of `defaults`.
 
 use dsh_pair::plancmd::cmd;
 use std::path::PathBuf;
@@ -132,17 +133,19 @@ fn the_faults_go_back_three_times() {
     );
 }
 
-/// A missing flag is the usage.
+/// Every option of plan is optional; an option without its value is the
+/// usage, and the GOAL is still required.
 #[test]
-fn a_missing_flag_is_the_usage() {
+fn an_option_without_its_value_is_the_usage() {
     let t = Temp::new("usage");
     let mut args = t.args("fake:plan");
-    let at = args.iter().position(|a| a == "--url").unwrap();
+    let at = args.iter().position(|a| a == "--out").unwrap();
     args.drain(at..at + 2);
+    args.push("--out".into());
     let err = cmd(args).unwrap_err();
     assert_eq!(
         err,
-        "usage: dsh-pair plan --repo DIR --agent-bin FILE --url URL --out FILE \"GOAL\""
+        "usage: dsh-pair plan [--repo DIR] [--home DIR] [--agent-bin FILE] [--url URL] [--out FILE] \"GOAL\""
     );
 }
 
@@ -154,7 +157,7 @@ fn a_missing_flag_is_the_usage() {
 #[test]
 fn the_arguments_are_the_one_parser() {
     let t = Temp::new("args");
-    let usage = "usage: dsh-pair plan --repo DIR --agent-bin FILE --url URL --out FILE \"GOAL\"";
+    let usage = "usage: dsh-pair plan [--repo DIR] [--home DIR] [--agent-bin FILE] [--url URL] [--out FILE] \"GOAL\"";
     // No positional: the usage.
     let mut args = t.args("fake:plan");
     args.pop();

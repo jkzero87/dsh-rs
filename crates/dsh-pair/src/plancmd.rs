@@ -3,9 +3,15 @@
 //! [`Plan::parse`] and sends the faults back to the agent, at most 3 times;
 //! it writes the plan that passed and prints its measure. The agent works in
 //! the real repo: git status is compared before and after every call, and a
-//! change is an Err that names the files, never undone.
+//! change is an Err that names the files, never undone. Every option is
+//! optional with the default of [`crate::defaults`] — --repo the current
+//! folder, --home $HOME/dsh-pair-home, --agent-bin the file dsh-rs beside
+//! the program, --url the default URL, --out plan.json in the home — and
+//! only the GOAL is required. planning.json in the home says the state of
+//! the plan: planning at the start, ready when plan.json is written, failed
+//! with the error text on any Err path.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::plan::Plan;
@@ -19,15 +25,36 @@ const LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// The usage of the subcommand.
 const USAGE: &str =
-    "usage: dsh-pair plan --repo DIR --agent-bin FILE --url URL --out FILE \"GOAL\"";
+    "usage: dsh-pair plan [--repo DIR] [--home DIR] [--agent-bin FILE] [--url URL] [--out FILE] \"GOAL\"";
 
 /// The `plan` subcommand.
 pub fn cmd(args: Vec<String>) -> Result<(), String> {
-    let (repo, bin, url, out, goal) = parse(&args)?;
+    let (repo, home, bin, url, out, goal) = parse(&args)?;
     let repo = Path::new(&repo);
     let bin = Path::new(&bin);
     let out = Path::new(&out);
-    let mut prompt = PROMPT.replace("{goal}", &goal);
+    let home = Path::new(&home);
+    // planning.json in the home: planning at the start, ready when the plan
+    // is written, failed with the error text on any Err path. A failure to
+    // write or update is one warning on stderr and the command goes on.
+    let started_at_ms = now_ms();
+    write_planning(home, &goal, "planning", None, started_at_ms);
+    match plan_loop(repo, bin, &url, out, &goal) {
+        Ok(()) => {
+            write_planning(home, &goal, "ready", None, started_at_ms);
+            Ok(())
+        }
+        Err(e) => {
+            write_planning(home, &goal, "failed", Some(&e), started_at_ms);
+            Err(e)
+        }
+    }
+}
+
+/// The JSON plan loop: the faults go back at most 3 times, then the plan
+/// that passed is written to `out` and its measure printed.
+fn plan_loop(repo: &Path, bin: &Path, url: &str, out: &Path, goal: &str) -> Result<(), String> {
+    let mut prompt = PROMPT.replace("{goal}", goal);
     let mut sends = 0;
     loop {
         let before = status(repo)?;
@@ -64,27 +91,75 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     }
 }
 
-/// The five arguments: --repo DIR, --agent-bin FILE, --url URL, --out FILE
-/// and one positional GOAL. The one parser of [`crate::args`] reads them:
-/// Err with the usage when a flag is missing or its value is missing, an
-/// Err naming the second positional when there are two, and an Err naming
-/// an unknown option with the usage.
-fn parse(args: &[String]) -> Result<(String, String, String, String, String), String> {
+/// The arguments: --repo DIR, --home DIR, --agent-bin FILE, --url URL and
+/// --out FILE, all optional with the defaults of [`crate::defaults`], and
+/// one positional GOAL, required. The one parser of [`crate::args`] reads
+/// them: Err with the usage when the GOAL is missing or a flag's value is
+/// missing, an Err naming the second positional when there are two, and an
+/// Err naming an unknown option with the usage.
+fn parse(args: &[String]) -> Result<(String, String, String, String, String, String), String> {
     let parsed = crate::args::parse(
         args,
-        &["--repo", "--agent-bin", "--url", "--out"],
+        &["--repo", "--home", "--agent-bin", "--url", "--out"],
         USAGE,
     )?;
-    let take = |flag: &str| -> Result<String, String> {
-        crate::args::last_of(&parsed, flag).ok_or_else(|| USAGE.to_string())
+    let goal = parsed
+        .positional
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| USAGE.to_string())?;
+    let home = match crate::args::last_of(&parsed, "--home") {
+        Some(home) => home,
+        None => crate::defaults::default_home(std::env::var("HOME").ok())?.display().to_string(),
     };
-    Ok((
-        take("--repo")?,
-        take("--agent-bin")?,
-        take("--url")?,
-        take("--out")?,
-        parsed.positional,
-    ))
+    let repo = match crate::args::last_of(&parsed, "--repo") {
+        Some(repo) => repo,
+        None => crate::defaults::default_repo(&current_dir()?).display().to_string(),
+    };
+    let bin = match crate::args::last_of(&parsed, "--agent-bin") {
+        Some(bin) => bin,
+        None => crate::defaults::default_agent_bin(&current_exe()?).display().to_string(),
+    };
+    let url = crate::args::last_of(&parsed, "--url")
+        .unwrap_or_else(|| crate::defaults::DEFAULT_URL.to_string());
+    let out = match crate::args::last_of(&parsed, "--out") {
+        Some(out) => out,
+        None => crate::defaults::default_plan_out(Path::new(&home)).display().to_string(),
+    };
+    Ok((repo, home, bin, url, out, goal))
+}
+
+/// The current dir, a failure as an Err naming it.
+fn current_dir() -> Result<PathBuf, String> {
+    std::env::current_dir().map_err(|e| format!("current_dir: {e}"))
+}
+
+/// The running program, a failure as an Err naming it.
+fn current_exe() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("current_exe: {e}"))
+}
+
+/// The time in unix milliseconds, 0 when the clock is before the epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// planning.json in the home: the home is made when missing, and the file
+/// goes through a temporary file and a rename. A failure to write or update
+/// is one warning on stderr and the command goes on.
+fn write_planning(home: &Path, goal: &str, state: &str, error: Option<&str>, started_at_ms: u64) {
+    let _ = std::fs::create_dir_all(home);
+    let json = serde_json::json!({
+        "state": state,
+        "started_at_ms": started_at_ms,
+        "pid": std::process::id(),
+        "goal": goal,
+        "error": error,
+    });
+    crate::runcmd::write_json_atomic(&home.join("planning.json"), &json, "planning.json");
 }
 
 /// The JSON of the answer: from the first `{` to the last `}`. Err when the

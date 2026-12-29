@@ -403,20 +403,33 @@ fn a_home_of_a_run_that_stopped_is_used_again() {
     assert!(!events.contains("two"), "the events of the first run are still there");
 }
 
-/// The arguments of run: the positional is the one word that is not an
-/// option or its value — none is the usage, two is an Err naming the
-/// second; a word that starts with "--" and is not a known option is an
-/// Err naming it with the usage; an option without its value is the usage;
-/// and options may come after the positional.
+/// The arguments of run: every option is optional with the default of
+/// `defaults`, and the positional is optional too — none is home/plan.json.
+/// Two positionals give an Err naming the second; a word that starts with
+/// "--" and is not a known option is an Err naming it with the usage; an
+/// option without its value is the usage; and options may come after the
+/// positional.
 #[test]
 fn the_arguments_are_the_one_parser() {
     let t = Temp::new("args");
-    let usage = "usage: dsh-pair run --repo DIR --home DIR --agent-bin FILE --url-a URL --url-b URL [--check \"COMMAND\"]... [--limit-min N] PLAN";
-    // No positional: the usage.
+    let usage = "usage: dsh-pair run [--repo DIR] [--home DIR] [--agent-bin FILE] [--url-a URL] [--url-b URL] [--check \"COMMAND\"]... [--limit-min N] [PLAN]";
     let plan = t.plan("p", &[("one", "a.txt", false)]);
+    // No positional: the plan is home/plan.json — missing, the run names
+    // the path; there, the plan runs.
     let mut args = t.args("fake:write", "fake:write", &plan);
     args.pop();
-    assert_eq!(cmd(args).unwrap_err(), usage);
+    let want = t.home().join("plan.json").display().to_string();
+    let err = cmd(args).unwrap_err();
+    assert!(err.contains(&want), "the plan path is not named: {err}");
+    std::fs::create_dir_all(t.home()).unwrap();
+    std::fs::write(
+        t.home().join("plan.json"),
+        std::fs::read_to_string(&plan).unwrap(),
+    )
+    .unwrap();
+    // There, the plan runs: home/plan.json is read and the task joins.
+    let args = t.args("fake:write", "fake:write", &plan);
+    cmd(args[0..args.len() - 1].to_vec()).unwrap();
     // Two positionals: an Err naming the second, with the usage.
     let mut args = t.args("fake:write", "fake:write", &plan);
     args.push("extra.json".into());
@@ -434,12 +447,14 @@ fn the_arguments_are_the_one_parser() {
     args.truncate(args.len() - 1);
     args.push("--home".into());
     assert_eq!(cmd(args).unwrap_err(), usage);
-    // Options after the positional: the plan runs and joins.
+    // Options after the positional: the plan runs and joins — the second
+    // successful run of this test, so three commits: initial, the run
+    // without positional, and this one.
     let mut args = t.args("fake:write", "fake:write", &plan);
     args.pop(); // the positional, moved to the front
     args.insert(0, plan.clone());
     cmd(args).unwrap();
-    assert_eq!(commits(&t.main_repo()), 2, "the agent commit is missing");
+    assert_eq!(commits(&t.main_repo()), 3, "an agent commit is missing");
 }
 
 /// No global identity in sight: git config user.email exits 1 when nothing

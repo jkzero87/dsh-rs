@@ -1,0 +1,7 @@
+{
+  "checks": [
+    "cargo test --offline -p dsh-pair",
+    "cd app && cargo test --offline"
+  ],
+  "limit_min": 30
+}

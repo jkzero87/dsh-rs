@@ -144,7 +144,10 @@ fn no_arguments_print_the_usage_and_exit_1() {
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("usage: dsh-pair plan"), "{stderr}");
-    assert!(stderr.contains("dsh-pair run --repo DIR --home DIR"), "{stderr}");
+    assert!(
+        stderr.contains("dsh-pair run [--repo DIR] [--home DIR]"),
+        "{stderr}"
+    );
 }
 
 /// An unknown subcommand exits 1 with the usage.
@@ -163,7 +166,10 @@ fn help_prints_the_usage_and_exits_0() {
         assert_eq!(out.status.code(), Some(0), "{flag} did not exit 0");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("usage: dsh-pair plan"), "{flag}: {stdout}");
-        assert!(stdout.contains("dsh-pair run --repo DIR --home DIR"), "{flag}: {stdout}");
+        assert!(
+            stdout.contains("dsh-pair run [--repo DIR] [--home DIR]"),
+            "{flag}: {stdout}"
+        );
     }
 }
 

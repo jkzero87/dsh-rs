@@ -42,6 +42,7 @@
 //! parts, one per line, that prove each other can join together.
 
 pub mod args;
+pub mod defaults;
 pub mod hands;
 pub mod pair;
 pub mod plan;

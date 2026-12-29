@@ -2,22 +2,32 @@
 //! plan and run share. A word that starts with "--" is an option: a known
 //! one takes the next word as its value, and an unknown one is an Err
 //! naming it, with the usage. The positional is the one word that is not an
-//! option or its value: none is an Err with the usage, and two is an Err
-//! naming the second. Options may come after the positional.
+//! option or its value: two is an Err naming the second. [`parse`] requires
+//! it — none is an Err with the usage — and [`parse_optional`] carries it
+//! as None when it is missing. Options may come after the positional.
 
 /// The result of the parse.
 pub struct Args {
     /// The values of the options, in the order given; an option given
     /// twice carries both values, in order.
     pub values: Vec<(String, Vec<String>)>,
-    /// The one positional word.
-    pub positional: String,
+    /// The one positional word: None when the subcommand allows none.
+    pub positional: Option<String>,
 }
 
 /// Parses `args` against `options` — the known flags, each a word like
 /// "--repo" — with `usage`, the message of the Err when the positional is
-/// missing or a flag's value is missing.
+/// missing or a flag's value is missing. The positional is required.
 pub fn parse(args: &[String], options: &[&str], usage: &str) -> Result<Args, String> {
+    let parsed = parse_optional(args, options, usage)?;
+    match parsed.positional {
+        Some(_) => Ok(parsed),
+        None => Err(usage.to_string()),
+    }
+}
+
+/// The same parse with the positional optional: None when it is missing.
+pub fn parse_optional(args: &[String], options: &[&str], usage: &str) -> Result<Args, String> {
     let mut values: Vec<(String, Vec<String>)> = Vec::new();
     let mut positional: Option<String> = None;
     let mut i = 0;
@@ -46,7 +56,6 @@ pub fn parse(args: &[String], options: &[&str], usage: &str) -> Result<Args, Str
             i += 1;
         }
     }
-    let positional = positional.ok_or_else(|| usage.to_string())?;
     Ok(Args {
         values,
         positional,

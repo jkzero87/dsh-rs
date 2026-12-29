@@ -1,0 +1,290 @@
+//! defaults — the pure default functions, the reader of .dsh-pair.json and
+//! the planning.json lifecycle of plan. Every test passes a temp folder as
+//! home, fake URLs and the fake agent as --agent-bin: no test reads $HOME
+//! or ~/dsh-pair-home, no test touches a real engine, and no test runs
+//! chao or any manifiestate_* command.
+
+use dsh_pair::plancmd::cmd as plan_cmd;
+use dsh_pair::runcmd::cmd as run_cmd;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The fake agent of the tests.
+fn fake() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agent.sh"))
+}
+
+/// Runs git in `dir` and panics when it fails.
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A temp folder with a git repo on branch main and one commit, removed
+/// when the test ends.
+struct Temp {
+    root: PathBuf,
+}
+
+impl Temp {
+    fn new(name: &str) -> Temp {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dsh-pair-defaults-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.name", "tester"]);
+        git(&root, &["config", "user.email", "tester@localhost"]);
+        std::fs::write(root.join("README.md"), "read me\n").unwrap();
+        git(&root, &["add", "README.md"]);
+        git(&root, &["commit", "-qm", "initial"]);
+        Temp { root }
+    }
+
+    fn repo(&self) -> &Path {
+        &self.root
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    /// Writes a plan file with one task and returns its path.
+    fn plan(&self) -> String {
+        let path = self.root.join("p.json");
+        std::fs::write(
+            &path,
+            r#"{"goal": "ship", "tasks": [{"title": "one", "request": "r", "files": ["a.txt"], "minutes": 1, "review": false}]}"#,
+        )
+        .unwrap();
+        path.display().to_string()
+    }
+
+    /// The args of plan_cmd: --repo the temp repo, --home `home`, the fake
+    /// agent, the fake URL, --out `out` and the goal "ship it".
+    fn plan_args(&self, home: &Path, url: &str, out: &Path) -> Vec<String> {
+        vec![
+            "--repo".into(),
+            self.repo().display().to_string(),
+            "--home".into(),
+            home.display().to_string(),
+            "--agent-bin".into(),
+            fake().display().to_string(),
+            "--url".into(),
+            url.into(),
+            "--out".into(),
+            out.display().to_string(),
+            "ship it".into(),
+        ]
+    }
+
+    /// The args of run_cmd: --repo the temp repo, --home the temp home, the
+    /// fake agent, the two fake URLs and the positional `plan`.
+    fn run_args(&self, plan: &str) -> Vec<String> {
+        vec![
+            "--repo".into(),
+            self.repo().display().to_string(),
+            "--home".into(),
+            self.home().display().to_string(),
+            "--agent-bin".into(),
+            fake().display().to_string(),
+            "--url-a".into(),
+            "fake:write".into(),
+            "--url-b".into(),
+            "fake:write".into(),
+            plan.into(),
+        ]
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The JSON of `path`.
+fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The defaults are pure: each takes its input as a parameter, so no test
+/// ever reads $HOME or ~/dsh-pair-home.
+#[test]
+fn the_defaults_are_pure() {
+    assert_eq!(
+        dsh_pair::defaults::default_home(Some("/tmp/x".into())).unwrap(),
+        PathBuf::from("/tmp/x/dsh-pair-home")
+    );
+    // A missing $HOME is an Err naming it; an empty one is missing too.
+    let err = dsh_pair::defaults::default_home(None).unwrap_err();
+    assert!(err.contains("HOME"), "HOME is not named: {err}");
+    assert!(dsh_pair::defaults::default_home(Some("".into())).is_err());
+    // The agent-bin: the file dsh-rs in the directory of the program.
+    assert_eq!(
+        dsh_pair::defaults::default_agent_bin(Path::new("/opt/bin/dsh-rs-x")),
+        PathBuf::from("/opt/bin/dsh-rs")
+    );
+    // The repo: the current folder.
+    assert_eq!(
+        dsh_pair::defaults::default_repo(Path::new("/work")),
+        PathBuf::from("/work")
+    );
+    // The plan file: plan.json in the home.
+    assert_eq!(
+        dsh_pair::defaults::default_plan_out(Path::new("/h")),
+        PathBuf::from("/h/plan.json")
+    );
+    // The URLs and the default limit.
+    assert_eq!(
+        dsh_pair::defaults::DEFAULT_URL,
+        "http://127.0.0.1:8094/v1"
+    );
+    assert_eq!(
+        dsh_pair::defaults::DEFAULT_URL_A,
+        "http://127.0.0.1:8094/v1"
+    );
+    assert_eq!(
+        dsh_pair::defaults::DEFAULT_URL_B,
+        "http://127.0.0.1:8095/v1"
+    );
+    assert_eq!(dsh_pair::defaults::DEFAULT_LIMIT_MIN, 60);
+}
+
+/// A good .dsh-pair.json: the checks, exactly as --check values would be,
+/// and the limit_min.
+#[test]
+fn the_checks_file_is_read() {
+    let t = Temp::new("checks-good");
+    std::fs::write(
+        t.repo().join(".dsh-pair.json"),
+        r#"{"checks": ["cargo test --offline -p dsh-pair", "cd app && cargo test --offline"], "limit_min": 30}"#,
+    )
+    .unwrap();
+    let (checks, limit) = dsh_pair::defaults::read_checks(t.repo()).unwrap();
+    assert_eq!(
+        checks,
+        vec![
+            "cargo test --offline -p dsh-pair".to_string(),
+            "cd app && cargo test --offline".to_string()
+        ]
+    );
+    assert_eq!(limit, Some(30));
+}
+
+/// A missing file means no checks and no limit.
+#[test]
+fn a_missing_checks_file_means_no_checks() {
+    let t = Temp::new("checks-missing");
+    let (checks, limit) = dsh_pair::defaults::read_checks(t.repo()).unwrap();
+    assert!(checks.is_empty());
+    assert_eq!(limit, None);
+}
+
+/// A file that exists but cannot be read or parsed is an Err naming the
+/// file path: broken JSON, a checks that is not a list, a limit_min that
+/// is not a number, and a directory at the path.
+#[test]
+fn a_broken_checks_file_names_the_path() {
+    let t = Temp::new("checks-broken");
+    let path = t.repo().join(".dsh-pair.json");
+    let want = path.display().to_string();
+    std::fs::write(&path, "{not json").unwrap();
+    let err = dsh_pair::defaults::read_checks(t.repo()).unwrap_err();
+    assert!(err.contains(&want), "the path is not named: {err}");
+    std::fs::write(&path, r#"{"checks": "no"}"#).unwrap();
+    let err = dsh_pair::defaults::read_checks(t.repo()).unwrap_err();
+    assert!(err.contains(&want), "the path is not named: {err}");
+    std::fs::write(&path, r#"{"checks": [], "limit_min": "no"}"#).unwrap();
+    let err = dsh_pair::defaults::read_checks(t.repo()).unwrap_err();
+    assert!(err.contains(&want), "the path is not named: {err}");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let err = dsh_pair::defaults::read_checks(t.repo()).unwrap_err();
+    assert!(err.contains(&want), "the path is not named: {err}");
+}
+
+/// planning.json in the home: ready when the plan is written, with the
+/// goal, the pid of the process, the start time in milliseconds and no
+/// error; the home is made when missing, and the plan itself parses.
+#[test]
+fn planning_json_goes_planning_then_ready() {
+    let t = Temp::new("plan-ready");
+    let home = t.home();
+    let out = t.root.join("plan.json");
+    plan_cmd(t.plan_args(&home, "fake:plan", &out)).unwrap();
+    let planning = read_json(&home.join("planning.json"));
+    assert_eq!(planning["state"], "ready");
+    assert_eq!(planning["goal"], "ship it");
+    assert_eq!(planning["pid"].as_u64().unwrap(), std::process::id() as u64);
+    assert!(planning["error"].is_null());
+    assert!(planning["started_at_ms"].as_u64().unwrap() > 0);
+    let plan =
+        dsh_pair::plan::Plan::parse(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(plan.goal, "ship");
+}
+
+/// An answer that is never JSON: the state goes to failed with the error
+/// text, the goal and the pid still there, and cmd is Err as today.
+#[test]
+fn planning_json_goes_planning_then_failed() {
+    let t = Temp::new("plan-failed");
+    let home = t.home();
+    let out = t.root.join("plan.json");
+    let err = plan_cmd(t.plan_args(&home, "fake:other", &out)).unwrap_err();
+    assert!(
+        err.contains("expected value"),
+        "the faults are missing: {err}"
+    );
+    let planning = read_json(&home.join("planning.json"));
+    assert_eq!(planning["state"], "failed");
+    assert_eq!(planning["error"].as_str().unwrap(), err);
+    assert_eq!(planning["goal"], "ship it");
+    assert_eq!(planning["pid"].as_u64().unwrap(), std::process::id() as u64);
+}
+
+/// A home that cannot be made — a file at the path: the planning.json
+/// write fails with one warning on stderr and the command goes on; the
+/// plan is still written.
+#[test]
+fn a_home_that_cannot_be_made_is_one_warning() {
+    let t = Temp::new("plan-warning");
+    let homefile = t.root.join("homefile");
+    std::fs::write(&homefile, "not a dir\n").unwrap();
+    let out = t.root.join("plan.json");
+    plan_cmd(t.plan_args(&homefile, "fake:plan", &out)).unwrap();
+    assert!(out.exists(), "the plan was not written");
+}
+
+/// A run with no --check reads the checks of .dsh-pair.json in the repo
+/// root: with no file the run joins; with a check that always fails in the
+/// file, the join runs it — a check that fails fails wherever it runs — so
+/// the task does not join and the run is Err.
+#[test]
+fn a_run_without_check_reads_the_checks_file() {
+    let t = Temp::new("run-checks");
+    let plan = t.plan();
+    // No .dsh-pair.json: no checks, the run joins.
+    run_cmd(t.run_args(&plan)).unwrap();
+    // The file, with a check that always fails: the run is Err.
+    std::fs::write(
+        t.repo().join(".dsh-pair.json"),
+        r#"{"checks": ["false"], "limit_min": 30}"#,
+    )
+    .unwrap();
+    assert!(run_cmd(t.run_args(&plan)).is_err());
+}
