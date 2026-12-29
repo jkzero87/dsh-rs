@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Start one engine per card: GPU 0 on :8094, then GPU 1 on :8095 (tools/manifiestate_rust with
+# ENGINE_GPU and ENGINE_PORT). The second starts only when the first is ready. Prints one line for
+# each and returns; the engines keep running until `chao` stops them. If the first fails nothing
+# else is started; if the second fails the first is left running. Either way it exits 1.
+set -u
+START=$(dirname "$(readlink -f "$0")")/manifiestate_rust
+
+# start_engine GPU PORT: prints the engine's ready line; errors go to stderr
+start_engine() {
+  local out
+  out=$(ENGINE_GPU=$1 ENGINE_PORT=$2 ENGINE_FOLLOW=0 "$START") || return 1
+  echo "GPU $1: $(grep -m1 '^Qwen4 ready on' <<< "$out")"
+}
+
+if ! start_engine 0 8094; then
+  echo "GPU 0: the engine on :8094 did not start; GPU 1 was not tried" >&2
+  exit 1
+fi
+if ! start_engine 1 8095; then
+  echo "GPU 1: the engine on :8095 did not start; the one on GPU 0 (:8094) is still running" >&2
+  exit 1
+fi

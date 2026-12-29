@@ -22,6 +22,13 @@
 # model on GPU 0; --vision is what lets it read the requests' images (E6d).
 # The tokenizer loads from scratch/e2/tok (DSH_TOKENIZER_DIR).
 # Ready = GET /v1/models answers with the key (through curl -H @-, never on the command line).
+#
+# A second engine: ENGINE_GPU (default 0) is the card and ENGINE_PORT (default 8094) the port, so
+#   ENGINE_GPU=1 ENGINE_PORT=8095 tools/manifiestate_rust
+# runs one more engine on GPU 1 (tools/manifiestate_two starts both). Anything but 0 and 8094 is a
+# second engine: it refuses to start only if its own port is taken, and its log and pid file carry
+# the card and the port (~/logs/qwen4_gpu1_8095_*.log, $RUN/qwen4_8095.pid). Each engine waits only
+# for its own card. ENGINE_FOLLOW=0 returns when the server is ready instead of following the log.
 # If the server exits during the load, the last 30 lines of the log are printed and the script
 # exits 1.
 set -u
@@ -32,7 +39,21 @@ SELF=$(readlink -f "$0")
 REPO=$(dirname "$(dirname "$SELF")")
 MODEL=$(grep -m1 '^MODEL=' "$MANIFEST" | cut -d= -f2-)
 KEYFILE=$(grep -m1 '^KEYFILE=' "$MANIFEST" | cut -d= -f2-)
-PORT=8094
+GPU=${ENGINE_GPU:-0}
+PORT=${ENGINE_PORT:-8094}
+if [[ ! $GPU =~ ^[0-9]+$ || ! $PORT =~ ^[0-9]+$ ]]; then
+  echo "ENGINE_GPU and ENGINE_PORT must be numbers (got '$GPU' and '$PORT')" >&2
+  exit 1
+fi
+if [[ $GPU == 0 && $PORT == 8094 ]]; then
+  BUSY_PORTS="8092 8093 8094"
+  LOG_NAME=qwen4_rust
+  PID_FILE=$RUN/qwen4.pid
+else
+  BUSY_PORTS=$PORT
+  LOG_NAME=qwen4_gpu${GPU}_$PORT
+  PID_FILE=$RUN/qwen4_$PORT.pid
+fi
 MODEL_NAME=qwen4-35b-a3b-nvfp4
 if [[ -z $MODEL || -z $KEYFILE ]]; then
   echo "$MANIFEST carries no MODEL= or KEYFILE= line" >&2
@@ -69,7 +90,7 @@ model_ready() {
     curl -sf -H @- http://127.0.0.1:$PORT/v1/models >/dev/null
 }
 
-for p in 8092 8093 8094; do
+for p in $BUSY_PORTS; do
   if listening "$p"; then
     echo "port $p is already in use (pid $(port_pid "$p")); run chao first" >&2
     exit 1
@@ -78,7 +99,7 @@ done
 
 # Wait for VRAM to be free (a stopping server releases it after closing its port).
 for ((i = 0; i < 240; i++)); do
-  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
+  used=$(nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
   (( used < 500 )) && break
   sleep 1
 done
@@ -87,10 +108,10 @@ if (( used >= 500 )); then
   exit 1
 fi
 
-LOG=~/logs/qwen4_rust_$STAMP.log
+LOG=~/logs/${LOG_NAME}_$STAMP.log
 # The model line goes at the top of the log; the server appends after it.
 echo "$MODEL_LINE" >> "$LOG"
-E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
+WATCH_GPU=$GPU E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
   setsid nohup "$REPO/tools/engine_watch.sh" \
   "$REPO/target/release/engine-server" \
   --listen 0.0.0.0:$PORT \
@@ -99,7 +120,7 @@ E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
   -- "$REPO/scratch/e5/basalt-011-src/bin/basalt-e5" \
   --serve --model "$MODEL" \
   --max-context 131072 --kv int8 --drafter dflash2 \
-  --max-running 1 --gpu 0 --grammar on --prompt-cache 0 --vision \
+  --max-running 1 --gpu $GPU --grammar on --prompt-cache 0 --vision \
   >> "$LOG" 2>&1 < /dev/null &
 echo "loading Qwen4 on Rustia (log: $LOG)..."
 
@@ -117,7 +138,8 @@ if ! model_ready; then
   tail -n 30 "$LOG" >&2
   exit 1
 fi
-port_pid $PORT > "$RUN/qwen4.pid"
-echo "Qwen4 ready on :$PORT (pid $(<"$RUN/qwen4.pid"))"
+port_pid $PORT > "$PID_FILE"
+echo "Qwen4 ready on :$PORT (pid $(<"$PID_FILE"))"
+[[ ${ENGINE_FOLLOW:-1} == 0 ]] && exit 0
 echo "following server log (Ctrl+C or closing this terminal stops watching, not the server)"
 tail -f "$LOG"

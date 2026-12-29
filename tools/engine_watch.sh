@@ -11,6 +11,8 @@
 # engine_watch exits 1. In any other case it exits with COMMAND's code, so a signal
 # (chao sends SIGTERM/SIGKILL, i.e. 128+sig, e.g. 143) and a failed load never restart.
 #
+# WATCH_GPU (default 0) is the card it waits for, as nvidia-smi numbers it.
+#
 # The two limits are environment variables, so the script can be tested with small fake
 # commands and no model:
 #   WATCH_MIN_LIFE_S=1 WATCH_FREE_MIB=999999 tools/engine_watch.sh bash -c 'sleep 2; exit 3'
@@ -20,6 +22,7 @@ set -u
 
 MIN_LIFE=${WATCH_MIN_LIFE_S:-60}
 FREE_MIB=${WATCH_FREE_MIB:-500}
+GPU=${WATCH_GPU:-0}
 
 if (( $# == 0 )); then
   echo "usage: engine_watch.sh COMMAND ARGS..." >&2
@@ -29,7 +32,7 @@ fi
 # The used MiB of the GPU; prints nothing when nvidia-smi cannot report it.
 gpu_used_mib() {
   local out
-  out=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1)
+  out=$(nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1)
   [[ $out =~ ^[0-9]+$ ]] && printf '%s' "$out"
 }
 
