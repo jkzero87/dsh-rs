@@ -143,6 +143,14 @@ WATCH_GPU=$GPU E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
   >> "$LOG" 2>&1 < /dev/null &
 echo "loading Qwen4 on Rustia (log: $LOG)..."
 
+# engine-guard: one guard for the stack (its own lock keeps a second engine from starting a
+# second guard); if the binary is missing the engine loads anyway.
+if [[ -x $REPO/target/release/engine-guard ]]; then
+  setsid nohup "$REPO/target/release/engine-guard" >> ~/logs/guard.log 2>&1 < /dev/null &
+else
+  echo "no $REPO/target/release/engine-guard; guard not started" >&2
+fi
+
 for ((i = 0; i < 600; i++)); do
   model_ready && break
   if (( i > 5 )) && ! pgrep -f -- "engine-server.*--listen 0.0.0.0:$PORT" >/dev/null && ! listening $PORT; then
