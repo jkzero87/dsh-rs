@@ -251,7 +251,7 @@ impl Plan {
         if let Some(n) = task.proves {
             let other = &self.tasks[n];
             parts.push(format!(
-                "ANOTHER AGENT WRITES THE CODE\nAnother agent is writing the code of task {n} right now, from the same signatures.\nTask {n}: {}\n{}\nThe signatures it leaves:\n{}\nWrite the tests of task {n}: they must compile and check what its request promises, not how it works inside. They may fail until the code of task {n} is joined, and that is expected. Never write the code of task {n}. Every test has a short comment with the sentence of the request or the gives it checks. A behaviour the text does not promise is not tested.",
+                "ANOTHER AGENT WRITES THE CODE\nAnother agent is writing the code of task {n} right now, from the same signatures.\nTask {n}: {}\n{}\nThe signatures it leaves:\n{}\nWrite the tests of task {n}: they must compile and check what its request promises, not how it works inside. While the functions of task {n} are still empty in this folder, do not run these tests, even if your task says to run them: check only that they compile, with the same cargo test command plus --no-run. The program runs them when the code and the tests are joined. If the code of task {n} is already in this folder, run them. Never write the code of task {n}. Every test has a short comment with the sentence of the request or the gives it checks. A behaviour the text does not promise is not tested.",
                 other.title, other.request, other.gives
             ));
         }

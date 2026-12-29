@@ -507,7 +507,7 @@ fn the_two_briefs_carry_their_new_proves_parts() {
         "{proving}"
     );
     assert!(
-        proving.contains("They may fail until the code of task 1 is joined, and that is expected."),
+        proving.contains("While the functions of task 1 are still empty in this folder, do not run these tests, even if your task says to run them: check only that they compile, with the same cargo test command plus --no-run. The program runs them when the code and the tests are joined. If the code of task 1 is already in this folder, run them."),
         "{proving}"
     );
     assert!(proving.contains("Never write the code of task 1."), "{proving}");

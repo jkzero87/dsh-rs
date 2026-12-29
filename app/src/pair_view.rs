@@ -471,8 +471,9 @@ fn agent_cards(
 }
 
 /// One agent's card: its name, then the step and the task it does now and
-/// for how long, or "waiting" and for how long. When the run is not
-/// running, the card says "done".
+/// for how long, or "waiting" and for how long. When the run is finished,
+/// the card says "done"; when it was cut, "cut"; when it was stopped,
+/// "stopped".
 fn agent_card(
     screen: &pair_run::Screen,
     agent: char,
@@ -511,13 +512,15 @@ fn agent_card(
         )
 }
 
-/// What the agent card says: "done" when the run is not running; else the
-/// open step and its task for how long, or "waiting" for how long.
-fn card_body(screen: &pair_run::Screen, lane: &pair_run::Lane) -> Div {
-    let text = if screen.state != pair_run::RunState::Running {
-        "done".to_string()
-    } else {
-        match lane.blocks.iter().find(|block| block.open) {
+/// What the agent card says: "done" when the run is finished, "cut" when it
+/// was cut, "stopped" when it was stopped; while it runs, the open step and
+/// its task for how long, or "waiting" for how long.
+fn card_text(screen: &pair_run::Screen, lane: &pair_run::Lane) -> String {
+    match screen.state {
+        pair_run::RunState::Finished => "done".to_string(),
+        pair_run::RunState::Stopped => "stopped".to_string(),
+        pair_run::RunState::Cut => "cut".to_string(),
+        pair_run::RunState::Running => match lane.blocks.iter().find(|block| block.open) {
             Some(block) => format!(
                 "{} {} — {:.1} min",
                 block.step.word(),
@@ -534,8 +537,12 @@ fn card_body(screen: &pair_run::Screen, lane: &pair_run::Lane) -> Div {
                     .fold(0.0f64, f64::max);
                 format!("waiting — {:.1} min", screen.minutes - since)
             }
-        }
-    };
+        },
+    }
+}
+
+fn card_body(screen: &pair_run::Screen, lane: &pair_run::Lane) -> Div {
+    let text = card_text(screen, lane);
     div()
         .text_size(theme::TEXT_SMALL)
         .text_color(theme::nn_ink())
@@ -625,7 +632,7 @@ fn state_text(state: &pair_run::TaskState) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::block_fraction;
+    use super::{block_fraction, card_text};
     use crate::pair_run;
 
     fn block(from: f64, to: f64) -> pair_run::Block {
@@ -669,6 +676,39 @@ mod tests {
                     left_px + width_px
                 );
             }
+        }
+    }
+
+    /// The card says the word of each state that is not running: "done"
+    /// when finished, "stopped" when stopped, "cut" when cut.
+    #[test]
+    fn the_card_says_the_word_of_each_state_that_is_not_running() {
+        let lane = pair_run::Lane {
+            name: 'A',
+            blocks: vec![],
+            working: 0.0,
+            waiting: 0.0,
+        };
+        for (state, word) in [
+            (pair_run::RunState::Finished, "done"),
+            (pair_run::RunState::Stopped, "stopped"),
+            (pair_run::RunState::Cut, "cut"),
+        ] {
+            let screen = pair_run::Screen {
+                has_events: true,
+                state,
+                minutes: 0.0,
+                stopped: None,
+                goal: None,
+                lanes: [lane.clone(), lane.clone()],
+                joins: pair_run::JoinLane {
+                    blocks: vec![],
+                    count: 0,
+                    minutes: 0.0,
+                },
+                tasks: vec![],
+            };
+            assert_eq!(card_text(&screen, &lane), word, "state {state:?}");
         }
     }
 }

@@ -17,7 +17,7 @@ fn write_prompt_has_the_brief_and_the_house_rules() {
     let brief = plan().brief(0);
     let prompt = write_prompt(&brief);
     assert!(prompt.contains(&brief));
-    assert!(prompt.contains("Run the tests of what you touch."));
+    assert!(prompt.contains("Run the tests of what you touch, unless your task says not to run them."));
     assert!(prompt.contains("Commit your work."));
     assert!(prompt.contains("Do not push."));
 }
@@ -39,6 +39,7 @@ fn review_prompt_has_the_brief_the_path_and_the_rule() {
     let prompt = review_prompt(&brief, "/tmp/review-0.diff");
     assert!(prompt.contains(&brief));
     assert!(prompt.contains("/tmp/review-0.diff"));
+    assert!(prompt.contains("Do not run tests whose code is still empty in this folder: read them and check only that they compile, with --no-run"));
     assert!(prompt.contains("FAULTS: none"));
     assert!(prompt.contains("FAULTS: <number>"));
     let change = prompt.find("just made a change").expect("the change");
