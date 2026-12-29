@@ -66,6 +66,18 @@ fn wrapper(t: &Temp, envs: &[&str]) -> PathBuf {
     let mut perms = fs::metadata(&path).unwrap().permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&path, perms).unwrap();
+    // This machine keeps a just-written file briefly busy, so the exec right
+    // after the write races it (ETXTBSY): the wrapper is exec'd once here,
+    // retrying while it is busy, so the pump's exec cannot race the write.
+    // With no argument the fake exits at once with its usage, so the trial
+    // has no side effect in any mode.
+    for _ in 0..100 {
+        match std::process::Command::new(&path).output() {
+            Ok(_) => break,
+            Err(e) if e.raw_os_error() == Some(26) => continue,
+            Err(e) => panic!("the wrapper will not run: {e}"),
+        }
+    }
     path
 }
 

@@ -347,19 +347,8 @@ pub fn run_pair_turn(
     on_line: &mut dyn FnMut(PairLine),
     on_approval: &mut dyn FnMut(&serde_json::Value, &str) -> Option<serde_json::Value>,
 ) -> Result<PairOutcome, String> {
-    // The pair binary beside the running program.
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("dsh-pair: the running program is unknown: {e}"))?;
-    let bin = exe
-        .parent()
-        .map(|dir| dir.join("dsh-pair"))
-        .ok_or_else(|| format!("dsh-pair: {} has no folder", exe.display()))?;
-    if !bin.is_file() {
-        return Err(format!(
-            "dsh-pair is not beside the running program: {}",
-            bin.display()
-        ));
-    }
+    // The pair binary the run names.
+    let bin = run.bin.clone();
 
     // The child: `dsh-pair go --repo <cwd> <goal>` in its own process
     // group, the three pipes through, the turn reading them.
@@ -422,7 +411,15 @@ pub fn run_pair_turn(
                     }
                 }
             }
-            Ok(Event::Final { ok, text }) => break (ok, text),
+            Ok(Event::Final { ok, text }) => {
+                // The final line is a wire line too: reported first, then
+                // it ends the run.
+                on_line(PairLine::Final {
+                    ok,
+                    text: text.clone(),
+                });
+                break (ok, text);
+            }
             Ok(Event::Eof) | Err(RecvTimeoutError::Disconnected) => {
                 drop(child.stdin.take());
                 let _ = child.wait();
