@@ -39,16 +39,18 @@ impl Drop for Temp {
     }
 }
 
-/// Runs git in `dir`; panics when it fails, and carries its stdout.
+/// Runs git in `dir` with `git -C <dir>`, the full path, never the cwd of
+/// the test process; panics when it fails, and carries its stdout.
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
         .args(args)
-        .current_dir(dir)
         .output()
         .unwrap_or_else(|e| panic!("cannot run git in {}: {e}", dir.display()));
     assert!(
         out.status.success(),
-        "git {args:?} in {} failed: {}",
+        "git -C {} {args:?} failed: {}",
         dir.display(),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -75,6 +77,15 @@ fn identity(dir: &Path) {
 
 fn write(dir: &Path, name: &str, text: &str) {
     std::fs::write(dir.join(name), text).unwrap();
+}
+
+/// Writes a file, making the folders it needs first.
+fn write_in(dir: &Path, name: &str, text: &str) {
+    let path = dir.join(name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, text).unwrap();
 }
 
 fn add(dir: &Path, name: &str) {
@@ -286,6 +297,14 @@ fn show_gives_the_commit_asked_for_and_only_its_diff() {
 fn hide_brings_back_the_reviewers_own_line_and_removes_an_edit_and_a_new_file() {
     let t = Temp::new("hide");
     let main_repo = repo(&t, "main");
+    // A tracked folder and an ignore rule, so the cases below have a folder
+    // that exists and a file that stays by design.
+    write_in(&main_repo, "sub/keep.txt", "keep\n");
+    add(&main_repo, "sub/keep.txt");
+    commit(&main_repo, "a folder of its own");
+    write_in(&main_repo, ".gitignore", "target/\n");
+    add(&main_repo, ".gitignore");
+    commit(&main_repo, "ignore target");
     let home = t.path("home");
     let hands = Hands::open(&main_repo, &home).unwrap();
     identity(&home.join("a"));
@@ -303,15 +322,28 @@ fn hide_brings_back_the_reviewers_own_line_and_removes_an_edit_and_a_new_file() 
     // A reviews B's newest commit: detached on it.
     hands.show(Agent::A, &c_b, 0, 1).unwrap();
     assert_ne!(git(&a, &["rev-parse", "HEAD"]).trim(), c_a);
-    // The reviewer changes things while detached.
+    // The reviewer changes things while detached: an edit of a tracked
+    // file, a new file beside tracked ones, a new file in a new folder,
+    // a new file in the existing folder sub, and an ignored file.
     write(&a, "README.md", "edited\n");
     write(&a, "scratch.txt", "junk\n");
+    write_in(&a, "newdir/junk.txt", "junk\n");
+    write_in(&a, "sub/junk.txt", "junk\n");
+    write_in(&a, "target/junk.o", "junk\n");
     hands.hide(Agent::A).unwrap();
-    // Back on branch main, on A's own line; the edit and the new file gone.
+    // Back on branch main, on A's own line; every file the reviewer left
+    // is gone, the ignored one stays by design.
     assert_eq!(git(&a, &["branch", "--show-current"]).trim(), "main");
     assert_eq!(git(&a, &["rev-parse", "HEAD"]).trim(), c_a);
     assert_eq!(read(&a.join("README.md")), "# repo\n");
     assert!(!a.join("scratch.txt").exists());
+    assert!(!a.join("newdir").exists(), "newdir was left behind");
+    assert_eq!(read(&a.join("sub/keep.txt")), "keep\n");
+    assert!(!a.join("sub/junk.txt").exists());
+    assert!(
+        a.join("target/junk.o").exists(),
+        "the ignored file was removed, it stays by design"
+    );
     assert!(git(&a, &["status", "--porcelain"])
         .trim()
         .is_empty());
