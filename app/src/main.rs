@@ -2099,8 +2099,11 @@ impl ChatView {
     /// error line in the card and the goal stays in the box. The click
     /// works once: the button is off from the click until the phase
     /// changes or an error comes back, and it is off while the goal is
-    /// empty. When the planner ends before it writes planning.json the
-    /// card says "the planner ended" and the Plan button is on again.
+    /// empty. Whenever the child ends the Plan button is on again — a
+    /// failed plan writes planning.json and the phase stays Failed, so the
+    /// read loop's phase-change branch never fires; when the planner ended
+    /// before it wrote planning.json the card also says "the planner
+    /// ended".
     fn pair_plan(&mut self, cx: &mut Context<Self>) {
         let goal = self.pair_goal_input.read(cx).value().to_string();
         if goal.is_empty() || self.pair_action_pending {
@@ -2148,12 +2151,16 @@ impl ChatView {
                         view.pair_action_pending = false;
                     }
                     None => {
-                        if ended == Some(true) {
-                            // The planner ended before it wrote
-                            // planning.json: one amber line under the
-                            // card and Plan on again.
-                            view.pair_planner_ended = true;
+                        // Any receipt — the child ended whether it wrote
+                        // planning.json or not — turns Plan back on; the
+                        // amber line shows only when it ended without
+                        // writing the file.
+                        let (button_on, ended_line) = pair_receipt_flags(ended);
+                        if button_on {
                             view.pair_action_pending = false;
+                        }
+                        if ended_line {
+                            view.pair_planner_ended = true;
                         }
                     }
                 }
@@ -2167,9 +2174,10 @@ impl ChatView {
     /// `dsh-pair run --repo FOLDER` in a session of its own, its output in
     /// the home's run.log. A spawn failure is one error line in the card.
     /// The click works once: the button is off from the click until the
-    /// phase changes or an error comes back. When the run ends before it
-    /// writes run.json the ready card shows the last 10 lines of run.log
-    /// under the plan list and the Start button is on again.
+    /// phase changes or an error comes back. Whenever the child ends the
+    /// Start button is on again; when the run ended before it wrote
+    /// run.json the ready card also shows the last 10 lines of run.log
+    /// under the plan list.
     fn pair_start(&mut self, cx: &mut Context<Self>) {
         if self.pair_action_pending {
             return;
@@ -2229,12 +2237,16 @@ impl ChatView {
                         view.pair_action_pending = false;
                     }
                     None => {
-                        if ended == Some(true) {
-                            // The child ended before it wrote run.json:
-                            // the last lines of run.log under the plan
-                            // list and Start on again.
-                            view.pair_run_log_tail = Some(tail.unwrap_or_default());
+                        // Any receipt — the child ended whether it wrote
+                        // run.json or not — turns Start back on; the last
+                        // lines of run.log show only when it ended without
+                        // writing the file.
+                        let (button_on, ended_line) = pair_receipt_flags(ended);
+                        if button_on {
                             view.pair_action_pending = false;
+                        }
+                        if ended_line {
+                            view.pair_run_log_tail = Some(tail.unwrap_or_default());
                         }
                     }
                 }
@@ -4215,6 +4227,23 @@ fn stop_message(result: Result<bool, String>) -> Option<String> {
         Ok(true) => None,
         Ok(false) => Some("could not stop the run".to_string()),
         Err(e) => Some(e),
+    }
+}
+
+/// Two agents second run: the receipt decision of the Plan and Start flows —
+/// what the two view flags become after the child's receipt. Any receipt,
+/// `Some(true)` or `Some(false)`, turns the button back on: the first
+/// element says `pair_action_pending` becomes false. The second element says
+/// whether the ended line shows, and only `Some(true)` — the child ended
+/// without writing its file — shows it: the amber "the planner ended" for the
+/// plan (`pair_planner_ended`) and the last 10 lines of run.log for the run
+/// (`pair_run_log_tail`). No receipt — the receiver dropped — changes
+/// nothing. Pure, so the behaviour is testable without spawning.
+fn pair_receipt_flags(receipt: Option<bool>) -> (bool, bool) {
+    match receipt {
+        Some(true) => (true, true),
+        Some(false) => (true, false),
+        None => (false, false),
     }
 }
 

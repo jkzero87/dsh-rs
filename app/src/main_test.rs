@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use super::{
-    action_under_way, failed_is_out_of_date, format_count, stop_message, FailedKind, ModelAction,
-    WidthDrag, WidthHandle,
+    action_under_way, failed_is_out_of_date, format_count, pair_receipt_flags, stop_message,
+    FailedKind, ModelAction, WidthDrag, WidthHandle,
 };
 use crate::cli::{find_pair_above, find_server_above};
 use crate::model_control::Engine;
@@ -996,6 +996,73 @@ fn plan_with_the_die_fake_fires_true_and_writes_no_planning_json() {
         !home.join("planning.json").exists(),
         "planning.json does not exist"
     );
+}
+
+/// A plan that fails twice the same way: the planner fails and writes
+/// "failed" to planning.json — the receipt is Some(false), the child wrote
+/// its file — and the phase stays Failed, so the read loop's phase-change
+/// branch never fires and Plan would stay off. Two failed planning.json
+/// texts with the same started_at_ms give equal pair_run::phase results
+/// (Phase::Failed with the same error and goal), and after each child's
+/// receipt the pure decision turns Plan back on: pair_action_pending
+/// false, and the amber "the planner ended" line only for the receipt
+/// Some(true). No real child needed: the decision carries the assertion.
+/// Never a real engine, never ~/dsh-pair-home.
+#[test]
+fn a_plan_that_fails_twice_the_same_way_keeps_plan_on_after_each_receipt() {
+    let root = std::env::temp_dir().join(format!(
+        "dsh-app-pair-plan-twice-{}-{}",
+        std::process::id(),
+        nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let home = root.join("dsh-pair-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _folder = TempFolder::new(root.clone());
+    let write = |text: &str| std::fs::write(home.join("planning.json"), text).unwrap();
+
+    // The same goal failing twice the same way: two failed planning.json
+    // texts with the same started_at_ms, the planner's pid apart.
+    let first = r#"{"state":"failed","started_at_ms":1000,"pid":7,"goal":"ship","error":"no engine for A at http://127.0.0.1:8094/v1"}"#;
+    let second = r#"{"state":"failed","started_at_ms":1000,"pid":8,"goal":"ship","error":"no engine for A at http://127.0.0.1:8094/v1"}"#;
+
+    // Each text gives the same phase — Failed with the same error and goal
+    // — so the phase-change branch of the read loop never fires between
+    // the two failures.
+    write(first);
+    let phase = pair_launch::read_phase(&home);
+    write(second);
+    assert_eq!(pair_launch::read_phase(&home), phase);
+    assert_eq!(
+        phase,
+        pair_run::Phase::Failed {
+            error: "no engine for A at http://127.0.0.1:8094/v1".into(),
+            goal: "ship".into()
+        }
+    );
+
+    // After each child's receipt the Plan button is on again: a click had
+    // set pair_action_pending true; the receipt — Some(false), the planner
+    // wrote planning.json — clears it and shows no amber line.
+    for receipt in [Some(false), Some(false)] {
+        let mut pair_action_pending = true;
+        let mut pair_planner_ended = false;
+        let (button_on, ended_line) = pair_receipt_flags(receipt);
+        if button_on {
+            pair_action_pending = false;
+        }
+        if ended_line {
+            pair_planner_ended = true;
+        }
+        assert!(!pair_action_pending, "the Plan button is on again");
+        assert!(!pair_planner_ended, "the amber line is only for Some(true)");
+    }
+
+    // The amber line only for the receipt Some(true) — the child ended
+    // without writing its file — and pending clears there too.
+    let (button_on, ended_line) = pair_receipt_flags(Some(true));
+    assert!(button_on, "Some(true) also turns the button on");
+    assert!(ended_line, "the amber line shows for Some(true)");
 }
 
 /// The whole path of a second run in a temp home, with files and the app's
