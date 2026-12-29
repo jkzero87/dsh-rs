@@ -137,10 +137,6 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     let home = go_home(std::env::var("HOME").ok(), &exe, repo, home_arg)?;
     install_term();
     let start = Instant::now();
-    std::fs::create_dir_all(&home).map_err(|e| format!("cannot make {}: {e}", home.display()))?;
-    // One go at a time in a home: the lock is taken before planning, and a
-    // second go in the same home refuses with an error on stderr and no wire.
-    let _lock = Lock::take(&home)?;
     // The engines must answer, before anything is spent: as `run` does.
     let mut missing: Vec<String> = Vec::new();
     for (name, url) in [("A", &url_a), ("B", &url_b)] {
@@ -178,6 +174,13 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     }
     let (check_commands, file_limit) = defaults::read_checks(repo)?;
     let limit_min = file_limit.unwrap_or(defaults::DEFAULT_LIMIT_MIN);
+    // Nothing of the run is spent until the repo is right: the home is made
+    // and the lock taken only after the checks above, and still before
+    // planning, so a failed go leaves no home behind. One go at a time in a
+    // home: a second go in the same home refuses with an error on stderr and
+    // no wire.
+    std::fs::create_dir_all(&home).map_err(|e| format!("cannot make {}: {e}", home.display()))?;
+    let _lock = Lock::take(&home)?;
     // The incoming approvals of the wire: a thread reads stdin until it ends.
     let approvals = Arc::new(Approvals::default());
     {
