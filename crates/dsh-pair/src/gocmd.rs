@@ -1,17 +1,420 @@
 //! gocmd — the `go` subcommand: the goal planned and run without stopping,
-//! over the wire of [`crate::wire`]. [`cmd`] is the subcommand;
-//! [`build_final_text`] is the end text of the run, from the plan, the
-//! summary of [`crate::pair::run`], the checks, the minutes and the reason
-//! when it stopped; [`go_home`] is the home folder the run works in.
+//! over the [`crate::wire`] wire: stdout carries only the wire, one JSON
+//! object per line, everything else goes to stderr. [`cmd`] is the
+//! subcommand; [`build_final_text`] is the end text of the run, from the
+//! plan, the [`crate::pair::Summary`], the checks, the minutes and the
+//! reason it stopped; [`go_home`] is the home folder the run works in:
+//! `explicit` when given, else the default home of `home_env` ($HOME), as
+//! [`crate::defaults::default_go_home`] names it.
 
-/// The `go` subcommand.
-pub fn cmd(args: Vec<String>) -> Result<(), String> {
-    todo!()
+use std::collections::VecDeque;
+use std::io::BufRead;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::Agent;
+use crate::checks::sandbox_check;
+use crate::defaults;
+use crate::hands::{Check, Hands};
+use crate::pair::{Event, Summary, Worker};
+use crate::plan::{Measure, Plan};
+use crate::serve_client::{ServeStep, serve_step};
+use crate::worker::{
+    fix_prompt, review_prompt, review_rewrite_prompt, review_verdict, write_prompt,
+};
+use crate::wire::{InLine, OutLine, out_line_json, parse_in_line};
+
+const USAGE: &str =
+    "usage: dsh-pair go [--repo DIR] [--home DIR] [--agent-bin FILE] [--url-a URL] [--url-b URL] \"GOAL\"";
+
+const PROMPT: &str = include_str!("plan_prompt.txt");
+
+/// The limit of one planner call: 30 minutes, as [`crate::plancmd`].
+const PLANNER_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// The reason the wire carries when SIGTERM stopped the run.
+const STOP_REASON: &str = "stopped by SIGTERM";
+
+/// The stop flag: the SIGTERM handler raises it, the planner loop, the
+/// serve steps and the monitor thread read it.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn signal(signum: i32, handler: unsafe extern "C" fn(i32)) -> usize;
 }
 
-/// The end text of the run: from the plan and the summary of
-/// [`crate::pair::run`], the check commands that ran, the minutes it took,
-/// and the reason when it stopped (None when it ran to its end).
+/// The SIGTERM handler: it does the one thing a handler may do, raise the
+/// stop flag. The monitor thread does the rest.
+unsafe extern "C" fn on_term(_signo: i32) {
+    STOPPED.store(true, Ordering::SeqCst);
+}
+
+/// Installs the SIGTERM handler and the monitor: while the run goes the
+/// monitor sleeps; on the signal it kills the groups of the children that
+/// run now, so their steps end and the final line can go.
+fn install_term() {
+    // 15 is SIGTERM on Linux; there is no libc here to take it from.
+    unsafe {
+        signal(15, on_term);
+    }
+    thread::spawn(|| {
+        while !STOPPED.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(25));
+        }
+        kill_child_groups();
+    });
+}
+
+/// Kills the process group of every direct child: the serve children are
+/// spawned in groups of their own (serve_step sets process_group(0)), so
+/// the group kill takes the child and everything it spawned.
+fn kill_child_groups() {
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let pid = entry
+            .file_name()
+            .to_string_lossy()
+            .parse::<u32>()
+            .unwrap_or(0);
+        if pid == 0 || pid == me {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // The ppid is the fourth field of stat; comm may hold spaces and
+        // parentheses, so the fields are read after the last ')'.
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let mut fields = stat[close + 1..].split_whitespace();
+        let _state = fields.next();
+        if fields.next().and_then(|p| p.parse::<u32>().ok()) == Some(me) {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// One line of the wire, compact JSON on stdout.
+fn emit(line: &OutLine) {
+    println!("{}", out_line_json(line));
+}
+
+/// The word of an agent on the wire.
+fn word(agent: Agent) -> &'static str {
+    match agent {
+        Agent::A => "A",
+        Agent::B => "B",
+    }
+}
+
+/// The stop reason when the flag is raised, the error as it is when not.
+fn stop_or(e: String) -> String {
+    if STOPPED.load(Ordering::SeqCst) {
+        STOP_REASON.to_string()
+    } else {
+        e
+    }
+}
+
+pub fn cmd(args: Vec<String>) -> Result<(), String> {
+    let (repo, home_arg, bin, url_a, url_b, goal) = parse(&args)?;
+    let repo = Path::new(&repo);
+    let exe = current_exe()?;
+    let home = go_home(std::env::var("HOME").ok(), &exe, repo, home_arg)?;
+    install_term();
+    let start = Instant::now();
+    std::fs::create_dir_all(&home).map_err(|e| format!("cannot make {}: {e}", home.display()))?;
+    // One go at a time in a home: the lock is taken before planning, and a
+    // second go in the same home refuses with an error on stderr and no wire.
+    let _lock = Lock::take(&home)?;
+    // The engines must answer, before anything is spent: as `run` does.
+    let mut missing: Vec<String> = Vec::new();
+    for (name, url) in [("A", &url_a), ("B", &url_b)] {
+        if let Some(target) = http_target(url)
+            && let Err(e) = connect(&target)
+        {
+            missing.push(format!("no engine for {name} at {url}: {e}"));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "{}; start it with tools/manifiestate_two",
+            missing.join("; ")
+        ));
+    }
+    // The main repo must be on branch main with no changes in tracked files.
+    let branch = git(repo, &["branch", "--show-current"])?;
+    if branch.trim() != "main" {
+        return Err(format!(
+            "the main repo is not on branch main: it is on {}",
+            branch.trim()
+        ));
+    }
+    let status = git(repo, &["status", "--porcelain"])?;
+    let changes: Vec<String> = status
+        .lines()
+        .filter(|line| !line.starts_with("??"))
+        .map(|line| line[3..].to_string())
+        .collect();
+    if !changes.is_empty() {
+        return Err(format!(
+            "the main repo has changes in tracked files: {}",
+            changes.join(", ")
+        ));
+    }
+    let (check_commands, file_limit) = defaults::read_checks(repo)?;
+    let limit_min = file_limit.unwrap_or(defaults::DEFAULT_LIMIT_MIN);
+    // The incoming approvals of the wire: a thread reads stdin until it ends.
+    let approvals = Arc::new(Approvals::default());
+    {
+        let approvals = Arc::clone(&approvals);
+        thread::spawn(move || stdin_reader(approvals));
+    }
+    // The plan, through the serve client, with the planner fault loop.
+    let planned = match plan_phase(repo, &bin, &url_a, &home, &goal, &approvals) {
+        Ok(planned) => planned,
+        Err(e) => {
+            let text = stop_or(e);
+            emit(&OutLine::Final {
+                ok: false,
+                text: text.clone(),
+            });
+            return Err(text);
+        }
+    };
+    let plan = match planned {
+        Planned::Answer(text) => {
+            // The planner answered with a text, not a plan: go ends with
+            // the text and no run.
+            emit(&OutLine::Final { ok: true, text });
+            return Ok(());
+        }
+        Planned::Plan(plan) => plan,
+    };
+    emit(&OutLine::Plan(
+        serde_json::to_value(&plan).unwrap_or(Value::Null),
+    ));
+    // The run, exactly as `run` does it.
+    let summary = match run_phase(
+        &plan,
+        repo,
+        &home,
+        &bin,
+        &url_a,
+        &url_b,
+        &check_commands,
+        limit_min,
+        &approvals,
+    ) {
+        Ok(summary) => summary,
+        Err(e) => {
+            let text = stop_or(e);
+            emit(&OutLine::Final {
+                ok: false,
+                text: text.clone(),
+            });
+            return Err(text);
+        }
+    };
+    let minutes = start.elapsed().as_secs_f64() / 60.0;
+    let stopped = if STOPPED.load(Ordering::SeqCst) {
+        Some(STOP_REASON.to_string())
+    } else {
+        summary.stopped.clone()
+    };
+    let joined = (0..summary.board.len())
+        .all(|t| summary.board.state(t) == crate::State::Joined);
+    let ok = stopped.is_none() && joined;
+    let text = build_final_text(&plan, &summary, &check_commands, minutes, &stopped);
+    emit(&OutLine::Final {
+        ok,
+        text: text.clone(),
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(text)
+    }
+}
+
+/// What the planning phase ended with: the plan, or the answer text when
+/// the planner answered `{"answer": TEXT}` instead of a plan.
+enum Planned {
+    Plan(Plan),
+    Answer(String),
+}
+
+/// The planning phase: the prompt of [`crate::plancmd`] through the serve
+/// client on the URL of agent A, with the same fault loop (at most 3 tries,
+/// the kept candidate accepted when the tries run out) and the same guard
+/// against the planner changing the repo. Every frame of the planner goes
+/// on the wire as a frame of agent A with no task.
+fn plan_phase(
+    repo: &Path,
+    bin: &str,
+    url_a: &str,
+    home: &Path,
+    goal: &str,
+    approvals: &Arc<Approvals>,
+) -> Result<Planned, String> {
+    let mut prompt = PROMPT.replace("{goal}", goal);
+    let mut sends = 0;
+    let mut kept: Vec<(Plan, Measure)> = Vec::new();
+    loop {
+        if STOPPED.load(Ordering::SeqCst) {
+            return Err(STOP_REASON.to_string());
+        }
+        let before = status(repo)?;
+        let step = ServeStep {
+            bin: PathBuf::from(bin),
+            cwd: repo.to_path_buf(),
+            url: url_a.to_string(),
+            sessions_dir: home.join("sessions"),
+            limit: Some(PLANNER_LIMIT),
+        };
+        let answer = serve_step(
+            &step,
+            &prompt,
+            &|_, _, frame| emit(&OutLine::Frame {
+                agent: "A",
+                task: None,
+                frame: frame.clone(),
+            }),
+            &|frame| approvals.answer(Agent::A, frame),
+        );
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(e) => return Err(stop_or(e)),
+        };
+        if STOPPED.load(Ordering::SeqCst) {
+            return Err(STOP_REASON.to_string());
+        }
+        let after = status(repo)?;
+        if after != before {
+            return Err(format!(
+                "the agent changed the repo: {}",
+                changed(&before, &after).join(", ")
+            ));
+        }
+        let parsed = match json_part(&answer) {
+            Ok(json_text) => {
+                // The answer object: go ends with its text, and no run.
+                if let Ok(value) = serde_json::from_str::<Value>(&json_text)
+                    && let Some(text) = value.get("answer").and_then(Value::as_str)
+                {
+                    return Ok(Planned::Answer(text.to_string()));
+                }
+                match Plan::parse(&json_text) {
+                    Ok(plan) => Ok(plan),
+                    Err(faults) => Err(faults),
+                }
+            }
+            Err(why) => Err(vec![why]),
+        };
+        let fault: String = match parsed {
+            Ok(plan) => {
+                let measure = plan.measure();
+                if plan.tasks.len() < 2
+                    || measure.longest <= 0.0
+                    || measure.total / measure.longest >= 1.6
+                {
+                    return Ok(Planned::Plan(plan));
+                }
+                let fault = waiting_fault(&plan, &measure);
+                kept.push((plan, measure));
+                fault
+            }
+            Err(faults) => faults.join("\n"),
+        };
+        if sends >= 3 {
+            return match best_kept(&kept) {
+                Some((plan, measure)) => {
+                    eprintln!(
+                        "dsh-pair: the plan leaves one agent waiting, accepted anyway at best {:.2}x",
+                        measure.best
+                    );
+                    Ok(Planned::Plan(plan.clone()))
+                }
+                None => Err(fault),
+            };
+        }
+        sends += 1;
+        prompt = append_fault(&prompt, &answer, &fault);
+    }
+}
+
+/// The run phase, exactly as [`crate::runcmd`] does it after the plan: the
+/// copies reset to origin/main, the identity of the commits, the board, the
+/// checks of `.dsh-pair.json`, the ServeWorker and pair::run. The on_event
+/// becomes the step lines of the wire.
+fn run_phase(
+    plan: &Plan,
+    repo: &Path,
+    home: &Path,
+    bin: &str,
+    url_a: &str,
+    url_b: &str,
+    check_commands: &[String],
+    limit_min: u64,
+    approvals: &Arc<Approvals>,
+) -> Result<Summary, String> {
+    let hands = Hands::open(repo, home)?;
+    for agent in [Agent::A, Agent::B] {
+        let dir = hands.copy(agent);
+        git(&dir, &["fetch", "origin", "main"])?;
+        hands.reset(agent, "origin/main")?;
+    }
+    for name in ["a", "b", "join"] {
+        let dir = home.join(name);
+        let email = config_get(&dir, "user.email")?;
+        if email.map(|e| e.trim().is_empty()).unwrap_or(true) {
+            git(&dir, &["config", "user.name", "dsh-pair"])?;
+            git(&dir, &["config", "user.email", "dsh-pair@localhost"])?;
+        }
+    }
+    let board = plan
+        .board()
+        .map_err(|e| format!("the plan does not fit the board: {e:?}"))?;
+    let limit = Duration::from_secs(60 * limit_min);
+    let checks: Vec<Check> = check_commands
+        .iter()
+        .map(|command| sandbox_check(home, command, limit))
+        .collect();
+    let worker = ServeWorker {
+        plan: plan.clone(),
+        bin: PathBuf::from(bin),
+        urls: [url_a.to_string(), url_b.to_string()],
+        home: home.to_path_buf(),
+        sessions: home.join("sessions"),
+        limit: Some(limit),
+        approvals: Arc::clone(approvals),
+    };
+    let on_event = |event: &Event| {
+        emit(&OutLine::Step {
+            agent: word(event.agent),
+            task: event.id,
+            title: event.title.clone(),
+            step: event.what.word(),
+            started: event.started,
+        });
+    };
+    crate::pair::run(&hands, board, &worker, &checks, limit, &on_event)
+}
+
 pub fn build_final_text(
     plan: &crate::plan::Plan,
     summary: &crate::pair::Summary,
@@ -19,18 +422,434 @@ pub fn build_final_text(
     minutes: f64,
     stopped: &Option<String>,
 ) -> String {
-    todo!()
+    let done: Vec<usize> = (0..summary.board.len())
+        .filter(|&t| summary.board.state(t) == crate::State::Joined)
+        .collect();
+    let tasks = if done.is_empty() {
+        "tasks done: none".to_string()
+    } else {
+        let list: Vec<String> = done
+            .iter()
+            .map(|&id| {
+                let task = &plan.tasks[id];
+                if task.files.is_empty() {
+                    task.title.clone()
+                } else {
+                    format!("{} ({})", task.title, task.files.join(", "))
+                }
+            })
+            .collect();
+        format!("tasks done: {}", list.join("; "))
+    };
+    // A run that ended with no stop has every join Done: its checks passed.
+    // A run that stopped left a join Conflict or Red: its checks failed.
+    let checks = if checks.is_empty() {
+        "checks: none".to_string()
+    } else {
+        let result = if stopped.is_none() { "passed" } else { "failed" };
+        format!("checks: {} — {result}", checks.join(", "))
+    };
+    let faults = format!(
+        "faults found and fixed: {} reviews, {} fixes",
+        summary.reviews, summary.fixes
+    );
+    let minutes = format!("minutes: {minutes:.1}");
+    let why = match stopped {
+        Some(why) => format!("stopped: {why}"),
+        None => "ran to its end".to_string(),
+    };
+    [tasks, checks, faults, minutes, why].join("\n")
 }
 
-/// The home folder `go` works in: `explicit` when it is given, else the
-/// default home of `home_env` ($HOME), as [`crate::defaults::default_home`].
-/// `exe` (the running program) and `repo` (the repo) are the other inputs
-/// the subcommand carries to it. Err when no home can be found.
 pub fn go_home(
     home_env: Option<String>,
     exe: &std::path::Path,
     repo: &std::path::Path,
     explicit: Option<std::path::PathBuf>,
 ) -> Result<std::path::PathBuf, String> {
-    todo!()
+    if let Some(home) = explicit {
+        return Ok(home);
+    }
+    // exe is the running program: go names no home beside the repo, so it
+    // stays out of the naming; it is carried for the callers' signature.
+    let _ = exe;
+    defaults::default_go_home(home_env, repo)
+}
+
+/// The lock of a home: created with create-new before planning; a second go
+/// in the same home refuses with an Err and no wire. Removed on drop.
+struct Lock(PathBuf);
+
+impl Lock {
+    fn take(home: &Path) -> Result<Lock, String> {
+        let path = home.join("go.lock");
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => Ok(Lock(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+                "another dsh-pair go is running in {}: the home is taken",
+                home.display()
+            )),
+            Err(e) => Err(format!("cannot take {}: {e}", path.display())),
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The incoming approvals of the wire, per agent: (id, outcome) pairs in
+/// arrival order, and whether stdin ended. An ask waits for the pair side;
+/// with stdin ended it fails closed.
+#[derive(Default)]
+struct Approvals {
+    state: Mutex<ApproveState>,
+    wakes: [Condvar; 2],
+}
+
+#[derive(Default)]
+struct ApproveState {
+    queue: [VecDeque<(Value, String)>; 2],
+    closed: [bool; 2],
+}
+
+impl Approvals {
+    /// Queues one approval line for the agent, and wakes its ask.
+    fn push(&self, agent: Agent, id: Value, outcome: String) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.queue[agent.index()].push_back((id, outcome));
+        drop(state);
+        self.wakes[agent.index()].notify_one();
+    }
+
+    /// Queues nothing: stdin ended, every waiting ask fails closed.
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed[0] = true;
+        state.closed[1] = true;
+        drop(state);
+        self.wakes[0].notify_all();
+        self.wakes[1].notify_all();
+    }
+
+    /// The JSON-RPC result of one ask: the outcome the pair side sent for
+    /// the id of the frame, or the oldest outcome when the ids do not match,
+    /// or a rejection when stdin ended with the ask pending.
+    fn answer(&self, agent: Agent, frame: &Value) -> Value {
+        let id = frame.get("id").cloned().unwrap_or(Value::Null);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            let queue = &mut state.queue[agent.index()];
+            let pos = queue
+                .iter()
+                .position(|(qid, _)| *qid == id)
+                .or_else(|| (!queue.is_empty()).then_some(0));
+            if let Some(pos) = pos
+                && let Some((_, outcome)) = queue.remove(pos)
+            {
+                return json!({"outcome": outcome});
+            }
+            if state.closed[agent.index()] {
+                return json!({"outcome": "rejected"});
+            }
+            state = self.wakes[agent.index()].wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
+/// The stdin thread: one JSON line per approval, answered to the agent it
+/// names; every other line is one warning on stderr and the thread goes on.
+fn stdin_reader(approvals: Arc<Approvals>) {
+    let mut lines = std::io::stdin().lock().lines();
+    while let Some(Ok(line)) = lines.next() {
+        let text = line.trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        match parse_in_line(&text) {
+            Ok(InLine::Approval { agent, id, outcome }) => match agent.as_str() {
+                "A" => approvals.push(Agent::A, id, outcome),
+                "B" => approvals.push(Agent::B, id, outcome),
+                other => eprintln!(
+                    "dsh-pair: an approval names the agent {other}: only A and B answer"
+                ),
+            },
+            Err(e) => eprintln!("dsh-pair: {e}"),
+        }
+    }
+    approvals.close();
+}
+
+/// The worker of a pair over the serve client: one serve child per step,
+/// the prompts of [`crate::worker`], the sessions of the home under
+/// `<home>/sessions` so they never show in the user's list, every frame of
+/// the child on the wire, and every ask of the child answered from the wire.
+struct ServeWorker {
+    plan: Plan,
+    bin: PathBuf,
+    urls: [String; 2],
+    home: PathBuf,
+    sessions: PathBuf,
+    limit: Option<Duration>,
+    approvals: Arc<Approvals>,
+}
+
+impl ServeWorker {
+    /// One step of the worker: the serve child of the agent's URL in the
+    /// copy, the prompt as the task, the frames on the wire, the asks from
+    /// the wire. A step refused at once when SIGTERM stopped the run.
+    fn step(&self, agent: Agent, copy: &Path, task_id: usize, prompt: &str) -> Result<String, String> {
+        if STOPPED.load(Ordering::SeqCst) {
+            return Err(STOP_REASON.to_string());
+        }
+        let step = ServeStep {
+            bin: self.bin.clone(),
+            cwd: copy.to_path_buf(),
+            url: self.urls[agent.index()].clone(),
+            sessions_dir: self.sessions.clone(),
+            limit: self.limit,
+        };
+        let word = word(agent);
+        serve_step(
+            &step,
+            prompt,
+            &|_, _, frame| {
+                emit(&OutLine::Frame {
+                    agent: word,
+                    task: Some(task_id),
+                    frame: frame.clone(),
+                })
+            },
+            &|frame| self.approvals.answer(agent, frame),
+        )
+    }
+}
+
+impl Worker for ServeWorker {
+    fn write(&self, agent: Agent, copy: &Path, task: &crate::Task) -> Result<(), String> {
+        let prompt = write_prompt(&self.plan.brief(task.id));
+        self.step(agent, copy, task.id, &prompt)?;
+        Ok(())
+    }
+
+    fn review(
+        &self,
+        agent: Agent,
+        copy: &Path,
+        task: &crate::Task,
+        diff: &str,
+    ) -> Result<Option<String>, String> {
+        let path = self.home.join(format!("review-{}.diff", task.id));
+        std::fs::write(&path, diff).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        let prompt = review_prompt(&self.plan.brief(task.id), &path.display().to_string());
+        let answer = self.step(agent, copy, task.id, &prompt)?;
+        match review_verdict(&answer) {
+            Ok(verdict) => Ok(verdict),
+            Err(why) => {
+                // The answer is not a verdict: it and what is wrong with it
+                // are given back, and the agent is asked only to rewrite it
+                // in the right form; a second bad answer is the Err that
+                // drops the task.
+                let again = review_rewrite_prompt(&answer, &why);
+                let answer = self.step(agent, copy, task.id, &again)?;
+                review_verdict(&answer)
+            }
+        }
+    }
+
+    fn fix(&self, agent: Agent, copy: &Path, task: &crate::Task, report: &str) -> Result<(), String> {
+        let prompt = fix_prompt(&self.plan.brief(task.id), report);
+        self.step(agent, copy, task.id, &prompt)?;
+        Ok(())
+    }
+}
+
+// The planner helpers of `plan`, reused as they are.
+
+/// The waiting fault: one string naming the tasks of the longest chain by
+/// id and title, the minutes and the best number, and the repair guidance.
+fn waiting_fault(plan: &Plan, measure: &Measure) -> String {
+    let chain = measure
+        .chain
+        .iter()
+        .map(|id| format!("task {id} ({})", plan.tasks[*id].title))
+        .collect::<Vec<_>>()
+        .join(" -> ");
+    format!(
+        "the plan leaves an agent waiting: the longest chain is {chain}, \
+         {} of {} minutes, best {:.2}x, under 1.6x; repair it: first a \
+         short task that leaves the signatures with empty bodies, then the \
+         parts in files of their own that need only that short task, and no \
+         chain made only because two tasks share a file",
+        measure.longest, measure.total, measure.best
+    )
+}
+
+/// The kept candidate with the best number: the highest `measure.best`,
+/// and on a tie the first kept.
+fn best_kept(kept: &[(Plan, Measure)]) -> Option<&(Plan, Measure)> {
+    kept.iter().reduce(|best, candidate| {
+        if candidate.1.best > best.1.best {
+            candidate
+        } else {
+            best
+        }
+    })
+}
+
+/// The prompt with the answer and the faults sent back, and the correction
+/// ask: the same append the other faults use.
+fn append_fault(prompt: &str, answer: &str, why: &str) -> String {
+    format!(
+        "{prompt}\n\nYOUR ANSWER\n{answer}\n\nFAULTS\n{why}\n\n\
+         Correct the whole plan and answer with the whole plan in JSON again."
+    )
+}
+
+/// The JSON of the answer: from the first `{` to the last `}`. Err when the
+/// answer has no braces, or a closing brace before the opening one.
+fn json_part(answer: &str) -> Result<String, String> {
+    match (answer.find('{'), answer.rfind('}')) {
+        (Some(start), Some(end)) if end >= start => Ok(answer[start..=end].to_string()),
+        _ => Err("the answer has no JSON".to_string()),
+    }
+}
+
+/// The git status --porcelain lines of `repo`, empty when clean.
+fn status(repo: &Path) -> Result<Vec<String>, String> {
+    let out = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(repo)
+        .output()
+        .map_err(|e| format!("cannot run git in {}: {e}", repo.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git status in {}: {}",
+            repo.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.to_string())
+        .collect())
+}
+
+/// The lines of `after` that are not in `before`: the paths the agent
+/// changed, taken from the status lines.
+fn changed(before: &[String], after: &[String]) -> Vec<String> {
+    after
+        .iter()
+        .filter(|line| !before.contains(line))
+        .map(|line| line[3..].to_string())
+        .collect()
+}
+
+/// The arguments: --repo DIR, --home DIR, --agent-bin FILE, --url-a URL and
+/// --url-b URL, all optional with the defaults of [`crate::defaults`], and
+/// one positional GOAL, required. The one parser of [`crate::args`] reads
+/// them: Err with the usage when the GOAL is missing or a flag's value is
+/// missing, an Err naming the second positional when there are two, and an
+/// Err naming an unknown option with the usage.
+fn parse(args: &[String]) -> Result<(String, Option<PathBuf>, String, String, String, String), String> {
+    let parsed = crate::args::parse(
+        args,
+        &["--repo", "--home", "--agent-bin", "--url-a", "--url-b"],
+        USAGE,
+    )?;
+    let goal = parsed
+        .positional
+        .clone()
+        .ok_or_else(|| USAGE.to_string())?;
+    let repo = match crate::args::last_of(&parsed, "--repo") {
+        Some(repo) => repo,
+        None => defaults::default_repo(&current_dir()?).display().to_string(),
+    };
+    let home = crate::args::last_of(&parsed, "--home").map(PathBuf::from);
+    let bin = match crate::args::last_of(&parsed, "--agent-bin") {
+        Some(bin) => bin,
+        None => defaults::default_agent_bin(&current_exe()?).display().to_string(),
+    };
+    let url_a = crate::args::last_of(&parsed, "--url-a")
+        .unwrap_or_else(|| defaults::DEFAULT_URL_A.to_string());
+    let url_b = crate::args::last_of(&parsed, "--url-b")
+        .unwrap_or_else(|| defaults::DEFAULT_URL_B.to_string());
+    Ok((repo, home, bin, url_a, url_b, goal))
+}
+
+fn current_dir() -> Result<PathBuf, String> {
+    std::env::current_dir().map_err(|e| format!("cannot read the current dir: {e}"))
+}
+
+fn current_exe() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("cannot read the current exe: {e}"))
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = git_out(dir, args)?;
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn config_get(dir: &Path, key: &str) -> Result<Option<String>, String> {
+    let out = git_out(dir, &["config", "--get", key])?;
+    if out.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()));
+    }
+    // git config exits 1 when the key is not set: nothing there.
+    if out.status.code() == Some(1) {
+        return Ok(None);
+    }
+    Err(fail_text(&["config", "--get", key], &out))
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("cannot run git {:?} in {}: {e}", args, dir.display()))
+}
+
+fn fail_text(args: &[&str], out: &std::process::Output) -> String {
+    format!(
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
+}
+
+/// The host and port of an http:// URL, port 80 when it has none; None for
+/// any other URL, which is not checked.
+fn http_target(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let hostport = rest.split(['/', '?', '#']).next()?.to_string();
+    if hostport.is_empty() {
+        return None;
+    }
+    let has_port = hostport.rsplit_once(':').is_some_and(|(_, port)| {
+        !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())
+    });
+    Some(if has_port {
+        hostport
+    } else {
+        format!("{hostport}:80")
+    })
+}
+
+fn connect(target: &str) -> Result<(), String> {
+    let addrs = target.to_socket_addrs().map_err(|e| e.to_string())?;
+    let mut last = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = Some(e.to_string()),
+        }
+    }
+    Err(last.unwrap_or_else(|| "no address".to_string()))
 }

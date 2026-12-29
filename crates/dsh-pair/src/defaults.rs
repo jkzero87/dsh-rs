@@ -15,6 +15,72 @@ pub fn default_home(home_env: Option<String>) -> Result<PathBuf, String> {
     }
 }
 
+/// The default home of `go`, without `--home`: `$HOME/dsh-pair-home` when it
+/// holds a clone `a` whose git origin (`git -C <home>/a remote get-url origin`)
+/// is the repo — the copies are clones of the local folder, so their origin is
+/// that path, never the GitHub address of the repo — and the origin equals the
+/// canonical full path of `repo`; else
+/// `$HOME/dsh-pair-homes/<repo-dir-name>-<16 hex of the FNV-1a 64 hash of the
+/// canonical repo path>`. Err when HOME is missing or the repo has no
+/// canonical path.
+pub fn default_go_home(home_env: Option<String>, repo: &Path) -> Result<PathBuf, String> {
+    let home = match home_env {
+        Some(home) if !home.trim().is_empty() => PathBuf::from(home),
+        _ => return Err("HOME is missing: the default home is $HOME/dsh-pair-home".to_string()),
+    };
+    let candidate = home.join("dsh-pair-home");
+    let a = candidate.join("a");
+    if a.exists() {
+        let origin = std::process::Command::new("git")
+            .args(["-C"])
+            .arg(&a)
+            .args(["remote", "get-url", "origin"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+        if let Some(origin) = origin
+            && origin_is_repo(&origin, repo)
+        {
+            return Ok(candidate);
+        }
+    }
+    let canonical = std::fs::canonicalize(repo)
+        .map_err(|e| format!("cannot make {} canonical: {e}", repo.display()))?;
+    let name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".to_string());
+    Ok(home.join("dsh-pair-homes").join(format!("{name}-{}", fnv1a64(&canonical))))
+}
+
+/// True when the git origin of a clone of `repo` is that repo: the origin is
+/// the canonical full path of `repo`, or a path that canonicalizes to it. A
+/// GitHub address never equals the local path, so it falls to the hashed home.
+fn origin_is_repo(origin: &str, repo: &Path) -> bool {
+    let canonical = match std::fs::canonicalize(repo) {
+        Ok(canonical) => canonical,
+        Err(_) => return false,
+    };
+    if origin == canonical.to_string_lossy().as_ref() {
+        return true;
+    }
+    let path = Path::new(origin);
+    std::fs::canonicalize(path).is_ok_and(|origin| origin == canonical)
+}
+
+/// The FNV-1a 64-bit hash of the canonical path's bytes, hex encoded, as the
+/// snapshot git dirs name themselves: deterministic across runs and processes.
+fn fnv1a64(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in text.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
 /// The default agent-bin: the file dsh-rs in the directory of the running
 /// program, `exe`.
 pub fn default_agent_bin(exe: &Path) -> PathBuf {
