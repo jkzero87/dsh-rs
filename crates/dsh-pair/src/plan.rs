@@ -4,8 +4,13 @@
 //! it finds, so the model can read them and correct its own plan.
 //!
 //! The id of a task is its place in the list, from 0. `needs` may be missing
-//! (empty), `review` may be missing (true), `gives` may be missing (empty) and
-//! unknown fields are a fault.
+//! (empty), `review` may be missing (true), `gives` may be missing (empty),
+//! `proves` may be missing (none) and unknown fields are a fault.
+//!
+//! A task may `prove` another one: it writes the tests of the task it proves,
+//! from the signatures the proved task leaves. The proved task must be a
+//! lower id, must not be in `needs`, must not prove another task itself, must
+//! not share a file with the proving task and must say what it gives.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path};
@@ -32,6 +37,9 @@ pub struct PlanTask {
     /// need it; empty when missing.
     #[serde(default)]
     pub gives: String,
+    /// The id of the task whose code this task tests; none when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proves: Option<usize>,
 }
 
 fn default_review() -> bool {
@@ -83,6 +91,52 @@ impl Plan {
                 ));
             }
         }
+        // The faults of proves, one per proving task in id order: the proved
+        // task must be a lower id, must not be in needs, must not prove
+        // another task itself, and must not share a file with this one. A
+        // prove that is not a lower id already has its fault and the other
+        // checks of that task are skipped.
+        for (id, task) in plan.tasks.iter().enumerate() {
+            let Some(n) = task.proves else {
+                continue;
+            };
+            if n >= id {
+                faults.push(format!("task {id}: proves {n} is not a lower id"));
+                continue;
+            }
+            if task.needs.contains(&n) {
+                faults.push(format!("task {id}: proves {n} is also in needs"));
+            }
+            if plan.tasks[n].proves.is_some() {
+                faults.push(format!("task {id}: task {n} proves another task"));
+            }
+            for file in task.files.iter().filter(|f| plan.tasks[n].files.contains(f)) {
+                faults.push(format!("task {id}: shares file {file} with task {n}"));
+            }
+        }
+        // A task that another task proves must say what it gives, the way a
+        // task that another task needs must: one fault on the proved task,
+        // naming the tasks that prove it.
+        let mut provers: Vec<Vec<usize>> = vec![Vec::new(); plan.tasks.len()];
+        for (id, task) in plan.tasks.iter().enumerate() {
+            if let Some(n) = task.proves
+                && n < id
+            {
+                provers[n].push(id);
+            }
+        }
+        for (id, tasks) in provers.iter().enumerate() {
+            if !tasks.is_empty() && plan.tasks[id].gives.trim().is_empty() {
+                let list = tasks
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                faults.push(format!(
+                    "task {id}: tasks {list} prove it but it does not say what it gives"
+                ));
+            }
+        }
         if faults.is_empty() {
             Ok(plan)
         } else {
@@ -90,7 +144,8 @@ impl Plan {
         }
     }
 
-    /// One [`Board::add`] per task, in order.
+    /// One [`Board::add`] per task, in order, and then [`Board::set_proves`]
+    /// for every task that proves one.
     pub fn board(&self) -> Result<Board, BoardError> {
         let mut board = Board::new();
         for task in &self.tasks {
@@ -101,6 +156,11 @@ impl Plan {
                 task.review,
             )?;
         }
+        for (id, task) in self.tasks.iter().enumerate() {
+            if let Some(n) = task.proves {
+                board.set_proves(id, n)?;
+            }
+        }
         Ok(board)
     }
 
@@ -109,7 +169,9 @@ impl Plan {
     /// left out. The two give parts have different headings, so they cannot
     /// be mixed up: "ALREADY DONE BY OTHER TASKS" lists what the task
     /// receives from the tasks it needs, "YOU MUST LEAVE" lists what it
-    /// must leave itself.
+    /// must leave itself. A task that proves another is told the code of
+    /// that task is written now from the same signatures, and a task that
+    /// is proved is told which test file to leave alone.
     pub fn brief(&self, id: usize) -> String {
         let task = &self.tasks[id];
         let mut parts: Vec<String> = Vec::new();
@@ -124,6 +186,14 @@ impl Plan {
                 .join("\n");
             parts.push(format!(
                 "YOUR FILES\n{files}\nChange only these files. Another agent may be changing the others right now."
+            ));
+        }
+        // A task that proves this one writes its tests right now: name its
+        // files and leave them alone.
+        if let Some(t) = (0..self.tasks.len()).find(|t| self.tasks[*t].proves == Some(id)) {
+            let files = self.tasks[t].files.join(", ");
+            parts.push(format!(
+                "THE TESTS OF THIS TASK\nAnother agent is writing the tests of this task right now, in {files}. Leave {files} alone: do not write or change them."
             ));
         }
         if !task.needs.is_empty() {
@@ -143,6 +213,15 @@ impl Plan {
                 done.push_str(&format!("\n{gives}"));
             }
             parts.push(done);
+        }
+        // A task that proves another: its title, request and gives, and the
+        // rules of the tests.
+        if let Some(n) = task.proves {
+            let other = &self.tasks[n];
+            parts.push(format!(
+                "ANOTHER AGENT WRITES THE CODE\nAnother agent is writing the code of task {n} right now, from the same signatures.\nTask {n}: {}\n{}\nThe signatures it leaves:\n{}\nWrite the tests of task {n}: they must compile and check what its request promises, not how it works inside. They may fail until the code of task {n} is joined, and that is expected. Never write the code of task {n}.",
+                other.title, other.request, other.gives
+            ));
         }
         if !task.gives.trim().is_empty() {
             parts.push(format!(

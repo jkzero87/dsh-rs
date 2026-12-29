@@ -1,6 +1,7 @@
 //! The plan tests: what `Plan::parse` accepts and rejects, the defaults,
-//! the board a plan makes, the measure, and a whole plan driven through
-//! the board until every task is Joined.
+//! the board a plan makes, the measure, a whole plan driven through the
+//! board until every task is Joined, and the proves faults, the proves
+//! briefs and a whole proving plan driven by one agent alone.
 
 use dsh_pair::plan::Plan;
 use dsh_pair::{Agent, Order, State};
@@ -361,4 +362,156 @@ Use these names and signatures exactly as written:
 - seed: fn seed() -> Seed
   fn seed_all() -> Vec<Seed>"#
     );
+}
+
+#[test]
+fn every_prove_fault_is_found() {
+    // proves is not a lower id.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1},
+      {"title": "t1", "request": "r", "files": ["b.rs"], "minutes": 1, "proves": 1}
+    ]}"#;
+    assert_eq!(
+        Plan::parse(text).unwrap_err(),
+        vec!["task 1: proves 1 is not a lower id"]
+    );
+    // proves is also in needs.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "fn a()"},
+      {"title": "t1", "request": "r", "files": ["b.rs"], "needs": [0], "minutes": 1, "proves": 0}
+    ]}"#;
+    assert_eq!(
+        Plan::parse(text).unwrap_err(),
+        vec!["task 1: proves 0 is also in needs"]
+    );
+    // the proved task itself proves another.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "fn a()"},
+      {"title": "t1", "request": "r", "files": ["b.rs"], "minutes": 1, "gives": "fn b()", "proves": 0},
+      {"title": "t2", "request": "r", "files": ["c.rs"], "minutes": 1, "proves": 1}
+    ]}"#;
+    assert_eq!(
+        Plan::parse(text).unwrap_err(),
+        vec!["task 2: task 1 proves another task"]
+    );
+    // the two share a file.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "fn a()"},
+      {"title": "t1", "request": "r", "files": ["a.rs"], "minutes": 1, "proves": 0}
+    ]}"#;
+    assert_eq!(
+        Plan::parse(text).unwrap_err(),
+        vec!["task 1: shares file a.rs with task 0"]
+    );
+    // the proved task has empty gives.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1},
+      {"title": "t1", "request": "r", "files": ["b.rs"], "minutes": 1, "proves": 0}
+    ]}"#;
+    assert_eq!(
+        Plan::parse(text).unwrap_err(),
+        vec!["task 0: tasks 1 prove it but it does not say what it gives"]
+    );
+    // A plan that proves a task with gives and no other fault parses.
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "sign", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "fn a()"},
+      {"title": "code", "request": "r", "files": ["b.rs"], "needs": [0], "minutes": 1, "gives": "fn b()"},
+      {"title": "tests", "request": "r", "files": ["t.rs"], "proves": 1, "minutes": 1}
+    ]}"#;
+    assert!(Plan::parse(text).is_ok());
+}
+
+#[test]
+fn one_agent_alone_still_finishes_a_plan_with_a_proving_task() {
+    let text = r#"{"goal": "g", "tasks": [
+      {"title": "sign", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "fn a()", "review": false},
+      {"title": "code", "request": "r", "files": ["b.rs"], "needs": [0], "minutes": 1, "gives": "fn b()", "review": false},
+      {"title": "tests", "request": "r", "files": ["t.rs"], "proves": 1, "minutes": 1, "review": false}
+    ]}"#;
+    let plan = Plan::parse(text).unwrap();
+    let mut b = plan.board().unwrap();
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        assert!(rounds < 50, "the drive does not end");
+        // Only A acts: B never comes. A wrote the code of task 1 and has
+        // nothing else to write, so the proving task 2 falls back to A.
+        let mut acted = false;
+        match b.next(Agent::A) {
+            Order::Write(id) => {
+                b.start(Agent::A, Order::Write(id)).unwrap();
+                b.written(id, vec![]).unwrap();
+                acted = true;
+            }
+            Order::Review(id) => {
+                b.start(Agent::A, Order::Review(id)).unwrap();
+                b.reviewed(id, false).unwrap();
+                acted = true;
+            }
+            Order::Fix(id) => {
+                b.start(Agent::A, Order::Fix(id)).unwrap();
+                b.fixed(id).unwrap();
+                acted = true;
+            }
+            Order::Wait => {}
+        }
+        if !acted {
+            match b.next_join() {
+                Some(join) => b.joined(join).unwrap(),
+                None => break,
+            }
+        }
+    }
+    assert_eq!(b.len(), 3);
+    for id in 0..b.len() {
+        assert_eq!(b.state(id), State::Joined, "task {id} is not Joined");
+    }
+}
+
+#[test]
+fn the_two_briefs_carry_their_new_proves_parts() {
+    let text = r#"{"goal": "ship", "tasks": [
+      {"title": "sign", "request": "make the signatures", "files": ["src/sig.rs"], "minutes": 1, "gives": "fn a() -> u32"},
+      {"title": "code", "request": "write the bodies", "files": ["src/code.rs"], "needs": [0], "minutes": 1, "gives": "fn b() -> u32"},
+      {"title": "tests", "request": "write the tests", "files": ["tests/code.rs"], "proves": 1, "minutes": 1}
+    ]}"#;
+    let plan = Plan::parse(text).unwrap();
+    // The proving task: the code of task 1 is written now from the same
+    // signatures, with its title, request and gives, and the rules of the
+    // tests.
+    let proving = plan.brief(2);
+    assert!(proving.contains("ANOTHER AGENT WRITES THE CODE"), "{proving}");
+    assert!(
+        proving.contains("Another agent is writing the code of task 1 right now, from the same signatures."),
+        "{proving}"
+    );
+    assert!(proving.contains("Task 1: code"), "{proving}");
+    assert!(proving.contains("write the bodies"), "{proving}");
+    assert!(proving.contains("The signatures it leaves:\nfn b() -> u32"), "{proving}");
+    assert!(
+        proving.contains("they must compile and check what its request promises, not how it works inside"),
+        "{proving}"
+    );
+    assert!(
+        proving.contains("They may fail until the code of task 1 is joined, and that is expected."),
+        "{proving}"
+    );
+    assert!(proving.contains("Never write the code of task 1."), "{proving}");
+    // The proved task: which test file is written now, and to leave it
+    // alone.
+    let proved = plan.brief(1);
+    assert!(proved.contains("THE TESTS OF THIS TASK"), "{proved}");
+    assert!(
+        proved.contains("Another agent is writing the tests of this task right now, in tests/code.rs."),
+        "{proved}"
+    );
+    assert!(
+        proved.contains("Leave tests/code.rs alone: do not write or change them."),
+        "{proved}"
+    );
+    // A task that proves nothing and is proved by nothing keeps the brief
+    // of today.
+    let plain = plan.brief(0);
+    assert!(!plain.contains("ANOTHER AGENT WRITES THE CODE"), "{plain}");
+    assert!(!plain.contains("THE TESTS OF THIS TASK"), "{plain}");
 }

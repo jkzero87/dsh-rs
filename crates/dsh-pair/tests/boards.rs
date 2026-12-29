@@ -1,6 +1,7 @@
 //! The rules on whole boards: the file-order and tie scenarios, the fault on
 //! top of a second writing, two failed joins, the three states of a dropped
-//! session, and one random run of 10,000 boards with a fixed seed.
+//! session, the proves scenarios, and one random run of 10,000 boards with a
+//! fixed seed.
 
 use dsh_pair::replay::{self, Choices, ReplayTask};
 use dsh_pair::{Agent, Board, Join, Order, State};
@@ -289,4 +290,65 @@ fn ten_thousand_random_boards_hold_the_invariants() {
             }
         }
     }
+}
+
+#[test]
+fn a_proving_task_and_what_it_proves_are_written_at_the_same_time_by_different_agents() {
+    let mut b = Board::new();
+    add(&mut b, &["code.rs"], vec![], false); // 0, the code
+    add(&mut b, &["tests.rs"], vec![], false); // 1, the tests
+    b.set_proves(1, 0).unwrap();
+    // A takes the code, the lowest id. The tests are offered to B, the
+    // agent that did not write the code, while A is still writing it.
+    assert_eq!(b.next(Agent::A), Order::Write(0));
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    assert_eq!(b.next(Agent::B), Order::Write(1));
+    b.start(Agent::B, Order::Write(1)).unwrap();
+    // Both are writing at the same time, by different agents.
+    assert_eq!(b.state(0), State::Writing);
+    assert_eq!(b.state(1), State::Writing);
+    assert_eq!(b.writer(0), Some(Agent::A));
+    assert_eq!(b.writer(1), Some(Agent::B));
+    // Neither blocks the other: the proves relation never ties them.
+    b.written(0, vec![]).unwrap();
+    b.written(1, vec![]).unwrap();
+    assert_eq!(b.state(0), State::ToJoin);
+    assert_eq!(b.state(1), State::ToJoin);
+    assert_eq!(b.line(Agent::A), &[0]);
+    assert_eq!(b.line(Agent::B), &[1]);
+}
+
+#[test]
+fn the_tests_never_join_before_what_they_prove_also_when_it_fails_its_join() {
+    let mut b = Board::new();
+    add(&mut b, &["code.rs"], vec![], false); // 0, the code
+    add(&mut b, &["tests.rs"], vec![], false); // 1, the tests
+    b.set_proves(1, 0).unwrap();
+    // B writes the code, A writes the tests: the tests are offered to the
+    // agent that did not write the code.
+    assert_eq!(b.next(Agent::B), Order::Write(0));
+    b.start(Agent::B, Order::Write(0)).unwrap();
+    assert_eq!(b.next(Agent::A), Order::Write(1));
+    b.start(Agent::A, Order::Write(1)).unwrap();
+    b.written(0, vec![]).unwrap(); // line B [0], ToJoin
+    b.written(1, vec![]).unwrap(); // line A [1], ToJoin
+    // The tests cannot join while the code is not Joined: only B's line
+    // has a start.
+    assert_eq!(b.next_join(), Some(Join { agent: Agent::B, count: 1 }));
+    // The code fails its first join: it goes to ToFix, and the tests are
+    // still not joinable.
+    b.join_failed(Join { agent: Agent::B, count: 1 }).unwrap();
+    assert_eq!(b.state(0), State::ToFix);
+    assert_eq!(b.next_join(), None);
+    // B fixes the code: the join carries it again, still without the
+    // tests, which wait for what they prove to be Joined.
+    b.start(Agent::B, Order::Fix(0)).unwrap();
+    b.fixed(0).unwrap();
+    assert_eq!(b.next_join(), Some(Join { agent: Agent::B, count: 2 }));
+    b.joined(Join { agent: Agent::B, count: 2 }).unwrap();
+    assert_eq!(b.state(0), State::Joined);
+    // Now the tests join, after what they prove.
+    assert_eq!(b.next_join(), Some(Join { agent: Agent::A, count: 1 }));
+    b.joined(Join { agent: Agent::A, count: 1 }).unwrap();
+    assert_eq!(b.state(1), State::Joined);
 }

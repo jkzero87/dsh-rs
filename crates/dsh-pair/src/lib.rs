@@ -28,6 +28,15 @@
 //! tasks on the same file keep their order. The writer of a Stuck task gets
 //! only Review or Wait. An agent that is writing, reviewing or fixing gets
 //! Wait.
+//!
+//! A task that proves another (its tests) is offered to the agent that did
+//! not write what it proves, and a proved task to the agent that did not
+//! write its tests; the agent that wrote one side gets the other side only
+//! when it has nothing else to write, so nobody is ever blocked by this rule.
+//! The proved task never ties a proving task in 3 and 4: a proving task is
+//! written and reviewed while what it proves is still open. A proving task
+//! joins only after what it proves has joined, or in the same join with it
+//! before it ([`Board::next_join`]).
 
 pub mod args;
 pub mod hands;
@@ -127,6 +136,9 @@ pub struct Task {
     pub needs: Vec<usize>,
     /// Whether the other agent reviews it after it is written.
     pub review: bool,
+    /// The id of the task whose code this task tests, set by
+    /// [`Board::set_proves`]; none by default.
+    pub proves: Option<usize>,
 }
 
 /// A join: the first `count` entries of one agent's line.
@@ -141,6 +153,8 @@ pub struct Join {
 pub enum BoardError {
     /// add: the need is not a lower id.
     Need(usize),
+    /// set_proves: the proved task is not a lower id.
+    Prove(usize),
     /// The task is in this state and the call does not fit it.
     State { id: usize, state: State },
     /// start was given Wait, which cannot be started.
@@ -182,11 +196,23 @@ impl Board {
             files,
             needs,
             review,
+            proves: None,
         });
         self.states.push(State::Ready);
         self.writers.push(None);
         self.join_fails.push(0);
         Ok(id)
+    }
+
+    /// Sets the task `id` proves: the id of the task whose code it tests.
+    /// Err when `by` is not a lower id. [`Board::add`] stays as it is and
+    /// leaves proves none.
+    pub fn set_proves(&mut self, id: usize, by: usize) -> Result<(), BoardError> {
+        if by >= id {
+            return Err(BoardError::Prove(by));
+        }
+        self.tasks[id].proves = Some(by);
+        Ok(())
     }
 
     pub fn task(&self, id: usize) -> &Task {
@@ -244,9 +270,14 @@ impl Board {
         }
         // 3 then 4 over the Ready tasks in id order: Write a task tied to
         // open tasks, all written by this agent; else Write a task tied to no
-        // open task.
+        // open task. A proves partner never ties a task. The agent that
+        // wrote one side of the proves relation of a task gets that task
+        // only when it has nothing else to write: the first two scans take
+        // the preferred tasks, the last two the ones it wrote for.
         let mut tied = None;
         let mut free = None;
+        let mut tied_written = None;
+        let mut free_written = None;
         for t in 0..self.tasks.len() {
             if self.states[t] != State::Ready || self.blocked(t) {
                 continue;
@@ -254,18 +285,33 @@ impl Board {
             let open: Vec<usize> = self
                 .tied(t)
                 .into_iter()
-                .filter(|u| self.states[*u].is_open())
+                .filter(|u| self.states[*u].is_open() && self.proves_partner(t) != Some(*u))
                 .collect();
+            let written = self.proves_partner(t).is_some_and(|u| self.writers[u] == Some(agent));
             if open.is_empty() {
-                free.get_or_insert(t);
+                if written {
+                    free_written.get_or_insert(t);
+                } else {
+                    free.get_or_insert(t);
+                }
             } else if open.iter().all(|u| self.writers[*u] == Some(agent)) {
-                tied.get_or_insert(t);
+                if written {
+                    tied_written.get_or_insert(t);
+                } else {
+                    tied.get_or_insert(t);
+                }
             }
         }
         if let Some(id) = tied {
             return Order::Write(id);
         }
         if let Some(id) = free {
+            return Order::Write(id);
+        }
+        if let Some(id) = tied_written {
+            return Order::Write(id);
+        }
+        if let Some(id) = free_written {
             return Order::Write(id);
         }
         Order::Wait
@@ -349,12 +395,14 @@ impl Board {
     }
 
     /// The join to run now: for each line, the longest start where every
-    /// task is ToJoin and no id appears again after it; of the two lines, the
-    /// one whose first id is lower. None when no line has such a start.
+    /// task is ToJoin, no id appears again after it, and a proving task has
+    /// what it proves Joined or before it in the same start; of the two
+    /// lines, the one whose first id is lower. None when no line has such a
+    /// start.
     pub fn next_join(&self) -> Option<Join> {
         let starts = [
-            longest_start(&self.lines[0], &self.states),
-            longest_start(&self.lines[1], &self.states),
+            longest_start(&self.lines[0], &self.states, &self.tasks),
+            longest_start(&self.lines[1], &self.states, &self.tasks),
         ];
         match starts {
             [0, 0] => None,
@@ -510,23 +558,38 @@ impl Board {
             .collect()
     }
 
+    /// The proves partner of `id`: the task it proves, or the task that
+    /// proves it. A plan never gives a task both roles.
+    fn proves_partner(&self, id: usize) -> Option<usize> {
+        if let Some(n) = self.tasks[id].proves {
+            return Some(n);
+        }
+        (0..self.tasks.len()).find(|u| self.tasks[*u].proves == Some(id))
+    }
+
     fn push_to_line(&mut self, id: usize) {
         let writer = self.writers[id].expect("a written task has a writer");
         self.lines[writer.index()].push(id);
     }
 }
 
-/// The longest start of the line where every task is ToJoin and no id
-/// appears again after the start.
-fn longest_start(line: &[usize], states: &[State]) -> usize {
+/// The longest start of the line where every task is ToJoin, no id appears
+/// again after the start, and a proving task has what it proves Joined or
+/// before it in the start: a proving task joins only after what it proves
+/// has joined, or in the same start with it before it.
+fn longest_start(line: &[usize], states: &[State], tasks: &[Task]) -> usize {
     (0..=line.len())
         .filter(|&count| {
-            line[..count]
-                .iter()
-                .all(|id| states[*id] == State::ToJoin)
+            line[..count].iter().all(|id| states[*id] == State::ToJoin)
                 && !line[count..]
                     .iter()
                     .any(|id| line[..count].contains(id))
+                && line[..count].iter().enumerate().all(|(i, id)| {
+                    match tasks[*id].proves {
+                        None => true,
+                        Some(n) => states[n] == State::Joined || line[..i].contains(&n),
+                    }
+                })
         })
         .max()
         .unwrap_or(0)
