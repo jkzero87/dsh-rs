@@ -6668,6 +6668,15 @@ fn pair_running_data() -> super::pair_view::PairData {
     }
 }
 
+/// The finished phase: a run with result.json — the finished screen of
+/// today, with its New goal button in the header.
+fn pair_finished_data() -> super::pair_view::PairData {
+    super::pair_view::PairData {
+        phase: super::pair_run::Phase::Run,
+        screen: Some(pair_data_8_tasks()),
+    }
+}
+
 /// The Two agents screen flow layout: a phase's pieces render at one window
 /// size with nothing outside the window and nothing over another one. The
 /// data is injected as [`pair_run_data`] injects the run's. `keys` are the
@@ -6858,6 +6867,43 @@ async fn the_pair_running_screen_fits_at_1200x800_and_at_600x400(
                 "pair-card-b",
                 "pair-tasks",
                 "pair-stop",
+            ],
+            &[
+                "pair-header",
+                "pair-lanes",
+                "pair-legend",
+                "pair-card-a",
+                "pair-card-b",
+                "pair-tasks",
+            ],
+        )
+        .await;
+    }
+}
+
+/// Two agents second run: the finished run with its New goal button in the
+/// header — at 1200x800 and at 600x400.
+#[gpui_kit::test]
+async fn the_pair_finished_screen_shows_the_new_goal_button_at_1200x800_and_at_600x400(
+    cx: &mut TestAppContext,
+) {
+    for (width, height) in [(1200., 800.), (600., 400.)] {
+        pair_phase_fits(
+            cx,
+            width,
+            height,
+            pair_finished_data(),
+            &[
+                "pair-panel",
+                "pair-header",
+                "pair-lanes",
+                "pair-lane-a",
+                "pair-lane-b",
+                "pair-legend",
+                "pair-card-a",
+                "pair-card-b",
+                "pair-tasks",
+                "pair-new-goal",
             ],
             &[
                 "pair-header",

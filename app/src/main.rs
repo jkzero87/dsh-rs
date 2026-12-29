@@ -683,8 +683,21 @@ struct ChatView {
     /// clicking elsewhere cancels the ask.
     pair_stop_ask: bool,
     /// Two agents screen flow: one error line of a failed spawn (no
-    /// binary), in the card; `None` shows none.
+    /// binary), in the card; `None` shows none. A Stop that answers
+    /// `Ok(false)` shows "could not stop the run" here too.
     pair_spawn_error: Option<String>,
+    /// Two agents second run: the goal box of the New goal button, open
+    /// over a finished or died run. It deletes nothing; it goes away when
+    /// a new plan starts (the phase leaves the run and the died tail) and
+    /// when the panel closes, back to the run.
+    pair_goal_box_open: bool,
+    /// Two agents second run: whether the goal text box is empty — the
+    /// Plan button is off then. A change of the box updates it.
+    pair_goal_empty: bool,
+    /// Two agents second run: a Plan or Start click is pending — the
+    /// button is off from the click until the phase changes or an error
+    /// comes back.
+    pair_action_pending: bool,
     /// The context detail task: whether the CONTEXT cell's detail block is
     /// open, inside the dock directly above the two cells. A click on the
     /// CONTEXT cell toggles it; closed is the default, and then nothing
@@ -1023,11 +1036,17 @@ impl ChatView {
             pair_data: None,
             pair_token: 0,
             // Two agents screen flow: the goal box starts empty, the folder
-            // as computed above, no Stop ask and no spawn error.
-            pair_goal_input,
+            // as computed above, no Stop ask and no spawn error. The clone
+            // is the subscription's handle: Entity is a cheap handle.
+            pair_goal_input: pair_goal_input.clone(),
             pair_folder,
             pair_stop_ask: false,
             pair_spawn_error: None,
+            // Two agents second run: the goal box closed, the goal empty
+            // and no click pending.
+            pair_goal_box_open: false,
+            pair_goal_empty: true,
+            pair_action_pending: false,
             // The context detail task: the detail block starts closed.
             context_detail_open: false,
             // File panel part 1: the panel starts closed.
@@ -1156,6 +1175,19 @@ impl ChatView {
             move |this: &mut ChatView, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.on_session_search_changed(window, cx);
+                }
+            }
+        })
+        .detach();
+
+        // Two agents second run: every edit of the goal box updates
+        // `pair_goal_empty` and repaints, so the Plan button is off exactly
+        // while the goal is empty.
+        cx.subscribe_in(&pair_goal_input, window, {
+            move |this: &mut ChatView, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.pair_goal_empty = this.pair_goal_input.read(cx).value().is_empty();
+                    cx.notify();
                 }
             }
         })
@@ -2009,6 +2041,23 @@ impl ChatView {
                     .await;
                 let keep = weak.update(cx, |view, cx| {
                     if view.pair_open && view.pair_token == token {
+                        // A phase change turns the Plan and Start buttons
+                        // back on, and the goal box goes away when a new
+                        // plan starts — any phase that is not the run or
+                        // the died tail.
+                        if view
+                            .pair_data
+                            .as_ref()
+                            .is_some_and(|old| old.phase != data.phase)
+                        {
+                            view.pair_action_pending = false;
+                            if !matches!(
+                                data.phase,
+                                pair_run::Phase::Run | pair_run::Phase::Died { .. }
+                            ) {
+                                view.pair_goal_box_open = false;
+                            }
+                        }
                         view.pair_data = Some(data);
                         cx.notify();
                         true
@@ -2031,10 +2080,17 @@ impl ChatView {
     /// Two agents screen flow: the Plan button — `dsh-pair plan --repo
     /// FOLDER GOAL` in a session of its own (the spawn is pair_launch's).
     /// The goal rides from the text box; a spawn failure (no binary) is one
-    /// error line in the card and the goal stays in the box.
+    /// error line in the card and the goal stays in the box. The click
+    /// works once: the button is off from the click until the phase
+    /// changes or an error comes back, and it is off while the goal is
+    /// empty.
     fn pair_plan(&mut self, cx: &mut Context<Self>) {
         let goal = self.pair_goal_input.read(cx).value().to_string();
+        if goal.is_empty() || self.pair_action_pending {
+            return;
+        }
         self.pair_spawn_error = None;
+        self.pair_action_pending = true;
         let home = pair_home();
         let repo = std::path::PathBuf::from(self.pair_folder.clone());
         let bin = cli::resolve_pair();
@@ -2049,6 +2105,8 @@ impl ChatView {
             view.update(cx, |view, cx| {
                 if let Err(e) = result {
                     view.pair_spawn_error = Some(e);
+                    // An error came back: the button is on again.
+                    view.pair_action_pending = false;
                 }
                 cx.notify();
             });
@@ -2059,8 +2117,14 @@ impl ChatView {
     /// Two agents screen flow: the Start button of the ready card —
     /// `dsh-pair run --repo FOLDER` in a session of its own, its output in
     /// the home's run.log. A spawn failure is one error line in the card.
+    /// The click works once: the button is off from the click until the
+    /// phase changes or an error comes back.
     fn pair_start(&mut self, cx: &mut Context<Self>) {
+        if self.pair_action_pending {
+            return;
+        }
         self.pair_spawn_error = None;
+        self.pair_action_pending = true;
         let home = pair_home();
         let repo = std::path::PathBuf::from(self.pair_folder.clone());
         let bin = cli::resolve_pair();
@@ -2075,11 +2139,22 @@ impl ChatView {
             view.update(cx, |view, cx| {
                 if let Err(e) = result {
                     view.pair_spawn_error = Some(e);
+                    // An error came back: the button is on again.
+                    view.pair_action_pending = false;
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Two agents second run: the New goal button of a finished or died
+    /// run — the goal box opens over that run and deletes nothing. It goes
+    /// away when a new plan starts (the read loop clears it when the phase
+    /// leaves the run) and when the panel closes, back to the run.
+    fn pair_new_goal(&mut self, cx: &mut Context<Self>) {
+        self.pair_goal_box_open = true;
+        cx.notify();
     }
 
     /// Two agents screen flow: the Discard button — removes plan.json and
@@ -2119,7 +2194,9 @@ impl ChatView {
     /// click asks — the button becomes a confirmation; the confirming click
     /// stops (pair_launch reads the pid from run.json, checks /proc comm and
     /// sends SIGTERM to the process group only for dsh-pair). Closing the
-    /// panel or clicking elsewhere cancels the ask.
+    /// panel or clicking elsewhere cancels the ask. When the stop answers
+    /// `Ok(false)` — the comm check refused — the card says "could not stop
+    /// the run".
     fn pair_stop(&mut self, cx: &mut Context<Self>) {
         if !self.pair_stop_ask {
             self.pair_stop_ask = true;
@@ -2138,9 +2215,7 @@ impl ChatView {
                 return;
             };
             view.update(cx, |view, cx| {
-                if let Err(e) = result {
-                    view.pair_spawn_error = Some(e);
-                }
+                view.pair_spawn_error = stop_message(result);
                 cx.notify();
             });
         })
@@ -3830,10 +3905,13 @@ impl Render for ChatView {
                 self.pair_panel_open = true;
                 self.pair_data = None;
                 self.pair_token += 1;
-                // A fresh opening starts without a Stop ask and without an
-                // old spawn error.
+                // A fresh opening starts without a Stop ask, without an
+                // old spawn error, without the goal box over a run and
+                // without a pending Plan or Start click.
                 self.pair_stop_ask = false;
                 self.pair_spawn_error = None;
+                self.pair_goal_box_open = false;
+                self.pair_action_pending = false;
                 if self.client.is_some() {
                     self.start_pair_read(cx);
                 }
@@ -3843,8 +3921,11 @@ impl Render for ChatView {
                 chat_column.child(pair_view::panel(self, &weak, &probe, window_width));
         } else if self.pair_panel_open {
             self.pair_panel_open = false;
-            // Closing the panel cancels the Stop ask.
+            // Closing the panel cancels the Stop ask and goes back to the
+            // run: the goal box closes with it.
             self.pair_stop_ask = false;
+            self.pair_goal_box_open = false;
+            self.pair_action_pending = false;
         }
 
         // File panel part 1: the panel's place — a child of `body` after
@@ -4022,6 +4103,17 @@ fn pair_home() -> std::path::PathBuf {
     std::env::var_os("HOME")
         .map(|home| std::path::Path::new(&home).join("dsh-pair-home"))
         .unwrap_or_else(|| std::path::PathBuf::from("dsh-pair-home"))
+}
+
+/// Two agents second run: what the card says after a Stop — `None` when the
+/// group kill was sent (`Ok(true)`), "could not stop the run" when the
+/// comm check refused (`Ok(false)`), the spawn's error on `Err`.
+fn stop_message(result: Result<bool, String>) -> Option<String> {
+    match result {
+        Ok(true) => None,
+        Ok(false) => Some("could not stop the run".to_string()),
+        Err(e) => Some(e),
+    }
 }
 
 // ---------------------------------------------------------------------------

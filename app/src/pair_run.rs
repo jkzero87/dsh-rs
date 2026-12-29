@@ -581,32 +581,40 @@ pub fn log_tail(text: &str, max: usize) -> Vec<String> {
 /// What the Two agents screen shows, in the order of precedence.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Phase {
-    /// Run data exists — events.jsonl or run.json in the home: today's
-    /// screen — the lanes, the agent cards, the task list, the header —
-    /// plus Stop while the state is Running.
+    /// The run of run.json has no result.json and its pid is alive, or
+    /// there is a run.json with result.json — the finished screen of
+    /// today: the lanes, the agent cards, the task list, the header —
+    /// plus Stop while the state is Running and New goal once it is
+    /// finished. An events.jsonl without run.json keeps this screen too.
     Run,
-    /// run.json exists, result.json is missing and the pid of run.json is
-    /// gone: the last lines of run.log in the home instead of the lanes.
+    /// There is a run.json and result.json is missing: the last lines of
+    /// run.log in the home instead of the lanes, plus New goal.
     Died { log: Vec<String> },
-    /// planning.json says "planning": the word "planning" and the minutes
-    /// since its started_at_ms.
+    /// planning.json is newer than run.json (or there is no run.json) and
+    /// says "planning" with the planner's pid alive: the word "planning"
+    /// and the minutes since its started_at_ms.
     Planning { started_at_ms: u64 },
-    /// planning.json says "failed": the error text, with the goal still
+    /// planning.json says "failed", or "planning" with the planner's pid
+    /// gone — "the planner stopped": the error text, with the goal still
     /// in the goal box.
     Failed { error: String, goal: String },
-    /// planning.json says "ready": the tasks of plan.json in order, with
-    /// the buttons Start and Discard.
+    /// planning.json is newer than run.json (or there is no run.json) and
+    /// says "ready": the tasks of plan.json in order, with the buttons
+    /// Start and Discard — the old run files may be there still.
     Ready { rows: Vec<PlanRow> },
     /// Nothing of the above: the idle box — the goal, the repo folder and
     /// the Plan button.
     Idle,
 }
 
-/// The phase of the home, in the order of precedence: (1) run data
-/// exists — events.jsonl or run.json — the run screen, with the special
-/// case that run.json exists, result.json is missing and the pid is
-/// gone: the last 10 lines of run.log instead of the lanes; (2)
-/// planning.json "planning"; (3) "failed"; (4) "ready"; (5) nothing of
+/// The phase of the home, in the order of precedence: (1) the run of
+/// run.json has no result.json and its pid is alive: [`Phase::Run`];
+/// (2) planning.json is newer than run.json (started_at_ms), or there is
+/// no run.json: Planning, Failed or Ready by its state — "planning" with
+/// a pid that is gone is Failed, with the error "the planner stopped";
+/// (3) there is a run.json: Run when result.json exists (the finished
+/// screen of today), Died when it does not; (4) an events.jsonl without
+/// run.json keeps the screen of today: [`Phase::Run`]; (5) nothing of
 /// the above: [`Phase::Idle`]. Any of the texts may be missing; a bad or
 /// missing text never fails the screen.
 pub fn phase(
@@ -618,40 +626,63 @@ pub fn phase(
     run_log: Option<&str>,
     pid_alive: impl Fn(u32) -> bool,
 ) -> Phase {
-    // (1) Run data exists.
-    if run_text.is_some() || events_text.is_some() {
-        // The special case: run.json exists, result.json is missing and
-        // the pid of run.json is gone — the run.log tail.
-        if let Some(run) = run_text.and_then(parse_run_json) {
-            if result_text.is_none() && !pid_alive(run.pid) {
-                return Phase::Died {
-                    log: run_log.map(|text| log_tail(text, 10)).unwrap_or_default(),
-                };
-            }
+    let run = run_text.and_then(parse_run_json);
+    let planning = planning_text.and_then(parse_planning_json);
+    // (1) The run of run.json has no result.json and its pid is alive.
+    if let Some(run) = &run {
+        if result_text.is_none() && pid_alive(run.pid) {
+            return Phase::Run;
         }
-        return Phase::Run;
     }
-    // (2)-(4) planning.json.
-    if let Some(planning) = planning_text.and_then(parse_planning_json) {
-        match planning.state.as_str() {
-            "planning" => {
-                return Phase::Planning {
-                    started_at_ms: planning.started_at_ms,
-                };
+    // (2) planning.json is newer than run.json, or there is no run.json.
+    if let Some(planning) = &planning {
+        let newer = match &run {
+            Some(run) => planning.started_at_ms > run.started_at_ms,
+            None => true,
+        };
+        if newer {
+            match planning.state.as_str() {
+                "planning" => {
+                    let alive = planning.pid > 0 && pid_alive(planning.pid as u32);
+                    if alive {
+                        return Phase::Planning {
+                            started_at_ms: planning.started_at_ms,
+                        };
+                    }
+                    // The planner stopped: Failed with that error.
+                    return Phase::Failed {
+                        error: "the planner stopped".to_string(),
+                        goal: planning.goal.clone(),
+                    };
+                }
+                "failed" => {
+                    return Phase::Failed {
+                        error: planning.error.clone().unwrap_or_default(),
+                        goal: planning.goal.clone(),
+                    };
+                }
+                "ready" => {
+                    return Phase::Ready {
+                        rows: plan_text.map(parse_plan_json).unwrap_or_default(),
+                    };
+                }
+                _ => {}
             }
-            "failed" => {
-                return Phase::Failed {
-                    error: planning.error.unwrap_or_default(),
-                    goal: planning.goal,
-                };
-            }
-            "ready" => {
-                return Phase::Ready {
-                    rows: plan_text.map(parse_plan_json).unwrap_or_default(),
-                };
-            }
-            _ => {}
         }
+    }
+    // (3) There is a run.json: Run when result.json exists, Died when it
+    // does not — the last 10 lines of run.log instead of the lanes.
+    if let Some(_run) = &run {
+        if result_text.is_some() {
+            return Phase::Run;
+        }
+        return Phase::Died {
+            log: run_log.map(|text| log_tail(text, 10)).unwrap_or_default(),
+        };
+    }
+    // (4) An events.jsonl without run.json keeps the screen of today.
+    if events_text.is_some() {
+        return Phase::Run;
     }
     // (5) Nothing of the above: the idle box.
     Phase::Idle

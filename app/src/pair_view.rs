@@ -189,6 +189,12 @@ fn card(
                         .child("…"),
                 ),
                 Some(screen) => {
+                    // The goal box of New goal, over the finished run and
+                    // above it: it deletes nothing, and it goes away when
+                    // a new plan starts.
+                    if view.pair_goal_box_open {
+                        card = card.child(idle_box(view, weak, probe));
+                    }
                     // With no events.jsonl there is no run to show: one line.
                     if !screen.has_events {
                         card = card.child(
@@ -208,8 +214,13 @@ fn card(
                 }
             },
             // The special case: the last lines of run.log instead of the
-            // lanes.
-            pair_run::Phase::Died { log } => card = card.child(died_body(log)),
+            // lanes — with the goal box over it, when New goal was pressed.
+            pair_run::Phase::Died { log } => {
+                if view.pair_goal_box_open {
+                    card = card.child(idle_box(view, weak, probe));
+                }
+                card = card.child(died_body(log));
+            }
             // (2) planning.json says "planning".
             pair_run::Phase::Planning { started_at_ms } => {
                 card = card.child(planning_body(*started_at_ms, probe));
@@ -221,7 +232,7 @@ fn card(
             }
             // (4) planning.json says "ready": the tasks, Start and Discard.
             pair_run::Phase::Ready { rows } => {
-                card = card.child(ready_body(rows, probe, weak));
+                card = card.child(ready_body(rows, probe, view, weak));
             }
             // (5) Nothing of the above: the idle box.
             pair_run::Phase::Idle => card = card.child(idle_box(view, weak, probe)),
@@ -237,14 +248,14 @@ fn card(
 
 /// The head of the card: "Two agents", the state of the phase — for a run,
 /// its state, minutes and goal on at most 2 lines — the Stop button while
-/// the run runs, and the ✕.
+/// the run runs, the New goal button of a finished or died run, and the ✕.
 fn header(
     view: &ChatView,
     weak: &WeakEntity<ChatView>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Stateful<Div> {
-    let (status, minutes, goal, show_stop) = match &view.pair_data {
-        None => ("…".to_string(), None, None, false),
+    let (status, minutes, goal, show_stop, show_new_goal) = match &view.pair_data {
+        None => ("…".to_string(), None, None, false, false),
         Some(data) => match &data.phase {
             pair_run::Phase::Run => match &data.screen {
                 Some(screen) => (
@@ -252,14 +263,18 @@ fn header(
                     Some(screen.minutes),
                     screen.goal.clone(),
                     screen.state == pair_run::RunState::Running,
+                    matches!(
+                        screen.state,
+                        pair_run::RunState::Finished | pair_run::RunState::Stopped
+                    ),
                 ),
-                None => ("…".to_string(), None, None, false),
+                None => ("…".to_string(), None, None, false, false),
             },
-            pair_run::Phase::Died { .. } => ("died".to_string(), None, None, false),
-            pair_run::Phase::Planning { .. } => ("planning".to_string(), None, None, false),
-            pair_run::Phase::Failed { .. } => ("failed".to_string(), None, None, false),
-            pair_run::Phase::Ready { .. } => ("ready".to_string(), None, None, false),
-            pair_run::Phase::Idle => ("idle".to_string(), None, None, false),
+            pair_run::Phase::Died { .. } => ("died".to_string(), None, None, false, true),
+            pair_run::Phase::Planning { .. } => ("planning".to_string(), None, None, false, false),
+            pair_run::Phase::Failed { .. } => ("failed".to_string(), None, None, false, false),
+            pair_run::Phase::Ready { .. } => ("ready".to_string(), None, None, false, false),
+            pair_run::Phase::Idle => ("idle".to_string(), None, None, false, false),
         },
     };
     let mut row = div()
@@ -290,6 +305,18 @@ fn header(
         );
     if show_stop {
         row = row.child(stop_button(view.pair_stop_ask, weak, probe));
+    }
+    if show_new_goal {
+        // A finished or died run shows the button: it opens the goal box
+        // over the run and deletes nothing.
+        row = row.child(pair_button(
+            "pair-new-goal",
+            "New goal",
+            weak,
+            probe,
+            true,
+            |view, cx| view.pair_new_goal(cx),
+        ));
     }
     row = row.child(close_button(weak));
     let mut head = div()
@@ -389,17 +416,19 @@ fn stop_button(
 
 /// A button of the pair card: the settings card's own — radius 8, `#02060A`
 /// fill, `#124752` border, cyan ink — with an id for the layout tests and
-/// the view's method as its click.
+/// the view's method as its click. `enabled` false draws it dim and without
+/// a click — a Plan or Start off while a click is pending or the goal is
+/// empty.
 fn pair_button(
     id: &'static str,
     label: &'static str,
     weak: &WeakEntity<ChatView>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    enabled: bool,
     action: impl Fn(&mut ChatView, &mut Context<ChatView>) + 'static,
 ) -> Stateful<Div> {
-    div()
+    let mut button = div()
         .id(id)
-        .cursor_pointer()
         .rounded(px(8.))
         .border_1()
         .border_color(theme::nn_start_card_border())
@@ -407,32 +436,40 @@ fn pair_button(
         .px(px(12.))
         .py(px(6.))
         .text_size(px(14.))
-        .text_color(theme::nn_ink())
         .whitespace_nowrap()
         .on_prepaint({
             let probe = probe.clone();
             move |bounds, _, _| {
                 probe.borrow_mut().insert(id.to_string(), bounds);
             }
-        })
-        .on_click({
-            let weak = weak.clone();
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                if let Some(view) = weak.upgrade() {
-                    view.update(cx, |view, cx| action(view, cx));
+        });
+    if enabled {
+        button = button
+            .cursor_pointer()
+            .text_color(theme::nn_ink())
+            .on_click({
+                let weak = weak.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |view, cx| action(view, cx));
+                    }
                 }
-            }
-        })
-        .child(label)
+            });
+    } else {
+        button = button.text_color(theme::nn_dim_ink());
+    }
+    button.child(label)
 }
 
 /// The idle box: an editable text box for the goal, the folder of the repo
-/// with the folders-only picker, and the Plan button.
+/// with the folders-only picker, and the Plan button — off while the goal
+/// is empty or a click is pending.
 fn idle_box(
     view: &ChatView,
     weak: &WeakEntity<ChatView>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Stateful<Div> {
+    let plan_enabled = !view.pair_goal_empty && !view.pair_action_pending;
     div()
         .id("pair-idle")
         .flex()
@@ -505,6 +542,7 @@ fn idle_box(
                     "Choose…",
                     weak,
                     probe,
+                    true,
                     |view, cx| view.pair_pick_folder(cx),
                 )),
         )
@@ -517,6 +555,7 @@ fn idle_box(
                     "Plan",
                     weak,
                     probe,
+                    plan_enabled,
                     |view, cx| view.pair_plan(cx),
                 )),
         )
@@ -583,10 +622,12 @@ fn failed_body(
 
 /// The ready card: the tasks of plan.json in order — each with its number,
 /// title, files, what it needs and which one it proves — in a list that
-/// scrolls, with the buttons Start and Discard.
+/// scrolls, with the buttons Start and Discard. Start is off while a click
+/// is pending.
 fn ready_body(
     rows: &[pair_run::PlanRow],
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    view: &ChatView,
     weak: &WeakEntity<ChatView>,
 ) -> Stateful<Div> {
     let mut list = div()
@@ -638,6 +679,7 @@ fn ready_body(
                     "Start",
                     weak,
                     probe,
+                    !view.pair_action_pending,
                     |view, cx| view.pair_start(cx),
                 ))
                 .child(pair_button(
@@ -645,6 +687,7 @@ fn ready_body(
                     "Discard",
                     weak,
                     probe,
+                    true,
                     |view, cx| view.pair_discard(cx),
                 )),
         )

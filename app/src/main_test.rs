@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use super::{
-    action_under_way, failed_is_out_of_date, format_count, FailedKind, ModelAction, WidthDrag,
-    WidthHandle,
+    action_under_way, failed_is_out_of_date, format_count, stop_message, FailedKind, ModelAction,
+    WidthDrag, WidthHandle,
 };
 use crate::cli::{find_pair_above, find_server_above};
 use crate::model_control::Engine;
@@ -713,10 +713,12 @@ fn no_pair_in_the_tree_is_none() {
     assert_eq!(find_pair_above(&root.join("app/target/release")), None);
 }
 
-/// The phase decision from the texts, in the order of precedence: run
-/// data first — with the run.json/result.json/pid-gone special case —
-/// then planning.json "planning", "failed" and "ready", then nothing:
-/// the idle box. A bad text never fails the screen.
+/// The phase decision from the texts, in the order of precedence: the run
+/// of run.json alive with no result; then planning.json when it is newer
+/// than run.json or there is no run.json ("planning", "failed", "ready");
+/// then the run.json with its result — Run — or without it — Died; then
+/// events.jsonl alone: Run; then nothing: the idle box. A bad text never
+/// fails the screen.
 #[test]
 fn the_phase_follows_the_order_of_precedence() {
     use pair_run::{Phase, PlanRow};
@@ -744,9 +746,11 @@ fn the_phase_follows_the_order_of_precedence() {
             log: (3..=12).map(|n| format!("line {n}")).collect()
         }
     );
-    // planning.json "planning": the word and the minutes since the start.
+    // planning.json "planning" with the planner's pid alive: the word and
+    // the minutes since the start. With the pid gone it is Failed —
+    // `a_planner_whose_pid_is_gone_is_failed` below checks that.
     assert_eq!(
-        pair_run::phase(None, None, Some(planning), None, None, None, |_| false),
+        pair_run::phase(None, None, Some(planning), None, None, None, |_| true),
         Phase::Planning { started_at_ms: 1000 }
     );
     // "failed": the error text, with the goal still in the goal box —
@@ -914,5 +918,231 @@ fn start_writes_the_run_files_and_stop_kills_the_group() {
         !pair_launch::stop(&home2).expect("stop reads the home"),
         "a comm that is not dsh-pair sends nothing"
     );
+    // The test process stands — nothing was sent to it.
+}
+
+/// The whole path of a second run in a temp home, with files and the app's
+/// own functions only — never a real engine, never ~/dsh-pair-home: idle,
+/// planning, ready, running, finished, New goal (nothing deleted),
+/// planning again, ready again with the old run files still there, running
+/// again. The phase is checked at every step.
+#[test]
+fn the_second_run_walks_the_whole_path_in_a_temp_home() {
+    let root = std::env::temp_dir().join(format!(
+        "dsh-app-pair-walk-{}-{}",
+        std::process::id(),
+        nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let home = root.join("dsh-pair-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _folder = TempFolder::new(root.clone());
+    let me = std::process::id();
+    // A base "now" in ms and offsets: the clock may tie between calls, and
+    // the phase compares started_at_ms with >.
+    let base = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let t = |off: u64| base + off;
+    let write = |name: &str, text: &str| std::fs::write(home.join(name), text).unwrap();
+    let ready_rows = || {
+        vec![
+            pair_run::PlanRow {
+                id: 0,
+                title: "one".into(),
+                files: vec![],
+                needs: vec![],
+                proves: None,
+            },
+            pair_run::PlanRow {
+                id: 1,
+                title: "two".into(),
+                files: vec![],
+                needs: vec![],
+                proves: None,
+            },
+        ]
+    };
+
+    // Idle: nothing in the home.
+    assert_eq!(pair_launch::read_phase(&home), pair_run::Phase::Idle);
+
+    // Planning: planning.json says "planning" with the live pid.
+    write(
+        "planning.json",
+        &format!(
+            r#"{{"state":"planning","started_at_ms":{},"pid":{},"goal":"ship","error":null}}"#,
+            t(1_000),
+            me
+        ),
+    );
+    assert_eq!(
+        pair_launch::read_phase(&home),
+        pair_run::Phase::Planning { started_at_ms: t(1_000) }
+    );
+
+    // Ready: plan.json and planning.json "ready", same started_at_ms.
+    write(
+        "plan.json",
+        r#"{"goal":"ship","tasks":[{"title":"one"},{"title":"two"}]}"#,
+    );
+    write(
+        "planning.json",
+        &format!(
+            r#"{{"state":"ready","started_at_ms":{},"pid":{},"goal":"ship","error":null}}"#,
+            t(1_000),
+            me
+        ),
+    );
+    assert_eq!(
+        pair_launch::read_phase(&home),
+        pair_run::Phase::Ready { rows: ready_rows() }
+    );
+
+    // Running: run.json newer, the pid alive, no result.json.
+    write(
+        "run.json",
+        &format!(
+            r#"{{"started_at_ms":{},"pid":{},"plan":{{"goal":"ship","tasks":[{{"title":"one"}},{{"title":"two"}}]}}}}"#,
+            t(2_000),
+            me
+        ),
+    );
+    write(
+        "events.jsonl",
+        r#"{"minute":0.0,"agent":"A","step":"write","started":true,"id":0,"title":"one"}"#,
+    );
+    assert_eq!(pair_launch::read_phase(&home), pair_run::Phase::Run);
+
+    // Finished: result.json appears — the finished screen of today.
+    write(
+        "result.json",
+        r#"{"minutes":3.0,"joined":[0,1],"joins":1,"reviews":2,"fixes":0,"stopped":null}"#,
+    );
+    assert_eq!(pair_launch::read_phase(&home), pair_run::Phase::Run);
+
+    // New goal: nothing is deleted — the run files stay, and the phase is
+    // still the run's.
+    assert!(home.join("run.json").is_file());
+    assert!(home.join("events.jsonl").is_file());
+    assert!(home.join("result.json").is_file());
+    assert_eq!(pair_launch::read_phase(&home), pair_run::Phase::Run);
+
+    // Planning again: planning.json newer than run.json.
+    write(
+        "planning.json",
+        &format!(
+            r#"{{"state":"planning","started_at_ms":{},"pid":{},"goal":"ship again","error":null}}"#,
+            t(3_000),
+            me
+        ),
+    );
+    assert_eq!(
+        pair_launch::read_phase(&home),
+        pair_run::Phase::Planning { started_at_ms: t(3_000) }
+    );
+
+    // Ready again with the old run files still there.
+    write(
+        "planning.json",
+        &format!(
+            r#"{{"state":"ready","started_at_ms":{},"pid":{},"goal":"ship again","error":null}}"#,
+            t(3_000),
+            me
+        ),
+    );
+    assert!(home.join("run.json").is_file());
+    assert_eq!(
+        pair_launch::read_phase(&home),
+        pair_run::Phase::Ready { rows: ready_rows() }
+    );
+
+    // Running again: run.json newer, result.json goes away and events
+    // start empty, as dsh-pair run does.
+    std::fs::remove_file(home.join("result.json")).unwrap();
+    write("events.jsonl", "");
+    write(
+        "run.json",
+        &format!(
+            r#"{{"started_at_ms":{},"pid":{},"plan":{{"goal":"ship again","tasks":[{{"title":"one"}},{{"title":"two"}}]}}}}"#,
+            t(4_000),
+            me
+        ),
+    );
+    assert_eq!(pair_launch::read_phase(&home), pair_run::Phase::Run);
+}
+
+/// "planning" with the planner's pid gone: Failed with the error "the
+/// planner stopped". With the pid alive: the Planning phase.
+#[test]
+fn a_planner_whose_pid_is_gone_is_failed() {
+    let planning = r#"{"state":"planning","started_at_ms":1000,"pid":424242,"goal":"ship","error":null}"#;
+    assert_eq!(
+        pair_run::phase(None, None, Some(planning), None, None, None, |_| false),
+        pair_run::Phase::Failed {
+            error: "the planner stopped".into(),
+            goal: "ship".into()
+        }
+    );
+    assert_eq!(
+        pair_run::phase(None, None, Some(planning), None, None, None, |_| true),
+        pair_run::Phase::Planning { started_at_ms: 1000 }
+    );
+}
+
+/// A died run: run.json with the pid gone and no result.json — Died with
+/// the last lines of run.log. With result.json: Run, the finished screen.
+#[test]
+fn a_died_run_shows_its_log_tail() {
+    let run = r#"{"started_at_ms":0,"pid":424242,"plan":{"goal":"ship","tasks":[]}}"#;
+    let log = "a\nb\nc";
+    assert_eq!(
+        pair_run::phase(Some(run), None, None, None, None, Some(log), |_| false),
+        pair_run::Phase::Died {
+            log: vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        }
+    );
+    assert_eq!(
+        pair_run::phase(Some(run), None, None, None, Some("{}"), None, |_| false),
+        pair_run::Phase::Run
+    );
+}
+
+/// Stop with Ok(false): the comm check refuses a pid that is not dsh-pair,
+/// and the card says "could not stop the run". The mapping covers the
+/// three answers of pair_launch::stop.
+#[test]
+fn stop_with_ok_false_says_could_not_stop_the_run() {
+    let root = std::env::temp_dir().join(format!(
+        "dsh-app-pair-stop-{}-{}",
+        std::process::id(),
+        nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let home = root.join("dsh-pair-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _folder = TempFolder::new(root.clone());
+    // The test's own pid: its comm is not dsh-pair, so the stop sends
+    // nothing and answers Ok(false).
+    std::fs::write(
+        home.join("run.json"),
+        format!(
+            r#"{{"started_at_ms":0,"pid":{},"plan":{{"goal":"g","tasks":[]}}}}"#,
+            std::process::id()
+        ),
+    )
+    .unwrap();
+    assert!(
+        !pair_launch::stop(&home).expect("stop reads the home"),
+        "a comm that is not dsh-pair sends nothing"
+    );
+    // The card's message for the three answers.
+    assert_eq!(
+        stop_message(Ok(false)).as_deref(),
+        Some("could not stop the run")
+    );
+    assert_eq!(stop_message(Ok(true)).as_deref(), None);
+    assert_eq!(stop_message(Err("boom".into())).as_deref(), Some("boom"));
     // The test process stands — nothing was sent to it.
 }
