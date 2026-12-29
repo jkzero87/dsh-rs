@@ -23,19 +23,20 @@
 //! 4. Write(id): a Ready task tied to no open task.
 //! 5. Wait.
 //!
-//! In 3 and 4 a Ready task is skipped when something it needs is Ready or
-//! Stuck, or when an older task that is Ready or Stuck shares a file with it:
-//! tasks on the same file keep their order. The writer of a Stuck task gets
-//! only Review or Wait. An agent that is writing, reviewing or fixing gets
-//! Wait.
+//! In 3 and 4 a Ready task is skipped when something it needs or proves is
+//! Ready or Stuck, or when an older task that is Ready or Stuck shares a file
+//! with it: tasks on the same file keep their order. The writer of a Stuck
+//! task gets only Review or Wait. An agent that is writing, reviewing or
+//! fixing gets Wait.
 //!
 //! A task that proves another (its tests) is offered to the agent that did
 //! not write what it proves, and a proved task to the agent that did not
 //! write its tests; the agent that wrote one side gets the other side only
 //! when it has nothing else to write, so nobody is ever blocked by this rule.
-//! The proved task never ties a proving task in 3 and 4: a proving task is
-//! written and reviewed while what it proves is still open. A proving task
-//! joins only after what it proves has joined, or anywhere in the same join:
+//! The proved task never ties a proving task in 3 and 4: a proving task waits
+//! while what it proves is Ready or Stuck, then is written and reviewed while
+//! what it proves is still open. A proving task joins only after what it
+//! proves has joined, or anywhere in the same join:
 //! the order inside one join does not matter, because the checks run once at
 //! the end ([`Board::next_joins`]). When no single line has a start, two
 //! parts, one per line, that prove each other can join together.
@@ -619,14 +620,16 @@ impl Board {
         (0..self.tasks.len()).find(|t| pred(*t))
     }
 
-    /// True when a Ready task must wait: something it needs is Ready or
-    /// Stuck, or an older task that is Ready or Stuck shares a file with it,
-    /// so tasks on the same file keep their order.
+    /// True when a Ready task must wait: something it needs or proves is
+    /// Ready or Stuck — a proving task waits for the code it tests to start,
+    /// never written ahead of it — or an older task that is Ready or Stuck
+    /// shares a file with it, so tasks on the same file keep their order.
     fn blocked(&self, id: usize) -> bool {
         let task = &self.tasks[id];
         if task
             .needs
             .iter()
+            .chain(task.proves.iter())
             .any(|n| matches!(self.states[*n], State::Ready | State::Stuck))
         {
             return true;

@@ -353,39 +353,39 @@ fn the_tests_never_join_before_what_they_prove_also_when_it_fails_its_join() {
     assert_eq!(b.state(1), State::Joined);
 }
 
-/// The crossed-lines example of the fault: code 1, tests 2 proves 1, code 3,
-/// tests 4 proves 3, with ids shifted to start at 0 (0=code, 1=tests proves 0,
-/// 2=code, 3=tests proves 2). Line A is [0, 3, 0] because 0 was fixed after
-/// its review, line B is [1, 2], all ToJoin. No single line has a start, so
-/// [`Board::next_join`] is None forever; the two parts join together and every
-/// task ends Joined.
+/// The crossed-lines example of the fault: code 0 (reviewed), tests 1 proves
+/// 0, code 2, tests 3 proves 2, with the two agents overlapping. Line A is
+/// [0, 3, 0] because 0 was fixed after its review, line B is [1, 2], all
+/// ToJoin. No single line has a start, so [`Board::next_join`] is None
+/// forever; the two parts join together and every task ends Joined.
 #[test]
 fn the_crossed_lines_example_ends_with_every_task_joined() {
     let mut b = Board::new();
     add(&mut b, &["c0"], vec![], true);    // 0 code, reviewed
     add(&mut b, &["t1"], vec![], false);   // 1 tests proves 0
-    add(&mut b, &["c2"], vec![1], false);  // 2 code, needs 1 so A writes 3 first
+    add(&mut b, &["c2"], vec![], false);   // 2 code
     add(&mut b, &["t3"], vec![], false);   // 3 tests proves 2
     b.set_proves(1, 0).unwrap();
     b.set_proves(3, 2).unwrap();
-    let seq: &[(Agent, Order)] = &[
-        (Agent::A, Order::Write(0)),
-        (Agent::A, Order::Write(3)),
-        (Agent::B, Order::Review(0)),
-        (Agent::A, Order::Fix(0)),
-        (Agent::B, Order::Write(1)),
-        (Agent::B, Order::Write(2)),
-    ];
-    for (agent, order) in seq {
-        assert_eq!(b.next(*agent), *order, "next({agent:?})");
-        b.start(*agent, *order).unwrap();
-        match order {
-            Order::Write(id) => b.written(*id, vec![]).unwrap(),
-            Order::Review(id) => b.reviewed(*id, true).unwrap(),
-            Order::Fix(id) => b.fixed(*id).unwrap(),
-            Order::Wait => {}
-        }
-    }
+    // The two agents overlap; each step asserts the order before starting it.
+    assert_eq!(b.next(Agent::A), Order::Write(0));
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    assert_eq!(b.next(Agent::B), Order::Write(1));
+    b.start(Agent::B, Order::Write(1)).unwrap();
+    b.written(1, vec![]).unwrap();
+    assert_eq!(b.next(Agent::B), Order::Write(2));
+    b.start(Agent::B, Order::Write(2)).unwrap();
+    b.written(0, vec![]).unwrap();
+    assert_eq!(b.next(Agent::A), Order::Write(3));
+    b.start(Agent::A, Order::Write(3)).unwrap();
+    b.written(3, vec![]).unwrap();
+    b.written(2, vec![]).unwrap();
+    assert_eq!(b.next(Agent::B), Order::Review(0));
+    b.start(Agent::B, Order::Review(0)).unwrap();
+    b.reviewed(0, true).unwrap();
+    assert_eq!(b.next(Agent::A), Order::Fix(0));
+    b.start(Agent::A, Order::Fix(0)).unwrap();
+    b.fixed(0).unwrap();
     assert_eq!(b.line(Agent::A), &[0, 3, 0]);
     assert_eq!(b.line(Agent::B), &[1, 2]);
     // The deadlock: no single line has a start.
@@ -406,35 +406,35 @@ fn the_crossed_lines_example_ends_with_every_task_joined() {
     }
 }
 
-/// The line [tests, code] of one agent joins: B writes a tests task that
-/// proves a code task already Joined, then a code task, so B's line is
-/// [tests, code]. The order inside the join does not matter, and the single
-/// part joins.
+/// The line [tests, code] of one agent joins: A starts the code, B writes the
+/// tests that prove it, A's session is dropped (the code goes back to Ready),
+/// then B writes the code itself. B's line is [tests, code] and the tests join
+/// with the code they prove, as one part of 2.
 #[test]
 fn the_tests_and_code_line_of_one_agent_joins() {
     let mut b = Board::new();
     add(&mut b, &["c0"], vec![], false);  // 0 code
     add(&mut b, &["t1"], vec![], false);  // 1 tests proves 0
-    add(&mut b, &["c2"], vec![], false);  // 2 code
     b.set_proves(1, 0).unwrap();
-    // A writes and joins the code; B then writes the tests and a code task.
+    // A starts the code; B then writes the tests, which prove an open code.
     assert_eq!(b.next(Agent::A), Order::Write(0));
     b.start(Agent::A, Order::Write(0)).unwrap();
-    b.written(0, vec![]).unwrap();
-    assert_eq!(b.next_join(), Some(Join { agent: Agent::A, count: 1 }));
-    b.joined(Join { agent: Agent::A, count: 1 }).unwrap();
     assert_eq!(b.next(Agent::B), Order::Write(1));
     b.start(Agent::B, Order::Write(1)).unwrap();
     b.written(1, vec![]).unwrap();
-    assert_eq!(b.next(Agent::B), Order::Write(2));
-    b.start(Agent::B, Order::Write(2)).unwrap();
-    b.written(2, vec![]).unwrap();
-    // B's line is [tests, code]: the tests prove a code already Joined.
-    assert_eq!(b.line(Agent::B), &[1, 2]);
+    // A's session is dropped: the code it was writing goes back to Ready.
+    b.dropped(Agent::A);
+    assert_eq!(b.state(0), State::Ready);
+    // B writes the code: B's line is [tests, code].
+    assert_eq!(b.next(Agent::B), Order::Write(0));
+    b.start(Agent::B, Order::Write(0)).unwrap();
+    b.written(0, vec![]).unwrap();
+    assert_eq!(b.line(Agent::B), &[1, 0]);
+    // The tests and the code they prove join together, as one part of 2.
     assert_eq!(b.next_join(), Some(Join { agent: Agent::B, count: 2 }));
     b.joined(Join { agent: Agent::B, count: 2 }).unwrap();
+    assert_eq!(b.state(0), State::Joined);
     assert_eq!(b.state(1), State::Joined);
-    assert_eq!(b.state(2), State::Joined);
 }
 
 
@@ -451,41 +451,48 @@ fn ten_thousand_random_boards_with_proves_end_every_task_joined() {
         let mut board = Board::new();
         let mut task_files: Vec<Vec<String>> = Vec::new();
         // Decide the proves relations first: 30% of the tasks prove a lower id.
-        // A task that is proved gets no needs, so it stays foundational code
-        // and is never blocked behind a prover that waits for it.
         let mut proves: Vec<Option<usize>> = vec![None; count];
         let mut proved = vec![false; count];
         for id in 1..count {
             if rng.chance(30) {
                 let n = rng.below(id as u64) as usize;
-                // No proves chains: the task proved is not itself a prover, so
-                // a proving task never waits behind another proving task.
-                if proves[n].is_none() {
+                // No proves chains and one prover per task, the set Plan::parse
+                // accepts: the task proved is not itself a prover and is not
+                // proved already.
+                if proves[n].is_none() && !proved[n] {
                     proves[id] = Some(n);
                     proved[n] = true;
                 }
             }
         }
         for id in 0..count {
-            // One or two files among the six.
+            // One or two files among the six, sharing none with the task this
+            // one proves, as Plan::parse requires.
             let want = 1 + rng.below(2) as usize;
             let mut fs: Vec<String> = Vec::new();
+            let avoid: Vec<String> = match proves[id] {
+                Some(n) => task_files[n].clone(),
+                None => Vec::new(),
+            };
             while fs.len() < want {
                 let f = format!("f{}", rng.below(6));
-                if !fs.contains(&f) {
+                if !fs.contains(&f) && !avoid.contains(&f) {
                     fs.push(f);
                 }
             }
-            // Needs among up to four ids before this one, except for a proved
-            // task, which stays unblocked.
+            // Needs among up to four ids before this one, never the task this
+            // one proves, as Plan::parse requires.
             let mut needs: Vec<usize> = Vec::new();
-            if id > 0 && !proved[id] && rng.chance(40) {
+            if id > 0 && rng.chance(40) {
                 let lo = id.saturating_sub(4);
                 let span = id - lo;
-                let want = (1 + rng.below(2) as usize).min(span);
+                // The proved task is not a need, so one fewer id is available
+                // when it falls in the span.
+                let skip = usize::from(proves[id].is_some_and(|n| n >= lo));
+                let want = (1 + rng.below(2) as usize).min(span - skip);
                 while needs.len() < want {
                     let c = lo + rng.below(span as u64) as usize;
-                    if !needs.contains(&c) {
+                    if !needs.contains(&c) && proves[id] != Some(c) {
                         needs.push(c);
                     }
                 }
