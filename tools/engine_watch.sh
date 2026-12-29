@@ -12,7 +12,7 @@
 # exits 1. In any other case it exits with COMMAND's code, so a signal (chao sends
 # SIGTERM/SIGKILL, i.e. 128+sig, e.g. 143) and a failed load never restart.
 #
-# WATCH_GPU (default 0) is the card it waits for, as nvidia-smi numbers it.
+# WATCH_GPU (default 0) is the card it waits for, as nvidia-smi numbers it; 0,1 waits for both cards.
 #
 # The minimum life is an environment variable, so the script can be tested with small fake
 # commands and no model:

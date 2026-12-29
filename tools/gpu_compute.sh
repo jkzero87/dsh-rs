@@ -1,7 +1,7 @@
 # gpu_compute.sh: sourced by manifiestate_rust, engine_watch.sh and gpu_check.sh.
 #
 # compute_procs N: one line "PID NAME" for each compute process on GPU N; nothing when there is
-# none or nvidia-smi cannot answer. Only type C counts. Desktop processes are type G or C+G, and
+# none or nvidia-smi cannot answer. N may be a list (0,1): the lines of all those cards. Only type C counts. Desktop processes are type G or C+G, and
 # --query-compute-apps lists the C+G ones too (warp-terminal, claude-desktop), so the type is read
 # from -q -d PIDS.
 compute_procs() {

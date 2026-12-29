@@ -30,6 +30,10 @@
 # the card and the port (~/logs/qwen4_gpu1_8095_*.log, $RUN/qwen4_8095.pid). Each engine waits only
 # for its own card, until no compute process is left on it (240 s max); desktop processes do not
 # count, however much memory they use (tools/gpu_compute.sh).
+# One engine over both cards: ENGINE_GPU=both starts it with --gpu 0,1 --gpu-mode tensor on :8094 (the
+# only port it takes). It waits until neither card has a compute process, and engine_watch.sh does the
+# same before a restart. It also refuses to start if :8095 is listening, since that engine holds GPU 1.
+# Its log is ~/logs/qwen4_both_8094_*.log and its pid file the default one ($RUN/qwen4.pid).
 # ENGINE_FOLLOW=0 returns when the server is ready instead of following the log.
 # If the server exits during the load, the last 30 lines of the log are printed and the script
 # exits 1.
@@ -43,11 +47,23 @@ MODEL=$(grep -m1 '^MODEL=' "$MANIFEST" | cut -d= -f2-)
 KEYFILE=$(grep -m1 '^KEYFILE=' "$MANIFEST" | cut -d= -f2-)
 GPU=${ENGINE_GPU:-0}
 PORT=${ENGINE_PORT:-8094}
-if [[ ! $GPU =~ ^[0-9]+$ || ! $PORT =~ ^[0-9]+$ ]]; then
-  echo "ENGINE_GPU and ENGINE_PORT must be numbers (got '$GPU' and '$PORT')" >&2
+GPU_MODE=()
+if [[ $GPU == both ]]; then
+  if [[ $PORT != 8094 ]]; then
+    echo "ENGINE_GPU=both runs only on port 8094 (got '$PORT')" >&2
+    exit 1
+  fi
+  GPU=0,1   # nvidia-smi -i takes the list too, so compute_holders answers for both cards
+  GPU_MODE=(--gpu-mode tensor)
+elif [[ ! $GPU =~ ^[0-9]+$ || ! $PORT =~ ^[0-9]+$ ]]; then
+  echo "ENGINE_GPU and ENGINE_PORT must be numbers, or ENGINE_GPU=both (got '$GPU' and '$PORT')" >&2
   exit 1
 fi
-if [[ $GPU == 0 && $PORT == 8094 ]]; then
+if [[ $GPU == 0,1 ]]; then
+  BUSY_PORTS="8092 8093 8094 8095"
+  LOG_NAME=qwen4_both_$PORT
+  PID_FILE=$RUN/qwen4.pid
+elif [[ $GPU == 0 && $PORT == 8094 ]]; then
   BUSY_PORTS="8092 8093 8094"
   LOG_NAME=qwen4_rust
   PID_FILE=$RUN/qwen4.pid
@@ -123,7 +139,7 @@ WATCH_GPU=$GPU E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
   -- "$REPO/scratch/e5/basalt-011-src/bin/basalt-e5" \
   --serve --model "$MODEL" \
   --max-context 131072 --kv int8 --drafter dflash2 \
-  --max-running 1 --gpu $GPU --grammar on --prompt-cache 0 --vision \
+  --max-running 1 --gpu $GPU "${GPU_MODE[@]}" --grammar on --prompt-cache 0 --vision \
   >> "$LOG" 2>&1 < /dev/null &
 echo "loading Qwen4 on Rustia (log: $LOG)..."
 
