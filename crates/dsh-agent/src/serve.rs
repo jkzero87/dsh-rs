@@ -298,6 +298,10 @@ struct PairControl {
 struct Shared {
     state: Mutex<State>,
     cv: Condvar,
+    /// The model name the engine listed in its `/v1/models` at start (the
+    /// binary's lookup): it wins over the name the app sends in `initialize`.
+    /// `None` keeps the app's name. Set once before any reader thread starts.
+    engine_model: Option<String>,
     /// STEP 3 (`@` file mentions): the per-cwd workspace file index cache.
     /// Shared by every `files/list` thread; behind its own mutex so a walk or
     /// a git listing never holds the session state.
@@ -305,7 +309,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn new() -> Self {
+    fn new(engine_model: Option<String>) -> Self {
         Shared {
             state: Mutex::new(State {
                 initialized: false,
@@ -324,6 +328,7 @@ impl Shared {
                 stdin_closed: false,
             }),
             cv: Condvar::new(),
+            engine_model,
             file_indexes: Arc::new(FileIndexCache::new()),
         }
     }
@@ -534,6 +539,12 @@ pub struct ServeConfig {
     /// binary set it from `--compact-at`; the default is the preset's
     /// threshold ([`crate::compaction::DEFAULT_COMPACT_AT`]).
     pub compact_at: u64,
+    /// The model name the engine listed in its `/v1/models` at start (the
+    /// binary's lookup, 2026-12-29): when set, it wins over the name the app
+    /// sends in `initialize`, in the request head and the session log alike.
+    /// `None` keeps the app's name, as today. The library and its tests never
+    /// make the request themselves.
+    pub engine_model: Option<String>,
     /// The session root; `None` selects `~/.local/share/dsh-rs/sessions`.
     pub sessions_root: Option<PathBuf>,
     /// One model per prompt (the live binary closes over the base URL).
@@ -604,7 +615,7 @@ pub struct ServeConfig {
 /// dispatcher are done (the dispatcher joins every worker first). Exits
 /// through this call; the caller then exits 0.
 pub fn serve(input: Box<dyn Read + Send>, output: Arc<OutWriter>, config: ServeConfig) {
-    let shared = Arc::new(Shared::new());
+    let shared = Arc::new(Shared::new(config.engine_model.clone()));
     let pending_calls = Arc::new(PendingCalls {
         next_id: AtomicU64::new(1),
         waiters: Mutex::new(HashMap::new()),
@@ -1034,6 +1045,9 @@ fn handle_initialize(
             return;
         }
     };
+    // The engine's name wins over the app's (2026-12-29): the binary's start
+    // lookup of the engine's /v1/models; `None` keeps the app's name.
+    let model = shared.engine_model.clone().unwrap_or(model);
     // approvalRequests: a boolean when present; omission leaves the
     // server's own answerers in control (dsh-rs has none, so the asks fail
     // closed with the deny-all approver).
@@ -5223,7 +5237,7 @@ mod tests {
     /// panic skips.
     #[test]
     fn a_panicked_worker_thread_leaves_worker_alive_false() {
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(None));
         {
             let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
             alive_for(&mut state, "s").store(true, Ordering::SeqCst);

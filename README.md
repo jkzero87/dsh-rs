@@ -136,7 +136,12 @@ It needs Linux (the sandbox uses systemd-run and bwrap) and a model server: this
 The agent needs ripgrep (rg) and bubblewrap installed: `sudo apt-get install -y ripgrep bubblewrap`.
 
 ```sh
-# Engine: build, then run against your server
+# Engines: one command starts them, one per card
+tools/manifiestate_two qwen                    # Qwen4 on GPU 0 :8094, GPU 1 :8095
+tools/manifiestate_two glimmer                 # Muse Glimmer 1.5 STQ 3.00bpw, one per card, same ports
+
+# Agent: build, then run against the engine (its --base-url). Without --model the binary
+# asks the engine for /v1/models once at the start and uses the name it lists.
 cargo build --release                          # target/release/dsh-rs
 target/release/dsh-rs exec --base-url http://127.0.0.1:8094/v1 "TASK"
 target/release/dsh-rs serve --base-url http://127.0.0.1:8094/v1

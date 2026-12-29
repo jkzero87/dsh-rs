@@ -450,6 +450,7 @@ fn spawn_with_factory(
         base_url,
         max_steps: 50,
         compact_at,
+        engine_model: None,
         sessions_root: Some(sessions_root),
         model_factory,
         interrupted: Arc::clone(&interrupted),

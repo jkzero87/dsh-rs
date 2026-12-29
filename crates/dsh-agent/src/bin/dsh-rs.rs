@@ -19,15 +19,17 @@
 //! [`dsh_agent::live`], shared by both commands; neither copies the other.
 
 use std::cell::RefCell;
-use std::io::Read;
+use std::io::{BufRead, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use dsh_agent::agent_loop::{self, SessionLog, Stop, Tools};
-use dsh_agent::compaction::{Compactor, DEFAULT_COMPACT_AT, UserLedger};
+use dsh_agent::compaction::{self, Compactor, DEFAULT_COMPACT_AT, UserLedger};
 use dsh_agent::jobs::JobRegistry;
 use dsh_agent::local_tools::LocalTools;
 use dsh_agent::notebook::Notebook;
@@ -63,6 +65,9 @@ struct Args {
     sessions_dir: Option<PathBuf>,
     /// The compaction trigger (piece 9): `--compact-at TOKENS`.
     compact_at: u64,
+    /// Whether `--compact-at` was given: the engine's listed context moves
+    /// the trigger only when it was not (2026-12-29).
+    compact_at_given: bool,
     /// Piece 9b: write the session's user-typed messages into every
     /// checkpoint verbatim. On by default; `--no-keep-user-messages` turns
     /// it off for measurement.
@@ -86,10 +91,127 @@ struct Args {
     task: String,
 }
 
-/// The model name the run asks for and logs: `--model NAME` when given,
-/// else [`live::MODEL`], so a run without the flag is unchanged.
-fn model_name(model: Option<&str>) -> &str {
-    model.unwrap_or(live::MODEL)
+/// The model name the run asks for and logs: `--model NAME` when given, else
+/// the engine's own listing when the start lookup found one, else
+/// [`live::MODEL`], so a run without the flag and without an answer keeps the
+/// bytes it had.
+fn model_name<'a>(model: Option<&'a str>, listed: Option<&'a str>) -> &'a str {
+    model.or(listed).unwrap_or(live::MODEL)
+}
+
+/// The engine's answer to `GET /v1/models`, asked once at the start: the
+/// first listed model's name and the context it carries (`context_length`,
+/// else `meta.n_ctx`).
+struct EngineListing {
+    model: String,
+    context: Option<u64>,
+}
+
+/// The lookup's patience: a connect and a read of 2 s each. When the engine
+/// does not answer within it, everything stays as today.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// `GET {base_url}/models` once over a plain socket — the same raw HTTP the
+/// model calls use, so no new dependency — with the API key from the same
+/// file they read. Every failure is `None`: the lookup never fails a run, and
+/// the library and its tests never make this request.
+fn lookup_engine(base_url: &str) -> Option<EngineListing> {
+    let rest = base_url.strip_prefix("http://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(slash) => (&rest[..slash], &rest[slash..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let path = format!("{}/models", path.trim_end_matches('/'));
+    let api_key = std::fs::read_to_string(
+        std::path::PathBuf::from(std::env::var_os("HOME")?).join(".config/llama/api_key"),
+    )
+        .ok()?
+        .trim()
+        .to_string();
+    let mut stream = TcpStream::connect_timeout(
+        &authority.to_socket_addrs().ok()?.next()?,
+        LOOKUP_TIMEOUT,
+    )
+    .ok()?;
+    stream.set_read_timeout(Some(LOOKUP_TIMEOUT)).ok()?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {authority}\r\n\
+         Authorization: Bearer {api_key}\r\n\
+         Accept: application/json\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut reader = std::io::BufReader::new(stream);
+    let mut status = String::new();
+    if reader.read_line(&mut status).ok()? == 0 {
+        return None;
+    }
+    if status.split_whitespace().nth(1) != Some("200") {
+        return None;
+    }
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().ok();
+            }
+        }
+    }
+    let mut body = Vec::new();
+    match length {
+        Some(n) => {
+            if reader.take(n).read_to_end(&mut body).is_err() {
+                return None;
+            }
+        }
+        None => {
+            if reader.read_to_end(&mut body).is_err() {
+                return None;
+            }
+        }
+    }
+    let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let list = value
+        .get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| value.get("models").and_then(|m| m.as_array()))?;
+    let first = list.first()?;
+    let model = first.get("id")?.as_str()?.to_string();
+    let context = first
+        .get("context_length")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            first
+                .get("meta")
+                .and_then(|m| m.get("n_ctx"))
+                .and_then(serde_json::Value::as_u64)
+        });
+    Some(EngineListing { model, context })
+}
+
+/// The compaction trigger: `--compact-at` when given; else, when the engine
+/// listed a context smaller than [`compaction::CONTEXT_WINDOW`], 82 percent
+/// of it; else [`DEFAULT_COMPACT_AT`], as today.
+fn effective_compact_at(value: u64, given: bool, context: Option<u64>) -> u64 {
+    if given {
+        return value;
+    }
+    match context {
+        Some(ctx) if ctx < compaction::CONTEXT_WINDOW => ctx * 82 / 100,
+        _ => DEFAULT_COMPACT_AT,
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -132,6 +254,16 @@ fn library_folder() -> Option<PathBuf> {
 /// prompt, built by the factory the config carries; the interrupt flag the
 /// reader sets on stdin close stops the running turn at its next boundary.
 fn run_serve(args: &Args) -> Result<(), String> {
+    // The engine's own name and context (2026-12-29): ask /v1/models once at
+    // the start. The name the engine lists wins over the one the app sends in
+    // `initialize`, in the request head and the session log alike; a listed
+    // context smaller than the window moves the compaction trigger to 82
+    // percent of it unless `--compact-at` was given. When the engine does not
+    // answer, every byte stays as today.
+    let listing = lookup_engine(&args.base_url);
+    let compact_at =
+        effective_compact_at(args.compact_at, args.compact_at_given, listing.as_ref().and_then(|l| l.context));
+    let engine_model = listing.map(|l| l.model);
     let interrupted = Arc::new(AtomicBool::new(false));
     // The factory outlives `args`: it owns its copies.
     let base_url = args.base_url.clone();
@@ -139,7 +271,8 @@ fn run_serve(args: &Args) -> Result<(), String> {
     let config = ServeConfig {
         base_url: args.base_url.clone(),
         max_steps: args.max_steps,
-        compact_at: args.compact_at,
+        compact_at,
+        engine_model,
         sessions_root: args.sessions_dir.clone(),
         model_factory: Arc::new(move || {
             Box::new(LiveModel::new(
@@ -208,7 +341,20 @@ fn run_exec(args: &Args) -> Result<(), String> {
     // conversation they open; the same helper `serve` uses per session.
     // Piece B3: the binary decides where the library is and passes it down.
     let library = library_folder();
-    let model = model_name(args.model.as_deref());
+    // The engine's own name (2026-12-29): when `--model` is not given, ask
+    // the engine for /v1/models once; the name it lists wins over the
+    // default, in the request head and the session log alike. A listed
+    // context smaller than the window moves the compaction trigger to 82
+    // percent of it unless `--compact-at` was given. When the engine does not
+    // answer, every byte stays as today.
+    let listing = if args.model.is_none() {
+        lookup_engine(&args.base_url)
+    } else {
+        None
+    };
+    let model = model_name(args.model.as_deref(), listing.as_ref().map(|l| l.model.as_str()));
+    let compact_at =
+        effective_compact_at(args.compact_at, args.compact_at_given, listing.as_ref().and_then(|l| l.context));
     let head = RequestHead {
         model: model.to_string(),
         max_completion_tokens: MAX_COMPLETION_TOKENS,
@@ -247,7 +393,7 @@ fn run_exec(args: &Args) -> Result<(), String> {
         .notebook
         .then(|| Rc::new(RefCell::new(Notebook::new(&cwd))));
     log.set_notebook(notebook.clone());
-    let mut compactor = Compactor::new(opening_user_messages.len(), args.compact_at)
+    let mut compactor = Compactor::new(opening_user_messages.len(), compact_at)
         .with_notebook(notebook)
         .with_keep_thinking(args.keep_thinking)
         .with_fold_edits(args.fold_edits)
@@ -359,6 +505,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
         base_url: DEFAULT_BASE_URL.to_string(),
         sessions_dir: None,
         compact_at: DEFAULT_COMPACT_AT,
+        compact_at_given: false,
         keep_user_messages: true,
         notebook: true,
         keep_thinking: false,
@@ -406,7 +553,8 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
                     "--compact-at" => {
                         parsed.compact_at = value
                             .parse()
-                            .map_err(|e| format!("--compact-at {value:?}: {e}"))?
+                            .map_err(|e| format!("--compact-at {value:?}: {e}"))?;
+                        parsed.compact_at_given = true;
                     }
                     "--sessions-dir" => parsed.sessions_dir = Some(PathBuf::from(value)),
                     _ => parsed.base_url = value,
@@ -452,10 +600,49 @@ fn usage() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{live, model_name, parse_args_from};
+    use super::{
+        effective_compact_at, lookup_engine, live, model_name, parse_args_from,
+        DEFAULT_COMPACT_AT,
+    };
+    use std::io::{BufRead, Write};
 
     fn argv(args: &[&str]) -> impl Iterator<Item = String> {
         args.iter().map(|s| s.to_string())
+    }
+
+    /// A small local server for the lookup tests: it answers `GET /models`
+    /// once with the body given; `None` is the engine that does not answer —
+    /// it accepts the connection and closes it without a byte. Returns the
+    /// port it listens on.
+    fn spawn_models_server(body: Option<&'static str>) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let Some(body) = body else {
+                return; // no answer: the connection closes at once
+            };
+            // Read the request's head, then answer once.
+            let mut reader = std::io::BufReader::new(&stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let body = body.as_bytes();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        });
+        port
     }
 
     #[test]
@@ -484,7 +671,7 @@ mod tests {
     #[test]
     fn exec_without_model_keeps_the_default() {
         let args = parse_args_from(argv(&["exec", "task"])).unwrap();
-        assert_eq!(model_name(args.model.as_deref()), live::MODEL);
+        assert_eq!(model_name(args.model.as_deref(), None), live::MODEL);
     }
 
     /// With `--model NAME` the name goes into the request head and the
@@ -493,6 +680,38 @@ mod tests {
     fn exec_with_model_names_it_in_request_and_log() {
         let args =
             parse_args_from(argv(&["exec", "--model", "inkling-2-mini-basalt", "task"])).unwrap();
-        assert_eq!(model_name(args.model.as_deref()), "inkling-2-mini-basalt");
+        assert_eq!(model_name(args.model.as_deref(), None), "inkling-2-mini-basalt");
+    }
+
+    /// The engine answers `/v1/models`: the name it lists is the name the run
+    /// asks for and logs, and a context smaller than the window moves the
+    /// compaction trigger to 82 percent of it.
+    #[test]
+    fn lookup_uses_the_listed_name_and_context() {
+        let port = spawn_models_server(Some(
+            r#"{"object":"list","data":[{"id":"muse-glimmer-1.5-30b","context_length":65536}]}"#,
+        ));
+        let listing =
+            lookup_engine(&format!("http://127.0.0.1:{port}/v1")).expect("the engine answers");
+        assert_eq!(listing.model, "muse-glimmer-1.5-30b");
+        assert_eq!(listing.context, Some(65536));
+        assert_eq!(model_name(None, Some(&listing.model)), "muse-glimmer-1.5-30b");
+        assert_eq!(
+            effective_compact_at(DEFAULT_COMPACT_AT, false, Some(65536)),
+            65536 * 82 / 100
+        );
+    }
+
+    /// The engine does not answer: the lookup is `None`, and the run keeps
+    /// the default name and the default trigger, as today.
+    #[test]
+    fn lookup_without_an_answer_keeps_the_defaults() {
+        let port = spawn_models_server(None);
+        assert!(lookup_engine(&format!("http://127.0.0.1:{port}/v1")).is_none());
+        assert_eq!(model_name(None, None), live::MODEL);
+        assert_eq!(
+            effective_compact_at(DEFAULT_COMPACT_AT, false, None),
+            DEFAULT_COMPACT_AT
+        );
     }
 }
