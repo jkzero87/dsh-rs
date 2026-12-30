@@ -451,6 +451,7 @@ impl crate::state::ChatState {
 /// `None` — the dock shows a dash, never invents one.
 pub struct AgentDockValues {
     pub agent: String,
+    pub now: Option<&'static str>,
     pub speed: Option<f32>,
     #[cfg(test)]
     pub context: Option<u64>,
@@ -502,6 +503,8 @@ pub fn open_agent_dock_values(state: &ChatState, now: Instant) -> Vec<AgentDockV
         .map(|agent| match current_agent_step(state, &agent) {
             None => AgentDockValues {
                 agent,
+                // The real value comes from current_agent_step; a follow-up fills it in.
+                now: None,
                 speed: None,
                 #[cfg(test)]
                 context: None,
@@ -512,6 +515,7 @@ pub fn open_agent_dock_values(state: &ChatState, now: Instant) -> Vec<AgentDockV
             },
             Some((_, step)) => AgentDockValues {
                 agent,
+                now: None,
                 speed: step.inner.live_rate(now),
                 #[cfg(test)]
                 context: step.inner.context_tokens,
