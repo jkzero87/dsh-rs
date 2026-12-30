@@ -3717,10 +3717,22 @@ fn seed_agent_text_states(view: &mut ChatView, cx: &mut Context<ChatView>) {
     }
 }
 
-fn build_agent_blocks_view(cap: Probe, finish: bool) -> impl FnOnce(&mut Window, &mut App) -> Entity<ChatView> {
+fn build_agent_blocks_view(
+    cap: Probe,
+    finish: bool,
+    reading_width_pref: Option<f32>,
+) -> impl FnOnce(&mut Window, &mut App) -> Entity<ChatView> {
     move |window, cx| {
         cx.new(|cx| {
             let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // The saved reading-width preference the pair layout resolves
+            // against. The sidebar is closed so the chat column spans the
+            // whole window and the reading width is not clamped down by the
+            // sidebar — at 960 px that leaves room for two blocks side by
+            // side; layout.json cannot leak in either way.
+            view.reading_width_pref = reading_width_pref;
+            view.sidebar_width_pref = None;
+            view.sidebar = false;
             {
                 let state = view.active_state_mut().unwrap();
                 feed_two_running_agent_steps(state);
@@ -3736,25 +3748,80 @@ fn build_agent_blocks_view(cap: Probe, finish: bool) -> impl FnOnce(&mut Window,
     }
 }
 
-/// Two running agent blocks are both visible in the normal window,
-/// one under the other, with nothing out of the window.
+/// The pair row draws side by side: A's block left of B's, the two
+/// halves equal in width (a pixel of slack for rounding).
+fn assert_blocks_side_by_side(a: &Bounds<Pixels>, b: &Bounds<Pixels>) {
+    assert!(
+        a.origin.x + a.size.width <= b.origin.x + px(1.),
+        "agent A's block is not left of agent B's: A {a:?}, B {b:?}"
+    );
+    assert!(
+        (f32::from(a.size.width) - f32::from(b.size.width)).abs() <= 1.,
+        "the paired blocks are not equal in width: A {a:?}, B {b:?}"
+    );
+}
+
+/// Two running agent blocks are both visible in the normal window: the
+/// pair draws side by side — A's block left of B's, equal widths — with
+/// nothing out of the window.
 #[gpui_kit::test]
 async fn two_running_agent_blocks_are_both_visible(cx: &mut TestAppContext) {
     let capture = probe();
-    open_draw_and_check(cx, build_agent_blocks_view(capture.clone(), false)).await;
+    open_draw_and_check(cx, build_agent_blocks_view(capture.clone(), false, None)).await;
     assert_regions_inside_window(&capture);
     let bounds = capture.borrow();
-    let a = bounds.get("agent-row-0-1").expect("agent A's inner tool row was never drawn");
-    let b = bounds.get("agent-row-1-1").expect("agent B's inner tool row was never drawn");
+    let a = bounds.get("agent-step-0").expect("agent A's block was never drawn");
+    let b = bounds.get("agent-step-1").expect("agent B's block was never drawn");
+    assert_blocks_side_by_side(a, b);
+}
+
+/// Two open steps fed by `feed_two_running_agent_steps` draw side by
+/// side in the wide column: A's "agent-step" bounds left of B's, equal
+/// widths, inside the window, and the pair wrapper carries its probe.
+#[gpui_kit::test]
+async fn pair_blocks_draw_side_by_side_when_the_column_is_wide(cx: &mut TestAppContext) {
+    let capture = probe();
+    open_draw_and_check(cx, build_agent_blocks_view(capture.clone(), false, None)).await;
+    assert_regions_inside_window(&capture);
+    let bounds = capture.borrow();
+    let a = bounds.get("agent-step-0").expect("agent A's block was never drawn");
+    let b = bounds.get("agent-step-1").expect("agent B's block was never drawn");
+    assert_blocks_side_by_side(a, b);
     for (name, r) in [("A", a), ("B", b)] {
         assert!(
-            r.origin.y >= px(0.) && r.origin.y + r.size.height <= px(HEIGHT),
-            "agent {name}'s inner tool row is outside the window: {r:?}"
+            r.origin.x >= px(0.) && r.origin.x + r.size.width <= px(WIDTH),
+            "agent {name}'s block is outside the window horizontally: {r:?}"
         );
     }
     assert!(
-        b.origin.y > a.origin.y,
-        "agent B's block is not under agent A's: A {a:?}, B {b:?}"
+        bounds.contains_key("agent-pair-0-1"),
+        "the pair wrapper probe agent-pair-0-1 was never drawn; captured: {:?}",
+        bounds.keys().collect::<Vec<_>>()
+    );
+}
+
+/// With the reading width at the narrow end (`READING_WIDTH_MIN`) the
+/// pair does not fit side by side and stacks in one row: A's block above
+/// B's, sharing the left edge.
+#[gpui_kit::test]
+async fn pair_blocks_stack_when_the_column_is_narrow(cx: &mut TestAppContext) {
+    let capture = probe();
+    open_draw_and_check(
+        cx,
+        build_agent_blocks_view(capture.clone(), false, Some(super::theme::READING_WIDTH_MIN)),
+    )
+    .await;
+    assert_regions_inside_window(&capture);
+    let bounds = capture.borrow();
+    let a = bounds.get("agent-step-0").expect("agent A's block was never drawn");
+    let b = bounds.get("agent-step-1").expect("agent B's block was never drawn");
+    assert!(
+        b.origin.y >= a.origin.y + a.size.height - px(1.),
+        "agent A's block is not above agent B's: A {a:?}, B {b:?}"
+    );
+    assert!(
+        (f32::from(a.origin.x) - f32::from(b.origin.x)).abs() <= 1.,
+        "the stacked blocks do not share a left edge: A {a:?}, B {b:?}"
     );
 }
 
@@ -3763,7 +3830,7 @@ async fn two_running_agent_blocks_are_both_visible(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn a_finished_agent_step_is_one_line_high(cx: &mut TestAppContext) {
     let capture = probe();
-    open_draw_and_check(cx, build_agent_blocks_view(capture.clone(), true)).await;
+    open_draw_and_check(cx, build_agent_blocks_view(capture.clone(), true, None)).await;
     let bounds = capture.borrow();
     let header = bounds.get("agent-step-0").expect("the finished step's header was never drawn");
     assert!(

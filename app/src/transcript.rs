@@ -100,7 +100,34 @@ impl ChatView {
         let Some(chat) = self.active_chat() else {
             return RowMark::Normal;
         };
+        // Two-agent turns, chat task: when this item is the second of a
+        // pair of adjacent open steps of different agents, the first
+        // item's row draws both blocks (side by side when the column is
+        // wide, stacked when narrow), so this row draws nothing and
+        // takes no gap.
+        if let Some((_, second)) = self.pair_at(&chat.state, index) {
+            if second == index {
+                return RowMark::Hidden;
+            }
+        }
         Self::row_mark_in(&chat.state, index, chat.state.turn_running())
+    }
+
+    /// The pair of adjacent open steps of different agents that the item
+    /// at `index` belongs to, as `(first, second)` in agent-name order
+    /// (the shared [`crate::pair_state::agent_step_pair`]), when the item
+    /// is one of the two. A single step, a closed step, a non-agent item
+    /// or a step beside one of the same agent gives `None`.
+    fn pair_at(&self, state: &ChatState, index: usize) -> Option<(usize, usize)> {
+        // The pair starting at `index` (items index, index + 1)…
+        if let Some(pair) = crate::pair_state::agent_step_pair(state, index) {
+            return Some(pair);
+        }
+        // …or the pair ending at `index` (items index - 1, index).
+        if index >= 1 {
+            return crate::pair_state::agent_step_pair(state, index - 1);
+        }
+        None
     }
 
     fn inner_row_mark(&self, step: usize, inner: usize) -> RowMark {
@@ -908,8 +935,23 @@ impl ChatView {
             // Two-agent turns: the step's line, with the look of the
             // folded step runs — marker, agent, word, title, and the
             // time it took, or a running mark while it runs. An open
-            // step draws its inner work under the line.
-            ItemKind::AgentStep => div().child(self.render_agent_step(index, weak, cx)),
+            // step draws its inner work under the line. Two-agent turns,
+            // chat task: when this item is the first of a pair of adjacent
+            // open steps of different agents, one row draws both blocks —
+            // side by side when the reading column is wide enough, stacked
+            // when narrow. The pair's second row is hidden (row_mark), so
+            // nothing draws twice.
+            ItemKind::AgentStep => {
+                let paired = self
+                    .pair_at(&chat.state, index)
+                    .filter(|&(first, _)| first == index);
+                match paired {
+                    Some((first, second)) => {
+                        div().child(self.render_agent_pair(first, second, weak, cx))
+                    }
+                    None => div().child(self.render_agent_step(index, weak, cx)),
+                }
+            }
         }
     }
 
@@ -1057,6 +1099,54 @@ impl ChatView {
             .child(header)
             .child(block)
             .into_any_element()
+    }
+
+    /// Two-agent turns, chat task: the paired row. Two adjacent open
+    /// steps of different agents draw in one row — side by side, two
+    /// equal halves (`flex_1`, basis 0, `min_w_0`, `overflow_hidden`),
+    /// the agent-name-first block on the left — when the reading column
+    /// is wide enough (`pair_side_by_side`), stacked, first block on top,
+    /// when narrow. Each half is the step's own `render_agent_step`,
+    /// unchanged; a long line clips inside its half and never pushes the
+    /// other. The wrapper carries the `agent-pair-{first}-{second}`
+    /// probe.
+    fn render_agent_pair(
+        &self,
+        first: usize,
+        second: usize,
+        weak: &WeakEntity<ChatView>,
+        cx: &App,
+    ) -> AnyElement {
+        let side_by_side = crate::pair_state::pair_side_by_side(self.current_reading_width());
+        let probe_key = format!("agent-pair-{first}-{second}");
+        let probe = self.bounds_probe.clone();
+        let mut wrapper = div()
+            .w_full()
+            .on_prepaint(move |bounds, _, _| {
+                probe.borrow_mut().insert(probe_key, bounds);
+            });
+        let half = |index: usize| -> AnyElement {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(self.render_agent_step(index, weak, cx))
+                .into_any_element()
+        };
+        if side_by_side {
+            wrapper = wrapper
+                .flex()
+                .flex_row()
+                .child(half(first))
+                .child(half(second));
+        } else {
+            wrapper = wrapper
+                .flex()
+                .flex_col()
+                .child(half(first))
+                .child(half(second));
+        }
+        wrapper.into_any_element()
     }
 
     /// Shared row drawing: the main chat and the agent blocks call
