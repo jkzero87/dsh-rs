@@ -20,15 +20,20 @@ use crate::state::{
 /// One step of a two-agent turn: the agent, its task, the word of the
 /// step (`write`, `review`, `fix`, `join`, or the implicit `plan` for
 /// the planner and `check` for the checker — [`implicit_step`]), the
-/// task title, the start and end times in epoch milliseconds, whether
-/// it is still running, and its own inner session state with the
-/// session's cwd.
+/// task title, the turn it opened in, the start and end times in epoch
+/// milliseconds, whether it is still running, and its own inner
+/// session state with the session's cwd.
 pub struct AgentStep {
     pub agent: String,
     #[cfg(test)]
     pub task: Option<usize>,
     pub word: String,
     pub title: String,
+    /// The turn the step opened in — [`ChatState::current_turn`] at open
+    /// time. The dock's times and averages count the current turn's steps
+    /// only, and this is the filter: [`agent_avg_rate`] and
+    /// [`ended_pair_rows`] sum the steps whose turn is the current one.
+    pub(crate) turn: u64,
     pub start: Option<u64>,
     pub end: Option<u64>,
     pub running: bool,
@@ -214,6 +219,7 @@ impl crate::state::ChatState {
             task,
             word: word.to_string(),
             title: title.to_string(),
+            turn: self.current_turn,
             start: self.last_event_millis,
             end: None,
             running: true,
@@ -693,14 +699,15 @@ pub struct PairAgentRow {
 }
 
 /// The agent's average tok/s: its output tokens over its writing time, added
-/// up over ALL its steps in the session — finished and running — each inner
-/// state's `rate_tokens` and `rate_ms`, then [`crate::state::avg_rate`]. A new
-/// step never resets it. `None` (a dash) until there is a sample.
+/// up over its steps of the current turn only — finished and running — each
+/// inner state's `rate_tokens` and `rate_ms`, then [`crate::state::avg_rate`].
+/// A new step of the turn never resets it; the steps of the earlier turns do
+/// not join. `None` (a dash) until there is a sample.
 pub fn agent_avg_rate(state: &ChatState, agent: &str) -> Option<u32> {
     let mut tokens = 0u64;
     let mut ms = 0u64;
     for step in state.pair_steps.values() {
-        if step.agent == agent {
+        if step.agent == agent && step.turn == state.current_turn {
             let (t, m) = step.inner.rate_totals();
             tokens = tokens.saturating_add(t);
             ms = ms.saturating_add(m);
@@ -851,12 +858,13 @@ pub fn open_pair_rows(state: &mut ChatState, now: Instant) -> Vec<PairAgentRow> 
 /// death of the server, until the next turn starts), "A" first and "B"
 /// second, from what the turn left: the steps and the last-context
 /// memory survive the end. Each agent reads "done" beside the frozen sum
-/// of its write, review and fix steps' durations — the sum never grows
-/// after the end, and is 0 when the agent had no such step; its average
-/// is [`agent_avg_rate`]'s, the last one kept; its bar and percent are
-/// the last [`PairContextMemory`] kept for it, an empty bar and a dash
-/// when the events carry none; cache and steps are `None` — a dash —
-/// the events carry nothing after the end.
+/// of its write, review and fix steps' durations of the ended turn only —
+/// the steps of the earlier turns are not counted; the sum never grows
+/// after the end, and is 0 when the agent had no such step in the turn;
+/// its average is [`agent_avg_rate`]'s, the turn's one; its bar and
+/// percent are the last [`PairContextMemory`] kept for it, an empty bar
+/// and a dash when the events carry none; cache and steps are `None` —
+/// a dash — the events carry nothing after the end.
 pub fn ended_pair_rows(state: &ChatState) -> Vec<PairAgentRow> {
     pair_agents()
         .into_iter()
@@ -865,7 +873,9 @@ pub fn ended_pair_rows(state: &ChatState) -> Vec<PairAgentRow> {
                 .pair_steps
                 .values()
                 .filter(|step| {
-                    step.agent == agent && matches!(step.word.as_str(), "write" | "review" | "fix")
+                    step.agent == agent
+                        && step.turn == state.current_turn
+                        && matches!(step.word.as_str(), "write" | "review" | "fix")
                 })
                 .filter_map(|step| step.duration_ms())
                 .sum::<u64>();
@@ -1259,10 +1269,10 @@ mod tests {
         assert!(!st.pair_context_memory.is_empty());
         // The gate holds after the end, and the next turn closes it.
         assert!(pair_dock_shown(&st));
-        st.apply(AppMsg::Event(env(1600, "turn/start", json!({ "turn": 2 }))));
-        assert!(!pair_dock_shown(&st));
         // The ended rows: "done", the frozen sum of the write/review/fix
-        // durations, the last average kept, cache and steps a dash.
+        // durations, the last average kept, cache and steps a dash. The
+        // dock reads them only between the end and the next turn's
+        // start — while the turn is not running.
         let rows = ended_pair_rows(&st);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].agent, "A");
@@ -1285,6 +1295,109 @@ mod tests {
         assert_eq!(rows[1].percent, None);
         assert_eq!(rows[1].cache, None);
         assert_eq!(rows[1].steps, None);
+        st.apply(AppMsg::Event(env(1600, "turn/start", json!({ "turn": 2 }))));
+        assert!(!pair_dock_shown(&st));
+    }
+
+    #[test]
+    fn the_second_two_agent_turn_shows_only_its_own_time_and_average() {
+        let mut st = ChatState::new("/work");
+        // ---- Turn 1 ----
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        // A writes task 0 (200-700), B reviews it (300-1000), A fixes it
+        // (800-1100).
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "B", 0, "one", "review", true)));
+        // A's step carries a context and a rate sample: 1000 tokens over
+        // 5 s — the average 200.
+        let parts1 = ContextParts {
+            files: 300,
+            thinking: 100,
+            actions: 50,
+            yours: 30,
+            notes: 0,
+            rules: 20,
+            compact_at: 900,
+            window: 1000,
+        };
+        {
+            let a = st.agent_step_mut(0).unwrap();
+            a.inner.context_parts = Some(parts1);
+            a.inner.context_tokens = Some(500);
+            a.inner.note_rate(1000, Duration::from_secs(5));
+        }
+        assert_eq!(agent_avg_rate(&st, "A"), Some(200));
+        st.apply(AppMsg::Event(pair_step(700, "A", 0, "one", "write", false)));
+        st.apply(AppMsg::Event(pair_step(800, "A", 0, "one", "fix", true)));
+        st.apply(AppMsg::Event(pair_step(1000, "B", 0, "one", "review", false)));
+        st.apply(AppMsg::Event(pair_step(1100, "A", 0, "one", "fix", false)));
+        st.apply(AppMsg::Event(env(
+            1200,
+            "turn/end",
+            json!({ "reason": { "kind": "completed" } }),
+        )));
+        // After turn 1: the frozen sum of its own steps — A write 500 +
+        // fix 300 = 800; the average 200; B's review 700.
+        let rows = ended_pair_rows(&st);
+        assert_eq!(rows[0].now_elapsed, Duration::from_millis(800));
+        assert_eq!(rows[0].avg, Some(200));
+        assert_eq!(rows[1].now_elapsed, Duration::from_millis(700));
+        // ---- Turn 2 ----
+        st.apply(AppMsg::Event(env(1300, "turn/start", json!({ "turn": 2 }))));
+        // The new turn starts with empty bars: nothing remembered from
+        // turn 1.
+        assert!(st.pair_context_memory.is_empty());
+        // A writes task 0 again (1400-2100), B reviews it (1500-2400),
+        // A fixes it (2200-2700). Turn 1's steps stay in the chat but
+        // leave the sums.
+        st.apply(AppMsg::Event(pair_step(1400, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(1500, "B", 0, "one", "review", true)));
+        // A's new step (item 3) carries no context yet and a rate sample
+        // of its own: 2000 tokens over 4 s — the average 500, and only
+        // turn 2's step joins it: no parts or percent from turn 1.
+        st.agent_step_mut(3).unwrap().inner.note_rate(2000, Duration::from_secs(4));
+        let rows = open_pair_rows(&mut st, Instant::now());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(agent_avg_rate(&st, "A"), Some(500));
+        assert_eq!(rows[0].avg, Some(500));
+        assert_eq!(rows[0].parts, None);
+        assert_eq!(rows[0].percent, None);
+        // A's step carries its own context: its own bar and percent.
+        let parts2 = ContextParts {
+            files: 100,
+            thinking: 50,
+            actions: 50,
+            yours: 50,
+            notes: 0,
+            rules: 0,
+            compact_at: 900,
+            window: 1000,
+        };
+        {
+            let a = st.agent_step_mut(3).unwrap();
+            a.inner.context_parts = Some(parts2);
+            a.inner.context_tokens = Some(400);
+        }
+        let rows = open_pair_rows(&mut st, Instant::now());
+        assert_eq!(rows[0].parts, Some(parts2));
+        assert_eq!(rows[0].percent, Some(40));
+        st.apply(AppMsg::Event(pair_step(2100, "A", 0, "one", "write", false)));
+        st.apply(AppMsg::Event(pair_step(2200, "A", 0, "one", "fix", true)));
+        st.apply(AppMsg::Event(pair_step(2400, "B", 0, "one", "review", false)));
+        st.apply(AppMsg::Event(pair_step(2700, "A", 0, "one", "fix", false)));
+        st.apply(AppMsg::Event(env(
+            2800,
+            "turn/end",
+            json!({ "reason": { "kind": "completed" } }),
+        )));
+        // After turn 2: the frozen sum of turn 2's own steps only —
+        // A write 700 + fix 500 = 1200, not turn 1's 800; the average
+        // 500, not turn 1's 200; B's review 900 and no rate.
+        let rows = ended_pair_rows(&st);
+        assert_eq!(rows[0].now_elapsed, Duration::from_millis(1200));
+        assert_eq!(rows[0].avg, Some(500));
+        assert_eq!(rows[1].now_elapsed, Duration::from_millis(900));
+        assert_eq!(rows[1].avg, None);
     }
 
     #[test]

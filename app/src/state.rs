@@ -648,8 +648,11 @@ pub struct ChatState {
     /// "Go back" task: the turn number of the turn in progress, from
     /// `turn/start`'s `data.turn`. Every `user/message` that pushes a user
     /// bubble records it in `user_turns`, so a user message can name the
-    /// turn it belongs to.
-    current_turn: u64,
+    /// turn it belongs to. `turn/end` keeps the last turn's number, and
+    /// [`crate::pair_state`] reads it: an agent step remembers the turn
+    /// it opened in, and the dock's times and averages count the current
+    /// turn's steps only.
+    pub(crate) current_turn: u64,
     /// "Go back" task: the turn of every user bubble pushed so far, in
     /// order. [`turn_of_item`] maps a user item's position among the user
     /// items to its turn — the turn lives here, not on the item, since
@@ -782,8 +785,10 @@ pub struct ChatState {
     pub(crate) pair_now_clocks: HashMap<String, crate::pair_state::NowWordClock>,
     /// Two-agent turns: the last context parts and tokens of each agent, so
     /// the CONTEXT cell keeps an agent's bar and percent between two steps.
-    /// Written and read by [`crate::pair_state::open_pair_rows`], cleared by
-    /// [`ChatState::close_all_agent_steps`].
+    /// Written and read by [`crate::pair_state::open_pair_rows`], kept by
+    /// [`ChatState::close_all_agent_steps`] while the dock drew, cleared
+    /// when a new turn starts (`turn/start`): the new turn's bars start
+    /// empty until each agent's own step carries its own.
     pub(crate) pair_context_memory: HashMap<String, crate::pair_state::PairContextMemory>,
 }
 
@@ -1209,6 +1214,10 @@ impl ChatState {
                 // The 2026-12-21 task: a new turn returns the task-list card
                 // to normal, stale or not.
                 self.todos_stale = false;
+                // Two-agent turns: the new turn starts with empty context
+                // bars — the last turn's memory must not show in it until
+                // each agent's own step carries its own.
+                self.pair_context_memory.clear();
             }
             "turn/end" => {
                 // Two-agent turns: the end closes every open step.
