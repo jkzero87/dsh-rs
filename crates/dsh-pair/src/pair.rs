@@ -581,9 +581,9 @@ fn write_or_fix(
     };
     if work.commits == 0 {
         let _ = hands.reset(agent, &start.commit);
-        // The reason names the last line the agent answered, when it has
+        // The reason names the whole answer the agent gave, when it has
         // one; the answer itself never goes anywhere else.
-        return Outcome::Bad(match last_answer_line(&answer) {
+        return Outcome::Bad(match answer_summary(&answer) {
             Some(line) => format!("the worker left no commit; it said: {line}"),
             None => "the worker left no commit".to_string(),
         });
@@ -602,14 +602,19 @@ fn write_or_fix(
     }
 }
 
-/// The last non-empty line of the answer, trimmed and cut to at most 300
-/// characters; None when the answer has no non-empty line.
-fn last_answer_line(answer: &str) -> Option<String> {
+/// The whole answer as one line: its non-empty lines, trimmed, joined with
+/// one space and cut to at most 300 characters; None when the answer has no
+/// non-empty line.
+fn answer_summary(answer: &str) -> Option<String> {
     let line = answer
         .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())?
-        .trim();
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.is_empty() {
+        return None;
+    }
     Some(line.chars().take(300).collect())
 }
 

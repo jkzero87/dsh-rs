@@ -439,7 +439,7 @@ fn no_commit_run(answer: String, name: &'static str) -> String {
 }
 
 #[test]
-fn the_no_commit_reason_names_the_last_line_of_the_answer() {
+fn the_no_commit_reason_names_the_whole_answer() {
     let stopped = no_commit_run(
         "all set, nothing to commit\n".to_string(),
         "no-commit-short",
@@ -451,10 +451,23 @@ fn the_no_commit_reason_names_the_last_line_of_the_answer() {
 }
 
 #[test]
+fn the_no_commit_reason_keeps_three_lines_on_one_line() {
+    let stopped = no_commit_run(
+        "one\ntwo\nthree\n".to_string(),
+        "no-commit-three-lines",
+    );
+    assert!(
+        stopped.contains("the worker left no commit; it said: one two three"),
+        "reason was: {stopped}"
+    );
+}
+
+#[test]
 fn the_no_commit_reason_carries_only_300_characters_of_a_long_answer() {
     let stopped = no_commit_run(format!("first line\n{}", "x".repeat(400)), "no-commit-long");
+    // "first line " is 11 characters, so the cut leaves 289 x's.
     assert!(
-        stopped.contains(&format!("it said: {}", "x".repeat(300))),
+        stopped.contains(&format!("it said: first line {}", "x".repeat(289))),
         "reason was: {stopped}"
     );
     assert!(
