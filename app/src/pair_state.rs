@@ -13,8 +13,8 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 use crate::state::{
-    AppMsg, Changes, ChatState, ContextParts, DeltaEffect, Item, ItemKind, TodoEntry, TodoStatus,
-    ToolStatus,
+    AppMsg, ApprovalStatus, Changes, ChatState, ContextParts, DeltaEffect, Item, ItemKind,
+    TodoEntry, TodoStatus, ToolStatus,
 };
 
 /// One step of a two-agent turn: the agent, its task, the word of the
@@ -537,22 +537,33 @@ pub fn open_agent_dock_values(state: &ChatState, now: Instant) -> Vec<AgentDockV
         .collect()
 }
 
-/// The word an agent does now, from its current step ([`current_agent_step`]):
+/// The word an agent does now:
 ///
-/// - `"asks you"` while an approval of its inner session waits — the dock
-///   draws it in [`crate::theme::nn_amber`];
+/// - `"asks you"` while a pending approval of the agent waits in the main
+///   list — an approval/request frame puts its card in `state.items`, not
+///   in the step's inner session — the dock draws it in
+///   [`crate::theme::nn_amber`]. It wins over every other word, also when
+///   the agent has no current step;
 /// - `"tool"` while a tool call of the step runs;
 /// - `"writes"` while the stream has a live rate;
 /// - `"reads"` while the step runs and none of those holds;
 /// - `"waits"` when the agent has no current step — the dock draws it in
 ///   the muted colour.
 pub fn agent_now_word(state: &ChatState, agent: &str, now: Instant) -> &'static str {
+    if state
+        .items
+        .iter()
+        .any(|item| {
+            item.approval.as_ref().is_some_and(|a| {
+                a.agent.as_deref() == Some(agent) && a.status == ApprovalStatus::Pending
+            })
+        })
+    {
+        return "asks you";
+    }
     let Some((_, step)) = current_agent_step(state, agent) else {
         return "waits";
     };
-    if step.inner.waiting_for_approval() {
-        return "asks you";
-    }
     if step
         .inner
         .items
@@ -568,29 +579,45 @@ pub fn agent_now_word(state: &ChatState, agent: &str, now: Instant) -> &'static 
 }
 
 /// The now-word clock of one agent: the word it shows and the instant the
-/// shown duration started. The time restarts when the word changes — but a
-/// pause under one second between two words does not restart it, so the
-/// number never flickers over a brief flip.
+/// shown duration started. A word that comes back within one second after
+/// it was left takes its old start back, so the number never flickers over
+/// a brief flip; any other change starts at the moment of the change.
 #[derive(Debug, Clone)]
 pub struct NowWordClock {
     /// The word the agent shows now.
     pub word: &'static str,
     /// The instant the shown duration started.
     pub start: Instant,
+    /// The word before the current one, and the start it had: kept so the
+    /// current word can take them back when it comes back within one
+    /// second after it was left.
+    prev_word: &'static str,
+    prev_start: Instant,
 }
 
 impl NowWordClock {
     /// A clock for a first word at `now`.
     pub fn new(word: &'static str, now: Instant) -> Self {
-        Self { word, start: now }
+        Self {
+            word,
+            start: now,
+            prev_word: word,
+            prev_start: now,
+        }
     }
 
-    /// Feed the agent's word at `now`: the same word keeps the start; a new
-    /// word restarts it, unless the word being replaced had been shown less
-    /// than one second — a pause under one second never restarts.
+    /// Feed the agent's word at `now`: the same word keeps the start; a
+    /// word that comes back within one second after it was left takes its
+    /// old start back; any other change starts at the moment of the change.
     pub fn update(&mut self, word: &'static str, now: Instant) {
-        if word != self.word && now.duration_since(self.start) >= Duration::from_secs(1) {
-            self.start = now;
+        if word != self.word {
+            if word == self.prev_word && now.duration_since(self.start) < Duration::from_secs(1) {
+                self.start = self.prev_start;
+            } else {
+                self.prev_word = self.word;
+                self.prev_start = self.start;
+                self.start = now;
+            }
         }
         self.word = word;
     }
@@ -1112,6 +1139,37 @@ mod tests {
     }
 
     #[test]
+    fn the_pending_approval_of_the_main_list_makes_its_agent_ask_you() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "B", 1, "two", "write", true)));
+        let now = Instant::now();
+        // Both agents stream: both write.
+        for (agent, task) in [("A", Some(0)), ("B", Some(1))] {
+            st.apply_agent_delta(agent, task, 1, "text", "abcd", now);
+            st.apply_agent_delta(agent, task, 1, "text", "abcd", now + Duration::from_millis(300));
+        }
+        let at = now + Duration::from_millis(300);
+        assert_eq!(agent_now_word(&st, "A", at), "writes");
+        assert_eq!(agent_now_word(&st, "B", at), "writes");
+        // An approval/request frame puts its card in the main list: B
+        // asks you, A keeps writing.
+        st.apply(AppMsg::ApprovalRequest {
+            id: 7,
+            params: json!({
+                "toolName": "bash", "target": "ls", "mode": "sandbox",
+                "justification": "need it", "rule": "defer.x", "agent": "B",
+            }),
+        });
+        assert_eq!(agent_now_word(&st, "B", at), "asks you");
+        assert_eq!(agent_now_word(&st, "A", at), "writes");
+        // Answered: B is no longer "asks you".
+        assert!(st.answer_approval(7, true));
+        assert_eq!(agent_now_word(&st, "B", at), "writes");
+    }
+
+    #[test]
     fn live_rate_sums_the_open_steps() {
         let mut st = ChatState::new("/work");
         st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
@@ -1479,18 +1537,25 @@ mod tests {
     #[test]
     fn the_now_time_restarts_on_a_new_word_and_not_on_a_short_pause() {
         let t0 = Instant::now();
-        let mut clock = NowWordClock::new("reads", t0);
-        // A new word after a second or more restarts the time.
-        clock.update("writes", t0 + Duration::from_secs(2));
-        assert_eq!(clock.elapsed(t0 + Duration::from_secs(2)), Duration::ZERO);
-        // A pause under one second between two words does not restart it.
-        let pause = t0 + Duration::from_secs(2) + Duration::from_millis(400);
-        clock.update("reads", pause);
-        assert_eq!(
-            clock.elapsed(pause),
-            Duration::from_millis(400),
-            "a pause under one second must not restart the time"
+        // Two minutes of "writes", 0.7 s of "reads", then "writes" again:
+        // the word comes back within one second after it was left, so its
+        // old start comes back — two minutes or more.
+        let mut clock = NowWordClock::new("writes", t0);
+        clock.update("reads", t0 + Duration::from_secs(120));
+        let back = t0 + Duration::from_secs(120) + Duration::from_millis(700);
+        clock.update("writes", back);
+        assert!(
+            clock.elapsed(back) >= Duration::from_secs(120),
+            "the old start must come back: {}",
+            clock.elapsed(back).as_secs_f32()
         );
+        // With 1.5 s of "reads" the word does not come back within one
+        // second: the change starts at the moment of the change.
+        let mut clock = NowWordClock::new("writes", t0);
+        clock.update("reads", t0 + Duration::from_secs(120));
+        let back = t0 + Duration::from_secs(120) + Duration::from_millis(1500);
+        clock.update("writes", back);
+        assert_eq!(clock.elapsed(back), Duration::ZERO);
     }
 
     #[test]
@@ -1503,5 +1568,24 @@ mod tests {
         assert_eq!(agent_now_word(&st, "B", now), "waits");
         // A has a current step, so it is not waiting.
         assert_ne!(agent_now_word(&st, "A", now), "waits");
+    }
+
+    #[test]
+    fn the_running_tool_call_makes_the_agent_tool() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_event(300, "A", Some(0), tool_call("c1", "read", 1))));
+        let now = Instant::now();
+        assert_eq!(agent_now_word(&st, "A", now), "tool");
+    }
+
+    #[test]
+    fn the_running_step_without_tool_and_rate_makes_the_agent_reads() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        let now = Instant::now();
+        assert_eq!(agent_now_word(&st, "A", now), "reads");
     }
 }

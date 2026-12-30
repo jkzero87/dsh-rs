@@ -4211,16 +4211,16 @@ async fn two_agent_dock_zones_stay_inside_their_cells_with_longest_texts(
             {
                 let state = view.active_state_mut().unwrap();
                 feed_two_running_agent_steps(state);
-                // A pending approval — the longest word, "asks you".
-                state.agent_step_mut(0).unwrap().inner.apply(
-                    super::state::AppMsg::ApprovalRequest {
-                        id: 1,
-                        params: serde_json::json!({
-                            "toolName": "bash", "target": "ls", "mode": "sandbox",
-                            "justification": "need it", "rule": "defer.x",
-                        }),
-                    },
-                );
+                // A pending approval of A — the longest word, "asks you".
+                // The approval/request frame puts its card in the main
+                // list, not in the step's inner session.
+                state.apply(super::state::AppMsg::ApprovalRequest {
+                    id: 1,
+                    params: serde_json::json!({
+                        "toolName": "bash", "target": "ls", "mode": "sandbox",
+                        "justification": "need it", "rule": "defer.x", "agent": "A",
+                    }),
+                });
                 // A rate sample so the average is not a dash.
                 state
                     .agent_step_mut(0)
