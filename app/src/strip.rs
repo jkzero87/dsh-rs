@@ -667,14 +667,16 @@ pub(crate) fn strip_separator() -> Div {
 }
 
 /// The dock task: one agent's share of a row — the value the events
-/// carry, `None` when they do not. The lamp is session-level and the
-/// events carry no per-agent lamp, so it always reads `None` — the row
-/// shows "A — · B —" and the session's own lamp element stays as today.
+/// carry, `None` when they do not. The "now" row reads the agent's
+/// current step's word, `None` when it has no current step — the row
+/// shows "A — · B —" until then; the session's own lamp element beside
+/// the clock stays as today.
 fn pair_agent_share(v: &pair_state::AgentDockValues, key: &str) -> Option<String> {
     match key {
         "speed" => v.speed.map(|r| (r.round().max(0.0) as u32).to_string()),
         "cache" => v.cache.map(|c| format!("{c}%")),
         "steps" => v.steps.map(|s| s.to_string()),
+        "now" => v.now.map(str::to_string),
         _ => None,
     }
 }
@@ -795,10 +797,11 @@ fn pair_detail_row(
 ///
 /// The dock task: during a two-agent turn (`pair` carries the open
 /// agents' values) the column shows the agents' values instead — speed,
-/// cache, steps and the lamp, one row each, 38 px tall, the name at the
+/// cache, steps and now, one row each, 38 px tall, the name at the
 /// left edge and the "A … · B …" join at the right in the dock's detail
 /// size, the CONTEXT cell's context line's pattern; the chart block gives
-/// its space to the rows. The session's own lamp element stays as today.
+/// its space to the rows. The session's own lamp element beside the
+/// clock stays as today.
 ///
 /// The row is tall enough for the 200 px gauge — the gauge is the tallest
 /// item, so the row is never under it. The narrow dock keeps the three-row
@@ -984,7 +987,7 @@ fn speed_gauge_row(
                 })
                 .when_some(pair, |this, values| {
                     this.children(
-                        ["speed", "cache", "steps", "lamp"]
+                        ["speed", "cache", "steps", "now"]
                             .into_iter()
                             .map(|key| {
                         pair_detail_row(
