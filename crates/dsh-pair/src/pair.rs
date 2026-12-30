@@ -30,9 +30,9 @@
 //! task Joined, or some Stuck.
 
 use std::path::Path;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::hands::{Check, Hands, Joined, Part};
 use crate::{Agent, Board, Join, Order, State, Task};
@@ -97,7 +97,7 @@ pub struct Event {
 }
 
 /// What the run ends with: the board, how many joins, reviews and fixes
-/// ran, and the reason when the run stopped.
+/// ran, the time of each agent, and the reason when the run stopped.
 #[derive(Debug)]
 pub struct Summary {
     /// The board as the run left it.
@@ -108,8 +108,22 @@ pub struct Summary {
     pub reviews: usize,
     /// Fixes that ran.
     pub fixes: usize,
+    /// The minutes of each agent: index 0 for A, index 1 for B. None for an
+    /// agent with no step of any kind; both None when the run emitted no
+    /// event.
+    pub times: [Option<AgentTime>; 2],
     /// The reason when the run stopped; None when it ran to its end.
     pub stopped: Option<String>,
+}
+
+/// The minutes one agent spent in the run: working in write, review and fix
+/// steps, and waiting for the rest of the span.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentTime {
+    /// Minutes in write, review and fix steps.
+    pub work: f64,
+    /// Minutes waiting: the span of the run minus the work.
+    pub waited: f64,
 }
 
 /// The state the three threads share, under one Mutex.
@@ -223,6 +237,74 @@ fn word(agent: Agent) -> &'static str {
     }
 }
 
+/// The Instant recorder of a run: the span of the run and the work minutes
+/// of each agent, read off the events the three threads emit. The span runs
+/// from the first started event to the last event seen; an agent's work is
+/// the time in its write, review and fix steps, and its wait is the rest of
+/// the span. A join is never work.
+#[derive(Default)]
+struct Timer {
+    /// The Instant of the first started event, whatever it is.
+    start: Option<Instant>,
+    /// The Instant of the last event seen, whatever it is.
+    end: Option<Instant>,
+    /// Per agent: the seconds of its write, review and fix steps.
+    work: [f64; 2],
+    /// Per agent: true when at least one event of that agent was seen.
+    seen: [bool; 2],
+    /// Per agent: the step running now — what, id and start Instant — for
+    /// the write, review and fix events; a join leaves it alone.
+    current: [Option<(What, usize, Instant)>; 2],
+}
+
+impl Timer {
+    /// Notes one event: the span, the agent's seen flag, and the work of a
+    /// write, review or fix step at its end.
+    fn note(&mut self, event: &Event) {
+        let now = Instant::now();
+        let idx = event.agent.index();
+        self.seen[idx] = true;
+        self.end = Some(now);
+        let counts = !matches!(event.what, What::Join);
+        if event.started {
+            if self.start.is_none() {
+                self.start = Some(now);
+            }
+            if counts {
+                self.current[idx] = Some((event.what, event.id, now));
+            }
+        } else if counts
+            && let Some((what, id, start)) = self.current[idx]
+            && what == event.what
+            && id == event.id
+        {
+            self.work[idx] += now.duration_since(start).as_secs_f64();
+            self.current[idx] = None;
+        }
+    }
+
+    /// The minutes of each agent: the span in minutes, the work of the agent
+    /// in minutes, and the wait as the rest. None for an agent no event ever
+    /// named.
+    fn finish(&self) -> [Option<AgentTime>; 2] {
+        let span = match (self.start, self.end) {
+            (Some(start), Some(end)) => end.duration_since(start).as_secs_f64() / 60.0,
+            _ => 0.0,
+        };
+        let mut times = [None, None];
+        for idx in 0..2 {
+            if self.seen[idx] {
+                let work = self.work[idx] / 60.0;
+                times[idx] = Some(AgentTime {
+                    work,
+                    waited: span - work,
+                });
+            }
+        }
+        times
+    }
+}
+
 /// Runs the pair: one thread for A, one for B and one that joins, tied by
 /// one Mutex and one Condvar.
 pub fn run(
@@ -235,11 +317,22 @@ pub fn run(
 ) -> Result<Summary, String> {
     let lock = Mutex::new(Shared::new(board));
     let cv = Condvar::new();
+    // The on_event of the three threads, wrapped with the Instant recorder:
+    // it notes the event, then the caller sees it as before.
+    let timer = Arc::new(Mutex::new(Timer::default()));
+    let record = {
+        let timer = Arc::clone(&timer);
+        move |event: &Event| {
+            timer.lock().unwrap().note(event);
+            on_event(event);
+        }
+    };
     thread::scope(|s| {
-        s.spawn(|| agent_thread(Agent::A, hands, worker, &lock, &cv, &on_event));
-        s.spawn(|| agent_thread(Agent::B, hands, worker, &lock, &cv, &on_event));
-        s.spawn(|| join_thread(hands, checks, limit, &lock, &cv, &on_event));
+        s.spawn(|| agent_thread(Agent::A, hands, worker, &lock, &cv, &record));
+        s.spawn(|| agent_thread(Agent::B, hands, worker, &lock, &cv, &record));
+        s.spawn(|| join_thread(hands, checks, limit, &lock, &cv, &record));
     });
+    let times = timer.lock().unwrap().finish();
     // The scope joined all threads: the lock is free and no thread holds it.
     let Shared {
         board,
@@ -254,6 +347,7 @@ pub fn run(
         joins,
         reviews,
         fixes,
+        times,
         stopped: stop,
     })
 }

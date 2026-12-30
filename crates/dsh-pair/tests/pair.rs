@@ -795,3 +795,115 @@ fn a_failed_join_gives_the_note_and_a_review_with_faults_does_not() {
         fixes[0].1
     );
 }
+
+/// A worker whose write naps longer for A than for B, then commits one line:
+/// the steps of A run longer than the steps of B, so their work minutes do.
+struct SleepyWorker {
+    slow: Duration,
+    fast: Duration,
+}
+
+impl Worker for SleepyWorker {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        let nap = if agent == Agent::A {
+            self.slow
+        } else {
+            self.fast
+        };
+        std::thread::sleep(nap);
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn the_times_give_each_agent_its_work_and_wait_minutes() {
+    let t = Temp::new("times");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    // Two free tasks: each agent writes one of them, A the slower one.
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["two.txt".into()], vec![], false).unwrap();
+    let worker = SleepyWorker {
+        slow: Duration::from_millis(200),
+        fast: Duration::from_millis(30),
+    };
+    let summary = run(&hands, board, &worker, &[], Duration::from_secs(60), |_| {}).unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    let a = summary.times[0].expect("agent A carries no time");
+    let b = summary.times[1].expect("agent B carries no time");
+    // A's steps are longer than B's, so A worked more than B.
+    assert!(
+        a.work > b.work,
+        "A worked {:.6} min, B worked {:.6} min",
+        a.work,
+        b.work
+    );
+    // The span — work plus wait — is the same total for both agents, and it
+    // is positive.
+    let span_a = a.work + a.waited;
+    let span_b = b.work + b.waited;
+    assert!(
+        (span_a - span_b).abs() < 1e-6,
+        "the spans differ: {span_a} vs {span_b}"
+    );
+    assert!(span_a > 0.0, "the span is not positive: {span_a}");
+}
+
+#[test]
+fn the_times_of_a_stopped_run_end_at_the_stop() {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let t = Temp::new("times-stopped");
+        let (_main_repo, hands) = setup(&t);
+        let mut board = Board::new();
+        board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+        // The fail-twice worker: the write of task 0 always fails.
+        let script = Script::new(1);
+        script.fails.lock().unwrap()[0] = 100;
+        let before = Instant::now();
+        let summary = run(&hands, board, &script, &[], Duration::from_secs(60), |_| {}).unwrap();
+        let elapsed = before.elapsed().as_secs_f64() / 60.0;
+        tx.send((summary, elapsed)).unwrap();
+    });
+    let (summary, elapsed) = match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(v) => v,
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("the run did not end in 60s"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the run thread died"),
+    };
+    assert!(summary.stopped.is_some(), "the run did not stop");
+    // At least one agent ran a step, so it carries a time; every time has a
+    // positive span that ends by the stop — no larger than the wall time of
+    // the run.
+    let mut any = false;
+    for time in summary.times.iter().flatten() {
+        any = true;
+        assert!(time.work >= 0.0, "negative work: {}", time.work);
+        assert!(time.waited >= 0.0, "negative wait: {}", time.waited);
+        let span = time.work + time.waited;
+        assert!(span > 0.0, "the span is not positive: {span}");
+        assert!(
+            span <= elapsed,
+            "the span {span} outlasts the run {elapsed}"
+        );
+    }
+    assert!(any, "no agent carries a time");
+}

@@ -709,11 +709,34 @@ pub fn build_final_text(
         summary.reviews, summary.fixes
     );
     let minutes = format!("minutes: {minutes:.1}");
+    // The work line: one entry per agent that has a time, A then B, joined
+    // with "; ". Omitted whole when neither agent has a time.
+    let work = {
+        let mut entries: Vec<String> = Vec::new();
+        for (letter, time) in [("A", summary.times[0]), ("B", summary.times[1])] {
+            if let Some(time) = time {
+                entries.push(format!(
+                    "{letter} {:.1} min, waited {:.1}",
+                    time.work, time.waited
+                ));
+            }
+        }
+        if entries.is_empty() {
+            None
+        } else {
+            Some(format!("work: {}", entries.join("; ")))
+        }
+    };
     let why = match stopped {
         Some(why) => format!("stopped: {why}"),
         None => "ran to its end".to_string(),
     };
-    let mut text = [tasks, checks, faults, minutes, why].join("\n");
+    let mut parts: Vec<String> = vec![tasks, checks, faults, minutes];
+    if let Some(work) = work {
+        parts.push(work);
+    }
+    parts.push(why);
+    let mut text = parts.join("\n");
     // When the second coverage check still finds missing parts, the final
     // text names them on one more line at the end.
     if !missing.is_empty() {

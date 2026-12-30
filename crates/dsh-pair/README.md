@@ -164,6 +164,9 @@ limit prints one warning on stderr and the plan goes on. When the second
 coverage check still finds missing parts, the final text carries the line
 `not covered by the plan: <part>; <part>` on a line of its own.
 
+The final text also carries a `work:` line with each agent's working and
+waiting minutes, measured from the first step's start to the last join's end.
+
 In a two-agent run the original repo is protected. Every prompt of a copy
 step of go and run — write, review, fix and the review rewrite — goes
 through `worker::prompt_in_copy` (crates/dsh-pair/src/worker.rs): the repo

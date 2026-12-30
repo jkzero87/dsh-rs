@@ -288,6 +288,8 @@ fn the_two_task_plan_emits_the_wire_and_ends_ok() {
         "b.txt",
         "checks",
         "minutes:",
+        "work:",
+        "waited",
         "ran to its end",
     ] {
         assert!(
