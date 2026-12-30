@@ -35,6 +35,15 @@ const USAGE: &str =
 
 const PROMPT: &str = include_str!("plan_prompt.txt");
 
+/// The go-only addition to the planner prompt: the question case and the
+/// one-task case. `plan` keeps its prompt as it is; only `go` carries this.
+const GO_EXTRA: &str = "\
+A QUESTION OR NO WORK
+When the request is a question, or needs no change in files, do not plan:
+read what is needed and answer {\"answer\": TEXT}, where TEXT is the whole
+answer for the person, in the language of the request. When the work
+cannot be split, answer a plan with one task.";
+
 /// The limit of one planner call: 30 minutes, as [`crate::plancmd`].
 const PLANNER_LIMIT: Duration = Duration::from_secs(30 * 60);
 
@@ -130,6 +139,17 @@ fn stop_or(e: String) -> String {
     }
 }
 
+/// An early failure — one that ends the run before its first wire line —
+/// also emits a final line carrying the reason: the chat shows it in plain
+/// words, not only that the run failed. The Err still ends the program.
+fn early(text: String) -> Result<(), String> {
+    emit(&OutLine::Final {
+        ok: false,
+        text: text.clone(),
+    });
+    Err(text)
+}
+
 pub fn cmd(args: Vec<String>) -> Result<(), String> {
     let (repo, home_arg, bin, url_a, url_b, goal) = parse(&args)?;
     let repo = Path::new(&repo);
@@ -147,7 +167,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         }
     }
     if !missing.is_empty() {
-        return Err(format!(
+        return early(format!(
             "{}; start it with tools/manifiestate_two",
             missing.join("; ")
         ));
@@ -155,7 +175,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     // The main repo must be on branch main with no changes in tracked files.
     let branch = git(repo, &["branch", "--show-current"])?;
     if branch.trim() != "main" {
-        return Err(format!(
+        return early(format!(
             "the main repo is not on branch main: it is on {}",
             branch.trim()
         ));
@@ -167,7 +187,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         .map(|line| line[3..].to_string())
         .collect();
     if !changes.is_empty() {
-        return Err(format!(
+        return early(format!(
             "the main repo has changes in tracked files: {}",
             changes.join(", ")
         ));
@@ -275,7 +295,11 @@ fn plan_phase(
     approvals: &Arc<Approvals>,
 ) -> Result<Planned, String> {
     let mut prompt = PROMPT.replace("{goal}", goal);
+    prompt = format!("{GO_EXTRA}\n\n{prompt}");
     let mut sends = 0;
+    // The replies with no JSON so far in a row: the second one ends the run
+    // with its text as the answer.
+    let mut no_json = 0;
     let mut kept: Vec<(Plan, Measure)> = Vec::new();
     loop {
         if STOPPED.load(Ordering::SeqCst) {
@@ -315,6 +339,7 @@ fn plan_phase(
         }
         let parsed = match json_part(&answer) {
             Ok(json_text) => {
+                no_json = 0;
                 // The answer object: go ends with its text, and no run.
                 if let Ok(value) = serde_json::from_str::<Value>(&json_text)
                     && let Some(text) = value.get("answer").and_then(Value::as_str)
@@ -323,10 +348,10 @@ fn plan_phase(
                 }
                 match Plan::parse(&json_text) {
                     Ok(plan) => Ok(plan),
-                    Err(faults) => Err(faults),
+                    Err(faults) => Err(faults.join("\n")),
                 }
             }
-            Err(why) => Err(vec![why]),
+            Err(why) => Err(why.to_string()),
         };
         let fault: String = match parsed {
             Ok(plan) => {
@@ -341,7 +366,16 @@ fn plan_phase(
                 kept.push((plan, measure));
                 fault
             }
-            Err(faults) => faults.join("\n"),
+            Err(why) => {
+                // The reply has no JSON: it is asked again once, as today.
+                // The second reply with none either ends the run with its
+                // text as the answer.
+                no_json += 1;
+                if no_json >= 2 {
+                    return Ok(Planned::Answer(answer));
+                }
+                why
+            }
         };
         if sends >= 3 {
             return match best_kept(&kept) {

@@ -360,6 +360,118 @@ fn the_planner_answer_ends_the_run_with_that_text_and_no_run() {
     assert!(!t.home().join("a").exists(), "the copies were made");
 }
 
+/// "two replies with no JSON end with the text of the second." The fake's
+/// text mode answers every prompt with plain text: the first reply has no
+/// JSON and go asks once again, the second reply has none either, so the
+/// run ends with the second reply's text as the answer, ok:true, and no
+/// plan and no run.
+#[test]
+fn two_replies_with_no_json_end_with_the_second_text() {
+    let t = Temp::new("no-json");
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "text")
+        .env("FAKE_SERVE_TEXT_FIRST", "first plain text")
+        .env("FAKE_SERVE_TEXT_SECOND", "second plain text")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // No plan and no run: the planner answered twice and nothing ran.
+    assert!(
+        of_kind(&lines, "plan").is_empty(),
+        "a plan line was emitted: {lines:?}"
+    );
+    assert!(
+        of_kind(&lines, "step").is_empty(),
+        "a run ran: {lines:?}"
+    );
+
+    // Exactly one final line, ok, and its text is the second reply.
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    let last = finals[0];
+    assert_eq!(last["ok"], true, "the final is not ok: {last}");
+    assert_eq!(
+        last["text"], "second plain text",
+        "the final text is not the second reply: {last}"
+    );
+
+    // No run: the repo keeps its one commit and the home holds no copy.
+    assert_eq!(commits(&t.repo()), 1, "the run committed into the repo");
+    assert!(!t.home().join("a").exists(), "the copies were made");
+}
+
+/// "a plan with one task runs." The fake answers the planner with a one
+/// task plan (FAKE_SERVE_PLAN): go accepts it — a plan that cannot be
+/// split runs as it is — and the run ends ok.
+#[test]
+fn a_plan_with_one_task_runs() {
+    let t = Temp::new("one-task");
+    let plan = json!({
+        "goal": "ship",
+        "tasks": [{
+            "title": "one",
+            "request": "write a.txt",
+            "files": ["a.txt"],
+            "minutes": 10,
+            "review": true
+        }]
+    })
+    .to_string();
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .env("FAKE_SERVE_PLAN", plan)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // The plan line carries the one task, and the run ran: step lines at
+    // the start and the end of write/review/fix/join.
+    let plans = of_kind(&lines, "plan");
+    assert_eq!(plans.len(), 1, "not one plan line: {lines:?}");
+    let tasks = plans[0]["plan"]["tasks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tasks in the plan line: {}", plans[0]));
+    assert_eq!(tasks.len(), 1, "the plan is not of one task: {}", plans[0]);
+    assert!(!of_kind(&lines, "step").is_empty(), "no step line: {lines:?}");
+
+    // Exactly one final line, ok, and the run committed into the repo.
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    assert!(commits(&t.repo()) > 1, "the run did not commit");
+}
+
 /// "an approval is read from stdin and answered to the fake serve." The
 /// fake's approval mode asks an approval/request before every turn and
 /// completes the turn only after one stdin line carries its result: with
@@ -433,20 +545,21 @@ fn the_approval_is_read_from_stdin_and_answered_to_the_fake_serve() {
     }
     done.store(true, Ordering::SeqCst);
     let status = child.wait().unwrap();
-    assert!(!status.success(), "go ended Ok in approval mode");
+    assert!(status.success(), "go did not end Ok");
 
     // Every ask of the wire was answered from stdin, and the fake served
     // turns after the answers: the wire carries its completion text.
     assert!(answered >= 1, "no approval/request was asked on the wire");
     assert!(completed >= 1, "no turn completed after an approval");
     let last = final_line.expect("no final line");
-    // In approval mode the planner answers text, never a plan: go ends with
-    // the fault of that text, ok:false.
-    assert_eq!(last["ok"], false, "the final is ok: {last}");
+    // In approval mode the planner answers plain text, never a plan: the
+    // first reply has no JSON and the second has none either, so the run
+    // ends with the second reply's text as the answer, ok:true.
+    assert_eq!(last["ok"], true, "the final is not ok: {last}");
     let text = last["text"].as_str().unwrap_or_else(|| panic!("no final text: {last}"));
-    assert!(
-        text.contains("the answer has no JSON"),
-        "the final text is not the planner's fault: {text}"
+    assert_eq!(
+        text, "done after approval",
+        "the final text is not the second reply: {text}"
     );
 }
 

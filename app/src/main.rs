@@ -94,14 +94,6 @@ mod model_control;
 // Settings task part 1 (Juan 2026-12-24): the new-session defaults, the look
 // preferences, and the settings panel over the chat column.
 mod settings;
-// Two agents screen (Juan 2026-12-29): the data of the read-only screen
-// over a dsh-pair run, pure from the home's texts, and the screen itself.
-mod pair_run;
-mod pair_view;
-// Two agents screen flow (Juan 2026-12-29): the file and process side —
-// read the phase of the pair home, start plan and run in a session of
-// their own, discard a plan and stop a run by its process group.
-mod pair_launch;
 // File panel part 1 (Juan 2026-12-24): a click on a file in the chat opens
 // it, read only, at the right of the chat.
 mod file_panel;
@@ -137,7 +129,7 @@ use model_control::Engine;
 use widths::{WidthDrag, WidthHandle};
 use transcript::{first_line_preview, row_gap, RowMark};
 
-actions!(chat, [Stop, FocusSessionSearch, NewSession, OpenSettings, OpenPair, ToggleSidebar]);
+actions!(chat, [Stop, FocusSessionSearch, NewSession, OpenSettings, ToggleSidebar]);
 
 /// Context for app-level key bindings (Escape -> Stop when the input is not
 /// focused; the input's own "Input" context handles Escape while focused and
@@ -337,6 +329,12 @@ struct SessionChat {
     /// (`canGrantTurn`) is answered with the turn grant by itself. New
     /// sessions never inherit it and it is not saved to disk.
     auto_approve: bool,
+    /// The two-agent switch: 1 or 2 agents on this session. A prompt of a
+    /// session on 2 carries `"agents": 2`; 1 leaves the field off, the
+    /// request of today. Kept like the effort and the permission — one
+    /// choice per session, a new session starts on 1, and it cannot change
+    /// while a turn runs.
+    agents: u8,
     /// The optional automatic review (2026-12-27): the turn of the last
     /// `turn/end` (`0` for none), whether it ended with "completed", and
     /// the last turn an automatic review started for (`0` for none, the
@@ -387,6 +385,9 @@ impl SessionChat {
             // The permission selector starts on "Ask"; a new session never
             // inherits the previous session's choice.
             auto_approve: false,
+            // The two-agent switch starts on 1; a new session never
+            // inherits the previous session's choice.
+            agents: 1,
             // The optional automatic review: no turn seen yet.
             auto_review_end_turn: 0,
             auto_review_end_completed: false,
@@ -658,65 +659,6 @@ struct ChatView {
     settings_engine_built: Option<SystemTime>,
     /// Settings task part 3: a size read is in flight.
     settings_storage_pending: bool,
-    /// Two agents screen (Juan 2026-12-29): whether the read-only screen
-    /// over a dsh-pair run is open over the chat column. Esc closes it;
-    /// opening the settings closes it, and opening it closes the settings.
-    pair_open: bool,
-    /// Two agents screen: whether the panel was open at the last render.
-    /// The closed → open transition starts the home read and clears the old
-    /// data; the open → closed one forgets them, so nothing is read while
-    /// the panel is closed.
-    pair_panel_open: bool,
-    /// Two agents screen: what the screen shows — the phase of the pair
-    /// home and, for a run, its screen data — read from ~/dsh-pair-home on
-    /// the background executor when the panel opened and then once a second
-    /// while it is open. `None` shows "…" until the first read answers;
-    /// [`ChatView::start_pair_read`] is the only writer.
-    pair_data: Option<pair_view::PairData>,
-    /// Two agents screen: the number of the last panel opening — every
-    /// open bumps it, so a read of an earlier opening is dropped.
-    pair_token: usize,
-    /// Two agents screen flow: the goal text box of the idle box, an
-    /// editable kit input. Its text survives a failed plan — the goal
-    /// stays in the box.
-    pair_goal_input: Entity<InputState>,
-    /// Two agents screen flow: the folder of the repo the Plan and Start
-    /// buttons use. It starts as the folder of the active session (the
-    /// SessionChat folder on screen, else the settings folder, else the app
-    /// cwd) and changes with the folders-only picker.
-    pair_folder: String,
-    /// Two agents screen flow: whether the Stop button is asking — the
-    /// first click asks, the confirming click stops. Closing the panel or
-    /// clicking elsewhere cancels the ask.
-    pair_stop_ask: bool,
-    /// Two agents screen flow: one error line of a failed spawn (no
-    /// binary), in the card; `None` shows none. A Stop that answers
-    /// `Ok(false)` shows "could not stop the run" here too.
-    pair_spawn_error: Option<String>,
-    /// Two agents second run: the goal box of the New goal button, open
-    /// over a finished or died run. It deletes nothing; it goes away when
-    /// a new plan starts (the phase leaves the run and the died tail) and
-    /// when the panel closes, back to the run.
-    pair_goal_box_open: bool,
-    /// Two agents second run: whether the goal text box is empty — the
-    /// Plan button is off then. A change of the box updates it.
-    pair_goal_empty: bool,
-    /// Two agents second run: a Plan or Start click is pending — the
-    /// button is off from the click until the phase changes or an error
-    /// comes back.
-    pair_action_pending: bool,
-    /// Two agents screen flow: the last 10 lines of home/run.log after a
-    /// Start whose child ended without writing run.json — the ready card
-    /// shows them under the plan list, "no run.log" when empty. A new
-    /// Plan or Start click, a phase change in [`ChatView::start_pair_read`]
-    /// and the panel closing clear it; it is never written while the
-    /// panel is closed or after another opening took the token.
-    pair_run_log_tail: Option<Vec<String>>,
-    /// Two agents screen flow: the planner ended before it wrote
-    /// planning.json — the card says "the planner ended" in one amber
-    /// line under the card, like the spawn error. Cleared like
-    /// [`ChatView::pair_run_log_tail`].
-    pair_planner_ended: bool,
     /// The context detail task: whether the CONTEXT cell's detail block is
     /// open, inside the dock directly above the two cells. A click on the
     /// CONTEXT cell toggles it; closed is the default, and then nothing
@@ -978,9 +920,6 @@ impl ChatView {
             InputState::new(window, cx).placeholder("Search sessions…  (Ctrl+K)")
         });
         let rename_input = cx.new(|cx| InputState::new(window, cx));
-        // Two agents screen flow: the goal text box of the idle box.
-        let pair_goal_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("The goal…"));
 
         // The first session: created here, empty, no resume (piece 10 step
         // 4b). Its id has the UUID form the server adopts as the log id.
@@ -1001,14 +940,6 @@ impl ChatView {
             settings.effort.clone(),
         );
         first.auto_approve = settings.auto_approve;
-        // Two agents screen flow: the repo folder starts as the folder of
-        // the active session (the SessionChat folder on screen, else the
-        // settings folder, else the app cwd).
-        let pair_folder = first
-            .folder
-            .clone()
-            .or_else(|| settings.folder.clone())
-            .unwrap_or_else(|| cwd.clone());
         sessions.insert(first_id.clone(), first);
 
         let mut view = Self {
@@ -1049,25 +980,6 @@ impl ChatView {
             settings_storage: None,
             settings_engine_built: None,
             settings_storage_pending: false,
-            // Two agents screen: the panel starts closed.
-            pair_open: false,
-            pair_panel_open: false,
-            pair_data: None,
-            pair_token: 0,
-            // Two agents screen flow: the goal box starts empty, the folder
-            // as computed above, no Stop ask and no spawn error. The clone
-            // is the subscription's handle: Entity is a cheap handle.
-            pair_goal_input: pair_goal_input.clone(),
-            pair_folder,
-            pair_stop_ask: false,
-            pair_spawn_error: None,
-            // Two agents second run: the goal box closed, the goal empty
-            // and no click pending.
-            pair_goal_box_open: false,
-            pair_goal_empty: true,
-            pair_action_pending: false,
-            pair_run_log_tail: None,
-            pair_planner_ended: false,
             // The context detail task: the detail block starts closed.
             context_detail_open: false,
             // File panel part 1: the panel starts closed.
@@ -1196,19 +1108,6 @@ impl ChatView {
             move |this: &mut ChatView, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.on_session_search_changed(window, cx);
-                }
-            }
-        })
-        .detach();
-
-        // Two agents second run: every edit of the goal box updates
-        // `pair_goal_empty` and repaints, so the Plan button is off exactly
-        // while the goal is empty.
-        cx.subscribe_in(&pair_goal_input, window, {
-            move |this: &mut ChatView, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.pair_goal_empty = this.pair_goal_input.read(cx).value().is_empty();
-                    cx.notify();
                 }
             }
         })
@@ -2041,331 +1940,6 @@ impl ChatView {
         .detach();
     }
 
-    /// Two agents screen (Juan 2026-12-29): read ~/dsh-pair-home on the
-    /// background executor when the panel opened, then once a second while
-    /// it is open; while it is closed nothing is read. A read that arrives
-    /// after the panel closed — or after another opening took its number —
-    /// is dropped.
-    fn start_pair_read(&mut self, cx: &mut Context<Self>) {
-        let token = self.pair_token;
-        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
-            loop {
-                // Once a second while the panel is open; the loop ends the
-                // moment it closed.
-                match weak.update(cx, |view, _| view.pair_open) {
-                    Ok(true) => {}
-                    _ => return,
-                }
-                let data = cx
-                    .background_executor()
-                    .spawn(async { pair_view::read_pair(&pair_home()) })
-                    .await;
-                let keep = weak.update(cx, |view, cx| {
-                    if view.pair_open && view.pair_token == token {
-                        // A phase change turns the Plan and Start buttons
-                        // back on, clears the ended-child lines, and the
-                        // goal box goes away when a new plan starts — any
-                        // phase that is not the run or the died tail.
-                        if view
-                            .pair_data
-                            .as_ref()
-                            .is_some_and(|old| old.phase != data.phase)
-                        {
-                            view.pair_action_pending = false;
-                            view.pair_run_log_tail = None;
-                            view.pair_planner_ended = false;
-                            if !matches!(
-                                data.phase,
-                                pair_run::Phase::Run | pair_run::Phase::Died { .. }
-                            ) {
-                                view.pair_goal_box_open = false;
-                            }
-                        }
-                        view.pair_data = Some(data);
-                        cx.notify();
-                        true
-                    } else {
-                        // The panel closed or another opening took over:
-                        // this read is dropped.
-                        false
-                    }
-                });
-                match keep {
-                    Ok(true) => {}
-                    _ => return,
-                }
-                cx.background_executor().timer(TICK_INTERVAL).await;
-            }
-        })
-        .detach();
-    }
-
-    /// Two agents screen flow: the Plan button — `dsh-pair plan --repo
-    /// FOLDER GOAL` in a session of its own (the spawn is pair_launch's).
-    /// The goal rides from the text box; a spawn failure (no binary) is one
-    /// error line in the card and the goal stays in the box. The click
-    /// works once: the button is off from the click until the phase
-    /// changes or an error comes back, and it is off while the goal is
-    /// empty. Whenever the child ends the Plan button is on again — a
-    /// failed plan writes planning.json and the phase stays Failed, so the
-    /// read loop's phase-change branch never fires; when the planner ended
-    /// before it wrote planning.json the card also says "the planner
-    /// ended".
-    fn pair_plan(&mut self, cx: &mut Context<Self>) {
-        let goal = self.pair_goal_input.read(cx).value().to_string();
-        if goal.is_empty() || self.pair_action_pending {
-            return;
-        }
-        self.pair_spawn_error = None;
-        self.pair_action_pending = true;
-        self.pair_run_log_tail = None;
-        self.pair_planner_ended = false;
-        let token = self.pair_token;
-        let home = pair_home();
-        let repo = std::path::PathBuf::from(self.pair_folder.clone());
-        let bin = cli::resolve_pair();
-        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { pair_launch::start_plan(&bin, &home, &repo, &goal) })
-                .await;
-            let (spawn_err, rx) = match result {
-                Ok(rx) => (None, Some(rx)),
-                Err(e) => (Some(e), None),
-            };
-            // Block on the receipt — the child's exit — on the background
-            // executor, never on the UI thread.
-            let ended = match rx {
-                Some(rx) => cx
-                    .background_executor()
-                    .spawn(async move { rx.recv().ok() })
-                    .await,
-                None => None,
-            };
-            let Some(view) = weak.upgrade() else {
-                return;
-            };
-            view.update(cx, |view, cx| {
-                // The panel closed or another opening took the token:
-                // the receipt is dropped.
-                if !view.pair_open || view.pair_token != token {
-                    return;
-                }
-                match spawn_err {
-                    Some(e) => {
-                        view.pair_spawn_error = Some(e);
-                        // An error came back: the button is on again.
-                        view.pair_action_pending = false;
-                    }
-                    None => {
-                        // Any receipt — the child ended whether it wrote
-                        // planning.json or not — turns Plan back on; the
-                        // amber line shows only when it ended without
-                        // writing the file.
-                        let (button_on, ended_line) = pair_receipt_flags(ended);
-                        if button_on {
-                            view.pair_action_pending = false;
-                        }
-                        if ended_line {
-                            view.pair_planner_ended = true;
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Two agents screen flow: the Start button of the ready card —
-    /// `dsh-pair run --repo FOLDER` in a session of its own, its output in
-    /// the home's run.log. A spawn failure is one error line in the card.
-    /// The click works once: the button is off from the click until the
-    /// phase changes or an error comes back. Whenever the child ends the
-    /// Start button is on again; when the run ended before it wrote
-    /// run.json the ready card also shows the last 10 lines of run.log
-    /// under the plan list.
-    fn pair_start(&mut self, cx: &mut Context<Self>) {
-        if self.pair_action_pending {
-            return;
-        }
-        self.pair_spawn_error = None;
-        self.pair_action_pending = true;
-        self.pair_run_log_tail = None;
-        self.pair_planner_ended = false;
-        let token = self.pair_token;
-        let home = pair_home();
-        let repo = std::path::PathBuf::from(self.pair_folder.clone());
-        let bin = cli::resolve_pair();
-        let log = home.join("run.log");
-        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { pair_launch::start_run(&bin, &home, &repo) })
-                .await;
-            let (spawn_err, rx) = match result {
-                Ok(rx) => (None, Some(rx)),
-                Err(e) => (Some(e), None),
-            };
-            // Block on the receipt — the child's exit — on the background
-            // executor, never on the UI thread; when the child ended
-            // without writing run.json, read the last 10 lines of run.log
-            // there too.
-            let (ended, tail) = match rx {
-                Some(rx) => cx
-                    .background_executor()
-                    .spawn(async move {
-                        let ended = rx.recv().ok();
-                        let tail = if ended == Some(true) {
-                            std::fs::read_to_string(&log)
-                                .ok()
-                                .map(|text| pair_run::log_tail(&text, 10))
-                        } else {
-                            None
-                        };
-                        (ended, tail)
-                    })
-                    .await,
-                None => (None, None),
-            };
-            let Some(view) = weak.upgrade() else {
-                return;
-            };
-            view.update(cx, |view, cx| {
-                // The panel closed or another opening took the token:
-                // the receipt is dropped.
-                if !view.pair_open || view.pair_token != token {
-                    return;
-                }
-                match spawn_err {
-                    Some(e) => {
-                        view.pair_spawn_error = Some(e);
-                        // An error came back: the button is on again.
-                        view.pair_action_pending = false;
-                    }
-                    None => {
-                        // Any receipt — the child ended whether it wrote
-                        // run.json or not — turns Start back on; the last
-                        // lines of run.log show only when it ended without
-                        // writing the file.
-                        let (button_on, ended_line) = pair_receipt_flags(ended);
-                        if button_on {
-                            view.pair_action_pending = false;
-                        }
-                        if ended_line {
-                            view.pair_run_log_tail = Some(tail.unwrap_or_default());
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Two agents second run: the New goal button of a finished or died
-    /// run — the goal box opens over that run and deletes nothing. It goes
-    /// away when a new plan starts (the read loop clears it when the phase
-    /// leaves the run) and when the panel closes, back to the run.
-    fn pair_new_goal(&mut self, cx: &mut Context<Self>) {
-        self.pair_goal_box_open = true;
-        cx.notify();
-    }
-
-    /// Two agents screen flow: the Discard button — removes plan.json and
-    /// planning.json from the home and returns to the idle box (the next
-    /// read shows it; the read here forces it at once).
-    fn pair_discard(&mut self, cx: &mut Context<Self>) {
-        self.pair_spawn_error = None;
-        let home = pair_home();
-        let token = self.pair_token;
-        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
-            let home2 = home.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move { pair_launch::discard(&home2) })
-                .await;
-            let data = cx
-                .background_executor()
-                .spawn(async move { pair_view::read_pair(&home) })
-                .await;
-            let Some(view) = weak.upgrade() else {
-                return;
-            };
-            view.update(cx, |view, cx| {
-                if view.pair_open && view.pair_token == token {
-                    if let Err(e) = result {
-                        view.pair_spawn_error = Some(e);
-                    }
-                    view.pair_data = Some(data);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Two agents screen flow: the Stop button of a running run. The first
-    /// click asks — the button becomes a confirmation; the confirming click
-    /// stops (pair_launch reads the pid from run.json, checks /proc comm and
-    /// sends SIGTERM to the process group only for dsh-pair). Closing the
-    /// panel or clicking elsewhere cancels the ask. When the stop answers
-    /// `Ok(false)` — the comm check refused — the card says "could not stop
-    /// the run".
-    fn pair_stop(&mut self, cx: &mut Context<Self>) {
-        if !self.pair_stop_ask {
-            self.pair_stop_ask = true;
-            cx.notify();
-            return;
-        }
-        self.pair_stop_ask = false;
-        self.pair_spawn_error = None;
-        let home = pair_home();
-        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { pair_launch::stop(&home) })
-                .await;
-            let Some(view) = weak.upgrade() else {
-                return;
-            };
-            view.update(cx, |view, cx| {
-                view.pair_spawn_error = stop_message(result);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Two agents screen flow: the repo folder of the idle box, with the
-    /// existing folders-only picker (PathPromptOptions, like pick_folder).
-    fn pair_pick_folder(&mut self, cx: &mut Context<Self>) {
-        let options = PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose the repo folder".into()),
-        };
-        let answer = cx.prompt_for_paths(options);
-        cx.spawn(async move |weak: WeakEntity<ChatView>, cx: &mut AsyncApp| {
-            let Ok(Ok(Some(paths))) = answer.await else {
-                return;
-            };
-            let Some(path) = paths.first() else {
-                return;
-            };
-            let folder = path.to_string_lossy().into_owned();
-            let Some(view) = weak.upgrade() else {
-                return;
-            };
-            view.update(cx, |view, cx| {
-                view.pair_folder = folder;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// "New session" (piece 10 step 4b): a fresh `session-<uuid>` chat on
     /// screen with an empty draft. The transcript stays empty until the
     /// first message; the row appears in the sidebar once the list refresh
@@ -2485,6 +2059,33 @@ impl ChatView {
             chat.auto_approve = auto;
         }
         cx.notify();
+    }
+
+    /// The two-agent switch's choice: 1 or 2 agents on the session on
+    /// screen. "2 agents" can be chosen only while both engines answer. A
+    /// running turn keeps the count it started with: the choice cannot
+    /// change while a turn runs.
+    fn set_agents(&mut self, agents: u8, cx: &mut Context<Self>) {
+        if self.active_running() {
+            return;
+        }
+        if agents == 2 && !self.engines_up() {
+            return;
+        }
+        if let Some(chat) = self.active_chat_mut() {
+            chat.agents = agents;
+        }
+        cx.notify();
+    }
+
+    /// True while both engines answer: :8094 serves the model (the title
+    /// status read) and :8095 accepts a connection (the second card's
+    /// engine, [`title_status::TitleStatus::separate`]). The two-agent
+    /// switch needs both.
+    fn engines_up(&self) -> bool {
+        self.title_status.as_ref().is_some_and(|status| {
+            matches!(status.model, title_status::ModelState::Up { .. }) && status.separate
+        })
     }
 
     // Settings task part 1: the settings panel's actions. Each applies the
@@ -4010,45 +3611,6 @@ impl Render for ChatView {
             self.settings_panel_open = false;
         }
 
-        // Two agents screen (Juan 2026-12-29): the read-only screen over a
-        // dsh-pair run, in the place of the settings panel. The panel just
-        // opened — read ~/dsh-pair-home on the background executor, not
-        // here; until the first read answers the card shows "…", as the
-        // settings do.
-        if self.pair_open {
-            if !self.pair_panel_open {
-                self.pair_panel_open = true;
-                self.pair_data = None;
-                self.pair_token += 1;
-                // A fresh opening starts without a Stop ask, without an
-                // old spawn error, without the goal box over a run,
-                // without an ended-child line and without a pending Plan
-                // or Start click.
-                self.pair_stop_ask = false;
-                self.pair_spawn_error = None;
-                self.pair_goal_box_open = false;
-                self.pair_action_pending = false;
-                self.pair_run_log_tail = None;
-                self.pair_planner_ended = false;
-                if self.client.is_some() {
-                    self.start_pair_read(cx);
-                }
-            }
-            let window_width = f32::from(window.bounds().size.width);
-            chat_column =
-                chat_column.child(pair_view::panel(self, &weak, &probe, window_width));
-        } else if self.pair_panel_open {
-            self.pair_panel_open = false;
-            // Closing the panel cancels the Stop ask and goes back to the
-            // run: the goal box closes with it, and so do the ended-child
-            // lines.
-            self.pair_stop_ask = false;
-            self.pair_goal_box_open = false;
-            self.pair_action_pending = false;
-            self.pair_run_log_tail = None;
-            self.pair_planner_ended = false;
-        }
-
         // File panel part 1: the panel's place — a child of `body` after
         // the chat column. Its room is the window width minus the sidebar
         // (0 when the sidebar is hidden); the width is the smaller of 45%
@@ -4115,9 +3677,6 @@ impl Render for ChatView {
             // Rustia settings part 1 (Juan 2026-12-24): Ctrl+, opens the
             // settings panel; Ctrl+B shows or hides the sidebar.
             .on_action(cx.listener(Self::on_open_settings))
-            // Two agents screen (Juan 2026-12-29): the menu opens it; no
-            // keyboard shortcut.
-            .on_action(cx.listener(Self::on_open_pair))
             // The bigger New session button task: Ctrl+N starts a new
             // session from anywhere in the window.
             .on_action(cx.listener(Self::on_new_session))
@@ -4215,43 +3774,6 @@ fn marker_box(marker: &'static str) -> impl IntoElement {
 /// (piece 10 step 4b).
 fn new_session_id() -> String {
     format!("session-{}", Uuid::new_v4())
-}
-
-/// Two agents screen flow: the pair home — `~/dsh-pair-home` in production.
-/// The read and spawn functions take it as a parameter, so tests pass a temp
-/// folder and never touch `~/dsh-pair-home`.
-fn pair_home() -> std::path::PathBuf {
-    std::env::var_os("HOME")
-        .map(|home| std::path::Path::new(&home).join("dsh-pair-home"))
-        .unwrap_or_else(|| std::path::PathBuf::from("dsh-pair-home"))
-}
-
-/// Two agents second run: what the card says after a Stop — `None` when the
-/// group kill was sent (`Ok(true)`), "could not stop the run" when the
-/// comm check refused (`Ok(false)`), the spawn's error on `Err`.
-fn stop_message(result: Result<bool, String>) -> Option<String> {
-    match result {
-        Ok(true) => None,
-        Ok(false) => Some("could not stop the run".to_string()),
-        Err(e) => Some(e),
-    }
-}
-
-/// Two agents second run: the receipt decision of the Plan and Start flows —
-/// what the two view flags become after the child's receipt. Any receipt,
-/// `Some(true)` or `Some(false)`, turns the button back on: the first
-/// element says `pair_action_pending` becomes false. The second element says
-/// whether the ended line shows, and only `Some(true)` — the child ended
-/// without writing its file — shows it: the amber "the planner ended" for the
-/// plan (`pair_planner_ended`) and the last 10 lines of run.log for the run
-/// (`pair_run_log_tail`). No receipt — the receiver dropped — changes
-/// nothing. Pure, so the behaviour is testable without spawning.
-fn pair_receipt_flags(receipt: Option<bool>) -> (bool, bool) {
-    match receipt {
-        Some(true) => (true, true),
-        Some(false) => (true, false),
-        None => (false, false),
-    }
 }
 
 // ---------------------------------------------------------------------------

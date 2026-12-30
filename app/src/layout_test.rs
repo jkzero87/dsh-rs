@@ -4188,6 +4188,189 @@ async fn opening_a_row_resumes_once_before_the_first_prompt(cx: &mut TestAppCont
     leak_client(cx, &view);
 }
 
+/// The two-agent switch on the wire: a prompt of a session on 2 carries
+/// `"agents": 2`, and a prompt of a session on 1 is the one of today — the
+/// key absent. The switch cannot be chosen with one engine; a prompt of 2
+/// with one engine down is not sent, keeps its text and shows the line over
+/// the composer.
+#[gpui_kit::test]
+async fn the_two_agent_switch_rides_the_prompt_and_blocks_when_an_engine_is_down(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    // The fake server answers from its own thread; see open_bare_view.
+    cx.executor().allow_parking();
+    let rec = std::env::temp_dir().join(format!(
+        "dsh-rs-sidebar-{}-agents-wire.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&rec);
+    let client = spawn_fake_sidebar_server(rec.display().to_string().as_str(), None, true);
+
+    let slot: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let capture = probe();
+    let cap = capture.clone();
+    let (handle, _content) = cx
+        .update(move |cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(WIDTH), px(HEIGHT)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        ChatView::new(window, cx, Some(client), CWD.into(), cap.clone())
+                    });
+                    *s.borrow_mut() = Some(view.clone());
+                    view
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    let view = slot.borrow().as_ref().expect("the view was never built").clone();
+
+    // The client's initialize answer sets `initialized`; without it `send`
+    // returns early.
+    pump_view_until(cx, &view, "the initialize answer", |v| v.initialized);
+
+    let title = |model: super::title_status::ModelState, separate: bool| {
+        super::title_status::TitleStatus {
+            git: None,
+            gpus: Vec::new(),
+            model,
+            separate,
+        }
+    };
+    let up = || {
+        super::title_status::ModelState::Up {
+            model: "qwen4".into(),
+            engine: "Basalt".into(),
+        }
+    };
+
+    // One engine down: the switch cannot be chosen on 2.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.title_status = Some(title(super::title_status::ModelState::NotAnswering, false));
+            v.set_agents(2, cx);
+        })
+    });
+    let agents = cx.update(|app| view.update(app, |v, _| v.active_chat().map(|c| c.agents)));
+    assert_eq!(agents, Some(1), "the switch chose 2 with one engine down");
+
+    // Both engines answer: 2 can be chosen and rides the prompt.
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.title_status = Some(title(up(), true));
+            v.set_agents(2, cx);
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("dos", window, cx));
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            v.send(&text, window, cx);
+        });
+    })
+    .unwrap();
+    pump_view_until(cx, &view, "the two-agent prompt", |v| {
+        std::fs::read_to_string(&rec)
+            .map_or(false, |f| f.contains("session/prompt") && f.contains("\"agents\":2"))
+    });
+
+    // Back to 1: the prompt is the one of today, the key absent. The count
+    // cannot change while the turn runs: wait for the end first.
+    pump_view_until(cx, &view, "the two-agent turn end", |v| {
+        v.active
+            .as_ref()
+            .and_then(|id| v.sessions.get(id))
+            .is_some_and(|c| !c.running)
+    });
+    cx.update(|app| view.update(app, |v, cx| v.set_agents(1, cx)));
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("uno", window, cx));
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            v.send(&text, window, cx);
+        });
+    })
+    .unwrap();
+    pump_view_until(cx, &view, "the one-agent prompt", |v| {
+        std::fs::read_to_string(&rec)
+            .map_or(false, |f| f.matches("session/prompt").count() == 2)
+    });
+    let frames = std::fs::read_to_string(&rec).expect("the record file");
+    let prompts: Vec<&str> = frames
+        .lines()
+        .filter(|l| l.contains("session/prompt"))
+        .collect();
+    assert_eq!(prompts.len(), 2, "the prompts did not go out: {frames}");
+    assert!(
+        prompts[0].contains("\"agents\":2"),
+        "the two-agent prompt lacks the field: {}",
+        prompts[0]
+    );
+    assert!(
+        !prompts[1].contains("agents"),
+        "the one-agent prompt is not the one of today: {}",
+        prompts[1]
+    );
+
+    // One engine goes away while 2 is chosen: the prompt is not sent, the
+    // line shows over the composer and the text stays in the box. The turn
+    // must be over for the count to change.
+    pump_view_until(cx, &view, "the one-agent turn end", |v| {
+        v.active
+            .as_ref()
+            .and_then(|id| v.sessions.get(id))
+            .is_some_and(|c| !c.running)
+    });
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            v.set_agents(2, cx);
+            v.title_status = Some(title(super::title_status::ModelState::NotAnswering, false));
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        let view = slot.borrow().as_ref().expect("the view was never built").clone();
+        view.update(cx, |v, cx| {
+            v.textarea.update(cx, |t, cx| t.set_value("tres", window, cx));
+            let text = v.textarea.update(cx, |t, _| t.value().to_string());
+            v.send(&text, window, cx);
+        });
+    })
+    .unwrap();
+    let (notice, draft) = cx.update(|app| {
+        view.update(app, |v, cx| {
+            let notice = v.active_chat().and_then(|c| c.notice.clone());
+            let draft = v.textarea.update(cx, |t, _| t.value().to_string());
+            (notice, draft)
+        })
+    });
+    assert_eq!(
+        notice.as_deref(),
+        Some("Needs two engines: tools/manifiestate_two"),
+        "the blocked prompt did not show the line"
+    );
+    assert_eq!(draft, "tres", "the blocked prompt lost its text");
+    let frames = std::fs::read_to_string(&rec).expect("the record file");
+    assert_eq!(
+        frames.matches("session/prompt").count(),
+        2,
+        "the blocked prompt went out: {frames}"
+    );
+
+    leak_client(cx, &view);
+}
+
 /// Piece 10 step 4b: a failed resume keeps the draft in the textarea and
 /// the session idle; no prompt goes out.
 #[gpui_kit::test]
@@ -6655,506 +6838,6 @@ async fn the_settings_panel_stays_inside_the_chat_column(cx: &mut TestAppContext
     }
 }
 
-/// The data of the pair layout test: a finished run of 8 tasks — two per
-/// agent, each written, reviewed by the other and joined — with a goal long
-/// enough to take 2 lines in the header. Built from the same texts the
-/// screen reads, through [`super::pair_run::screen`].
-fn pair_data_8_tasks() -> super::pair_run::Screen {
-    let mut tasks = String::new();
-    let mut events = String::new();
-    let mut joined = String::new();
-    let mut minute = 0.0f64;
-    for id in 0..8usize {
-        let agent = if id % 2 == 0 { 'A' } else { 'B' };
-        let other = if agent == 'A' { 'B' } else { 'A' };
-        let title = format!("task {id} with a long title to cut with an ellipsis");
-        if id > 0 {
-            tasks.push(',');
-            joined.push(',');
-        }
-        tasks.push_str(&format!(r#"{{"title":"{title}"}}"#));
-        joined.push_str(&id.to_string());
-        events.push_str(&format!(
-            r#"{{"minute":{minute},"agent":"{agent}","step":"write","started":true,"id":{id},"title":"{title}"}}"#
-        ));
-        events.push('\n');
-        minute += 1.0;
-        events.push_str(&format!(
-            r#"{{"minute":{minute},"agent":"{agent}","step":"write","started":false,"id":{id},"title":"{title}"}}"#
-        ));
-        events.push('\n');
-        events.push_str(&format!(
-            r#"{{"minute":{minute},"agent":"{other}","step":"review","started":true,"id":{id},"title":"{title}"}}"#
-        ));
-        events.push('\n');
-        minute += 0.5;
-        events.push_str(&format!(
-            r#"{{"minute":{minute},"agent":"{other}","step":"review","started":false,"id":{id},"title":"{title}"}}"#
-        ));
-        events.push('\n');
-    }
-    let run = format!(
-        r#"{{"started_at_ms":0,"pid":1,"plan":{{"goal":"A goal long enough to take two lines in the header of the Two agents screen.","tasks":[{tasks}]}}}}"#
-    );
-    let result = format!(
-        r#"{{"minutes":{minute},"joined":[{joined}],"joins":8,"reviews":8,"fixes":0,"stopped":null}}"#
-    );
-    super::pair_run::screen(Some(&run), Some(&events), Some(&result), 0, |_| false)
-}
-
-/// The Two agents screen data of a run: the 8-task screen wrapped in the
-/// run phase, as [`super::pair_view::read_pair`] produces it.
-fn pair_run_data() -> super::pair_view::PairData {
-    super::pair_view::PairData {
-        phase: super::pair_run::Phase::Run,
-        screen: Some(pair_data_8_tasks()),
-        measure: None,
-    }
-}
-
-/// "Now" in unix milliseconds, for the planning phase's started_at_ms.
-fn pair_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// The idle phase: nothing of the above — the goal box, the folder and the
-/// Plan button.
-fn pair_idle_data() -> super::pair_view::PairData {
-    super::pair_view::PairData {
-        phase: super::pair_run::Phase::Idle,
-        screen: None,
-        measure: None,
-    }
-}
-
-/// The planning phase: planning.json says "planning", two minutes ago.
-fn pair_planning_data() -> super::pair_view::PairData {
-    super::pair_view::PairData {
-        phase: super::pair_run::Phase::Planning {
-            started_at_ms: pair_now_ms().saturating_sub(120_000),
-        },
-        screen: None,
-        measure: None,
-    }
-}
-
-/// The failed phase: the task's own example — the error text, the goal
-/// still in the box.
-fn pair_failed_data() -> super::pair_view::PairData {
-    super::pair_view::PairData {
-        phase: super::pair_run::Phase::Failed {
-            error: "no engine for A at http://127.0.0.1:8094/v1".into(),
-            goal: "ship".into(),
-        },
-        screen: None,
-        measure: None,
-    }
-}
-
-/// The ready phase: 8 plan tasks with minutes, enough to scroll the list
-/// at 600x400, and the measure of the plan from the plan text.
-fn pair_ready_data() -> super::pair_view::PairData {
-    let mut tasks = String::new();
-    for id in 0..8usize {
-        if id > 0 {
-            tasks.push(',');
-        }
-        let needs = if id == 0 {
-            "[]".to_string()
-        } else {
-            format!("[{}]", id - 1)
-        };
-        let proves = if id == 0 {
-            "null".to_string()
-        } else {
-            (id - 1).to_string()
-        };
-        tasks.push_str(&format!(
-            r#"{{"title":"task {id} with a long title to cut","files":["f{id}.rs"],"needs":{needs},"proves":{proves},"minutes":{}}}"#,
-            (id + 1) as f64
-        ));
-    }
-    let plan = format!(r#"{{"goal":"ship","tasks":[{tasks}]}}"#);
-    super::pair_view::PairData {
-        phase: super::pair_run::Phase::Ready {
-            rows: super::pair_run::parse_plan_json(&plan),
-        },
-        screen: None,
-        measure: Some(super::pair_run::plan_measure(&plan)),
-    }
-}
-
-/// The running phase: a live run — run.json and events.jsonl, no
-/// result.json, the pid alive — so the Stop button shows.
-fn pair_running_data() -> super::pair_view::PairData {
-    let now = pair_now_ms();
-    let run = format!(
-        r#"{{"started_at_ms":{},"pid":1,"plan":{{"goal":"A goal","tasks":[{{"title":"one"}},{{"title":"two"}}]}}}}"#,
-        now.saturating_sub(120_000)
-    );
-    let events = concat!(
-        r#"{"minute":0.0,"agent":"A","step":"write","started":true,"id":0,"title":"one"}"#,
-        "\n",
-        r#"{"minute":1.0,"agent":"B","step":"write","started":true,"id":1,"title":"two"}"#,
-        "\n",
-    );
-    let screen =
-        super::pair_run::screen(Some(&run), Some(events), None, now, |_| true);
-    super::pair_view::PairData {
-        phase: super::pair_run::Phase::Run,
-        screen: Some(screen),
-        measure: None,
-    }
-}
-
-/// The finished phase: a run with result.json — the finished screen of
-/// today, with its New goal button in the header.
-fn pair_finished_data() -> super::pair_view::PairData {
-    super::pair_view::PairData {
-        phase: super::pair_run::Phase::Run,
-        screen: Some(pair_data_8_tasks()),
-        measure: None,
-    }
-}
-
-/// The Two agents screen flow layout: a phase's pieces render at one window
-/// size with nothing outside the window and nothing over another one. The
-/// data is injected as [`pair_run_data`] injects the run's. `keys` are the
-/// regions that must exist inside the window; `overlap_keys` the sibling
-/// regions compared pairwise (nested regions are left out, as the lanes and
-/// cards are in the run screen).
-async fn pair_phase_fits(
-    cx: &mut TestAppContext,
-    width: f32,
-    height: f32,
-    data: super::pair_view::PairData,
-    keys: &[&str],
-    overlap_keys: &[&str],
-) {
-    let capture = probe();
-    let cap = capture.clone();
-    let (_view, handle) = open_bare_view(cx, width, height, move |window, cx| {
-        cx.new(|cx| {
-            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
-            view.pair_open = true;
-            view.pair_panel_open = true;
-            view.pair_data = Some(data.clone());
-            view
-        })
-    })
-    .await;
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-    })
-    .unwrap();
-    let bounds = capture.borrow();
-    for key in keys {
-        let Some(b) = bounds.get(*key) else {
-            panic!(
-                "no bounds captured for `{key}` at {width}x{height}; captured: {:?}",
-                bounds.keys().collect::<Vec<_>>()
-            );
-        };
-        assert!(
-            b.size.width > px(0.) && b.size.height > px(0.),
-            "`{key}` collapsed to zero size at {width}x{height}: {b:?}"
-        );
-        assert!(
-            b.origin.x >= px(0.)
-                && b.origin.y >= px(0.)
-                && b.origin.x + b.size.width <= px(width)
-                && b.origin.y + b.size.height <= px(height),
-            "`{key}` extends outside the window at {width}x{height}: {b:?}"
-        );
-    }
-    for i in 0..overlap_keys.len() {
-        for j in i + 1..overlap_keys.len() {
-            let a = bounds.get(overlap_keys[i]).expect(overlap_keys[i]);
-            let b = bounds.get(overlap_keys[j]).expect(overlap_keys[j]);
-            let over = a.origin.x < b.origin.x + b.size.width
-                && b.origin.x < a.origin.x + a.size.width
-                && a.origin.y < b.origin.y + b.size.height
-                && b.origin.y < a.origin.y + a.size.height;
-            assert!(
-                !over,
-                "`{}` is over `{}` at {width}x{height}: {a:?} vs {b:?}",
-                overlap_keys[i],
-                overlap_keys[j]
-            );
-        }
-    }
-}
-
-/// Two agents screen flow (Juan 2026-12-29): the idle box — the goal, the
-/// folder and the Plan button — at 1200x800 and at 600x400.
-#[gpui_kit::test]
-async fn the_pair_idle_box_fits_at_1200x800_and_at_600x400(cx: &mut TestAppContext) {
-    for (width, height) in [(1200., 800.), (600., 400.)] {
-        pair_phase_fits(
-            cx,
-            width,
-            height,
-            pair_idle_data(),
-            &[
-                "pair-panel",
-                "pair-header",
-                "pair-idle",
-                "pair-goal",
-                "pair-folder",
-                "pair-plan",
-            ],
-            &["pair-header", "pair-goal", "pair-folder", "pair-plan"],
-        )
-        .await;
-    }
-}
-
-/// Two agents screen flow: the planning card — the word "planning" and the
-/// minutes — at 1200x800 and at 600x400.
-#[gpui_kit::test]
-async fn the_pair_planning_card_fits_at_1200x800_and_at_600x400(
-    cx: &mut TestAppContext,
-) {
-    for (width, height) in [(1200., 800.), (600., 400.)] {
-        pair_phase_fits(
-            cx,
-            width,
-            height,
-            pair_planning_data(),
-            &["pair-panel", "pair-header", "pair-planning"],
-            &["pair-header", "pair-planning"],
-        )
-        .await;
-    }
-}
-
-/// Two agents screen flow: the failed card — the error text, the goal still
-/// in the box — at 1200x800 and at 600x400.
-#[gpui_kit::test]
-async fn the_pair_failed_card_fits_at_1200x800_and_at_600x400(cx: &mut TestAppContext) {
-    for (width, height) in [(1200., 800.), (600., 400.)] {
-        pair_phase_fits(
-            cx,
-            width,
-            height,
-            pair_failed_data(),
-            &[
-                "pair-panel",
-                "pair-header",
-                "pair-failed",
-                "pair-error",
-                "pair-goal",
-                "pair-folder",
-                "pair-plan",
-            ],
-            &[
-                "pair-header",
-                "pair-error",
-                "pair-goal",
-                "pair-folder",
-                "pair-plan",
-            ],
-        )
-        .await;
-    }
-}
-
-/// Two agents screen flow: the ready card — the measure line over the
-/// tasks, the tasks in a list that scrolls, with Start and Discard — at
-/// 1200x800 and at 600x400.
-#[gpui_kit::test]
-async fn the_pair_ready_card_fits_at_1200x800_and_at_600x400(cx: &mut TestAppContext) {
-    for (width, height) in [(1200., 800.), (600., 400.)] {
-        pair_phase_fits(
-            cx,
-            width,
-            height,
-            pair_ready_data(),
-            &[
-                "pair-panel",
-                "pair-header",
-                "pair-ready",
-                "pair-measure",
-                "pair-plan-tasks",
-                "pair-actions",
-                "pair-start",
-                "pair-discard",
-            ],
-            &[
-                "pair-header",
-                "pair-measure",
-                "pair-plan-tasks",
-                "pair-actions",
-            ],
-        )
-        .await;
-    }
-}
-
-/// Two agents screen flow: the running screen — the lanes, the agent cards,
-/// the task list and the Stop button — at 1200x800 and at 600x400.
-#[gpui_kit::test]
-async fn the_pair_running_screen_fits_at_1200x800_and_at_600x400(
-    cx: &mut TestAppContext,
-) {
-    for (width, height) in [(1200., 800.), (600., 400.)] {
-        pair_phase_fits(
-            cx,
-            width,
-            height,
-            pair_running_data(),
-            &[
-                "pair-panel",
-                "pair-header",
-                "pair-lanes",
-                "pair-lane-a",
-                "pair-lane-b",
-                "pair-legend",
-                "pair-card-a",
-                "pair-card-b",
-                "pair-tasks",
-                "pair-stop",
-            ],
-            &[
-                "pair-header",
-                "pair-lanes",
-                "pair-legend",
-                "pair-card-a",
-                "pair-card-b",
-                "pair-tasks",
-            ],
-        )
-        .await;
-    }
-}
-
-/// Two agents second run: the finished run with its New goal button in the
-/// header — at 1200x800 and at 600x400.
-#[gpui_kit::test]
-async fn the_pair_finished_screen_shows_the_new_goal_button_at_1200x800_and_at_600x400(
-    cx: &mut TestAppContext,
-) {
-    for (width, height) in [(1200., 800.), (600., 400.)] {
-        pair_phase_fits(
-            cx,
-            width,
-            height,
-            pair_finished_data(),
-            &[
-                "pair-panel",
-                "pair-header",
-                "pair-lanes",
-                "pair-lane-a",
-                "pair-lane-b",
-                "pair-legend",
-                "pair-card-a",
-                "pair-card-b",
-                "pair-tasks",
-                "pair-new-goal",
-            ],
-            &[
-                "pair-header",
-                "pair-lanes",
-                "pair-legend",
-                "pair-card-a",
-                "pair-card-b",
-                "pair-tasks",
-            ],
-        )
-        .await;
-    }
-}
-
-/// Two agents screen (Juan 2026-12-29): the screen with 8 tasks at
-/// 1200x800 and at 600x400 has no element outside the window or over
-/// another one.
-#[gpui_kit::test]
-async fn the_pair_screen_fits_at_1200x800_and_at_600x400(cx: &mut TestAppContext) {
-    for (width, height) in [(1200., 800.), (600., 400.)] {
-        let capture = probe();
-        let cap = capture.clone();
-        let (_view, handle) = open_bare_view(cx, width, height, move |window, cx| {
-            cx.new(|cx| {
-                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
-                view.pair_open = true;
-                // The open → open transition keeps the data; the closed →
-                // open one clears it for the background read, which the
-                // tests never run (no client).
-                view.pair_panel_open = true;
-                view.pair_data = Some(pair_run_data());
-                view
-            })
-        })
-        .await;
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-        })
-        .unwrap();
-        // No element outside the window: every region has a positive size
-        // and lies inside the window.
-        let bounds = capture.borrow();
-        for key in [
-            "pair-panel",
-            "pair-header",
-            "pair-lanes",
-            "pair-lane-a",
-            "pair-lane-b",
-            "pair-legend",
-            "pair-card-a",
-            "pair-card-b",
-            "pair-tasks",
-        ] {
-            let Some(b) = bounds.get(key) else {
-                panic!(
-                    "no bounds captured for `{key}` at {width}x{height}; captured: {:?}",
-                    bounds.keys().collect::<Vec<_>>()
-                );
-            };
-            assert!(
-                b.size.width > px(0.) && b.size.height > px(0.),
-                "`{key}` collapsed to zero size at {width}x{height}: {b:?}"
-            );
-            assert!(
-                b.origin.x >= px(0.)
-                    && b.origin.y >= px(0.)
-                    && b.origin.x + b.size.width <= px(width)
-                    && b.origin.y + b.size.height <= px(height),
-                "`{key}` extends outside the window at {width}x{height}: {b:?}"
-            );
-        }
-        // None over another: the sibling regions do not overlap. The lanes
-        // sit inside their pair and the cards inside their row, so those
-        // are not compared with each other.
-        let keys = [
-            "pair-header",
-            "pair-lanes",
-            "pair-legend",
-            "pair-card-a",
-            "pair-card-b",
-            "pair-tasks",
-        ];
-        for i in 0..keys.len() {
-            for j in i + 1..keys.len() {
-                let a = bounds.get(keys[i]).expect(keys[i]);
-                let b = bounds.get(keys[j]).expect(keys[j]);
-                let over = a.origin.x < b.origin.x + b.size.width
-                    && b.origin.x < a.origin.x + a.size.width
-                    && a.origin.y < b.origin.y + b.size.height
-                    && b.origin.y < a.origin.y + a.size.height;
-                assert!(
-                    !over,
-                    "`{}` is over `{}` at {width}x{height}: {a:?} vs {b:?}",
-                    keys[i],
-                    keys[j]
-                );
-            }
-        }
-    }
-}
-
 /// Settings fix (Juan 2026-12-24): a dragged reading width matches none of
 /// the three buttons, so the row shows a fourth "Custom …" button, lit; a
 /// width among the three (960) shows no fourth button.
@@ -7236,34 +6919,6 @@ async fn a_click_outside_the_settings_card_closes_it_and_inside_leaves_it_open(
     assert!(
         cx.update(|app| view.update(app, |v, _| v.settings_open)),
         "a click inside the card closed Settings"
-    );
-}
-
-/// Two agents fix (Juan 2026-12-29): a click on the header of the card
-/// leaves the screen open — the click stops in the card, it must not reach
-/// the overlay's close handler.
-#[gpui_kit::test]
-async fn a_click_on_the_pair_card_header_leaves_the_screen_open(cx: &mut TestAppContext) {
-    let capture = probe();
-    let cap = capture.clone();
-    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
-        cx.new(|cx| {
-            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
-            view.pair_open = true;
-            view.pair_panel_open = true;
-            view.pair_data = Some(pair_run_data());
-            view
-        })
-    })
-    .await;
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.click_at("pair-header", gpui::point(px(100.), px(10.)), cx);
-    })
-    .unwrap();
-    assert!(
-        cx.update(|app| view.update(app, |v, _| v.pair_open)),
-        "a click on the card header closed the Two agents screen"
     );
 }
 

@@ -57,13 +57,16 @@ pub enum ServerMsg {
 enum Cmd {
     /// Piece 10 step 6: `cwd` and `effort` are the prompt's optional
     /// per-session params — `None` leaves the key off the frame, so a
-    /// prompt without them is byte-identical to before the step.
+    /// prompt without them is byte-identical to before the step. The
+    /// two-agent switch: `agents` is `Some(2)` only for a two-agent turn;
+    /// `None` (a one-agent prompt) leaves the key off the frame.
     Prompt {
         id: i64,
         session_id: String,
         text: String,
         cwd: Option<String>,
         effort: Option<String>,
+        agents: Option<u8>,
     },
     Interrupt { id: i64, session_id: String },
     /// The 2026-12-26 task: "Send now" — `session/steer` joins the text to
@@ -187,6 +190,7 @@ impl Client {
         text: &str,
         cwd: Option<&str>,
         effort: Option<&str>,
+        agents: Option<u8>,
     ) -> i64 {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let _ = self
@@ -197,6 +201,7 @@ impl Client {
                 text: text.to_string(),
                 cwd: cwd.map(str::to_string),
                 effort: effort.map(str::to_string),
+                agents,
             });
         id
     }
@@ -340,6 +345,7 @@ fn spawn_writer(
                     text,
                     cwd,
                     effort,
+                    agents,
                 } => {
                     let mut params = json!({
                         "sessionId": session_id,
@@ -352,6 +358,11 @@ fn spawn_writer(
                     }
                     if let Some(effort) = effort {
                         params["reasoningEffort"] = json!(effort);
+                    }
+                    // The two-agent switch: the key appears only on a
+                    // two-agent turn.
+                    if let Some(agents) = agents {
+                        params["agents"] = json!(agents);
                     }
                     json!({
                         "jsonrpc": "2.0",

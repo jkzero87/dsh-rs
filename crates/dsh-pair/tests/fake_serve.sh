@@ -23,6 +23,8 @@
 #   answer    answers every prompt with assistant text
 #             `{"answer":"no change needed"}`; FAKE_SERVE_ANSWER overrides
 #             the text.
+#   text      answers every prompt with plain text and no JSON: the first
+#             FAKE_SERVE_TEXT_FIRST, the later ones FAKE_SERVE_TEXT_SECOND.
 #   auto      classifies the prompt before the mode applies: a prompt
 #             containing SCHEMA and GOAL is the planner; a prompt starting
 #             `Another agent has just made` is a review; any other prompt is
@@ -152,6 +154,25 @@ while IFS= read -r line; do
                         text="$FAKE_SERVE_ANSWER"
                     else
                         text='{"answer":"no change needed"}'
+                    fi
+                    turn_frames "$(escape "$text")" "$end_completed"
+                    ;;
+                text)
+                    # Every prompt answers plain text, no JSON. The counter
+                    # file tells the replies apart: the first answers
+                    # FAKE_SERVE_TEXT_FIRST, the later ones
+                    # FAKE_SERVE_TEXT_SECOND.
+                    state="${FAKE_SERVE_STATE:-}"
+                    [ -n "$state" ] || state=$(dirname "$cwd")
+                    mkdir -p "$state"
+                    count_file="$state/.fake-texts"
+                    n=0
+                    [ -f "$count_file" ] && n=$(cat "$count_file")
+                    echo "$((n + 1))" >"$count_file"
+                    if [ "$n" -eq 0 ]; then
+                        text="${FAKE_SERVE_TEXT_FIRST:-first plain text}"
+                    else
+                        text="${FAKE_SERVE_TEXT_SECOND:-second plain text}"
                     fi
                     turn_frames "$(escape "$text")" "$end_completed"
                     ;;

@@ -77,7 +77,6 @@ impl ChatView {
         let sidebar_button = sidebar_button.dropdown_menu(move |menu, _, _| {
             menu
                 .item(PopupMenuItem::new("Settings").action(Box::new(OpenSettings)))
-                .item(PopupMenuItem::new("Two agents").action(Box::new(OpenPair)))
                 .item(PopupMenuItem::new(sidebar_label).action(Box::new(ToggleSidebar)))
         });
         // The brand cell (Rustia name, Juan 2026-12-24): the two text lines

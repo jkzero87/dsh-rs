@@ -2212,6 +2212,30 @@ impl ChatView {
             Some(percent) => format!("{percent}%"),
             None => "—".to_string(),
         };
+        // Two agents turns: where the context of the session is shown, show
+        // the one of each agent with an open step ("A 34% · B 21%"), from
+        // [`ChatState::open_agent_context_tokens`]; with no open step, as
+        // today.
+        let agent_context = self
+            .active_chat()
+            .map(|chat| chat.state.open_agent_context_tokens())
+            .unwrap_or_default();
+        let context_value = if agent_context.is_empty() {
+            context_value
+        } else {
+            agent_context
+                .iter()
+                .map(|(agent, tokens)| match tokens {
+                    Some(tokens) => format!(
+                        "{agent} {}%",
+                        state::context_percent(Some(*tokens), CONTEXT_WINDOW)
+                            .map_or(0, |(percent, _)| percent)
+                    ),
+                    None => format!("{agent} —"),
+                })
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
         // CONTEXT, dock cells task STEP 2 and the 2026-12-24 task: the
         // muted text right after the label — the tokens over the window and
         // the tokens left until the engine compacts ("46K of 131K · 61K

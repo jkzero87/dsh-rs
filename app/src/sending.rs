@@ -135,6 +135,23 @@ impl ChatView {
             }
             return;
         }
+        // The two-agent switch: a prompt of a session on 2 needs both
+        // engines answering (the title status reads :8094 and :8095). When
+        // one does not — it went away while 2 was chosen — the prompt is
+        // not sent and the same line the switch shows is shown over the
+        // composer; the text stays in the box.
+        if self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|chat| chat.agents == 2)
+            && !self.engines_up()
+        {
+            if let Some(chat) = self.sessions.get_mut(&session_id) {
+                chat.notice = Some("Needs two engines: tools/manifiestate_two".to_string());
+            }
+            cx.notify();
+            return;
+        }
         let needs_resume = self
             .sessions
             .get(&session_id)
@@ -303,7 +320,7 @@ impl ChatView {
     /// rides the created session's first prompt, the effort rides every
     /// prompt.
     pub(crate) fn dispatch_prompt(&mut self, session_id: &str, text: &str, cx: &mut Context<Self>) {
-        let (prompt_cwd, prompt_effort) = {
+        let (prompt_cwd, prompt_effort, prompt_agents) = {
             let Some(chat) = self.sessions.get(session_id) else {
                 return;
             };
@@ -311,7 +328,10 @@ impl ChatView {
                 SessionKind::Created if !chat.prompted => chat.folder.clone(),
                 _ => None,
             };
-            (prompt_cwd, Some(chat.effort.clone()))
+            // The two-agent switch: the field rides the prompt only on a
+            // two-agent turn; a one-agent prompt is the one of today.
+            let prompt_agents = if chat.agents == 2 { Some(2) } else { None };
+            (prompt_cwd, Some(chat.effort.clone()), prompt_agents)
         };
         if let Some(chat) = self.sessions.get_mut(session_id) {
             chat.running = true;
@@ -321,8 +341,13 @@ impl ChatView {
             chat.notice = None;
         }
         if let Some(client) = &self.client {
-            let prompt_id =
-                client.prompt(session_id, text, prompt_cwd.as_deref(), prompt_effort.as_deref());
+            let prompt_id = client.prompt(
+                session_id,
+                text,
+                prompt_cwd.as_deref(),
+                prompt_effort.as_deref(),
+                prompt_agents,
+            );
             if let Some(chat) = self.sessions.get_mut(session_id) {
                 chat.prompt_id = Some(prompt_id);
                 // The folder locks with the first prompt out (piece 10 step
@@ -869,13 +894,6 @@ impl ChatView {
             cx.notify();
             return;
         }
-        // Two agents screen (Juan 2026-12-29): Escape with the Two agents
-        // panel open closes it and does NOT stop a running turn.
-        if self.pair_open {
-            self.pair_open = false;
-            cx.notify();
-            return;
-        }
         // File panel part 1 (Juan 2026-12-24): the settings panel is
         // checked first, as now; with the file panel open, Escape closes
         // it and does NOT stop a running turn.
@@ -906,26 +924,7 @@ impl ChatView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Two agents screen (Juan 2026-12-29): opening the settings closes
-        // the Two agents panel, and the other way round: the two panels
-        // never sit over each other.
-        self.pair_open = false;
         self.settings_open = true;
-        cx.notify();
-    }
-
-    /// Two agents screen (Juan 2026-12-29): the menu's "Two agents" — open
-    /// the read-only screen over a dsh-pair run over the chat column. No
-    /// keyboard shortcut; opening it closes the settings panel, and the
-    /// other way round.
-    pub(crate) fn on_open_pair(
-        &mut self,
-        _action: &OpenPair,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pair_open = true;
-        self.settings_open = false;
         cx.notify();
     }
 

@@ -17,7 +17,7 @@ impl ChatView {
         &self,
         weak: WeakEntity<ChatView>,
         cx: &mut Context<Self>,
-    ) -> (AnyElement, impl IntoElement, AnyElement) {
+    ) -> (AnyElement, impl IntoElement, AnyElement, AnyElement) {
         // Piece 10 step 6b: the folder and effort controls move into the
         // composer card's bottom row. The folder always shows the folder
         // name (also for the default folder) and keeps a down chevron and
@@ -224,7 +224,79 @@ impl ChatView {
             }
             menu
         });
-        (folder_control, effort, permission.into_any_element())
+        // The two-agent switch ("1 agent" / "2 agents"): built like the
+        // permission dropdown just above — same size, height, chip style
+        // and menu code. The label shows the session's current choice; the
+        // menu carries both, the current one checked. "2 agents" can be
+        // chosen only while both engines answer (the title status reads
+        // :8094 and :8095); when they do not, the control is dimmed and
+        // says "Needs two engines: tools/manifiestate_two". It cannot
+        // change while a turn runs (set_agents ignores the click then).
+        let weak_agents = weak.clone();
+        let agents = self
+            .active_chat()
+            .map(|chat| chat.agents)
+            .unwrap_or(1);
+        let engines_up = self.engines_up();
+        let running = self.active_running();
+        // The label stays short ("1" / "2") so the controls row never wraps
+        // — the layout tests hold the dock to one row at the narrowest
+        // window; the full "1 agent" / "2 agents" live in the menu, the
+        // tooltip and the accessibility label. When the engines do not both
+        // answer, the control is dimmed and carries the line over it.
+        let agents_label = if agents == 2 { "2 agents" } else { "1 agent" };
+        let agents_short = if agents == 2 { "2" } else { "1" };
+        let mut agents_control = Button::new("agents-control")
+            .accessibility_label(agents_label)
+            .tooltip(agents_label)
+            .child(div().text_size(px(15.)).child(agents_short))
+            .with_size(px(15. / 0.875))
+            .h(theme::DOCK_CONTROL_H)
+            .dropdown_caret(true)
+            .flex_shrink_0();
+        // Window task: plain text like the others, `#12303A` on hover; the
+        // dimmed state when the engines do not both answer, with the line
+        // "Needs two engines: tools/manifiestate_two" over the control.
+        if engines_up {
+            agents_control = agents_control.custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(theme::nn_cyan())
+                    .hover(theme::dock_control_hover_bg()),
+            );
+        } else {
+            agents_control = agents_control.opacity(0.5).tooltip("Needs two engines: tools/manifiestate_two");
+        }
+        agents_control = agents_control
+            .text_color(theme::nn_cyan())
+            .rounded(px(6.))
+            .px(theme::DOCK_CHIP_PAD_X);
+        let agents_control = agents_control.dropdown_menu(move |menu, _, _| {
+            let mut menu = menu;
+            for (label, count) in [("1 agent", 1u8), ("2 agents", 2)] {
+                let weak_item = weak_agents.clone();
+                let checked = count == agents;
+                let off = running || (count == 2 && !engines_up);
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(checked)
+                        .disabled(off)
+                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak_item.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.set_agents(count, cx);
+                                });
+                            }
+                        }),
+                );
+            }
+            menu
+        });
+        (
+            folder_control,
+            effort,
+            permission.into_any_element(),
+            agents_control.into_any_element(),
+        )
     }
 
     pub(crate) fn task_section(
@@ -515,7 +587,7 @@ impl ChatView {
             }
         });
 
-        let (folder_control, effort_control, permission_control) =
+        let (folder_control, effort_control, permission_control, agents_control) =
             self.folder_and_effort_controls(weak.clone(), cx);
         let task_line = self.task_section(weak.clone(), probe.clone(), dock);
         // Model control task (Juan 2026-12-24): the model's state and its
@@ -1105,7 +1177,12 @@ impl ChatView {
             }
         };
         let send_now_button: Option<Button> =
-            if self.active_running() && !self.composer_stored(cx).trim().is_empty() {
+            if self.active_running()
+                && !self.composer_stored(cx).trim().is_empty()
+                && self
+                    .active_chat()
+                    .is_none_or(|chat| chat.agents != 2)
+            {
                 let button = Button::new("send-now")
                     .label("Send now")
                     .custom(
@@ -1162,6 +1239,7 @@ impl ChatView {
             .child(folder_control)
             .child(effort_control)
             .child(permission_control)
+            .child(agents_control)
             .child(model_name);
         // New dock step 1/3: one match builds both rows, so the Send/Stop
         // button and its click handler move exactly once. In the dock the

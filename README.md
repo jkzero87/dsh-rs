@@ -137,8 +137,7 @@ The agent needs ripgrep (rg) and bubblewrap installed: `sudo apt-get install -y 
 
 ```sh
 # Engines: one command starts them, one per card
-tools/manifiestate_two qwen                    # Qwen4 on GPU 0 :8094, GPU 1 :8095
-tools/manifiestate_two glimmer                 # Muse Glimmer 1.5 STQ 3.00bpw, one per card, same ports
+tools/manifiestate_two                       # Qwen4 on GPU 0 :8094, GPU 1 :8095
 
 # Agent: build, then run against the engine (its --base-url). Without --model the binary
 # asks the engine for /v1/models once at the start and uses the name it lists.
@@ -162,6 +161,10 @@ cd app && cargo test --release                 # window
 To run the model on the Rust engine, follow [docs/build-engine.md](docs/build-engine.md).
 
 Desktop icon: `tools/install_desktop.sh` installs the `dsh-rs` desktop entry and icon under `~/.local/share` (run it twice safely; `--uninstall` removes only those two files).
+
+## Two agents
+
+Start the two engines with `tools/manifiestate_two`, turn on the "2 agents" switch in the composer, and send the prompt: the two agents plan, write and review the goal together, one line per agent step in the chat. The switch is there only while both engines answer; with one engine the turn is the single-agent one. The same pair runs from the command line: `dsh-pair go "GOAL"` (see [crates/dsh-pair/README.md](crates/dsh-pair/README.md)).
 
 ## Known limits
 
