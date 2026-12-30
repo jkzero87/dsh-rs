@@ -4605,6 +4605,44 @@ mod tests {
         assert_eq!(st.context_parts, None);
     }
 
+    /// The 2026-12-29 task: the CONTEXT cell's figures follow the window
+    /// the `context/parts` event carries — "158K of 262K" and 60% with a
+    /// window of 262,144 — and with the default window exactly today's
+    /// text.
+    #[test]
+    fn context_cell_follows_the_events_window() {
+        let mut st = ChatState::new("");
+        st.context_tokens = Some(158_000);
+        // The engine's window of 262,144: the row reads "158K of 262K",
+        // the percent 60, and the summarize point leaves 80K.
+        st.apply(AppMsg::Event(env(
+            "context/parts",
+            json!({ "turn": 1, "step": 1, "total": 158_000,
+                    "compactAt": 238_592, "window": 262_144,
+                    "parts": { "files": 0, "thinking": 0, "actions": 0,
+                               "yours": 0, "notes": 0, "rules": 158_000 } }),
+        )));
+        let parts = st.context_parts.expect("the event filled the parts");
+        assert_eq!(
+            context_percent(Some(158_000), parts.window),
+            Some((60, false))
+        );
+        assert_eq!(
+            context_use(Some(158_000), parts.window, Some(parts.compact_at)),
+            "158K of 262K · 80K until it compacts"
+        );
+        // The default window (131,072), the constant the cell used before
+        // the listing: exactly today's text.
+        assert_eq!(
+            context_percent(Some(158_000), crate::CONTEXT_WINDOW),
+            Some((120, true))
+        );
+        assert_eq!(
+            context_use(Some(158_000), crate::CONTEXT_WINDOW, Some(107_520)),
+            "158K of 131K · compacts next"
+        );
+    }
+
     /// The context detail task: the event's `largest` list fills
     /// `context_largest` — a path inside the session's folder shows
     /// relative to it, like the tool rows; a string that is no path inside

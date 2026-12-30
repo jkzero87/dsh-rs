@@ -324,6 +324,13 @@ impl Driver {
         })
     }
 
+    /// The context size the engine reported at its start (its INFO line,
+    /// [`Driver::spawn`]): what `GET /v1/models` carries as
+    /// `context_length`.
+    pub fn max_context(&self) -> u32 {
+        self.inner.cfg.max_context
+    }
+
     /// Close a thought that only repeats itself, for the requests at effort
     /// low or high (off until this is called). Such a reply runs in slices:
     /// each BGEN carries a small max_new, and at every length BDONE the reply

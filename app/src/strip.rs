@@ -2203,8 +2203,12 @@ impl ChatView {
         // CONTEXT: the context window's use, "69%" over the bar and
         // "90K of 131K"; value and bar amber from 80 %, the bar a cyan →
         // magenta gradient below it (window dock task STEP 3).
+        // The window (2026-12-29): the one the session's last
+        // `context/parts` event carries; the default until the first one
+        // arrives.
+        let context_window = context_parts.map_or(CONTEXT_WINDOW, |parts| parts.window);
         let (context_percent, context_amber) =
-            match state::context_percent(context_tokens, CONTEXT_WINDOW) {
+            match state::context_percent(context_tokens, context_window) {
                 Some((percent, amber)) => (Some(percent), amber),
                 None => (None, false),
             };
@@ -2225,11 +2229,16 @@ impl ChatView {
         } else {
             agent_context
                 .iter()
-                .map(|(agent, tokens)| match tokens {
+                .map(|(agent, tokens, window)| match tokens {
                     Some(tokens) => format!(
                         "{agent} {}%",
-                        state::context_percent(Some(*tokens), CONTEXT_WINDOW)
-                            .map_or(0, |(percent, _)| percent)
+                        state::context_percent(
+                            Some(*tokens),
+                            // The step's own window (2026-12-29) when
+                            // its events carry one, the default else.
+                            window.unwrap_or(CONTEXT_WINDOW)
+                        )
+                        .map_or(0, |(percent, _)| percent)
                     ),
                     None => format!("{agent} —"),
                 })
@@ -2242,7 +2251,7 @@ impl ChatView {
         // until it compacts"); row 3 is the legend of the parts bar.
         let context_muted = state::context_use(
             context_tokens,
-            CONTEXT_WINDOW,
+            context_window,
             context_parts.map(|parts| parts.compact_at),
         );
         let context_color = if context_amber {

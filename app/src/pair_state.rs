@@ -132,20 +132,30 @@ impl crate::state::ChatState {
     }
 
     /// The context tokens of the open step of each agent, in item order
-    /// (the order the steps opened). `None` for a step with no usage yet.
-    pub fn open_agent_context_tokens(&self) -> Vec<(String, Option<u64>)> {
-        let mut open: Vec<(usize, String, Option<u64>)> = self
+    /// (the order the steps opened), each with the window of the step's
+    /// last `context/parts` event (2026-12-29): `None` while its events
+    /// carry none — the caller falls back to the default. `None` tokens
+    /// for a step with no usage yet.
+    pub fn open_agent_context_tokens(&self) -> Vec<(String, Option<u64>, Option<u64>)> {
+        let mut open: Vec<(usize, String, Option<u64>, Option<u64>)> = self
             .pair_open
             .iter()
             .filter_map(|(agent, &index)| {
                 self.pair_steps
                     .get(&index)
-                    .map(|step| (index, agent.clone(), step.inner.context_tokens))
+                    .map(|step| {
+                        (
+                            index,
+                            agent.clone(),
+                            step.inner.context_tokens,
+                            step.inner.context_parts.map(|parts| parts.window),
+                        )
+                    })
             })
             .collect();
-        open.sort_by_key(|(index, _, _)| *index);
+        open.sort_by_key(|(index, _, _, _)| *index);
         open.into_iter()
-            .map(|(_, agent, tokens)| (agent, tokens))
+            .map(|(_, agent, tokens, window)| (agent, tokens, window))
             .collect()
     }
 
@@ -552,7 +562,10 @@ mod tests {
         assert_eq!(st.tokens_cached, 12);
         assert_eq!(
             st.open_agent_context_tokens(),
-            vec![("A".to_string(), Some(35)), ("B".to_string(), Some(77))]
+            vec![
+                ("A".to_string(), Some(35), None),
+                ("B".to_string(), Some(77), None),
+            ]
         );
     }
 

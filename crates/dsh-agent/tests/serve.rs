@@ -23,7 +23,7 @@
 use dsh_agent::agent_loop::Model;
 use dsh_agent::forget::CardKind;
 use dsh_agent::live::LiveModel;
-use dsh_agent::serve::{OutWriter, ServeConfig, serve};
+use dsh_agent::serve::{EngineListing, OutWriter, ServeConfig, serve};
 use dsh_llm::{Block, Turn};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -725,6 +725,40 @@ fn spawn_with_factory(
     retry_delays: Vec<Duration>,
     library: Option<PathBuf>,
 ) -> Server {
+    // The harness hands the trigger over explicitly (2026-12-29): as
+    // `--compact-at` given, so the engine's window does not move it.
+    spawn_with_factory_and_lookup(
+        base_url,
+        model_factory,
+        requests,
+        interrupted,
+        sessions_root,
+        compact_at,
+        true,
+        retry_delays,
+        library,
+        None,
+    )
+}
+
+/// [`spawn_with_factory`] with the engine lookup and the trigger's given
+/// flag the test scripts (2026-12-29): the worker asks the lookup at the
+/// start of every turn, so the test can change the engine's answer
+/// between turns; `compact_at_given` false lets the window move the
+/// trigger.
+#[allow(clippy::too_many_arguments)]
+fn spawn_with_factory_and_lookup(
+    base_url: String,
+    model_factory: Arc<dyn Fn() -> Box<dyn Model> + Send + Sync>,
+    requests: Arc<Mutex<Vec<String>>>,
+    interrupted: Arc<AtomicBool>,
+    sessions_root: PathBuf,
+    compact_at: u64,
+    compact_at_given: bool,
+    retry_delays: Vec<Duration>,
+    library: Option<PathBuf>,
+    engine_lookup: Option<Arc<dyn Fn() -> Option<EngineListing> + Send + Sync>>,
+) -> Server {
     pin_empty_instructions_home();
     // The snapshot root is one fixed folder shared by every server test,
     // and its git dirs are hashed per session folder, so each run would
@@ -743,6 +777,8 @@ fn spawn_with_factory(
         base_url,
         max_steps: 50,
         compact_at,
+        compact_at_given,
+        engine_lookup,
         engine_model: None,
         sessions_root: Some(sessions_root),
         model_factory,
@@ -1187,6 +1223,97 @@ fn two_prompts_of_one_session_share_the_conversation_and_the_log() {
     }
     assert_eq!(turn_numbers, vec![1, 2], "both turns are in the log");
     assert!(saw_second_prompt, "the second prompt is in the log");
+
+    server.close_stdin();
+    server.join();
+}
+
+/// The window comes from the engine at the start of every turn
+/// (2026-12-29): the 1/2 switch mounts another engine under a live
+/// serve, so the lookup answers 131,072 for the first turn and 262,144
+/// for the second — and the second turn's `context/parts` event carries
+/// the new window and its trigger, 238,592.
+#[test]
+fn second_turn_sees_the_new_window() {
+    let dir = workspace("serve-new-window");
+    let sessions_root = dir.join("sessions");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    // The engine's answer changes between the turns: the lookup hands
+    // out 131,072 on the first call, then 262,144 — one call per turn's
+    // start.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine_lookup: Arc<dyn Fn() -> Option<EngineListing> + Send + Sync> =
+        Arc::new(move || {
+            let context = match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Some(131_072u64),
+                _ => Some(262_144),
+            };
+            Some(EngineListing {
+                model: "qwen4-35b-a3b-nvfp4".to_string(),
+                context,
+            })
+        });
+    let script = Arc::new(Mutex::new(VecDeque::from(vec![
+        text_turn("first reply"),
+        text_turn("second reply"),
+    ])));
+    let factory_script = Arc::clone(&script);
+    let factory_requests = Arc::clone(&requests);
+    let mut server = spawn_with_factory_and_lookup(
+        "http://127.0.0.1:8094/v1".to_string(),
+        Arc::new(move || {
+            Box::new(ScriptModel {
+                turns: Arc::clone(&factory_script),
+                requests: Arc::clone(&factory_requests),
+            }) as Box<dyn Model>
+        }),
+        requests,
+        Arc::new(AtomicBool::new(false)),
+        sessions_root,
+        dsh_agent::compaction::DEFAULT_COMPACT_AT,
+        // The trigger follows the engine's window (2026-12-29):
+        // `--compact-at` was not given.
+        false,
+        dsh_agent::live::default_retry_delays(),
+        None,
+        Some(engine_lookup),
+    );
+    initialize(&mut server, &dir, false);
+
+    prompt(&server, 2, "s1", "one");
+    wait(&server, 3, "s1");
+    let first = collect_until_idle(&server, "s1");
+    prompt(&server, 4, "s1", "two");
+    wait(&server, 5, "s1");
+    let second = collect_until_idle(&server, "s1");
+
+    // The one `context/parts` event of each turn: the first carries the
+    // window the engine answered with at the start of the turn and its
+    // trigger; the second carries the new window and its trigger.
+    let parts_of = |frames: &[Value]| -> Value {
+        for frame in frames {
+            if frame["method"] == json!("session.event")
+                && frame["params"]["event"]["type"] == json!("context/parts")
+            {
+                return frame["params"]["event"]["data"].clone();
+            }
+        }
+        panic!("no context/parts event among the frames");
+    };
+    let first = parts_of(&first);
+    assert_eq!(first["window"], json!(131_072), "the first turn's window: {first}");
+    assert_eq!(
+        first["compactAt"],
+        json!(107_520),
+        "the first turn's trigger: {first}"
+    );
+    let second = parts_of(&second);
+    assert_eq!(second["window"], json!(262_144), "the second turn's window: {second}");
+    assert_eq!(
+        second["compactAt"],
+        json!(238_592),
+        "the second turn's trigger: {second}"
+    );
 
     server.close_stdin();
     server.join();

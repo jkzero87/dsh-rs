@@ -450,6 +450,11 @@ fn spawn_with_factory(
         base_url,
         max_steps: 50,
         compact_at,
+        // The harness hands the trigger over explicitly (2026-12-29): as
+        // `--compact-at` given, so the engine's window does not move it.
+        compact_at_given: true,
+        // No lookup hook, so the window stays the start's.
+        engine_lookup: None,
         engine_model: None,
         sessions_root: Some(sessions_root),
         model_factory,

@@ -70,6 +70,9 @@ struct Config {
 struct State {
     key: String,
     model_name: String,
+    /// The context size the engine reported at its start: `GET
+    /// /v1/models` carries it as `context_length`.
+    max_context: u32,
     jobs: mpsc::Sender<Job>,
     /// E4c-2b: the driver handle, so a response body can cancel its own run
     /// when it drops. Cloning a Driver shares the engine process.
@@ -258,9 +261,13 @@ fn main() {
         }
     };
 
+    // The context the engine reported at its start: /v1/models carries it
+    // as `context_length`, before the driver handle moves into the state.
+    let max_context = driver.max_context();
     let state = Arc::new(State {
         key,
         model_name: config.model_name,
+        max_context,
         jobs: job_tx,
         driver,
         conns: Conns::new(),
@@ -461,11 +468,12 @@ async fn handle(
     if !authorized {
         return Ok(error_response(StatusCode::UNAUTHORIZED, "invalid bearer token"));
     }
-    // E5h: GET /v1/models answers the key with the model list.
+    // E5h: GET /v1/models answers the key with the model list, carrying the
+    // context the engine reported at its start.
     if is_models {
         let body = serde_json::json!({
             "object": "list",
-            "data": [{ "id": state.model_name.as_str(), "object": "model" }],
+            "data": [{ "id": state.model_name.as_str(), "object": "model", "context_length": state.max_context }],
         });
         return Ok(json_response(StatusCode::OK, &body.to_string()));
     }

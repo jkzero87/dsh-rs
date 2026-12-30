@@ -29,7 +29,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use dsh_agent::agent_loop::{self, SessionLog, Stop, Tools};
-use dsh_agent::compaction::{self, Compactor, DEFAULT_COMPACT_AT, UserLedger};
+use dsh_agent::compaction::{
+    Compactor, CONTEXT_WINDOW, DEFAULT_COMPACT_AT, UserLedger, effective_compact_at,
+};
 use dsh_agent::jobs::JobRegistry;
 use dsh_agent::local_tools::LocalTools;
 use dsh_agent::notebook::Notebook;
@@ -37,7 +39,7 @@ use dsh_agent::live::{
     self, LiveModel, LiveSummarizer, TimedTools, DEFAULT_BASE_URL, DEFAULT_MAX_STEPS,
     MAX_COMPLETION_TOKENS, SERVE_DEFAULT_MAX_STEPS,
 };
-use dsh_agent::serve::{self, OutWriter, ServeConfig};
+use dsh_agent::serve::{self, EngineListing, OutWriter, ServeConfig};
 use dsh_agent::session_log::{self, SessionWriter};
 use dsh_agent::todo::{deployed_reminder_config, TodoState};
 use dsh_agent::todo_tools::TodoTools;
@@ -97,14 +99,6 @@ struct Args {
 /// bytes it had.
 fn model_name<'a>(model: Option<&'a str>, listed: Option<&'a str>) -> &'a str {
     model.or(listed).unwrap_or(live::MODEL)
-}
-
-/// The engine's answer to `GET /v1/models`, asked once at the start: the
-/// first listed model's name and the context it carries (`context_length`,
-/// else `meta.n_ctx`).
-struct EngineListing {
-    model: String,
-    context: Option<u64>,
 }
 
 /// The lookup's patience: a connect and a read of 2 s each. When the engine
@@ -201,19 +195,6 @@ fn lookup_engine(base_url: &str) -> Option<EngineListing> {
     Some(EngineListing { model, context })
 }
 
-/// The compaction trigger: `--compact-at` when given; else, when the engine
-/// listed a context smaller than [`compaction::CONTEXT_WINDOW`], 82 percent
-/// of it; else [`DEFAULT_COMPACT_AT`], as today.
-fn effective_compact_at(value: u64, given: bool, context: Option<u64>) -> u64 {
-    if given {
-        return value;
-    }
-    match context {
-        Some(ctx) if ctx < compaction::CONTEXT_WINDOW => ctx * 82 / 100,
-        _ => DEFAULT_COMPACT_AT,
-    }
-}
-
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     match args.command {
@@ -256,10 +237,13 @@ fn library_folder() -> Option<PathBuf> {
 fn run_serve(args: &Args) -> Result<(), String> {
     // The engine's own name and context (2026-12-29): ask /v1/models once at
     // the start. The name the engine lists wins over the one the app sends in
-    // `initialize`, in the request head and the session log alike; a listed
-    // context smaller than the window moves the compaction trigger to 82
-    // percent of it unless `--compact-at` was given. When the engine does not
-    // answer, every byte stays as today.
+    // `initialize`, in the request head and the session log alike; the listed
+    // context is the window the trigger follows (2026-12-29: window less the
+    // reserve and the safety margin, 82 percent under the default window)
+    // unless `--compact-at` was given. The worker asks the same lookup at
+    // the start of every turn — the 1/2 switch mounts another engine under a
+    // live serve — and keeps the last answer when the engine does not
+    // answer. When no engine ever answers, every byte stays as today.
     let listing = lookup_engine(&args.base_url);
     let compact_at =
         effective_compact_at(args.compact_at, args.compact_at_given, listing.as_ref().and_then(|l| l.context));
@@ -268,11 +252,16 @@ fn run_serve(args: &Args) -> Result<(), String> {
     // The factory outlives `args`: it owns its copies.
     let base_url = args.base_url.clone();
     let factory_interrupted = Arc::clone(&interrupted);
+    // The per-turn lookup (2026-12-29): the same `lookup_engine` over the
+    // same base URL, in the worker's hands from the first turn on.
+    let lookup_url = base_url.clone();
     let config = ServeConfig {
         base_url: args.base_url.clone(),
         max_steps: args.max_steps,
         compact_at,
+        compact_at_given: args.compact_at_given,
         engine_model,
+        engine_lookup: Some(Arc::new(move || lookup_engine(&lookup_url))),
         sessions_root: args.sessions_dir.clone(),
         model_factory: Arc::new(move || {
             Box::new(LiveModel::new(
@@ -341,18 +330,20 @@ fn run_exec(args: &Args) -> Result<(), String> {
     // conversation they open; the same helper `serve` uses per session.
     // Piece B3: the binary decides where the library is and passes it down.
     let library = library_folder();
-    // The engine's own name (2026-12-29): when `--model` is not given, ask
-    // the engine for /v1/models once; the name it lists wins over the
-    // default, in the request head and the session log alike. A listed
-    // context smaller than the window moves the compaction trigger to 82
-    // percent of it unless `--compact-at` was given. When the engine does not
-    // answer, every byte stays as today.
+    // The engine's own name and window (2026-12-29): when `--model` is not
+    // given, ask the engine for /v1/models once; the name it lists wins
+    // over the default, in the request head and the session log alike, and
+    // the context it lists is the compactor's window — it moves the
+    // trigger (window less the reserve and the safety margin, 82 percent
+    // under the default window) unless `--compact-at` was given. When the
+    // engine does not answer, every byte stays as today.
     let listing = if args.model.is_none() {
         lookup_engine(&args.base_url)
     } else {
         None
     };
     let model = model_name(args.model.as_deref(), listing.as_ref().map(|l| l.model.as_str()));
+    let window = listing.as_ref().and_then(|l| l.context).unwrap_or(CONTEXT_WINDOW);
     let compact_at =
         effective_compact_at(args.compact_at, args.compact_at_given, listing.as_ref().and_then(|l| l.context));
     let head = RequestHead {
@@ -394,6 +385,9 @@ fn run_exec(args: &Args) -> Result<(), String> {
         .then(|| Rc::new(RefCell::new(Notebook::new(&cwd))));
     log.set_notebook(notebook.clone());
     let mut compactor = Compactor::new(opening_user_messages.len(), compact_at)
+        // The engine's window (2026-12-29): what the window errors and the
+        // `context/parts` event carry; the default when it listed none.
+        .with_window(window)
         .with_notebook(notebook)
         .with_keep_thinking(args.keep_thinking)
         .with_fold_edits(args.fold_edits)
@@ -600,10 +594,8 @@ fn usage() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        effective_compact_at, lookup_engine, live, model_name, parse_args_from,
-        DEFAULT_COMPACT_AT,
-    };
+    use super::{lookup_engine, live, model_name, parse_args_from, DEFAULT_COMPACT_AT};
+    use dsh_agent::compaction::effective_compact_at;
     use std::io::{BufRead, Write};
 
     fn argv(args: &[&str]) -> impl Iterator<Item = String> {
@@ -709,6 +701,30 @@ mod tests {
         let port = spawn_models_server(None);
         assert!(lookup_engine(&format!("http://127.0.0.1:{port}/v1")).is_none());
         assert_eq!(model_name(None, None), live::MODEL);
+        assert_eq!(
+            effective_compact_at(DEFAULT_COMPACT_AT, false, None),
+            DEFAULT_COMPACT_AT
+        );
+    }
+
+    /// The trigger from the engine's window (2026-12-29): the window less
+    /// the reserve and the safety margin — 107,520 for 131,072 (the default
+    /// window's own trigger), 238,592 for 262,144; `--compact-at` wins; no
+    /// listing keeps the default, as today.
+    #[test]
+    fn trigger_follows_the_listed_window() {
+        assert_eq!(
+            effective_compact_at(DEFAULT_COMPACT_AT, false, Some(131_072)),
+            107_520
+        );
+        assert_eq!(
+            effective_compact_at(DEFAULT_COMPACT_AT, false, Some(262_144)),
+            238_592
+        );
+        assert_eq!(
+            effective_compact_at(99_999, true, Some(262_144)),
+            99_999
+        );
         assert_eq!(
             effective_compact_at(DEFAULT_COMPACT_AT, false, None),
             DEFAULT_COMPACT_AT

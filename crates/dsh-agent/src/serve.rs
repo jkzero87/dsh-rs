@@ -165,7 +165,9 @@ use crate::agent_loop::{
     TurnEnd, run_logged_interruptible,
 };
 use crate::approval::{Approver, AskOutcome, DenyAllApprover, EscalationAsk};
-use crate::compaction::{Basis, CompactNow, Compactor, Summarizer, UserLedger};
+use crate::compaction::{
+    Basis, CONTEXT_WINDOW, CompactNow, Compactor, Summarizer, UserLedger, effective_compact_at,
+};
 use crate::conversation::Conversation;
 use crate::escalation::escalation_reason;
 use crate::forget::CardKind;
@@ -302,6 +304,11 @@ struct Shared {
     /// binary's lookup): it wins over the name the app sends in `initialize`.
     /// `None` keeps the app's name. Set once before any reader thread starts.
     engine_model: Option<String>,
+    /// The engine's listed context window (2026-12-29): the last answer
+    /// of the lookup — the start's one, then each turn's — behind its own
+    /// mutex. `None` while no engine ever listed one: the default window
+    /// ([`CONTEXT_WINDOW`]) rules.
+    engine_window: Mutex<Option<u64>>,
     /// STEP 3 (`@` file mentions): the per-cwd workspace file index cache.
     /// Shared by every `files/list` thread; behind its own mutex so a walk or
     /// a git listing never holds the session state.
@@ -329,6 +336,7 @@ impl Shared {
             }),
             cv: Condvar::new(),
             engine_model,
+            engine_window: Mutex::new(None),
             file_indexes: Arc::new(FileIndexCache::new()),
         }
     }
@@ -528,6 +536,16 @@ impl WorkItem {
     }
 }
 
+/// The engine's answer to `GET /v1/models` (2026-12-29): the first listed
+/// model's name and the context it carries (`context_length`, else
+/// `meta.n_ctx`). The binary's lookup builds it — once at its start, then
+/// at the start of every turn through [`ServeConfig::engine_lookup`] —
+/// and the worker reads the context from it.
+pub struct EngineListing {
+    pub model: String,
+    pub context: Option<u64>,
+}
+
 /// What `serve` needs beyond the wire: the model endpoint, the step cap,
 /// the session root, and the model factory (tests script the model; the
 /// live binary builds a [`LiveModel`] per prompt).
@@ -539,6 +557,16 @@ pub struct ServeConfig {
     /// binary set it from `--compact-at`; the default is the preset's
     /// threshold ([`crate::compaction::DEFAULT_COMPACT_AT`]).
     pub compact_at: u64,
+    /// Whether `--compact-at` was given (2026-12-29): the engine's listed
+    /// window moves the trigger only when it was not; the window itself
+    /// always follows the engine.
+    pub compact_at_given: bool,
+    /// The binary's lookup of the engine's `/v1/models` (2026-12-29): the
+    /// worker asks it at the start of every turn — the 1/2 switch mounts
+    /// another engine under a live serve — with the lookup's own short
+    /// timeout; when the engine does not answer, the last answer stays.
+    /// `None` never asks: the tests keep the start's window.
+    pub engine_lookup: Option<Arc<dyn Fn() -> Option<EngineListing> + Send + Sync>>,
     /// The model name the engine listed in its `/v1/models` at start (the
     /// binary's lookup, 2026-12-29): when set, it wins over the name the app
     /// sends in `initialize`, in the request head and the session log alike.
@@ -3636,6 +3664,7 @@ fn worker_loop(
                             runtime,
                             session_flag,
                             &config,
+                            &shared,
                             instructions,
                             &pulse,
                         );
@@ -4405,6 +4434,7 @@ fn apply_compact(
     runtime: &mut SessionRuntime,
     session_flag: Arc<AtomicBool>,
     config: &ServeConfig,
+    shared: &Shared,
     instructions: Option<String>,
     pulse: &Arc<Mutex<Pulse>>,
 ) -> Value {
@@ -4415,7 +4445,17 @@ fn apply_compact(
     // protected, and nothing lost is re-inserted.
     let opening_len = runtime.opening_count;
     let turn = runtime.turn;
-    let mut compactor = Compactor::new(opening_len, config.compact_at)
+    // The window and the trigger (2026-12-29): the last engine answer —
+    // a compact is not a turn, so it does not ask — and the trigger from
+    // it, unless `--compact-at` was given.
+    let window = shared
+        .engine_window
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or(CONTEXT_WINDOW);
+    let compact_at = effective_compact_at(config.compact_at, config.compact_at_given, Some(window));
+    let mut compactor = Compactor::new(opening_len, compact_at)
+        .with_window(window)
         .with_notebook(runtime.notebook.clone())
         .with_keep_thinking(config.keep_thinking)
         .with_fold_edits(config.fold_edits)
@@ -4502,6 +4542,27 @@ fn last_logged_effort(path: &Path) -> Option<String> {
         }
     }
     last
+}
+
+/// The window of one turn (2026-12-29): ask the engine through the
+/// binary's lookup at the start of every turn — the 1/2 switch mounts
+/// another engine under a live serve — and keep the last answer when the
+/// engine does not answer; the default window ([`CONTEXT_WINDOW`]) rules
+/// while no engine ever listed one. The lookup's patience is its own: a
+/// short timeout, and a turn never fails for it.
+fn turn_window(shared: &Shared, config: &ServeConfig) -> u64 {
+    if let Some(lookup) = config.engine_lookup.as_ref()
+        && let Some(context) = lookup().and_then(|listing| listing.context)
+    {
+        let mut last = shared.engine_window.lock().unwrap_or_else(|p| p.into_inner());
+        *last = Some(context);
+        return context;
+    }
+    shared
+        .engine_window
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or(CONTEXT_WINDOW)
 }
 
 /// Runs one prompt as one turn of its session.
@@ -4655,7 +4716,14 @@ fn run_turn(
     // flag, so `session/interrupt` cuts an automatic summary mid-flight like
     // it cuts the on-demand compact (`apply_compact`, which carries the
     // session flag too).
-    let mut compactor = Compactor::new(runtime.opening_count, config.compact_at)
+    //
+    // The window and the trigger (2026-12-29): the engine's listing at
+    // the start of the turn — the last answer when it does not answer —
+    // and the trigger from it, unless `--compact-at` was given.
+    let window = turn_window(shared, config);
+    let compact_at = effective_compact_at(config.compact_at, config.compact_at_given, Some(window));
+    let mut compactor = Compactor::new(runtime.opening_count, compact_at)
+        .with_window(window)
         .with_notebook(runtime.notebook.clone())
         .with_keep_thinking(config.keep_thinking)
         .with_fold_edits(config.fold_edits)

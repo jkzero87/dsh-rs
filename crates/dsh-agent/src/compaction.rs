@@ -109,7 +109,9 @@ use crate::notebook::{
 use crate::session_log::uuid_v4;
 use crate::{Message, ToolCall, json_string};
 
-/// The model's context window, as the preset and Basalt configure it.
+/// The default context window, as the preset and Basalt configure it: the
+/// window a run keeps when the engine's listing carries none (2026-12-29:
+/// the real window is the one the engine reports at its start).
 pub const CONTEXT_WINDOW: u64 = 131_072;
 /// Tokens held back for the answer (the preset's `outputReserveTokens`).
 pub const OUTPUT_RESERVE_TOKENS: u64 = 2_048;
@@ -119,6 +121,21 @@ pub const SAFETY_MARGIN_TOKENS: u64 = 21_504;
 /// the preset's threshold for the standard-light row.
 pub const DEFAULT_COMPACT_AT: u64 =
     CONTEXT_WINDOW - OUTPUT_RESERVE_TOKENS - SAFETY_MARGIN_TOKENS;
+
+/// The compaction trigger (2026-12-29): `--compact-at` when given; else,
+/// when the engine listed a context smaller than [`CONTEXT_WINDOW`], 82
+/// percent of it; else the window less the reserve and the safety margin —
+/// 107,520 for the default window, 238,592 for a 262,144 one.
+pub fn effective_compact_at(value: u64, given: bool, context: Option<u64>) -> u64 {
+    if given {
+        return value;
+    }
+    match context {
+        Some(ctx) if ctx < CONTEXT_WINDOW => ctx * 82 / 100,
+        Some(ctx) => ctx - OUTPUT_RESERVE_TOKENS - SAFETY_MARGIN_TOKENS,
+        None => DEFAULT_COMPACT_AT,
+    }
+}
 /// The retained recent tail is this fraction of the trigger.
 const TAIL_RATIO: f64 = 0.17;
 /// The fallback tokens-per-byte ratio when no response has been priced yet
@@ -603,6 +620,11 @@ pub struct Compactor {
     /// The trigger: compact before a call whose next request is estimated
     /// above this many tokens.
     pub compact_at: u64,
+    /// The real context window (2026-12-29): the one the engine reported,
+    /// [`CONTEXT_WINDOW`] when it listed none. The window errors and the
+    /// whole-conversation check measure against it; the `context/parts`
+    /// event carries it.
+    window: u64,
     /// The conversation's opening user messages (task, instructions when
     /// any, runtime context, time line): never compacted.
     opening_messages: usize,
@@ -643,6 +665,7 @@ impl Compactor {
     pub fn new(opening_messages: usize, compact_at: u64) -> Self {
         Compactor {
             compact_at,
+            window: CONTEXT_WINDOW,
             opening_messages,
             basis: None,
             failure_mark: None,
@@ -653,6 +676,20 @@ impl Compactor {
             cards: Some(CardKind::Signatures),
             notes: Some(false),
         }
+    }
+
+    /// Sets the real context window for this compactor (2026-12-29): the
+    /// one the engine reported at its start. The default is
+    /// [`CONTEXT_WINDOW`], the window every run kept before the listing.
+    pub fn with_window(mut self, window: u64) -> Self {
+        self.window = window;
+        self
+    }
+
+    /// The real context window (2026-12-29): what the `context/parts`
+    /// event carries and the window errors measure against.
+    pub fn window(&self) -> u64 {
+        self.window
     }
 
     /// Turns the thinking rule of the prune off.
@@ -854,7 +891,7 @@ impl Compactor {
             Some(tail_start) => self.rewrite_plan_at(conversation, tail_start, before),
             None => PrunePlan::default(),
         };
-        let whole = fits_whole(before);
+        let whole = fits_whole(before, self.window);
         if !whole && !plan.items.is_empty() {
             self.apply_prune_plan(conversation, log, &plan, before);
             self.changed = true;
@@ -1068,9 +1105,10 @@ impl Compactor {
                 grown
             );
             let after = self.estimate(conversation).unwrap_or(estimate);
-            if after > CONTEXT_WINDOW as f64 {
+            if after > self.window as f64 {
+                let window = self.window;
                 return Err(format!(
-                    "the next request is estimated at {:.0} tokens, above the context window of {CONTEXT_WINDOW}, and the summary is waiting for conversation growth",
+                    "the next request is estimated at {:.0} tokens, above the context window of {window}, and the summary is waiting for conversation growth",
                     after
                 ));
             }
@@ -1086,7 +1124,7 @@ impl Compactor {
         // summary fails, when the conversation's offsets are still valid.
         // When it does not fit, the plan lands first and the summary stops at
         // the range end, as before.
-        let whole = fits_whole(estimate);
+        let whole = fits_whole(estimate, self.window);
         if !whole && !plan.items.is_empty() {
             self.apply_prune_plan(conversation, log, &plan, estimate);
             self.changed = true;
@@ -1102,9 +1140,10 @@ impl Compactor {
                 Ok(())
             }
             CompactOutcome::EmptyRange => {
-                if estimate > CONTEXT_WINDOW as f64 {
+                if estimate > self.window as f64 {
+                    let window = self.window;
                     Err(format!(
-                        "the next request is estimated at {:.0} tokens, above the context window of {CONTEXT_WINDOW}, and nothing could be compacted",
+                        "the next request is estimated at {:.0} tokens, above the context window of {window}, and nothing could be compacted",
                         estimate
                     ))
                 } else {
@@ -1129,9 +1168,10 @@ impl Compactor {
                     self.changed = true;
                 }
                 let after = self.estimate(conversation).unwrap_or(estimate);
-                if after > CONTEXT_WINDOW as f64 {
+                if after > self.window as f64 {
+                    let window = self.window;
                     Err(format!(
-                        "the next request is estimated at {:.0} tokens, above the context window of {CONTEXT_WINDOW}, and compaction could not shrink it ({rejection})",
+                        "the next request is estimated at {:.0} tokens, above the context window of {window}, and compaction could not shrink it ({rejection})",
                         after
                     ))
                 } else {
@@ -2064,13 +2104,14 @@ fn tool_result_message_len(content: &str, tool_call_id: &str) -> usize {
 
 /// Whether a whole-conversation summary fits the window (the 2026-12-23
 /// audit): the estimate plus the summary's minimum room ([`SUMMARY_MIN_ROOM`])
-/// must stay inside the context window, so the summary request — the whole
-/// conversation, then the instruction, then the tail with the cap — cannot
-/// overflow it. When it fits, the summary continues the last routed request and
-/// the provider's KV cache is reused; when it does not, the summary stops at the
-/// range end and the prune plan lands first, as before.
-fn fits_whole(estimate: f64) -> bool {
-    estimate + SUMMARY_MIN_ROOM as f64 <= CONTEXT_WINDOW as f64
+/// must stay inside the context window — the real one, the engine's (2026-12-29)
+/// — so the summary request — the whole conversation, then the instruction,
+/// then the tail with the cap — cannot overflow it. When it fits, the summary
+/// continues the last routed request and the provider's KV cache is reused;
+/// when it does not, the summary stops at the range end and the prune plan
+/// lands first, as before.
+fn fits_whole(estimate: f64, window: u64) -> bool {
+    estimate + SUMMARY_MIN_ROOM as f64 <= window as f64
 }
 
 /// The tail line of the whole-conversation summary instruction: the last `n`

@@ -1550,8 +1550,8 @@ fn get_models(with_key: bool) -> Resp {
     }
 }
 
-/// E5h: GET /v1/models answers the key with the model list and 401 without
-/// it.
+/// E5h: GET /v1/models answers the key with the model list — carrying the
+/// context the engine reported at its start — and 401 without it.
 #[test]
 fn http_models_endpoint() {
     let _lock = port_lock();
@@ -1575,9 +1575,11 @@ fn http_models_endpoint() {
     let body: serde_json::Value = serde_json::from_slice(&resp.body)
         .unwrap_or_else(|e| panic!("the models body is not JSON: {e}: {}", String::from_utf8_lossy(&resp.body)));
     assert_eq!(body["object"], serde_json::json!("list"));
+    // The replay engine's recording reports context=131072: the listing
+    // carries it as context_length.
     assert_eq!(
         body["data"],
-        serde_json::json!([ { "id": MODEL_NAME, "object": "model" } ]),
+        serde_json::json!([ { "id": MODEL_NAME, "object": "model", "context_length": 131072 } ]),
         "the model list differs: {body}"
     );
     drop(server);

@@ -953,7 +953,7 @@ fn run_logged_inner(
                     step,
                     total as u64,
                     compactor.compact_at,
-                    compaction::CONTEXT_WINDOW,
+                    compactor.window(),
                     &conversation.parts(),
                     &conversation.result_sizes(),
                 );
