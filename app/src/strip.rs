@@ -2501,7 +2501,11 @@ impl ChatView {
         let pair_values = if narrow {
             None
         } else {
+            // The row gate is the pair gate — `pair_open` not empty, the way
+            // `pair_live_rates` gates — so a finished step opened by hand is
+            // no two-agent turn and keeps today's rows.
             self.active_chat()
+                .filter(|chat| !chat.state.pair_open.is_empty())
                 .map(|chat| pair_state::open_agent_dock_values(&chat.state, Instant::now()))
                 // No open step: today's rows, not an empty pair.
                 .filter(|values| !values.is_empty())
