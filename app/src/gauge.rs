@@ -217,7 +217,8 @@ pub(crate) fn fill_polygon(
 ///    here only, never to `x`. [`needle_angle`] clamps to 0..400.
 ///    The dock task: `needle_b` is the second needle's drawn value
 ///    during a two-agent turn — the same shape over the first, A in the
-///    app's cyan and B in the app's magenta; `None` draws today's single
+///    gauge needle's red and B in the gauge text's white
+///    ([`crate::theme::pair_needle_colors`]); `None` draws today's single
 ///    needle in the gauge needle's colour;
 /// 4. the number, bold 22 px, centred on x=100, baseline y=130 — with a
 ///    live rate the real rate (the target); without one, and during the
@@ -260,15 +261,11 @@ pub(crate) fn gauge(
     // Layer 3: the needle's polygon — its tail stops under the hub cap —
     // only when this gauge draws it; the needle's own view draws it
     // otherwise. The dock task: during a two-agent turn a second needle
-    // of the same shape rides over the first — A in the app's cyan, B in
-    // the app's magenta; `needle_b` None keeps today's single needle in
-    // the gauge needle's colour.
-    let pair = needle_b.is_some();
-    let needle_color = if pair {
-        theme::nn_cyan()
-    } else {
-        theme::gauge_needle()
-    };
+    // of the same shape rides over the first — A in the gauge needle's
+    // red, B in the gauge text's white, [`theme::pair_needle_colors`],
+    // the one shared source; `needle_b` None keeps today's single
+    // needle in the gauge needle's colour.
+    let (needle_color, needle_b_color) = theme::pair_needle_colors();
     let needle_polygon =
         needle_layers.then(|| rotated_polygon(&NEEDLE_POLYGON, needle_ang));
     let needle_b_polygon = needle_b
@@ -290,7 +287,7 @@ pub(crate) fn gauge(
                 fill_polygon(window, pts, origin, needle_color);
             }
             if let Some(pts) = &needle_b_polygon {
-                fill_polygon(window, pts, origin, theme::nn_magenta());
+                fill_polygon(window, pts, origin, needle_b_color);
             }
         },
     )

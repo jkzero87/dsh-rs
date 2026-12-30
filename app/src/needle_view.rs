@@ -268,14 +268,11 @@ fn needle_layers(drawn: f32, drawn_b: Option<f32>, number: Option<u32>, window: 
     // Layer 3: the needle's polygon, as gauge.rs builds it — offsets from
     // the centre, rotated by the drawn value's angle, y down. The dock
     // task: during a two-agent turn a second needle of the same shape
-    // rides over the first — A in the app's cyan, B in the app's
-    // magenta; `drawn_b` None keeps today's single needle in the gauge
+    // rides over the first — A in the gauge needle's red, B in the gauge
+    // text's white, [`theme::pair_needle_colors`], the one shared
+    // source; `drawn_b` None keeps today's single needle in the gauge
     // needle's colour.
-    let needle_color = if drawn_b.is_some() {
-        theme::nn_cyan()
-    } else {
-        theme::gauge_needle()
-    };
+    let (needle_color, needle_b_color) = theme::pair_needle_colors();
     let needle_polygon =
         gauge::rotated_polygon(&gauge::NEEDLE_POLYGON, gauge::needle_angle(drawn));
     let needle_b_polygon =
@@ -285,7 +282,7 @@ fn needle_layers(drawn: f32, drawn_b: Option<f32>, number: Option<u32>, window: 
         move |bounds, _state, window, _| {
             gauge::fill_polygon(window, &needle_polygon, bounds.origin, needle_color);
             if let Some(pts) = &needle_b_polygon {
-                gauge::fill_polygon(window, pts, bounds.origin, theme::nn_magenta());
+                gauge::fill_polygon(window, pts, bounds.origin, needle_b_color);
             }
         },
     )

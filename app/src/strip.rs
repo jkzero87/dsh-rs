@@ -163,7 +163,11 @@ fn strip_cell(
     // dock's SPEED lamp); `None` keeps today's label-first row.
     lead: Option<Div>,
     detail_muted: String,
-    value: String,
+    // The main value as an element — the dock task: during a two-agent
+    // turn the CONTEXT cell's value carries the letters in their
+    // agents' needle colours ([`pair_join_row`]); a plain text wraps in
+    // `div().child(text)`.
+    value: Div,
     value_color: Hsla,
     bar: StripBar,
     detail_left: String,
@@ -677,27 +681,60 @@ fn pair_agent_share(v: &pair_state::AgentDockValues, key: &str) -> Option<String
 
 /// The dock task: one row's joined value — "A <value> · B <value>", each
 /// open agent's share from [`pair_agent_share`], "—" where the events
-/// carry none.
-fn pair_join(values: &[pair_state::AgentDockValues], key: &str) -> String {
+/// carry none — as (letter, value) segments, the text the row draws.
+fn pair_join_segments(values: &[pair_state::AgentDockValues], key: &str) -> Vec<(String, String)> {
     values
         .iter()
-        .map(|v| match pair_agent_share(v, key) {
-            Some(text) => format!("{} {text}", v.agent),
-            None => format!("{} —", v.agent),
+        .map(|v| {
+            (
+                v.agent.clone(),
+                pair_agent_share(v, key).unwrap_or_else(|| "\u{2014}".to_string()),
+            )
         })
-        .collect::<Vec<_>>()
-        .join(" · ")
+        .collect()
+}
+
+/// The dock task: the "A … · B …" join as elements — each segment's
+/// letter in the agent's needle colour ([`theme::pair_needle_colors`],
+/// the one shared source with the needles in gauge.rs and needle_view.rs),
+/// the values and the separators in the row's own text colour, font and
+/// size. `letter_probe` — the SPEED rows pass their key and the probe,
+/// so each letter carries its bounds as `cell-speed-{key}-letter-{agent}`
+/// for the layout tests; the CONTEXT cell passes none.
+fn pair_join_row(
+    segments: &[(String, String)],
+    letter_probe: Option<(&str, &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>)>,
+) -> Div {
+    let (needle_a, needle_b) = theme::pair_needle_colors();
+    let mut row = div().flex().flex_row().whitespace_nowrap();
+    for (i, (agent, text)) in segments.iter().enumerate() {
+        if i > 0 {
+            row = row.child(div().child(" · "));
+        }
+        let mut letter = div()
+            .text_color(if agent == "B" { needle_b } else { needle_a })
+            .child(format!("{agent} "));
+        if let Some((key, probe)) = letter_probe {
+            letter = letter.on_prepaint(probe_hook(
+                probe,
+                format!("cell-speed-{key}-letter-{agent}"),
+            ));
+        }
+        row = row.child(letter).child(div().child(text.clone()));
+    }
+    row
 }
 
 /// The dock task: one row of the wide dock's SPEED column during a
 /// two-agent turn — the name at the left edge, the "A … · B …" join at
-/// the right: Dosis, the dock's detail size, the name muted, the join in
-/// the gauge text. The row keeps the column's width, so the join never
-/// cuts.
+/// the right: Dosis, the dock's detail size, the name muted, the join
+/// from [`pair_join_row`] — its letters in their agents' needle colours,
+/// its values in the gauge text. The row keeps the column's width, so
+/// the join never cuts.
 fn pair_detail_row(
     key: &str,
     name: &str,
-    value: String,
+    value: Div,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Div {
     div()
@@ -949,7 +986,17 @@ fn speed_gauge_row(
                     this.children(
                         ["speed", "cache", "steps", "lamp"]
                             .into_iter()
-                            .map(|key| pair_detail_row(key, key, pair_join(values, key), probe)),
+                            .map(|key| {
+                        pair_detail_row(
+                            key,
+                            key,
+                            pair_join_row(
+                                &pair_join_segments(values, key),
+                                Some((key, probe)),
+                            ),
+                            probe,
+                        )
+                    }),
                     )
                 }),
         )
@@ -2314,38 +2361,52 @@ impl ChatView {
                 Some((percent, amber)) => (Some(percent), amber),
                 None => (None, false),
             };
-        let context_value = match context_percent {
-            Some(percent) => format!("{percent}%"),
-            None => "—".to_string(),
-        };
         // Two agents turns: where the context of the session is shown, show
         // the one of each agent of the turn ("A 34% · B 21%"), from
         // [`ChatState::open_agent_context_tokens`] — an agent with no
-        // current step reads a dash; with no open step, as today.
+        // current step reads a dash; with no open step, as today. The dock
+        // task: the letters draw in their agents' needle colours
+        // ([`pair_join_row`]), the percents in the cell's own colour, font
+        // and size — the text is the one the probe carries.
         let agent_context = self
             .active_chat()
             .map(|chat| chat.state.open_agent_context_tokens())
             .unwrap_or_default();
-        let context_value = if agent_context.is_empty() {
-            context_value
+        let (context_value, context_value_el) = if agent_context.is_empty() {
+            let text = match context_percent {
+                Some(percent) => format!("{percent}%"),
+                None => "\u{2014}".to_string(),
+            };
+            let el = div().child(text.clone());
+            (text, el)
         } else {
-            agent_context
+            let segments: Vec<(String, String)> = agent_context
                 .iter()
-                .map(|(agent, tokens, window)| match tokens {
-                    Some(tokens) => format!(
-                        "{agent} {}%",
-                        state::context_percent(
-                            Some(*tokens),
-                            // The step's own window (2026-12-29) when
-                            // its events carry one, the default else.
-                            window.unwrap_or(CONTEXT_WINDOW)
-                        )
-                        .map_or(0, |(percent, _)| percent)
-                    ),
-                    None => format!("{agent} —"),
+                .map(|(agent, tokens, window)| {
+                    (
+                        agent.clone(),
+                        match tokens {
+                            Some(tokens) => format!(
+                                "{}%",
+                                state::context_percent(
+                                    Some(*tokens),
+                                    // The step's own window (2026-12-29) when
+                                    // its events carry one, the default else.
+                                    window.unwrap_or(CONTEXT_WINDOW)
+                                )
+                                .map_or(0, |(percent, _)| percent)
+                            ),
+                            None => "\u{2014}".to_string(),
+                        },
+                    )
                 })
+                .collect();
+            let text = segments
+                .iter()
+                .map(|(agent, text)| format!("{agent} {text}"))
                 .collect::<Vec<_>>()
-                .join(" · ")
+                .join(" · ");
+            (text, pair_join_row(&segments, None))
         };
         // CONTEXT, dock cells task STEP 2 and the 2026-12-24 task: the
         // muted text right after the label — the tokens over the window and
@@ -2426,7 +2487,7 @@ impl ChatView {
             "CONTEXT",
             None,
             context_muted,
-            context_value,
+            context_value_el,
             context_color,
             context_bar,
             String::new(),
@@ -2583,7 +2644,7 @@ impl ChatView {
                         }),
                 ),
                 String::new(),
-                speed_value,
+                div().child(speed_value),
                 theme::nn_ink(),
                 StripBar::Columns(step_rates),
                 speed_detail_left,

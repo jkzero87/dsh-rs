@@ -955,6 +955,16 @@ pub fn gauge_text() -> Hsla {
     Hsla::from(rgb(0xF2F6F7))
 }
 
+/// The two needles of a two-agent turn — A first, B second — from one
+/// shared source, so the places that draw the needles (`gauge.rs`,
+/// `needle_view.rs`) and the dock's letters cannot differ: A's needle is
+/// the single needle's red ([`gauge_needle`]), B's the dock's
+/// near-white ([`gauge_text`]). No needle uses `nn_cyan` or
+/// `nn_magenta`.
+pub fn pair_needle_colors() -> (Hsla, Hsla) {
+    (gauge_needle(), gauge_text())
+}
+
 /// The odometer's thousands — its first three digits — in the app's cyan
 /// ([`nn_cyan`], `--nn-cyan` `#22E4F2`); the last three keep [`gauge_text`].
 pub fn gauge_thousands() -> Hsla {

@@ -1611,7 +1611,7 @@ impl ChatView {
 
     /// The dock task: the two agents' live rates at `now` — the dock
     /// values are the turn's agents, A first and B second, each from its
-    /// current step, so the cyan needle is A's rate and the magenta one
+    /// current step, so the red needle is A's rate and the white one
     /// B's, also when only one of them works (`None` for an agent the
     /// events give no rate). `None` when the active session has no open
     /// step (no two-agent turn).
