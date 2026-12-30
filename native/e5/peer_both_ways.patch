@@ -1,0 +1,23 @@
+diff --git a/src/core/card_link.cpp b/src/core/card_link.cpp
+index 9855406..86c29aa 100644
+--- a/src/core/card_link.cpp
++++ b/src/core/card_link.cpp
+@@ -286,6 +286,18 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
+         if (e != cudaSuccess) (void) cudaGetLastError();
+     }
+ 
++    // With this driver a peer copy is only right after peer access is enabled in BOTH directions
++    // (open-gpu-kernel-modules issue 53), so enable the reverse direction before the check below.  If it cannot
++    // be enabled, go on as before: the check verifies this direction by itself.
++    int rev_can = 0;
++    const bool rev_supported = cudaDeviceCanAccessPeer(&rev_can, to, from) == cudaSuccess && rev_can != 0;
++    (void) cudaGetLastError();
++    if (rev_supported) {
++        const OnDevice on_to(to);
++        const cudaError_t e = cudaDeviceEnablePeerAccess(from, 0);
++        if (e != cudaSuccess) (void) cudaGetLastError();
++    }
++
+     std::string reason;
+     if (!verify_peer_link(from, to, reason)) {
+         disable_pair_both_ways_locked(from, to);
