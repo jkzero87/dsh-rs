@@ -329,12 +329,6 @@ struct SessionChat {
     /// (`canGrantTurn`) is answered with the turn grant by itself. New
     /// sessions never inherit it and it is not saved to disk.
     auto_approve: bool,
-    /// The two-agent switch: 1 or 2 agents on this session. A prompt of a
-    /// session on 2 carries `"agents": 2`; 1 leaves the field off, the
-    /// request of today. Kept like the effort and the permission — one
-    /// choice per session, a new session starts on 1, and it cannot change
-    /// while a turn runs.
-    agents: u8,
     /// The optional automatic review (2026-12-27): the turn of the last
     /// `turn/end` (`0` for none), whether it ended with "completed", and
     /// the last turn an automatic review started for (`0` for none, the
@@ -385,9 +379,6 @@ impl SessionChat {
             // The permission selector starts on "Ask"; a new session never
             // inherits the previous session's choice.
             auto_approve: false,
-            // The two-agent switch starts on 1; a new session never
-            // inherits the previous session's choice.
-            agents: 1,
             // The optional automatic review: no turn seen yet.
             auto_review_end_turn: 0,
             auto_review_end_completed: false,
@@ -535,8 +526,8 @@ enum FailedKind {
 
 /// Whether an action is under way (Juan 2026-12-25): `Starting` and
 /// `Stopping` are; `None` and `Failed` are not — a failure never blocks
-/// the next click, which replaces it. The guards of `start_model` and
-/// `stop_model` use it.
+/// the next click, which replaces it. The guards of `start_model`,
+/// `stop_model` and the agents change use it.
 fn action_under_way(action: &Option<ModelAction>) -> bool {
     match action {
         Some(ModelAction::Starting(..)) | Some(ModelAction::Stopping) => true,
@@ -552,6 +543,44 @@ fn failed_is_out_of_date(action: &Option<ModelAction>, fresh: &title_status::Mod
     match action {
         Some(ModelAction::Failed { state, .. }) => state != fresh,
         _ => false,
+    }
+}
+
+/// The number the mounted engines show (Juan 2026-12-29): 2 when the
+/// model is up and :8095 answers too, 1 when the model is up alone, else
+/// `last` — with the model off the last number is kept, and an engine
+/// started by hand on one card only ever shows 1.
+fn agents_number(model: &title_status::ModelState, separate: bool, last: u8) -> u8 {
+    match model {
+        title_status::ModelState::Up { .. } => {
+            if separate {
+                2
+            } else {
+                1
+            }
+        }
+        _ => last,
+    }
+}
+
+/// The layout the window's number mounts (Juan 2026-12-29): 1 agent is one
+/// Qwen4 over both cards — `manifiestate_rust` with `ENGINE_GPU=both` and
+/// `ENGINE_FOLLOW=0` on :8094, the ready-line rule as today; 2 agents is
+/// one Qwen4 per card — `manifiestate_two` on :8094 and :8095, whose exit
+/// 0 is the success.
+fn agents_layout(agents: u8) -> (PathBuf, Vec<(&'static str, &'static str)>, model_control::Ready) {
+    if agents == 2 {
+        (
+            model_control::two_script(),
+            Vec::new(),
+            model_control::Ready::ExitZero,
+        )
+    } else {
+        (
+            model_control::Engine::Rust.script(),
+            vec![("ENGINE_GPU", "both"), ("ENGINE_FOLLOW", "0")],
+            model_control::Ready::Line,
+        )
     }
 }
 
@@ -816,6 +845,11 @@ struct ChatView {
     /// [`ChatView::stop_model`] are the only writers, and the title status
     /// loop clears an out-of-date failure (Juan 2026-12-25).
     model_action: Option<ModelAction>,
+    /// The two-agent switch's number (Juan 2026-12-29): the window's — the
+    /// cards are shared, so every session, new or loaded, uses it. It
+    /// follows what is mounted (2 when :8095 answers too, else 1) and the
+    /// switch mounts the layouts of [`agents_layout`].
+    agents: u8,
     /// ASK-resume bug fix (Juan 2026-12-23): the draft an [`answer_ask`]
     /// stored while its session's resume was in flight — `(session id,
     /// draft)`. `on_resume_response` takes it when the session matches: on
@@ -1041,6 +1075,9 @@ impl ChatView {
             yinyang_last: None,
             // Model control task: idle until the user starts or stops.
             model_action: None,
+            // The two-agent switch: the window opens on 1 until the first
+            // title status read says what is mounted.
+            agents: 1,
             // ASK-resume bug fix: no draft stored for a resume yet.
             ask_draft: None,
             bounds_probe,
@@ -1742,6 +1779,13 @@ impl ChatView {
                         view.model_action = None;
                         cx.notify();
                     }
+                    // The two-agent switch's number (Juan 2026-12-29):
+                    // every read with no action under way, the number
+                    // follows what is mounted — the cards are shared, so
+                    // the number is the window's, not a session's.
+                    if !action_under_way(&view.model_action) {
+                        view.agents = agents_number(&status.model, status.separate, view.agents);
+                    }
                 });
                 if last.as_ref() == Some(&status) {
                     continue;
@@ -1783,7 +1827,13 @@ impl ChatView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    model_control::start(&script, &log, model_control::START_LIMIT)
+                    model_control::start(
+                        &script,
+                        &log,
+                        model_control::START_LIMIT,
+                        &[],
+                        model_control::Ready::Line,
+                    )
                 })
                 .await;
             let model = cx
@@ -2061,31 +2111,117 @@ impl ChatView {
         cx.notify();
     }
 
-    /// The two-agent switch's choice: 1 or 2 agents on the session on
-    /// screen. "2 agents" can be chosen only while both engines answer. A
-    /// running turn keeps the count it started with: the choice cannot
-    /// change while a turn runs.
+    /// The two-agent switch's choice (Juan 2026-12-29): the switch mounts
+    /// the engines — 1 agent is one Qwen4 over both cards, 2 agents is one
+    /// Qwen4 per card ([`ChatView::agents_layout`]). Choosing the other
+    /// number stops what is mounted (`chao`, as [`ChatView::stop_model`]
+    /// does) and then starts the new layout, as one action; choosing the
+    /// number already shown does nothing. The switch cannot change while
+    /// any session runs or waits for an approval, the same rule as the
+    /// stop.
     fn set_agents(&mut self, agents: u8, cx: &mut Context<Self>) {
-        if self.active_running() {
+        if action_under_way(&self.model_action) {
             return;
         }
-        if agents == 2 && !self.engines_up() {
+        if self
+            .sessions
+            .values()
+            .any(|chat| chat.running || chat.state.waiting_for_approval())
+        {
             return;
         }
-        if let Some(chat) = self.active_chat_mut() {
-            chat.agents = agents;
+        if agents == self.agents {
+            return;
         }
-        cx.notify();
+        self.remount_agents(agents, cx);
     }
 
-    /// True while both engines answer: :8094 serves the model (the title
-    /// status read) and :8095 accepts a connection (the second card's
-    /// engine, [`title_status::TitleStatus::separate`]). The two-agent
-    /// switch needs both.
-    fn engines_up(&self) -> bool {
-        self.title_status.as_ref().is_some_and(|status| {
-            matches!(status.model, title_status::ModelState::Up { .. }) && status.separate
+    /// The menu's "Start Rust engine" (Juan 2026-12-29): it mounts the
+    /// layout of the number shown — the switch's change, without the
+    /// number's check. Basalt stays as it is, through `start_model`.
+    fn start_rust_layout(&mut self, cx: &mut Context<Self>) {
+        if action_under_way(&self.model_action) {
+            return;
+        }
+        let agents = self.agents;
+        self.remount_agents(agents, cx);
+    }
+
+    /// The agents change, as one action (Juan 2026-12-29): stop what is
+    /// mounted, then start the layout of `agents`. A stop that fails never
+    /// starts; a start that fails keeps its error as today and nothing
+    /// retries. When the change ends — success or failure — the model
+    /// state and `separate` are read at once, so the title bar and the
+    /// switch do not wait for the next read, and the number follows what
+    /// is mounted.
+    fn remount_agents(&mut self, agents: u8, cx: &mut Context<Self>) {
+        if action_under_way(&self.model_action) {
+            return;
+        }
+        let stop = model_control::chao_script();
+        let log = model_control::start_log();
+        let (script, env, ready) = agents_layout(agents);
+        self.model_action = Some(ModelAction::Stopping);
+        cx.notify();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let stop_result = cx
+                .background_executor()
+                .spawn(async move { model_control::stop(&stop) })
+                .await;
+            let result = match stop_result {
+                Ok(()) => {
+                    // The start phase: the seconds tick as a start's do.
+                    let _ = this.update(cx, |view, cx| {
+                        view.model_action = Some(ModelAction::Starting(
+                            model_control::Engine::Rust,
+                            Instant::now(),
+                        ));
+                        view.ensure_model_tick(cx);
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .spawn(async move {
+                            model_control::start(
+                                &script,
+                                &log,
+                                model_control::START_LIMIT,
+                                &env,
+                                ready,
+                            )
+                        })
+                        .await
+                        .map_err(|error| (FailedKind::Start, error))
+                }
+                // The stop failed: do not start.
+                Err(error) => Err((FailedKind::Stop, error)),
+            };
+            // When the change ends: the model state and `separate` are
+            // read at once, the failure keeps its kind and error, and the
+            // number follows what is mounted.
+            let model = cx
+                .background_executor()
+                .spawn(async move { title_status::model_state() })
+                .await;
+            let separate = cx
+                .background_executor()
+                .spawn(async move { title_status::engine_apart() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let number = agents_number(&model, separate, view.agents);
+                let state = model.clone();
+                view.store_model_state(model, cx);
+                if let Some(status) = &mut view.title_status {
+                    status.separate = separate;
+                }
+                view.model_action = match result {
+                    Ok(()) => None,
+                    Err((kind, error)) => Some(ModelAction::Failed { kind, error, state }),
+                };
+                view.agents = number;
+                cx.notify();
+            });
         })
+        .detach();
     }
 
     // Settings task part 1: the settings panel's actions. Each applies the

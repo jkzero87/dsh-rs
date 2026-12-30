@@ -4188,15 +4188,13 @@ async fn opening_a_row_resumes_once_before_the_first_prompt(cx: &mut TestAppCont
     leak_client(cx, &view);
 }
 
-/// The two-agent switch on the wire: a prompt of a session on 2 carries
-/// `"agents": 2`, and a prompt of a session on 1 is the one of today — the
-/// key absent. The switch cannot be chosen with one engine; a prompt of 2
-/// with one engine down is not sent, keeps its text and shows the line over
-/// the composer.
+/// The two-agent switch on the wire (Juan 2026-12-29): the number is the
+/// window's — every session uses it — and a prompt on 2 carries
+/// `"agents": 2`, while a prompt on 1 is the one of today, the key absent.
+/// The test sets the number directly: the switch itself mounts the engines
+/// now, and no test runs a real script.
 #[gpui_kit::test]
-async fn the_two_agent_switch_rides_the_prompt_and_blocks_when_an_engine_is_down(
-    cx: &mut TestAppContext,
-) {
+async fn the_two_agent_switch_rides_the_prompt(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     // The fake server answers from its own thread; see open_bare_view.
     cx.executor().allow_parking();
@@ -4239,38 +4237,8 @@ async fn the_two_agent_switch_rides_the_prompt_and_blocks_when_an_engine_is_down
     // returns early.
     pump_view_until(cx, &view, "the initialize answer", |v| v.initialized);
 
-    let title = |model: super::title_status::ModelState, separate: bool| {
-        super::title_status::TitleStatus {
-            git: None,
-            gpus: Vec::new(),
-            model,
-            separate,
-        }
-    };
-    let up = || {
-        super::title_status::ModelState::Up {
-            model: "qwen4".into(),
-            engine: "Basalt".into(),
-        }
-    };
-
-    // One engine down: the switch cannot be chosen on 2.
-    cx.update(|app| {
-        view.update(app, |v, cx| {
-            v.title_status = Some(title(super::title_status::ModelState::NotAnswering, false));
-            v.set_agents(2, cx);
-        })
-    });
-    let agents = cx.update(|app| view.update(app, |v, _| v.active_chat().map(|c| c.agents)));
-    assert_eq!(agents, Some(1), "the switch chose 2 with one engine down");
-
-    // Both engines answer: 2 can be chosen and rides the prompt.
-    cx.update(|app| {
-        view.update(app, |v, cx| {
-            v.title_status = Some(title(up(), true));
-            v.set_agents(2, cx);
-        })
-    });
+    // The window on 2: the prompt carries the field.
+    cx.update(|app| view.update(app, |v, _| v.agents = 2));
     cx.update_window(handle, |_, window, cx| {
         let view = slot.borrow().as_ref().expect("the view was never built").clone();
         view.update(cx, |v, cx| {
@@ -4280,9 +4248,10 @@ async fn the_two_agent_switch_rides_the_prompt_and_blocks_when_an_engine_is_down
         });
     })
     .unwrap();
-    pump_view_until(cx, &view, "the two-agent prompt", |v| {
-        std::fs::read_to_string(&rec)
-            .map_or(false, |f| f.contains("session/prompt") && f.contains("\"agents\":2"))
+    pump_view_until(cx, &view, "the two-agent prompt", |_v| {
+        std::fs::read_to_string(&rec).is_ok_and(|f| {
+            f.contains("session/prompt") && f.contains("\"agents\":2")
+        })
     });
 
     // Back to 1: the prompt is the one of today, the key absent. The count
@@ -4293,7 +4262,7 @@ async fn the_two_agent_switch_rides_the_prompt_and_blocks_when_an_engine_is_down
             .and_then(|id| v.sessions.get(id))
             .is_some_and(|c| !c.running)
     });
-    cx.update(|app| view.update(app, |v, cx| v.set_agents(1, cx)));
+    cx.update(|app| view.update(app, |v, _| v.agents = 1));
     cx.update_window(handle, |_, window, cx| {
         let view = slot.borrow().as_ref().expect("the view was never built").clone();
         view.update(cx, |v, cx| {
@@ -4303,9 +4272,9 @@ async fn the_two_agent_switch_rides_the_prompt_and_blocks_when_an_engine_is_down
         });
     })
     .unwrap();
-    pump_view_until(cx, &view, "the one-agent prompt", |v| {
+    pump_view_until(cx, &view, "the one-agent prompt", |_v| {
         std::fs::read_to_string(&rec)
-            .map_or(false, |f| f.matches("session/prompt").count() == 2)
+            .is_ok_and(|f| f.matches("session/prompt").count() == 2)
     });
     let frames = std::fs::read_to_string(&rec).expect("the record file");
     let prompts: Vec<&str> = frames
@@ -4324,51 +4293,198 @@ async fn the_two_agent_switch_rides_the_prompt_and_blocks_when_an_engine_is_down
         prompts[1]
     );
 
-    // One engine goes away while 2 is chosen: the prompt is not sent, the
-    // line shows over the composer and the text stays in the box. The turn
-    // must be over for the count to change.
-    pump_view_until(cx, &view, "the one-agent turn end", |v| {
-        v.active
-            .as_ref()
-            .and_then(|id| v.sessions.get(id))
-            .is_some_and(|c| !c.running)
+    leak_client(cx, &view);
+}
+
+/// The home override is a global (Juan 2026-12-29): the tests that use
+/// it hold this lock for their whole body, so one test's fake folder is
+/// never overwritten by another's. A spin lock with a dropping guard —
+/// the tests hold it across await points, which a `Mutex` guard may not
+/// cross.
+static AGENTS_HOME_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The agents-change test lock's guard: it releases the lock on drop,
+/// even when the test panics.
+struct AgentsHomeLock;
+
+impl AgentsHomeLock {
+    fn acquire() -> Self {
+        use std::sync::atomic::Ordering as O;
+        while AGENTS_HOME_LOCK
+            .compare_exchange(false, true, O::Acquire, O::Relaxed)
+            .is_err()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        AgentsHomeLock
+    }
+}
+
+impl Drop for AgentsHomeLock {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering as O;
+        AGENTS_HOME_LOCK.store(false, O::Release);
+    }
+}
+
+/// A fake engine folder for the agents change (Juan 2026-12-29):
+/// `bin/chao`, `bin/manifiestate_rust` — a link to
+/// `tools/manifiestate_rust`, like the real `~/bin` — and
+/// `tools/manifiestate_two`. Every script appends its line to `order`, so
+/// the test reads the order of the runs; the fake rust prints the ready
+/// line and sleeps (its group ends at the ready line), the fake two exits
+/// 0. Hands back the folder and the order file.
+fn fake_engine_folder(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "dsh-rs-agents-{name}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(dir.join("bin")).expect("the fake bin is made");
+    std::fs::create_dir_all(dir.join("tools")).expect("the fake tools is made");
+    let order = dir.join("order");
+    let write = |path: std::path::PathBuf, body: &str| {
+        std::fs::write(&path, body).expect("the fake script is written");
+        let mut perms = std::fs::metadata(&path)
+            .expect("the fake script's metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("the exec bit is set");
+    };
+    write(
+        dir.join("bin/chao"),
+        &format!("#!/bin/sh\necho chao >> {}\n", order.display()),
+    );
+    write(
+        dir.join("tools/manifiestate_rust"),
+        &format!(
+            "#!/bin/sh\necho \"rust GPU=${{ENGINE_GPU}} FOLLOW=${{ENGINE_FOLLOW}}\" >> {}\necho \"Qwen4 ready on :8094 (pid 1)\"\nsleep 30\n",
+            order.display()
+        ),
+    );
+    write(
+        dir.join("tools/manifiestate_two"),
+        &format!(
+            "#!/bin/sh\necho two >> {}\necho \"GPU 0: Qwen4 ready on :8094 (pid 1)\"\necho \"GPU 1: Qwen4 ready on :8095 (pid 2)\"\nexit 0\n",
+            order.display()
+        ),
+    );
+    std::os::unix::fs::symlink(
+        dir.join("tools/manifiestate_rust"),
+        dir.join("bin/manifiestate_rust"),
+    )
+    .expect("the fake link is made");
+    (dir, order)
+}
+
+/// The agents change (Juan 2026-12-29), 1 to 2: choosing 2 stops what is
+/// mounted (`chao`) first and then starts `manifiestate_two`, as one
+/// action. The scripts are the fakes of [`fake_engine_folder`], pointed at
+/// by the home override — no real script ever runs.
+#[gpui_kit::test]
+async fn the_agents_change_from_1_to_2_stops_then_starts_two(cx: &mut TestAppContext) {
+    let _lock = AgentsHomeLock::acquire();
+    let (dir, order) = fake_engine_folder("one-to-two");
+    let _home = super::model_control::HomeOverride::set(&dir);
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+    cx.update(|app| view.update(app, |v, cx| v.set_agents(2, cx)));
+    pump_view_until(cx, &view, "the 1-to-2 change", |v| {
+        let _ = v;
+        std::fs::read_to_string(&order).is_ok_and(|f| f.lines().count() >= 2)
     });
+    let lines: Vec<String> = std::fs::read_to_string(&order)
+        .expect("the order file")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["chao".to_string(), "two".to_string()],
+        "the change must stop first and then start manifiestate_two"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The agents change (Juan 2026-12-29), 2 to 1: choosing 1 stops first
+/// and then starts `manifiestate_rust` with `ENGINE_GPU=both` and
+/// `ENGINE_FOLLOW=0` — the one-engine layout over both cards.
+#[gpui_kit::test]
+async fn the_agents_change_from_2_to_1_stops_then_starts_rust_with_both(
+    cx: &mut TestAppContext,
+) {
+    let _lock = AgentsHomeLock::acquire();
+    let (dir, order) = fake_engine_folder("two-to-one");
+    let _home = super::model_control::HomeOverride::set(&dir);
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
     cx.update(|app| {
         view.update(app, |v, cx| {
-            v.set_agents(2, cx);
-            v.title_status = Some(title(super::title_status::ModelState::NotAnswering, false));
+            // The window shown on 2; choosing 1 mounts the other layout.
+            v.agents = 2;
+            v.set_agents(1, cx);
         })
     });
-    cx.update_window(handle, |_, window, cx| {
-        let view = slot.borrow().as_ref().expect("the view was never built").clone();
-        view.update(cx, |v, cx| {
-            v.textarea.update(cx, |t, cx| t.set_value("tres", window, cx));
-            let text = v.textarea.update(cx, |t, _| t.value().to_string());
-            v.send(&text, window, cx);
-        });
-    })
-    .unwrap();
-    let (notice, draft) = cx.update(|app| {
-        view.update(app, |v, cx| {
-            let notice = v.active_chat().and_then(|c| c.notice.clone());
-            let draft = v.textarea.update(cx, |t, _| t.value().to_string());
-            (notice, draft)
-        })
+    pump_view_until(cx, &view, "the 2-to-1 change", |v| {
+        let _ = v;
+        std::fs::read_to_string(&order).is_ok_and(|f| f.lines().count() >= 2)
     });
+    let lines: Vec<String> = std::fs::read_to_string(&order)
+        .expect("the order file")
+        .lines()
+        .map(str::to_string)
+        .collect();
     assert_eq!(
-        notice.as_deref(),
-        Some("Needs two engines: tools/manifiestate_two"),
-        "the blocked prompt did not show the line"
+        lines,
+        vec!["chao".to_string(), "rust GPU=both FOLLOW=0".to_string()],
+        "the change must stop first and then start manifiestate_rust with the both-cards variables"
     );
-    assert_eq!(draft, "tres", "the blocked prompt lost its text");
-    let frames = std::fs::read_to_string(&rec).expect("the record file");
-    assert_eq!(
-        frames.matches("session/prompt").count(),
-        2,
-        "the blocked prompt went out: {frames}"
-    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
-    leak_client(cx, &view);
+/// The switch does nothing while a session runs (Juan 2026-12-29), the
+/// same rule as the model's stop: no change starts, the number stays and
+/// no script runs.
+#[gpui_kit::test]
+async fn the_agents_switch_does_nothing_while_a_session_runs(cx: &mut TestAppContext) {
+    let _lock = AgentsHomeLock::acquire();
+    let (dir, order) = fake_engine_folder("guard");
+    let _home = super::model_control::HomeOverride::set(&dir);
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, _handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+    cx.update(|app| {
+        view.update(app, |v, cx| {
+            if let Some(chat) = v.active_chat_mut() {
+                chat.running = true;
+            }
+            v.set_agents(2, cx);
+        })
+    });
+    let (agents, action, ran) = cx.update(|app| {
+        view.update(app, |v, _| {
+            (v.agents, v.model_action.is_some(), order.exists())
+        })
+    });
+    assert_eq!(agents, 1, "the switch changed while a session runs");
+    assert!(!action, "the switch started a change while a session runs");
+    assert!(!ran, "the switch ran a script while a session runs");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Piece 10 step 4b: a failed resume keeps the draft in the textarea and

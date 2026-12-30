@@ -37,9 +37,43 @@ impl Engine {
     }
 }
 
-/// The home folder, or an empty path when `HOME` is unset.
+/// The test hook of the agents change (Juan 2026-12-29): the tests point
+/// the scripts at a fake folder, so no real script ever runs. `None`
+/// normally, and [`home`] answers then.
+static HOME_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// The home folder, or an empty path when `HOME` is unset. The tests of
+/// the agents change point it at a fake folder with [`HomeOverride`].
 fn home() -> PathBuf {
+    if let Ok(guard) = HOME_OVERRIDE.read() {
+        if let Some(home) = guard.clone() {
+            return home;
+        }
+    }
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// Point [`home`] at `path` until the guard drops (Juan 2026-12-29). Only
+/// the tests construct it, so it is allowed dead in a plain build.
+#[allow(dead_code)]
+pub(crate) struct HomeOverride;
+
+#[allow(dead_code)]
+impl HomeOverride {
+    pub(crate) fn set(path: &Path) -> Self {
+        *HOME_OVERRIDE
+            .write()
+            .expect("the home override is not poisoned") = Some(path.to_path_buf());
+        HomeOverride
+    }
+}
+
+impl Drop for HomeOverride {
+    fn drop(&mut self) {
+        *HOME_OVERRIDE
+            .write()
+            .expect("the home override is not poisoned") = None;
+    }
 }
 
 /// The log of a start (Juan 2026-12-24): `~/.local/state/dsh-app/
@@ -53,6 +87,29 @@ pub fn chao_script() -> PathBuf {
     home().join("bin/chao")
 }
 
+/// The script that starts one engine per card (Juan 2026-12-29):
+/// `manifiestate_two`, beside the real file `$HOME/bin/manifiestate_rust`
+/// links to — `~/bin` carries the link, not the script. When the link is
+/// missing, `~/bin` itself.
+pub fn two_script() -> PathBuf {
+    let link = home().join("bin/manifiestate_rust");
+    let real = std::fs::read_link(&link).unwrap_or_else(|_| link.clone());
+    let real = if real.is_absolute() {
+        real
+    } else {
+        link
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(real)
+    };
+    real
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("manifiestate_two")
+}
+
 /// The line that says the server is up: a log line that begins with it.
 const READY_PREFIX: &str = "Qwen4 ready on";
 /// The poll period while a start is under way (Juan 2026-12-24).
@@ -62,20 +119,40 @@ pub const START_LIMIT: Duration = Duration::from_secs(11 * 60);
 /// The limit of a stop: 2 minutes.
 const STOP_LIMIT: Duration = Duration::from_secs(2 * 60);
 
+/// How a start script's success is told (Juan 2026-12-29): the log's ready
+/// line — a line that begins with [`READY_PREFIX`] — as today, or the
+/// script's own exit 0: `manifiestate_two` prints a ready line per engine
+/// and exits 0 only when both are up, so for it the first ready line is not
+/// success.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ready {
+    Line,
+    ExitZero,
+}
+
 /// Start the model with `script` (Juan 2026-12-24), blocking — it runs on
 /// the background executor, never on the main thread. The script runs with
-/// its stdin closed, its stdout and stderr to `log` — written new — and in
-/// its own process group. The log is looked at every [`POLL`]:
+/// its stdin closed, its stdout and stderr to `log` — written new — in
+/// `env`, and in its own process group. The log is looked at every
+/// [`POLL`]:
 ///
-/// - a line that begins with [`READY_PREFIX`] means the server is up: the
-///   script's group ends with SIGTERM (`kill -- -PID`) and is reaped — the
-///   script only follows the server's log from there, and the server lives
-///   in another session and stays;
+/// - with [`Ready::Line`], a line that begins with [`READY_PREFIX`] means
+///   the server is up: the script's group ends with SIGTERM
+///   (`kill -- -PID`) and is reaped — the script only follows the server's
+///   log from there, and the server lives in another session and stays;
+/// - with [`Ready::ExitZero`], the success is the script's exit 0 — its
+///   first ready line is not the success;
 /// - the script exits first: the error is the last non-empty line of the
 ///   log;
-/// - [`limit`] passes without a ready line: the group ends and the
-///   timeout is said.
-pub fn start(script: &Path, log: &Path, limit: Duration) -> Result<(), String> {
+/// - [`limit`] passes without the success: the group ends and the timeout
+///   is said.
+pub fn start(
+    script: &Path,
+    log: &Path,
+    limit: Duration,
+    env: &[(&str, &str)],
+    ready: Ready,
+) -> Result<(), String> {
     // The log's folder comes first: `~/.local/state/dsh-app` may not be
     // there yet.
     if let Some(parent) = log.parent() {
@@ -100,6 +177,9 @@ pub fn start(script: &Path, log: &Path, limit: Duration) -> Result<(), String> {
         // Its own process group, so the group kill ends the script and
         // nothing but it.
         .process_group(0);
+    for (key, value) in env {
+        command.env(key, value);
+    }
     let mut child = command
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", script.display()))?;
@@ -109,12 +189,15 @@ pub fn start(script: &Path, log: &Path, limit: Duration) -> Result<(), String> {
         // The whole log each poll: it stays small — the script's own
         // output until the server is up, then the group ends.
         let text = std::fs::read_to_string(log).unwrap_or_default();
-        if text.lines().any(|line| line.starts_with(READY_PREFIX)) {
+        if ready == Ready::Line && text.lines().any(|line| line.starts_with(READY_PREFIX)) {
             end_group(child.id());
             let _ = child.wait();
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
+            if ready == Ready::ExitZero && status.success() {
+                return Ok(());
+            }
             let last = text
                 .lines()
                 .map(str::trim)
@@ -282,7 +365,7 @@ mod tests {
         let script = ready_script(&dir);
         let log = dir.join("start.log");
         let began = Instant::now();
-        let result = start(&script, &log, Duration::from_secs(30));
+        let result = start(&script, &log, Duration::from_secs(30), &[], Ready::Line);
         let elapsed = began.elapsed();
         assert!(
             result.is_ok(),
@@ -314,8 +397,53 @@ mod tests {
             "#!/bin/sh\necho \"port 8094 is already in use\"\nexit 1\n",
         );
         let log = dir.join("start.log");
-        let err = start(&script, &log, Duration::from_secs(30))
+        let err = start(&script, &log, Duration::from_secs(30), &[], Ready::Line)
             .expect_err("the script exits first: the start must fail");
         assert_eq!(err, "port 8094 is already in use");
+    }
+
+    /// The two-agent rule (Juan 2026-12-29): `manifiestate_two` prints a
+    /// ready line per engine and exits 0 only when both are up — the first
+    /// ready line alone is not success: the start waits for the exit 0.
+    #[test]
+    fn start_under_the_exit_zero_rule_waits_for_the_scripts_exit() {
+        let dir = temp_dir("two-ok");
+        let script = fake_script(
+            &dir,
+            "fake-two.sh",
+            "#!/bin/sh\necho \"GPU 0: Qwen4 ready on :8094 (pid 1)\"\nsleep 1\necho \"GPU 1: Qwen4 ready on :8095 (pid 2)\"\nexit 0\n",
+        );
+        let log = dir.join("start.log");
+        let began = Instant::now();
+        let result = start(&script, &log, Duration::from_secs(30), &[], Ready::ExitZero);
+        let elapsed = began.elapsed();
+        assert!(
+            result.is_ok(),
+            "the exit 0 must answer Ok, got {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "the first ready line must not be the success, took {elapsed:?}"
+        );
+    }
+
+    /// A non-zero exit is an error with its last line, as today (Juan
+    /// 2026-12-29): the second engine failed to start under the
+    /// exit-0 rule.
+    #[test]
+    fn start_under_the_exit_zero_rule_reports_the_error_line() {
+        let dir = temp_dir("two-fail");
+        let script = fake_script(
+            &dir,
+            "fake-two.sh",
+            "#!/bin/sh\necho \"GPU 0: Qwen4 ready on :8094 (pid 1)\"\necho \"GPU 1: the engine on :8095 did not start; the one on GPU 0 (:8094) is still running\" >&2\nexit 1\n",
+        );
+        let log = dir.join("start.log");
+        let err = start(&script, &log, Duration::from_secs(30), &[], Ready::ExitZero)
+            .expect_err("the script exits 1: the start must fail");
+        assert_eq!(
+            err,
+            "GPU 1: the engine on :8095 did not start; the one on GPU 0 (:8094) is still running"
+        );
     }
 }

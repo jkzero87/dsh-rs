@@ -135,19 +135,12 @@ impl ChatView {
             }
             return;
         }
-        // The two-agent switch: a prompt of a session on 2 needs both
-        // engines answering (the title status reads :8094 and :8095). When
-        // one does not — it went away while 2 was chosen — the prompt is
-        // not sent and the same line the switch shows is shown over the
-        // composer; the text stays in the box.
-        if self
-            .sessions
-            .get(&session_id)
-            .is_some_and(|chat| chat.agents == 2)
-            && !self.engines_up()
-        {
+        // The agents change (Juan 2026-12-29): while the switch mounts the
+        // engines no prompt goes out — the text stays in the box and a
+        // short notice says the model is moving.
+        if action_under_way(&self.model_action) {
             if let Some(chat) = self.sessions.get_mut(&session_id) {
-                chat.notice = Some("Needs two engines: tools/manifiestate_two".to_string());
+                chat.notice = Some("The model is changing".to_string());
             }
             cx.notify();
             return;
@@ -328,9 +321,10 @@ impl ChatView {
                 SessionKind::Created if !chat.prompted => chat.folder.clone(),
                 _ => None,
             };
-            // The two-agent switch: the field rides the prompt only on a
-            // two-agent turn; a one-agent prompt is the one of today.
-            let prompt_agents = if chat.agents == 2 { Some(2) } else { None };
+            // The two-agent switch: the window's number rides the prompt —
+            // a prompt on 2 carries `"agents": 2`; a prompt on 1 is the one
+            // of today.
+            let prompt_agents = if self.agents == 2 { Some(2) } else { None };
             (prompt_cwd, Some(chat.effort.clone()), prompt_agents)
         };
         if let Some(chat) = self.sessions.get_mut(session_id) {

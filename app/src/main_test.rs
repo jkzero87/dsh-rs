@@ -3,8 +3,8 @@
 // explicit imports keep the test target building.
 use std::time::Instant;
 
-use super::{action_under_way, failed_is_out_of_date, format_count, FailedKind, ModelAction,
-           WidthDrag, WidthHandle};
+use super::{action_under_way, agents_number, failed_is_out_of_date, format_count, FailedKind,
+           ModelAction, WidthDrag, WidthHandle};
 use crate::cli::find_server_above;
 use crate::model_control::Engine;
 use crate::title_status::ModelState;
@@ -667,4 +667,28 @@ fn failed_is_out_of_date_only_when_the_state_moved() {
             engine: "Basalt".into(),
         }
     ));
+}
+
+/// The two-agent switch's number (Juan 2026-12-29): it follows what is
+/// mounted — 2 when the model is up and :8095 answers too, 1 when the
+/// model is up alone — and with the model off or not answering the last
+/// number is kept: an engine started by hand on one card only ever shows
+/// 1, and a stopped model keeps the number it had.
+#[test]
+fn agents_number_follows_what_is_mounted() {
+    let up = ModelState::Up {
+        model: "qwen4-35b-a3b-nvfp4".into(),
+        engine: "Rust engine".into(),
+    };
+    // Both cards answer: 2, from any last number.
+    assert_eq!(agents_number(&up, true, 1), 2);
+    assert_eq!(agents_number(&up, true, 2), 2);
+    // One card only: 1 — an engine started by hand shows 1.
+    assert_eq!(agents_number(&up, false, 2), 1);
+    assert_eq!(agents_number(&up, false, 1), 1);
+    // The model off or not answering: the last number is kept.
+    assert_eq!(agents_number(&ModelState::Off, true, 2), 2);
+    assert_eq!(agents_number(&ModelState::Off, false, 1), 1);
+    assert_eq!(agents_number(&ModelState::NotAnswering, true, 2), 2);
+    assert_eq!(agents_number(&ModelState::NotAnswering, false, 1), 1);
 }

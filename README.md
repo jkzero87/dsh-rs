@@ -23,7 +23,7 @@ Rustia is a local coding agent written in Rust: its own desktop window, its own 
 
 ## What it does today
 
-- Two agents: turn on the "2 agents" switch in the composer and two agents work the same goal at the same time, each in its own copy of the repo, planning, writing and reviewing; each agent step is one line in the chat. It is new and still being polished. The switch is there only while both engines answer.
+- Two agents: turn on the "2 agents" switch in the composer and two agents work the same goal at the same time, each in its own copy of the repo, planning, writing and reviewing; each agent step is one line in the chat. It is new and still being polished. The switch mounts the engines itself: "2 agents" starts one Qwen4 per card, "1 agent" one Qwen4 over both cards.
 - Agent loop with `read`, `read_image`, `edit`, `write`, `grep`, `glob` and `bash` tools.
 - Background commands: a bash call marked `run_in_background`, with `job_output`, `job_list` and `job_kill`.
 - Web search and fetch: the `dsh-web` command; the agent uses it when the binary sits beside the engine.
