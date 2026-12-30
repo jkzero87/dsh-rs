@@ -23,7 +23,7 @@ use crate::checks::sandbox_check;
 use crate::defaults;
 use crate::hands::{Check, Hands};
 use crate::pair::{Event, Summary, Worker};
-use crate::plan::{Measure, Plan};
+use crate::plan::{Measure, Plan, append_fault};
 use crate::serve_client::{ServeStep, serve_step};
 use crate::worker::{
     fix_prompt, review_prompt, review_rewrite_prompt, review_verdict, write_prompt,
@@ -770,15 +770,6 @@ fn best_kept(kept: &[(Plan, Measure)]) -> Option<&(Plan, Measure)> {
             best
         }
     })
-}
-
-/// The prompt with the answer and the faults sent back, and the correction
-/// ask: the same append the other faults use.
-fn append_fault(prompt: &str, answer: &str, why: &str) -> String {
-    format!(
-        "{prompt}\n\nYOUR ANSWER\n{answer}\n\nFAULTS\n{why}\n\n\
-         Correct the whole plan and answer with the whole plan in JSON again."
-    )
 }
 
 /// The JSON of the answer: from the first `{` to the last `}`. Err when the

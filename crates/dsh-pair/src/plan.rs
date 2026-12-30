@@ -3,7 +3,13 @@
 //! here: [`Plan::parse`] checks what a model wrote and returns every fault
 //! it finds, so the model can read them and correct its own plan.
 //!
-//! The id of a task is its place in the list, from 0. `needs` may be missing
+//! The id of a task is its place in the list, from 0. A task may carry an
+//! "id" field, its place in the list: [`Plan::parse`] takes plans whose ids
+//! are 0, 1, 2... in list order as they are, and plans whose ids are 1, 2,
+//! 3... in list order by dropping 1 from every need and prove. Ids missing,
+//! repeated or out of order are one fault, and so is a need or prove of 0 in
+//! a plan numbered from 1. After this step every id is None, so the rest of
+//! the code and the written plan.json stay as today. `needs` may be missing
 //! (empty), `review` may be missing (true), `gives` may be missing (empty),
 //! `proves` may be missing (none) and unknown fields are a fault.
 //!
@@ -23,6 +29,10 @@ use crate::{Board, BoardError};
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanTask {
+    /// The place of this task in the list; [`Plan::parse`] checks it and
+    /// sets every id to None after, so it is never written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<usize>,
     pub title: String,
     pub request: String,
     pub files: Vec<String>,
@@ -60,7 +70,40 @@ impl Plan {
     /// so a model can read them to correct its plan. Broken JSON is one
     /// fault with the parser's own message.
     pub fn parse(text: &str) -> Result<Plan, Vec<String>> {
-        let plan: Plan = serde_json::from_str(text).map_err(|e| vec![e.to_string()])?;
+        let mut plan: Plan = serde_json::from_str(text).map_err(|e| vec![e.to_string()])?;
+        // The ids of the tasks, before every other check. A task may carry
+        // an "id" field, its place in the list. No task has an id, or the
+        // ids are 0, 1, 2... in list order: as today, the ids are the places
+        // and needs and proves count from 0. The ids are 1, 2, 3... in list
+        // order: drop 1 from every need and prove; a need or prove of 0 is
+        // not converted, one fault. Anything else: one fault asking for the
+        // ids 0, 1, 2... in list order. Then every id is None, so the rest
+        // of the code and the written plan.json stay as today.
+        let ids: Vec<Option<usize>> = plan.tasks.iter().map(|t| t.id).collect();
+        if ids.iter().all(Option::is_none) {
+            // No task has an id: as today.
+        } else if ids.iter().enumerate().all(|(pos, id)| *id == Some(pos)) {
+            // The ids are 0, 1, 2... in list order: as today.
+        } else if ids.iter().enumerate().all(|(pos, id)| *id == Some(pos + 1)) {
+            if plan.tasks.iter().any(|t| t.needs.contains(&0) || t.proves == Some(0)) {
+                return Err(vec!["the ids start at 1 but a task points to 0".to_string()]);
+            }
+            for task in &mut plan.tasks {
+                for need in &mut task.needs {
+                    *need -= 1;
+                }
+                if let Some(p) = task.proves {
+                    task.proves = Some(p - 1);
+                }
+            }
+        } else {
+            return Err(vec![
+                "write the ids 0, 1, 2... in list order, one per task".to_string(),
+            ]);
+        }
+        for task in &mut plan.tasks {
+            task.id = None;
+        }
         let mut faults = Vec::new();
         if plan.tasks.is_empty() {
             faults.push("no tasks".to_string());
@@ -321,6 +364,16 @@ impl Plan {
             hubs,
         }
     }
+}
+
+/// The prompt with the answer and the faults sent back, and the correction
+/// ask: the one append [`crate::plancmd`] and [`crate::gocmd`] use.
+pub(crate) fn append_fault(prompt: &str, answer: &str, why: &str) -> String {
+    format!(
+        "{prompt}\n\nYOUR ANSWER\n{answer}\n\nFAULTS\n{why}\n\n\
+         Task numbers in the faults count from 0: task 0 is the first task of the list.\n\
+         Correct the whole plan and answer with the whole plan in JSON again."
+    )
 }
 
 /// What [`Plan::measure`] says. Minutes are writing only: reviews and joins

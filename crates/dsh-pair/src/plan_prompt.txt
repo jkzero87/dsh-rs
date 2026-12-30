@@ -5,12 +5,13 @@ GOAL
 {goal}
 
 SCHEMA
-{"goal": string, "tasks": [{"title": string, "request": string, "files": [string], "needs": [number], "minutes": number, "review": boolean, "gives": string, "proves": number}]}
+{"goal": string, "tasks": [{"id": number, "title": string, "request": string, "files": [string], "needs": [number], "minutes": number, "review": boolean, "gives": string, "proves": number}]}
 - goal: the whole goal of the plan, one string.
+- id: its place in the list; the first task is 0.
 - title: the short name of the task.
 - request: what the task builds, how it behaves, which errors it handles and which tests prove it. How the task works inside goes in request, not in gives.
 - files: the paths the task touches, plain and relative to the repo root.
-- needs: the ids of the tasks this one cannot start without; may be missing, then empty.
+- needs: the ids of the tasks this one cannot start without; may be missing, then empty. In a plan with tasks 0, 1 and 2, a task that needs the first one has "needs": [0].
 - minutes: the writing time of the task, above 0.
 - review: whether the other agent reviews it; may be missing, then true.
 - gives: the exact signatures the task leaves for the tasks that need it; may be missing, then empty.

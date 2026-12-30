@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::plan::{Measure, Plan};
+use crate::plan::{Measure, Plan, append_fault};
 use crate::step::agent_step;
 
 /// The prompt of the plan, with the goal put where {goal} is.
@@ -171,15 +171,6 @@ fn write_plan(plan: &Plan, out: &Path) -> Result<(), String> {
         serde_json::to_string_pretty(plan).map_err(|e| format!("cannot write the plan: {e}"))?;
     std::fs::write(out, format!("{text}\n"))
         .map_err(|e| format!("cannot write {}: {e}", out.display()))
-}
-
-/// The prompt with the answer and the faults sent back, and the correction
-/// ask: the same append the other faults use.
-fn append_fault(prompt: &str, answer: &str, why: &str) -> String {
-    format!(
-        "{prompt}\n\nYOUR ANSWER\n{answer}\n\nFAULTS\n{why}\n\n\
-         Correct the whole plan and answer with the whole plan in JSON again."
-    )
 }
 
 /// The arguments: --repo DIR, --home DIR, --agent-bin FILE, --url URL and

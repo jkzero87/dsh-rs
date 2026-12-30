@@ -566,3 +566,58 @@ fn a_proved_task_that_needs_only_a_task_with_no_file_in_common_is_no_fault() {
     ]}"#;
     assert!(Plan::parse(text).is_ok());
 }
+
+// The real failure: a planner that numbers its tasks from 1. The ids 1 to 4
+// are accepted and every need and prove drops by 1.
+#[test]
+fn a_plan_numbered_from_one_drops_one_from_every_need_and_prove() {
+    let text = r#"{"goal": "g", "tasks": [
+      {"id": 1, "title": "t1", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "g1"},
+      {"id": 2, "title": "t2", "request": "r", "files": ["b.rs"], "minutes": 1, "needs": [1], "gives": "g2"},
+      {"id": 3, "title": "t3", "request": "r", "files": ["c.rs"], "minutes": 1, "needs": [1], "gives": "g3"},
+      {"id": 4, "title": "t4", "request": "r", "files": ["d.rs"], "minutes": 1, "needs": [2], "proves": 3}
+    ]}"#;
+    let plan = Plan::parse(text).unwrap();
+    assert_eq!(plan.tasks[0].needs, Vec::<usize>::new());
+    assert_eq!(plan.tasks[1].needs, vec![0]);
+    assert_eq!(plan.tasks[2].needs, vec![0]);
+    assert_eq!(plan.tasks[3].needs, vec![1]);
+    assert_eq!(plan.tasks[3].proves, Some(2));
+}
+
+#[test]
+fn ids_from_zero_give_the_same_plan_as_no_ids() {
+    let with_ids = r#"{"goal": "g", "tasks": [
+      {"id": 0, "title": "t", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "g"},
+      {"id": 1, "title": "u", "request": "r", "files": ["b.rs"], "minutes": 1, "needs": [0]}
+    ]}"#;
+    let without_ids = r#"{"goal": "g", "tasks": [
+      {"title": "t", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "g"},
+      {"title": "u", "request": "r", "files": ["b.rs"], "minutes": 1, "needs": [0]}
+    ]}"#;
+    assert_eq!(
+        Plan::parse(with_ids).unwrap(),
+        Plan::parse(without_ids).unwrap()
+    );
+}
+
+#[test]
+fn ids_from_one_with_a_need_of_zero_is_one_fault() {
+    let text = r#"{"goal": "g", "tasks": [
+      {"id": 1, "title": "t", "request": "r", "files": ["a.rs"], "minutes": 1},
+      {"id": 2, "title": "u", "request": "r", "files": ["b.rs"], "minutes": 1, "needs": [0]}
+    ]}"#;
+    let faults = Plan::parse(text).unwrap_err();
+    assert_eq!(faults, vec!["the ids start at 1 but a task points to 0"]);
+}
+
+#[test]
+fn ids_out_of_order_are_one_fault() {
+    let text = r#"{"goal": "g", "tasks": [
+      {"id": 0, "title": "t", "request": "r", "files": ["a.rs"], "minutes": 1},
+      {"id": 2, "title": "u", "request": "r", "files": ["b.rs"], "minutes": 1},
+      {"id": 1, "title": "v", "request": "r", "files": ["c.rs"], "minutes": 1}
+    ]}"#;
+    let faults = Plan::parse(text).unwrap_err();
+    assert_eq!(faults, vec!["write the ids 0, 1, 2... in list order, one per task"]);
+}
