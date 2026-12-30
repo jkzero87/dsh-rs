@@ -3844,6 +3844,152 @@ async fn a_finished_agent_step_is_one_line_high(cx: &mut TestAppContext) {
     );
 }
 
+/// The dock's bounds figures, as the existing dock tests assert them: the
+/// dock 216 px tall; the gauge a 200 x 200 box fully inside the SPEED cell;
+/// the cells reaching the dock's edges — SPEED at the right and bottom
+/// edges, the CONTEXT part at the left and bottom edges, together spanning
+/// the dock's width. `label` marks the case in the failure messages.
+fn assert_dock_bounds(bounds: &HashMap<String, Bounds<Pixels>>, label: &str) {
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}` ({label})"))
+    };
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.;
+    let dock = get("dock");
+    let speed = get("cell-speed");
+    let footer = get("footer");
+    let gauge = get("speed-gauge");
+    // The dock is 216 px tall (the gives: "the dock keeps its 216 px
+    // height and the gauge its 200 x 200").
+    assert!(
+        near(f32::from(dock.size.height), 216.),
+        "the dock is not 216 px tall ({label}): {dock:?}"
+    );
+    // The gauge is a 200 x 200 box, fully inside the SPEED cell.
+    assert!(
+        near(f32::from(gauge.size.width), 200.) && near(f32::from(gauge.size.height), 200.),
+        "the gauge is not 200 x 200 ({label}): {gauge:?}"
+    );
+    assert!(
+        f32::from(gauge.origin.x) >= f32::from(speed.origin.x)
+            && f32::from(gauge.origin.y) >= f32::from(speed.origin.y)
+            && f32::from(gauge.origin.x) + f32::from(gauge.size.width)
+                <= f32::from(speed.origin.x) + f32::from(speed.size.width)
+            && f32::from(gauge.origin.y) + f32::from(gauge.size.height)
+                <= f32::from(speed.origin.y) + f32::from(speed.size.height),
+        "the gauge is not fully inside the SPEED cell ({label}): {gauge:?} vs {speed:?}"
+    );
+    // The cells reach the dock's edges, as the existing dock tests assert.
+    assert!(
+        near(
+            f32::from(speed.origin.x) + f32::from(speed.size.width),
+            f32::from(dock.origin.x) + f32::from(dock.size.width)
+        ),
+        "SPEED does not reach the dock's right edge ({label}): {speed:?} vs dock {dock:?}"
+    );
+    assert!(
+        near(
+            f32::from(speed.origin.y) + f32::from(speed.size.height),
+            f32::from(dock.origin.y) + f32::from(dock.size.height)
+        ),
+        "SPEED does not reach the dock's bottom edge ({label}): {speed:?} vs dock {dock:?}"
+    );
+    assert!(
+        near(f32::from(footer.origin.x), f32::from(dock.origin.x)),
+        "the CONTEXT part is not at the dock's left edge ({label}): {footer:?} vs dock {dock:?}"
+    );
+    assert!(
+        near(
+            f32::from(footer.origin.y) + f32::from(footer.size.height),
+            f32::from(dock.origin.y) + f32::from(dock.size.height)
+        ),
+        "the CONTEXT part does not reach the dock's bottom edge ({label}): {footer:?} vs dock {dock:?}"
+    );
+    assert!(
+        near(
+            f32::from(footer.origin.x) + f32::from(footer.size.width) + 1.,
+            f32::from(speed.origin.x)
+        ),
+        "the parts do not span the dock's width ({label}): {footer:?} vs SPEED {speed:?}"
+    );
+}
+
+/// The dock with two agents keeps its bounds: the request promises the
+/// dock keeps its 216 px height and the gauge its 200 x 200 during a
+/// two-agent turn — two open pair steps fed through
+/// `feed_two_running_agent_steps` in the wide dock (1700x800), one frame,
+/// the dock still 216 px tall, the gauge 200 x 200 inside the SPEED cell,
+/// the cells reaching the dock's edges.
+#[gpui_kit::test]
+async fn dock_with_two_agents_keeps_its_bounds(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // Defaults, so the saved layout.json cannot leak in.
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            {
+                let state = view.active_state_mut().unwrap();
+                feed_two_running_agent_steps(state);
+            }
+            seed_agent_text_states(&mut view, cx);
+            view.scroller.update(cx, |s, cx| s.append(2, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    assert_dock_bounds(&bounds, "two agents");
+}
+
+/// The dock with one agent keeps its bounds: "with one agent the window is
+/// identical to today" — one agent, no pair, the same figures the existing
+/// dock tests assert: the dock 216 px tall, the gauge 200 x 200 inside the
+/// SPEED cell, the cells reaching the dock's edges.
+#[gpui_kit::test]
+async fn dock_with_one_agent_keeps_its_bounds(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // Defaults, so the saved layout.json cannot leak in.
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    assert_dock_bounds(&bounds, "one agent");
+}
+
 /// Fake server for the sidebar wire tests (piece 10 step 4b): it records
 /// every frame it reads into `record`, answers `initialize`, `session/list`
 /// (the session ids seen in the recorded frames plus `sess-loaded`),
