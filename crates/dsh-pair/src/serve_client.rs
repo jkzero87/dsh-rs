@@ -31,6 +31,11 @@ pub struct ServeStep {
     pub url: String,
     pub sessions_dir: std::path::PathBuf,
     pub limit: Option<std::time::Duration>,
+    /// The protected folder (the original repo of a two-agent run): when
+    /// set, the serve child carries `--protect DIR`, and the agent's
+    /// escalated calls that point into it are refused before the guard
+    /// judge. `None` changes nothing.
+    pub protected: Option<std::path::PathBuf>,
 }
 
 /// Runs one step: sends `task` as the prompt of the session and relays
@@ -44,7 +49,8 @@ pub fn serve_step(
     on_frame: &dyn Fn(&str, Option<usize>, &serde_json::Value),
     on_approval: &dyn Fn(&serde_json::Value) -> serde_json::Value,
 ) -> Result<String, String> {
-    let mut child = Command::new("setpriv")
+    let mut command = Command::new("setpriv");
+    command
         .arg("--pdeathsig")
         .arg("KILL")
         .arg("--")
@@ -59,7 +65,12 @@ pub fn serve_step(
         .arg("--sessions-dir")
         .arg(&step.sessions_dir)
         .arg("--max-steps")
-        .arg("1000")
+        .arg("1000");
+    // The protected folder rides the child only when the step carries one.
+    if let Some(protected) = &step.protected {
+        command.arg("--protect").arg(protected);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

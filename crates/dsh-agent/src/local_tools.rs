@@ -128,6 +128,11 @@ pub struct LocalTools {
     /// home-folder default of `images.rs`. The tests inject their own, so
     /// they never touch the real images folder.
     images_dir: Option<PathBuf>,
+    /// The protected folder (`dsh-rs serve --protect DIR`, the two-agent
+    /// run): an escalated call that points into it is refused before the
+    /// guard judge — not judged, not sent to the user, not run. `None`
+    /// changes nothing.
+    protect_dir: Option<PathBuf>,
 }
 
 /// A validated `bash` call: everything the run needs after validation,
@@ -221,6 +226,7 @@ impl LocalTools {
             interrupted: None,
             jobs: None,
             images_dir: None,
+            protect_dir: None,
         }
     }
 
@@ -255,6 +261,14 @@ impl LocalTools {
     /// they never touch the real `~/.local/share/dsh-rs/images`.
     pub fn with_images_dir(mut self, dir: PathBuf) -> Self {
         self.images_dir = Some(dir);
+        self
+    }
+
+    /// With the protected folder (the two-agent run's `--protect DIR`): an
+    /// escalated call that points into it is refused before the guard
+    /// judge. See the field.
+    pub fn with_protect_dir(mut self, dir: PathBuf) -> Self {
+        self.protect_dir = Some(dir);
         self
     }
 
@@ -1648,6 +1662,32 @@ impl LocalTools {
             let (content, is_error) = self.run_validated(&plan, false, &call.id);
             return (content, is_error, Vec::new());
         };
+        // The protected folder (the two-agent run's `--protect DIR`): an
+        // escalated call that points into it is refused here, before the
+        // judge — not judged, not sent to the user, not run — and the
+        // record says the rule, as the other refusals do.
+        if let Some(dir) = &self.protect_dir
+            && self.points_into_protected(dir, &plan, args)
+        {
+            let reason = escalation::escalation_reason(&mode, &justification);
+            let id = approval_id();
+            let text = format!(
+                "{} is the original repo and is protected. Work in your folder: {}.",
+                dir.display(),
+                self.cwd.display()
+            );
+            return (
+                text,
+                true,
+                vec![approval_record(
+                    &id,
+                    call,
+                    &reason,
+                    ApprovalOutcome::Rejected,
+                    DecidedBy::Judge("deny.protected-folder".to_string()),
+                )],
+            );
+        }
         // A widened request: the guard judge decides first. The reason is
         // dsh's audit format; the judge parses the mode back out of it.
         let reason = escalation::escalation_reason(&mode, &justification);
@@ -1808,6 +1848,125 @@ impl LocalTools {
             .to_string_lossy()
             .into_owned()
     }
+
+    /// True when an escalated call points into the protected folder: its
+    /// file path or workdir sits in `dir` after ~, $HOME and ".." are
+    /// resolved, or its bash command names `dir` in any of the three forms.
+    fn points_into_protected(&self, dir: &Path, plan: &ValidatedCall, args: &Value) -> bool {
+        let dir = self.resolve_for_protection(&dir.to_string_lossy());
+        let file_path = args
+            .get("file_path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match plan {
+            ValidatedCall::Bash(plan) => {
+                if let Some(workdir) = args.get("workdir").and_then(Value::as_str)
+                    && !workdir.trim().is_empty()
+                    && points_inside(&self.resolve_for_protection(workdir), &dir)
+                {
+                    return true;
+                }
+                self.names_protected(&plan.command, &dir)
+            }
+            ValidatedCall::Edit(plan) => file_points_inside(self, file_path, &plan.real, &plan.shown, &dir),
+            ValidatedCall::Write(plan) => {
+                file_points_inside(self, file_path, &plan.real, &plan.shown, &dir)
+            }
+        }
+    }
+
+    /// One path as the protection check sees it: `~` and `$HOME` expand to
+    /// the home folder, a relative path joins the working directory, and
+    /// `..` and `.` resolve.
+    fn resolve_for_protection(&self, path: &str) -> PathBuf {
+        let expanded = self.expand_home(path);
+        let joined = if Path::new(&expanded).is_absolute() {
+            PathBuf::from(&expanded)
+        } else {
+            self.cwd.join(&expanded)
+        };
+        let mut result = PathBuf::new();
+        for component in joined.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    result.pop();
+                }
+                other => result.push(other.as_os_str()),
+            }
+        }
+        result
+    }
+
+    /// `path` with `~` and a leading `$HOME` expanded to the home folder,
+    /// on top of [`Self::expand_tilde`].
+    fn expand_home(&self, path: &str) -> String {
+        let path = self.expand_tilde(path);
+        if path == "$HOME" {
+            return self.home_dir.clone();
+        }
+        if let Some(rest) = path.strip_prefix("$HOME/") {
+            return format!("{}/{}", self.home_dir.trim_end_matches('/'), rest);
+        }
+        path
+    }
+
+    /// True when the bash command names the protected folder in any of the
+    /// three forms — the absolute path, `~/...` and `$HOME/...` — each as a
+    /// whole path part.
+    fn names_protected(&self, command: &str, dir: &Path) -> bool {
+        let abs = dir.to_string_lossy().into_owned();
+        let mut forms = Vec::with_capacity(3);
+        forms.push(abs.clone());
+        let home = self.home_dir.trim_end_matches('/');
+        if !home.is_empty()
+            && let Some(rest) = abs.strip_prefix(home)
+            && rest.starts_with('/')
+        {
+            forms.push(format!("~{rest}"));
+            forms.push(format!("$HOME{rest}"));
+        }
+        forms.iter().any(|form| names_form(command, form))
+    }
+}
+
+/// True when a file tool's call points into `dir`: its file path resolves
+/// into it, or the paths the tool resolved are in it.
+fn file_points_inside(
+    tools: &LocalTools,
+    file_path: &str,
+    real: &Path,
+    shown: &str,
+    dir: &Path,
+) -> bool {
+    if !file_path.trim().is_empty()
+        && points_inside(&tools.resolve_for_protection(file_path), dir)
+    {
+        return true;
+    }
+    points_inside(real, dir) || points_inside(Path::new(shown), dir)
+}
+
+/// True when `path` sits in `dir`: the folder itself or inside it.
+fn points_inside(path: &Path, dir: &Path) -> bool {
+    path == dir || path.starts_with(dir)
+}
+
+/// True when `form` occurs in `text` as a whole path part: the characters
+/// around the occurrence are not part of a name.
+fn names_form(text: &str, form: &str) -> bool {
+    text.match_indices(form).any(|(start, found)| {
+        let before = start == 0 || !text[..start].chars().next_back().is_some_and(is_name_char);
+        let end = start + found.len();
+        let after = end >= text.len() || !text[end..].chars().next().is_some_and(is_name_char);
+        before && after
+    })
+}
+
+/// The characters that make up a path name; a `/` continues the path and
+/// never blocks a match.
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '.' || c == '-'
 }
 
 /// One approval record, as the loop logs it.

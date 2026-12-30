@@ -26,7 +26,7 @@ use crate::pair::{Event, Summary, Worker};
 use crate::plan::{Measure, Plan, append_fault};
 use crate::serve_client::{ServeStep, serve_step};
 use crate::worker::{
-    fix_prompt, review_prompt, review_rewrite_prompt, review_verdict, write_prompt,
+    fix_prompt, prompt_in_copy, review_prompt, review_rewrite_prompt, review_verdict, write_prompt,
 };
 use crate::wire::{InLine, OutLine, out_line_json, parse_in_line};
 
@@ -316,6 +316,8 @@ fn plan_phase(
             url: url_a.to_string(),
             sessions_dir: home.join("sessions"),
             limit: Some(PLANNER_LIMIT),
+            // The planner works in the original repo: no protected folder.
+            protected: None,
         };
         let answer = serve_step(
             &step,
@@ -422,7 +424,11 @@ fn run_phase(
     limit_min: u64,
     approvals: &Arc<Approvals>,
 ) -> Result<Summary, String> {
-    let hands = Hands::open(repo, home)?;
+    // The absolute repo: the prompt rewrite and the protected folder of the
+    // serve children match the repo path in its absolute form.
+    let repo = std::path::absolute(repo)
+        .map_err(|e| format!("cannot make {} absolute: {e}", repo.display()))?;
+    let hands = Hands::open(&repo, home)?;
     for agent in [Agent::A, Agent::B] {
         let dir = hands.copy(agent);
         git(&dir, &["fetch", "origin", "main"])?;
@@ -452,6 +458,8 @@ fn run_phase(
         sessions: home.join("sessions"),
         limit: Some(limit),
         approvals: Arc::clone(approvals),
+        repo: repo.clone(),
+        user_home: std::env::var("HOME").unwrap_or_default(),
     };
     let on_event = |event: &Event| {
         emit(&OutLine::Step {
@@ -648,6 +656,12 @@ struct ServeWorker {
     sessions: PathBuf,
     limit: Option<Duration>,
     approvals: Arc<Approvals>,
+    /// The original repo, absolute: every prompt of a copy step goes
+    /// through [`prompt_in_copy`] with it, and the serve child carries it
+    /// as the protected folder.
+    repo: PathBuf,
+    /// $HOME, for the `~/...` and `$HOME/...` forms of the repo path.
+    user_home: String,
 }
 
 impl ServeWorker {
@@ -658,17 +672,22 @@ impl ServeWorker {
         if STOPPED.load(Ordering::SeqCst) {
             return Err(STOP_REASON.to_string());
         }
+        // The prompt of a copy step: the repo path in its three forms
+        // becomes the agent's copy, and one line names the copy.
+        let prompt = prompt_in_copy(prompt, &self.repo, copy, &self.user_home);
         let step = ServeStep {
             bin: self.bin.clone(),
             cwd: copy.to_path_buf(),
             url: self.urls[agent.index()].clone(),
             sessions_dir: self.sessions.clone(),
             limit: self.limit,
+            // The serve child must never write in the original repo.
+            protected: Some(self.repo.clone()),
         };
         let word = word(agent);
         serve_step(
             &step,
-            prompt,
+            &prompt,
             &|_, _, frame| {
                 emit(&OutLine::Frame {
                     agent: word,

@@ -637,6 +637,11 @@ pub struct ServeConfig {
     /// into the real home. A root that cannot be built disables the reports
     /// (one line on stderr); the turns themselves never fail for it.
     pub snapshot_root: Option<PathBuf>,
+    /// The protected folder (`--protect DIR`, the two-agent run): when
+    /// set, every session's local tools refuse an escalated call that
+    /// points into it before the guard judge — not judged, not sent to the
+    /// user, not run. `None` changes nothing.
+    pub protect_dir: Option<PathBuf>,
 }
 
 /// Runs the server until stdin closes: blocks until the reader and the
@@ -4692,6 +4697,11 @@ fn run_turn(
         .with_interrupt_flag(Arc::clone(&session_flag));
     if config.background_jobs {
         local = local.with_jobs(Rc::clone(&runtime.jobs));
+    }
+    // The protected folder (--protect DIR, the two-agent run): the tools
+    // refuse an escalated call that points into it before the judge.
+    if let Some(dir) = &config.protect_dir {
+        local = local.with_protect_dir(dir.clone());
     }
     // The 2026-12-26 task: the tool phase wraps every tool call — the
     // pulse enters it at the call's start, with the call's name and its

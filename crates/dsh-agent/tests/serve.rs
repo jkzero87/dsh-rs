@@ -811,6 +811,8 @@ fn spawn_with_factory_and_lookup(
         snapshot_root: Some(
             PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("snapshots-serve"),
         ),
+        // The protected folder stays off in these tests: nothing changes.
+        protect_dir: None,
     };
 
     let serve_thread = thread::spawn(move || {

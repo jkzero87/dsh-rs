@@ -1,7 +1,10 @@
 //! The worker's prompts and verdict parser, pure: no agent, no model.
 
 use dsh_pair::plan::Plan;
-use dsh_pair::worker::{fix_prompt, review_prompt, review_rewrite_prompt, review_verdict, write_prompt};
+use dsh_pair::worker::{
+    fix_prompt, prompt_in_copy, review_prompt, review_rewrite_prompt, review_verdict, write_prompt,
+};
+use std::path::Path;
 
 /// A small valid plan, for its brief.
 fn plan() -> Plan {
@@ -29,6 +32,49 @@ fn fix_prompt_has_the_report() {
     assert!(prompt.contains("the brief"));
     assert!(prompt.contains("the review found a fault"));
     assert!(prompt.contains(&write_prompt("the brief")));
+}
+
+/// The rewrite replaces the repo path in its three forms — the absolute
+/// path, `~/...` and `$HOME/...` — with the copy's path, and adds the one
+/// line that names the copy as the folder to work in.
+#[test]
+fn prompt_in_copy_replaces_the_repo_in_its_three_forms() {
+    let repo = Path::new("/home/u/dsh-rs");
+    let copy = Path::new("/home/u/dsh-pair-home/a");
+    let text = prompt_in_copy(
+        "work in /home/u/dsh-rs, also ~/dsh-rs and $HOME/dsh-rs now",
+        repo,
+        copy,
+        "/home/u",
+    );
+    assert_eq!(
+        text,
+        "work in /home/u/dsh-pair-home/a, also /home/u/dsh-pair-home/a and \
+         /home/u/dsh-pair-home/a now\n\n\
+         Your folder is /home/u/dsh-pair-home/a. It is a full copy of the \
+         repo: read, change and commit only there."
+    );
+}
+
+/// Whole path parts only: with the repo /home/u/dsh-rs, the repo part of
+/// /home/u/dsh-rs/app changes and ~/dsh-rs, changes, but /home/u/dsh-rs-old
+/// and /home/u/dsh-pair-home/a never match.
+#[test]
+fn prompt_in_copy_keeps_the_paths_that_are_not_the_repo() {
+    let repo = Path::new("/home/u/dsh-rs");
+    let copy = Path::new("/home/u/dsh-pair-home/a");
+    let text = prompt_in_copy(
+        "see /home/u/dsh-rs-old and /home/u/dsh-pair-home/a and \
+         /home/u/dsh-rs/app/x and ~/dsh-rs-old",
+        repo,
+        copy,
+        "/home/u",
+    );
+    assert!(text.contains("/home/u/dsh-rs-old"), "the longer name stays");
+    assert!(text.contains("/home/u/dsh-pair-home/a and"), "the pair home stays");
+    assert!(text.contains("/home/u/dsh-pair-home/a/app/x"), "only the repo part of the path changed");
+    assert!(text.contains("~/dsh-rs-old"), "the longer ~ name stays");
+    assert!(!text.contains("/home/u/dsh-rs/"), "the repo path itself is gone");
 }
 
 /// The review prompt holds the brief, the path of the diff, the three

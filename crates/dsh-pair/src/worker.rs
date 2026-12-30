@@ -16,17 +16,24 @@ pub struct PairWorker {
     urls: [String; 2],
     home: PathBuf,
     limit: Option<Duration>,
+    /// The original repo: every prompt of a copy step goes through
+    /// [`prompt_in_copy`] with it before it reaches the agent.
+    repo: PathBuf,
+    /// $HOME, for the `~/...` and `$HOME/...` forms of the repo path.
+    user_home: String,
 }
 
 impl PairWorker {
     /// The worker of one plan: `bin` runs the agents, `urls` are the URLs of
-    /// the two agents, `home` holds the review diffs, `limit` bounds a step.
+    /// the two agents, `home` holds the review diffs, `limit` bounds a step,
+    /// `repo` is the original repo the prompts are rewritten for.
     pub fn new(
         plan: &Plan,
         bin: PathBuf,
         urls: [String; 2],
         home: PathBuf,
         limit: Option<Duration>,
+        repo: PathBuf,
     ) -> PairWorker {
         PairWorker {
             plan: plan.clone(),
@@ -34,13 +41,22 @@ impl PairWorker {
             urls,
             home,
             limit,
+            repo,
+            user_home: std::env::var("HOME").unwrap_or_default(),
         }
+    }
+
+    /// The prompt of one copy step, rewritten for the agent's copy: the
+    /// repo path in its three forms becomes the copy, and one line names
+    /// the copy as the folder to work in.
+    fn in_copy(&self, prompt: &str, copy: &Path) -> String {
+        prompt_in_copy(prompt, &self.repo, copy, &self.user_home)
     }
 }
 
 impl Worker for PairWorker {
     fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<(), String> {
-        let prompt = write_prompt(&self.plan.brief(task.id));
+        let prompt = self.in_copy(&write_prompt(&self.plan.brief(task.id)), copy);
         agent_step(
             &self.bin,
             copy,
@@ -61,7 +77,7 @@ impl Worker for PairWorker {
         let path = self.home.join(format!("review-{}.diff", task.id));
         std::fs::write(&path, diff)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        let prompt = review_prompt(&self.plan.brief(task.id), &path.display().to_string());
+        let prompt = self.in_copy(&review_prompt(&self.plan.brief(task.id), &path.display().to_string()), copy);
         let answer = agent_step(
             &self.bin,
             copy,
@@ -78,7 +94,7 @@ impl Worker for PairWorker {
                 // in the right form, without opening files or running
                 // commands; a second bad answer is the Err that drops the
                 // task.
-                let again = review_rewrite_prompt(&answer, &why);
+                let again = self.in_copy(&review_rewrite_prompt(&answer, &why), copy);
                 let answer = agent_step(
                     &self.bin,
                     copy,
@@ -92,7 +108,7 @@ impl Worker for PairWorker {
     }
 
     fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<(), String> {
-        let prompt = fix_prompt(&self.plan.brief(task.id), report);
+        let prompt = self.in_copy(&fix_prompt(&self.plan.brief(task.id), report), copy);
         agent_step(
             &self.bin,
             copy,
@@ -114,6 +130,91 @@ pub fn write_prompt(brief: &str) -> String {
 /// The prompt of a fix: the write prompt plus the report.
 pub fn fix_prompt(brief: &str, report: &str) -> String {
     format!("{}\n\nREPORT\n{report}", write_prompt(brief))
+}
+
+/// The rewrite every prompt of a step that works in a copy goes through
+/// before it reaches the agent (the two-agent run): every form of the
+/// original repo path in `prompt` — the absolute path, `~/...` and
+/// `$HOME/...`, `home` being $HOME — becomes the copy's path, and one line
+/// names the copy as the folder to work in. Whole path parts only: with the
+/// repo `/home/u/dsh-rs`, `/home/u/dsh-rs/app` changes to the copy with its
+/// `/app` and `~/dsh-rs,` changes, but `/home/u/dsh-rs-old` and
+/// `/home/u/dsh-pair-home/a` stay. The planner works in the original repo:
+/// its prompt never goes through this.
+pub fn prompt_in_copy(prompt: &str, repo: &Path, copy: &Path, home: &str) -> String {
+    let copy_text = copy.to_string_lossy().into_owned();
+    let text = replace_repo_forms(prompt, &repo_forms(repo, home), &copy_text);
+    format!(
+        "{text}\n\nYour folder is {copy_text}. It is a full copy of the repo: read, change and commit only there."
+    )
+}
+
+/// The forms of the repo path a prompt may carry: the absolute path, the
+/// `~/...` form and the `$HOME/...` form — the last two only when the repo
+/// sits under `home`.
+fn repo_forms(repo: &Path, home: &str) -> Vec<String> {
+    let abs = repo.to_string_lossy().into_owned();
+    let mut forms = vec![abs.clone()];
+    let home = home.trim_end_matches('/');
+    if !home.is_empty()
+        && let Some(rest) = abs.strip_prefix(home)
+        && rest.starts_with('/')
+    {
+        forms.push(format!("~{rest}"));
+        forms.push(format!("$HOME{rest}"));
+    }
+    forms
+}
+
+/// `text` with every whole-path-part occurrence of `forms` replaced by
+/// `replacement`: a match counts only when the characters around it are
+/// not part of a name, so the `/app` of `/home/u/dsh-rs/app` stays and
+/// `/home/u/dsh-rs-old` never matches.
+fn replace_repo_forms(text: &str, forms: &[String], replacement: &str) -> String {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for form in forms {
+        if form.is_empty() {
+            continue;
+        }
+        for (start, found) in text.match_indices(form.as_str()) {
+            let end = start + found.len();
+            let before =
+                start == 0 || !text[..start].chars().next_back().is_some_and(is_name_char);
+            let after = end >= text.len() || !text[end..].chars().next().is_some_and(is_name_char);
+            if before && after {
+                spans.push((start, end));
+            }
+        }
+    }
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    spans.sort();
+    // Overlaps keep the earlier span; the forms never contain one another,
+    // so an overlap can only be two forms of the same repo path.
+    let mut kept: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    let mut last_end = 0;
+    for (start, end) in spans {
+        if start >= last_end {
+            kept.push((start, end));
+            last_end = end;
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    for (start, end) in kept {
+        out.push_str(&text[pos..start]);
+        out.push_str(replacement);
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+/// The characters that make up a path name; a `/` continues the path and
+/// never blocks a match.
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '.' || c == '-'
 }
 
 /// The prompt of a review, in the fixed order: the change was just made,

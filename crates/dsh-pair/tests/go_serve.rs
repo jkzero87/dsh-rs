@@ -89,7 +89,75 @@ fn step_of(t: &Temp, envs: &[&str], limit: Option<Duration>) -> ServeStep {
         url: "http://127.0.0.1:1".to_string(),
         sessions_dir: t.root.join("sessions"),
         limit,
+        protected: None,
     }
+}
+
+/// The wrapper of [`wrapper`] that also records every argument the client
+/// passes, one per line, in `args.txt` beside the wrapper.
+fn wrapper_recording(t: &Temp, envs: &[&str]) -> PathBuf {
+    let path = t.root.join("rec_serve.sh");
+    let mut text = String::from("#!/bin/sh\n");
+    for line in envs {
+        text.push_str("export ");
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "printf '%s\\n' \"$@\" > {}\n",
+        t.root.join("args.txt").display()
+    ));
+    text.push_str(&format!("exec {} \"$@\"\n", fake().display()));
+    fs::write(&path, text).unwrap();
+    let mut perms = fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&path, perms).unwrap();
+    // The warmup of `wrapper`: this machine keeps a just-written file
+    // briefly busy, so the exec is retried while it is busy. With no
+    // argument the fake exits at once with its usage, and the empty args
+    // file the trial writes is overwritten by the first real run.
+    for _ in 0..100 {
+        match std::process::Command::new(&path).output() {
+            Ok(_) => break,
+            Err(e) if e.raw_os_error() == Some(26) => continue,
+            Err(e) => panic!("the wrapper will not run: {e}"),
+        }
+    }
+    path
+}
+
+/// The request: "serve_client passes the flag only when it is set". The
+/// step with a protected folder spawns its child with `--protect DIR`
+/// carrying the folder; the step without it spawns no `--protect` at all.
+/// The arguments are read from the recording wrapper's file, so the check
+/// is on what the child really receives.
+#[test]
+fn the_step_passes_the_protect_flag_only_when_it_is_set() {
+    let t = Temp::new("protect");
+    let bin = wrapper_recording(&t, &["FAKE_SERVE_MODE=complete"]);
+    let dir = t.root.join("repo");
+    let mut step = step_of(&t, &["FAKE_SERVE_MODE=complete"], None);
+    step.bin = bin;
+    // The step with the protected folder: the flag and the folder ride.
+    step.protected = Some(dir.clone());
+    serve_step(&step, "write a.txt", &|_, _, _| {}, &|_| json!(null))
+        .expect("the completed turn ends the step");
+    let args = fs::read_to_string(t.root.join("args.txt")).unwrap();
+    let lines: Vec<&str> = args.lines().collect();
+    let pos = lines
+        .iter()
+        .position(|line| *line == "--protect")
+        .expect("the flag rides the child when the step carries a folder");
+    assert_eq!(lines[pos + 1], dir.to_string_lossy(), "the flag carries the folder");
+    // The step without it: no --protect among the arguments.
+    step.protected = None;
+    serve_step(&step, "write a.txt", &|_, _, _| {}, &|_| json!(null))
+        .expect("the completed turn ends the step");
+    let args = fs::read_to_string(t.root.join("args.txt")).unwrap();
+    assert!(
+        !args.lines().any(|line| line == "--protect"),
+        "no flag without a folder: {args}"
+    );
 }
 
 /// The frames of one turn after its receipt, in order: the status, the

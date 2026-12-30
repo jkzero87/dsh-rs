@@ -90,6 +90,10 @@ struct Args {
     /// carries and the session log records. Without it the run keeps
     /// [`live::MODEL`], so the request bytes and the log stay as they were.
     model: Option<String>,
+    /// `--protect DIR` (serve only, the two-agent run): the folder the
+    /// escalated calls may not point into — the original repo. Without it
+    /// nothing changes.
+    protect: Option<PathBuf>,
     task: String,
 }
 
@@ -293,6 +297,9 @@ fn run_serve(args: &Args) -> Result<(), String> {
         // Piece 11: the default snapshot root under the home; the binary
         // does not override it.
         snapshot_root: None,
+        // The protected folder (--protect DIR, the two-agent run): the
+        // binary passes it down; None keeps every request as today.
+        protect_dir: args.protect.clone(),
     };
     // stdin behind a mutex: the reader thread owns it, and `Stdin` itself
     // is not `Send`.
@@ -505,6 +512,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
         keep_thinking: false,
         fold_edits: true,
         model: None,
+        protect: None,
         task: String::new(),
     };
     let mut task_given = false;
@@ -530,7 +538,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
                 parsed.notebook = false;
             }
             "--cwd" | "--effort" | "--max-steps" | "--base-url" | "--sessions-dir"
-            | "--compact-at" | "--model" => {
+            | "--compact-at" | "--model" | "--protect" => {
                 let Some(value) = args.next() else {
                     return Err(format!("{arg} needs a value"));
                 };
@@ -538,6 +546,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
                     "--cwd" => parsed.cwd = PathBuf::from(value),
                     "--effort" => parsed.effort = value,
                     "--model" => parsed.model = Some(value),
+                    "--protect" => parsed.protect = Some(PathBuf::from(value)),
                     "--max-steps" => {
                         max_steps_given = true;
                         parsed.max_steps = value
@@ -574,6 +583,11 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Args, Strin
     if matches!(command, Command::Serve) && parsed.model.is_some() {
         return Err("--model is for exec".to_string());
     }
+    // `--protect` is serve's (the two-agent run): exec has no copies to
+    // protect, so the flag there is an error, not a silence.
+    if matches!(command, Command::Exec) && parsed.protect.is_some() {
+        return Err("--protect is for serve".to_string());
+    }
     // `serve` gets its own step default; `--max-steps` overrides both.
     if !max_steps_given && matches!(command, Command::Serve) {
         parsed.max_steps = SERVE_DEFAULT_MAX_STEPS;
@@ -587,7 +601,7 @@ fn usage() -> String {
      [--compact-at 107520] [--no-keep-user-messages] [--no-notebook] [--keep-thinking] \
      [--no-fold-edits] \"TASK\"\n\
      \x20      dsh-rs serve [--base-url http://127.0.0.1:8094/v1] \
-     [--max-steps 1000] [--sessions-dir DIR] [--compact-at 107520] \
+     [--max-steps 1000] [--sessions-dir DIR] [--compact-at 107520] [--protect DIR] \
      [--no-keep-user-messages] [--no-notebook] [--keep-thinking] [--no-fold-edits]"
         .to_string()
 }

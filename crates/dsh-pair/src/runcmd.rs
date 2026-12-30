@@ -30,7 +30,10 @@ const USAGE: &str = "usage: dsh-pair run [--repo DIR] [--home DIR] [--agent-bin 
 /// The `run` subcommand.
 pub fn cmd(args: Vec<String>) -> Result<(), String> {
     let (repo, home, bin, url_a, url_b, checks, limit_min, plan_path) = parse(&args)?;
-    let repo = Path::new(&repo);
+    // The absolute repo: the prompt rewrite of the copy steps matches the
+    // repo path in its absolute form.
+    let repo = std::path::absolute(repo.as_str())
+        .map_err(|e| format!("cannot make {} absolute: {e}", repo))?;
     let home = Path::new(&home);
     // Before anything starts and before the copies are touched, the two
     // engines must answer: each URL that starts with http:// gets a TCP
@@ -53,14 +56,14 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     }
     // Before anything starts: the main repo must be on branch main with no
     // changes in tracked files, naming them. Then nothing has been spent.
-    let branch = git(repo, &["branch", "--show-current"])?;
+    let branch = git(&repo, &["branch", "--show-current"])?;
     if branch.trim() != "main" {
         return Err(format!(
             "the main repo is not on branch main: it is on {}",
             branch.trim()
         ));
     }
-    let status = git(repo, &["status", "--porcelain"])?;
+    let status = git(&repo, &["status", "--porcelain"])?;
     let changes: Vec<String> = status
         .lines()
         .filter(|line| !line.starts_with("??"))
@@ -75,7 +78,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     let text = std::fs::read_to_string(&plan_path)
         .map_err(|e| format!("cannot read {}: {e}", plan_path))?;
     let plan = Plan::parse(&text).map_err(|faults| faults.join("\n"))?;
-    let hands = Hands::open(repo, home)?;
+    let hands = Hands::open(&repo, home)?;
     // A home cut halfway starts clean: a and b come back to branch main at
     // what the main repo has now, with nothing left over. Each copy first
     // fetches origin main, so the commit is there; reset then aborts a
@@ -114,6 +117,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         [url_a, url_b],
         home.to_path_buf(),
         Some(limit),
+        repo,
     );
     // events.jsonl starts empty in each run. The old result of a former run
     // goes away at this same point: this run has no result until pair::run
