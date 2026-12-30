@@ -75,7 +75,8 @@ A check runs inside the dsh-exec sandbox: the join copy is the working
 directory and the only writable root, with the scrubbed environment. When
 the run ends, the minutes, the tasks joined, the joins, the reviews, the
 fixes and the stopping reason print; the program exits 1 when the run
-stopped or a task is not joined.
+stopped or a task is not joined. The no-commit reason names the agent's
+last answer on one line, cut at 300 characters.
 
 Example — the run of the report example below; it has A and B write, review
 and join the plan's tasks in their own clones, checking before each join:
@@ -159,7 +160,9 @@ one coverage check before the run: on agent B's URL, the request is split
 into its parts and every part must have a task whose request says to do it,
 at most twice per run, a missing part going back to the planner as one fault
 each. The check never stops the run: no answer, an error or the 3-minute
-limit prints one warning on stderr and the plan goes on.
+limit prints one warning on stderr and the plan goes on. When the second
+coverage check still finds missing parts, the final text carries the line
+`not covered by the plan: <part>; <part>` on a line of its own.
 
 In a two-agent run the original repo is protected. Every prompt of a copy
 step of go and run — write, review, fix and the review rewrite — goes

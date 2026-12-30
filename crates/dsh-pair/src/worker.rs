@@ -55,7 +55,7 @@ impl PairWorker {
 }
 
 impl Worker for PairWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<(), String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         let prompt = self.in_copy(&write_prompt(&self.plan.brief(task.id)), copy);
         agent_step(
             &self.bin,
@@ -63,8 +63,7 @@ impl Worker for PairWorker {
             &self.urls[agent.index()],
             &prompt,
             self.limit,
-        )?;
-        Ok(())
+        )
     }
 
     fn review(
@@ -107,7 +106,7 @@ impl Worker for PairWorker {
         }
     }
 
-    fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<(), String> {
+    fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<String, String> {
         let prompt = self.in_copy(&fix_prompt(&self.plan.brief(task.id), report), copy);
         agent_step(
             &self.bin,
@@ -115,8 +114,7 @@ impl Worker for PairWorker {
             &self.urls[agent.index()],
             &prompt,
             self.limit,
-        )?;
-        Ok(())
+        )
     }
 }
 

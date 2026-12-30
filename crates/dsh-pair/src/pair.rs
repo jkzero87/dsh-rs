@@ -38,10 +38,11 @@ use crate::hands::{Check, Hands, Joined, Part};
 use crate::{Agent, Board, Join, Order, State, Task};
 
 /// What the model behind a pair does. The three calls block: the loop runs
-/// them with the lock released.
+/// them with the lock released. The Ok value of a write or a fix is the
+/// agent's answer text for that step, empty when there is none.
 pub trait Worker: Sync {
     /// Writes the task in the agent's copy.
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<(), String>;
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String>;
 
     /// Reviews the diff of the task in the agent's copy. None is clean;
     /// Some(report) has faults, and the report is kept for the fix.
@@ -55,7 +56,7 @@ pub trait Worker: Sync {
 
     /// Fixes the task in the agent's copy, from the report a review or a
     /// join left.
-    fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<(), String>;
+    fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<String, String>;
 }
 
 /// What a step is.
@@ -564,10 +565,13 @@ fn write_or_fix(
         Some(report) => worker.fix(agent, &copy, task, report),
         None => worker.write(agent, &copy, task),
     };
-    if let Err(e) = written {
-        let _ = hands.reset(agent, &start.commit);
-        return Outcome::Bad(format!("the worker failed: {e}"));
-    }
+    let answer = match written {
+        Ok(answer) => answer,
+        Err(e) => {
+            let _ = hands.reset(agent, &start.commit);
+            return Outcome::Bad(format!("the worker failed: {e}"));
+        }
+    };
     let work = match hands.work(agent, &start.commit) {
         Ok(work) => work,
         Err(e) => {
@@ -577,7 +581,12 @@ fn write_or_fix(
     };
     if work.commits == 0 {
         let _ = hands.reset(agent, &start.commit);
-        return Outcome::Bad("the worker left no commit".to_string());
+        // The reason names the last line the agent answered, when it has
+        // one; the answer itself never goes anywhere else.
+        return Outcome::Bad(match last_answer_line(&answer) {
+            Some(line) => format!("the worker left no commit; it said: {line}"),
+            None => "the worker left no commit".to_string(),
+        });
     }
     if !work.left.is_empty() {
         let _ = hands.reset(agent, &start.commit);
@@ -591,6 +600,17 @@ fn write_or_fix(
         files: work.files,
         head: work.head,
     }
+}
+
+/// The last non-empty line of the answer, trimmed and cut to at most 300
+/// characters; None when the answer has no non-empty line.
+fn last_answer_line(answer: &str) -> Option<String> {
+    let line = answer
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())?
+        .trim();
+    Some(line.chars().take(300).collect())
 }
 
 /// A worker failure: drop the task and count it. The second time for the

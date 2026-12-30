@@ -917,6 +917,56 @@ fn a_missing_part_goes_back_to_the_planner_and_the_corrected_plan_runs() {
     assert!(commits(&t.repo()) > 1, "the run did not commit");
 }
 
+/// "a second coverage check that still finds a missing part names it in
+/// the final text." Both coverage answers carry the same one missing part
+/// of the two-task plan the fake answers: the part goes back once, the
+/// corrected plan runs, and the final text carries one more line, "not
+/// covered by the plan: <part>", on a line of its own.
+#[test]
+fn a_second_coverage_check_that_still_finds_a_part_names_it_in_the_final_text() {
+    let t = Temp::new("coverage-final");
+    let missing = "{\"missing\":[{\"part\":\"the lamp row\",\"why\":\"no task computes it\"}]}";
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .env("FAKE_SERVE_COVER", missing)
+        .env("FAKE_SERVE_COVER_SECOND", missing)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // The planner was asked twice: the missing part went back once.
+    assert_eq!(
+        planner_replies(&lines),
+        2,
+        "the planner was not asked twice: {lines:?}"
+    );
+
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    let text = finals[0]["text"].as_str().unwrap_or_else(|| panic!("no final text: {finals:?}"));
+    assert!(
+        text.lines().any(|l| l == "not covered by the plan: the lamp row"),
+        "the final text has no line of its own for the missing part: {text}"
+    );
+    assert!(commits(&t.repo()) > 1, "the run did not commit");
+}
+
 /// "a failed coverage check does not stop the run." The fake answers the
 /// coverage check with plain text and no JSON: go prints one warning on
 /// stderr and the plan runs as it is, ok.
@@ -960,6 +1010,12 @@ fn a_failed_coverage_check_does_not_stop_the_run() {
     let finals = of_kind(&lines, "final");
     assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
     assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    // Coverage found nothing: the final text has no "not covered" line.
+    let text = finals[0]["text"].as_str().unwrap_or_else(|| panic!("no final text: {finals:?}"));
+    assert!(
+        !text.contains("not covered"),
+        "the final text names coverage that found nothing: {text}"
+    );
     assert!(commits(&t.repo()) > 1, "the run did not commit");
 }
 

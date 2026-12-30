@@ -228,14 +228,14 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
             return Err(text);
         }
     };
-    let plan = match planned {
+    let (plan, uncovered) = match planned {
         Planned::Answer(text) => {
             // The planner answered with a text, not a plan: go ends with
             // the text and no run.
             emit(&OutLine::Final { ok: true, text });
             return Ok(());
         }
-        Planned::Plan(plan) => plan,
+        Planned::Plan(plan, missing) => (plan, missing),
     };
     emit(&OutLine::Plan(
         serde_json::to_value(&plan).unwrap_or(Value::Null),
@@ -271,7 +271,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     let joined = (0..summary.board.len())
         .all(|t| summary.board.state(t) == crate::State::Joined);
     let ok = stopped.is_none() && joined;
-    let text = build_final_text(&plan, &summary, &check_commands, minutes, &stopped);
+    let text = build_final_text(&plan, &summary, &check_commands, minutes, &stopped, &uncovered);
     emit(&OutLine::Final {
         ok,
         text: text.clone(),
@@ -283,10 +283,12 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     }
 }
 
-/// What the planning phase ended with: the plan, or the answer text when
-/// the planner answered `{"answer": TEXT}` instead of a plan.
+/// What the planning phase ended with: the plan and the part names the
+/// second coverage check still finds missing (empty otherwise), or the
+/// answer text when the planner answered `{"answer": TEXT}` instead of a
+/// plan.
 enum Planned {
-    Plan(Plan),
+    Plan(Plan, Vec<String>),
     Answer(String),
 }
 
@@ -401,10 +403,10 @@ fn plan_phase(
                                 eprintln!(
                                     "dsh-pair: the coverage check did not answer, the plan goes on: {why}"
                                 );
-                                return Ok(Planned::Plan(plan));
+                                return Ok(Planned::Plan(plan, Vec::new()));
                             }
                             Coverage::Parts(missing) if missing.is_empty() => {
-                                return Ok(Planned::Plan(plan));
+                                return Ok(Planned::Plan(plan, Vec::new()));
                             }
                             Coverage::Parts(missing) if coverage < 2 => {
                                 // One fault for the planner, one per part,
@@ -425,20 +427,21 @@ fn plan_phase(
                             Coverage::Parts(missing) => {
                                 // The second check still finds something:
                                 // the plan goes on and one warning on
-                                // stderr names the parts.
-                                let list = missing
+                                // stderr names the parts; the names go with
+                                // the plan, for the final text.
+                                let names = missing
                                     .iter()
-                                    .map(|m| m.part.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join("; ");
+                                    .map(|m| m.part.clone())
+                                    .collect::<Vec<_>>();
+                                let list = names.join("; ");
                                 eprintln!(
                                     "dsh-pair: the coverage check still finds these parts, the plan goes on: {list}"
                                 );
-                                return Ok(Planned::Plan(plan));
+                                return Ok(Planned::Plan(plan, names));
                             }
                         }
                     } else {
-                        return Ok(Planned::Plan(plan));
+                        return Ok(Planned::Plan(plan, Vec::new()));
                     }
                 } else {
                     let fault = waiting_fault(&plan, &measure);
@@ -464,7 +467,7 @@ fn plan_phase(
                         "dsh-pair: the plan leaves one agent waiting, accepted anyway at best {:.2}x",
                         measure.best
                     );
-                    Ok(Planned::Plan(plan.clone()))
+                    Ok(Planned::Plan(plan.clone(), Vec::new()))
                 }
                 None => Err(fault),
             };
@@ -672,6 +675,7 @@ pub fn build_final_text(
     checks: &[String],
     minutes: f64,
     stopped: &Option<String>,
+    missing: &[String],
 ) -> String {
     let done: Vec<usize> = (0..summary.board.len())
         .filter(|&t| summary.board.state(t) == crate::State::Joined)
@@ -709,7 +713,16 @@ pub fn build_final_text(
         Some(why) => format!("stopped: {why}"),
         None => "ran to its end".to_string(),
     };
-    [tasks, checks, faults, minutes, why].join("\n")
+    let mut text = [tasks, checks, faults, minutes, why].join("\n");
+    // When the second coverage check still finds missing parts, the final
+    // text names them on one more line at the end.
+    if !missing.is_empty() {
+        text.push_str(&format!(
+            "\nnot covered by the plan: {}",
+            missing.join("; ")
+        ));
+    }
+    text
 }
 
 pub fn go_home(
@@ -894,10 +907,9 @@ impl ServeWorker {
 }
 
 impl Worker for ServeWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &crate::Task) -> Result<(), String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &crate::Task) -> Result<String, String> {
         let prompt = write_prompt(&self.plan.brief(task.id));
-        self.step(agent, copy, task.id, &prompt)?;
-        Ok(())
+        self.step(agent, copy, task.id, &prompt)
     }
 
     fn review(
@@ -925,10 +937,9 @@ impl Worker for ServeWorker {
         }
     }
 
-    fn fix(&self, agent: Agent, copy: &Path, task: &crate::Task, report: &str) -> Result<(), String> {
+    fn fix(&self, agent: Agent, copy: &Path, task: &crate::Task, report: &str) -> Result<String, String> {
         let prompt = fix_prompt(&self.plan.brief(task.id), report);
-        self.step(agent, copy, task.id, &prompt)?;
-        Ok(())
+        self.step(agent, copy, task.id, &prompt)
     }
 }
 

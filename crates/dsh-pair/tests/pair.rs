@@ -161,7 +161,7 @@ impl Script {
 }
 
 impl Worker for Script {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<(), String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if self.take_fail(task.id) {
             return Err("scripted failure".into());
         }
@@ -171,7 +171,7 @@ impl Worker for Script {
             &task.files[0],
             &format!("{} written by {agent:?}\n", task.id),
         );
-        Ok(())
+        Ok(String::new())
     }
 
     fn review(
@@ -185,7 +185,7 @@ impl Worker for Script {
         Ok(self.verdicts[task.id].clone())
     }
 
-    fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<(), String> {
+    fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<String, String> {
         if self.take_fail(task.id) {
             return Err("scripted failure".into());
         }
@@ -195,7 +195,7 @@ impl Worker for Script {
             &task.files[0],
             &format!("{} fixed by {agent:?}\n", task.id),
         );
-        Ok(())
+        Ok(String::new())
     }
 }
 
@@ -391,6 +391,91 @@ fn a_worker_that_fails_twice_on_a_task_stops_the_run_without_hanging() {
     );
 }
 
+/// A worker whose write answers the given text and commits nothing: the
+/// no-commit reason names the last non-empty line of the answer.
+struct NoCommitWorker {
+    answer: String,
+}
+
+impl Worker for NoCommitWorker {
+    fn write(&self, _agent: Agent, _copy: &Path, _task: &Task) -> Result<String, String> {
+        Ok(self.answer.clone())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+/// The run of a [`NoCommitWorker`] on one task, in its own thread, with the
+/// channel of the fails-twice test: a hang cannot block the suite.
+fn no_commit_run(answer: String, name: &'static str) -> String {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let t = Temp::new(name);
+        let (_main_repo, hands) = setup(&t);
+        let mut board = Board::new();
+        board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+        let worker = NoCommitWorker { answer };
+        let summary = run(&hands, board, &worker, &[], Duration::from_secs(60), |_| {}).unwrap();
+        tx.send(summary).unwrap();
+    });
+    let summary = match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(v) => v,
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("the run did not end in 60s"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the run thread died"),
+    };
+    summary.stopped.expect("the run did not stop")
+}
+
+#[test]
+fn the_no_commit_reason_names_the_last_line_of_the_answer() {
+    let stopped = no_commit_run(
+        "all set, nothing to commit\n".to_string(),
+        "no-commit-short",
+    );
+    assert!(
+        stopped.contains("the worker left no commit; it said: all set, nothing to commit"),
+        "reason was: {stopped}"
+    );
+}
+
+#[test]
+fn the_no_commit_reason_carries_only_300_characters_of_a_long_answer() {
+    let stopped = no_commit_run(format!("first line\n{}", "x".repeat(400)), "no-commit-long");
+    assert!(
+        stopped.contains(&format!("it said: {}", "x".repeat(300))),
+        "reason was: {stopped}"
+    );
+    assert!(
+        !stopped.contains(&"x".repeat(301)),
+        "the reason carries more than 300 characters: {stopped}"
+    );
+}
+
+#[test]
+fn the_no_commit_reason_stays_when_the_answer_has_no_line() {
+    let stopped = no_commit_run("\n   \n".to_string(), "no-commit-empty");
+    assert!(
+        stopped.contains("the worker left no commit"),
+        "reason was: {stopped}"
+    );
+    assert!(
+        !stopped.contains("it said"),
+        "the reason names an empty answer: {stopped}"
+    );
+}
+
 /// A gate that opens once: waiters block on the event, never on time; the
 /// limit only keeps a broken run from hanging the test.
 struct Gate {
@@ -441,7 +526,7 @@ struct JoinWindow {
 }
 
 impl Worker for JoinWindow {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<(), String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         if task.id == 1 {
             let first = self.first.lock().unwrap().is_none();
             if first {
@@ -457,7 +542,7 @@ impl Worker for JoinWindow {
             &task.files[0],
             &format!("{} written by {agent:?}\n", task.id),
         );
-        Ok(())
+        Ok(String::new())
     }
 
     fn review(
@@ -473,8 +558,8 @@ impl Worker for JoinWindow {
         Ok(None)
     }
 
-    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<(), String> {
-        Ok(())
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
     }
 }
 
@@ -534,7 +619,7 @@ fn a_join_of_an_approved_task_does_not_wait_for_the_workers_next_task() {
 struct TwoCommitWorker;
 
 impl Worker for TwoCommitWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<(), String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -545,7 +630,7 @@ impl Worker for TwoCommitWorker {
             &task.files[0],
             &format!("second line of {} written by {agent:?}\n", task.id),
         );
-        Ok(())
+        Ok(String::new())
     }
 
     fn review(
@@ -558,8 +643,8 @@ impl Worker for TwoCommitWorker {
         Ok(None)
     }
 
-    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<(), String> {
-        Ok(())
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
     }
 }
 
@@ -600,7 +685,7 @@ struct NoteWorker {
 }
 
 impl Worker for NoteWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<(), String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         append(
             copy,
             &task.files[0],
@@ -609,7 +694,7 @@ impl Worker for NoteWorker {
         if task.id == 1 {
             append(copy, "fail.marker", "x\n");
         }
-        Ok(())
+        Ok(String::new())
     }
 
     fn review(
@@ -622,7 +707,7 @@ impl Worker for NoteWorker {
         Ok(None)
     }
 
-    fn fix(&self, _agent: Agent, copy: &Path, _task: &Task, report: &str) -> Result<(), String> {
+    fn fix(&self, _agent: Agent, copy: &Path, _task: &Task, report: &str) -> Result<String, String> {
         self.reports.lock().unwrap().push(report.to_string());
         // The fix removes the marker, so the join passes the second time.
         let marker = copy.join("fail.marker");
@@ -631,7 +716,7 @@ impl Worker for NoteWorker {
             git(copy, &["add", "-A"]);
             git(copy, &["commit", "-qm", "remove marker"]);
         }
-        Ok(())
+        Ok(String::new())
     }
 }
 

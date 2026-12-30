@@ -271,7 +271,7 @@ struct HistoryWorker {
 }
 
 impl Worker for HistoryWorker {
-    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<(), String> {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
         let _ = agent;
         let hash = self
             .commits
@@ -280,7 +280,7 @@ impl Worker for HistoryWorker {
         let diff = diff(&self.repo, hash, &task.files)?;
         apply(copy, &diff)?;
         git(copy, &["commit", "-qm", &task.title])?;
-        Ok(())
+        Ok(String::new())
     }
 
     fn review(
@@ -294,7 +294,7 @@ impl Worker for HistoryWorker {
         Ok(None)
     }
 
-    fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<(), String> {
+    fn fix(&self, agent: Agent, copy: &Path, task: &Task, report: &str) -> Result<String, String> {
         let _ = (agent, report);
         // A join that conflicted: the real change is applied again on the
         // line update left on top of main.
