@@ -118,16 +118,42 @@ impl ChatView {
     /// (the shared [`crate::pair_state::agent_step_pair`]), when the item
     /// is one of the two. A single step, a closed step, a non-agent item
     /// or a step beside one of the same agent gives `None`.
+    ///
+    /// The partition is disjoint: three adjacent open steps (A, B, A — a
+    /// retry keeps the hand-opened first step open) pair the first two
+    /// and leave the third to draw alone, so no block is shared between
+    /// two pair rows.
     fn pair_at(&self, state: &ChatState, index: usize) -> Option<(usize, usize)> {
-        // The pair starting at `index` (items index, index + 1)…
-        if let Some(pair) = crate::pair_state::agent_step_pair(state, index) {
-            return Some(pair);
+        // The pair starting at `index` (items index, index + 1), when the
+        // item at `index` is free — not already the second half of the
+        // pair before it.
+        if crate::pair_state::agent_step_pair(state, index).is_some()
+            && !self.pair_consumed(state, index)
+        {
+            return crate::pair_state::agent_step_pair(state, index);
         }
-        // …or the pair ending at `index` (items index - 1, index).
+        // …or the pair ending at `index` (items index - 1, index), when
+        // that pair is drawn.
         if index >= 1 {
-            return crate::pair_state::agent_step_pair(state, index - 1);
+            if let Some(pair) = crate::pair_state::agent_step_pair(state, index - 1) {
+                if !self.pair_consumed(state, index - 1) {
+                    return Some(pair);
+                }
+            }
         }
         None
+    }
+
+    /// Whether the item at `index` is already paired with the item
+    /// before it in the disjoint partition: the pair starting at
+    /// `index - 1` is drawn (the item at `index - 1` is free), so the
+    /// item at `index` is its second half and starts no pair of its own.
+    fn pair_consumed(&self, state: &ChatState, index: usize) -> bool {
+        if index == 0 {
+            return false;
+        }
+        crate::pair_state::agent_step_pair(state, index - 1).is_some()
+            && !self.pair_consumed(state, index - 1)
     }
 
     fn inner_row_mark(&self, step: usize, inner: usize) -> RowMark {

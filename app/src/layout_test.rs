@@ -3825,6 +3825,68 @@ async fn pair_blocks_stack_when_the_column_is_narrow(cx: &mut TestAppContext) {
     );
 }
 
+/// Three adjacent open steps — A runs, the person hand-opens A's block,
+/// B runs, then A retries (the retry closes A's first step, but the
+/// hand-opened mark keeps it open) — partition into disjoint pairs: the
+/// first two draw as a pair and the third draws alone. Every agent step
+/// draws, and no block is drawn by two pair rows.
+#[gpui_kit::test]
+async fn three_adjacent_open_steps_draw_each_block_once(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.sidebar = false;
+            {
+                let state = view.active_state_mut().unwrap();
+                state.apply(super::state::AppMsg::Event(agent_pair_step(100, "A", 0, "one", "write", true)));
+                state.apply(super::state::AppMsg::Event(agent_pair_step(110, "B", 1, "two", "review", true)));
+                state.toggle_agent_step(0); // the person opens A's block by hand
+                state.apply(super::state::AppMsg::Event(agent_pair_step(120, "A", 0, "three", "write", true))); // A retries
+            }
+            view.scroller.update(cx, |s, cx| s.append(3, cx));
+            view
+        })
+    })
+    .await;
+    assert_regions_inside_window(&capture);
+    let bounds = capture.borrow();
+    for i in 0..3 {
+        assert!(
+            bounds.contains_key(&format!("agent-step-{i}")),
+            "agent step {i} was never drawn; captured: {:?}",
+            bounds.keys().collect::<Vec<_>>()
+        );
+    }
+    let mut drawn_by: HashMap<usize, usize> = HashMap::new();
+    for key in bounds.keys() {
+        if let Some(rest) = key.strip_prefix("agent-pair-") {
+            let (a, b) = rest.split_once('-').expect("pair key has a dash");
+            let first: usize = a.parse().expect("pair first index");
+            let second: usize = b.parse().expect("pair second index");
+            for &i in &[first, second] {
+                *drawn_by.entry(i).or_insert(0) += 1;
+            }
+        }
+    }
+    for (step, count) in &drawn_by {
+        assert!(
+            *count <= 1,
+            "agent step {step} is drawn by {count} pair rows ({drawn_by:?}) — a block must be drawn exactly once"
+        );
+    }
+    // The greedy partition of three adjacent open steps: items 0 and 1
+    // pair, item 2 draws alone.
+    assert!(
+        bounds.contains_key("agent-pair-0-1"),
+        "the pair of the first two steps was not drawn; captured: {:?}",
+        bounds.keys().collect::<Vec<_>>()
+    );
+}
+
 /// A finished agent step folds to its one line: the header is one
 /// line high and no inner row is drawn.
 #[gpui_kit::test]
