@@ -7,11 +7,12 @@ review faults, and join the work into the main repo — the checks run first,
 in a third clone, and the main repo takes the work only when they pass;
 `report` reads the minutes of a finished or running run.
 
-The program has three subcommands:
+The program has four subcommands:
 
 ```
 usage: dsh-pair plan --repo DIR --agent-bin FILE --url URL --out FILE "GOAL"
        dsh-pair run --repo DIR --home DIR --agent-bin FILE --url-a URL --url-b URL [--check "COMMAND"]... [--limit-min N] PLAN
+       dsh-pair go [--repo DIR] [--home DIR] [--agent-bin FILE] [--url-a URL] [--url-b URL] "GOAL"
        dsh-pair report --home DIR
 ```
 
@@ -122,6 +123,51 @@ agent is asked only to rewrite that answer in the right TRIED form,
 without opening files or running commands; a second answer that is not a
 verdict fails the review — the task is dropped and counted, and the
 second failure of the same task stops the run.
+
+## go
+
+It plans and runs one goal without stopping, over the wire: stdout carries
+only the wire, one compact JSON object per line — `plan`, `step`, `frame`
+and `final` — and everything else goes to stderr.
+
+```
+usage: dsh-pair go [--repo DIR] [--home DIR] [--agent-bin FILE] [--url-a URL] [--url-b URL] "GOAL"
+```
+
+| Option | What it is |
+| --- | --- |
+| `--repo DIR` | the repo; the current folder when missing |
+| `--home DIR` | the home; `$HOME/dsh-pair-home` when it holds a clone `a` whose git origin is this repo, else `$HOME/dsh-pair-homes/<repo-dir-name>-<16 hex of the FNV-1a 64 hash of the canonical repo path>` |
+| `--agent-bin FILE` | the agent program; `dsh-rs` next to the running program when missing |
+| `--url-a URL` | the model server URL of A, default http://127.0.0.1:8094/v1 |
+| `--url-b URL` | the model server URL of B, default http://127.0.0.1:8095/v1 |
+| `GOAL` | the one positional: the goal, in words; required |
+
+There is no `--check` and no `--limit-min`: the checks and the limit come
+from the repo's `.dsh-pair.json`, and the limit default is 60.
+
+The pre-checks come first, and nothing is spent before them: both engines
+must answer, and the main repo must be on branch `main` with no changes in
+tracked files. Then the home lock, `go.lock`: a second go in the same home
+refuses with an error and no wire. Then plan: the planner runs over the
+serve client on agent A's URL, at most 3 faults are sent back, and the repo
+is guarded. Then the run, exactly as `run` does it: write, review, fix —
+only from a report — and join.
+
+The planner prompt carries the question / no-work rule: when the request is
+a question or needs no change in files, the planner answers
+`{"answer": TEXT}` and go ends with that text as the final line, ok, exit
+0, and no run. Two replies with no JSON in a row end the run the same way,
+with the second reply's text.
+
+SIGTERM raises the stop flag and the monitor kills the children's process
+groups; the reason is `stopped by SIGTERM`. A step is refused at once while
+stopped, the final line goes ok:false and the program exits 1. Every Err
+prints `dsh-pair: <why>` on stderr and exits 1, and the final line carries
+the reason too.
+
+Task ids count from 0, a task's place in the list; a plan numbered from 1
+is converted by dropping 1 from every need and prove.
 
 ## report
 
