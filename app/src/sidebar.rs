@@ -1283,14 +1283,14 @@ pub(crate) const SIDEBAR_TITLE_COLUMN_OFFSET: f32 = 64.;
 
 /// The sidebar title's clamp (the sidebar cut task, Juan 2026-12-29): the
 /// title takes at most two lines and breaks between words; when the whole
-/// title does not fit the two lines, it ends with "…" after a whole word —
-/// the last whole word that fits with the ellipsis is kept and the rest
-/// goes. A single word longer than the line fits nowhere, so it is
-/// hard-cut to the line. `line_width` is the title column's width and
-/// `measure` gives one character's width in the title's font at the
-/// title's size. The walk sums character advances, which never
-/// under-estimates the shaped width, so a clamped title always fits the
-/// two lines it is given.
+/// title does not fit the two lines, it ends with "…". A word wider than
+/// the line is broken between characters — gpui's wrap_line breaks it at
+/// a grapheme boundary when no word boundary fits — so the title still
+/// uses its two lines; a word that fits in a line is never split.
+/// `line_width` is the title column's width and `measure` gives one
+/// character's width in the title's font at the title's size. The walk
+/// sums character advances, which never under-estimates the shaped width,
+/// so a clamped title always fits the two lines it is given.
 pub(crate) fn clamp_title(title: &str, line_width: f32, measure: impl Fn(char) -> f32) -> String {
     // The words with their widths and the width of the whitespace before
     // each (the separator from the previous word).
@@ -1329,18 +1329,37 @@ pub(crate) fn clamp_title(title: &str, line_width: f32, measure: impl Fn(char) -
             sep,
         });
     }
-    // Does the whole title fit the two lines? Greedy on words: every word
-    // leads with its separator, except the first; a word too wide for the
-    // line takes a line of its own.
+    // Does the whole title fit the two lines? The walk mirrors gpui's
+    // wrap_line: every word leads with its separator, except the first on
+    // its line; a word wider than the line starts a fresh line — gpui
+    // keeps the words before it at a word boundary — and is broken between
+    // characters, each piece carrying at most line_width.
     let mut lines = 1usize;
     let mut used = 0.;
-    for (ix, word) in words.iter().enumerate() {
-        let need = if ix == 0 { word.width } else { word.sep + word.width };
-        if used + need <= line_width {
-            used += need;
+    for word in words.iter() {
+        if word.width > line_width {
+            if used > 0. {
+                lines += 1;
+            }
+            let mut w = 0.;
+            for ch in word.text.chars() {
+                let cw = measure(ch);
+                if w > 0. && w + cw > line_width {
+                    lines += 1;
+                    w = cw;
+                } else {
+                    w += cw;
+                }
+            }
+            used = w;
         } else {
-            lines += 1;
-            used = word.width;
+            let need = if used == 0. { word.width } else { word.sep + word.width };
+            if used + need <= line_width {
+                used += need;
+            } else {
+                lines += 1;
+                used = word.width;
+            }
         }
     }
     if lines <= 2 {
@@ -1358,54 +1377,95 @@ pub(crate) fn clamp_title(title: &str, line_width: f32, measure: impl Fn(char) -
         used += need;
         first += 1;
     }
-    if first == 0 {
-        // The first word alone is longer than the line: hard-cut it.
-        let mut cut = String::new();
-        let mut w = 0.;
-        for ch in title.chars() {
-            if ch.is_whitespace() {
-                break;
-            }
-            let cw = measure(ch);
-            if w + cw > line_width {
-                break;
-            }
-            cut.push(ch);
-            w += cw;
-        }
-        return cut;
-    }
-    // Line 2: the whole words that fit with the ellipsis; when not even
-    // one does, line 2 goes and the ellipsis follows line 1's last word.
-    let budget = line_width - measure('…');
-    let mut second = 0usize;
-    let mut used = 0.;
-    let mut ix = first;
-    while ix < words.len() {
-        let word = &words[ix];
-        let need = if second == 0 { word.width } else { word.sep + word.width };
-        if used + need > budget {
-            break;
-        }
-        used += need;
-        second += 1;
-        ix += 1;
-    }
+    let ellipsis_w = measure('…');
+    let budget = line_width - ellipsis_w;
     let mut out = String::new();
+    if first == 0 {
+        // The first word is wider than the line: gpui breaks it between
+        // characters — line 1 keeps its longest character prefix, line 2
+        // the continuation up to the ellipsis, and the words after it
+        // while they fit. The pieces of the broken word join without a
+        // space.
+        let mut w = 0.;
+        let mut w2 = 0.;
+        let mut broken = false;
+        let mut word_ended = true;
+        for ch in words[0].text.chars() {
+            let cw = measure(ch);
+            if !broken {
+                if w == 0. || w + cw <= line_width {
+                    out.push(ch);
+                    w += cw;
+                    continue;
+                }
+                broken = true;
+            }
+            if w2 + cw <= budget {
+                out.push(ch);
+                w2 += cw;
+            } else {
+                word_ended = false;
+                break;
+            }
+        }
+        if word_ended {
+            // The word ended on line 2: the words after it can join.
+            for word in words[1..].iter() {
+                if word.width > line_width {
+                    break;
+                }
+                let need = word.sep + word.width;
+                if w2 + need > budget {
+                    break;
+                }
+                out.push(' ');
+                out.push_str(word.text);
+                w2 += need;
+            }
+        }
+        out.push('…');
+        return out;
+    }
     for (k, word) in words[..first].iter().enumerate() {
         if k > 0 {
             out.push(' ');
         }
         out.push_str(word.text);
     }
-    if second > 0 {
-        out.push(' ');
-        for (k, word) in words[first..first + second].iter().enumerate() {
-            if k > 0 {
-                out.push(' ');
+    // Line 2: the whole words that fit with the ellipsis; when not even
+    // one does, line 2 goes and the ellipsis follows line 1's last word.
+    // A word wider than the line that opens line 2 is broken between
+    // characters: its characters fill line 2 up to the ellipsis.
+    let mut second = String::new();
+    let mut used = 0.;
+    if first < words.len() && words[first].width > line_width {
+        for ch in words[first].text.chars() {
+            let cw = measure(ch);
+            if used + cw > budget {
+                break;
             }
-            out.push_str(word.text);
+            second.push(ch);
+            used += cw;
         }
+    } else {
+        let mut ix = first;
+        while ix < words.len() {
+            let word = &words[ix];
+            let need = if second.is_empty() { word.width } else { word.sep + word.width };
+            if used + need > budget {
+                break;
+            }
+            if !second.is_empty() {
+                second.push(' ');
+            }
+            second.push_str(word.text);
+            used += need;
+            ix += 1;
+        }
+    }
+    if !second.is_empty() {
+        out.push(' ');
+        out.push_str(&second);
     }
     out.push('…');
     out

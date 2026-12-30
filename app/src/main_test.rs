@@ -228,9 +228,32 @@ fn the_sidebar_title_clamps_to_two_lines_at_a_word_with_an_ellipsis() {
     // Not even one word of line 2 fits with the ellipsis ("cdef" is 40 px,
     // the budget is 30): line 2 goes and the ellipsis follows line 1.
     assert_eq!(clamp_title("ab cdef gh", line, measure), "ab…");
-    // A single word longer than the line fits nowhere: hard-cut to the
-    // line, no ellipsis.
-    assert_eq!(clamp_title("abcdefgh ij kl", line, measure), "abcd");
+    // A single word longer than the line is broken between characters:
+    // line 1 keeps "abcd", line 2 the continuation up to the ellipsis —
+    // "efgh" is 40 px and the budget is 30, so line 2 keeps "efg".
+    assert_eq!(clamp_title("abcdefgh ij kl", line, measure), "abcdefg…");
+    // The reported title (Juan 2026-12-29): "Review" is 60 px, wider
+    // than the line, so it breaks between characters — line 1 "Revi",
+    // line 2 the continuation "ew" — and the path that follows no longer
+    // fits with the ellipsis, so the title ends with "…".
+    assert_eq!(
+        clamp_title(
+            "Review /home/jkzero/dsh-rs/crates/dsh-agent/src/main.rs now",
+            line,
+            measure
+        ),
+        "Review…"
+    );
+    // The same path opening the title: line 1 keeps the first four
+    // characters ("/hom"), line 2 the continuation up to the ellipsis.
+    assert_eq!(
+        clamp_title(
+            "/home/jkzero/dsh-rs/crates/dsh-agent/src/main.rs now",
+            line,
+            measure
+        ),
+        "/home/j…"
+    );
 }
 
 #[test]
