@@ -18,10 +18,11 @@ use crate::state::{
 };
 
 /// One step of a two-agent turn: the agent, its task, the word of the
-/// step (`write`, `review`, `fix`, `join`, or `plan` for the planner's
-/// implicit step), the task title, the start and end times in epoch
-/// milliseconds, whether it is still running, and its own inner session
-/// state with the session's cwd.
+/// step (`write`, `review`, `fix`, `join`, or the implicit `plan` for
+/// the planner and `check` for the checker — [`implicit_step`]), the
+/// task title, the start and end times in epoch milliseconds, whether
+/// it is still running, and its own inner session state with the
+/// session's cwd.
 pub struct AgentStep {
     pub agent: String,
     #[cfg(test)]
@@ -266,13 +267,15 @@ impl crate::state::ChatState {
     }
 
     fn close_plan_steps(&mut self, ch: &mut Changes) {
+        // `pair/plan` closes both agents' implicit steps: the plan
+        // step of A and the check step of B ([`implicit_step`]).
         let keys: Vec<(String, Option<usize>)> = self
             .pair_open
             .iter()
             .filter(|(_, &index)| {
                 self.pair_steps
                     .get(&index)
-                    .is_some_and(|step| step.word == "plan")
+                    .is_some_and(|step| step.word == "plan" || step.word == "check")
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -326,7 +329,8 @@ impl crate::state::ChatState {
         }
     }
 
-    /// One `pair/plan`: close the plan step and fill the main todos
+    /// One `pair/plan`: close both agents' implicit steps — the plan
+    /// step of A and the check step of B — and fill the main todos
     /// with the tasks' titles, all pending.
     pub(crate) fn apply_pair_plan(&mut self, data: &Value, ch: &mut Changes) {
         self.close_plan_steps(ch);
@@ -355,13 +359,14 @@ impl crate::state::ChatState {
     }
 
     /// One `pair/event`: a `session.event` frame goes to the open step
-    /// of its agent AND task — with no open step, a plan step opens, but
-    /// only for a frame with `task: null` (the planner's frames); a frame
-    /// carrying a task with no open step, such as one that arrives
-    /// after its step ended, is ignored. `user/message`, the agent's
-    /// instructions, is dropped. Other methods are ignored. An inner
-    /// `assistant/message` also adds its usage to the main token
-    /// totals, once.
+    /// of its agent AND task — with no open step, an implicit step
+    /// opens ([`implicit_step`]: `plan · Planning` for A,
+    /// `check · Checking the plan` for B), but only for a frame with
+    /// `task: null`; a frame carrying a task with no open step, such as
+    /// one that arrives after its step ended, is ignored.
+    /// `user/message`, the agent's instructions, is dropped. Other
+    /// methods are ignored. An inner `assistant/message` also adds its
+    /// usage to the main token totals, once.
     pub(crate) fn apply_pair_event(&mut self, data: &Value, ch: &mut Changes) {
         let Some(agent) = data
             .get("agent")
@@ -391,12 +396,13 @@ impl crate::state::ChatState {
             Some(&index) => index,
             None => {
                 // Only a frame with `task: null` may open the implicit
-                // plan step; a frame with a task and no open step is
-                // late and is ignored.
+                // step; a frame with a task and no open step is late
+                // and is ignored.
                 if task.is_some() {
                     return;
                 }
-                self.open_agent_step(agent, None, "plan", "Planning", ch)
+                let (word, title) = implicit_step(agent);
+                self.open_agent_step(agent, None, word, title, ch)
             }
         };
         if let Some(step) = self.pair_steps.get_mut(&index) {
@@ -411,13 +417,13 @@ impl crate::state::ChatState {
     }
 
     /// One `session.delta` of an agent: it goes to the inner state of
-    /// the open step of its agent AND task, opening a plan step when
-    /// there is none — only when `task` is `None` (`task: null`), the
-    /// same rule as `pair/event`. A delta with a task and no open step
-    /// is late and is ignored. Returns the step's main item index, the
-    /// main `Changes` (an appended plan step, or an
-    /// `agent_steps_changed` mark) and the inner delta's effect, or
-    /// `None` when the delta was ignored.
+    /// the open step of its agent AND task, opening the implicit step
+    /// ([`implicit_step`]) when there is none — only when `task` is
+    /// `None` (`task: null`), the same rule as `pair/event`. A delta
+    /// with a task and no open step is late and is ignored. Returns the
+    /// step's main item index, the main `Changes` (an appended implicit
+    /// step, or an `agent_steps_changed` mark) and the inner delta's
+    /// effect, or `None` when the delta was ignored.
     pub fn apply_agent_delta(
         &mut self,
         agent: &str,
@@ -437,7 +443,8 @@ impl crate::state::ChatState {
                 if task.is_some() {
                     return None;
                 }
-                self.open_agent_step(agent, None, "plan", "Planning", &mut ch)
+                let (word, title) = implicit_step(agent);
+                self.open_agent_step(agent, None, word, title, &mut ch)
             }
         };
         let (inner_ch, effect) = match self.pair_steps.get_mut(&index) {
@@ -448,6 +455,19 @@ impl crate::state::ChatState {
             Self::note_agent_step_changed(&mut ch, index);
         }
         Some((index, ch, effect))
+    }
+}
+
+/// The word and title of the implicit step a task-null frame of
+/// `agent` opens ([`ChatState::apply_pair_event`],
+/// [`ChatState::apply_agent_delta`]): B checks the plan
+/// (`check · Checking the plan`), every other agent plans it
+/// (`plan · Planning`).
+fn implicit_step(agent: &str) -> (&'static str, &'static str) {
+    if agent == "B" {
+        ("check", "Checking the plan")
+    } else {
+        ("plan", "Planning")
     }
 }
 
@@ -1215,7 +1235,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(st.items.len(), 1);
-        // A task-null frame still opens the implicit plan step.
+        // B's task-null frame opens its implicit check step.
         st.apply(AppMsg::Event(pair_event(
             500,
             "B",
@@ -1223,7 +1243,142 @@ mod tests {
             assistant("planning", 1, 1, 0),
         )));
         assert_eq!(st.items.len(), 2);
-        assert_eq!(st.agent_step(1).unwrap().word, "plan");
+        assert_eq!(st.agent_step(1).unwrap().word, "check");
+    }
+
+    #[test]
+    fn each_agents_task_null_frame_opens_its_own_implicit_step() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        // A plans, B checks the plan: each opens its own implicit step.
+        st.apply(AppMsg::Event(pair_event(
+            200,
+            "A",
+            None,
+            assistant("planning", 1, 1, 0),
+        )));
+        st.apply(AppMsg::Event(pair_event(
+            300,
+            "B",
+            None,
+            assistant("checking", 1, 1, 0),
+        )));
+        assert_eq!(
+            agent_summaries(&st),
+            vec![
+                ("A".into(), "plan".into(), "Planning".into(), None, true),
+                (
+                    "B".into(),
+                    "check".into(),
+                    "Checking the plan".into(),
+                    None,
+                    true
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn pair_plan_closes_both_agents_implicit_steps() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_event(
+            200,
+            "A",
+            None,
+            assistant("planning", 1, 1, 0),
+        )));
+        st.apply(AppMsg::Event(pair_event(
+            300,
+            "B",
+            None,
+            assistant("checking", 1, 1, 0),
+        )));
+        st.apply(AppMsg::Event(env(
+            400,
+            "pair/plan",
+            json!({ "goal": "ship", "tasks": [{ "title": "one" }], "agent": "", "task": null }),
+        )));
+        // Both the plan step of A and the check step of B are closed.
+        for index in [0, 1] {
+            let step = st.agent_step(index).unwrap();
+            assert!(!step.running);
+            assert_eq!(step.end, Some(400));
+        }
+        assert!(st.pair_open.is_empty());
+    }
+
+    #[test]
+    fn a_second_check_after_a_correction_opens_no_third_step() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        // A plans, B checks; a correction round follows and each agent's
+        // frames arrive in its own open step — no third step opens.
+        st.apply(AppMsg::Event(pair_event(
+            200,
+            "A",
+            None,
+            assistant("plan one", 1, 1, 0),
+        )));
+        st.apply(AppMsg::Event(pair_event(
+            300,
+            "B",
+            None,
+            assistant("check one", 1, 1, 0),
+        )));
+        st.apply(AppMsg::Event(pair_event(
+            400,
+            "A",
+            None,
+            assistant("plan two", 1, 1, 0),
+        )));
+        st.apply(AppMsg::Event(pair_event(
+            500,
+            "B",
+            None,
+            assistant("check two", 1, 1, 0),
+        )));
+        assert_eq!(st.items.len(), 2);
+        assert_eq!(
+            agent_summaries(&st),
+            vec![
+                ("A".into(), "plan".into(), "Planning".into(), None, true),
+                (
+                    "B".into(),
+                    "check".into(),
+                    "Checking the plan".into(),
+                    None,
+                    true
+                ),
+            ]
+        );
+        // Each step's inner state holds both of its agent's messages.
+        let texts = |index: usize| {
+            st.agent_step(index)
+                .unwrap()
+                .inner
+                .items
+                .iter()
+                .map(|item| item.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(0), vec!["plan one".to_string(), "plan two".to_string()]);
+        assert_eq!(
+            texts(1),
+            vec!["check one".to_string(), "check two".to_string()]
+        );
+        // A following pair/plan closes both.
+        st.apply(AppMsg::Event(env(
+            600,
+            "pair/plan",
+            json!({ "goal": "ship", "tasks": [{ "title": "one" }], "agent": "", "task": null }),
+        )));
+        for index in [0, 1] {
+            let step = st.agent_step(index).unwrap();
+            assert!(!step.running);
+            assert_eq!(step.end, Some(600));
+        }
+        assert!(st.pair_open.is_empty());
     }
 
     #[test]
