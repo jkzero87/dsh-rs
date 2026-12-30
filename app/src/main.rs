@@ -753,6 +753,10 @@ struct ChatView {
     /// [`ChatView::ensure_needle_loop`] advances it toward its target,
     /// and the drawn value adds [`gauge::tremble`] when drawing only.
     needle: gauge::Needle,
+    /// The dock task: the second needle's spring during a two-agent turn —
+    /// the second open agent's needle. It rests at 0 outside a pair turn;
+    /// the single-agent path draws one needle only.
+    needle_b: gauge::Needle,
     /// The 2026-12-26 task: the needle loop's generation, as
     /// [`ChatView::tick_generation`] has: a superseded loop exits at its
     /// next wake, so at most one loop is ever notifying.
@@ -1042,6 +1046,7 @@ impl ChatView {
             // The 2026-12-26 task: the needle rests at 0 with no rate yet
             // (the number reads "—"), no loop alive, no sweep.
             needle: gauge::Needle::new(),
+            needle_b: gauge::Needle::new(),
             needle_generation: 0,
             needle_loop_alive: false,
             needle_last_target: 0.0,
@@ -1455,9 +1460,14 @@ impl ChatView {
         }
         let now = Instant::now();
         let target = self.needle_target(now);
+        // The dock task: the second needle's target — the second open
+        // agent's live rate, 0 with none; 0 outside a pair turn (the
+        // needle rests at 0, as today's needle rests at rate 0).
+        let pair = self.pair_live_rates(now);
+        let target_b = pair.map_or(0.0, |(_, b)| b.unwrap_or(0.0));
         // The 2026-12-26 task: the mode picks the spring — Sweep while
         // the ignition sweep runs, else Writing with a live rate, else
-        // Rest.
+        // Rest. The dock task: both needles advance with the same mode.
         let mode = if self.needle_sweep.is_some() {
             gauge::NeedleMode::Sweep
         } else if self.active_live_rate(now).is_some() {
@@ -1470,11 +1480,14 @@ impl ChatView {
         if cx.reduce_motion() || self.dock_narrow {
             self.needle.x = target;
             self.needle.v = 0.0;
+            self.needle_b.x = target_b;
+            self.needle_b.v = 0.0;
         } else {
             let elapsed = now
                 .checked_duration_since(self.needle_last)
                 .unwrap_or_default();
             self.needle.advance(target, elapsed, mode);
+            self.needle_b.advance(target_b, elapsed, mode);
         }
         self.needle_last = now;
         self.needle_last_target = target;
@@ -1490,13 +1503,30 @@ impl ChatView {
         let yin_motion = !cx.reduce_motion();
         self.yinyang_angle =
             yinyang::advance_angle(self.yinyang_angle, yin_elapsed, yin_running, yin_motion);
-        let still = self.active_live_rate(now).is_none()
-            && self.needle_sweep.is_none()
-            && (target - self.needle.x).abs() < 0.3
-            && self.needle.v.abs() < 0.5;
+        // The dock task: during a pair turn both needles rest before the
+        // loop exits — neither agent streams and both springs sit.
+        let still = match pair {
+            Some((live_a, live_b)) => {
+                live_a.is_none()
+                    && live_b.is_none()
+                    && self.needle_sweep.is_none()
+                    && (target - self.needle.x).abs() < 0.3
+                    && self.needle.v.abs() < 0.5
+                    && (target_b - self.needle_b.x).abs() < 0.3
+                    && self.needle_b.v.abs() < 0.5
+            }
+            None => self.active_live_rate(now).is_none()
+                && self.needle_sweep.is_none()
+                && (target - self.needle.x).abs() < 0.3
+                && self.needle.v.abs() < 0.5,
+        };
         if still {
             self.needle.x = target;
             self.needle.v = 0.0;
+            if pair.is_some() {
+                self.needle_b.x = target_b;
+                self.needle_b.v = 0.0;
+            }
             self.needle_loop_alive = false;
         }
         self.refresh_needle_number(now, still);
@@ -1516,12 +1546,19 @@ impl ChatView {
                     gauge::tremble_amplitude(live)
                 };
                 let tremble_t = self.needle_epoch.elapsed().as_secs_f32();
+                // The dock task: the second needle's drawn value — its
+                // spring's `x` plus the tremble, as today's drawn value;
+                // `None` outside a pair turn, so the sibling draws
+                // today's single needle.
+                let needle_b =
+                    pair.map(|_| self.needle_b.x + gauge::tremble(tremble_t, tremble_amp));
                 // The yin-yang task: the tick pushes the angle it just
                 // advanced, so the sibling draws the symbol turning —
                 // ChatView, cached behind, never renders for it.
                 let yin_angle = self.yinyang_angle;
                 needle.update(cx, move |n, cx| {
                     n.x = x;
+                    n.needle_b = needle_b;
                     n.number = number;
                     n.tremble_amp = tremble_amp;
                     n.tremble_t = tremble_t;
@@ -1554,6 +1591,13 @@ impl ChatView {
         if let Some(start) = self.needle_sweep {
             return sweep_target(now.duration_since(start).as_secs_f32());
         }
+        // The dock task: during a two-agent turn needle A rests on its
+        // own agent's rate — the second needle carries the second
+        // agent's (the tick advances it). An agent with no live rate
+        // rests at 0, as today's needle rests at rate 0.
+        if let Some((live_a, _)) = self.pair_live_rates(now) {
+            return live_a.unwrap_or(0.0);
+        }
         let Some(chat) = self.active_chat() else {
             return 0.0;
         };
@@ -1563,6 +1607,22 @@ impl ChatView {
     /// The active session's live rate at `now` — `None` with no session.
     fn active_live_rate(&self, now: Instant) -> Option<f32> {
         self.active_chat()?.state.live_rate(now)
+    }
+
+    /// The dock task: the two open agents' live rates at `now` — the
+    /// first and the second by agent name (A first), `None` for an agent
+    /// the events give no rate. `None` when the active session has no
+    /// open step (no two-agent turn).
+    fn pair_live_rates(&self, now: Instant) -> Option<(Option<f32>, Option<f32>)> {
+        let chat = self.active_chat()?;
+        if chat.state.pair_open.is_empty() {
+            return None;
+        }
+        let values = pair_state::open_agent_dock_values(&chat.state, now);
+        Some((
+            values.first().and_then(|v| v.speed),
+            values.get(1).and_then(|v| v.speed),
+        ))
     }
 
     /// The 2026-12-26 task: after a session event that can move the
@@ -1596,6 +1656,26 @@ impl ChatView {
             return;
         }
         self.needle_number_at = now;
+        // The dock task: during a two-agent turn the number is the sum of
+        // the two agents' rates — [`gauge::pair_number`]; "—" when
+        // neither streams and no finished step gave the session a rate.
+        if let Some((live_a, live_b)) = self.pair_live_rates(now) {
+            let has_rate = live_a.is_some()
+                || live_b.is_some()
+                || self
+                    .active_chat()
+                    .is_some_and(|chat| chat.state.tok_per_s.is_some());
+            self.needle_number = if !has_rate {
+                None
+            } else if let Some(sum) = gauge::pair_number(live_a, live_b) {
+                Some(sum)
+            } else {
+                // Neither streams but a finished step gave the session a
+                // rate: the number follows needle A's `x` down, as today.
+                Some(self.needle.x.round().max(0.0) as u32)
+            };
+            return;
+        }
         // With no rate yet — no live rate and no finished step — the
         // number reads "—".
         let has_rate = self
@@ -2584,6 +2664,11 @@ impl ChatView {
         let target = self.needle_target(now);
         self.needle.x = target;
         self.needle.v = 0.0;
+        // The dock task: the second needle jumps with it — its agent's
+        // rate during a pair turn, 0 outside one.
+        let target_b = self.pair_live_rates(now).map_or(0.0, |(_, b)| b.unwrap_or(0.0));
+        self.needle_b.x = target_b;
+        self.needle_b.v = 0.0;
         self.needle_last = now;
         self.needle_last_target = target;
         self.refresh_needle_number(now, true);
@@ -3205,6 +3290,11 @@ impl Render for ChatView {
                 gauge::tremble_amplitude(live)
             };
             let tremble_t = self.needle_epoch.elapsed().as_secs_f32();
+            // The dock task: the second needle's drawn value — its
+            // spring's `x` plus the tremble; `None` outside a pair turn.
+            let needle_b = self
+                .pair_live_rates(Instant::now())
+                .map(|_| self.needle_b.x + gauge::tremble(tremble_t, tremble_amp));
             // The yin-yang task (Juan 2026-12-28): the symbol's state the
             // sibling draws over the title-bar cell — the angle every
             // render writes here and every tick pushes, the apart flag,
@@ -3224,6 +3314,7 @@ impl Render for ChatView {
             needle.update(cx, move |n, _| {
                 n.on_top = needle_on_top;
                 n.x = x;
+                n.needle_b = needle_b;
                 n.number = number;
                 n.tremble_amp = tremble_amp;
                 n.tremble_t = tremble_t;

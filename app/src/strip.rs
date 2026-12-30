@@ -662,6 +662,76 @@ pub(crate) fn strip_separator() -> Div {
     div().w_px().bg(theme::dock_cell_sep())
 }
 
+/// The dock task: one agent's share of a row — the value the events
+/// carry, `None` when they do not. The lamp is session-level and the
+/// events carry no per-agent lamp, so it always reads `None` — the row
+/// shows "A — · B —" and the session's own lamp element stays as today.
+fn pair_agent_share(v: &pair_state::AgentDockValues, key: &str) -> Option<String> {
+    match key {
+        "speed" => v.speed.map(|r| (r.round().max(0.0) as u32).to_string()),
+        "cache" => v.cache.map(|c| format!("{c}%")),
+        "steps" => v.steps.map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+/// The dock task: one row's joined value — "A <value> · B <value>", each
+/// open agent's share from [`pair_agent_share`], "—" where the events
+/// carry none.
+fn pair_join(values: &[pair_state::AgentDockValues], key: &str) -> String {
+    values
+        .iter()
+        .map(|v| match pair_agent_share(v, key) {
+            Some(text) => format!("{} {text}", v.agent),
+            None => format!("{} —", v.agent),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// The dock task: one row of the wide dock's SPEED column during a
+/// two-agent turn — the name at the left edge, the "A … · B …" join at
+/// the right: Dosis, the dock's detail size, the name muted, the join in
+/// the gauge text. The row keeps the column's width, so the join never
+/// cuts.
+fn pair_detail_row(
+    key: &str,
+    name: &str,
+    value: String,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    div()
+        .on_prepaint(probe_hook(probe, format!("cell-speed-{key}-row")))
+        .w_full()
+        .h(px(38.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .on_prepaint(probe_hook(probe, format!("cell-speed-{key}-name")))
+                .whitespace_nowrap()
+                .font_family(theme::DOSSIS_FAMILY)
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(theme::DOCK_DETAIL_SIZE)
+                .line_height(px(38.))
+                .text_color(theme::dock_cell_muted())
+                .child(name.to_string()),
+        )
+        .child(
+            div()
+                .on_prepaint(probe_hook(probe, format!("cell-speed-{key}-value")))
+                .whitespace_nowrap()
+                .font_family(theme::DOSSIS_FAMILY)
+                .font_weight(FontWeight::BOLD)
+                .text_size(theme::DOCK_DETAIL_SIZE)
+                .line_height(px(38.))
+                .text_color(theme::gauge_text())
+                .child(value),
+        )
+}
+
 /// The 2026-12-26 design task: the wide dock's SPEED cell — a row, centred
 /// vertically, 420 px wide with the dock's 18 px of padding at both sides:
 /// the 200 px gauge at the left, an 18 px gap and the column with the rest
@@ -686,12 +756,22 @@ pub(crate) fn strip_separator() -> Div {
 ///    column), 4 px and the chart ([`strip_columns_chart`]) at 38 px, as
 ///    wide as the column.
 ///
+/// The dock task: during a two-agent turn (`pair` carries the open
+/// agents' values) the column shows the agents' values instead — speed,
+/// cache, steps and the lamp, one row each, 38 px tall, the name at the
+/// left edge and the "A … · B …" join at the right in the dock's detail
+/// size, the CONTEXT cell's context line's pattern; the chart block gives
+/// its space to the rows. The session's own lamp element stays as today.
+///
 /// The row is tall enough for the 200 px gauge — the gauge is the tallest
 /// item, so the row is never under it. The narrow dock keeps the three-row
 /// cell instead.
 #[allow(clippy::too_many_arguments)]
 fn speed_gauge_row(
     needle_rate: f32,
+    // The dock task: the second needle's spring `x` during a two-agent
+    // turn; `None` draws today's single needle.
+    needle_b_x: Option<f32>,
     number: Option<u32>,
     tremble_amp: f32,
     needle_t: f32,
@@ -699,6 +779,10 @@ fn speed_gauge_row(
     cache: Option<u8>,
     tokens_written: u64,
     step_rates: &[u32],
+    // The dock task: the open agents' values during a two-agent turn —
+    // the column's rows show them, "A … · B …"; `None` keeps today's
+    // avg/cache rows and the chart.
+    pair: Option<&[pair_state::AgentDockValues]>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     window: &Window,
     // The 2026-12-26 task: the lamp in the corner beside the dial — the
@@ -720,11 +804,13 @@ fn speed_gauge_row(
     needle_layers: bool,
 ) -> Div {
     // The 2026-12-26 task: the drawn value — `x` plus the tremble, added
-    // only when drawing, never to `x`.
+    // only when drawing, never to `x`. The dock task: the second needle's
+    // drawn value rides with it during a two-agent turn.
     let drawn = needle_rate + crate::gauge::tremble(needle_t, tremble_amp);
+    let drawn_b = needle_b_x.map(|x| x + crate::gauge::tremble(needle_t, tremble_amp));
     // The gauge at the left of the row; it never shrinks.
     let gauge_el =
-        crate::gauge::gauge(drawn, number, avg, tokens_written, window, probe, needle_layers)
+        crate::gauge::gauge(drawn, drawn_b, number, avg, tokens_written, window, probe, needle_layers)
             .flex_shrink_0();
 
     // The rows' fonts and their baseline offsets, from the window's own
@@ -831,29 +917,41 @@ fn speed_gauge_row(
                 .text_color(theme::dock_cell_speed_color())
                 .child("SPEED"),
         )
-        // Block 2: the two rows of 40 px, one under the other, no gap.
+        // Block 2: the two rows of 40 px, one under the other, no gap —
+        // the dock task: during a two-agent turn, four rows of 38 px, one
+        // per agent value ("A … · B …"), the block below giving its space
+        // to the rows.
         .child(
             div()
                 .flex()
                 .flex_col()
-                .child(speed_detail_row(
-                    "avg",
-                    "avg",
-                    name_top,
-                    avg_value,
-                    value_top,
-                    Some(avg_mark.into_any_element()),
-                    probe,
-                ))
-                .child(speed_detail_row(
-                    "cache",
-                    "cache",
-                    name_top,
-                    cache_value,
-                    value_top,
-                    None,
-                    probe,
-                )),
+                .when(pair.is_none(), |this| {
+                    this.child(speed_detail_row(
+                        "avg",
+                        "avg",
+                        name_top,
+                        avg_value,
+                        value_top,
+                        Some(avg_mark.into_any_element()),
+                        probe,
+                    ))
+                    .child(speed_detail_row(
+                        "cache",
+                        "cache",
+                        name_top,
+                        cache_value,
+                        value_top,
+                        None,
+                        probe,
+                    ))
+                })
+                .when_some(pair, |this, values| {
+                    this.children(
+                        ["speed", "cache", "steps", "lamp"]
+                            .into_iter()
+                            .map(|key| pair_detail_row(key, key, pair_join(values, key), probe)),
+                    )
+                }),
         )
         // Block 3: the caption "last 30 steps" — 14 px, line height 18,
         // centred in the column — 4 px, then the chart at 38 px, as wide
@@ -861,12 +959,15 @@ fn speed_gauge_row(
         // and the chart give their place to the sentence of the lamp's
         // tooltip — 14 px, centred, at most three lines, the rest cut with
         // "...". The block keeps the 60 px the caption and the chart
-        // filled (18 + 4 + 38), so nothing else moves.
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .when(label.is_none(), |this| {
+        // filled (18 + 4 + 38), so nothing else moves. The dock task:
+        // during a two-agent turn the block gives its space to the rows
+        // above.
+        .when(pair.is_none(), |this| {
+            this.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .when(label.is_none(), |this| {
                     this.child(
                         div()
                             .on_prepaint(probe_hook(probe, "cell-speed-caption".into()))
@@ -919,7 +1020,8 @@ fn speed_gauge_row(
                             ),
                     )
                 }),
-        );
+            )
+        });
 
     // The 2026-12-26 task: with a label, the label takes the phase time's
     // place at the bottom left corner; without one, the time stands as
@@ -2372,15 +2474,38 @@ impl ChatView {
         // The 2026-12-26 task: the needle's tremble — added only when
         // drawing: 2.5 while there is a live rate, 0 without one — also
         // while a turn runs; no tremble under `App::reduce_motion()`.
-        let live = self
-            .active_chat()
-            .and_then(|chat| chat.state.live_rate(Instant::now()));
+        // The dock task: the two open agents' live rates — during a
+        // two-agent turn the second needle rides with the first, and the
+        // cells' rows show the agents' values. The wide dock only: the
+        // narrow dock has no gauge, as today.
+        let pair_rates = if narrow {
+            None
+        } else {
+            self.pair_live_rates(Instant::now())
+        };
+        let live = match pair_rates {
+            Some((a, b)) => a.or(b),
+            None => self
+                .active_chat()
+                .and_then(|chat| chat.state.live_rate(Instant::now())),
+        };
         let tremble_amp = if motion {
             crate::gauge::tremble_amplitude(live)
         } else {
             0.0
         };
         let needle_t = self.needle_epoch.elapsed().as_secs_f32();
+        // The dock task: the second needle's spring `x` and the open
+        // agents' values, `None` outside a two-agent turn.
+        let needle_b_x = pair_rates.map(|_| self.needle_b.x);
+        let pair_values = if narrow {
+            None
+        } else {
+            self.active_chat()
+                .map(|chat| pair_state::open_agent_dock_values(&chat.state, Instant::now()))
+                // No open step: today's rows, not an empty pair.
+                .filter(|values| !values.is_empty())
+        };
         // The 2026-12-26 task: the lamp in the SPEED cell — its state comes
         // from the last `session/pulse` answer, its age, the model server's
         // state and the approval wait ([`crate::pulse::lamp_state`]), then
@@ -2470,6 +2595,9 @@ impl ChatView {
         } else {
             speed_gauge_row(
                 self.needle.x,
+                // The dock task: the second needle's spring `x` during a
+                // two-agent turn; `None` draws today's single needle.
+                needle_b_x,
                 self.needle_number,
                 tremble_amp,
                 needle_t,
@@ -2477,6 +2605,9 @@ impl ChatView {
                 cache_percent,
                 tokens_written,
                 &step_rates,
+                // The dock task: the open agents' values during a
+                // two-agent turn; `None` keeps today's rows.
+                pair_values.as_deref(),
                 &probe,
                 window,
                 // The lamp: [`speed_gauge_row`] places it absolute in the

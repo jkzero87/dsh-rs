@@ -70,6 +70,11 @@ pub struct NeedleView {
     /// The needle's `x` in tok/s — the spring's value, never the drawn
     /// one: the tremble is added here when drawing, as gauge.rs does.
     pub(crate) x: f32,
+    /// The dock task: the second needle's drawn x during a two-agent
+    /// turn — the spring's `x` plus the tremble, as today's drawn value;
+    /// ChatView's tick pushes it while this view is on top. `None` draws
+    /// today's single needle.
+    pub(crate) needle_b: Option<f32>,
     /// The rate number under the needle — with a live rate the real
     /// rate, without one the needle's `x` rounded; throttled by
     /// ChatView; `None` reads "—" with no rate yet.
@@ -103,6 +108,7 @@ impl NeedleView {
         Self {
             on_top: false,
             x: 0.0,
+            needle_b: None,
             number: None,
             tremble_amp: 0.0,
             tremble_t: 0.0,
@@ -126,11 +132,12 @@ impl Render for NeedleView {
             .size_full()
             .child(canvas(
                 move |_bounds, window, cx| {
-                    let (on_top, drawn, number, yin_angle, yin_apart, yin_cards) = {
+                    let (on_top, drawn, drawn_b, number, yin_angle, yin_apart, yin_cards) = {
                         let n = needle.read(cx);
                         (
                             n.on_top,
                             n.x + gauge::tremble(n.tremble_t, n.tremble_amp),
+                            n.needle_b,
                             n.number,
                             n.yinyang_angle,
                             n.yinyang_apart,
@@ -156,7 +163,7 @@ impl Render for NeedleView {
                     // The element carries no mouse listeners: no clicks,
                     // no hover — events pass through to the chat behind.
                     let mut root = div().relative().size_full();
-                    let layers = needle_layers(drawn, number, window);
+                    let layers = needle_layers(drawn, drawn_b, number, window);
                     // The marker the tests read: the box the needle sits in,
                     // written from the element's own bounds in its prepaint —
                     // not by hand from the gauge's bounds, which would say
@@ -257,22 +264,29 @@ impl Render for NeedleView {
 /// 6 — in the gauge's 200 x 200 local coordinates, the geometry gauge.rs
 /// builds. The caller lays them out and prepaints them at the gauge's
 /// origin; ChatView draws the face, the average mark and the odometer.
-fn needle_layers(drawn: f32, number: Option<u32>, window: &Window) -> AnyElement {
+fn needle_layers(drawn: f32, drawn_b: Option<f32>, number: Option<u32>, window: &Window) -> AnyElement {
     // Layer 3: the needle's polygon, as gauge.rs builds it — offsets from
-    // the centre, rotated by the drawn value's angle, y down.
-    let needle_polygon = gauge::rotated_polygon(
-        &[(0.0, -76.0), (3.0, 0.0), (2.0, 9.0), (-2.0, 9.0), (-3.0, 0.0)],
-        gauge::needle_angle(drawn),
-    );
+    // the centre, rotated by the drawn value's angle, y down. The dock
+    // task: during a two-agent turn a second needle of the same shape
+    // rides over the first — A in the app's cyan, B in the app's
+    // magenta; `drawn_b` None keeps today's single needle in the gauge
+    // needle's colour.
+    let needle_color = if drawn_b.is_some() {
+        theme::nn_cyan()
+    } else {
+        theme::gauge_needle()
+    };
+    let needle_polygon =
+        gauge::rotated_polygon(&gauge::NEEDLE_POLYGON, gauge::needle_angle(drawn));
+    let needle_b_polygon =
+        drawn_b.map(|x| gauge::rotated_polygon(&gauge::NEEDLE_POLYGON, gauge::needle_angle(x)));
     let needle_el = canvas(
         move |_, _, _| {},
         move |bounds, _state, window, _| {
-            gauge::fill_polygon(
-                window,
-                &needle_polygon,
-                bounds.origin,
-                theme::gauge_needle(),
-            );
+            gauge::fill_polygon(window, &needle_polygon, bounds.origin, needle_color);
+            if let Some(pts) = &needle_b_polygon {
+                gauge::fill_polygon(window, pts, bounds.origin, theme::nn_magenta());
+            }
         },
     )
     .absolute()

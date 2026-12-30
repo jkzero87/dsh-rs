@@ -18,6 +18,29 @@ pub fn needle_angle(rate: f32) -> f32 {
     -135.0 + 270.0 * rate.clamp(0.0, 400.0) / 400.0
 }
 
+/// The dock task: the two open agents' needle angles during a two-agent
+/// turn — (A's, B's), each its own agent's rate mapped by [`needle_angle`],
+/// so each needle moves at the speed of its own agent.
+pub fn pair_needle_angles(rate_a: f32, rate_b: f32) -> (f32, f32) {
+    (needle_angle(rate_a), needle_angle(rate_b))
+}
+
+/// The dock task: the gauge's centre number during a two-agent turn — the
+/// sum of the two agents' rates that stream, rounded; `None` when neither
+/// streams (the number reads "—"). An agent with no live rate adds
+/// nothing.
+pub fn pair_number(live_a: Option<f32>, live_b: Option<f32>) -> Option<u32> {
+    let mut total = 0.0f32;
+    let mut any = false;
+    for live in [live_a, live_b] {
+        if let Some(rate) = live {
+            total += rate;
+            any = true;
+        }
+    }
+    any.then(|| total.round().max(0.0) as u32)
+}
+
 /// The 2026-12-26 task: the SPEED needle's spring — the analog needle.
 /// `x` is the needle's position in tok/s, `v` its speed. The mode picks
 /// the spring's figures: Writing (a live rate) W = 5.0, Z = 0.95, the
@@ -139,6 +162,12 @@ pub fn text_baseline(ascent: f32, descent: f32, line_height: f32) -> f32 {
 /// The gauge's centre within its 200 x 200 box.
 const CENTRE: f32 = 100.0;
 
+/// The dock task: the needle's polygon — offsets from the centre, y down.
+/// The second needle of a two-agent turn is the same shape, drawn through
+/// [`rotated_polygon`] like the first.
+pub(crate) const NEEDLE_POLYGON: [(f32, f32); 5] =
+    [(0.0, -76.0), (3.0, 0.0), (2.0, 9.0), (-2.0, 9.0), (-3.0, 0.0)];
+
 /// Rotates the polygon `pts` (offsets from the centre, y down) by
 /// `angle_deg` and places it in the gauge's 200 x 200 local coordinates
 /// (the centre at (100, 100)).
@@ -184,7 +213,11 @@ pub(crate) fn fill_polygon(
 /// 2. the average mark, only when there is an average;
 /// 3. the needle — at `needle_rate`, the drawn value: the spring's `x`
 ///    plus the tremble (the 2026-12-26 task), which the caller adds
-///    here only, never to `x`. [`needle_angle`] clamps to 0..400;
+///    here only, never to `x`. [`needle_angle`] clamps to 0..400.
+///    The dock task: `needle_b` is the second needle's drawn value
+///    during a two-agent turn — the same shape over the first, A in the
+///    app's cyan and B in the app's magenta; `None` draws today's single
+///    needle in the gauge needle's colour;
 /// 4. the number, bold 22 px, centred on x=100, baseline y=130 — with a
 ///    live rate the real rate (the target); without one, and during the
 ///    sweep, the needle's own `x` rounded, without the tremble, so it
@@ -195,6 +228,9 @@ pub(crate) fn fill_polygon(
 /// 6. the hub cap (`gauge_cap.png`, 24 x 24, at (88, 88)).
 pub(crate) fn gauge(
     needle_rate: f32,
+    // The dock task: the second needle's drawn value during a two-agent
+    // turn; `None` draws today's single needle.
+    needle_b: Option<f32>,
     number: Option<u32>,
     avg: Option<u32>,
     tokens_written: u64,
@@ -222,17 +258,26 @@ pub(crate) fn gauge(
     });
     // Layer 3: the needle's polygon — its tail stops under the hub cap —
     // only when this gauge draws it; the needle's own view draws it
-    // otherwise.
-    let needle_polygon = needle_layers.then(|| {
-        rotated_polygon(
-            &[(0.0, -76.0), (3.0, 0.0), (2.0, 9.0), (-2.0, 9.0), (-3.0, 0.0)],
-            needle_ang,
-        )
-    });
+    // otherwise. The dock task: during a two-agent turn a second needle
+    // of the same shape rides over the first — A in the app's cyan, B in
+    // the app's magenta; `needle_b` None keeps today's single needle in
+    // the gauge needle's colour.
+    let pair = needle_b.is_some();
+    let needle_color = if pair {
+        theme::nn_cyan()
+    } else {
+        theme::gauge_needle()
+    };
+    let needle_polygon =
+        needle_layers.then(|| rotated_polygon(&NEEDLE_POLYGON, needle_ang));
+    let needle_b_polygon = needle_b
+        .filter(|_| needle_layers)
+        .map(|x| rotated_polygon(&NEEDLE_POLYGON, needle_angle(x)));
 
     // Layers 2 and 3 share one canvas: the average mark first, then the
-    // needle over it. The paint callback works in window space, so the
-    // gauge-local points are offset by the canvas's origin.
+    // needle over it, then the second needle over both. The paint
+    // callback works in window space, so the gauge-local points are
+    // offset by the canvas's origin.
     let canvas_el = canvas(
         move |_, _, _| {},
         move |bounds, _state, window, _| {
@@ -241,7 +286,10 @@ pub(crate) fn gauge(
                 fill_polygon(window, pts, origin, theme::gauge_avg_mark());
             }
             if let Some(pts) = &needle_polygon {
-                fill_polygon(window, pts, origin, theme::gauge_needle());
+                fill_polygon(window, pts, origin, needle_color);
+            }
+            if let Some(pts) = &needle_b_polygon {
+                fill_polygon(window, pts, origin, theme::nn_magenta());
             }
         },
     )
@@ -393,8 +441,8 @@ mod tests {
     // `test` macro would shadow the built-in `#[test]` (the note at the top
     // of layout_test.rs).
     use super::{
-        is_thousands_digit, needle_angle, odometer_text, text_baseline, tremble, tremble_amplitude,
-        Needle, NeedleMode,
+        is_thousands_digit, needle_angle, odometer_text, pair_needle_angles, pair_number,
+        text_baseline, tremble, tremble_amplitude, Needle, NeedleMode,
     };
     use std::time::Duration;
 
@@ -413,6 +461,27 @@ mod tests {
             needle_angle(500.0)
         );
         assert!(near(needle_angle(190.0), -6.75), "rate 190: {}", needle_angle(190.0));
+    }
+
+    /// The dock task: during a two-agent turn the two needle angles are
+    /// each agent's own rate mapped by [`needle_angle`].
+    #[test]
+    fn pair_needle_angles_gives_each_agent_its_own_angle() {
+        assert_eq!(
+            pair_needle_angles(120.0, 80.0),
+            (needle_angle(120.0), needle_angle(80.0))
+        );
+    }
+
+    /// The dock task: the centre number is the sum of the rates that
+    /// stream — `None` when neither streams, the one rate when a single
+    /// agent streams.
+    #[test]
+    fn pair_number_sums_the_rates_that_stream() {
+        assert_eq!(pair_number(Some(120.0), Some(80.0)), Some(200));
+        assert_eq!(pair_number(None, None), None);
+        assert_eq!(pair_number(Some(120.0), None), Some(120));
+        assert_eq!(pair_number(None, Some(80.0)), Some(80));
     }
 
     /// New dock step 2/3: the odometer shows the last 6 digits of the
