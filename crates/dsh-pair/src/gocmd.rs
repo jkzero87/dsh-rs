@@ -216,8 +216,20 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         let approvals = Arc::clone(&approvals);
         thread::spawn(move || stdin_reader(approvals));
     }
-    // The plan, through the serve client, with the planner fault loop.
-    let planned = match plan_phase(repo, &bin, &url_a, &url_b, &home, &goal, &approvals) {
+    // The plan: a goal already divided into TASK blocks plans itself in
+    // [`crate::direct`] — no planner call and no coverage check — and
+    // goes straight to the run below. Ok(None) leaves the goal to
+    // plan_phase; an Err names the reason on one stderr line and the
+    // planner plans it as today.
+    let planned = match crate::direct::plan(&goal, repo) {
+        Ok(Some(plan)) => Ok(Planned::Plan(plan, Vec::new())),
+        Ok(None) => plan_phase(repo, &bin, &url_a, &url_b, &home, &goal, &approvals),
+        Err(why) => {
+            eprintln!("dsh-pair: {why}");
+            plan_phase(repo, &bin, &url_a, &url_b, &home, &goal, &approvals)
+        }
+    };
+    let planned = match planned {
         Ok(planned) => planned,
         Err(e) => {
             let text = stop_or(e);

@@ -155,6 +155,31 @@ serve client on agent A's URL, at most 3 faults are sent back, and the repo
 is guarded. Then the run, exactly as `run` does it: write, review, fix —
 only from a report — and join.
 
+A goal already divided plans itself — no planner call and no coverage
+check: the form is an introduction, then two or more blocks, each a line
+`TASK <n>: <title>`, the next line `FILES: <path>, <path>` and the text of
+the task, then an optional line `RULES` alone with the text for every
+task; the numbers go 1, 2, 3 in order, and a TASK, FILES or RULES line
+counts only at the start of a line, never indented. The plan's goal is the
+introduction, or the titles joined with "; " when there is none. No TASK
+line at all, a single TASK block, two tasks sharing a file or a file whose
+folder does not exist in the repo leave the goal to the planner; a broken
+form — numbers out of order, a TASK line not followed by a FILES line, an
+empty title or an empty files list — prints one `dsh-pair: <why>` line on
+stderr and the planner plans it too.
+
+```
+Ship the lamp.
+
+TASK 1: write a
+FILES: a.txt
+Write a.txt with the word a.
+
+TASK 2: write b
+FILES: b.txt
+Write b.txt with the word b.
+```
+
 A plan of two or more tasks that passes all the present checks goes through
 one coverage check before the run: on agent B's URL, the request is split
 into its parts and every part must have a task whose request says to do it,

@@ -97,6 +97,11 @@ impl Temp {
     /// goal. The caller sets the fake's mode with env and the stdios it
     /// needs.
     fn go(&self) -> Command {
+        self.go_with("ship")
+    }
+
+    /// The `go` command of this temp with the goal of the caller.
+    fn go_with(&self, goal: &str) -> Command {
         let mut cmd = Command::new(bin());
         cmd.arg("go")
             .arg("--repo")
@@ -109,7 +114,7 @@ impl Temp {
             .arg("fake:a")
             .arg("--url-b")
             .arg("fake:b")
-            .arg("ship");
+            .arg(goal);
         cmd
     }
 }
@@ -297,6 +302,86 @@ fn the_two_task_plan_emits_the_wire_and_ends_ok() {
             "the final text does not name {piece}: {text}"
         );
     }
+}
+
+/// "a divided goal plans itself." The goal carries an introduction and
+/// two TASK blocks, TASK 1 on a.txt and TASK 2 on b.txt: go builds the
+/// plan itself — zero planner calls (`planner_replies` is 0) and zero
+/// coverage checks (no frame of agent B with task null) — the plan line
+/// carries the goal's two titles, one final line ok:true, and the repo
+/// committed.
+#[test]
+fn a_divided_goal_plans_itself_and_reaches_its_end() {
+    let t = Temp::new("divided");
+    let goal = "Ship the lamp.\n\n\
+ TASK 1: write a\n\
+ FILES: a.txt\n\
+ Write a.txt with the word a.\n\n\
+ TASK 2: write b\n\
+ FILES: b.txt\n\
+ Write b.txt with the word b.";
+    let mut child = t
+        .go_with(goal)
+        .env("FAKE_SERVE_MODE", "auto")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // The plan line carries the goal's two titles, and the goal is the introduction.
+    let plans = of_kind(&lines, "plan");
+    assert_eq!(plans.len(), 1, "not one plan line: {lines:?}");
+    let tasks = plans[0]["plan"]["tasks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tasks in the plan line: {}", plans[0]));
+    assert_eq!(tasks.len(), 2, "the plan is not of two tasks: {}", plans[0]);
+    assert_eq!(
+        tasks[0]["title"], "write a",
+        "the plan task 0 is not write a: {}",
+        plans[0]
+    );
+    assert_eq!(
+        tasks[1]["title"], "write b",
+        "the plan task 1 is not write b: {}",
+        plans[0]
+    );
+    assert_eq!(
+        plans[0]["plan"]["goal"], "Ship the lamp.",
+        "the goal is not the introduction: {}",
+        plans[0]
+    );
+
+    // Zero planner calls and zero coverage checks: no frame of agent A
+    // with no task, and none of agent B with no task either.
+    assert_eq!(
+        planner_replies(&lines),
+        0,
+        "the planner was called: {lines:?}"
+    );
+    let frames = of_kind(&lines, "frame");
+    assert!(
+        !frames.iter().any(|f| f["agent"] == "B" && f["task"].is_null()),
+        "a coverage frame of agent B: {frames:?}"
+    );
+
+    // One final line ok:true, and the repo committed.
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    assert!(commits(&t.repo()) > 1, "the run did not commit");
 }
 
 /// "a planner answer `{"answer":TEXT}` ends with that text and no run."

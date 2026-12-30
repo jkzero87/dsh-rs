@@ -43,6 +43,7 @@
 
 pub mod args;
 pub mod defaults;
+pub mod direct;
 pub mod hands;
 pub mod pair;
 pub mod plan;
