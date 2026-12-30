@@ -77,6 +77,28 @@ impl ChatView {
             let weak_row = weak.clone();
             let probe_row = probe.clone();
             let etas = Rc::new(RefCell::new(etas));
+            // The sidebar cut task (Juan 2026-12-29): the title column's
+            // width — the sidebar width less the list wrapper's 8 px each
+            // side, the card's 1 px border and 12 px padding each side, the
+            // 14 px status mark and the 8 px gap between mark and title
+            // column. The title's measure: the window's default family at
+            // the body size and the title's weight, one character at a
+            // time — the font the rows render with. [`clamp_title`] walks
+            // the title with it.
+            let title_line_width = sidebar_width - SIDEBAR_TITLE_COLUMN_OFFSET;
+            // The text system by reference-count: the list's render
+            // closure is 'static, so it cannot borrow the window's.
+            let ts = window.text_system().clone();
+            let mut title_font = font(theme::DOSSIS_FAMILY);
+            title_font.weight = FontWeight::BOLD;
+            let title_font_id = ts.resolve_font(&title_font);
+            // `move`: the closure outlives this frame — it rides into the
+            // list's render closure, which is 'static.
+            let title_measure = move |ch: char| -> f32 {
+                ts.advance(title_font_id, theme::TEXT_BODY, ch)
+                    .map(|size| f32::from(size.width))
+                    .unwrap_or(0.)
+            };
             let rows_list = list(
                 self.sidebar_list_state.clone(),
                 move |index: usize, window: &mut Window, cx: &mut App| {
@@ -100,6 +122,8 @@ impl ChatView {
                                     &probe_row,
                                     &weak_row,
                                     &clock,
+                                    title_line_width,
+                                    &title_measure,
                                 )
                             }
                             Some(SidebarItem::HitsHeader) => hits_header(),
@@ -580,6 +604,7 @@ impl ChatView {
     /// three kinds and the rename box exactly as the list drew them
     /// before virtualization (the 2026-12-26 task): the list builds only
     /// the visible rows, and this builds one.
+    #[allow(clippy::too_many_arguments)]
     fn sidebar_row_element(
         &self,
         row: &SessionRow,
@@ -588,6 +613,8 @@ impl ChatView {
         probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
         weak: &WeakEntity<ChatView>,
         clock: &str,
+        title_line_width: f32,
+        title_measure: &dyn Fn(char) -> f32,
     ) -> AnyElement {
         let active = self.active.as_deref() == Some(row.id.as_str());
         // Sidebar task step 2: the row's folder and kind.
@@ -746,9 +773,18 @@ impl ChatView {
                 clock,
                 title_color,
                 probe,
+                title_line_width,
+                title_measure,
             ));
         } else if is_task {
-            row_el = row_el.children(task_row_children(row, clock, &folder, title_color));
+            row_el = row_el.children(task_row_children(
+                row,
+                clock,
+                &folder,
+                title_color,
+                title_line_width,
+                title_measure,
+            ));
         } else {
             row_el = row_el.children(quick_row_children(row, clock));
         }
@@ -1237,6 +1273,144 @@ pub(crate) fn split_label_prefix(label: &str) -> (Option<String>, String) {
     )
 }
 
+/// The sidebar title column's width offset from the sidebar width (the
+/// sidebar cut task, Juan 2026-12-29): the list wrapper's 8 px each side
+/// (16), the card's 1 px border and 12 px padding each side (26), the
+/// 14 px status mark and the 8 px gap between mark and title column (22).
+/// The title column — and so the title's line — is `sidebar_width - 64`
+/// wide.
+pub(crate) const SIDEBAR_TITLE_COLUMN_OFFSET: f32 = 64.;
+
+/// The sidebar title's clamp (the sidebar cut task, Juan 2026-12-29): the
+/// title takes at most two lines and breaks between words; when the whole
+/// title does not fit the two lines, it ends with "…" after a whole word —
+/// the last whole word that fits with the ellipsis is kept and the rest
+/// goes. A single word longer than the line fits nowhere, so it is
+/// hard-cut to the line. `line_width` is the title column's width and
+/// `measure` gives one character's width in the title's font at the
+/// title's size. The walk sums character advances, which never
+/// under-estimates the shaped width, so a clamped title always fits the
+/// two lines it is given.
+pub(crate) fn clamp_title(title: &str, line_width: f32, measure: impl Fn(char) -> f32) -> String {
+    // The words with their widths and the width of the whitespace before
+    // each (the separator from the previous word).
+    struct Word<'a> {
+        text: &'a str,
+        width: f32,
+        sep: f32,
+    }
+    let mut words: Vec<Word> = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut width = 0.;
+    let mut sep = 0.;
+    for (ix, ch) in title.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                words.push(Word {
+                    text: &title[s..ix],
+                    width,
+                    sep,
+                });
+                width = 0.;
+                sep = 0.;
+            }
+            sep += measure(ch);
+        } else {
+            if start.is_none() {
+                start = Some(ix);
+            }
+            width += measure(ch);
+        }
+    }
+    if let Some(s) = start {
+        words.push(Word {
+            text: &title[s..],
+            width,
+            sep,
+        });
+    }
+    // Does the whole title fit the two lines? Greedy on words: every word
+    // leads with its separator, except the first; a word too wide for the
+    // line takes a line of its own.
+    let mut lines = 1usize;
+    let mut used = 0.;
+    for (ix, word) in words.iter().enumerate() {
+        let need = if ix == 0 { word.width } else { word.sep + word.width };
+        if used + need <= line_width {
+            used += need;
+        } else {
+            lines += 1;
+            used = word.width;
+        }
+    }
+    if lines <= 2 {
+        return title.to_string();
+    }
+    // The cut. Line 1: the whole words that fit — the same greedy walk.
+    let mut first = 0usize;
+    let mut used = 0.;
+    while first < words.len() {
+        let word = &words[first];
+        let need = if first == 0 { word.width } else { word.sep + word.width };
+        if used + need > line_width {
+            break;
+        }
+        used += need;
+        first += 1;
+    }
+    if first == 0 {
+        // The first word alone is longer than the line: hard-cut it.
+        let mut cut = String::new();
+        let mut w = 0.;
+        for ch in title.chars() {
+            if ch.is_whitespace() {
+                break;
+            }
+            let cw = measure(ch);
+            if w + cw > line_width {
+                break;
+            }
+            cut.push(ch);
+            w += cw;
+        }
+        return cut;
+    }
+    // Line 2: the whole words that fit with the ellipsis; when not even
+    // one does, line 2 goes and the ellipsis follows line 1's last word.
+    let budget = line_width - measure('…');
+    let mut second = 0usize;
+    let mut used = 0.;
+    let mut ix = first;
+    while ix < words.len() {
+        let word = &words[ix];
+        let need = if second == 0 { word.width } else { word.sep + word.width };
+        if used + need > budget {
+            break;
+        }
+        used += need;
+        second += 1;
+        ix += 1;
+    }
+    let mut out = String::new();
+    for (k, word) in words[..first].iter().enumerate() {
+        if k > 0 {
+            out.push(' ');
+        }
+        out.push_str(word.text);
+    }
+    if second > 0 {
+        out.push(' ');
+        for (k, word) in words[first..first + second].iter().enumerate() {
+            if k > 0 {
+                out.push(' ');
+            }
+            out.push_str(word.text);
+        }
+    }
+    out.push('…');
+    out
+}
+
 /// The task row's children (sidebar task step 2, status strip task STEP 4):
 /// the status mark beside a column with the title and the details line under
 /// it — the details start under the title text, not under the status mark.
@@ -1254,8 +1428,14 @@ fn task_row_children(
     clock: &str,
     folder: &str,
     title_color: Hsla,
+    title_line_width: f32,
+    title_measure: &dyn Fn(char) -> f32,
 ) -> Vec<AnyElement> {
     let (prefix, title) = split_label_prefix(&row.label);
+    // The sidebar cut task: the title's two-line clamp — at most two
+    // lines, breaks between words, "…" after a whole word when it does
+    // not fit.
+    let title = clamp_title(&title, title_line_width, title_measure);
     let (mark, mark_color, end_word) = if row.waiting_approval {
         ("○", theme::nn_amber(), Some("WAITING FOR YOU"))
     } else {
@@ -1390,8 +1570,13 @@ fn running_row_children(
     clock: &str,
     title_color: Hsla,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    title_line_width: f32,
+    title_measure: &dyn Fn(char) -> f32,
 ) -> Vec<AnyElement> {
     let (prefix, title) = split_label_prefix(&row.label);
+    // The sidebar cut task: the title's two-line clamp — the same as the
+    // task row's title.
+    let title = clamp_title(&title, title_line_width, title_measure);
     let title_el = div()
         .flex_1()
         .min_w_0()

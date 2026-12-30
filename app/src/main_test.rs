@@ -14,7 +14,7 @@ use crate::clock::{
 };
 use crate::commands::{classify_send, is_unknown_command,
                       named_repo_path, repo_warning, SendKind};
-use crate::sidebar::{end_mark, folder_display, sidebar_group, split_label_prefix,
+use crate::sidebar::{clamp_title, end_mark, folder_display, sidebar_group, split_label_prefix,
                      SidebarGroup};
 use crate::widths::{apply_width_drag, resolve_reading_width,
                     resolve_sidebar_width};
@@ -199,6 +199,38 @@ fn split_label_prefix_takes_the_short_prefix_out_of_the_title() {
         split_label_prefix("Window: a: b"),
         (Some("window".to_string()), "A: b".to_string())
     );
+}
+
+#[test]
+fn the_sidebar_title_clamps_to_two_lines_at_a_word_with_an_ellipsis() {
+    // A fake font for the walk: every character 10 px, a space 5 px, the
+    // ellipsis 10 px; the title column is 40 px — four characters a line.
+    fn measure(ch: char) -> f32 {
+        if ch == ' ' {
+            5.
+        } else {
+            10.
+        }
+    }
+    let line = 40.;
+    // The title that fits the two lines stays as it is: "ab" on the first
+    // line ("cd" would overflow), "cd" on the second.
+    assert_eq!(clamp_title("ab cd", line, measure), "ab cd");
+    // A title on the edge of the column: one line, unchanged.
+    assert_eq!(clamp_title("abcd", line, measure), "abcd");
+    // The cut: line 1 takes "ab", line 2 the whole words that fit with
+    // the ellipsis — "cd" — so the title ends with "…" after a whole word.
+    assert_eq!(clamp_title("ab cd ef gh", line, measure), "ab cd…");
+    // Line 2 takes more than one word when they fit with the ellipsis:
+    // line 1 is "ab x" ("y" would overflow), line 2 takes "y z" — the
+    // next word ("pq") no longer fits with the ellipsis.
+    assert_eq!(clamp_title("ab x y z pq", line, measure), "ab x y z…");
+    // Not even one word of line 2 fits with the ellipsis ("cdef" is 40 px,
+    // the budget is 30): line 2 goes and the ellipsis follows line 1.
+    assert_eq!(clamp_title("ab cdef gh", line, measure), "ab…");
+    // A single word longer than the line fits nowhere: hard-cut to the
+    // line, no ellipsis.
+    assert_eq!(clamp_title("abcdefgh ij kl", line, measure), "abcd");
 }
 
 #[test]
