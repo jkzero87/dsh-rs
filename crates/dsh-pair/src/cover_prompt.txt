@@ -1,0 +1,21 @@
+COVERAGE CHECK
+The request below was split into the tasks listed. Check that every part of
+the request has a task whose request says to DO it.
+
+REQUEST
+{goal}
+
+TASKS
+{tasks}
+
+DO THIS
+- Split the request into its parts: each thing to build, each behaviour, each
+  test. The rules of the request and the report instructions are not parts.
+- For each part, find the task whose request says to do it. A task that
+  leaves it empty, mentions it, or says that another task or a follow-up
+  will do it does not count.
+- Do not judge the design or the split.
+
+Use only the text given: read no file and run no command.
+Answer only JSON: {"missing": [{"part": string, "why": string}]}, with an
+empty list when every part has its task.

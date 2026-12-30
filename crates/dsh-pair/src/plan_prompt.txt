@@ -29,4 +29,5 @@ RULES FOR THE SPLIT
 - A task needs another one only when it truly cannot start without it.
 - A task that creates a new crate lists Cargo.lock in its files.
 - The agent that does the task sees only its title, request, files, what it receives and what it must leave. request says what to build, how it behaves, which errors it handles and which tests prove it.
+- When a task leaves something empty, another task of this plan fills it, and its request says so.
 - Check every name against the code.

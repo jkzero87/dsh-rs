@@ -26,9 +26,13 @@
 #   text      answers every prompt with plain text and no JSON: the first
 #             FAKE_SERVE_TEXT_FIRST, the later ones FAKE_SERVE_TEXT_SECOND.
 #   auto      classifies the prompt before the mode applies: a prompt
-#             containing SCHEMA and GOAL is the planner; a prompt starting
-#             `Another agent has just made` is a review; any other prompt is
-#             a write or fix.
+#             containing COVERAGE is the coverage check of go, answering
+#             FAKE_SERVE_COVER (default {"missing":[]}) on the first reply
+#             and FAKE_SERVE_COVER_SECOND (default {"missing":[]}) on the
+#             later ones (the counter file $FAKE_SERVE_STATE/.fake-covers);
+#             a prompt containing SCHEMA and GOAL is the planner; a prompt
+#             starting `Another agent has just made` is a review; any other
+#             prompt is a write or fix.
 #             The planner answers FAKE_SERVE_PLAN or the default two-task
 #             plan (goal `ship`, tasks `one` on a.txt and `two` on b.txt,
 #             10 minutes each, review true, no needs) on the first reply,
@@ -180,6 +184,10 @@ while IFS= read -r line; do
                     turn_frames "$(escape "$text")" "$end_completed"
                     ;;
                 auto)
+                    cover=no
+                    case "$prompt" in
+                        *COVERAGE*) cover=yes ;;
+                    esac
                     planner=no
                     case "$prompt" in
                         *SCHEMA*)
@@ -192,7 +200,27 @@ while IFS= read -r line; do
                     case "$prompt" in
                         "Another agent has just made"*) review=yes ;;
                     esac
-                    if [ "$planner" = "yes" ]; then
+                    if [ "$cover" = "yes" ]; then
+                        # The coverage check of go: the counter file tells
+                        # the answers apart, as the plans do; the first
+                        # answers FAKE_SERVE_COVER (default: nothing
+                        # missing), the later ones FAKE_SERVE_COVER_SECOND
+                        # (default: nothing missing).
+                        state="${FAKE_SERVE_STATE:-}"
+                        [ -n "$state" ] || state=$(dirname "$cwd")
+                        mkdir -p "$state"
+                        count_file="$state/.fake-covers"
+                        n=0
+                        [ -f "$count_file" ] && n=$(cat "$count_file")
+                        echo "$((n + 1))" >"$count_file"
+                        cover_default='{"missing":[]}'
+                        if [ "$n" -eq 0 ]; then
+                            text="${FAKE_SERVE_COVER-$cover_default}"
+                        else
+                            text="${FAKE_SERVE_COVER_SECOND-$cover_default}"
+                        fi
+                        turn_frames "$(escape "$text")" "$end_completed"
+                    elif [ "$planner" = "yes" ]; then
                         # The counter file tells the plan replies apart, as
                         # the text mode does: the first answers
                         # FAKE_SERVE_PLAN (or the default plan), the later

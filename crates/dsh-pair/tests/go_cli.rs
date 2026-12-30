@@ -776,6 +776,193 @@ fn a_failed_turn_stops_the_run_with_ok_false() {
     assert_eq!(status.code(), Some(1), "go did not exit 1: {stderr}");
 }
 
+/// "the parser of the coverage answer: an empty list, two parts, and no
+/// JSON." [`dsh_pair::gocmd::parse_missing`] reads the JSON `{"missing":
+/// [...]}` of the answer, with or without text around it, and errs on an
+/// answer with no JSON.
+#[test]
+fn the_coverage_answer_parser_reads_the_missing_parts() {
+    use dsh_pair::gocmd::{MissingPart, parse_missing};
+    // An empty list: every part has its task.
+    assert_eq!(
+        parse_missing("{\"missing\":[]}").unwrap(),
+        Vec::<MissingPart>::new()
+    );
+    // Two parts, with text around the JSON.
+    let two = parse_missing(
+        "here it is: {\"missing\":[{\"part\":\"a\",\"why\":\"b\"},{\"part\":\"c\",\"why\":\"d\"}]} done",
+    )
+    .unwrap();
+    assert_eq!(
+        two,
+        vec![
+            MissingPart {
+                part: "a".to_string(),
+                why: "b".to_string()
+            },
+            MissingPart {
+                part: "c".to_string(),
+                why: "d".to_string()
+            },
+        ]
+    );
+    // No JSON: an Err.
+    assert!(parse_missing("no JSON at all").is_err());
+}
+
+/// "a missing part goes back to the planner and the corrected plan runs."
+/// The fake answers the first planner reply with a two-task plan and the
+/// coverage check with one missing part: go sends the plan back — one fault
+/// per missing part — and the run uses the corrected plan of the second
+/// reply. The coverage frames go on the wire as agent B with no task.
+#[test]
+fn a_missing_part_goes_back_to_the_planner_and_the_corrected_plan_runs() {
+    let t = Temp::new("coverage-fault");
+    let first = json!({
+        "goal": "ship",
+        "tasks": [{
+            "title": "one",
+            "request": "write a.txt",
+            "files": ["a.txt"],
+            "minutes": 10,
+            "review": true
+        }, {
+            "title": "two",
+            "request": "write b.txt",
+            "files": ["b.txt"],
+            "minutes": 10,
+            "review": true
+        }]
+    })
+    .to_string();
+    let second = json!({
+        "goal": "ship",
+        "tasks": [{
+            "title": "one-fixed",
+            "request": "write a.txt",
+            "files": ["a.txt"],
+            "minutes": 10,
+            "review": true
+        }, {
+            "title": "two-fixed",
+            "request": "write b.txt",
+            "files": ["b.txt"],
+            "minutes": 10,
+            "review": true
+        }]
+    })
+    .to_string();
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .env("FAKE_SERVE_PLAN", first)
+        .env("FAKE_SERVE_PLAN_SECOND", second)
+        .env(
+            "FAKE_SERVE_COVER",
+            "{\"missing\":[{\"part\":\"the lamp row\",\"why\":\"no task computes it\"}]}",
+        )
+        .env("FAKE_SERVE_COVER_SECOND", "{\"missing\":[]}")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // The planner was asked twice: the plan with the missing part went
+    // back, the corrected plan came back.
+    assert_eq!(
+        planner_replies(&lines),
+        2,
+        "the planner was not asked twice: {lines:?}"
+    );
+    // The run used the corrected plan.
+    let plans = of_kind(&lines, "plan");
+    assert_eq!(plans.len(), 1, "not one plan line: {lines:?}");
+    let tasks = plans[0]["plan"]["tasks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tasks in the plan line: {}", plans[0]));
+    let titles: Vec<&str> = tasks
+        .iter()
+        .map(|t| t["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        titles,
+        vec!["one-fixed", "two-fixed"],
+        "the run did not use the corrected plan: {lines:?}"
+    );
+    // The coverage frames: agent B with no task on the wire.
+    let frames = of_kind(&lines, "frame");
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["agent"] == "B" && f["task"].is_null()),
+        "no coverage frame of agent B: {frames:?}"
+    );
+
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    assert!(commits(&t.repo()) > 1, "the run did not commit");
+}
+
+/// "a failed coverage check does not stop the run." The fake answers the
+/// coverage check with plain text and no JSON: go prints one warning on
+/// stderr and the plan runs as it is, ok.
+#[test]
+fn a_failed_coverage_check_does_not_stop_the_run() {
+    let t = Temp::new("coverage-failed");
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .env("FAKE_SERVE_COVER", "plain text with no JSON")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // The planner was asked once: the failed check sent nothing back.
+    assert_eq!(
+        planner_replies(&lines),
+        1,
+        "the failed check asked the planner: {lines:?}"
+    );
+    // One warning on stderr about the check.
+    assert!(
+        stderr.contains("coverage check"),
+        "no warning about the check on stderr: {stderr}"
+    );
+
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    assert!(commits(&t.repo()) > 1, "the run did not commit");
+}
+
 /// "SIGTERM to `go` while a step runs still prints the final line with
 /// `ok:false` and the process exits." The fake's slow mode sleeps 30
 /// seconds before answering a prompt: the signal lands while the planner

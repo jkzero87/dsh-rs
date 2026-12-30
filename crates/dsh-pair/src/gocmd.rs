@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Agent;
@@ -35,6 +36,10 @@ const USAGE: &str =
 
 const PROMPT: &str = include_str!("plan_prompt.txt");
 
+/// The coverage check prompt: every part of the request must have a task
+/// whose request says to do it.
+const COVER_PROMPT: &str = include_str!("cover_prompt.txt");
+
 /// The go-only addition to the planner prompt: the question case and the
 /// one-task case. `plan` keeps its prompt as it is; only `go` carries this.
 const GO_EXTRA: &str = "\
@@ -47,6 +52,9 @@ included. When the work cannot be split, answer a plan with one task.";
 
 /// The limit of one planner call: 30 minutes, as [`crate::plancmd`].
 const PLANNER_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// The limit of one coverage check: 3 minutes.
+const COVER_LIMIT: Duration = Duration::from_secs(3 * 60);
 
 /// The reason the wire carries when SIGTERM stopped the run.
 const STOP_REASON: &str = "stopped by SIGTERM";
@@ -209,7 +217,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         thread::spawn(move || stdin_reader(approvals));
     }
     // The plan, through the serve client, with the planner fault loop.
-    let planned = match plan_phase(repo, &bin, &url_a, &home, &goal, &approvals) {
+    let planned = match plan_phase(repo, &bin, &url_a, &url_b, &home, &goal, &approvals) {
         Ok(planned) => planned,
         Err(e) => {
             let text = stop_or(e);
@@ -286,11 +294,16 @@ enum Planned {
 /// client on the URL of agent A, with the same fault loop (at most 3 tries,
 /// the kept candidate accepted when the tries run out) and the same guard
 /// against the planner changing the repo. Every frame of the planner goes
-/// on the wire as a frame of agent A with no task.
+/// on the wire as a frame of agent A with no task. A plan of two or more
+/// tasks that passes all the present checks goes through the coverage
+/// check ([`coverage_check`]) on the URL of agent B, at most twice in one
+/// run: a missing part is one fault for the planner, in the same fault
+/// loop; the check itself never stops the run.
 fn plan_phase(
     repo: &Path,
     bin: &str,
     url_a: &str,
+    url_b: &str,
     home: &Path,
     goal: &str,
     approvals: &Arc<Approvals>,
@@ -304,6 +317,8 @@ fn plan_phase(
     // Whether a one-task plan over several files has been sent back once:
     // the next one-task reply is accepted, never sent back twice for this.
     let mut one_task_asked = false;
+    // The coverage checks run so far in this run: at most 2.
+    let mut coverage = 0;
     let mut kept: Vec<(Plan, Measure)> = Vec::new();
     loop {
         if STOPPED.load(Ordering::SeqCst) {
@@ -374,7 +389,57 @@ fn plan_phase(
                     || measure.longest <= 0.0
                     || measure.total / measure.longest >= 1.6
                 {
-                    return Ok(Planned::Plan(plan));
+                    // The present checks pass. A plan of two or more tasks
+                    // gets the coverage check, at most twice in one run.
+                    if plan.tasks.len() >= 2 && coverage < 2 {
+                        coverage += 1;
+                        match coverage_check(repo, bin, url_b, home, goal, &plan, approvals) {
+                            Coverage::Fatal(e) => return Err(e),
+                            Coverage::Failed(why) => {
+                                // The check never stops the run: one warning
+                                // on stderr and the plan goes on.
+                                eprintln!(
+                                    "dsh-pair: the coverage check did not answer, the plan goes on: {why}"
+                                );
+                                return Ok(Planned::Plan(plan));
+                            }
+                            Coverage::Parts(missing) if missing.is_empty() => {
+                                return Ok(Planned::Plan(plan));
+                            }
+                            Coverage::Parts(missing) if coverage < 2 => {
+                                // One fault for the planner, one per part,
+                                // in the present fault loop.
+                                let fault = missing
+                                    .iter()
+                                    .map(|m| {
+                                        format!(
+                                            "no task does this part of the request: {} ({})",
+                                            m.part, m.why
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                kept.push((plan, measure));
+                                fault
+                            }
+                            Coverage::Parts(missing) => {
+                                // The second check still finds something:
+                                // the plan goes on and one warning on
+                                // stderr names the parts.
+                                let list = missing
+                                    .iter()
+                                    .map(|m| m.part.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("; ");
+                                eprintln!(
+                                    "dsh-pair: the coverage check still finds these parts, the plan goes on: {list}"
+                                );
+                                return Ok(Planned::Plan(plan));
+                            }
+                        }
+                    } else {
+                        return Ok(Planned::Plan(plan));
+                    }
                 } else {
                     let fault = waiting_fault(&plan, &measure);
                     kept.push((plan, measure));
@@ -406,6 +471,134 @@ fn plan_phase(
         }
         sends += 1;
         prompt = append_fault(&prompt, &answer, &fault);
+    }
+}
+
+/// One part of the request that no task of the plan does: its name and why.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct MissingPart {
+    pub part: String,
+    pub why: String,
+}
+
+/// The answer of the coverage check: the JSON `{"missing": [...]}`. Err when
+/// the answer has no JSON, no `missing` list, or an entry without a part or
+/// a why.
+pub fn parse_missing(answer: &str) -> Result<Vec<MissingPart>, String> {
+    let json_text = json_part(answer)?;
+    let value: Value = serde_json::from_str(&json_text)
+        .map_err(|e| format!("the answer is not JSON: {e}"))?;
+    let Some(missing) = value.get("missing").and_then(Value::as_array) else {
+        return Err("the answer has no missing list".to_string());
+    };
+    let mut parts = Vec::new();
+    for entry in missing {
+        let part = entry
+            .get("part")
+            .and_then(Value::as_str)
+            .ok_or("an entry of missing has no part")?;
+        let why = entry
+            .get("why")
+            .and_then(Value::as_str)
+            .ok_or("an entry of missing has no why")?;
+        parts.push(MissingPart {
+            part: part.to_string(),
+            why: why.to_string(),
+        });
+    }
+    Ok(parts)
+}
+
+/// The {tasks} of the coverage prompt: one line per task with its id, title,
+/// request and files.
+fn tasks_text(plan: &Plan) -> String {
+    plan.tasks
+        .iter()
+        .enumerate()
+        .map(|(id, task)| {
+            format!(
+                "{id}. {}: {} (files: {})",
+                task.title,
+                task.request,
+                task.files.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What one coverage check ended with.
+enum Coverage {
+    /// The check ran and answered: the missing parts, empty when every part
+    /// of the request has its task.
+    Parts(Vec<MissingPart>),
+    /// The check could not run (an error, no JSON, the limit): the why.
+    Failed(String),
+    /// The repo guard or SIGTERM: the run stops, as the planner's does.
+    Fatal(String),
+}
+
+/// One coverage check: [`COVER_PROMPT`] with the goal and the tasks of the
+/// plan, through serve_step on the URL of agent B, in the repo, with the
+/// limit of 3 minutes and the same guard against changes in the repo as the
+/// planner. Its frames go on the wire as agent B with no task.
+fn coverage_check(
+    repo: &Path,
+    bin: &str,
+    url_b: &str,
+    home: &Path,
+    goal: &str,
+    plan: &Plan,
+    approvals: &Arc<Approvals>,
+) -> Coverage {
+    let prompt = COVER_PROMPT
+        .replace("{goal}", goal)
+        .replace("{tasks}", &tasks_text(plan));
+    let before = match status(repo) {
+        Ok(before) => before,
+        Err(e) => return Coverage::Failed(e),
+    };
+    let step = ServeStep {
+        bin: PathBuf::from(bin),
+        cwd: repo.to_path_buf(),
+        url: url_b.to_string(),
+        sessions_dir: home.join("sessions"),
+        limit: Some(COVER_LIMIT),
+        // The check reads the repo only: no protected folder, as the planner.
+        protected: None,
+    };
+    let answer = serve_step(
+        &step,
+        &prompt,
+        &|_, _, frame| {
+            emit(&OutLine::Frame {
+                agent: "B",
+                task: None,
+                frame: frame.clone(),
+            })
+        },
+        &|frame| approvals.answer(Agent::B, frame),
+    );
+    if STOPPED.load(Ordering::SeqCst) {
+        return Coverage::Fatal(STOP_REASON.to_string());
+    }
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(e) => return Coverage::Failed(e),
+    };
+    let after = match status(repo) {
+        Ok(after) => after,
+        Err(e) => return Coverage::Failed(e),
+    };
+    if after != before {
+        return Coverage::Fatal(format!(
+            "the agent changed the repo: {}",
+            changed(&before, &after).join(", ")
+        ));
+    }
+    match parse_missing(&answer) {
+        Ok(parts) => Coverage::Parts(parts),
+        Err(why) => Coverage::Failed(why),
     }
 }
 

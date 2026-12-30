@@ -154,6 +154,13 @@ serve client on agent A's URL, at most 3 faults are sent back, and the repo
 is guarded. Then the run, exactly as `run` does it: write, review, fix —
 only from a report — and join.
 
+A plan of two or more tasks that passes all the present checks goes through
+one coverage check before the run: on agent B's URL, the request is split
+into its parts and every part must have a task whose request says to do it,
+at most twice per run, a missing part going back to the planner as one fault
+each. The check never stops the run: no answer, an error or the 3-minute
+limit prints one warning on stderr and the plan goes on.
+
 In a two-agent run the original repo is protected. Every prompt of a copy
 step of go and run — write, review, fix and the review rewrite — goes
 through `worker::prompt_in_copy` (crates/dsh-pair/src/worker.rs): the repo
