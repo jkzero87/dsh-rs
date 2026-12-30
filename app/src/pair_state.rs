@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::time::Instant;
 
 use crate::state::{
-    AppMsg, Changes, DeltaEffect, Item, ItemKind, TodoEntry, TodoStatus,
+    AppMsg, Changes, ChatState, DeltaEffect, Item, ItemKind, TodoEntry, TodoStatus,
 };
 
 /// One step of a two-agent turn: the agent, its task, the word of the
@@ -419,6 +419,80 @@ impl crate::state::ChatState {
         }
         Some((index, ch, effect))
     }
+}
+
+/// The dock's values for one open agent step: the agent's name and its
+/// live numbers. A value the events do not carry is `None` — the dock
+/// shows a dash, never invents one.
+pub struct AgentDockValues {
+    pub agent: String,
+    pub speed: Option<f32>,
+    pub context: Option<u64>,
+    pub context_window: Option<u64>,
+    pub cache: Option<u8>,
+    pub steps: Option<u64>,
+}
+
+/// One entry per open step of `state`, taken from `pair_open` /
+/// `pair_steps`: speed from the step's inner `live_rate(now)`, context
+/// and window from the inner usage, cache from the inner cache
+/// percent, steps from the inner step counter. Sorted by agent name so
+/// A comes first. An empty `pair_open` gives an empty vec.
+pub fn open_agent_dock_values(state: &ChatState, now: Instant) -> Vec<AgentDockValues> {
+    let mut rows: Vec<AgentDockValues> = state
+        .pair_steps
+        .iter()
+        .filter(|(_, step)| step.is_open())
+        .map(|(_, step)| AgentDockValues {
+            agent: step.agent.clone(),
+            speed: step.inner.live_rate(now),
+            context: step.inner.context_tokens,
+            context_window: step.inner.context_parts.map(|parts| parts.window),
+            cache: step.inner.cache_percent,
+            steps: Some(step.inner.step),
+        })
+        .collect();
+    rows.sort_by(|a, b| a.agent.cmp(&b.agent));
+    rows
+}
+
+/// The pair of adjacent items the chat draws side by side:
+/// `Some((first, second))` when the items at `index` and `index + 1`
+/// are both `AgentStep` items
+/// whose steps are open (`is_open`) and belong to different agents, the
+/// agent named "A" first. Not adjacent, the same agent, or a closed
+/// step gives `None`.
+pub fn agent_step_pair(state: &ChatState, index: usize) -> Option<(usize, usize)> {
+    let first = agent_step_at(state, index)?;
+    let second = agent_step_at(state, index + 1)?;
+    if !first.is_open() || !second.is_open() || first.agent == second.agent {
+        return None;
+    }
+    if first.agent <= second.agent {
+        Some((index, index + 1))
+    } else {
+        Some((index + 1, index))
+    }
+}
+
+/// The open-or-not step behind the `AgentStep` item at `index`, if any.
+fn agent_step_at(state: &ChatState, index: usize) -> Option<&AgentStep> {
+    let item = state.items.get(index)?;
+    if item.kind != ItemKind::AgentStep {
+        return None;
+    }
+    state.agent_step(index)
+}
+
+/// The narrowest a pair block may be to stay readable: below twice
+/// this, two blocks stack instead of sitting side by side.
+pub const PAIR_BLOCK_MIN_WIDTH: f32 = 340.;
+
+/// Whether the reading width fits two pair blocks side by side:
+/// `reading_width >= 2.0 * PAIR_BLOCK_MIN_WIDTH`. The default reading
+/// width (760) is side by side; the minimum (640) stacks.
+pub fn pair_side_by_side(reading_width: f32) -> bool {
+    reading_width >= 2.0 * PAIR_BLOCK_MIN_WIDTH
 }
 
 #[cfg(test)]
@@ -857,5 +931,121 @@ mod tests {
         assert!(st.agent_step(0).unwrap().is_open());
         st.toggle_agent_step(0);
         assert!(!st.agent_step(0).unwrap().is_open());
+    }
+
+    #[test]
+    fn agent_step_pair_pairs_two_open_adjacent_steps_a_first() {
+        let mut st = ChatState::new("/work");
+        // Three plain items first, so the two steps open at 3 and 4.
+        st.apply(AppMsg::Event(env(
+            100,
+            "user/message",
+            json!({ "turn": 1, "step": 1, "source": { "kind": "user" }, "content": [{ "type": "text", "text": "hi" }] }),
+        )));
+        st.apply(AppMsg::Event(env(
+            150,
+            "assistant/message",
+            json!({ "message": { "content": [{ "type": "text", "text": "one" }] } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            160,
+            "assistant/message",
+            json!({ "message": { "content": [{ "type": "text", "text": "two" }] } }),
+        )));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "B", 1, "two", "write", true)));
+        assert_eq!(agent_step_pair(&st, 3), Some((3, 4)));
+        // Not an AgentStep item, and past the end: None.
+        assert_eq!(agent_step_pair(&st, 2), None);
+        assert_eq!(agent_step_pair(&st, 4), None);
+    }
+
+    #[test]
+    fn agent_step_pair_refuses_a_finished_or_non_adjacent_step() {
+        // B open while A finished: None.
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "B", 1, "two", "write", true)));
+        st.apply(AppMsg::Event(pair_step(400, "A", 0, "one", "write", false)));
+        assert!(!st.agent_step(0).unwrap().is_open());
+        assert!(st.agent_step(1).unwrap().is_open());
+        assert_eq!(agent_step_pair(&st, 0), None);
+        // A plain item between two open steps: None.
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(env(
+            250,
+            "assistant/message",
+            json!({ "message": { "content": [{ "type": "text", "text": "plain" }] } }),
+        )));
+        st.apply(AppMsg::Event(pair_step(300, "B", 1, "two", "write", true)));
+        assert_eq!(agent_step_pair(&st, 0), None);
+        assert_eq!(agent_step_pair(&st, 1), None);
+    }
+
+    #[test]
+    fn open_agent_dock_values_reports_each_open_step() {
+        let mut st = ChatState::new("/work");
+        assert!(open_agent_dock_values(&st, Instant::now()).is_empty());
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "B", 1, "two", "write", true)));
+        let now = Instant::now();
+        // No deltas yet: speed is None, never invented.
+        let rows = open_agent_dock_values(&st, now);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].agent, "A");
+        assert_eq!(rows[1].agent, "B");
+        assert_eq!(rows[0].speed, None);
+        assert_eq!(rows[1].speed, None);
+        assert_eq!(rows[0].context, None);
+        // Usage fills context and cache; step/start fills the counter.
+        st.apply(AppMsg::Event(pair_event(
+            400,
+            "A",
+            Some(0),
+            inner_env("step/start", json!({ "step": 2 })),
+        )));
+        st.apply(AppMsg::Event(pair_event(
+            410,
+            "A",
+            Some(0),
+            assistant("A text", 10, 20, 5),
+        )));
+        st.apply(AppMsg::Event(pair_event(
+            420,
+            "B",
+            Some(1),
+            assistant("B text", 30, 40, 7),
+        )));
+        let rows = open_agent_dock_values(&st, now);
+        assert_eq!(rows[0].context, Some(35));
+        assert_eq!(rows[0].cache, Some(33));
+        assert_eq!(rows[0].steps, Some(2));
+        assert_eq!(rows[1].context, Some(77));
+        assert_eq!(rows[1].cache, Some(18));
+        assert_eq!(rows[1].steps, Some(0));
+        assert_eq!(rows[0].context_window, None);
+        // Deltas give the speed; the other agent still has none.
+        let later = now + Duration::from_millis(300);
+        st.apply_agent_delta("A", Some(0), 1, "text", "abcd", now);
+        st.apply_agent_delta("A", Some(0), 1, "text", "abcd", later);
+        let rows = open_agent_dock_values(&st, later);
+        assert!(rows[0].speed.is_some());
+        assert_eq!(rows[1].speed, None);
+        // A finished step the person opened by hand still counts.
+        st.apply(AppMsg::Event(pair_step(500, "A", 0, "one", "write", false)));
+        st.toggle_agent_step(0);
+        let rows = open_agent_dock_values(&st, later);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].agent, "A");
+    }
+
+    #[test]
+    fn pair_side_by_side_at_the_thresholds() {
+        assert!(pair_side_by_side(760.0));
+        assert!(!pair_side_by_side(640.0));
     }
 }
