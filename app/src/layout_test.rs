@@ -4189,110 +4189,240 @@ async fn two_agent_dock_with_only_a_working_draws_both_letters_inside_the_cell(
     }
 }
 
-/// The two-agent wide dock's zones stay inside their cells with the longest
-/// texts: both CONTEXT bars, both NOW blocks and the task line sit within
-/// their cells, and the text box shows two lines. A carries a pending
-/// approval — the longest word, "asks you" — a rate sample feeds the average
-/// and a task list feeds the task line.
+/// The two-agent wide dock with the longest texts, at 1000 px and 1700 px
+/// of window width: A carries a pending approval — the longest word,
+/// "asks you" — its now clock is set back so its time reads "59m 59s", a
+/// rate sample feeds the average 400, A's context tokens fill the window —
+/// the percent reads "100%" — and a task list of twelve joined feeds the
+/// task line ("12/12"). Nothing is cut, nothing overlaps and everything
+/// stays inside its cell; both context bars are 26 px tall and share their
+/// left and right edges; the empty text box is one line; the dock keeps its
+/// 216 px; the gauge's phase time is not drawn — each agent shows its own —
+/// and the lamp stays.
 #[gpui_kit::test]
 async fn two_agent_dock_zones_stay_inside_their_cells_with_longest_texts(
     cx: &mut TestAppContext,
 ) {
-    const W: f32 = 1700.;
-    const H: f32 = 800.;
-    let capture = probe();
-    let cap = capture.clone();
-    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
-        cx.new(|cx| {
-            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
-            // Defaults, so the saved layout.json cannot leak in.
-            view.reading_width_pref = None;
-            view.sidebar_width_pref = None;
-            {
-                let state = view.active_state_mut().unwrap();
-                feed_two_running_agent_steps(state);
-                // A pending approval of A — the longest word, "asks you".
-                // The approval/request frame puts its card in the main
-                // list, not in the step's inner session.
-                state.apply(super::state::AppMsg::ApprovalRequest {
-                    id: 1,
-                    params: serde_json::json!({
-                        "toolName": "bash", "target": "ls", "mode": "sandbox",
-                        "justification": "need it", "rule": "defer.x", "agent": "A",
-                    }),
-                });
-                // A rate sample so the average is not a dash.
-                state
-                    .agent_step_mut(0)
-                    .unwrap()
-                    .inner
-                    .note_rate(500, Duration::from_millis(2000));
-                // A task list feeds the task line.
-                state.todos = Some(vec![
-                    TodoEntry {
-                        content: "one".into(),
-                        status: TodoStatus::Completed,
-                    },
-                    TodoEntry {
-                        content: "two".into(),
-                        status: TodoStatus::InProgress,
-                    },
-                    TodoEntry {
-                        content: "three".into(),
-                        status: TodoStatus::Pending,
-                    },
-                    TodoEntry {
-                        content: "four".into(),
-                        status: TodoStatus::Pending,
-                    },
-                ]);
-            }
-            seed_agent_text_states(&mut view, cx);
-            view.scroller.update(cx, |s, cx| s.append(2, cx));
-            view
+    for width in [1000., 1700.] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                // Defaults, so the saved layout.json cannot leak in.
+                view.reading_width_pref = None;
+                view.sidebar_width_pref = None;
+                {
+                    let state = view.active_state_mut().unwrap();
+                    feed_two_running_agent_steps(state);
+                    // A pending approval of A — the longest word, "asks you".
+                    // The approval/request frame puts its card in the main
+                    // list, not in the step's inner session.
+                    state.apply(super::state::AppMsg::ApprovalRequest {
+                        id: 1,
+                        params: serde_json::json!({
+                            "toolName": "bash", "target": "ls", "mode": "sandbox",
+                            "justification": "need it", "rule": "defer.x", "agent": "A",
+                        }),
+                    });
+                    // A rate sample so the average is 400, not a dash.
+                    state
+                        .agent_step_mut(0)
+                        .unwrap()
+                        .inner
+                        .note_rate(400, Duration::from_millis(1000));
+                    // A's context at the window's full share — the percent
+                    // reads "100%" — B's at half.
+                    let parts = ContextParts {
+                        files: 400,
+                        thinking: 200,
+                        actions: 200,
+                        yours: 100,
+                        notes: 0,
+                        rules: 50,
+                        compact_at: 900,
+                        window: 1000,
+                    };
+                    {
+                        let a = state.agent_step_mut(0).unwrap();
+                        a.inner.context_parts = Some(parts);
+                        a.inner.context_tokens = Some(1000);
+                    }
+                    {
+                        let b = state.agent_step_mut(1).unwrap();
+                        b.inner.context_parts = Some(parts);
+                        b.inner.context_tokens = Some(500);
+                    }
+                    // A task list of twelve, all joined — "12/12".
+                    state.todos = Some(
+                        (0..12)
+                            .map(|_| TodoEntry {
+                                content: "one".into(),
+                                status: TodoStatus::Completed,
+                            })
+                            .collect(),
+                    );
+                }
+                seed_agent_text_states(&mut view, cx);
+                view.scroller.update(cx, |s, cx| s.append(2, cx));
+                view
+            })
         })
-    })
-    .await;
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-    })
-    .unwrap();
-    let bounds = capture.borrow();
-    let get = |name: &str| -> Bounds<Pixels> {
-        bounds
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
-    };
-    let inside = |el: Bounds<Pixels>, cell: Bounds<Pixels>, name: &str| {
+        .await;
+        // The now clock: back it 59m 59s so A's time reads "59m 59s" — the
+        // clock was created by the first draw.
+        cx.update(|app| {
+            view.update(app, |view, _| {
+                let state = view.active_state_mut().unwrap();
+                if let Some(clock) = state.pair_now_clocks.get_mut("A") {
+                    clock.start = Instant::now() - Duration::from_secs(59 * 60 + 59);
+                }
+            });
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        let get = |name: &str| -> Bounds<Pixels> {
+            bounds
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no bounds captured for `{name}` at {width}"))
+        };
+        let near = |a: f32, b: f32| (a - b).abs() <= 1.;
+        let inside = |el: Bounds<Pixels>, cell: Bounds<Pixels>, name: &str| {
+            assert!(
+                f32::from(el.origin.x) >= f32::from(cell.origin.x)
+                    && f32::from(el.origin.y) >= f32::from(cell.origin.y)
+                    && f32::from(el.origin.x) + f32::from(el.size.width)
+                        <= f32::from(cell.origin.x) + f32::from(cell.size.width)
+                    && f32::from(el.origin.y) + f32::from(el.size.height)
+                        <= f32::from(cell.origin.y) + f32::from(cell.size.height),
+                "{name} is not inside its cell at {width}: {el:?} vs {cell:?}"
+            );
+        };
+        // No overlap: the left element's right edge stays before the right
+        // element's left edge.
+        let no_overlap = |left: Bounds<Pixels>, right: Bounds<Pixels>, name: &str| {
+            assert!(
+                f32::from(left.origin.x) + f32::from(left.size.width)
+                    <= f32::from(right.origin.x) + 0.5,
+                "{name} overlaps at {width}: {left:?} vs {right:?}"
+            );
+        };
+        // The dock keeps its 216 px and the empty text box is one line.
+        let dock = get("dock");
         assert!(
-            f32::from(el.origin.x) >= f32::from(cell.origin.x)
-                && f32::from(el.origin.y) >= f32::from(cell.origin.y)
-                && f32::from(el.origin.x) + f32::from(el.size.width)
-                    <= f32::from(cell.origin.x) + f32::from(cell.size.width)
-                && f32::from(el.origin.y) + f32::from(el.size.height)
-                    <= f32::from(cell.origin.y) + f32::from(cell.size.height),
-            "{name} is not inside its cell: {el:?} vs {cell:?}"
+            near(f32::from(dock.size.height), 216.),
+            "the dock is not 216 px tall at {width}: {dock:?}"
         );
-    };
-    let context = get("cell-context");
-    for bar in ["cell-context-a-bar", "cell-context-b-bar"] {
-        inside(get(bar), context, bar);
+        let text_box = get("text-box");
+        assert!(
+            near(f32::from(text_box.size.height), 48.),
+            "the empty text box is not one line at {width}: {text_box:?}"
+        );
+        // The CONTEXT cell: the letters, bars and percents inside, no
+        // overlap in the row — letter, bar, percent.
+        let context = get("cell-context");
+        inside(get("cell-context-header"), context, "cell-context-header");
+        for key in ["a", "b"] {
+            let row = get(&format!("cell-context-{key}-row"));
+            let letter = get(&format!("cell-context-{key}-letter"));
+            let bar = get(&format!("cell-context-{key}-bar"));
+            let pct = get(&format!("cell-context-{key}-pct"));
+            inside(row, context, &format!("cell-context-{key}-row"));
+            inside(letter, row, &format!("cell-context-{key}-letter"));
+            inside(bar, row, &format!("cell-context-{key}-bar"));
+            inside(pct, row, &format!("cell-context-{key}-pct"));
+            no_overlap(letter, bar, &format!("cell-context-{key}-letter/bar"));
+            no_overlap(bar, pct, &format!("cell-context-{key}-bar/pct"));
+            // The bar: 26 px tall, the limit mark as tall as the bar.
+            assert!(
+                near(f32::from(bar.size.height), 26.),
+                "the {key} bar is not 26 px tall at {width}: {bar:?}"
+            );
+            assert!(
+                near(
+                    f32::from(get(&format!("cell-context-{key}-mark")).size.height),
+                    26.
+                ),
+                "the {key} mark is not 26 px tall at {width}"
+            );
+        }
+        // Both bars start and end at the same x.
+        let bar_a = get("cell-context-a-bar");
+        let bar_b = get("cell-context-b-bar");
+        assert!(
+            near(f32::from(bar_a.origin.x), f32::from(bar_b.origin.x)),
+            "the bars do not share their left edge at {width}: {bar_a:?} vs {bar_b:?}"
+        );
+        assert!(
+            near(
+                f32::from(bar_a.origin.x) + f32::from(bar_a.size.width),
+                f32::from(bar_b.origin.x) + f32::from(bar_b.size.width)
+            ),
+            "the bars do not share their right edge at {width}: {bar_a:?} vs {bar_b:?}"
+        );
+        // The SPEED cell: the title, both blocks and the task line inside;
+        // in each block no overlap — letter/average, word/time; the task
+        // label before its value; the longest texts draw at their size.
+        let speed = get("cell-speed");
+        inside(get("cell-speed-title"), speed, "cell-speed-title");
+        for key in ["a", "b"] {
+            let block = get(&format!("cell-speed-now-{key}-block"));
+            let letter = get(&format!("cell-speed-now-{key}-letter"));
+            let avg = get(&format!("cell-speed-now-{key}-avg"));
+            let word = get(&format!("cell-speed-now-{key}-word"));
+            let time = get(&format!("cell-speed-now-{key}-time"));
+            inside(block, speed, &format!("cell-speed-now-{key}-block"));
+            inside(letter, block, &format!("cell-speed-now-{key}-letter"));
+            inside(avg, block, &format!("cell-speed-now-{key}-avg"));
+            inside(word, block, &format!("cell-speed-now-{key}-word"));
+            inside(time, block, &format!("cell-speed-now-{key}-time"));
+            no_overlap(letter, avg, &format!("cell-speed-now-{key}-letter/avg"));
+            no_overlap(word, time, &format!("cell-speed-now-{key}-word/time"));
+        }
+        // A's longest texts: "asks you", "59m 59s", the average 400.
+        assert!(
+            f32::from(get("cell-speed-now-a-word").size.width) >= 80.,
+            "A's word is not \"asks you\" at {width}"
+        );
+        assert!(
+            f32::from(get("cell-speed-now-a-time").size.width) >= 60.,
+            "A's time is not \"59m 59s\" at {width}"
+        );
+        assert!(
+            f32::from(get("cell-speed-now-a-avg").size.width) >= 70.,
+            "A's average is not 400 at {width}"
+        );
+        let tasks_row = get("cell-speed-tasks-row");
+        let tasks_label = get("cell-speed-tasks-label");
+        let tasks_value = get("cell-speed-tasks-value");
+        inside(tasks_row, speed, "cell-speed-tasks-row");
+        // The value — "12/12" — overflows the 166 px column with the label;
+        // it stays inside the cell and nothing is cut.
+        assert!(
+            f32::from(tasks_value.origin.x) + f32::from(tasks_value.size.width)
+                <= f32::from(speed.origin.x) + f32::from(speed.size.width),
+            "the tasks value is cut at {width}: {tasks_value:?} vs {speed:?}"
+        );
+        assert!(
+            f32::from(tasks_value.size.width) >= 50.,
+            "the tasks value is not \"12/12\" at {width}: {tasks_value:?}"
+        );
+        no_overlap(tasks_label, tasks_value, "tasks label/value");
+        // The gauge's phase time is not drawn while two agents are open;
+        // the lamp stays.
+        assert!(
+            !bounds.contains_key("cell-speed-time"),
+            "the phase time is drawn at {width} while two agents are open"
+        );
+        assert!(
+            bounds.contains_key("cell-speed-lamp"),
+            "the lamp is not drawn at {width}"
+        );
     }
-    let speed = get("cell-speed");
-    for el in [
-        "cell-speed-now-a-block",
-        "cell-speed-now-b-block",
-        "cell-speed-tasks-row",
-    ] {
-        inside(get(el), speed, el);
-    }
-    // The text box shows two lines.
-    let text_box = get("text-box");
-    assert!(
-        f32::from(text_box.size.height) >= 60.,
-        "the text box does not show two lines: {text_box:?}"
-    );
 }
 
 /// Fake server for the sidebar wire tests (piece 10 step 4b): it records
