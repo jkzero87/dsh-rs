@@ -666,43 +666,11 @@ pub(crate) fn strip_separator() -> Div {
     div().w_px().bg(theme::dock_cell_sep())
 }
 
-/// The dock task: one agent's share of a row — the value the events
-/// carry, `None` when they do not. The "now" row reads the agent's
-/// current step's word, `None` when it has no current step — the row
-/// shows "A — · B —" until then; the session's own lamp element beside
-/// the clock stays as today.
-fn pair_agent_share(v: &pair_state::AgentDockValues, key: &str) -> Option<String> {
-    match key {
-        "speed" => v.speed.map(|r| (r.round().max(0.0) as u32).to_string()),
-        "cache" => v.cache.map(|c| format!("{c}%")),
-        "steps" => v.steps.map(|s| s.to_string()),
-        "now" => v.now.map(str::to_string),
-        _ => None,
-    }
-}
-
-/// The dock task: one row's joined value — "A <value> · B <value>", each
-/// open agent's share from [`pair_agent_share`], "—" where the events
-/// carry none — as (letter, value) segments, the text the row draws.
-fn pair_join_segments(values: &[pair_state::AgentDockValues], key: &str) -> Vec<(String, String)> {
-    values
-        .iter()
-        .map(|v| {
-            (
-                v.agent.clone(),
-                pair_agent_share(v, key).unwrap_or_else(|| "\u{2014}".to_string()),
-            )
-        })
-        .collect()
-}
-
 /// The dock task: the "A … · B …" join as elements — each segment's
 /// letter in the agent's needle colour ([`theme::pair_needle_colors`],
 /// the one shared source with the needles in gauge.rs and needle_view.rs),
 /// the values and the separators in the row's own text colour, font and
-/// size. `letter_probe` — the SPEED rows pass their key and the probe,
-/// so each letter carries its bounds as `cell-speed-{key}-letter-{agent}`
-/// for the layout tests; the CONTEXT cell passes none.
+/// size. `letter_probe` — the narrow dock's CONTEXT cell passes none.
 fn pair_join_row(
     segments: &[(String, String)],
     letter_probe: Option<(&str, &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>)>,
@@ -727,48 +695,414 @@ fn pair_join_row(
     row
 }
 
-/// The dock task: one row of the wide dock's SPEED column during a
-/// two-agent turn — the name at the left edge, the "A … · B …" join at
-/// the right: Dosis, the dock's detail size, the name muted, the join
-/// from [`pair_join_row`] — its letters in their agents' needle colours,
-/// its values in the gauge text. The row keeps the column's width, so
-/// the join never cuts.
-fn pair_detail_row(
-    key: &str,
-    name: &str,
-    value: Div,
+/// The two-agent wide dock's CONTEXT cell: one header line — the CONTEXT
+/// label and, once for both agents, the legend of the bar's parts, no
+/// figures — then one row per agent: the letter in its needle colour, the
+/// context bar of the agent's own parts (the one-agent bar's colours, font
+/// and compaction mark) and its percent. An agent with no data reads an
+/// empty bar and a dash.
+fn pair_context_cell(
+    rows: &[pair_state::PairAgentRow],
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Div {
     div()
-        .on_prepaint(probe_hook(probe, format!("cell-speed-{key}-row")))
+        .on_prepaint(probe_hook(probe, "cell-context".into()))
         .w_full()
-        .h(px(38.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(theme::dock_cell_context_tint(), 0.),
+            linear_color_stop(theme::dock_bg_bottom(), 1.),
+        ))
+        .px(theme::DOCK_CELL_PADDING)
+        .py(theme::DOCK_CELL_PADDING)
+        // The header: the CONTEXT label at the left edge, the parts legend
+        // right after it. A fixed height keeps the cell compact.
+        .child(
+            div()
+                .on_prepaint(probe_hook(probe, "cell-context-header".into()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .w_full()
+                .h(px(17.))
+                .min_w_0()
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .font_family(theme::MONO)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_size(theme::DOCK_LABEL_SIZE)
+                        .line_height(px(17.))
+                        .text_color(theme::dock_cell_context_color())
+                        .child("CONTEXT"),
+                )
+                .child(pair_context_legend()),
+        )
+        // The two agent rows, A first.
+        .children(rows.iter().map(|row| pair_context_agent_row(row, probe)))
+}
+
+/// The two-agent wide dock's CONTEXT header legend — the bar's parts
+/// (Files, Thinking, Actions, You, Rules), once for both agents: an 8 px
+/// square in the kind's colour and the name, no figures.
+fn pair_context_legend() -> Div {
+    let kinds = [
+        ("Files", theme::dock_part_files()),
+        ("Thinking", theme::dock_part_thinking()),
+        ("Actions", theme::dock_part_actions()),
+        ("You", theme::dock_part_yours()),
+        ("Rules", theme::dock_part_rules()),
+    ];
+    let mut legend = div()
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
+        .gap_3p5()
+        .min_w_0()
+        .overflow_hidden();
+    for (name, color) in kinds {
+        legend = legend.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .w(px(8.))
+                        .h(px(8.))
+                        .rounded(px(2.))
+                        .flex_shrink_0()
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .line_height(px(17.))
+                        .text_color(theme::dock_cell_muted())
+                        .child(name),
+                ),
+        );
+    }
+    legend
+}
+
+/// One agent's row in the two-agent wide dock's CONTEXT cell: the letter in
+/// its needle colour, the agent's context bar, and its percent (a dash with
+/// no data). The whole row carries the agent's tooltip — the values out of
+/// the main view.
+fn pair_context_agent_row(
+    row: &pair_state::PairAgentRow,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> impl IntoElement {
+    let (needle_a, needle_b) = theme::pair_needle_colors();
+    let letter_color = if row.agent == "B" { needle_b } else { needle_a };
+    let percent = row
+        .percent
+        .map_or_else(|| "\u{2014}".to_string(), |p| format!("{p}%"));
+    let key = row.agent.to_lowercase();
+    let tooltip_text = pair_state::pair_tooltip_text(row);
+    div()
+        .id(format!("pair-context-{}", row.agent))
+        .on_prepaint(probe_hook(probe, format!("cell-context-{key}-row")))
+        .tooltip(move |_: &mut Window, cx: &mut App| {
+            let text = tooltip_text.clone();
+            cx.new(|_| StripTooltip { text }).into()
+        })
+        .tooltip_show_delay(Duration::from_millis(500))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .h(px(18.))
+        .min_w_0()
         .child(
             div()
-                .on_prepaint(probe_hook(probe, format!("cell-speed-{key}-name")))
                 .whitespace_nowrap()
+                .flex_shrink_0()
+                .font_family(theme::DOSSIS_FAMILY)
+                .font_weight(FontWeight::BOLD)
+                .line_height(px(18.))
+                .text_color(letter_color)
+                .child(format!("{} ", row.agent)),
+        )
+        .child(pair_context_bar(row.parts, &key, probe))
+        .child(
+            div()
+                .whitespace_nowrap()
+                .flex_shrink_0()
                 .font_family(theme::DOSSIS_FAMILY)
                 .font_weight(FontWeight::MEDIUM)
                 .text_size(theme::DOCK_DETAIL_SIZE)
-                .line_height(px(38.))
-                .text_color(theme::dock_cell_muted())
-                .child(name.to_string()),
+                .line_height(px(18.))
+                .text_color(theme::dock_cell_context_color())
+                .child(percent),
         )
+}
+
+/// One agent's context bar in the two-agent wide dock's CONTEXT cell — the
+/// one-agent parts bar (same colours, compaction mark) on the agent's own
+/// parts, or the empty track with no data. `key` is the agent's lower-case
+/// letter; the bar is probed as `cell-context-{key}-bar`.
+fn pair_context_bar(
+    parts: Option<ContextParts>,
+    key: &str,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    let track = |inner: Div| {
+        div()
+            .on_prepaint(probe_hook(probe, format!("cell-context-{key}-bar")))
+            .flex_1()
+            .min_w_0()
+            .h(theme::DOCK_BAR_ROW_H)
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(inner)
+    };
+    match parts {
+        Some(parts) => {
+            let mut bar = div()
+                .w_full()
+                .h(px(10.))
+                .rounded(px(3.))
+                .bg(theme::dock_bar_track())
+                .overflow_hidden()
+                .flex()
+                .flex_row();
+            for (k, _name, _explanation, color, tokens) in strip_kinds(&parts) {
+                if tokens == 0 {
+                    continue;
+                }
+                let share = (tokens as f64 / parts.window as f64).clamp(0.0, 1.0) as f32;
+                bar = bar.child(
+                    div()
+                        .on_prepaint(probe_hook(
+                            probe,
+                            format!("cell-context-{key}-part-{k}"),
+                        ))
+                        .w(relative(share))
+                        .h(px(10.))
+                        .flex_shrink_0()
+                        .bg(color),
+                );
+            }
+            let mark_at = (parts.compact_at as f64 / parts.window as f64).clamp(0.0, 1.0) as f32;
+            track(bar).child(
+                div()
+                    .on_prepaint(probe_hook(probe, format!("cell-context-{key}-mark")))
+                    .absolute()
+                    .left(relative(mark_at))
+                    .w(px(2.))
+                    .h(theme::DOCK_BAR_ROW_H)
+                    .bg(theme::nn_amber()),
+            )
+        }
+        None => track(
+            div()
+                .w_full()
+                .h(px(10.))
+                .rounded(px(3.))
+                .bg(theme::dock_bar_track()),
+        ),
+    }
+}
+
+/// One agent's block in the two-agent wide dock's NOW column: two lines —
+/// the letter in its needle colour, the word of what it does (amber for
+/// "asks you", muted for "waits") and, at the right edge, how long it has
+/// been doing it; then "avg tok/s" and the agent's average. The block
+/// carries the agent's tooltip.
+fn pair_now_agent_block(
+    row: &pair_state::PairAgentRow,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> impl IntoElement {
+    let (needle_a, needle_b) = theme::pair_needle_colors();
+    let letter_color = if row.agent == "B" { needle_b } else { needle_a };
+    let word_color = match row.now_word {
+        "asks you" => theme::nn_amber(),
+        "waits" => theme::dock_cell_muted(),
+        _ => theme::gauge_text(),
+    };
+    let elapsed = pair_state::format_duration(row.now_elapsed);
+    let avg = row
+        .avg
+        .map_or_else(|| "\u{2014}".to_string(), |a| a.to_string());
+    let tooltip_text = pair_state::pair_tooltip_text(row);
+    div()
+        .id(format!("pair-now-{}", row.agent))
+        .on_prepaint(probe_hook(probe, format!("cell-speed-now-{}-block", row.agent.to_lowercase())))
+        .tooltip(move |_: &mut Window, cx: &mut App| {
+            let text = tooltip_text.clone();
+            cx.new(|_| StripTooltip { text }).into()
+        })
+        .tooltip_show_delay(Duration::from_millis(500))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w_full()
+        .min_w_0()
+        // Line 1: the letter and the word at the left, the time at the right.
         .child(
             div()
-                .on_prepaint(probe_hook(probe, format!("cell-speed-{key}-value")))
-                .whitespace_nowrap()
-                .font_family(theme::DOSSIS_FAMILY)
-                .font_weight(FontWeight::BOLD)
-                .text_size(theme::DOCK_DETAIL_SIZE)
-                .line_height(px(38.))
-                .text_color(theme::gauge_text())
-                .child(value),
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .font_family(theme::DOSSIS_FAMILY)
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(letter_color)
+                                .child(format!("{} ", row.agent)),
+                        )
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .font_family(theme::DOSSIS_FAMILY)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(theme::DOCK_DETAIL_SIZE)
+                                .text_color(word_color)
+                                .child(row.now_word),
+                        ),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child(elapsed),
+                ),
         )
+        // Line 2: "avg tok/s" at the left, the average at the right.
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child("avg tok/s"),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::gauge_text())
+                        .child(avg),
+                ),
+        )
+}
+
+/// The pair's task line under the thin line: "tasks joined", the joined and
+/// total counts ("1 of 4"), and the dock's segment bar. While the plan is
+/// not ready: a dash and no bar.
+fn pair_task_row(
+    tasks: Option<(usize, Option<usize>, usize)>,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    let value = match tasks {
+        Some((filled, _current, total)) => format!("{filled} of {total}"),
+        None => "\u{2014}".to_string(),
+    };
+    div()
+        .on_prepaint(probe_hook(probe, "cell-speed-tasks-row".into()))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::dock_cell_muted())
+                        .child("tasks joined"),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(theme::DOCK_DETAIL_SIZE)
+                        .text_color(theme::gauge_text())
+                        .child(value),
+                ),
+        )
+        .when_some(tasks, |this, (filled, current, total)| {
+            this.child(theme::dock_segment_bar(filled, current, total))
+        })
+}
+
+/// The two-agent wide dock's NOW column content: one block per agent, a thin
+/// line, then the task line.
+fn pair_now_column(
+    rows: &[pair_state::PairAgentRow],
+    tasks: Option<(usize, Option<usize>, usize)>,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> Div {
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .w_full()
+        .min_w_0();
+    for row in rows {
+        column = column.child(pair_now_agent_block(row, probe));
+    }
+    column
+        .child(div().w_full().h(px(1.)).bg(theme::dock_cell_sep()))
+        .child(pair_task_row(tasks, probe))
 }
 
 /// The 2026-12-26 design task: the wide dock's SPEED cell — a row, centred
@@ -819,10 +1153,10 @@ fn speed_gauge_row(
     cache: Option<u8>,
     tokens_written: u64,
     step_rates: &[u32],
-    // The dock task: the open agents' values during a two-agent turn —
-    // the column's rows show them, "A … · B …"; `None` keeps today's
-    // avg/cache rows and the chart.
-    pair: Option<&[pair_state::AgentDockValues]>,
+    // The dock task: during a two-agent turn the agents' NOW rows and the
+    // task line — `Some((rows, tasks))`; `None` keeps today's avg/cache
+    // rows and the chart.
+    pair: Option<(&[pair_state::PairAgentRow], Option<(usize, Option<usize>, usize)>)>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     window: &Window,
     // The 2026-12-26 task: the lamp in the corner beside the dial — the
@@ -931,17 +1265,20 @@ fn speed_gauge_row(
     let cache_value = cache.map_or_else(|| "—".to_string(), |c| format!("{c}%"));
 
     // The column that takes the rest of the row: 180 px tall, centred in
-    // the dock's row, its three blocks spread by `justify_between`, no gap.
+    // the dock's row. One agent: its three blocks spread by `justify_between`,
+    // no gap. Two agents: the NOW label and the NOW column centred with a
+    // gap.
     let column = div()
         .on_prepaint(probe_hook(probe, "cell-speed-col".into()))
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
-        .justify_between()
         .h(px(180.))
-        // Block 1: the label SPEED — 24 px tall, centred in the column,
-        // Dosis bold 20 px in the cell's colour.
+        .when(pair.is_none(), |this| this.justify_between())
+        .when(pair.is_some(), |this| this.justify_center().gap_2())
+        // Block 1: the label — SPEED one agent, NOW a two-agent turn — 24 px
+        // tall, centred in the column, Dosis bold 20 px in the cell's colour.
         .child(
             div()
                 .on_prepaint(probe_hook(probe, "cell-speed-title".into()))
@@ -955,12 +1292,10 @@ fn speed_gauge_row(
                 .font_weight(FontWeight::BOLD)
                 .text_size(px(20.))
                 .text_color(theme::dock_cell_speed_color())
-                .child("SPEED"),
+                .child(if pair.is_some() { "NOW" } else { "SPEED" }),
         )
-        // Block 2: the two rows of 40 px, one under the other, no gap —
-        // the dock task: during a two-agent turn, four rows of 38 px, one
-        // per agent value ("A … · B …"), the block below giving its space
-        // to the rows.
+        // Block 2: one agent — the two rows of 40 px. Two agents — the NOW
+        // column: one block per agent, the thin line, the task line.
         .child(
             div()
                 .flex()
@@ -985,22 +1320,8 @@ fn speed_gauge_row(
                         probe,
                     ))
                 })
-                .when_some(pair, |this, values| {
-                    this.children(
-                        ["speed", "cache", "steps", "now"]
-                            .into_iter()
-                            .map(|key| {
-                        pair_detail_row(
-                            key,
-                            key,
-                            pair_join_row(
-                                &pair_join_segments(values, key),
-                                Some((key, probe)),
-                            ),
-                            probe,
-                        )
-                    }),
-                    )
+                .when_some(pair, |this, (rows, tasks)| {
+                    this.child(pair_now_column(rows, tasks, probe))
                 }),
         )
         // Block 3: the caption "last 30 steps" — 14 px, line height 18,
@@ -2562,17 +2883,25 @@ impl ChatView {
         // The dock task: the second needle's spring `x` and the open
         // agents' values, `None` outside a two-agent turn.
         let needle_b_x = pair_rates.map(|_| self.needle_b.x);
-        let pair_values = if narrow {
+        // The dock task: the two agents' NOW rows and the task line during a
+        // two-agent turn — the clocks and the last-context memory update
+        // here, once per frame; `None` outside a two-agent turn. The row
+        // gate is the pair gate — `pair_open` not empty, the way
+        // `pair_live_rates` gates — so a finished step opened by hand is no
+        // two-agent turn and keeps today's rows.
+        let pair_now = if narrow {
             None
         } else {
-            // The row gate is the pair gate — `pair_open` not empty, the way
-            // `pair_live_rates` gates — so a finished step opened by hand is
-            // no two-agent turn and keeps today's rows.
-            self.active_chat()
+            self.active_chat_mut()
                 .filter(|chat| !chat.state.pair_open.is_empty())
-                .map(|chat| pair_state::open_agent_dock_values(&chat.state, Instant::now()))
+                .map(|chat| {
+                    let now = Instant::now();
+                    let rows = pair_state::open_pair_rows(&mut chat.state, now);
+                    let tasks = pair_state::pair_task_count(&chat.state);
+                    (rows, tasks)
+                })
                 // No open step: today's rows, not an empty pair.
-                .filter(|values| !values.is_empty())
+                .filter(|(rows, _)| !rows.is_empty())
         };
         // The 2026-12-26 task: the lamp in the SPEED cell — its state comes
         // from the last `session/pulse` answer, its age, the model server's
@@ -2673,9 +3002,11 @@ impl ChatView {
                 cache_percent,
                 tokens_written,
                 &step_rates,
-                // The dock task: the open agents' values during a
-                // two-agent turn; `None` keeps today's rows.
-                pair_values.as_deref(),
+                // The dock task: the agents' NOW rows and the task line
+                // during a two-agent turn; `None` keeps today's rows.
+                pair_now
+                    .as_ref()
+                    .map(|(rows, tasks)| (rows.as_slice(), *tasks)),
                 &probe,
                 window,
                 // The lamp: [`speed_gauge_row`] places it absolute in the
@@ -2706,6 +3037,28 @@ impl ChatView {
 
         // The context detail task: whether the detail block is open.
         let detail_open = self.context_detail_open;
+        // The dock task: during a two-agent turn the wide dock's CONTEXT part
+        // is the new two-row cell — the header with the parts legend, then
+        // one row per agent — with no detail block and no click. It keeps the
+        // `footer` probe, the part the layout tests read as the dock's
+        // bottom, and the full width of the left column.
+        if let Some((rows, _)) = pair_now.as_ref() {
+            let pair_cell = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("footer".into(), bounds);
+                    }
+                })
+                .child(pair_context_cell(rows, &probe));
+            return Some(StripParts::Cells {
+                context: pair_cell.into_any_element(),
+                speed: speed_el,
+            });
+        }
         // New dock step 1/3: the CONTEXT part — the detail block when open,
         // then the cell — with the `footer` probe, the part the layout
         // tests read as the dock's bottom. Its width follows the dock: two

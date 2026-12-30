@@ -10,10 +10,11 @@
 //! [`ChatState::pair_steps`], keyed by the item's index.
 
 use serde_json::Value;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::state::{
-    AppMsg, Changes, ChatState, DeltaEffect, Item, ItemKind, TodoEntry, TodoStatus,
+    AppMsg, Changes, ChatState, ContextParts, DeltaEffect, Item, ItemKind, TodoEntry, TodoStatus,
+    ToolStatus,
 };
 
 /// One step of a two-agent turn: the agent, its task, the word of the
@@ -251,6 +252,10 @@ impl crate::state::ChatState {
     pub(crate) fn close_all_agent_steps(&mut self, ch: &mut Changes) {
         let indices: Vec<usize> = self.pair_open.values().cloned().collect();
         self.pair_open.clear();
+        // The turn ends: the now-word clocks and the last-context memory
+        // start fresh with the next two-agent turn.
+        self.pair_now_clocks.clear();
+        self.pair_context_memory.clear();
         for index in indices {
             if let Some(step) = self.pair_steps.get_mut(&index) {
                 step.running = false;
@@ -500,32 +505,246 @@ pub fn open_agent_dock_values(state: &ChatState, now: Instant) -> Vec<AgentDockV
     }
     pair_agents()
         .into_iter()
-        .map(|agent| match current_agent_step(state, &agent) {
-            None => AgentDockValues {
-                agent,
-                // The real value comes from current_agent_step; a follow-up fills it in.
-                now: None,
-                speed: None,
-                #[cfg(test)]
-                context: None,
-                #[cfg(test)]
-                context_window: None,
-                cache: None,
-                steps: None,
-            },
-            Some((_, step)) => AgentDockValues {
-                agent,
-                now: None,
-                speed: step.inner.live_rate(now),
-                #[cfg(test)]
-                context: step.inner.context_tokens,
-                #[cfg(test)]
-                context_window: step.inner.context_parts.map(|parts| parts.window),
-                cache: step.inner.cache_percent,
-                steps: Some(step.inner.step),
-            },
+        .map(|agent| {
+            // The word an agent does now ([`agent_now_word`]): "waits" with
+            // no current step. Computed before `agent` moves into the row.
+            let word = agent_now_word(state, &agent, now);
+            match current_agent_step(state, &agent) {
+                None => AgentDockValues {
+                    agent,
+                    now: Some(word),
+                    speed: None,
+                    #[cfg(test)]
+                    context: None,
+                    #[cfg(test)]
+                    context_window: None,
+                    cache: None,
+                    steps: None,
+                },
+                Some((_, step)) => AgentDockValues {
+                    agent,
+                    now: Some(word),
+                    speed: step.inner.live_rate(now),
+                    #[cfg(test)]
+                    context: step.inner.context_tokens,
+                    #[cfg(test)]
+                    context_window: step.inner.context_parts.map(|parts| parts.window),
+                    cache: step.inner.cache_percent,
+                    steps: Some(step.inner.step),
+                },
+            }
         })
         .collect()
+}
+
+/// The word an agent does now, from its current step ([`current_agent_step`]):
+///
+/// - `"asks you"` while an approval of its inner session waits — the dock
+///   draws it in [`crate::theme::nn_amber`];
+/// - `"tool"` while a tool call of the step runs;
+/// - `"writes"` while the stream has a live rate;
+/// - `"reads"` while the step runs and none of those holds;
+/// - `"waits"` when the agent has no current step — the dock draws it in
+///   the muted colour.
+pub fn agent_now_word(state: &ChatState, agent: &str, now: Instant) -> &'static str {
+    let Some((_, step)) = current_agent_step(state, agent) else {
+        return "waits";
+    };
+    if step.inner.waiting_for_approval() {
+        return "asks you";
+    }
+    if step
+        .inner
+        .items
+        .iter()
+        .any(|item| item.tool.as_ref().is_some_and(|t| t.status == ToolStatus::Running))
+    {
+        return "tool";
+    }
+    if step.inner.live_rate(now).is_some() {
+        return "writes";
+    }
+    "reads"
+}
+
+/// The now-word clock of one agent: the word it shows and the instant the
+/// shown duration started. The time restarts when the word changes — but a
+/// pause under one second between two words does not restart it, so the
+/// number never flickers over a brief flip.
+#[derive(Debug, Clone)]
+pub struct NowWordClock {
+    /// The word the agent shows now.
+    pub word: &'static str,
+    /// The instant the shown duration started.
+    pub start: Instant,
+}
+
+impl NowWordClock {
+    /// A clock for a first word at `now`.
+    pub fn new(word: &'static str, now: Instant) -> Self {
+        Self { word, start: now }
+    }
+
+    /// Feed the agent's word at `now`: the same word keeps the start; a new
+    /// word restarts it, unless the word being replaced had been shown less
+    /// than one second — a pause under one second never restarts.
+    pub fn update(&mut self, word: &'static str, now: Instant) {
+        if word != self.word && now.duration_since(self.start) >= Duration::from_secs(1) {
+            self.start = now;
+        }
+        self.word = word;
+    }
+
+    /// How long the shown word has been doing.
+    pub fn elapsed(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.start)
+    }
+}
+
+/// How long an agent has been doing its word, the dock's way: seconds under
+/// a minute ("12s"), minutes and seconds from one ("3m 18s").
+pub fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+/// What the CONTEXT cell remembers for an agent between two steps: its last
+/// context parts and tokens, so the bar and the percent stay while the agent
+/// has no current step.
+#[derive(Clone, Copy)]
+pub struct PairContextMemory {
+    pub parts: ContextParts,
+    pub tokens: u64,
+}
+
+/// One agent's zone in the two-agent wide dock: the word it does now and how
+/// long, its average tok/s, its context bar parts and percent, and the values
+/// the tooltip carries out of the main view (cache, steps, exact context
+/// tokens, live tok/s).
+pub struct PairAgentRow {
+    pub agent: String,
+    pub now_word: &'static str,
+    pub now_elapsed: Duration,
+    pub avg: Option<u32>,
+    pub parts: Option<ContextParts>,
+    pub percent: Option<u64>,
+    pub cache: Option<u8>,
+    pub steps: Option<u64>,
+    pub context_tokens: Option<u64>,
+    pub live_rate: Option<f32>,
+}
+
+/// The agent's average tok/s: its output tokens over its writing time, added
+/// up over ALL its steps in the session — finished and running — each inner
+/// state's `rate_tokens` and `rate_ms`, then [`crate::state::avg_rate`]. A new
+/// step never resets it. `None` (a dash) until there is a sample.
+pub fn agent_avg_rate(state: &ChatState, agent: &str) -> Option<u32> {
+    let mut tokens = 0u64;
+    let mut ms = 0u64;
+    for step in state.pair_steps.values() {
+        if step.agent == agent {
+            let (t, m) = step.inner.rate_totals();
+            tokens = tokens.saturating_add(t);
+            ms = ms.saturating_add(m);
+        }
+    }
+    crate::state::avg_rate(tokens, ms)
+}
+
+/// The two agents' dock rows for the wide dock, "A" first and "B" second,
+/// updating the state's now-word clocks and last-context memory: a clock
+/// restarts on a new word (never on a pause under one second), and an agent
+/// between two steps keeps its last bar and percent.
+pub fn open_pair_rows(state: &mut ChatState, now: Instant) -> Vec<PairAgentRow> {
+    let values = open_agent_dock_values(state, now);
+    values
+        .into_iter()
+        .map(|v| {
+            let agent = v.agent.clone();
+            let word = v.now.unwrap_or("waits");
+            // The clock: the mutable borrow of the map ends with the update.
+            state
+                .pair_now_clocks
+                .entry(agent.clone())
+                .or_insert_with(|| NowWordClock::new(word, now))
+                .update(word, now);
+            let elapsed = state
+                .pair_now_clocks
+                .get(&agent)
+                .map_or(Duration::ZERO, |clock| clock.elapsed(now));
+            // The current step's parts and tokens, read as copies so the
+            // borrow ends before the memory is written.
+            let current = current_agent_step(state, &agent)
+                .map(|(_, step)| (step.inner.context_parts, step.inner.context_tokens));
+            let (parts, tokens) = match current {
+                Some((Some(parts), tokens)) => {
+                    state.pair_context_memory.insert(
+                        agent.clone(),
+                        PairContextMemory {
+                            parts,
+                            tokens: tokens.unwrap_or(0),
+                        },
+                    );
+                    (Some(parts), tokens)
+                }
+                _ => state
+                    .pair_context_memory
+                    .get(&agent)
+                    .map(|m| (Some(m.parts), Some(m.tokens)))
+                    .unwrap_or((None, None)),
+            };
+            let percent = match (tokens, parts) {
+                (Some(tokens), Some(parts)) => {
+                    crate::state::context_percent(Some(tokens), parts.window)
+                        .map(|(percent, _)| percent)
+                }
+                _ => None,
+            };
+            // Computed before `agent` moves into the row.
+            let avg = agent_avg_rate(state, &agent);
+            PairAgentRow {
+                agent,
+                now_word: word,
+                now_elapsed: elapsed,
+                avg,
+                parts,
+                percent,
+                cache: v.cache,
+                steps: v.steps,
+                context_tokens: tokens,
+                live_rate: v.speed,
+            }
+        })
+        .collect()
+}
+
+/// The pair's task line: the main task list's joined and total counts and the
+/// segment bar's figures — (completed, the half-lit segment or `None`,
+/// total). `None` while the plan is not ready (no task list to count).
+pub fn pair_task_count(state: &ChatState) -> Option<(usize, Option<usize>, usize)> {
+    let todos = state.todos.as_deref()?;
+    let count = crate::state::step_count(todos, state.todos_stale)?;
+    Some((count.completed, count.half, count.total))
+}
+
+/// The tooltip of one agent's rows — the values out of the main view: the
+/// cache share, the step counter, the exact context tokens and the live tok/s.
+pub fn pair_tooltip_text(row: &PairAgentRow) -> String {
+    let cache = row.cache.map_or_else(|| "—".to_string(), |c| format!("{c}%"));
+    let steps = row.steps.map_or_else(|| "—".to_string(), |s| s.to_string());
+    let tokens = row
+        .context_tokens
+        .map_or_else(|| "—".to_string(), |t| t.to_string());
+    let live = row
+        .live_rate
+        .map_or_else(|| "—".to_string(), |r| format!("{} tok/s", r.round() as u32));
+    format!(
+        "cache {cache}\nsteps {steps}\n{tokens} context tokens\n{live} live"
+    )
 }
 
 /// The pair a two-agent turn draws: the current step of A and the
@@ -1236,5 +1455,53 @@ mod tests {
     fn pair_side_by_side_at_the_thresholds() {
         assert!(pair_side_by_side(760.0));
         assert!(!pair_side_by_side(640.0));
+    }
+
+    #[test]
+    fn the_average_adds_two_steps_of_the_same_agent_and_not_the_other() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        // A has two steps (task 0 and task 1); B has one (task 2).
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "A", 1, "two", "write", true)));
+        st.apply(AppMsg::Event(pair_step(400, "B", 2, "three", "write", true)));
+        // Each step folds a rate sample into its own inner state.
+        st.agent_step_mut(0).unwrap().inner.note_rate(500, Duration::from_millis(2000));
+        st.agent_step_mut(1).unwrap().inner.note_rate(300, Duration::from_millis(1000));
+        st.agent_step_mut(2).unwrap().inner.note_rate(900, Duration::from_millis(9000));
+        // A adds its two steps — (500 + 300) over (2000 + 1000) ≈ 267 — and
+        // B's sample is not counted in A's average.
+        assert_eq!(agent_avg_rate(&st, "A"), Some(267));
+        // B alone: 900 over 9000 = 100.
+        assert_eq!(agent_avg_rate(&st, "B"), Some(100));
+    }
+
+    #[test]
+    fn the_now_time_restarts_on_a_new_word_and_not_on_a_short_pause() {
+        let t0 = Instant::now();
+        let mut clock = NowWordClock::new("reads", t0);
+        // A new word after a second or more restarts the time.
+        clock.update("writes", t0 + Duration::from_secs(2));
+        assert_eq!(clock.elapsed(t0 + Duration::from_secs(2)), Duration::ZERO);
+        // A pause under one second between two words does not restart it.
+        let pause = t0 + Duration::from_secs(2) + Duration::from_millis(400);
+        clock.update("reads", pause);
+        assert_eq!(
+            clock.elapsed(pause),
+            Duration::from_millis(400),
+            "a pause under one second must not restart the time"
+        );
+    }
+
+    #[test]
+    fn the_word_is_waits_when_the_agent_has_no_step() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        // A has a step; B never had one — B waits.
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        let now = Instant::now();
+        assert_eq!(agent_now_word(&st, "B", now), "waits");
+        // A has a current step, so it is not waiting.
+        assert_ne!(agent_now_word(&st, "A", now), "waits");
     }
 }

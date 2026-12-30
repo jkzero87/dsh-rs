@@ -1095,6 +1095,14 @@ impl ChatView {
         // selected row while the popup is open (main.rs) instead of sending.
         // With the popup closed these handlers do nothing and the keys behave
         // as before.
+        // The dock task: in the two-agent wide dock the text box shows two
+        // lines — the height the compact CONTEXT cell saves is given to it.
+        // One agent, and the narrow dock, keep the one line of today.
+        let pair_two_lines = dock
+            && !self.dock_narrow
+            && self
+                .active_chat()
+                .is_some_and(|chat| !chat.state.pair_open.is_empty());
         let text_box = div()
             .relative()
             // New dock step 1/3: in the dock the text row carries the
@@ -1103,6 +1111,7 @@ impl ChatView {
             // text box at the full width.
             .when(dock, |this| this.flex_1().min_w_0())
             .when(!dock, |this| this.w_full())
+            .when(pair_two_lines, |this| this.min_h(px(68.)))
             // Window task (Juan 2026-12-23): the wrapper's bounds feed the
             // centred cursor's left padding above — the box width of the
             // last frame, like the other probes. Centred card task

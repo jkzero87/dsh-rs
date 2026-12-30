@@ -4119,9 +4119,10 @@ async fn dock_with_one_agent_keeps_its_bounds(cx: &mut TestAppContext) {
 }
 
 /// The dock task: a two-agent turn with only A working — B never had a
-/// step — draws both letters, A's and B's, inside the SPEED cell: the
-/// rows carry both agents from the start, B's share a dash, and both
-/// letters sit within the cell's bounds.
+/// step — draws both agents from the start inside the SPEED cell: the NOW
+/// column carries both letters, A's and B's (B waits), and both blocks sit
+/// within the cell's bounds. (The old layout's "speed" join rows are gone;
+/// the NOW blocks replace them.)
 #[gpui_kit::test]
 async fn two_agent_dock_with_only_a_working_draws_both_letters_inside_the_cell(
     cx: &mut TestAppContext,
@@ -4174,7 +4175,7 @@ async fn two_agent_dock_with_only_a_working_draws_both_letters_inside_the_cell(
             .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
     };
     let cell = get("cell-speed");
-    for letter in ["cell-speed-speed-letter-A", "cell-speed-speed-letter-B"] {
+    for letter in ["cell-speed-now-a-block", "cell-speed-now-b-block"] {
         let b = get(letter);
         assert!(
             f32::from(b.origin.x) >= f32::from(cell.origin.x)
@@ -4186,6 +4187,112 @@ async fn two_agent_dock_with_only_a_working_draws_both_letters_inside_the_cell(
             "{letter} is not inside the SPEED cell: {b:?} vs {cell:?}"
         );
     }
+}
+
+/// The two-agent wide dock's zones stay inside their cells with the longest
+/// texts: both CONTEXT bars, both NOW blocks and the task line sit within
+/// their cells, and the text box shows two lines. A carries a pending
+/// approval — the longest word, "asks you" — a rate sample feeds the average
+/// and a task list feeds the task line.
+#[gpui_kit::test]
+async fn two_agent_dock_zones_stay_inside_their_cells_with_longest_texts(
+    cx: &mut TestAppContext,
+) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // Defaults, so the saved layout.json cannot leak in.
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            {
+                let state = view.active_state_mut().unwrap();
+                feed_two_running_agent_steps(state);
+                // A pending approval — the longest word, "asks you".
+                state.agent_step_mut(0).unwrap().inner.apply(
+                    super::state::AppMsg::ApprovalRequest {
+                        id: 1,
+                        params: serde_json::json!({
+                            "toolName": "bash", "target": "ls", "mode": "sandbox",
+                            "justification": "need it", "rule": "defer.x",
+                        }),
+                    },
+                );
+                // A rate sample so the average is not a dash.
+                state
+                    .agent_step_mut(0)
+                    .unwrap()
+                    .inner
+                    .note_rate(500, Duration::from_millis(2000));
+                // A task list feeds the task line.
+                state.todos = Some(vec![
+                    TodoEntry {
+                        content: "one".into(),
+                        status: TodoStatus::Completed,
+                    },
+                    TodoEntry {
+                        content: "two".into(),
+                        status: TodoStatus::InProgress,
+                    },
+                    TodoEntry {
+                        content: "three".into(),
+                        status: TodoStatus::Pending,
+                    },
+                    TodoEntry {
+                        content: "four".into(),
+                        status: TodoStatus::Pending,
+                    },
+                ]);
+            }
+            seed_agent_text_states(&mut view, cx);
+            view.scroller.update(cx, |s, cx| s.append(2, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+    let inside = |el: Bounds<Pixels>, cell: Bounds<Pixels>, name: &str| {
+        assert!(
+            f32::from(el.origin.x) >= f32::from(cell.origin.x)
+                && f32::from(el.origin.y) >= f32::from(cell.origin.y)
+                && f32::from(el.origin.x) + f32::from(el.size.width)
+                    <= f32::from(cell.origin.x) + f32::from(cell.size.width)
+                && f32::from(el.origin.y) + f32::from(el.size.height)
+                    <= f32::from(cell.origin.y) + f32::from(cell.size.height),
+            "{name} is not inside its cell: {el:?} vs {cell:?}"
+        );
+    };
+    let context = get("cell-context");
+    for bar in ["cell-context-a-bar", "cell-context-b-bar"] {
+        inside(get(bar), context, bar);
+    }
+    let speed = get("cell-speed");
+    for el in [
+        "cell-speed-now-a-block",
+        "cell-speed-now-b-block",
+        "cell-speed-tasks-row",
+    ] {
+        inside(get(el), speed, el);
+    }
+    // The text box shows two lines.
+    let text_box = get("text-box");
+    assert!(
+        f32::from(text_box.size.height) >= 60.,
+        "the text box does not show two lines: {text_box:?}"
+    );
 }
 
 /// Fake server for the sidebar wire tests (piece 10 step 4b): it records

@@ -775,6 +775,16 @@ pub struct ChatState {
     /// keyed by `(agent, task)`, the plan step with `task: None`, to the
     /// item index of its `AgentStep` item.
     pub(crate) pair_open: HashMap<(String, Option<usize>), usize>,
+    /// Two-agent turns: the now-word clock of each agent — the word it does
+    /// now and the instant its duration started — for the wide dock's NOW
+    /// column. [`crate::pair_state::open_pair_rows`] updates it every frame;
+    /// [`ChatState::close_all_agent_steps`] clears it when the turn ends.
+    pub(crate) pair_now_clocks: HashMap<String, crate::pair_state::NowWordClock>,
+    /// Two-agent turns: the last context parts and tokens of each agent, so
+    /// the CONTEXT cell keeps an agent's bar and percent between two steps.
+    /// Written and read by [`crate::pair_state::open_pair_rows`], cleared by
+    /// [`ChatState::close_all_agent_steps`].
+    pub(crate) pair_context_memory: HashMap<String, crate::pair_state::PairContextMemory>,
 }
 
 impl ChatState {
@@ -821,6 +831,8 @@ impl ChatState {
             finished_chars: 0,
             pair_steps: HashMap::new(),
             pair_open: HashMap::new(),
+            pair_now_clocks: HashMap::new(),
+            pair_context_memory: HashMap::new(),
         }
     }
 
@@ -1749,7 +1761,7 @@ impl ChatState {
     /// short blip) joins neither, so neither number goes noisy. The rate also
     /// joins the SPEED cell's column chart (window dock task STEP 3), which
     /// keeps the last [`ChatState::step_rates`] — at most 30.
-    fn note_rate(&mut self, output: u64, elapsed: Duration) {
+    pub(crate) fn note_rate(&mut self, output: u64, elapsed: Duration) {
         let Some(rate) = tok_rate(output, elapsed) else {
             return;
         };
@@ -1772,6 +1784,14 @@ impl ChatState {
     /// produced a rate. `None` while no step has.
     pub fn avg_tok_per_s(&self) -> Option<u32> {
         avg_rate(self.rate_tokens, self.rate_ms)
+    }
+
+    /// The two-agent dock's average inputs: this state's accumulated output
+    /// tokens (`rate_tokens`) and writing time (`rate_ms`), the numerator
+    /// and denominator of [`ChatState::avg_tok_per_s`]. The two-agent dock
+    /// adds them up over an agent's steps before [`avg_rate`].
+    pub(crate) fn rate_totals(&self) -> (u64, u64) {
+        (self.rate_tokens, self.rate_ms)
     }
 
     /// The 2026-12-26 task: tokens per character — the output tokens over
@@ -2582,7 +2602,7 @@ fn tok_rate(tokens: u64, elapsed: Duration) -> Option<u32> {
 /// delta to step end, across every finished step that produced a rate —
 /// rounded like `tok_rate`. Under the sample floor (20 tokens, 200 ms) it is
 /// `None`, so the average never shows before the first real step.
-fn avg_rate(tokens: u64, ms: u64) -> Option<u32> {
+pub(crate) fn avg_rate(tokens: u64, ms: u64) -> Option<u32> {
     if tokens < 20 || ms < 200 {
         return None;
     }
