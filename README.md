@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/jkzero87/dsh-rs/actions/workflows/tests.yml/badge.svg)](https://github.com/jkzero87/dsh-rs/actions/workflows/tests.yml)
 
-Rustia is a local coding agent written in Rust: its own desktop window, its own agent engine and its own model server, running a 35B model on one 16 GB GPU. It began as a rewrite of parts of [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh), piece by piece, measured against the original.
+Rustia is a local coding agent written in Rust: its own desktop window, its own agent engine and its own model server, running a 35B model on two RTX 5060 Ti, one engine per card; a single agent needs only one card. It began as a rewrite of parts of [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh), piece by piece, measured against the original.
 
 ![Rustia doing a real task in 21 seconds: it reads the files, edits one, commits and pushes, while the SPEED gauge follows the model](docs/img/rustia-working.webp)
 
@@ -16,12 +16,14 @@ Rustia is a local coding agent written in Rust: its own desktop window, its own 
 | A bash call in the desktop app, only the command runner changed (median) | 251 ms | **77 ms** |
 | Tokenizer, cold start, identical ids on 2,628,560 real tokens | 41.5 ms | **5.4 ms** |
 
-- **Used every day:** Rustia is the agent that writes most of its own code, on one RTX 5060 Ti.
+- **Used every day:** Rustia is the agent that writes most of its own code, on two RTX 5060 Ti, one engine per card.
+- **Three models on one card:** the comparison of Qwen4, Muse Glimmer and Inkling on the same card is in [RESULTS.md](RESULTS.md).
 - **Tested:** 1373 automated tests pass on this machine (root 946 + window 427). The root tests also run on GitHub on every push.
 - **Honest:** a Rust piece stays only if it gives the same results and is equal or better when measured. What lost is in the [full table](#results) too.
 
 ## What it does today
 
+- Two agents: turn on the "2 agents" switch in the composer and two agents work the same goal at the same time, each in its own copy of the repo, planning, writing and reviewing; each agent step is one line in the chat. It is new and still being polished. The switch is there only while both engines answer.
 - Agent loop with `read`, `read_image`, `edit`, `write`, `grep`, `glob` and `bash` tools.
 - Background commands: a bash call marked `run_in_background`, with `job_output`, `job_list` and `job_kill`.
 - Web search and fetch: the `dsh-web` command; the agent uses it when the binary sits beside the engine.
@@ -162,16 +164,12 @@ To run the model on the Rust engine, follow [docs/build-engine.md](docs/build-en
 
 Desktop icon: `tools/install_desktop.sh` installs the `dsh-rs` desktop entry and icon under `~/.local/share` (run it twice safely; `--uninstall` removes only those two files).
 
-## Two agents
-
-Start the two engines with `tools/manifiestate_two`, turn on the "2 agents" switch in the composer, and send the prompt: the two agents plan, write and review the goal together, one line per agent step in the chat. The switch is there only while both engines answer; with one engine the turn is the single-agent one. The same pair runs from the command line: `dsh-pair go "GOAL"` (see [crates/dsh-pair/README.md](crates/dsh-pair/README.md)).
-
 ## Known limits
 
 - The turn-grant scan reads the command text, not what a script it runs does: a covered call is covered only for what its text shows.
 - One machine and one model tested: the A/B and the live runs above are this machine, model qwen4-35b-a3b-nvfp4.
 - The GPU work is Basalt's CUDA code: `engine-core` drives the loaded model through the bridge, and `engine-server` can still drive Basalt's engine process.
-- Two agents (`dsh-pair`): the rules, the hands and the loop are done; it ran with a real model on 2026-12-28 (Swift-Qwen4-35B-A3B, one RTX 5060 Ti, one engine shared by both agents): the plan took 1.4 minutes with no correction, the run wrote, reviewed and joined 2 tasks in about 10.5 minutes, no fixes, nobody stepped in. The step that is left is measuring with one engine per card.
+- Two agents (`dsh-pair`): the rules, the hands and the loop are done; the real runs of 2026-12-28 and 2026-12-29, one engine per card, are in [RESULTS.md](RESULTS.md).
 
 ## How it is made
 

@@ -4933,3 +4933,33 @@ Measured on the card with Swift and draftlong, two real requests of 29,100 and 3
 Replies cannot be compared word for word: two runs without parking differ from each other at temperature 0. No errors.
 
 Memory, 60 sends taking turns: from 19.3 GiB to a peak of 20.9 GiB at send 22, then flat, 20.6 to 20.8 GiB in the last 20. No leak.
+
+## Three models on the same card (2026-12-29)
+
+Real work of December 29: three models on the same RTX 5060 Ti, 44 or 45 consecutive replies each, from the engine logs.
+
+| Model | Setup | Tokens per second | ms per window | tokens per window |
+|---|---|---:|---:|---:|
+| Qwen4 35B | one card | 226 | 14 | 3.1 |
+| Muse Glimmer 1.5 30B, 3-bit | one card | 114 | 64 | 7.3 |
+| Inkling 2 Mini | one card | 96 | 31 | 3.0 |
+| Qwen4 | both cards, one conversation | 293 | 10 | 3.1 |
+
+Part of the Glimmer run was at a 150 W limit; the next entry measures it.
+
+Reading about 75,000 tokens again after a compaction took Glimmer 72 to 77 s, Inkling 30 s, Qwen4 over both cards 13 s.
+
+Verdict: Qwen4 stays, one per card. The jobs were different, so this compares speed, not quality.
+
+## The 150 W limit (2026-12-29)
+
+Measured with Glimmer: a power limit of 150 W instead of 180 W made writing 3 to 4 percent slower and reading 3 to 5 percent slower.
+
+## Two agents at work (2026-12-28 and 2026-12-29)
+
+The runs of the two agents. "Speed" is the time both agents worked divided by the time that passed; it is not a comparison with one agent.
+
+- December 28, two Qwen4, 2 tasks: 3.0 min, 1.50x.
+- December 29, two Qwen4, 3 tasks: 30.5 min, all joined, 1.71x. The reviews found no fault, and at least one was left.
+- December 29, Qwen4 and Inkling, the same plan: 50.7 min and stopped, 1 of 3 joined. Inkling found 2 real faults in tests that Qwen4 had missed.
+- December 29, two Qwen4, the engine of this feature, 9 tasks: 82.9 min, 4 of 9 joined. The new reviewer found 3 real faults. The other 5 tasks were written and reviewed but did not join, because no task owned two empty functions; one agent finished them in 8 min.
