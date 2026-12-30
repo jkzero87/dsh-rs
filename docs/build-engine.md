@@ -24,6 +24,7 @@ cargo build --release -p engine-core -p engine-server
 git clone --depth 1 --branch v0.11.0 https://github.com/jesdga95/basalt "$BASALT"
 cd "$BASALT"
 git apply "$RUSTIA/native/e5/capture.patch"
+git apply "$RUSTIA/native/e5/vision_card.patch"
 echo "include($RUSTIA/native/e5/e5.cmake)" >> CMakeLists.txt
 uv sync
 ```

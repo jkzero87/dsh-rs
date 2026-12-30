@@ -1,0 +1,183 @@
+diff --git a/src/models/qwen4exp/load/context.hpp b/src/models/qwen4exp/load/context.hpp
+index 5121a4c..8289526 100644
+--- a/src/models/qwen4exp/load/context.hpp
++++ b/src/models/qwen4exp/load/context.hpp
+@@ -68,6 +68,7 @@ struct Context {
+     basalt::core::Doorbell* db = nullptr;
+     basalt::kernels::PleTable* ple_table = nullptr;
+     basalt::vision::CudaEncoder* vis_enc = nullptr;
++    int vis_dev = 0;   ///< the card the image encoder runs on, chosen once at load (load/vision.cpp): 0 or tp.dev
+     float ** d_parts = nullptr;
+     std::vector<std::unique_ptr<GpuStage>>* stages = nullptr;
+     GpuStage *const* last_st = nullptr;
+diff --git a/src/models/qwen4exp/load/dispatch.cpp b/src/models/qwen4exp/load/dispatch.cpp
+index 30fe4b8..f99d701 100644
+--- a/src/models/qwen4exp/load/dispatch.cpp
++++ b/src/models/qwen4exp/load/dispatch.cpp
+@@ -32,6 +32,7 @@ int dispatch(Context& context) {
+     auto& main_cs = *context.main_cs;
+     auto& ple_table = *context.ple_table;
+     auto& vis_enc = *context.vis_enc;
++    auto& vis_dev = context.vis_dev;
+     auto& stages = *context.stages;
+     auto& last_st = *context.last_st;
+     auto& tp = *context.tp;
+@@ -184,6 +185,7 @@ int dispatch(Context& context) {
+             .main_cs = main_cs,
+             .ple_table = ple_table,
+             .vis_enc = vis_enc,
++            .vis_dev = vis_dev,
+             .stages = stages,
+             .last_st = last_st,
+             .tp = tp,
+diff --git a/src/models/qwen4exp/load/vision.cpp b/src/models/qwen4exp/load/vision.cpp
+index ee3e6cf..6f4f0ac 100644
+--- a/src/models/qwen4exp/load/vision.cpp
++++ b/src/models/qwen4exp/load/vision.cpp
+@@ -209,13 +209,35 @@ int vision(Context& context) {
+     }
+ 
+     // Warm the encoder in a temporary arena before sizing the expert cache. A request borrows cache slots
+-    // or, in tensor mode, allocates its own arena on the second card.
++    // or, in tensor mode, allocates its own arena on the card chosen below.
+     basalt::vision::CudaEncoder vis_enc;
+     const int vis_max_tokens = vision_geometry().max_tokens;
+     const bool tp_on = context.tp != nullptr && context.tp->active;
+     if (o.vision_in_engine && o.serve) {
+         const auto t0 = Clock::now();
+-        const basalt::core::OnDevice on_vis(tp_on ? context.tp->dev : 0);
++        // The encoder's card is chosen once, here, before the encoder is created: the main card (0) when it has at
++        // least 512 MiB more free memory than tp.dev, else tp.dev as before. One card keeps card 0.
++        int vis_dev = tp_on ? context.tp->dev : 0;
++        if (tp_on) {
++            size_t free0 = 0, free1 = 0, total = 0;
++            bool known = true;
++            {
++                const basalt::core::OnDevice on0(0);
++                if (basalt::core::gpu_mem_info(&free0, &total) != cudaSuccess) { known = false; (void) cudaGetLastError(); }
++            }
++            if (known) {
++                const basalt::core::OnDevice on1(context.tp->dev);
++                if (basalt::core::gpu_mem_info(&free1, &total) != cudaSuccess) { known = false; (void) cudaGetLastError(); }
++            }
++            if (known && free0 >= free1 + (512ull << 20)) vis_dev = 0;
++            if (known)
++                basalt::log::info("basalt generate", "image encoder: CUDA%d chosen (free VRAM: CUDA0 %zu MiB, CUDA%d %zu MiB)",
++                                  vis_dev, free0 >> 20, context.tp->dev, free1 >> 20);
++            else
++                basalt::log::info("basalt generate", "image encoder: CUDA%d kept (the free VRAM query failed)", vis_dev);
++        }
++        context.vis_dev = vis_dev;
++        const basalt::core::OnDevice on_vis(vis_dev);
+         std::string verr;
+         basalt::vision::Mmproj mp;
+         if (context.srcs->vision.empty()) verr = o.model + " has no vision/mmproj section";
+@@ -249,7 +271,7 @@ int vision(Context& context) {
+         if (tp_on)
+             basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image allocates "
+                               "up to %.2f GiB of free VRAM on CUDA%d while it is read (%.1f s)",
+-                              weights, memory, (double) tmp_bytes / 1073741824.0, context.tp->dev, seconds);
++                              weights, memory, (double) tmp_bytes / 1073741824.0, vis_dev, seconds);
+         else
+             basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
+                               "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
+diff --git a/src/models/qwen4exp/serve/engine.hpp b/src/models/qwen4exp/serve/engine.hpp
+index 2af48e7..9e5a2f0 100644
+--- a/src/models/qwen4exp/serve/engine.hpp
++++ b/src/models/qwen4exp/serve/engine.hpp
+@@ -393,7 +393,7 @@ private:
+     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
+     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
+     int64_t vis_attached_tokens = 0;
+-    void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: on-demand arena on tp.dev, freed on vis_detach()
++    void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: on-demand arena on vis_dev, freed on vis_detach()
+     std::vector<basalt::model::ModelSession::ImageKvHold> vis_kv_holds;
+     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
+     // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized in init_verify (kv_side() guards it)
+diff --git a/src/models/qwen4exp/serve/runtime_figures.hpp b/src/models/qwen4exp/serve/runtime_figures.hpp
+index 595080b..12fe9d1 100644
+--- a/src/models/qwen4exp/serve/runtime_figures.hpp
++++ b/src/models/qwen4exp/serve/runtime_figures.hpp
+@@ -80,6 +80,7 @@ struct Context {
+     void* const& main_cs;
+     basalt::kernels::PleTable& ple_table;
+     basalt::vision::CudaEncoder& vis_enc;
++    int& vis_dev;   ///< the card the image encoder runs on, chosen once at load (load/vision.cpp): 0 or tp.dev
+     std::vector<std::unique_ptr<engine_local::GpuStage>>& stages;
+     engine_local::GpuStage* const& last_st;
+     engine_local::TpPeer& tp;
+diff --git a/src/models/qwen4exp/serve/vision.cpp b/src/models/qwen4exp/serve/vision.cpp
+index 2d81932..6441afb 100644
+--- a/src/models/qwen4exp/serve/vision.cpp
++++ b/src/models/qwen4exp/serve/vision.cpp
+@@ -262,14 +262,15 @@ Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos
+ 
+ // ---- the encoder
+ 
+-// Tensor mode keeps both halves of every expert resident. Sample the second card after the last startup allocation.
++// Tensor mode keeps both halves of every expert resident. Sample the encoder's card (vis_dev) after the last
++// startup allocation.
+ void Engine::state_tp_vision_room() const {
+     if (!tp.active || !o.vision_in_engine) return;
+-    const basalt::core::OnDevice on_vis(tp.dev);
++    const basalt::core::OnDevice on_vis(vis_dev);
+     size_t free_b = 0, total_b = 0;
+     if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
+         (void) cudaGetLastError();
+-        basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d free VRAM query failed (%s)", tp.dev,
++        basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d free VRAM query failed (%s)", vis_dev,
+                           cudaGetErrorString(status));
+         return;
+     }
+@@ -280,13 +281,13 @@ void Engine::state_tp_vision_room() const {
+     if (!fit) {
+         basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB free at startup, even a %d-token "
+                           "image needs %zu MiB. Lower --max-running or --max-context",
+-                          tp.dev, free_b >> 20, geo.min_tokens, bytes(geo.min_tokens) >> 20);
++                          vis_dev, free_b >> 20, geo.min_tokens, bytes(geo.min_tokens) >> 20);
+         return;
+     }
+     const int side = (int) std::sqrt((double) fit) * geo.patch * geo.merge;
+     basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB free at startup, %zu MiB needed for "
+                       "%d image tokens. Estimated limit %d tokens (%dx%d square). Lower --max-running or --max-context",
+-                      tp.dev, free_b >> 20, bytes(geo.max_tokens) >> 20, geo.max_tokens, fit, side, side);
++                      vis_dev, free_b >> 20, bytes(geo.max_tokens) >> 20, geo.max_tokens, fit, side, side);
+ }
+ 
+ // Outside tensor mode the encoder works in the last slots of the expert cache: the experts there are marked
+@@ -298,7 +299,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
+         if (vis_attached_tokens > 0) vis_detach();
+         ba_join();
+         if (!commit_settle(e) || !ver.wait_commit(e)) return false;
+-        const basalt::core::OnDevice on_vis(tp.dev);
++        const basalt::core::OnDevice on_vis(vis_dev);
+         if (cudaDeviceSynchronize() != cudaSuccess) {
+             e = std::string("device: ") + cudaGetErrorString(cudaGetLastError());
+             return false;
+@@ -308,7 +309,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
+         if (cudaMalloc(&buf, bytes) != cudaSuccess) {
+             (void) cudaGetLastError();
+             e = "TP=2 dynamic vision: could not allocate " + std::to_string(bytes >> 20) + " MiB on CUDA" +
+-                std::to_string(tp.dev) + ". Lower --max-running or --max-context";
++                std::to_string(vis_dev) + ". Lower --max-running or --max-context";
+             if (tokens > vision_geometry().min_tokens) e += " or use a smaller image";
+             return false;
+         }
+@@ -416,7 +417,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
+ // the lent slots get their experts back from RAM or the mapped file, in the same slots, then the table goes up again
+ void Engine::vis_detach() {
+     if (tp.active) {
+-        const basalt::core::OnDevice on_vis(tp.dev);
++        const basalt::core::OnDevice on_vis(vis_dev);
+         if (vis_attached_tokens > 0) vis_enc.detach();
+         if (vis_tp_buf != nullptr) {
+             cudaFree(vis_tp_buf);
+@@ -453,7 +454,7 @@ void Engine::vis_detach() {
+ 
+ bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
+     if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
+-    const basalt::core::OnDevice on_vis(tp.active ? tp.dev : 0);
++    const basalt::core::OnDevice on_vis(vis_dev);
+     if (!vis_enc.encode(patches, sz, rows)) {
+         e = "the vision encoder failed: " + vis_enc.last_error();
+         return false;
