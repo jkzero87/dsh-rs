@@ -95,12 +95,27 @@ if [[ -f $MODEL_FILE && -s $MODEL_FILE ]]; then
 fi
 MODEL_LINE="model file in use: $MODEL"
 echo "$MODEL_LINE"
+# Override, the way MODEL is chosen above: if ~/.config/dsh-rs/engine exists and is not empty, its first
+# line (~ expanded) is the path of basalt-e5. If that path is not executable, fail before anything starts.
+# Without the file, the 0.11.0 binary below, as today.
+ENGINE_FILE=$REPO/scratch/e5/basalt-011-src/bin/basalt-e5
+ENGINE_FILE_CONFIG=~/.config/dsh-rs/engine
+if [[ -f $ENGINE_FILE_CONFIG && -s $ENGINE_FILE_CONFIG ]]; then
+  IFS= read -r ENGINE_FILE < "$ENGINE_FILE_CONFIG" || true
+  ENGINE_FILE=${ENGINE_FILE/#\~/$HOME}
+  if [[ ! -x $ENGINE_FILE ]]; then
+    echo "$ENGINE_FILE_CONFIG names $ENGINE_FILE, which is not executable" >&2
+    exit 1
+  fi
+fi
+ENGINE_LINE="engine file in use: $ENGINE_FILE"
+echo "$ENGINE_LINE"
 if [[ ! -x $REPO/target/release/engine-server ]]; then
   echo "no $REPO/target/release/engine-server; build it first (cargo build --release -p engine-server)" >&2
   exit 1
 fi
-if [[ ! -x $REPO/scratch/e5/basalt-011-src/bin/basalt-e5 ]]; then
-  echo "no $REPO/scratch/e5/basalt-011-src/bin/basalt-e5; build it first" >&2
+if [[ ! -x $ENGINE_FILE ]]; then
+  echo "no $ENGINE_FILE; build it first" >&2
   exit 1
 fi
 mkdir -p "$RUN" ~/logs
@@ -133,15 +148,15 @@ if [[ -n $holders ]]; then
 fi
 
 LOG=~/logs/${LOG_NAME}_$STAMP.log
-# The model line goes at the top of the log; the server appends after it.
-echo "$MODEL_LINE" >> "$LOG"
+# The model and engine lines go at the top of the log; the server appends after them.
+{ echo "$MODEL_LINE"; echo "$ENGINE_LINE"; } >> "$LOG"
 WATCH_GPU=$GPU E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
   setsid nohup "$REPO/tools/engine_watch.sh" \
   "$REPO/target/release/engine-server" \
   --listen 0.0.0.0:$PORT \
   --api-key-file "$KEYFILE" \
   --model-name "$MODEL_NAME" \
-  -- "$REPO/scratch/e5/basalt-011-src/bin/basalt-e5" \
+  -- "$ENGINE_FILE" \
   --serve --model "$MODEL" \
   --max-context $CTX --kv int8 --drafter dflash2 \
   --max-running 1 --gpu $GPU_ARG "${GPU_MODE[@]}" --grammar on --prompt-cache 0 --vision \
