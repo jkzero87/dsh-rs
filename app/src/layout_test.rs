@@ -93,7 +93,7 @@ use super::theme::{
 };
 use super::sidebar::{RowTooltip, home_tilde, row_tooltip_lines};
 use super::strip::strip_tooltip_lines;
-use super::{ChatView, FailedKind, ModelAction, SessionRow};
+use super::{ChatView, FailedKind, ModelAction, SessionRow, folder_name};
 
 /// A temp folder that removes itself when the test ends, even on failure.
 struct TempFolder(std::path::PathBuf);
@@ -246,7 +246,8 @@ fn assert_bounds_inside(what: &str, inner: Bounds<Pixels>, card: Bounds<Pixels>)
 /// Attach-button task (Juan 2026-12-25): the "+ Attach" button wears the
 /// chip — its height equals the effort control's height in both cards, the
 /// start card and the dock card — and it stays inside the card with the
-/// file panel open, where the dock narrows and the controls row wraps.
+/// file panel open, where the dock narrows and the controls row keeps to
+/// one line (the folder and model names shrink with an ellipsis).
 #[gpui_kit::test]
 async fn the_attach_button_matches_the_effort_control_in_both_cards(
     cx: &mut TestAppContext,
@@ -14137,4 +14138,181 @@ async fn the_status_line_text_clears_the_clock(cx: &mut TestAppContext) {
              {text_end}, the clock starts at {clock_start} (text {text:?}, clock {clock:?})"
         );
     }
+}
+
+/// Controls on one row (task): the narrowest dock with the file panel
+/// open — the sidebar at its floor, the panel at its 360 px floor, the
+/// dock at its 688 px floor — with a long folder name and a long model
+/// name: the row stays on one line, every control inside the card and
+/// none overlapping; the folder name shrinks first and the model name
+/// after, both ending with "…" rather than a control being cut.
+#[gpui_kit::test]
+async fn the_controls_row_stays_one_row_with_long_names_at_the_narrowest_dock(
+    cx: &mut TestAppContext,
+) {
+    // The narrowest window that draws the dock beside the file panel:
+    // the sidebar at its 240 px floor and the room at 1048 px, so the
+    // panel takes 360 px and the dock the 688 px floor.
+    const W: f32 = 1288.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.sidebar_width_pref = Some(super::theme::SIDEBAR_WIDTH_MIN);
+            // The session with messages: the dock draws.
+            let id = view.active.clone().expect("an active session");
+            if let Some(chat) = view.sessions.get_mut(&id) {
+                // The long folder name: the folder control shows the
+                // folder's base name.
+                chat.folder = Some(format!(
+                    "{CWD}/{}",
+                    "folder-name-segment-".repeat(6)
+                ));
+            }
+            // The long model name: no second dash, so the short name is
+            // the whole name; the engine joins it.
+            view.title_status = Some(super::title_status::TitleStatus {
+                git: None,
+                gpus: vec![],
+                model: super::title_status::ModelState::Up {
+                    model: "verylongmodelnamewithoutdashes".to_string(),
+                    engine: "Rust 0.12.0".to_string(),
+                },
+                separate: false,
+            });
+            view
+        })
+    })
+    .await;
+    // One user message moves the session to the dock card.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let state = v.active_state_mut().expect("the session");
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/start", "seq": 1, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1 }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "user/message", "seq": 2, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1, "step": 1, "source": { "kind": "user" },
+                          "content": [ { "type": "text", "text": "hello" } ] }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/end", "seq": 3, "time": "2026-12-25T00:00:00Z",
+                "data": {}
+            })));
+        })
+    });
+    // The file panel open: the dock narrows to its floor.
+    std::fs::create_dir_all(CWD).expect("create the test dir");
+    let file = format!("{CWD}/controls-row-one-line.txt");
+    std::fs::write(&file, "one line\n").expect("write the file-panel fixture");
+    cx.update_window(handle, |_, _window, cx| {
+        view.update(cx, |v, cx| v.open_file(file, 0, None, cx));
+    })
+    .unwrap();
+    // Two frames: the first draws the names full (the row's width probe
+    // lands), the second applies the budget to the narrowed dock.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        cx.update(|app| view.update(app, |v, _| v.file_panel.is_some())),
+        "open_file did not open the file panel"
+    );
+    cx.update_window(handle, |_, window, _| {
+        let controls = [
+            "attach-files",
+            "folder-control",
+            "effort-control",
+            "permission-control",
+            "agents-control",
+            "model-control",
+        ];
+        let bounds: Vec<(String, Bounds<Pixels>)> = controls
+            .iter()
+            .map(|name| (name.to_string(), window.find(*name).bounds()))
+            .collect();
+        // All on one row: the same vertical place.
+        let row_y = bounds[0].1.origin.y;
+        for (name, b) in &bounds {
+            assert!(
+                (f32::from(b.origin.y) - f32::from(row_y)).abs() <= 0.5,
+                "the {name} control left the row: {b:?}, the row sits at y {}",
+                f32::from(row_y)
+            );
+        }
+        // Inside the card.
+        let card = capture
+            .borrow()
+            .get("composer")
+            .cloned()
+            .expect("the dock card drew no bounds");
+        for (name, b) in &bounds {
+            assert_bounds_inside(name, *b, card);
+        }
+        // None overlapping: sorted left to right, each ends before the
+        // next begins.
+        let mut sorted = bounds.clone();
+        sorted.sort_by_key(|(_, b)| b.origin.x);
+        for pair in sorted.windows(2) {
+            let (left_name, left) = &pair[0];
+            let (right_name, right) = &pair[1];
+            assert!(
+                f32::from(left.origin.x) + f32::from(left.size.width)
+                    <= f32::from(right.origin.x) + 0.5,
+                "the {left_name} control overlaps the {right_name} control: \
+                 {left:?} beside {right:?}"
+            );
+        }
+        // Both names shrank: each chip is narrower than its full text
+        // plus its chrome — the folder's 20 px of padding (the dock's
+        // folder is a plain label, no caret) and the model's 44 px plus
+        // the 24 px LED.
+        let style = window.text_style();
+        let shaped = |text: &str| -> f32 {
+            let run = super::TextRun {
+                len: text.len(),
+                font: style.font(),
+                color: Hsla::transparent_black(),
+                ..Default::default()
+            };
+            f32::from(
+                window
+                    .text_system()
+                    .layout_line(text, px(15.), &[run], None)
+                    .width,
+            )
+        };
+        let get = |name: &str| -> f32 {
+            bounds
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, b)| f32::from(b.size.width))
+                .expect("the control drew no bounds")
+        };
+        let folder_full = shaped(&folder_name(&format!(
+            "{CWD}/{}",
+            "folder-name-segment-".repeat(6)
+        ))) + 20.;
+        let model_full = shaped("verylongmodelnamewithoutdashes · Rust 0.12.0") + 44. + 24.;
+        assert!(
+            get("folder-control") < folder_full,
+            "the folder name did not shrink: chip {} px, full {folder_full} px",
+            get("folder-control")
+        );
+        assert!(
+            get("model-control") < model_full,
+            "the model name did not shrink: chip {} px, full {model_full} px",
+            get("model-control")
+        );
+    })
+    .unwrap();
 }

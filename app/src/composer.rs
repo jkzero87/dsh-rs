@@ -2,6 +2,17 @@ use super::*;
 use gpui_kit::component::SemanticThemeTokens;
 use gpui_kit::component::input::Paste as InputPaste;
 
+/// Controls on one row (task): the fixed chrome of the controls row,
+/// measured — a dropdown chip is its 20 px of padding (10 px each side,
+/// [`theme::DOCK_CHIP_PAD_X`]) plus 24 px of caret and inner gap (the
+/// 8 px inner gap and the 16 px caret icon); the model's LED adds 15 px
+/// plus 9 px of space; the six controls sit 14 px apart. The two names
+/// shrink against this chrome when the row is too narrow.
+const ROW_CHIP_PAD_X: f32 = 20.;
+const ROW_CHIP_CARET: f32 = 24.;
+const ROW_LED: f32 = 24.;
+const ROW_GAPS: f32 = 5. * 14.;
+
 impl ChatView {
 
     /// Attachments task (Juan 2026-12-25): the ✕ of one attachment card
@@ -17,6 +28,7 @@ impl ChatView {
         &self,
         weak: WeakEntity<ChatView>,
         cx: &mut Context<Self>,
+        folder_max_w: Option<f32>,
     ) -> (AnyElement, impl IntoElement, AnyElement, AnyElement) {
         // Piece 10 step 6b: the folder and effort controls move into the
         // composer card's bottom row. The folder always shows the folder
@@ -55,7 +67,18 @@ impl ChatView {
                 // (a button's text is `text_base`), so the text is a child
                 // div at 15 px; the button keeps the label as its name.
                 .accessibility_label(folder_label.clone())
-                .child(div().text_size(px(15.)).child(folder_label))
+                // Controls on one row (task): the name shrinks with an
+                // ellipsis when the row is too narrow — the full path
+                // stays in the tooltip.
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .when_some(folder_max_w, |this, w| this.max_w(px(w)))
+                        .child(folder_label),
+                )
                 // Dock-polish task STEP 1: the row's controls all sit at one
                 // height (`DOCK_CONTROL_H`).
                 .with_size(px(15. / 0.875))
@@ -87,14 +110,20 @@ impl ChatView {
                 .rounded(px(6.))
                 // Dock cells task STEP 2: the same 10 px inner padding as
                 // the folder chip, High and Send/Stop.
-                .px(theme::DOCK_CHIP_PAD_X);
+                .px(theme::DOCK_CHIP_PAD_X)
+                // Controls on one row (task): the full folder path stays
+                // in the tooltip while the name may end with "…".
+                .tooltip(folder_path.clone());
             button.into_any_element()
         } else {
             div()
                 .id("folder-control")
                 .min_w_0()
+                .flex_shrink_0()
                 .whitespace_nowrap()
+                .overflow_hidden()
                 .text_ellipsis()
+                .when_some(folder_max_w, |this, w| this.max_w(px(w)))
                 .flex()
                 .items_center()
                 .h(theme::DOCK_CONTROL_H)
@@ -106,6 +135,12 @@ impl ChatView {
                 // Window task: plain text, `#12303A` on hover.
                 .text_color(theme::dock_control_folder_text())
                 .hover(|style| style.bg(theme::dock_control_hover_bg()))
+                // Controls on one row (task): the full folder path stays
+                // in the tooltip while the name may end with "…".
+                .tooltip(move |_: &mut Window, cx: &mut App| {
+                    let text = folder_path.clone();
+                    cx.new(|_| PathTooltip { text }).into()
+                })
                 .on_prepaint({
                     let text_probe = text_probe.clone();
                     move |_, _, _| {
@@ -115,6 +150,9 @@ impl ChatView {
                     }
                 })
                 .child(folder_label.clone())
+                // Observed like the sidebar rows: the layout tests read the
+                // chip's bounds on the row. Transparent in production.
+                .test_support()
                 .into_any_element()
         };
         let weak_effort = weak.clone();
@@ -586,8 +624,6 @@ impl ChatView {
             }
         });
 
-        let (folder_control, effort_control, permission_control, agents_control) =
-            self.folder_and_effort_controls(weak.clone(), cx);
         let task_line = self.task_section(weak.clone(), probe.clone(), dock);
         // Model control task (Juan 2026-12-24): the model's state and its
         // control live in the text box's row. The plain model name becomes a
@@ -636,7 +672,9 @@ impl ChatView {
                     model_control::short_model_name(MODEL),
                     theme::dock_control_model_text(),
                     false,
-                    None,
+                    // Controls on one row (task): the name may end with
+                    // "…" — the full model name stays in the tooltip.
+                    Some(MODEL.to_string()),
                 ),
                 Some(title_status::ModelState::Off) => (
                     "Model off".to_string(),
@@ -677,6 +715,115 @@ impl ChatView {
         } else {
             model_colour
         };
+        // Controls on one row (task): the row never wraps. When the width
+        // is not enough the folder name shrinks first — ending with "…" —
+        // and then the model name; every other control keeps its full
+        // width, never cut and never overlapping. The budget is the row's
+        // last frame width (the `chips-row` probe) against the controls'
+        // shaped widths: the fixed chrome measured in [`ROW_CHIP_PAD_X`]
+        // and friends, and the text system's shaping of the names at
+        // their 15 px. The first frame has no probe yet: the names draw
+        // full until the row's width lands.
+        let row_width: Option<f32> = probe
+            .borrow()
+            .get("chips-row")
+            .map(|bounds| f32::from(bounds.size.width));
+        let text_style = window.text_style();
+        let shaped_width = |text: &str| -> f32 {
+            let run = TextRun {
+                len: text.len(),
+                font: text_style.font(),
+                color: Hsla::transparent_black(),
+                ..Default::default()
+            };
+            f32::from(
+                window
+                    .text_system()
+                    .layout_line(text, px(15.), &[run], None)
+                    .width,
+            )
+        };
+        // The same values the four fixed controls draw: the folder name,
+        // the effort label, the permission label and the agents digit.
+        let folder_path = self
+            .active_chat()
+            .and_then(|chat| chat.folder.clone())
+            .unwrap_or_else(|| self.cwd.clone());
+        let folder_editable = self
+            .active_chat()
+            .is_some_and(|chat| chat.state.items.is_empty());
+        let effort_value = self
+            .active_chat()
+            .map(|chat| chat.effort.clone())
+            .unwrap_or_else(|| self.default_effort.clone());
+        let permission_label = if self
+            .active_chat()
+            .map(|chat| chat.auto_approve)
+            .unwrap_or(false)
+        {
+            "Auto"
+        } else {
+            "Ask"
+        };
+        let agents_short = if self.agents == 2 { "2" } else { "1" };
+        let fixed_width = shaped_width("+ Attach") + ROW_CHIP_PAD_X
+            + shaped_width(&effort_label(&effort_value)) + ROW_CHIP_PAD_X + ROW_CHIP_CARET
+            + shaped_width(permission_label) + ROW_CHIP_PAD_X + ROW_CHIP_CARET
+            + shaped_width(agents_short) + ROW_CHIP_PAD_X + ROW_CHIP_CARET
+            + ROW_GAPS;
+        // The model control shows the model name (idle, up) or a state
+        // label (starting, stopping, off, not answering, failed): only the
+        // name shrinks; a state label keeps its width and joins the fixed
+        // side of the budget.
+        let model_is_name = self.model_action.is_none()
+            && matches!(model_state, None | Some(title_status::ModelState::Up { .. }));
+        let model_text_width = shaped_width(&model_text);
+        let model_fixed_width = if model_is_name {
+            0.
+        } else if matches!(
+            self.model_action,
+            Some(ModelAction::Starting(..)) | Some(ModelAction::Stopping)
+        ) {
+            // The plain state div: the padding and the LED, no caret.
+            model_text_width + ROW_CHIP_PAD_X + if model_dot { ROW_LED } else { 0. }
+        } else {
+            // The dropdown button with a state label: padding, caret, LED.
+            model_text_width + ROW_CHIP_PAD_X + ROW_CHIP_CARET
+                + if model_dot { ROW_LED } else { 0. }
+        };
+        let folder_chrome = if folder_editable {
+            ROW_CHIP_PAD_X + ROW_CHIP_CARET
+        } else {
+            ROW_CHIP_PAD_X
+        };
+        let folder_text_width = shaped_width(&folder_name(&folder_path));
+        let model_name_width = model_text_width
+            + ROW_CHIP_PAD_X
+            + ROW_CHIP_CARET
+            + if model_dot { ROW_LED } else { 0. };
+        let ellipsis_width = shaped_width("…");
+        let (mut folder_max_w, mut model_max_w): (Option<f32>, Option<f32>) = (None, None);
+        if let Some(row_w) = row_width {
+            let room = row_w - fixed_width - model_fixed_width;
+            let other = if model_is_name { model_name_width } else { 0. };
+            if folder_chrome + folder_text_width + other > room {
+                // The folder name shrinks first, down to the ellipsis.
+                let folder_w = (room - other - folder_chrome)
+                    .max(ellipsis_width)
+                    .min(folder_text_width);
+                folder_max_w = Some(folder_w);
+                if model_is_name && folder_w + other + folder_chrome > room {
+                    // Still not enough: the model name shrinks too.
+                    model_max_w = Some(
+                        (room - folder_w - folder_chrome - (model_name_width - model_text_width))
+                            .max(ellipsis_width)
+                            .min(model_text_width),
+                    );
+                }
+            }
+        }
+        let (folder_control, effort_control, permission_control, agents_control) =
+            self.folder_and_effort_controls(weak.clone(), cx, folder_max_w);
         let model_name: AnyElement = if matches!(
             self.model_action,
             Some(ModelAction::Starting(..)) | Some(ModelAction::Stopping)
@@ -727,7 +874,17 @@ impl ChatView {
                                     .insert("model-label".into(), probe_text.clone());
                             }
                         })
-                        .child(model_text),
+                        // Controls on one row (task): the name shrinks with
+                        // an ellipsis when the row is too narrow — the full
+                        // name stays in the tooltip.
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .when_some(model_max_w, |this, w| this.max_w(px(w)))
+                                .child(model_text),
+                        ),
                 )
                 .with_size(px(15. / 0.875))
                 .h(theme::DOCK_CONTROL_H)
@@ -1228,16 +1385,24 @@ impl ChatView {
                     .flex_shrink_0()
                     .on_click(send_click),
             );
-        // Window task (Juan 2026-12-23): the chips live in one inner div
-        // that wraps on its own.
+        // Window task (Juan 2026-12-23): the chips live in one inner div.
+        // Controls on one row (task): the row never wraps — when the width
+        // is not enough the folder name shrinks first (ending with "…") and
+        // then the model name (the budget computed above), never the other
+        // controls. The row's own width feeds the budget of the next frame.
         let chips_row = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(14.))
-            .flex_wrap()
             .flex_1()
             .min_w_0()
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("chips-row".into(), bounds);
+                }
+            })
             // Attachments task part 2 (Juan 2026-12-25): the attach
             // button at the start of the controls row opens the file
             // picker — files only, several allowed. Attach-button
