@@ -14316,3 +14316,259 @@ async fn the_controls_row_stays_one_row_with_long_names_at_the_narrowest_dock(
     })
     .unwrap();
 }
+
+/// Controls on one row (fix 1): the folder label of a session with
+/// messages is a plain div carrying 10 px of padding each side — the
+/// budget's limit must sit on its text only, as in the button. At the
+/// narrowest dock with the file panel open the budget bottoms out at
+/// the ellipsis: the label's text keeps that full width (the "…"
+/// shows) and the chip is the limit plus the 20 px of padding, not
+/// the limit itself — with the limit on the padded div the text would
+/// lose 20 px and show nothing of it.
+#[gpui_kit::test]
+async fn the_folder_label_keeps_its_text_width_at_the_limited_width(
+    cx: &mut TestAppContext,
+) {
+    // The same window as `the_controls_row_stays_one_row_with_long_names_at_the_narrowest_dock`:
+    // the narrowest dock (688 px) with the file panel open.
+    const W: f32 = 1288.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.sidebar_width_pref = Some(super::theme::SIDEBAR_WIDTH_MIN);
+            // The session with messages: the dock draws and the folder
+            // control is the plain label (the fix's branch).
+            let id = view.active.clone().expect("an active session");
+            if let Some(chat) = view.sessions.get_mut(&id) {
+                chat.folder = Some(format!("{CWD}/{}", "folder-name-segment-".repeat(6)));
+            }
+            // The long model name: with the long folder name the
+            // budget bottoms out at the ellipsis for the folder.
+            view.title_status = Some(super::title_status::TitleStatus {
+                git: None,
+                gpus: vec![],
+                model: super::title_status::ModelState::Up {
+                    model: "verylongmodelnamewithoutdashes".to_string(),
+                    engine: "Rust 0.12.0".to_string(),
+                },
+                separate: false,
+            });
+            view
+        })
+    })
+    .await;
+    // One user message moves the session to the dock card.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let state = v.active_state_mut().expect("the session");
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/start", "seq": 1, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1 }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "user/message", "seq": 2, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1, "step": 1, "source": { "kind": "user" },
+                          "content": [ { "type": "text", "text": "hello" } ] }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/end", "seq": 3, "time": "2026-12-25T00:00:00Z",
+                "data": {}
+            })));
+        })
+    });
+    // The file panel open: the dock narrows to its floor.
+    std::fs::create_dir_all(CWD).expect("create the test dir");
+    let file = format!("{CWD}/folder-label-limit.txt");
+    std::fs::write(&file, "one line\n").expect("write the file-panel fixture");
+    cx.update_window(handle, |_, _window, cx| {
+        view.update(cx, |v, cx| v.open_file(file, 0, None, cx));
+    })
+    .unwrap();
+    // Two frames: the first draws the names full (the row's width
+    // probe lands), the second applies the budget to the narrowed
+    // dock.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, _| {
+        let chip = f32::from(window.find("folder-control").bounds().size.width);
+        let style = window.text_style();
+        let run = super::TextRun {
+            len: "…".len(),
+            font: style.font(),
+            color: Hsla::transparent_black(),
+            ..Default::default()
+        };
+        let ellipsis = f32::from(
+            window
+                .text_system()
+                .layout_line("…", px(15.), &[run], None)
+                .width,
+        );
+        // The text keeps the full limit: the chip is the ellipsis (the
+        // budget's floor) plus the 20 px of padding each side.
+        assert!(
+            (chip - (ellipsis + 20.)).abs() <= 0.5,
+            "the folder label's text lost the limit: chip {chip} px, \
+             the limit is {ellipsis} px (the ellipsis) + 20 px of padding"
+        );
+    })
+    .unwrap();
+}
+
+/// Controls on one row (fix 2): the budget reads the row's last frame
+/// width. A window resize moves the measured row width away from the
+/// one the budget used, and no other event happens: the row asks for
+/// one more frame itself and settles on the new width; once settled it
+/// redraws no more, the measured width matching the one the budget
+/// used.
+///
+/// (Opening the file panel moves the row width too, but the panel's
+/// own machinery — the file read's notify — supplies the redraw that
+/// hides a missing settle, so the settle cannot be observed there; a
+/// resize carries no other event.)
+#[gpui_kit::test]
+async fn a_window_resize_settles_the_row_to_the_new_width(
+    cx: &mut TestAppContext,
+) {
+    // The same window as the tests above: the row at 567 px. The
+    // resize goes below the dock's floor, where the dock keeps its
+    // floor width — the row moves to 988 px.
+    const W: f32 = 1288.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.sidebar_width_pref = Some(super::theme::SIDEBAR_WIDTH_MIN);
+            // The session with messages: the dock draws.
+            let id = view.active.clone().expect("an active session");
+            if let Some(chat) = view.sessions.get_mut(&id) {
+                chat.folder = Some(format!("{CWD}/{}", "folder-name-segment-".repeat(6)));
+            }
+            // The long folder name keeps the folder at the budget's
+            // floor; the model name binds at both row widths, so its
+            // chip moves when the row's width moves.
+            view.title_status = Some(super::title_status::TitleStatus {
+                git: None,
+                gpus: vec![],
+                model: super::title_status::ModelState::Up {
+                    model: "shortmodel".to_string(),
+                    engine: "Rust 0.12.0".to_string(),
+                },
+                separate: false,
+            });
+            view
+        })
+    })
+    .await;
+    // One user message moves the session to the dock card.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            let state = v.active_state_mut().expect("the session");
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/start", "seq": 1, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1 }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "user/message", "seq": 2, "time": "2026-12-25T00:00:00Z",
+                "data": { "turn": 1, "step": 1, "source": { "kind": "user" },
+                          "content": [ { "type": "text", "text": "hello" } ] }
+            })));
+            state.apply(super::state::AppMsg::Event(serde_json::json!({
+                "type": "turn/end", "seq": 3, "time": "2026-12-25T00:00:00Z",
+                "data": {}
+            })));
+        })
+    });
+    // Drain the frames that draw once at open (the gauge image's
+    // loading-delay notify and anything else) until the render count
+    // is stable: after the resize, the only frames left are the
+    // window's own and — with the fix — the row's settle request. A
+    // leftover frame would consume the row's new probe width and hide
+    // a missing settle.
+    let mut last = u64::MAX;
+    let mut stable = 0;
+    for _ in 0..60 {
+        cx.run_until_parked();
+        let rc = cx.update(|app| view.read(app).render_count);
+        stable = if rc == last { stable + 1 } else { 0 };
+        last = rc;
+        if stable >= 5 {
+            break;
+        }
+    }
+    assert!(
+        stable >= 5,
+        "the window never settled before the resize: the render count \
+         kept growing"
+    );
+    let chip_before = cx
+        .update_window(handle, |_, window, _| {
+            f32::from(window.find("model-control").bounds().size.width)
+        })
+        .unwrap();
+    // The window resizes — the only event of the test.
+    cx.update_window(handle, |_, window, _| {
+        window.resize(size(px(800.), px(H)));
+    })
+    .unwrap();
+    // One frame draws with the old budget (the probe holds the
+    // last frame's width); the row's prepaint schedules the settle
+    // callback. The test platform has no frame loop: deliver the
+    // callback — it notifies the view — then drain: the settle
+    // frame comes from that notify alone, and from nothing else.
+    let scheduled = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.simulate_next_frame(cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        scheduled >= 1,
+        "the row did not ask for a settle frame after the width moved"
+    );
+    let chip_after = cx
+        .update_window(handle, |_, window, _| {
+            f32::from(window.find("model-control").bounds().size.width)
+        })
+        .unwrap();
+    assert!(
+        chip_after != chip_before,
+        "the row did not settle on the new width: the model chip is \
+         {chip_before} px before the resize and {chip_after} px after"
+    );
+    // Settled and still: with nothing changing the render count stops
+    // growing — no frame asks for another when the measured width
+    // matches the one the budget used.
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            v.render_count = 0;
+        })
+    });
+    let mut last = u64::MAX;
+    let mut stable = 0;
+    for _ in 0..40 {
+        cx.run_until_parked();
+        let rc = cx.update(|app| view.read(app).render_count);
+        stable = if rc == last { stable + 1 } else { 0 };
+        last = rc;
+        if stable >= 5 {
+            break;
+        }
+    }
+    assert!(
+        stable >= 5,
+        "the controls row keeps redrawing: the render count never settled"
+    );
+}

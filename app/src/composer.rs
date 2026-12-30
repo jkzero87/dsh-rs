@@ -123,7 +123,11 @@ impl ChatView {
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .text_ellipsis()
-                .when_some(folder_max_w, |this, w| this.max_w(px(w)))
+                // Controls on one row (fix): the limit sits on the text's
+                // own div below, as in the button — the label's 10 px of
+                // padding each side stay outside it, so the name keeps
+                // its full budget (and still ends with "…" at the
+                // smallest width) instead of losing 20 px to the padding.
                 .flex()
                 .items_center()
                 .h(theme::DOCK_CONTROL_H)
@@ -149,7 +153,18 @@ impl ChatView {
                             .insert("folder-label".into(), label_probe.to_string());
                     }
                 })
-                .child(folder_label.clone())
+                // Controls on one row (fix): the text's own div carries
+                // the limit, like the button's label — the padding above
+                // stays outside it.
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .when_some(folder_max_w, |this, w| this.max_w(px(w)))
+                        .child(folder_label.clone()),
+                )
                 // Observed like the sidebar rows: the layout tests read the
                 // chip's bounds on the row. Transparent in production.
                 .test_support()
@@ -1399,8 +1414,24 @@ impl ChatView {
             .min_w_0()
             .on_prepaint({
                 let probe = probe.clone();
-                move |bounds, _, _| {
+                // Controls on one row (fix): the width the budget used
+                // this frame — the probe's last value. When the measured
+                // width differs from it (a window resize, the file panel
+                // opening or closing) ask for one more frame so the row
+                // settles on the new width; equal widths ask nothing, so
+                // a still row never redraws.
+                let used_w = row_width;
+                let weak_settle = weak.clone();
+                move |bounds, window, _| {
+                    let w = f32::from(bounds.size.width);
                     probe.borrow_mut().insert("chips-row".into(), bounds);
+                    if used_w.is_none_or(|w0| (w0 - w).abs() > 0.5) {
+                        window.on_next_frame(move |_, cx| {
+                            if let Some(view) = weak_settle.upgrade() {
+                                view.update(cx, |_, cx| cx.notify());
+                            }
+                        });
+                    }
                 }
             })
             // Attachments task part 2 (Juan 2026-12-25): the attach
