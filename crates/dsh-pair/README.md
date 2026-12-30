@@ -154,6 +154,24 @@ serve client on agent A's URL, at most 3 faults are sent back, and the repo
 is guarded. Then the run, exactly as `run` does it: write, review, fix —
 only from a report — and join.
 
+In a two-agent run the original repo is protected. Every prompt of a copy
+step of go and run — write, review, fix and the review rewrite — goes
+through `worker::prompt_in_copy` (crates/dsh-pair/src/worker.rs): the repo
+path in its three forms — the absolute path, `~/...` and `$HOME/...` —
+becomes the agent's copy path, whole path parts only, and one line names
+the copy: "Your folder is <copy>. It is a full copy of the repo: read,
+change and commit only there." The serve children of those steps carry
+`dsh-rs serve --protect DIR` with DIR the original repo (gocmd.rs
+ServeWorker sets `protected: Some(repo)`); in dsh-agent local_tools.rs an
+escalated call that points into the folder — its file path or workdir
+inside it, or its bash command naming it in any of the three forms — is
+refused before dsh_guard::judge, with the answer "<DIR> is the original
+repo and is protected. Work in your folder: <cwd>.", logged as an
+ApprovalRecord with the rule `deny.protected-folder`. The write, review
+and fix steps of both agents, and the review rewrite, carry it; the
+planner does not: it works in the original repo, its prompt is unchanged,
+`protected: None` (gocmd.rs plan_phase).
+
 The planner prompt carries the question / no-work rule: when the request is
 a question or needs no change in files, the planner answers
 `{"answer": TEXT}` and go ends with that text as the final line, ok, exit
