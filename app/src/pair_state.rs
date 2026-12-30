@@ -131,31 +131,26 @@ impl crate::state::ChatState {
         }
     }
 
-    /// The context tokens of the open step of each agent, in item order
-    /// (the order the steps opened), each with the window of the step's
-    /// last `context/parts` event (2026-12-29): `None` while its events
-    /// carry none — the caller falls back to the default. `None` tokens
-    /// for a step with no usage yet.
+    /// The context tokens of each agent of a two-agent turn — "A" first,
+    /// "B" second — from the agent's current step ([`current_agent_step`]):
+    /// an agent with no current step carries `None` tokens, and the
+    /// window is the step's last `context/parts` event window
+    /// (2026-12-29), `None` while its events carry none — the caller
+    /// falls back to the default. Empty outside a two-agent turn.
     pub fn open_agent_context_tokens(&self) -> Vec<(String, Option<u64>, Option<u64>)> {
-        let mut open: Vec<(usize, String, Option<u64>, Option<u64>)> = self
-            .pair_open
-            .iter()
-            .filter_map(|(agent, &index)| {
-                self.pair_steps
-                    .get(&index)
-                    .map(|step| {
-                        (
-                            index,
-                            agent.clone(),
-                            step.inner.context_tokens,
-                            step.inner.context_parts.map(|parts| parts.window),
-                        )
-                    })
+        if self.pair_open.is_empty() {
+            return Vec::new();
+        }
+        pair_agents(self)
+            .into_iter()
+            .map(|agent| match current_agent_step(self, &agent) {
+                Some((_, step)) => (
+                    agent,
+                    step.inner.context_tokens,
+                    step.inner.context_parts.map(|parts| parts.window),
+                ),
+                None => (agent, None, None),
             })
-            .collect();
-        open.sort_by_key(|(index, _, _, _)| *index);
-        open.into_iter()
-            .map(|(_, agent, tokens, window)| (agent, tokens, window))
             .collect()
     }
 
@@ -165,8 +160,23 @@ impl crate::state::ChatState {
         }
     }
 
-    /// Open a step for `agent` and append its one main-list item.
-    /// A step already open for the agent closes first.
+    /// Chat task: when a pair forms, changes or ends, mark both rows as
+    /// changed so the list measures them again.
+    fn note_pair_rows(
+        ch: &mut Changes,
+        before: Option<(usize, usize)>,
+        after: Option<(usize, usize)>,
+    ) {
+        for pair in [before, after].into_iter().flatten() {
+            Self::note_agent_step_changed(ch, pair.0);
+            Self::note_agent_step_changed(ch, pair.1);
+        }
+    }
+
+    /// Open a step for `agent` and task and append its one main-list
+    /// item. An open step with the same `(agent, task)` closes first;
+    /// steps of other tasks of the agent stay open (a join runs while
+    /// the agent still writes).
     fn open_agent_step(
         &mut self,
         agent: &str,
@@ -175,8 +185,10 @@ impl crate::state::ChatState {
         title: &str,
         ch: &mut Changes,
     ) -> usize {
-        if self.pair_open.contains_key(agent) {
-            self.close_agent_step_for(agent, ch);
+        let before = agent_step_pair(self);
+        let key = (agent.to_string(), task);
+        if self.pair_open.contains_key(&key) {
+            self.close_agent_step_for(agent, task, ch);
         }
         let index = self.items.len();
         self.push_item(
@@ -205,14 +217,22 @@ impl crate::state::ChatState {
             pending_inner: Changes::default(),
         };
         self.pair_steps.insert(index, step);
-        self.pair_open.insert(agent.to_string(), index);
+        self.pair_open.insert(key, index);
         Self::note_agent_step_changed(ch, index);
+        Self::note_pair_rows(ch, before, agent_step_pair(self));
         index
     }
 
-    /// Close the open step of `agent`, stamping its end time.
-    fn close_agent_step_for(&mut self, agent: &str, ch: &mut Changes) {
-        let Some(index) = self.pair_open.remove(agent) else {
+    /// Close the open step of `agent` and task, stamping its end time.
+    /// Steps of other keys stay open.
+    fn close_agent_step_for(
+        &mut self,
+        agent: &str,
+        task: Option<usize>,
+        ch: &mut Changes,
+    ) {
+        let before = agent_step_pair(self);
+        let Some(index) = self.pair_open.remove(&(agent.to_string(), task)) else {
             return;
         };
         if let Some(step) = self.pair_steps.get_mut(&index) {
@@ -220,6 +240,7 @@ impl crate::state::ChatState {
             step.end = self.last_event_millis;
         }
         Self::note_agent_step_changed(ch, index);
+        Self::note_pair_rows(ch, before, agent_step_pair(self));
     }
 
     /// Close every open step: `turn/end` and the death of the server.
@@ -236,7 +257,7 @@ impl crate::state::ChatState {
     }
 
     fn close_plan_steps(&mut self, ch: &mut Changes) {
-        let agents: Vec<String> = self
+        let keys: Vec<(String, Option<usize>)> = self
             .pair_open
             .iter()
             .filter(|(_, &index)| {
@@ -244,10 +265,10 @@ impl crate::state::ChatState {
                     .get(&index)
                     .is_some_and(|step| step.word == "plan")
             })
-            .map(|(agent, _)| agent.clone())
+            .map(|(key, _)| key.clone())
             .collect();
-        for agent in agents {
-            self.close_agent_step_for(&agent, ch);
+        for (agent, task) in keys {
+            self.close_agent_step_for(&agent, task, ch);
         }
     }
 
@@ -287,7 +308,7 @@ impl crate::state::ChatState {
             }
             self.open_agent_step(agent, task, word, title, ch);
         } else {
-            self.close_agent_step_for(agent, ch);
+            self.close_agent_step_for(agent, task, ch);
             if word == "join" {
                 if let Some(task) = task {
                     self.set_todo_status(task, TodoStatus::Completed, ch);
@@ -325,8 +346,8 @@ impl crate::state::ChatState {
     }
 
     /// One `pair/event`: a `session.event` frame goes to the open step
-    /// of its agent — with no open step, a plan step opens, but only
-    /// for a frame with `task: null` (the planner's frames); a frame
+    /// of its agent AND task — with no open step, a plan step opens, but
+    /// only for a frame with `task: null` (the planner's frames); a frame
     /// carrying a task with no open step, such as one that arrives
     /// after its step ended, is ignored. `user/message`, the agent's
     /// instructions, is dropped. Other methods are ignored. An inner
@@ -356,14 +377,14 @@ impl crate::state::ChatState {
         if inner_ty == "user/message" {
             return;
         }
-        let index = match self.pair_open.get(agent) {
+        let task = data.get("task").and_then(Value::as_u64).map(|n| n as usize);
+        let index = match self.pair_open.get(&(agent.to_string(), task)) {
             Some(&index) => index,
             None => {
                 // Only a frame with `task: null` may open the implicit
                 // plan step; a frame with a task and no open step is
                 // late and is ignored.
-                let task_is_null = matches!(data.get("task"), None | Some(Value::Null));
-                if !task_is_null {
+                if task.is_some() {
                     return;
                 }
                 self.open_agent_step(agent, None, "plan", "Planning", ch)
@@ -381,13 +402,13 @@ impl crate::state::ChatState {
     }
 
     /// One `session.delta` of an agent: it goes to the inner state of
-    /// the agent's open step, opening a plan step when there is none —
-    /// only when `task` is `None` (`task: null`), the same rule as
-    /// `pair/event`. A delta with a task and no open step is late and
-    /// is ignored. Returns the step's main item index, the main
-    /// `Changes` (an appended plan step, or an `agent_steps_changed`
-    /// mark) and the inner delta's effect, or `None` when the delta
-    /// was ignored.
+    /// the open step of its agent AND task, opening a plan step when
+    /// there is none — only when `task` is `None` (`task: null`), the
+    /// same rule as `pair/event`. A delta with a task and no open step
+    /// is late and is ignored. Returns the step's main item index, the
+    /// main `Changes` (an appended plan step, or an
+    /// `agent_steps_changed` mark) and the inner delta's effect, or
+    /// `None` when the delta was ignored.
     pub fn apply_agent_delta(
         &mut self,
         agent: &str,
@@ -401,7 +422,7 @@ impl crate::state::ChatState {
         if agent.is_empty() {
             return None;
         }
-        let index = match self.pair_open.get(agent) {
+        let index = match self.pair_open.get(&(agent.to_string(), task)) {
             Some(&index) => index,
             None => {
                 if task.is_some() {
@@ -421,9 +442,9 @@ impl crate::state::ChatState {
     }
 }
 
-/// The dock's values for one open agent step: the agent's name and its
-/// live numbers. A value the events do not carry is `None` — the dock
-/// shows a dash, never invents one.
+/// The dock's values for one agent of a two-agent turn: the agent's
+/// name and its live numbers. A value the events do not carry is
+/// `None` — the dock shows a dash, never invents one.
 pub struct AgentDockValues {
     pub agent: String,
     pub speed: Option<f32>,
@@ -433,55 +454,81 @@ pub struct AgentDockValues {
     pub steps: Option<u64>,
 }
 
-/// One entry per open step of `state`, taken from `pair_open` /
-/// `pair_steps`: speed from the step's inner `live_rate(now)`, context
-/// and window from the inner usage, cache from the inner cache
-/// percent, steps from the inner step counter. Sorted by agent name so
-/// A comes first. An empty `pair_open` gives an empty vec.
-pub fn open_agent_dock_values(state: &ChatState, now: Instant) -> Vec<AgentDockValues> {
-    let mut rows: Vec<AgentDockValues> = state
+/// The agents of the turn — every agent a step belongs to, sorted by
+/// name ("A" first, "B" second), each once.
+fn pair_agents(state: &ChatState) -> Vec<String> {
+    let mut agents: Vec<String> = state
+        .pair_steps
+        .values()
+        .map(|step| step.agent.clone())
+        .collect();
+    agents.sort();
+    agents.dedup();
+    agents
+}
+
+/// The current step of `agent`: the item index and the step of its
+/// latest running step whose word is not `join` — the step the agent
+/// works now — or `None` when it has none. A finished step never
+/// counts, and neither does one the person opened by hand.
+pub(crate) fn current_agent_step<'a>(
+    state: &'a ChatState,
+    agent: &str,
+) -> Option<(usize, &'a AgentStep)> {
+    state
         .pair_steps
         .iter()
-        .filter(|(_, step)| step.is_open())
-        .map(|(_, step)| AgentDockValues {
-            agent: step.agent.clone(),
-            speed: step.inner.live_rate(now),
-            context: step.inner.context_tokens,
-            context_window: step.inner.context_parts.map(|parts| parts.window),
-            cache: step.inner.cache_percent,
-            steps: Some(step.inner.step),
+        .filter(|(_, step)| step.agent == agent && step.running && step.word != "join")
+        .max_by_key(|(index, _)| *index)
+        .map(|(index, step)| (*index, step))
+}
+
+/// The dock's values for a two-agent turn: one entry per agent of the
+/// turn ([`pair_agents`], "A" first, "B" second), from the agent's
+/// current step ([`current_agent_step`]): speed from the inner
+/// `live_rate(now)`, context and window from the inner usage, cache
+/// from the inner cache percent, steps from the inner step counter. An
+/// agent with no current step has `None` in every value. An empty
+/// `pair_open` gives an empty vec.
+pub fn open_agent_dock_values(state: &ChatState, now: Instant) -> Vec<AgentDockValues> {
+    if state.pair_open.is_empty() {
+        return Vec::new();
+    }
+    pair_agents(state)
+        .into_iter()
+        .map(|agent| match current_agent_step(state, &agent) {
+            None => AgentDockValues {
+                agent,
+                speed: None,
+                context: None,
+                context_window: None,
+                cache: None,
+                steps: None,
+            },
+            Some((_, step)) => AgentDockValues {
+                agent,
+                speed: step.inner.live_rate(now),
+                context: step.inner.context_tokens,
+                context_window: step.inner.context_parts.map(|parts| parts.window),
+                cache: step.inner.cache_percent,
+                steps: Some(step.inner.step),
+            },
         })
-        .collect();
-    rows.sort_by(|a, b| a.agent.cmp(&b.agent));
-    rows
+        .collect()
 }
 
-/// The pair of adjacent items the chat draws side by side:
-/// `Some((first, second))` when the items at `index` and `index + 1`
-/// are both `AgentStep` items
-/// whose steps are open (`is_open`) and belong to different agents, the
-/// agent named "A" first. Not adjacent, the same agent, or a closed
-/// step gives `None`.
-pub fn agent_step_pair(state: &ChatState, index: usize) -> Option<(usize, usize)> {
-    let first = agent_step_at(state, index)?;
-    let second = agent_step_at(state, index + 1)?;
-    if !first.is_open() || !second.is_open() || first.agent == second.agent {
-        return None;
-    }
-    if first.agent <= second.agent {
-        Some((index, index + 1))
-    } else {
-        Some((index + 1, index))
-    }
-}
-
-/// The open-or-not step behind the `AgentStep` item at `index`, if any.
-fn agent_step_at(state: &ChatState, index: usize) -> Option<&AgentStep> {
-    let item = state.items.get(index)?;
-    if item.kind != ItemKind::AgentStep {
-        return None;
-    }
-    state.agent_step(index)
+/// The pair a two-agent turn draws: the current step of A and the
+/// current step of B, as item indices `(a, b)` — A's step first —
+/// wherever they sit in the list. `None` when either agent has no
+/// current step: a finished step, a join and a hand-opened finished
+/// step never pair.
+pub fn agent_step_pair(state: &ChatState) -> Option<(usize, usize)> {
+    let agents = pair_agents(state);
+    let first = agents.first()?;
+    let second = agents.get(1)?;
+    let (a, _) = current_agent_step(state, first)?;
+    let (b, _) = current_agent_step(state, second)?;
+    Some((a, b))
 }
 
 /// The narrowest a pair block may be to stay readable: below twice
@@ -841,12 +888,14 @@ mod tests {
         st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
         st.apply(AppMsg::Event(pair_step(300, "B", 1, "two", "write", true)));
         let start = Instant::now();
-        for (agent, step) in [("A", 1u64), ("B", 1u64)] {
-            st.apply_agent_delta(agent, Some(0), step, "text", "abcd", start);
+        // Each agent's deltas carry its own step's task — a delta with a
+        // task and no open step is late and is ignored.
+        for (agent, task) in [("A", 0usize), ("B", 1)] {
+            st.apply_agent_delta(agent, Some(task), 1, "text", "abcd", start);
             st.apply_agent_delta(
                 agent,
-                Some(0),
-                step,
+                Some(task),
+                1,
                 "text",
                 "abcd",
                 start + Duration::from_millis(300),
@@ -934,8 +983,9 @@ mod tests {
     }
 
     #[test]
-    fn agent_step_pair_pairs_two_open_adjacent_steps_a_first() {
+    fn agent_step_pair_pairs_the_two_current_steps_wherever_they_sit() {
         let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
         // Three plain items first, so the two steps open at 3 and 4.
         st.apply(AppMsg::Event(env(
             100,
@@ -954,15 +1004,15 @@ mod tests {
         )));
         st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
         st.apply(AppMsg::Event(pair_step(300, "B", 1, "two", "write", true)));
-        assert_eq!(agent_step_pair(&st, 3), Some((3, 4)));
-        // Not an AgentStep item, and past the end: None.
-        assert_eq!(agent_step_pair(&st, 2), None);
-        assert_eq!(agent_step_pair(&st, 4), None);
+        // The pair is the current step of A and of B, A first — adjacent
+        // here, and still so with steps between them (the real-order test
+        // below pairs 0 and 3).
+        assert_eq!(agent_step_pair(&st), Some((3, 4)));
     }
 
     #[test]
-    fn agent_step_pair_refuses_a_finished_or_non_adjacent_step() {
-        // B open while A finished: None.
+    fn agent_step_pair_refuses_when_an_agent_has_no_current_step() {
+        // B open while A finished: A has no current step, None.
         let mut st = ChatState::new("/work");
         st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
         st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
@@ -970,19 +1020,114 @@ mod tests {
         st.apply(AppMsg::Event(pair_step(400, "A", 0, "one", "write", false)));
         assert!(!st.agent_step(0).unwrap().is_open());
         assert!(st.agent_step(1).unwrap().is_open());
-        assert_eq!(agent_step_pair(&st, 0), None);
-        // A plain item between two open steps: None.
+        assert_eq!(agent_step_pair(&st), None);
+        // A hand-opened finished step never counts either.
+        st.toggle_agent_step(0);
+        assert!(st.agent_step(0).unwrap().is_open());
+        assert_eq!(agent_step_pair(&st), None);
+        // Only B works: B has a current step, A none — still None.
+        let mut only_b = ChatState::new("/work");
+        only_b.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        only_b.apply(AppMsg::Event(pair_step(200, "B", 1, "two", "write", true)));
+        assert_eq!(agent_step_pair(&only_b), None);
+    }
+
+    #[test]
+    fn a_join_keeps_the_writing_step_and_the_pair_skips_the_rows_between() {
         let mut st = ChatState::new("/work");
         st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
-        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
-        st.apply(AppMsg::Event(env(
-            250,
-            "assistant/message",
-            json!({ "message": { "content": [{ "type": "text", "text": "plain" }] } }),
+        // A writes task 1 while B reviews task 0.
+        st.apply(AppMsg::Event(pair_step(200, "A", 1, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "B", 0, "zero", "review", true)));
+        // B ends its review.
+        st.apply(AppMsg::Event(pair_step(400, "B", 0, "zero", "review", false)));
+        // A joins task 0 while still writing task 1: the join closes
+        // only its own key, the writing step stays open.
+        st.apply(AppMsg::Event(pair_step(500, "A", 0, "zero", "join", true)));
+        // An event for A task 1 arrives during the join, and another
+        // after the join ends: both reach the step of task 1.
+        st.apply(AppMsg::Event(pair_event(
+            600,
+            "A",
+            Some(1),
+            assistant("during", 1, 2, 0),
         )));
-        st.apply(AppMsg::Event(pair_step(300, "B", 1, "two", "write", true)));
-        assert_eq!(agent_step_pair(&st, 0), None);
-        assert_eq!(agent_step_pair(&st, 1), None);
+        st.apply(AppMsg::Event(pair_step(700, "A", 0, "zero", "join", false)));
+        st.apply(AppMsg::Event(pair_event(800, "A", Some(1), assistant("after", 3, 4, 0))));
+        // The step of task 1 stays open and holds both.
+        let a1 = st.agent_step(0).unwrap();
+        assert!(a1.running);
+        assert_eq!(
+            a1.inner
+                .items
+                .iter()
+                .map(|item| item.text.clone())
+                .collect::<Vec<_>>(),
+            vec!["during".to_string(), "after".to_string()]
+        );
+        // The review and the join ended; only the writing step is open.
+        assert!(!st.agent_step(1).unwrap().running);
+        assert!(!st.agent_step(2).unwrap().running);
+        assert_eq!(
+            st.pair_open.keys().cloned().collect::<Vec<_>>(),
+            vec![("A".to_string(), Some(1))]
+        );
+        // Then B writes task 2: A task 1 and B task 2 are the pair,
+        // although other steps sit between them — and both rows are
+        // marked, so the list measures them again.
+        let ch = st.apply(AppMsg::Event(pair_step(900, "B", 2, "two", "write", true)));
+        assert!(
+            ch.agent_steps_changed.contains(&0) && ch.agent_steps_changed.contains(&3),
+            "the pair rows were not marked: {:?}",
+            ch.agent_steps_changed
+        );
+        assert_eq!(agent_step_pair(&st), Some((0, 3)));
+        // The pair ends when B's write ends: both rows marked again.
+        let ch = st.apply(AppMsg::Event(pair_step(1000, "B", 2, "two", "write", false)));
+        assert!(
+            ch.agent_steps_changed.contains(&0) && ch.agent_steps_changed.contains(&3),
+            "the ending pair rows were not marked: {:?}",
+            ch.agent_steps_changed
+        );
+        assert_eq!(agent_step_pair(&st), None);
+    }
+
+    #[test]
+    fn only_b_working_gives_none_to_a() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        // A wrote a step that ended; now only B works.
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "A", 0, "one", "write", false)));
+        st.apply(AppMsg::Event(pair_step(400, "B", 1, "two", "write", true)));
+        st.apply(AppMsg::Event(pair_event(
+            500,
+            "B",
+            Some(1),
+            assistant("B text", 30, 40, 7),
+        )));
+        let now = Instant::now();
+        let rows = open_agent_dock_values(&st, now);
+        // Two entries, A first; A has no current step, so every value
+        // of A is None, and B carries its own.
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].agent, "A");
+        assert_eq!(rows[0].speed, None);
+        assert_eq!(rows[0].context, None);
+        assert_eq!(rows[0].context_window, None);
+        assert_eq!(rows[0].cache, None);
+        assert_eq!(rows[0].steps, None);
+        assert_eq!(rows[1].agent, "B");
+        assert_eq!(rows[1].context, Some(77));
+        assert_eq!(rows[1].cache, Some(18));
+        assert_eq!(rows[1].steps, Some(0));
+        assert_eq!(
+            st.open_agent_context_tokens(),
+            vec![
+                ("A".to_string(), None, None),
+                ("B".to_string(), Some(77), None),
+            ]
+        );
     }
 
     #[test]

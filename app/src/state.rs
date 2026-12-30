@@ -770,9 +770,11 @@ pub struct ChatState {
     /// keyed by the item's index. The item list only grows, so the key is
     /// stable. See [`crate::pair_state::AgentStep`].
     pub(crate) pair_steps: HashMap<usize, crate::pair_state::AgentStep>,
-    /// Two-agent turns: the open step of each agent, by agent name
-    /// (`"A"` / `"B"`) to the item index of its `AgentStep` item.
-    pub(crate) pair_open: HashMap<String, usize>,
+    /// Two-agent turns: the open step of each agent and task — an agent
+    /// can have two open steps at once (a join while it still writes) —
+    /// keyed by `(agent, task)`, the plan step with `task: None`, to the
+    /// item index of its `AgentStep` item.
+    pub(crate) pair_open: HashMap<(String, Option<usize>), usize>,
 }
 
 impl ChatState {

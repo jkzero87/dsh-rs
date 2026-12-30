@@ -100,60 +100,17 @@ impl ChatView {
         let Some(chat) = self.active_chat() else {
             return RowMark::Normal;
         };
-        // Two-agent turns, chat task: when this item is the second of a
-        // pair of adjacent open steps of different agents, the first
-        // item's row draws both blocks (side by side when the column is
-        // wide, stacked when narrow), so this row draws nothing and
-        // takes no gap.
-        if let Some((_, second)) = self.pair_at(&chat.state, index) {
-            if second == index {
+        // Two-agent turns, chat task: the pair is the current step of A
+        // and the current step of B, wherever they sit in the list; both
+        // blocks draw in the row of the later one (side by side when the
+        // column is wide, stacked when narrow), so the earlier one's row
+        // draws nothing and takes no gap.
+        if let Some((a, b)) = crate::pair_state::agent_step_pair(&chat.state) {
+            if index == a.min(b) {
                 return RowMark::Hidden;
             }
         }
         Self::row_mark_in(&chat.state, index, chat.state.turn_running())
-    }
-
-    /// The pair of adjacent open steps of different agents that the item
-    /// at `index` belongs to, as `(first, second)` in agent-name order
-    /// (the shared [`crate::pair_state::agent_step_pair`]), when the item
-    /// is one of the two. A single step, a closed step, a non-agent item
-    /// or a step beside one of the same agent gives `None`.
-    ///
-    /// The partition is disjoint: three adjacent open steps (A, B, A — a
-    /// retry keeps the hand-opened first step open) pair the first two
-    /// and leave the third to draw alone, so no block is shared between
-    /// two pair rows.
-    fn pair_at(&self, state: &ChatState, index: usize) -> Option<(usize, usize)> {
-        // The pair starting at `index` (items index, index + 1), when the
-        // item at `index` is free — not already the second half of the
-        // pair before it.
-        if crate::pair_state::agent_step_pair(state, index).is_some()
-            && !self.pair_consumed(state, index)
-        {
-            return crate::pair_state::agent_step_pair(state, index);
-        }
-        // …or the pair ending at `index` (items index - 1, index), when
-        // that pair is drawn.
-        if index >= 1 {
-            if let Some(pair) = crate::pair_state::agent_step_pair(state, index - 1) {
-                if !self.pair_consumed(state, index - 1) {
-                    return Some(pair);
-                }
-            }
-        }
-        None
-    }
-
-    /// Whether the item at `index` is already paired with the item
-    /// before it in the disjoint partition: the pair starting at
-    /// `index - 1` is drawn (the item at `index - 1` is free), so the
-    /// item at `index` is its second half and starts no pair of its own.
-    fn pair_consumed(&self, state: &ChatState, index: usize) -> bool {
-        if index == 0 {
-            return false;
-        }
-        crate::pair_state::agent_step_pair(state, index - 1).is_some()
-            && !self.pair_consumed(state, index - 1)
     }
 
     fn inner_row_mark(&self, step: usize, inner: usize) -> RowMark {
@@ -962,19 +919,17 @@ impl ChatView {
             // folded step runs — marker, agent, word, title, and the
             // time it took, or a running mark while it runs. An open
             // step draws its inner work under the line. Two-agent turns,
-            // chat task: when this item is the first of a pair of adjacent
-            // open steps of different agents, one row draws both blocks —
-            // side by side when the reading column is wide enough, stacked
-            // when narrow. The pair's second row is hidden (row_mark), so
-            // nothing draws twice.
+            // chat task: the pair is the two current steps, wherever
+            // they sit; the row of the later one draws both blocks —
+            // side by side when the reading column is wide enough,
+            // stacked when narrow, A on the left. The earlier one's row
+            // is hidden (row_mark), so nothing draws twice; every other
+            // step draws alone.
             ItemKind::AgentStep => {
-                let paired = self
-                    .pair_at(&chat.state, index)
-                    .filter(|&(first, _)| first == index);
+                let paired = crate::pair_state::agent_step_pair(&chat.state)
+                    .filter(|&(a, b)| index == a.max(b));
                 match paired {
-                    Some((first, second)) => {
-                        div().child(self.render_agent_pair(first, second, weak, cx))
-                    }
+                    Some((a, b)) => div().child(self.render_agent_pair(a, b, weak, cx)),
                     None => div().child(self.render_agent_step(index, weak, cx)),
                 }
             }
@@ -1127,15 +1082,16 @@ impl ChatView {
             .into_any_element()
     }
 
-    /// Two-agent turns, chat task: the paired row. Two adjacent open
-    /// steps of different agents draw in one row — side by side, two
-    /// equal halves (`flex_1`, basis 0, `min_w_0`, `overflow_hidden`),
-    /// the agent-name-first block on the left — when the reading column
-    /// is wide enough (`pair_side_by_side`), stacked, first block on top,
-    /// when narrow. Each half is the step's own `render_agent_step`,
-    /// unchanged; a long line clips inside its half and never pushes the
-    /// other. The wrapper carries the `agent-pair-{first}-{second}`
-    /// probe.
+    /// Two-agent turns, chat task: the paired row. The pair — the
+    /// current step of A and the current step of B, wherever they sit in
+    /// the list — draws in the row of its later item, both blocks in one
+    /// row: side by side, two equal halves (`flex_1`, basis 0, `min_w_0`,
+    /// `overflow_hidden`), A's block on the left — when the reading
+    /// column is wide enough (`pair_side_by_side`), stacked, first block
+    /// on top, when narrow. Each half is the step's own
+    /// `render_agent_step`, unchanged; a long line clips inside its half
+    /// and never pushes the other. The wrapper carries the
+    /// `agent-pair-{first}-{second}` probe.
     fn render_agent_pair(
         &self,
         first: usize,

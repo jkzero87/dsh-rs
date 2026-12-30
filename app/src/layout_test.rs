@@ -3827,8 +3827,9 @@ async fn pair_blocks_stack_when_the_column_is_narrow(cx: &mut TestAppContext) {
 
 /// Three adjacent open steps — A runs, the person hand-opens A's block,
 /// B runs, then A retries (the retry closes A's first step, but the
-/// hand-opened mark keeps it open) — partition into disjoint pairs: the
-/// first two draw as a pair and the third draws alone. Every agent step
+/// hand-opened mark keeps it open). The pair is the two current steps:
+/// A's retry (item 2) and B (item 1), so the pair row draws at item 2,
+/// the row of item 1 is hidden and item 0 draws alone. Every agent step
 /// draws, and no block is drawn by two pair rows.
 #[gpui_kit::test]
 async fn three_adjacent_open_steps_draw_each_block_once(cx: &mut TestAppContext) {
@@ -3878,13 +3879,78 @@ async fn three_adjacent_open_steps_draw_each_block_once(cx: &mut TestAppContext)
             "agent step {step} is drawn by {count} pair rows ({drawn_by:?}) — a block must be drawn exactly once"
         );
     }
-    // The greedy partition of three adjacent open steps: items 0 and 1
-    // pair, item 2 draws alone.
+    // The pair of the two current steps: A's retry (item 2) and B
+    // (item 1) — A first — not the adjacent items 0 and 1.
     assert!(
-        bounds.contains_key("agent-pair-0-1"),
-        "the pair of the first two steps was not drawn; captured: {:?}",
+        bounds.contains_key("agent-pair-2-1"),
+        "the pair of the two current steps was not drawn; captured: {:?}",
         bounds.keys().collect::<Vec<_>>()
     );
+    assert!(
+        !bounds.contains_key("agent-pair-0-1"),
+        "the finished, hand-opened first step must not pair; captured: {:?}",
+        bounds.keys().collect::<Vec<_>>()
+    );
+}
+
+/// The pair is the two current steps, wherever they sit in the list:
+/// A's running write (item 0) and B's running write (item 3), with a
+/// finished review (item 1) and a finished join (item 2) between them,
+/// draw side by side in the row of the later one — A on the left — and
+/// each block draws once: the two finished steps draw alone and no
+/// second pair row exists.
+#[gpui_kit::test]
+async fn a_pair_of_steps_apart_draws_side_by_side(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    open_draw_and_check(cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.sidebar = false;
+            {
+                let state = view.active_state_mut().unwrap();
+                state.apply(super::state::AppMsg::Event(agent_pair_step(100, "A", 1, "one", "write", true)));
+                state.apply(super::state::AppMsg::Event(agent_pair_step(110, "B", 0, "zero", "review", true)));
+                state.apply(super::state::AppMsg::Event(agent_pair_step(120, "B", 0, "zero", "review", false)));
+                state.apply(super::state::AppMsg::Event(agent_pair_step(130, "A", 0, "zero", "join", true)));
+                state.apply(super::state::AppMsg::Event(agent_pair_step(140, "A", 0, "zero", "join", false)));
+                state.apply(super::state::AppMsg::Event(agent_pair_step(150, "B", 2, "two", "write", true)));
+            }
+            seed_agent_text_states(&mut view, cx);
+            view.scroller.update(cx, |s, cx| s.append(4, cx));
+            view
+        })
+    })
+    .await;
+    assert_regions_inside_window(&capture);
+    let bounds = capture.borrow();
+    let a = bounds.get("agent-step-0").expect("A's block was never drawn");
+    let b = bounds.get("agent-step-3").expect("B's block was never drawn");
+    assert_blocks_side_by_side(a, b);
+    // The finished review and the finished join draw alone…
+    for i in [1, 2] {
+        assert!(
+            bounds.contains_key(&format!("agent-step-{i}")),
+            "agent step {i} was never drawn; captured: {:?}",
+            bounds.keys().collect::<Vec<_>>()
+        );
+    }
+    // …and the pair row is the one at the later item, A first.
+    assert!(
+        bounds.contains_key("agent-pair-0-3"),
+        "the pair of the two current steps was not drawn; captured: {:?}",
+        bounds.keys().collect::<Vec<_>>()
+    );
+    for key in bounds.keys() {
+        if let Some(rest) = key.strip_prefix("agent-pair-") {
+            assert_eq!(
+                rest, "0-3",
+                "a second pair row was drawn ({key}) — a block must be drawn exactly once"
+            );
+        }
+    }
 }
 
 /// A finished agent step folds to its one line: the header is one

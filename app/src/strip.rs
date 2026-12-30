@@ -2319,9 +2319,9 @@ impl ChatView {
             None => "—".to_string(),
         };
         // Two agents turns: where the context of the session is shown, show
-        // the one of each agent with an open step ("A 34% · B 21%"), from
-        // [`ChatState::open_agent_context_tokens`]; with no open step, as
-        // today.
+        // the one of each agent of the turn ("A 34% · B 21%"), from
+        // [`ChatState::open_agent_context_tokens`] — an agent with no
+        // current step reads a dash; with no open step, as today.
         let agent_context = self
             .active_chat()
             .map(|chat| chat.state.open_agent_context_tokens())

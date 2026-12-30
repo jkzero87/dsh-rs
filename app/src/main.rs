@@ -1609,10 +1609,12 @@ impl ChatView {
         self.active_chat()?.state.live_rate(now)
     }
 
-    /// The dock task: the two open agents' live rates at `now` — the
-    /// first and the second by agent name (A first), `None` for an agent
-    /// the events give no rate. `None` when the active session has no
-    /// open step (no two-agent turn).
+    /// The dock task: the two agents' live rates at `now` — the dock
+    /// values are the turn's agents, A first and B second, each from its
+    /// current step, so the cyan needle is A's rate and the magenta one
+    /// B's, also when only one of them works (`None` for an agent the
+    /// events give no rate). `None` when the active session has no open
+    /// step (no two-agent turn).
     fn pair_live_rates(&self, now: Instant) -> Option<(Option<f32>, Option<f32>)> {
         let chat = self.active_chat()?;
         if chat.state.pair_open.is_empty() {
