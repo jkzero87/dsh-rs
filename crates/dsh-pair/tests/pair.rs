@@ -907,3 +907,59 @@ fn the_times_of_a_stopped_run_end_at_the_stop() {
     }
     assert!(any, "no agent carries a time");
 }
+
+#[test]
+fn with_two_free_tasks_b_writes_task_zero_and_a_writes_task_one() {
+    let t = Temp::new("b-first-two");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    // Two free tasks, no need and no shared file: both agents are free on
+    // both, and B takes task 0 first while A takes task 1.
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["two.txt".into()], vec![], false).unwrap();
+    let script = Script::new(2);
+    let (_saw, on_event) = events();
+    let summary = run(
+        &hands,
+        board,
+        &script,
+        &[],
+        Duration::from_secs(60),
+        on_event,
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    let writes0 = script.calls(What::Write, 0);
+    assert_eq!(writes0.len(), 1, "writes of task 0: {writes0:?}");
+    assert_eq!(writes0[0].0, Agent::B, "writes of task 0: {writes0:?}");
+    let writes1 = script.calls(What::Write, 1);
+    assert_eq!(writes1.len(), 1, "writes of task 1: {writes1:?}");
+    assert_eq!(writes1[0].0, Agent::A, "writes of task 1: {writes1:?}");
+}
+
+#[test]
+fn with_one_task_b_writes_it_and_a_reviews_it() {
+    let t = Temp::new("b-first-one");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], true).unwrap();
+    let script = Script::new(1);
+    let (_saw, on_event) = events();
+    let summary = run(
+        &hands,
+        board,
+        &script,
+        &[],
+        Duration::from_secs(60),
+        on_event,
+    )
+    .unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert_eq!(summary.board.state(0), State::Joined);
+    let writes = script.calls(What::Write, 0);
+    assert_eq!(writes.len(), 1, "writes: {writes:?}");
+    assert_eq!(writes[0].0, Agent::B, "writes: {writes:?}");
+    let reviews = script.calls(What::Review, 0);
+    assert_eq!(reviews.len(), 1, "reviews: {reviews:?}");
+    assert_eq!(reviews[0].0, Agent::A, "reviews: {reviews:?}");
+}

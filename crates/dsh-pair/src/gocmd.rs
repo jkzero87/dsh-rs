@@ -305,12 +305,12 @@ enum Planned {
 }
 
 /// The planning phase: the prompt of [`crate::plancmd`] through the serve
-/// client on the URL of agent A, with the same fault loop (at most 3 tries,
+/// client on the URL of agent B, with the same fault loop (at most 3 tries,
 /// the kept candidate accepted when the tries run out) and the same guard
 /// against the planner changing the repo. Every frame of the planner goes
-/// on the wire as a frame of agent A with no task. A plan of two or more
+/// on the wire as a frame of agent B with no task. A plan of two or more
 /// tasks that passes all the present checks goes through the coverage
-/// check ([`coverage_check`]) on the URL of agent B, at most twice in one
+/// check ([`coverage_check`]) on the URL of agent A, at most twice in one
 /// run: a missing part is one fault for the planner, in the same fault
 /// loop; the check itself never stops the run.
 fn plan_phase(
@@ -342,7 +342,7 @@ fn plan_phase(
         let step = ServeStep {
             bin: PathBuf::from(bin),
             cwd: repo.to_path_buf(),
-            url: url_a.to_string(),
+            url: url_b.to_string(),
             sessions_dir: home.join("sessions"),
             limit: Some(PLANNER_LIMIT),
             // The planner works in the original repo: no protected folder.
@@ -352,11 +352,11 @@ fn plan_phase(
             &step,
             &prompt,
             &|_, _, frame| emit(&OutLine::Frame {
-                agent: "A",
+                agent: "B",
                 task: None,
                 frame: frame.clone(),
             }),
-            &|frame| approvals.answer(Agent::A, frame),
+            &|frame| approvals.answer(Agent::B, frame),
         );
         let answer = match answer {
             Ok(answer) => answer,
@@ -407,7 +407,7 @@ fn plan_phase(
                     // gets the coverage check, at most twice in one run.
                     if plan.tasks.len() >= 2 && coverage < 2 {
                         coverage += 1;
-                        match coverage_check(repo, bin, url_b, home, goal, &plan, approvals) {
+                        match coverage_check(repo, bin, url_a, home, goal, &plan, approvals) {
                             Coverage::Fatal(e) => return Err(e),
                             Coverage::Failed(why) => {
                                 // The check never stops the run: one warning
@@ -554,13 +554,13 @@ enum Coverage {
 }
 
 /// One coverage check: [`COVER_PROMPT`] with the goal and the tasks of the
-/// plan, through serve_step on the URL of agent B, in the repo, with the
+/// plan, through serve_step on the URL of agent A, in the repo, with the
 /// limit of 3 minutes and the same guard against changes in the repo as the
-/// planner. Its frames go on the wire as agent B with no task.
+/// planner. Its frames go on the wire as agent A with no task.
 fn coverage_check(
     repo: &Path,
     bin: &str,
-    url_b: &str,
+    url_a: &str,
     home: &Path,
     goal: &str,
     plan: &Plan,
@@ -576,7 +576,7 @@ fn coverage_check(
     let step = ServeStep {
         bin: PathBuf::from(bin),
         cwd: repo.to_path_buf(),
-        url: url_b.to_string(),
+        url: url_a.to_string(),
         sessions_dir: home.join("sessions"),
         limit: Some(COVER_LIMIT),
         // The check reads the repo only: no protected folder, as the planner.
@@ -587,12 +587,12 @@ fn coverage_check(
         &prompt,
         &|_, _, frame| {
             emit(&OutLine::Frame {
-                agent: "B",
+                agent: "A",
                 task: None,
                 frame: frame.clone(),
             })
         },
-        &|frame| approvals.answer(Agent::B, frame),
+        &|frame| approvals.answer(Agent::A, frame),
     );
     if STOPPED.load(Ordering::SeqCst) {
         return Coverage::Fatal(STOP_REASON.to_string());

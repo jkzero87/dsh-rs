@@ -262,8 +262,8 @@ fn the_two_task_plan_emits_the_wire_and_ends_ok() {
     assert!(
         frames
             .iter()
-            .any(|f| f["agent"] == "A" && f["task"].is_null()),
-        "no planner frame of agent A: {frames:?}"
+            .any(|f| f["agent"] == "B" && f["task"].is_null()),
+        "no planner frame of agent B: {frames:?}"
     );
     assert!(
         frames.iter().any(|f| f["task"].is_number()),
@@ -307,7 +307,7 @@ fn the_two_task_plan_emits_the_wire_and_ends_ok() {
 /// "a divided goal plans itself." The goal carries an introduction and
 /// two TASK blocks, TASK 1 on a.txt and TASK 2 on b.txt: go builds the
 /// plan itself — zero planner calls (`planner_replies` is 0) and zero
-/// coverage checks (no frame of agent B with task null) — the plan line
+/// coverage checks (no frame of agent A with task null) — the plan line
 /// carries the goal's two titles, one final line ok:true, and the repo
 /// committed.
 #[test]
@@ -364,8 +364,8 @@ fn a_divided_goal_plans_itself_and_reaches_its_end() {
         plans[0]
     );
 
-    // Zero planner calls and zero coverage checks: no frame of agent A
-    // with no task, and none of agent B with no task either.
+    // Zero planner calls and zero coverage checks: no frame of agent B
+    // with no task, and none of agent A with no task either.
     assert_eq!(
         planner_replies(&lines),
         0,
@@ -373,8 +373,8 @@ fn a_divided_goal_plans_itself_and_reaches_its_end() {
     );
     let frames = of_kind(&lines, "frame");
     assert!(
-        !frames.iter().any(|f| f["agent"] == "B" && f["task"].is_null()),
-        "a coverage frame of agent B: {frames:?}"
+        !frames.iter().any(|f| f["agent"] == "A" && f["task"].is_null()),
+        "a coverage frame of agent A: {frames:?}"
     );
 
     // One final line ok:true, and the repo committed.
@@ -706,12 +706,12 @@ fn a_one_task_plan_over_two_files_is_sent_back_once_then_runs() {
 }
 
 /// The planner replies on the wire: one `assistant/message` frame of agent
-/// A with no task per planner call, the run steps carrying a task.
+/// B with no task per planner call, the run steps carrying a task.
 fn planner_replies(lines: &[Value]) -> usize {
     of_kind(lines, "frame")
         .iter()
         .filter(|f| {
-            f["agent"] == "A"
+            f["agent"] == "B"
                 && f["task"].is_null()
                 && f["frame"]["method"] == "session.event"
                 && f["frame"]["params"]["event"]["type"] == "assistant/message"
@@ -901,7 +901,7 @@ fn the_coverage_answer_parser_reads_the_missing_parts() {
 /// The fake answers the first planner reply with a two-task plan and the
 /// coverage check with one missing part: go sends the plan back — one fault
 /// per missing part — and the run uses the corrected plan of the second
-/// reply. The coverage frames go on the wire as agent B with no task.
+/// reply. The coverage frames go on the wire as agent A with no task.
 #[test]
 fn a_missing_part_goes_back_to_the_planner_and_the_corrected_plan_runs() {
     let t = Temp::new("coverage-fault");
@@ -989,13 +989,13 @@ fn a_missing_part_goes_back_to_the_planner_and_the_corrected_plan_runs() {
         vec!["one-fixed", "two-fixed"],
         "the run did not use the corrected plan: {lines:?}"
     );
-    // The coverage frames: agent B with no task on the wire.
+    // The coverage frames: agent A with no task on the wire.
     let frames = of_kind(&lines, "frame");
     assert!(
         frames
             .iter()
-            .any(|f| f["agent"] == "B" && f["task"].is_null()),
-        "no coverage frame of agent B: {frames:?}"
+            .any(|f| f["agent"] == "A" && f["task"].is_null()),
+        "no coverage frame of agent A: {frames:?}"
     );
 
     let finals = of_kind(&lines, "final");

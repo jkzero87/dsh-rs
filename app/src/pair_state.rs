@@ -281,7 +281,7 @@ impl crate::state::ChatState {
 
     fn close_plan_steps(&mut self, ch: &mut Changes) {
         // `pair/plan` closes both agents' implicit steps: the plan
-        // step of A and the check step of B ([`implicit_step`]).
+        // step of B and the check step of A ([`implicit_step`]).
         let keys: Vec<(String, Option<usize>)> = self
             .pair_open
             .iter()
@@ -343,7 +343,7 @@ impl crate::state::ChatState {
     }
 
     /// One `pair/plan`: close both agents' implicit steps — the plan
-    /// step of A and the check step of B — and fill the main todos
+    /// step of B and the check step of A — and fill the main todos
     /// with the tasks' titles, all pending.
     pub(crate) fn apply_pair_plan(&mut self, data: &Value, ch: &mut Changes) {
         self.close_plan_steps(ch);
@@ -373,8 +373,8 @@ impl crate::state::ChatState {
 
     /// One `pair/event`: a `session.event` frame goes to the open step
     /// of its agent AND task — with no open step, an implicit step
-    /// opens ([`implicit_step`]: `plan · Planning` for A,
-    /// `check · Checking the plan` for B), but only for a frame with
+    /// opens ([`implicit_step`]: `plan · Planning` for B,
+    /// `check · Checking the plan` for A), but only for a frame with
     /// `task: null`; a frame carrying a task with no open step, such as
     /// one that arrives after its step ended, is ignored.
     /// `user/message`, the agent's instructions, is dropped. Other
@@ -473,11 +473,11 @@ impl crate::state::ChatState {
 
 /// The word and title of the implicit step a task-null frame of
 /// `agent` opens ([`ChatState::apply_pair_event`],
-/// [`ChatState::apply_agent_delta`]): B checks the plan
+/// [`ChatState::apply_agent_delta`]): A checks the plan
 /// (`check · Checking the plan`), every other agent plans it
 /// (`plan · Planning`).
 fn implicit_step(agent: &str) -> (&'static str, &'static str) {
-    if agent == "B" {
+    if agent == "A" {
         ("check", "Checking the plan")
     } else {
         ("plan", "Planning")
@@ -503,7 +503,7 @@ pub struct AgentDockValues {
 /// whether or not they have had a step: the pair's two agents are fixed,
 /// so the dock's values and the context tokens always return both, an
 /// agent with no step carrying `None` in every value (the planner's
-/// frames arrive before B's first step).
+/// frames arrive before A's first step).
 fn pair_agents() -> Vec<String> {
     vec!["A".to_string(), "B".to_string()]
 }
@@ -1113,7 +1113,7 @@ mod tests {
         st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
         st.apply(AppMsg::Event(pair_event(
             200,
-            "A",
+            "B",
             None,
             inner_env(
                 "user/message",
@@ -1122,7 +1122,7 @@ mod tests {
         )));
         st.apply(AppMsg::Event(pair_event(
             300,
-            "A",
+            "B",
             None,
             assistant("planning done", 1, 2, 0),
         )));
@@ -1162,7 +1162,7 @@ mod tests {
         assert_eq!(
             agent_summaries(&st),
             vec![
-                ("A".into(), "plan".into(), "Planning".into(), None, false),
+                ("B".into(), "plan".into(), "Planning".into(), None, false),
                 ("A".into(), "write".into(), "one".into(), Some(0), false),
                 ("B".into(), "review".into(), "one".into(), Some(0), false),
                 ("A".into(), "fix".into(), "one".into(), Some(0), false),
@@ -1178,7 +1178,7 @@ mod tests {
         st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
         st.apply(AppMsg::Event(pair_event(
             200,
-            "A",
+            "B",
             None,
             assistant("just an answer", 1, 1, 0),
         )));
@@ -1577,10 +1577,10 @@ mod tests {
                 .is_none()
         );
         assert_eq!(st.items.len(), 1);
-        // B's task-null frame opens its implicit check step.
+        // A task-null frame opens its implicit check step.
         st.apply(AppMsg::Event(pair_event(
             500,
-            "B",
+            "A",
             None,
             assistant("planning", 1, 1, 0),
         )));
@@ -1592,25 +1592,25 @@ mod tests {
     fn each_agents_task_null_frame_opens_its_own_implicit_step() {
         let mut st = ChatState::new("/work");
         st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
-        // A plans, B checks the plan: each opens its own implicit step.
+        // B plans, A checks the plan: each opens its own implicit step.
         st.apply(AppMsg::Event(pair_event(
             200,
-            "A",
+            "B",
             None,
             assistant("planning", 1, 1, 0),
         )));
         st.apply(AppMsg::Event(pair_event(
             300,
-            "B",
+            "A",
             None,
             assistant("checking", 1, 1, 0),
         )));
         assert_eq!(
             agent_summaries(&st),
             vec![
-                ("A".into(), "plan".into(), "Planning".into(), None, true),
+                ("B".into(), "plan".into(), "Planning".into(), None, true),
                 (
-                    "B".into(),
+                    "A".into(),
                     "check".into(),
                     "Checking the plan".into(),
                     None,
@@ -1641,7 +1641,7 @@ mod tests {
             "pair/plan",
             json!({ "goal": "ship", "tasks": [{ "title": "one" }], "agent": "", "task": null }),
         )));
-        // Both the plan step of A and the check step of B are closed.
+        // Both the plan step of B and the check step of A are closed.
         for index in [0, 1] {
             let step = st.agent_step(index).unwrap();
             assert!(!step.running);
@@ -1654,29 +1654,29 @@ mod tests {
     fn a_second_check_after_a_correction_opens_no_third_step() {
         let mut st = ChatState::new("/work");
         st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
-        // A plans, B checks; a correction round follows and each agent's
+        // B plans, A checks; a correction round follows and each agent's
         // frames arrive in its own open step — no third step opens.
         st.apply(AppMsg::Event(pair_event(
             200,
-            "A",
+            "B",
             None,
             assistant("plan one", 1, 1, 0),
         )));
         st.apply(AppMsg::Event(pair_event(
             300,
-            "B",
+            "A",
             None,
             assistant("check one", 1, 1, 0),
         )));
         st.apply(AppMsg::Event(pair_event(
             400,
-            "A",
+            "B",
             None,
             assistant("plan two", 1, 1, 0),
         )));
         st.apply(AppMsg::Event(pair_event(
             500,
-            "B",
+            "A",
             None,
             assistant("check two", 1, 1, 0),
         )));
@@ -1684,9 +1684,9 @@ mod tests {
         assert_eq!(
             agent_summaries(&st),
             vec![
-                ("A".into(), "plan".into(), "Planning".into(), None, true),
+                ("B".into(), "plan".into(), "Planning".into(), None, true),
                 (
-                    "B".into(),
+                    "A".into(),
                     "check".into(),
                     "Checking the plan".into(),
                     None,
@@ -1919,7 +1919,7 @@ mod tests {
     fn only_a_planning_lists_both_agents_with_b_all_none() {
         let mut st = ChatState::new("/work");
         st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
-        // A plans: only A has a step so far — B never had one.
+        // A task-null frame: only A has a step so far — B never had one.
         st.apply(AppMsg::Event(pair_event(
             200,
             "A",
@@ -1929,7 +1929,7 @@ mod tests {
         let now = Instant::now();
         let rows = open_agent_dock_values(&st, now);
         // Two entries, A first and B second: B has no step, so every
-        // value of B is None; A carries its plan step's.
+        // value of B is None; A carries its implicit step's.
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].agent, "A");
         assert_eq!(rows[1].agent, "B");
@@ -1938,7 +1938,7 @@ mod tests {
         assert_eq!(rows[1].context_window, None);
         assert_eq!(rows[1].cache, None);
         assert_eq!(rows[1].steps, None);
-        // The context tokens too: A's plan step's, B none.
+        // The context tokens too: A's implicit step's, B none.
         assert_eq!(
             st.open_agent_context_tokens(),
             vec![

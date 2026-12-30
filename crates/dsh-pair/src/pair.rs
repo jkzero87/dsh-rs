@@ -352,6 +352,15 @@ pub fn run(
     })
 }
 
+/// True when `agent` is A and the write it would take is B's first: B's
+/// next order is that same `Order::Write`, so A waits and B takes it. A
+/// busy B gives `Wait`, never that same Write, and then A takes the task
+/// as today. Used in the match on the order and in its wait condition.
+fn yields_write(agent: Agent, st: &Shared) -> bool {
+    agent == Agent::A
+        && matches!(st.board.next(agent), Order::Write(id) if st.board.next(Agent::B) == Order::Write(id))
+}
+
 /// One agent thread: orders from the board, work from the worker.
 fn agent_thread<E>(
     agent: Agent,
@@ -384,6 +393,18 @@ fn agent_thread<E>(
                             .expect("a thread panicked while holding the lock");
                     }
                     Order::Write(id) => {
+                        // The write is B's first when both agents are free
+                        // on it: A waits and B takes it.
+                        if yields_write(agent, &st) {
+                            st = cv
+                                .wait_while(st, |st| {
+                                    st.stop.is_none()
+                                        && !st.over()
+                                        && yields_write(agent, st)
+                                })
+                                .expect("a thread panicked while holding the lock");
+                            continue;
+                        }
                         st.board
                             .start(agent, Order::Write(id))
                             .expect("next gave this order");

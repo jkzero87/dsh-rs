@@ -151,9 +151,10 @@ The pre-checks come first, and nothing is spent before them: both engines
 must answer, and the main repo must be on branch `main` with no changes in
 tracked files. Then the home lock, `go.lock`: a second go in the same home
 refuses with an error and no wire. Then plan: the planner runs over the
-serve client on agent A's URL, at most 3 faults are sent back, and the repo
+serve client on agent B's URL, at most 3 faults are sent back, and the repo
 is guarded. Then the run, exactly as `run` does it: write, review, fix —
-only from a report — and join.
+only from a report — and join. When both agents are free, B takes a task
+first.
 
 A goal already divided plans itself — no planner call and no coverage
 check: the form is an introduction, then two or more blocks, each a line
@@ -181,7 +182,7 @@ Write b.txt with the word b.
 ```
 
 A plan of two or more tasks that passes all the present checks goes through
-one coverage check before the run: on agent B's URL, the request is split
+one coverage check before the run: on agent A's URL, the request is split
 into its parts and every part must have a task whose request says to do it,
 at most twice per run, a missing part going back to the planner as one fault
 each. The check never stops the run: no answer, an error or the 3-minute
