@@ -21,6 +21,7 @@ pub fn needle_angle(rate: f32) -> f32 {
 /// The dock task: the two open agents' needle angles during a two-agent
 /// turn — (A's, B's), each its own agent's rate mapped by [`needle_angle`],
 /// so each needle moves at the speed of its own agent.
+#[cfg(test)]
 pub fn pair_needle_angles(rate_a: f32, rate_b: f32) -> (f32, f32) {
     (needle_angle(rate_a), needle_angle(rate_b))
 }

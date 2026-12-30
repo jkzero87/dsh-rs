@@ -23,6 +23,7 @@ use crate::state::{
 /// state with the session's cwd.
 pub struct AgentStep {
     pub agent: String,
+    #[cfg(test)]
     pub task: Option<usize>,
     pub word: String,
     pub title: String,
@@ -205,6 +206,7 @@ impl crate::state::ChatState {
         );
         let step = AgentStep {
             agent: agent.to_string(),
+            #[cfg(test)]
             task,
             word: word.to_string(),
             title: title.to_string(),
@@ -448,7 +450,9 @@ impl crate::state::ChatState {
 pub struct AgentDockValues {
     pub agent: String,
     pub speed: Option<f32>,
+    #[cfg(test)]
     pub context: Option<u64>,
+    #[cfg(test)]
     pub context_window: Option<u64>,
     pub cache: Option<u8>,
     pub steps: Option<u64>,
@@ -500,7 +504,9 @@ pub fn open_agent_dock_values(state: &ChatState, now: Instant) -> Vec<AgentDockV
             None => AgentDockValues {
                 agent,
                 speed: None,
+                #[cfg(test)]
                 context: None,
+                #[cfg(test)]
                 context_window: None,
                 cache: None,
                 steps: None,
@@ -508,7 +514,9 @@ pub fn open_agent_dock_values(state: &ChatState, now: Instant) -> Vec<AgentDockV
             Some((_, step)) => AgentDockValues {
                 agent,
                 speed: step.inner.live_rate(now),
+                #[cfg(test)]
                 context: step.inner.context_tokens,
+                #[cfg(test)]
                 context_window: step.inner.context_parts.map(|parts| parts.window),
                 cache: step.inner.cache_percent,
                 steps: Some(step.inner.step),
