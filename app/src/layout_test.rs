@@ -4189,6 +4189,155 @@ async fn two_agent_dock_with_only_a_working_draws_both_letters_inside_the_cell(
     }
 }
 
+/// The two-agent wide dock stays from the first agent step of a turn
+/// until the next turn starts: between two steps of the turn (the
+/// clocks keep it, the idle agent waits) and after `turn/end` (the
+/// memory keeps it) the NOW blocks are still drawn; the next
+/// `turn/start` removes them.
+#[gpui_kit::test]
+async fn the_two_agent_dock_stays_between_steps_and_after_the_end(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // Defaults, so the saved layout.json cannot leak in.
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            {
+                let state = view.active_state_mut().unwrap();
+                state.apply(super::state::AppMsg::Event(agent_pair_env(
+                    100,
+                    "turn/start",
+                    serde_json::json!({ "turn": 1 }),
+                )));
+                // A's write step runs, with a context the memory keeps.
+                state.apply(super::state::AppMsg::Event(agent_pair_step(
+                    200,
+                    "A",
+                    0,
+                    "Write the thing",
+                    "write",
+                    true,
+                )));
+                let a = state.agent_step_mut(0).unwrap();
+                a.inner.context_parts = Some(ContextParts {
+                    files: 300,
+                    thinking: 50,
+                    actions: 30,
+                    yours: 10,
+                    notes: 0,
+                    rules: 10,
+                    compact_at: 900,
+                    window: 1000,
+                });
+                a.inner.context_tokens = Some(400);
+            }
+            seed_agent_text_states(&mut view, cx);
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    let draw = |cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    let feed = |cx: &mut TestAppContext, event: serde_json::Value| {
+        cx.update(|app| {
+            view.update(app, |view, _| {
+                view.active_state_mut()
+                    .unwrap()
+                    .apply(super::state::AppMsg::Event(event));
+            });
+        });
+    };
+    let now_blocks = || {
+        let bounds = capture.borrow();
+        bounds.contains_key("cell-speed-now-a-block")
+            || bounds.contains_key("cell-speed-now-b-block")
+    };
+    // The first frame: the dock draws while A's step runs.
+    draw(cx, handle);
+    assert!(now_blocks(), "the dock did not draw while A's step runs");
+    // A's step ends, the same turn: between the steps the dock stays.
+    feed(cx, agent_pair_step(300, "A", 0, "Write the thing", "write", false));
+    draw(cx, handle);
+    assert!(now_blocks(), "the dock did not stay between the two steps");
+    // The turn ends: the dock still draws — the memory keeps it.
+    feed(
+        cx,
+        agent_pair_env(
+            400,
+            "turn/end",
+            serde_json::json!({ "reason": { "kind": "completed" } }),
+        ),
+    );
+    draw(cx, handle);
+    assert!(now_blocks(), "the dock did not stay after the turn ended");
+    // The next turn starts: the dock is gone.
+    capture.borrow_mut().clear();
+    feed(cx, agent_pair_env(500, "turn/start", serde_json::json!({ "turn": 2 })));
+    draw(cx, handle);
+    assert!(!now_blocks(), "the dock stayed into the next turn");
+}
+
+/// A one-agent turn draws no dock: no pair step ever, so the clocks and
+/// the memory stay empty and the gate never opens — the SPEED cell keeps
+/// today's rows, no NOW blocks.
+#[gpui_kit::test]
+async fn a_one_agent_turn_draws_no_dock(cx: &mut TestAppContext) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // Defaults, so the saved layout.json cannot leak in.
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            {
+                let state = view.active_state_mut().unwrap();
+                state.apply(super::state::AppMsg::Event(agent_pair_env(
+                    100,
+                    "turn/start",
+                    serde_json::json!({ "turn": 1 }),
+                )));
+                state.apply(super::state::AppMsg::Event(agent_pair_env(
+                    200,
+                    "assistant/message",
+                    serde_json::json!({ "message": { "content": [
+                        { "type": "text", "text": "one" }
+                    ] } }),
+                )));
+                state.apply(super::state::AppMsg::Event(agent_pair_env(
+                    300,
+                    "turn/end",
+                    serde_json::json!({ "reason": { "kind": "completed" } }),
+                )));
+            }
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    assert!(
+        !bounds.contains_key("cell-speed-now-a-block")
+            && !bounds.contains_key("cell-speed-now-b-block"),
+        "a one-agent turn drew the two-agent dock"
+    );
+}
+
 /// The two-agent wide dock with the longest texts, at 1000 px and 1700 px
 /// of window width: A carries a pending approval — the longest word,
 /// "asks you" — its now clock is set back so its time reads "59m 59s", a

@@ -253,10 +253,17 @@ impl crate::state::ChatState {
     pub(crate) fn close_all_agent_steps(&mut self, ch: &mut Changes) {
         let indices: Vec<usize> = self.pair_open.values().cloned().collect();
         self.pair_open.clear();
-        // The turn ends: the now-word clocks and the last-context memory
-        // start fresh with the next two-agent turn.
+        // The turn ends: the now-word clocks clear as today. The
+        // last-context memory stays while the dock drew during this turn
+        // (the clocks non-empty) — the wide dock keeps the bars and the
+        // percents until the next turn starts ([`pair_dock_shown`]). A
+        // turn whose pair dock never drew leaves nothing, so a one-agent
+        // turn is unchanged.
+        let drew = !self.pair_now_clocks.is_empty();
         self.pair_now_clocks.clear();
-        self.pair_context_memory.clear();
+        if !drew {
+            self.pair_context_memory.clear();
+        }
         for index in indices {
             if let Some(step) = self.pair_steps.get_mut(&index) {
                 step.running = false;
@@ -702,11 +709,82 @@ pub fn agent_avg_rate(state: &ChatState, agent: &str) -> Option<u32> {
     crate::state::avg_rate(tokens, ms)
 }
 
+/// Whether the two-agent wide dock is on screen: `pair_open` not empty
+/// (a step runs now), or the now-word clocks not empty (the dock drew
+/// during this turn — between two steps the idle agent reads "waits"),
+/// or the turn ended (`turn/end` or the death of the server) and the
+/// last-context memory is kept — the dock stays until the next turn
+/// starts. `false` outside: a turn whose pair dock never drew leaves
+/// clocks and memory empty (a one-agent turn is unchanged), and the
+/// next turn's `turn/start` closes the dock (`turn_running` true with
+/// no open step and no clocks).
+pub fn pair_dock_shown(state: &ChatState) -> bool {
+    !state.pair_open.is_empty()
+        || !state.pair_now_clocks.is_empty()
+        || (!state.turn_running() && !state.pair_context_memory.is_empty())
+}
+
 /// The two agents' dock rows for the wide dock, "A" first and "B" second,
 /// updating the state's now-word clocks and last-context memory: a clock
 /// restarts on a new word (never on a pause under one second), and an agent
-/// between two steps keeps its last bar and percent.
+/// between two steps keeps its last bar and percent. The rows list both
+/// agents wherever the turn sits: while a step runs and between two steps
+/// of the turn (the clocks non-empty — an agent with no current step
+/// reads "waits" as today, its bar and percent from the memory, its cache
+/// and steps a dash). With neither an open step nor a clock, an empty vec.
 pub fn open_pair_rows(state: &mut ChatState, now: Instant) -> Vec<PairAgentRow> {
+    if state.pair_open.is_empty() {
+        // Between two steps of the turn: no agent works, every agent
+        // reads "waits" as today, with its last bar and percent from the
+        // memory and its cache and steps a dash. The clocks are there
+        // (the dock drew); without them, no rows.
+        if state.pair_now_clocks.is_empty() {
+            return Vec::new();
+        }
+        return pair_agents()
+            .into_iter()
+            .map(|agent| {
+                let word = agent_now_word(state, &agent, now);
+                // The clock: the mutable borrow of the map ends with
+                // the update.
+                state
+                    .pair_now_clocks
+                    .entry(agent.clone())
+                    .or_insert_with(|| NowWordClock::new(word, now))
+                    .update(word, now);
+                let elapsed = state
+                    .pair_now_clocks
+                    .get(&agent)
+                    .map_or(Duration::ZERO, |clock| clock.elapsed(now));
+                let (parts, tokens) = state
+                    .pair_context_memory
+                    .get(&agent)
+                    .map(|m| (Some(m.parts), Some(m.tokens)))
+                    .unwrap_or((None, None));
+                let percent = match (tokens, parts) {
+                    (Some(tokens), Some(parts)) => {
+                        crate::state::context_percent(Some(tokens), parts.window)
+                            .map(|(percent, _)| percent)
+                    }
+                    _ => None,
+                };
+                // Computed before `agent` moves into the row.
+                let avg = agent_avg_rate(state, &agent);
+                PairAgentRow {
+                    agent,
+                    now_word: word,
+                    now_elapsed: elapsed,
+                    avg,
+                    parts,
+                    percent,
+                    cache: None,
+                    steps: None,
+                    context_tokens: tokens,
+                    live_rate: None,
+                }
+            })
+            .collect();
+    }
     let values = open_agent_dock_values(state, now);
     values
         .into_iter()
@@ -764,6 +842,58 @@ pub fn open_pair_rows(state: &mut ChatState, now: Instant) -> Vec<PairAgentRow> 
                 steps: v.steps,
                 context_tokens: tokens,
                 live_rate: v.speed,
+            }
+        })
+        .collect()
+}
+
+/// The two agents' dock rows after the turn ended (`turn/end` or the
+/// death of the server, until the next turn starts), "A" first and "B"
+/// second, from what the turn left: the steps and the last-context
+/// memory survive the end. Each agent reads "done" beside the frozen sum
+/// of its write, review and fix steps' durations — the sum never grows
+/// after the end, and is 0 when the agent had no such step; its average
+/// is [`agent_avg_rate`]'s, the last one kept; its bar and percent are
+/// the last [`PairContextMemory`] kept for it, an empty bar and a dash
+/// when the events carry none; cache and steps are `None` — a dash —
+/// the events carry nothing after the end.
+pub fn ended_pair_rows(state: &ChatState) -> Vec<PairAgentRow> {
+    pair_agents()
+        .into_iter()
+        .map(|agent| {
+            let elapsed_ms = state
+                .pair_steps
+                .values()
+                .filter(|step| {
+                    step.agent == agent && matches!(step.word.as_str(), "write" | "review" | "fix")
+                })
+                .filter_map(|step| step.duration_ms())
+                .sum::<u64>();
+            let memory = state.pair_context_memory.get(&agent).copied();
+            let (parts, tokens) = match memory {
+                Some(memory) => (Some(memory.parts), Some(memory.tokens)),
+                None => (None, None),
+            };
+            let percent = match (tokens, parts) {
+                (Some(tokens), Some(parts)) => {
+                    crate::state::context_percent(Some(tokens), parts.window)
+                        .map(|(percent, _)| percent)
+                }
+                _ => None,
+            };
+            // Computed before `agent` moves into the row.
+            let avg = agent_avg_rate(state, &agent);
+            PairAgentRow {
+                agent,
+                now_word: "done",
+                now_elapsed: Duration::from_millis(elapsed_ms),
+                avg,
+                parts,
+                percent,
+                cache: None,
+                steps: None,
+                context_tokens: tokens,
+                live_rate: None,
             }
         })
         .collect()
@@ -1078,6 +1208,105 @@ mod tests {
         assert_eq!(step.start, Some(200));
         assert_eq!(step.end, Some(300));
         assert!(st.pair_open.is_empty());
+    }
+
+    #[test]
+    fn ended_rows_read_done_the_frozen_sum_and_the_last_average() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        // A writes task 0 (200-700) then fixes it (800-1100); B reviews
+        // task 0 (300-1000) then joins it (1200-1400) — the join does
+        // not count in the sum.
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "B", 0, "one", "review", true)));
+        // A's step carries a context and a rate sample: 1000 tokens over
+        // 5 s — the average 200. B's events carry no rate.
+        let parts = ContextParts {
+            files: 300,
+            thinking: 100,
+            actions: 50,
+            yours: 30,
+            notes: 0,
+            rules: 20,
+            compact_at: 900,
+            window: 1000,
+        };
+        {
+            let a = st.agent_step_mut(0).unwrap();
+            a.inner.context_parts = Some(parts);
+            a.inner.context_tokens = Some(500);
+            a.inner.note_rate(1000, Duration::from_secs(5));
+        }
+        // The dock draws while the steps run: the clocks and the memory
+        // fill (A's bar from its step; B has none to remember).
+        let rows = open_pair_rows(&mut st, Instant::now());
+        assert_eq!(rows.len(), 2);
+        // The steps end: A's write 700, A's fix 800-1100, B's review
+        // 1000, B's join 1200-1400.
+        st.apply(AppMsg::Event(pair_step(700, "A", 0, "one", "write", false)));
+        st.apply(AppMsg::Event(pair_step(800, "A", 0, "one", "fix", true)));
+        st.apply(AppMsg::Event(pair_step(1000, "B", 0, "one", "review", false)));
+        st.apply(AppMsg::Event(pair_step(1100, "A", 0, "one", "fix", false)));
+        st.apply(AppMsg::Event(pair_step(1200, "B", 0, "one", "join", true)));
+        st.apply(AppMsg::Event(pair_step(1400, "B", 0, "one", "join", false)));
+        // The turn ends: the clocks clear, the memory stays.
+        st.apply(AppMsg::Event(env(
+            1500,
+            "turn/end",
+            json!({ "reason": { "kind": "completed" } }),
+        )));
+        assert!(st.pair_now_clocks.is_empty());
+        assert!(!st.pair_context_memory.is_empty());
+        // The gate holds after the end, and the next turn closes it.
+        assert!(pair_dock_shown(&st));
+        st.apply(AppMsg::Event(env(1600, "turn/start", json!({ "turn": 2 }))));
+        assert!(!pair_dock_shown(&st));
+        // The ended rows: "done", the frozen sum of the write/review/fix
+        // durations, the last average kept, cache and steps a dash.
+        let rows = ended_pair_rows(&st);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].agent, "A");
+        assert_eq!(rows[0].now_word, "done");
+        // A: write 500 ms + fix 300 ms; the average 200; the memory's
+        // bar and its percent (500 of 1000).
+        assert_eq!(rows[0].now_elapsed, Duration::from_millis(800));
+        assert_eq!(rows[0].avg, Some(200));
+        assert_eq!(rows[0].parts, Some(parts));
+        assert_eq!(rows[0].percent, Some(50));
+        assert_eq!(rows[0].cache, None);
+        assert_eq!(rows[0].steps, None);
+        // B: review 700 ms — the join's 200 ms do not count; the events
+        // carry no rate and no context: average, bar and percent a dash.
+        assert_eq!(rows[1].agent, "B");
+        assert_eq!(rows[1].now_word, "done");
+        assert_eq!(rows[1].now_elapsed, Duration::from_millis(700));
+        assert_eq!(rows[1].avg, None);
+        assert_eq!(rows[1].parts, None);
+        assert_eq!(rows[1].percent, None);
+        assert_eq!(rows[1].cache, None);
+        assert_eq!(rows[1].steps, None);
+    }
+
+    #[test]
+    fn a_turn_whose_dock_never_drew_leaves_nothing_after_the_end() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        // A one-agent turn: no pair step ever — the clocks and the
+        // memory stay empty, so the end leaves nothing and the gate
+        // never opens.
+        st.apply(AppMsg::Event(env(
+            200,
+            "assistant/message",
+            json!({ "message": { "content": [{ "type": "text", "text": "one" }] } }),
+        )));
+        st.apply(AppMsg::Event(env(
+            300,
+            "turn/end",
+            json!({ "reason": { "kind": "completed" } }),
+        )));
+        assert!(st.pair_now_clocks.is_empty());
+        assert!(st.pair_context_memory.is_empty());
+        assert!(!pair_dock_shown(&st));
     }
 
     #[test]

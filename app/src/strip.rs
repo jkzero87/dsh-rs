@@ -967,8 +967,9 @@ fn pair_context_bar(
 /// One agent's block in the two-agent wide dock's NOW column: two lines —
 /// line 1, the letter 34 px bold in its needle colour at the left and the
 /// agent's average 44 px bold at the right; line 2, the word of what it
-/// does 18 px at the left (amber for "asks you", muted for "waits") and its
-/// time 18 px at the right. The block carries the agent's tooltip.
+/// does 18 px at the left (amber for "asks you", muted for "waits" and
+/// "done") and its time 18 px at the right. The block carries the agent's
+/// tooltip.
 fn pair_now_agent_block(
     row: &pair_state::PairAgentRow,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
@@ -977,7 +978,9 @@ fn pair_now_agent_block(
     let letter_color = if row.agent == "B" { needle_b } else { needle_a };
     let word_color = match row.now_word {
         "asks you" => theme::nn_amber(),
-        "waits" => theme::dock_cell_muted(),
+        // "waits" between two steps, "done" after the turn ended —
+        // both muted.
+        "waits" | "done" => theme::dock_cell_muted(),
         _ => theme::gauge_text(),
     };
     let elapsed = pair_state::format_duration(row.now_elapsed);
@@ -2935,21 +2938,31 @@ impl ChatView {
         // The dock task: the two agents' NOW rows and the task line during a
         // two-agent turn — the clocks and the last-context memory update
         // here, once per frame; `None` outside a two-agent turn. The row
-        // gate is the pair gate — `pair_open` not empty, the way
-        // `pair_live_rates` gates — so a finished step opened by hand is no
-        // two-agent turn and keeps today's rows.
+        // gate is [`pair_state::pair_dock_shown`]: the dock stays from the
+        // first agent step until the next turn starts — between steps the
+        // idle agent reads "waits", after the turn ends each agent keeps
+        // its average, its last bar and percent, and reads "done" beside
+        // the frozen sum of its write/review/fix times.
         let pair_now = if narrow {
             None
         } else {
             self.active_chat_mut()
-                .filter(|chat| !chat.state.pair_open.is_empty())
+                .filter(|chat| pair_state::pair_dock_shown(&chat.state))
                 .map(|chat| {
                     let now = Instant::now();
-                    let rows = pair_state::open_pair_rows(&mut chat.state, now);
+                    let rows = if chat.state.pair_open.is_empty() && !chat.state.turn_running() {
+                        // After the end (the memory kept, the clocks
+                        // cleared): the frozen "done" rows.
+                        pair_state::ended_pair_rows(&chat.state)
+                    } else {
+                        // A step runs, or the turn sits between two
+                        // steps: the live rows, "waits" with none.
+                        pair_state::open_pair_rows(&mut chat.state, now)
+                    };
                     let tasks = pair_state::pair_task_count(&chat.state);
                     (rows, tasks)
                 })
-                // No open step: today's rows, not an empty pair.
+                // No rows: today's rows, not an empty pair.
                 .filter(|(rows, _)| !rows.is_empty())
         };
         // The 2026-12-26 task: the lamp in the SPEED cell — its state comes

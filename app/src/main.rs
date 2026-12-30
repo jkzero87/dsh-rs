@@ -1613,12 +1613,19 @@ impl ChatView {
     /// values are the turn's agents, A first and B second, each from its
     /// current step, so the red needle is A's rate and the white one
     /// B's, also when only one of them works (`None` for an agent the
-    /// events give no rate). `None` when the active session has no open
-    /// step (no two-agent turn).
+    /// events give no rate). `None` when the active session shows no
+    /// two-agent dock ([`pair_state::pair_dock_shown`]). With the gate
+    /// open but no step open — between two steps or after the turn
+    /// ended — `Some((None, None))`: both needle targets are 0 and
+    /// [`ChatView::needle_tick`]'s still branch rests both needles at
+    /// 0, so nothing animates because of the pair.
     fn pair_live_rates(&self, now: Instant) -> Option<(Option<f32>, Option<f32>)> {
         let chat = self.active_chat()?;
-        if chat.state.pair_open.is_empty() {
+        if !pair_state::pair_dock_shown(&chat.state) {
             return None;
+        }
+        if chat.state.pair_open.is_empty() {
+            return Some((None, None));
         }
         let values = pair_state::open_agent_dock_values(&chat.state, now);
         Some((
