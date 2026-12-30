@@ -31,7 +31,10 @@
 #             a write or fix.
 #             The planner answers FAKE_SERVE_PLAN or the default two-task
 #             plan (goal `ship`, tasks `one` on a.txt and `two` on b.txt,
-#             10 minutes each, review true, no needs); a write or fix takes
+#             10 minutes each, review true, no needs) on the first reply,
+#             and FAKE_SERVE_PLAN_SECOND or the default plan on the later
+#             ones (the counter file $FAKE_SERVE_STATE/.fake-plans, as the
+#             text mode's .fake-texts); a write or fix takes
 #             the first `- <file>` under `YOUR FILES` in the prompt, appends
 #             `fake` to <cwd>/<file>, runs `git -C <cwd> add -A` and
 #             `git -C <cwd> commit -qm fake`, and answers `done`; a review
@@ -190,10 +193,28 @@ while IFS= read -r line; do
                         "Another agent has just made"*) review=yes ;;
                     esac
                     if [ "$planner" = "yes" ]; then
-                        if [ -n "${FAKE_SERVE_PLAN:-}" ]; then
-                            text="$FAKE_SERVE_PLAN"
+                        # The counter file tells the plan replies apart, as
+                        # the text mode does: the first answers
+                        # FAKE_SERVE_PLAN (or the default plan), the later
+                        # ones FAKE_SERVE_PLAN_SECOND (or the default plan).
+                        state="${FAKE_SERVE_STATE:-}"
+                        [ -n "$state" ] || state=$(dirname "$cwd")
+                        mkdir -p "$state"
+                        count_file="$state/.fake-plans"
+                        n=0
+                        [ -f "$count_file" ] && n=$(cat "$count_file")
+                        echo "$((n + 1))" >"$count_file"
+                        default='{"goal":"ship","tasks":[{"title":"one","request":"write a.txt","files":["a.txt"],"minutes":10,"review":true},{"title":"two","request":"write b.txt","files":["b.txt"],"minutes":10,"review":true}]}'
+                        if [ "$n" -eq 0 ]; then
+                            if [ -n "${FAKE_SERVE_PLAN:-}" ]; then
+                                text="$FAKE_SERVE_PLAN"
+                            else
+                                text="$default"
+                            fi
+                        elif [ -n "${FAKE_SERVE_PLAN_SECOND:-}" ]; then
+                            text="$FAKE_SERVE_PLAN_SECOND"
                         else
-                            text='{"goal":"ship","tasks":[{"title":"one","request":"write a.txt","files":["a.txt"],"minutes":10,"review":true},{"title":"two","request":"write b.txt","files":["b.txt"],"minutes":10,"review":true}]}'
+                            text="$default"
                         fi
                         turn_frames "$(escape "$text")" "$end_completed"
                     elif [ "$review" = "yes" ]; then

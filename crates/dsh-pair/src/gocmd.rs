@@ -41,8 +41,9 @@ const GO_EXTRA: &str = "\
 A QUESTION OR NO WORK
 When the request is a question, or needs no change in files, do not plan:
 read what is needed and answer {\"answer\": TEXT}, where TEXT is the whole
-answer for the person, in the language of the request. When the work
-cannot be split, answer a plan with one task.";
+answer for the person, in the language of the request. Work on separate
+files is split into tasks, one task per file or group of files, documents
+included. When the work cannot be split, answer a plan with one task.";
 
 /// The limit of one planner call: 30 minutes, as [`crate::plancmd`].
 const PLANNER_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -300,6 +301,9 @@ fn plan_phase(
     // The replies with no JSON so far in a row: the second one ends the run
     // with its text as the answer.
     let mut no_json = 0;
+    // Whether a one-task plan over several files has been sent back once:
+    // the next one-task reply is accepted, never sent back twice for this.
+    let mut one_task_asked = false;
     let mut kept: Vec<(Plan, Measure)> = Vec::new();
     loop {
         if STOPPED.load(Ordering::SeqCst) {
@@ -356,15 +360,24 @@ fn plan_phase(
         let fault: String = match parsed {
             Ok(plan) => {
                 let measure = plan.measure();
-                if plan.tasks.len() < 2
+                // A plan with one task over several files: one agent would
+                // write everything while the other waits. Sent back once,
+                // kept as it is; the next one-task reply is accepted.
+                if plan.tasks.len() == 1 && plan.tasks[0].files.len() >= 2 && !one_task_asked {
+                    one_task_asked = true;
+                    let fault = single_task_fault(&plan);
+                    kept.push((plan, measure));
+                    fault
+                } else if plan.tasks.len() < 2
                     || measure.longest <= 0.0
                     || measure.total / measure.longest >= 1.6
                 {
                     return Ok(Planned::Plan(plan));
+                } else {
+                    let fault = waiting_fault(&plan, &measure);
+                    kept.push((plan, measure));
+                    fault
                 }
-                let fault = waiting_fault(&plan, &measure);
-                kept.push((plan, measure));
-                fault
             }
             Err(why) => {
                 // The reply has no JSON: it is asked again once, as today.
@@ -725,6 +738,25 @@ fn waiting_fault(plan: &Plan, measure: &Measure) -> String {
          parts in files of their own that need only that short task, and no \
          chain made only because two tasks share a file",
         measure.longest, measure.total, measure.best
+    )
+}
+
+/// The fault for a plan with one task over several files: one agent would
+/// write everything while the other waits. It names the files, asks for
+/// tasks that own different files and run at the same time, and lets the
+/// planner answer the same plan again when the work cannot be split.
+fn single_task_fault(plan: &Plan) -> String {
+    let files = plan.tasks[0]
+        .files
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "the plan has one task with these files: {files}, so one agent \
+         would write everything while the other waits; split it into tasks \
+         that own different files and can run at the same time; if it \
+         really cannot be split, answer with the same plan again, in JSON."
     )
 }
 

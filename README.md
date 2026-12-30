@@ -18,7 +18,7 @@ Rustia is a local coding agent written in Rust: its own desktop window, its own 
 
 - **Used every day:** Rustia is the agent that writes most of its own code, on two RTX 5060 Ti, one engine per card.
 - **Three models on one card:** the comparison of Qwen4, Muse Glimmer and Inkling on the same card is in [RESULTS.md](RESULTS.md).
-- **Tested:** 1373 automated tests pass on this machine (root 946 + window 427). The root tests also run on GitHub on every push.
+- **Tested:** 1602 automated tests pass on this machine (root 1152 + window 450). The root tests also run on GitHub on every push.
 - **Honest:** a Rust piece stays only if it gives the same results and is equal or better when measured. What lost is in the [full table](#results) too.
 
 ## What it does today

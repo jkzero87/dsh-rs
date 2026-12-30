@@ -472,6 +472,166 @@ fn a_plan_with_one_task_runs() {
     assert!(commits(&t.repo()) > 1, "the run did not commit");
 }
 
+/// "a one-task plan over two files is sent back once, and the two-task plan
+/// that follows runs." The fake answers the first planner reply with a one
+/// task plan over a.txt and b.txt (FAKE_SERVE_PLAN) and the next with the
+/// two-task plan (FAKE_SERVE_PLAN_SECOND): go sends the one-task plan back
+/// — one agent would write everything while the other waits — and the run
+/// uses the two-task plan.
+#[test]
+fn a_one_task_plan_over_two_files_is_sent_back_then_the_split_plan_runs() {
+    let t = Temp::new("split-two");
+    let one = json!({
+        "goal": "ship",
+        "tasks": [{
+            "title": "one",
+            "request": "write a.txt and b.txt",
+            "files": ["a.txt", "b.txt"],
+            "minutes": 10,
+            "review": true
+        }]
+    })
+    .to_string();
+    let two = json!({
+        "goal": "ship",
+        "tasks": [{
+            "title": "one",
+            "request": "write a.txt",
+            "files": ["a.txt"],
+            "minutes": 10,
+            "review": true
+        }, {
+            "title": "two",
+            "request": "write b.txt",
+            "files": ["b.txt"],
+            "minutes": 10,
+            "review": true
+        }]
+    })
+    .to_string();
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .env("FAKE_SERVE_PLAN", one)
+        .env("FAKE_SERVE_PLAN_SECOND", two)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // The run used the two-task plan, not the one-task plan that came first.
+    let plans = of_kind(&lines, "plan");
+    assert_eq!(plans.len(), 1, "not one plan line: {lines:?}");
+    let tasks = plans[0]["plan"]["tasks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tasks in the plan line: {}", plans[0]));
+    assert_eq!(
+        tasks.len(),
+        2,
+        "the run did not use the two-task plan: {}",
+        plans[0]
+    );
+
+    // The planner was asked twice: the one-task plan went back, the
+    // two-task plan came back and ran.
+    let replies = planner_replies(&lines);
+    assert_eq!(replies, 2, "the planner was not asked twice: {lines:?}");
+
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    assert!(commits(&t.repo()) > 1, "the run did not commit");
+}
+
+/// "a one-task plan over two files both times is sent back exactly once,
+/// then it runs with one task." The fake answers both planner replies with
+/// the same one-task plan over a.txt and b.txt: go sends it back once — the
+/// next one-task reply is accepted, never sent back twice for this — and
+/// the run uses the one task.
+#[test]
+fn a_one_task_plan_over_two_files_is_sent_back_once_then_runs() {
+    let t = Temp::new("split-once");
+    let one = json!({
+        "goal": "ship",
+        "tasks": [{
+            "title": "one",
+            "request": "write a.txt and b.txt",
+            "files": ["a.txt", "b.txt"],
+            "minutes": 10,
+            "review": true
+        }]
+    })
+    .to_string();
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .env("FAKE_SERVE_PLAN", one.clone())
+        .env("FAKE_SERVE_PLAN_SECOND", one)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // The planner was asked exactly twice — sent back exactly once — and
+    // the run used the one task, accepted the second time.
+    let replies = planner_replies(&lines);
+    assert_eq!(
+        replies, 2,
+        "the one-task plan was not sent back once: {lines:?}"
+    );
+    let plans = of_kind(&lines, "plan");
+    assert_eq!(plans.len(), 1, "not one plan line: {lines:?}");
+    let tasks = plans[0]["plan"]["tasks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tasks in the plan line: {}", plans[0]));
+    assert_eq!(tasks.len(), 1, "the run did not use one task: {}", plans[0]);
+
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    assert!(commits(&t.repo()) > 1, "the run did not commit");
+}
+
+/// The planner replies on the wire: one `assistant/message` frame of agent
+/// A with no task per planner call, the run steps carrying a task.
+fn planner_replies(lines: &[Value]) -> usize {
+    of_kind(lines, "frame")
+        .iter()
+        .filter(|f| {
+            f["agent"] == "A"
+                && f["task"].is_null()
+                && f["frame"]["method"] == "session.event"
+                && f["frame"]["params"]["event"]["type"] == "assistant/message"
+        })
+        .count()
+}
+
 /// "an approval is read from stdin and answered to the fake serve." The
 /// fake's approval mode asks an approval/request before every turn and
 /// completes the turn only after one stdin line carries its result: with
