@@ -133,16 +133,18 @@ impl crate::state::ChatState {
     }
 
     /// The context tokens of each agent of a two-agent turn — "A" first,
-    /// "B" second — from the agent's current step ([`current_agent_step`]):
-    /// an agent with no current step carries `None` tokens, and the
-    /// window is the step's last `context/parts` event window
-    /// (2026-12-29), `None` while its events carry none — the caller
-    /// falls back to the default. Empty outside a two-agent turn.
+    /// "B" second, both always listed even while one of them has had no
+    /// step ([`pair_agents`]) — from the agent's current step
+    /// ([`current_agent_step`]): an agent with no current step carries
+    /// `None` tokens, and the window is the step's last `context/parts`
+    /// event window (2026-12-29), `None` while its events carry none —
+    /// the caller falls back to the default. Empty outside a two-agent
+    /// turn.
     pub fn open_agent_context_tokens(&self) -> Vec<(String, Option<u64>, Option<u64>)> {
         if self.pair_open.is_empty() {
             return Vec::new();
         }
-        pair_agents(self)
+        pair_agents()
             .into_iter()
             .map(|agent| match current_agent_step(self, &agent) {
                 Some((_, step)) => (
@@ -458,17 +460,13 @@ pub struct AgentDockValues {
     pub steps: Option<u64>,
 }
 
-/// The agents of the turn — every agent a step belongs to, sorted by
-/// name ("A" first, "B" second), each once.
-fn pair_agents(state: &ChatState) -> Vec<String> {
-    let mut agents: Vec<String> = state
-        .pair_steps
-        .values()
-        .map(|step| step.agent.clone())
-        .collect();
-    agents.sort();
-    agents.dedup();
-    agents
+/// The agents of a two-agent turn — "A" first, "B" second, each once —
+/// whether or not they have had a step: the pair's two agents are fixed,
+/// so the dock's values and the context tokens always return both, an
+/// agent with no step carrying `None` in every value (the planner's
+/// frames arrive before B's first step).
+fn pair_agents() -> Vec<String> {
+    vec!["A".to_string(), "B".to_string()]
 }
 
 /// The current step of `agent`: the item index and the step of its
@@ -488,17 +486,18 @@ pub(crate) fn current_agent_step<'a>(
 }
 
 /// The dock's values for a two-agent turn: one entry per agent of the
-/// turn ([`pair_agents`], "A" first, "B" second), from the agent's
-/// current step ([`current_agent_step`]): speed from the inner
-/// `live_rate(now)`, context and window from the inner usage, cache
-/// from the inner cache percent, steps from the inner step counter. An
-/// agent with no current step has `None` in every value. An empty
-/// `pair_open` gives an empty vec.
+/// turn ([`pair_agents`], "A" first, "B" second), both always listed
+/// wherever the turn sits, even while one of them has had no step, from
+/// the agent's current step ([`current_agent_step`]): speed from the
+/// inner `live_rate(now)`, context and window from the inner usage,
+/// cache from the inner cache percent, steps from the inner step
+/// counter. An agent with no current step has `None` in every value. An
+/// empty `pair_open` gives an empty vec.
 pub fn open_agent_dock_values(state: &ChatState, now: Instant) -> Vec<AgentDockValues> {
     if state.pair_open.is_empty() {
         return Vec::new();
     }
-    pair_agents(state)
+    pair_agents()
         .into_iter()
         .map(|agent| match current_agent_step(state, &agent) {
             None => AgentDockValues {
@@ -531,7 +530,7 @@ pub fn open_agent_dock_values(state: &ChatState, now: Instant) -> Vec<AgentDockV
 /// current step: a finished step, a join and a hand-opened finished
 /// step never pair.
 pub fn agent_step_pair(state: &ChatState) -> Option<(usize, usize)> {
-    let agents = pair_agents(state);
+    let agents = pair_agents();
     let first = agents.first()?;
     let second = agents.get(1)?;
     let (a, _) = current_agent_step(state, first)?;
@@ -1134,6 +1133,39 @@ mod tests {
             vec![
                 ("A".to_string(), None, None),
                 ("B".to_string(), Some(77), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_planning_lists_both_agents_with_b_all_none() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        // A plans: only A has a step so far — B never had one.
+        st.apply(AppMsg::Event(pair_event(
+            200,
+            "A",
+            None,
+            assistant("planning", 1, 2, 0),
+        )));
+        let now = Instant::now();
+        let rows = open_agent_dock_values(&st, now);
+        // Two entries, A first and B second: B has no step, so every
+        // value of B is None; A carries its plan step's.
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].agent, "A");
+        assert_eq!(rows[1].agent, "B");
+        assert_eq!(rows[1].speed, None);
+        assert_eq!(rows[1].context, None);
+        assert_eq!(rows[1].context_window, None);
+        assert_eq!(rows[1].cache, None);
+        assert_eq!(rows[1].steps, None);
+        // The context tokens too: A's plan step's, B none.
+        assert_eq!(
+            st.open_agent_context_tokens(),
+            vec![
+                ("A".to_string(), Some(3), None),
+                ("B".to_string(), None, None),
             ]
         );
     }

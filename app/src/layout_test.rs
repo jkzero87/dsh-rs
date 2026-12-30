@@ -4118,6 +4118,76 @@ async fn dock_with_one_agent_keeps_its_bounds(cx: &mut TestAppContext) {
     assert_dock_bounds(&bounds, "one agent");
 }
 
+/// The dock task: a two-agent turn with only A working — B never had a
+/// step — draws both letters, A's and B's, inside the SPEED cell: the
+/// rows carry both agents from the start, B's share a dash, and both
+/// letters sit within the cell's bounds.
+#[gpui_kit::test]
+async fn two_agent_dock_with_only_a_working_draws_both_letters_inside_the_cell(
+    cx: &mut TestAppContext,
+) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            // Defaults, so the saved layout.json cannot leak in.
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            {
+                let state = view.active_state_mut().unwrap();
+                // Only A works: A's write step runs, B never had one.
+                state.apply(super::state::AppMsg::Event(agent_pair_step(
+                    100,
+                    "A",
+                    0,
+                    "Write the thing",
+                    "write",
+                    true,
+                )));
+                state.apply_agent_delta(
+                    "A",
+                    Some(0),
+                    1,
+                    "text",
+                    "Working on the thing.",
+                    Instant::now(),
+                );
+            }
+            seed_agent_text_states(&mut view, cx);
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+    let cell = get("cell-speed");
+    for letter in ["cell-speed-speed-letter-A", "cell-speed-speed-letter-B"] {
+        let b = get(letter);
+        assert!(
+            f32::from(b.origin.x) >= f32::from(cell.origin.x)
+                && f32::from(b.origin.y) >= f32::from(cell.origin.y)
+                && f32::from(b.origin.x) + f32::from(b.size.width)
+                    <= f32::from(cell.origin.x) + f32::from(cell.size.width)
+                && f32::from(b.origin.y) + f32::from(b.size.height)
+                    <= f32::from(cell.origin.y) + f32::from(cell.size.height),
+            "{letter} is not inside the SPEED cell: {b:?} vs {cell:?}"
+        );
+    }
+}
+
 /// Fake server for the sidebar wire tests (piece 10 step 4b): it records
 /// every frame it reads into `record`, answers `initialize`, `session/list`
 /// (the session ids seen in the recorded frames plus `sess-loaded`),
