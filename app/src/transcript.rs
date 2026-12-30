@@ -964,9 +964,10 @@ impl ChatView {
         let earlier = step.earlier_inner_rows();
         let show_all = step.show_all;
         let has_inner = !inner_items.is_empty();
+        let (agent_a, agent_b) = yinyang::agent_pair_colors();
         let agent_color = match agent.as_str() {
-            "A" => theme::nn_cyan(),
-            "B" => theme::nn_magenta(),
+            "A" => agent_a,
+            "B" => agent_b,
             _ => theme::nn_dim_ink(),
         };
         let marker = if open { "▾" } else { "▸" };

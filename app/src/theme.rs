@@ -955,12 +955,13 @@ pub fn gauge_text() -> Hsla {
     Hsla::from(rgb(0xF2F6F7))
 }
 
-/// The two needles of a two-agent turn — A first, B second — from one
-/// shared source, so the places that draw the needles (`gauge.rs`,
-/// `needle_view.rs`) and the dock's letters cannot differ: A's needle is
-/// the single needle's red ([`gauge_needle`]), B's the dock's
-/// near-white ([`gauge_text`]). No needle uses `nn_cyan` or
-/// `nn_magenta`.
+/// The two agents' colours of a two-agent turn — A first, B second — from
+/// one shared source, so the places that draw them cannot differ: the
+/// needles (`gauge.rs`, `needle_view.rs`), the dock's letters (`strip.rs`),
+/// the yin-yang cell's ring fills and card names (`yinyang.rs`) and the
+/// chat headers (`transcript.rs`). A is the single needle's red
+/// ([`gauge_needle`]), B the dock's near-white ([`gauge_text`]). None of
+/// them uses `nn_cyan` or `nn_magenta`.
 pub fn pair_needle_colors() -> (Hsla, Hsla) {
     (gauge_needle(), gauge_text())
 }

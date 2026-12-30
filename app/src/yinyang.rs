@@ -50,6 +50,14 @@ pub fn is_hot(temp_c: u32) -> bool {
     temp_c >= 80
 }
 
+/// The two agents' colours of the whole window — A first, B second — from
+/// the one shared source [`theme::pair_needle_colors`]: the ring fills and
+/// the card names in this cell, and the chat headers in
+/// [`crate::transcript`].
+pub(crate) fn agent_pair_colors() -> (Hsla, Hsla) {
+    theme::pair_needle_colors()
+}
+
 /// Advances the symbol's angle (degrees, clockwise) by `elapsed` while a
 /// turn runs and motion is on; it stays where it is otherwise — when the
 /// work stops, and under [`App::reduce_motion`]. One turn every
@@ -137,7 +145,7 @@ fn arc_pts(pts: &mut Vec<(f32, f32)>, cx: f32, cy: f32, r: f32, a0: f32, a1: f32
     }
 }
 
-/// The white half (GPU 1): the big circle's left arc plus the S-curve. The
+/// The white half (Prime): the big circle's left arc plus the S-curve. The
 /// head is on top (the white head, centred (0,-10), bulging right); the
 /// black head (centred (0,+10), bulging left) is cut out. Offsets from the
 /// symbol centre.
@@ -152,7 +160,7 @@ fn white_half() -> Vec<(f32, f32)> {
     pts
 }
 
-/// The black half (GPU 2): the big circle's right arc plus the same
+/// The black half (Dual): the big circle's right arc plus the same
 /// S-curve. The head is at the bottom. Offsets from the symbol centre.
 fn black_half() -> Vec<(f32, f32)> {
     let mut pts = Vec::new();
@@ -284,13 +292,15 @@ pub(crate) fn paint_symbol(
 
 /// Paints the whole cell — background, ring and symbol — in window space.
 fn paint(window: &mut Window, origin: Point<Pixels>, angle: f32, apart: bool, c1: &GpuCard, c2: &GpuCard) {
-    // 1. The background: left #06191F, right #1E0816, the 1 px curve.
-    gauge::fill_polygon(window, &bg_left(), origin, Hsla::from(rgb(0x06191F)));
-    gauge::fill_polygon(window, &bg_right(), origin, Hsla::from(rgb(0x1E0816)));
+    // 1. The background: left #1C0709, right #12161A, the 1 px curve.
+    gauge::fill_polygon(window, &bg_left(), origin, Hsla::from(rgb(0x1C0709)));
+    gauge::fill_polygon(window, &bg_right(), origin, Hsla::from(rgb(0x12161A)));
     stroke_curve(window, origin);
 
     // 2. The memory ring. Apart: the left ring 4 px left, the right 4 px
-    //    right. Each fill starts at the bottom and climbs to the top.
+    //    right. Each fill starts at the bottom and climbs to the top. The
+    //    fills take the two agents' colours, one per agent.
+    let (agent_a, agent_b) = agent_pair_colors();
     let (lcx, rcx) = if apart {
         (CX - 4.0, CX + 4.0)
     } else {
@@ -302,7 +312,7 @@ fn paint(window: &mut Window, origin: Point<Pixels>, angle: f32, apart: bool, c1
         window,
         &ring_sector(lcx, CY, R_IN, R_OUT, left_track.0, left_track.1),
         origin,
-        Hsla::from(rgb(0x0F3A43)),
+        Hsla::from(rgb(0x4A1216)),
     );
     if f1 > 0.0 {
         let span = left_track.1 - left_track.0;
@@ -310,7 +320,7 @@ fn paint(window: &mut Window, origin: Point<Pixels>, angle: f32, apart: bool, c1
             window,
             &ring_sector(lcx, CY, R_IN, R_OUT, left_track.0, left_track.0 + f1 * span),
             origin,
-            Hsla::from(rgb(0x22E4F2)),
+            agent_a,
         );
     }
     let f2 = ring_fill_fraction(c2.used_mb, c2.total_mb);
@@ -319,7 +329,7 @@ fn paint(window: &mut Window, origin: Point<Pixels>, angle: f32, apart: bool, c1
         window,
         &ring_sector(rcx, CY, R_IN, R_OUT, right_track.0, right_track.1),
         origin,
-        Hsla::from(rgb(0x4A1230)),
+        Hsla::from(rgb(0x2E3438)),
     );
     if f2 > 0.0 {
         let span = right_track.1 - right_track.0;
@@ -327,7 +337,7 @@ fn paint(window: &mut Window, origin: Point<Pixels>, angle: f32, apart: bool, c1
             window,
             &ring_sector(rcx, CY, R_IN, R_OUT, right_track.1 - f2 * span, right_track.1),
             origin,
-            Hsla::from(rgb(0xFF2E88)),
+            agent_b,
         );
     }
 
@@ -376,6 +386,7 @@ pub fn yinyang_cell(
     let used2 = format!("{:.1}", f64::from(card2.used_mb) / 1024.0);
     let total1 = format!("{:.0}", f64::from(card1.total_mb) / 1024.0);
     let total2 = format!("{:.0}", f64::from(card2.total_mb) / 1024.0);
+    let (agent_a, agent_b) = agent_pair_colors();
 
     let c1 = card1.clone();
     let c2 = card2.clone();
@@ -403,8 +414,8 @@ pub fn yinyang_cell(
         .child(text_row(
             div()
                 .text_size(px(16.))
-                .text_color(Hsla::from(rgb(0x5FD6E0)))
-                .child("GPU 1"),
+                .text_color(agent_a)
+                .child("Prime"),
             div()
                 .text_size(px(18.))
                 .font_weight(FontWeight::BOLD)
@@ -419,7 +430,7 @@ pub fn yinyang_cell(
                 .child(used1),
             div()
                 .text_size(px(16.))
-                .text_color(Hsla::from(rgb(0xA8C6CC)))
+                .text_color(Hsla::from(rgb(0xB8C0C4)))
                 .child(format!("of {total1} GB")),
         ));
 
@@ -440,8 +451,8 @@ pub fn yinyang_cell(
                 .child(temp2_str),
             div()
                 .text_size(px(16.))
-                .text_color(Hsla::from(rgb(0xFF7FB2)))
-                .child("GPU 2"),
+                .text_color(agent_b)
+                .child("Dual"),
         ))
         .child(text_row(
             div()
@@ -451,7 +462,7 @@ pub fn yinyang_cell(
                 .child(used2),
             div()
                 .text_size(px(16.))
-                .text_color(Hsla::from(rgb(0xD9B4C6)))
+                .text_color(Hsla::from(rgb(0xB8C0C4)))
                 .child(format!("of {total2} GB")),
         ));
 
@@ -477,7 +488,8 @@ mod tests {
     // Explicit imports, no glob: yinyang.rs's `use super::*;` pulls gpui,
     // whose `test` macro would shadow the built-in `#[test]` (the note at
     // the top of layout_test.rs).
-    use super::{advance_angle, is_hot, ring_fill_fraction};
+    use super::{advance_angle, agent_pair_colors, is_hot, ring_fill_fraction};
+    use crate::theme;
     use std::time::Duration;
 
     /// The ring fill for 0, half and full memory.
@@ -526,6 +538,25 @@ mod tests {
             advance_angle(45.0, one_second, true, false),
             45.0,
             "reduce motion keeps the angle"
+        );
+    }
+
+    /// The ring fills, the card names and the chat headers all take their
+    /// colours through [`agent_pair_colors`], the one shared function: it is
+    /// exactly [`theme::pair_needle_colors`].
+    #[test]
+    fn the_agent_colours_are_the_pair_needle_colours() {
+        let (a, b) = agent_pair_colors();
+        let (needle_a, needle_b) = theme::pair_needle_colors();
+        assert_eq!(
+            format!("{a:?}"),
+            format!("{needle_a:?}"),
+            "A takes the pair needle's colour"
+        );
+        assert_eq!(
+            format!("{b:?}"),
+            format!("{needle_b:?}"),
+            "B takes the pair needle's colour"
         );
     }
 }
