@@ -126,11 +126,13 @@ pub fn write_prompt(brief: &str) -> String {
 }
 
 /// The prompt of a fix: the write prompt plus the report, then the paragraph
-/// that lets a fix change a test outside its files that is stale only
-/// because it expects what the task changes on purpose.
+/// that gives two permissions: change a test outside its files that is stale
+/// only because it expects what the task changes on purpose, and make the
+/// smallest change in a test helper when the fix's own test cannot pass
+/// without it.
 pub fn fix_prompt(brief: &str, report: &str) -> String {
     format!(
-        "{}\n\nREPORT\n{report}\n\nIf a test outside your files fails only because it expects what your task changes on purpose, you may change that test: the smallest edit, and say it in your report. Never change it to hide a real fault.",
+        "{}\n\nREPORT\n{report}\n\nIf a test outside your files fails only because it expects what your task changes on purpose, you may change that test: the smallest edit, and say it in your report. If your own test cannot pass without it, you may also make the smallest change in a test helper outside your files (a fake server, a fixture), and say it in your report. Never change it to hide a real fault.",
         write_prompt(brief)
     )
 }

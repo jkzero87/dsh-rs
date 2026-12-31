@@ -27,14 +27,15 @@ fn write_prompt_has_the_brief_and_the_house_rules() {
 }
 
 /// The fix prompt holds the write prompt, the report and the rule that lets
-/// a fix change a stale test outside its files.
+/// a fix change a stale test outside its files, and change a test helper
+/// outside its files when the fix's own test cannot pass without it.
 #[test]
 fn fix_prompt_has_the_report() {
     let prompt = fix_prompt("the brief", "the review found a fault");
     assert!(prompt.contains("the brief"));
     assert!(prompt.contains("the review found a fault"));
     assert!(prompt.contains(&write_prompt("the brief")));
-    assert!(prompt.contains("If a test outside your files fails only because it expects what your task changes on purpose, you may change that test: the smallest edit, and say it in your report. Never change it to hide a real fault."));
+    assert!(prompt.contains("If a test outside your files fails only because it expects what your task changes on purpose, you may change that test: the smallest edit, and say it in your report. If your own test cannot pass without it, you may also make the smallest change in a test helper outside your files (a fake server, a fixture), and say it in your report. Never change it to hide a real fault."));
 }
 
 /// The block before the prompt of a resumed piece: the one sentence, then
