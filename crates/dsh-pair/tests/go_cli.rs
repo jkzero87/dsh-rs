@@ -1062,6 +1062,71 @@ fn a_missing_part_goes_back_to_the_planner_and_the_corrected_plan_runs() {
     assert!(commits(&t.repo()) > 1, "the run did not commit");
 }
 
+/// "a divided plan whose first task reads a name that does not exist goes
+/// back to the planner and the corrected plan runs." The fake answers the
+/// first planner reply with the divided form of two tasks, a.txt and
+/// b.txt, whose first task carries "READ: nope.rs#nothing", a name the
+/// repo does not have: [`dsh_pair::direct::cut`] errs on it, the fault
+/// goes back in the same loop — it never counts as an answer without a
+/// plan — and the run uses the second reply, the same form without the
+/// READ line. The planner is asked twice.
+#[test]
+fn a_divided_plan_with_a_missing_read_goes_back_to_the_planner_and_the_corrected_plan_runs() {
+    let t = Temp::new("cut-fault");
+    let first = "TASK 1: one\nFILES: a.txt\nREAD: nope.rs#nothing\nWrite a.txt.\n\nTASK 2: two\nFILES: b.txt\nWrite b.txt.";
+    let second = "TASK 1: one\nFILES: a.txt\nWrite a.txt.\n\nTASK 2: two\nFILES: b.txt\nWrite b.txt.";
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .env("FAKE_SERVE_PLAN", first)
+        .env("FAKE_SERVE_PLAN_SECOND", second)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // The planner was asked twice: the divided plan with the missing read
+    // went back, the corrected form came back.
+    assert_eq!(
+        planner_replies(&lines),
+        2,
+        "the planner was not asked twice: {lines:?}"
+    );
+    // The run used the corrected plan, with its two titles.
+    let plans = of_kind(&lines, "plan");
+    assert_eq!(plans.len(), 1, "not one plan line: {lines:?}");
+    let tasks = plans[0]["plan"]["tasks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tasks in the plan line: {}", plans[0]));
+    let titles: Vec<&str> = tasks
+        .iter()
+        .map(|t| t["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        titles,
+        vec!["one", "two"],
+        "the plan line does not carry the two titles: {lines:?}"
+    );
+
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    assert!(commits(&t.repo()) > 1, "the run did not commit");
+}
+
 /// "a second coverage check that still finds a missing part names it in
 /// the final text." Both coverage answers carry the same one missing part
 /// of the two-task plan the fake answers: the part goes back once, the

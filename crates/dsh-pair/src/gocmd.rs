@@ -37,7 +37,7 @@ use crate::wire::{InLine, OutLine, out_line_json, parse_in_line};
 const USAGE: &str =
     "usage: dsh-pair go [--repo DIR] [--home DIR] [--agent-bin FILE] [--url-a URL] [--url-b URL] \"GOAL\"";
 
-const PROMPT: &str = include_str!("plan_prompt.txt");
+const PROMPT: &str = include_str!("cut_prompt.txt");
 
 /// The coverage check prompt: every part of the request must have a task
 /// whose request says to do it.
@@ -394,8 +394,12 @@ enum Planned {
 /// client on the URL of agent B, with the same fault loop (at most 3 tries,
 /// the kept candidate accepted when the tries run out) and the same guard
 /// against the planner changing the repo. Every frame of the planner goes
-/// on the wire as a frame of agent B with no task. A plan of two or more
-/// tasks that passes all the present checks goes through the coverage
+/// on the wire as a frame of agent B with no task. The answer goes first
+/// through [`crate::direct::cut`], the divided form: Ok(Some(plan)) is the
+/// plan, with the goal of the request, and the same checks as a JSON plan;
+/// Err(why) is the fault, sent back in the same loop, never an answer
+/// without a plan; Ok(None) takes the JSON way of today. A plan of two or
+/// more tasks that passes all the present checks goes through the coverage
 /// check ([`coverage_check`]) on the URL of agent A, at most twice in one
 /// run: a missing part is one fault for the planner, in the same fault
 /// loop; the check itself never stops the run.
@@ -459,21 +463,44 @@ fn plan_phase(
                 changed(&before, &after).join(", ")
             ));
         }
-        let parsed = match json_part(&answer) {
-            Ok(json_text) => {
+        let parsed: Result<Plan, String> = match crate::direct::cut(&answer, repo) {
+            // The answer in the divided form: the plan, with the goal of
+            // the request, and the same checks as a JSON plan.
+            Ok(Some(mut plan)) => {
                 no_json = 0;
-                // The answer object: go ends with its text, and no run.
-                if let Ok(value) = serde_json::from_str::<Value>(&json_text)
-                    && let Some(text) = value.get("answer").and_then(Value::as_str)
-                {
-                    return Ok(Planned::Answer(text.to_string()));
-                }
-                match Plan::parse(&json_text) {
-                    Ok(plan) => Ok(plan),
-                    Err(faults) => Err(faults.join("\n")),
-                }
+                plan.goal = goal.to_string();
+                Ok(plan)
             }
-            Err(why) => Err(why.to_string()),
+            // Not the divided form: the JSON way of today, which also
+            // carries {"answer": TEXT}.
+            Ok(None) => match json_part(&answer) {
+                Ok(json_text) => {
+                    no_json = 0;
+                    // The answer object: go ends with its text, and no run.
+                    if let Ok(value) = serde_json::from_str::<Value>(&json_text)
+                        && let Some(text) = value.get("answer").and_then(Value::as_str)
+                    {
+                        return Ok(Planned::Answer(text.to_string()));
+                    }
+                    match Plan::parse(&json_text) {
+                        Ok(plan) => Ok(plan),
+                        Err(faults) => Err(faults.join("\n")),
+                    }
+                }
+                Err(why) => {
+                    // The reply has no JSON and no TASK line: it is asked
+                    // again once, as today. The second reply with none
+                    // either ends the run with its text as the answer.
+                    no_json += 1;
+                    if no_json >= 2 {
+                        return Ok(Planned::Answer(answer));
+                    }
+                    Err(why.to_string())
+                }
+            },
+            // The divided form with a fault: the fault goes back in the
+            // same loop, and it never counts as an answer without a plan.
+            Err(why) => Err(why),
         };
         let fault: String = match parsed {
             Ok(plan) => {
@@ -548,16 +575,8 @@ fn plan_phase(
                     fault
                 }
             }
-            Err(why) => {
-                // The reply has no JSON: it is asked again once, as today.
-                // The second reply with none either ends the run with its
-                // text as the answer.
-                no_json += 1;
-                if no_json >= 2 {
-                    return Ok(Planned::Answer(answer));
-                }
-                why
-            }
+            // The fault of the loop, already counted: sent back as it is.
+            Err(why) => why,
         };
         if sends >= 3 {
             return match best_kept(&kept) {
@@ -1483,7 +1502,7 @@ fn single_task_fault(plan: &Plan) -> String {
         "the plan has one task with these files: {files}, so one agent \
          would write everything while the other waits; split it into tasks \
          that own different files and can run at the same time; if it \
-         really cannot be split, answer with the same plan again, in JSON."
+         really cannot be split, answer with the same plan again."
     )
 }
 
