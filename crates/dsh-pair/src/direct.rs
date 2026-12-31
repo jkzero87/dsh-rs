@@ -1,10 +1,10 @@
 //! direct — the plan of a `go` request that is already divided: the same
 //! form as a divided request, an introduction, an optional CONTRACT block
-//! before TASK 1, then two or more TASK blocks, then an optional RULES.
-//! When the request carries the form with two or more TASK blocks, [`plan`]
-//! builds the [`Plan`] itself: no planner call and no coverage check. No
-//! TASK line at all, or a single TASK block, is not the divided form:
-//! Ok(None), the planner plans it. A TASK line not followed by a FILES
+//! before TASK 1, then one or more TASK blocks, then an optional RULES.
+//! When the request carries the form, [`plan`] builds the [`Plan`]
+//! itself: no planner call and no coverage check. No TASK line at all,
+//! or a single TASK line whose FILES line does not follow, is not the
+//! divided form: Ok(None), the planner plans it. A TASK line not followed by a FILES
 //! line, numbers not 1, 2, 3... in order, an empty title or an empty files
 //! list are an Err naming the reason. A file whose folder does not exist in
 //! the repo is not direct either: Ok(None), the planner plans it. The
@@ -321,9 +321,10 @@ fn merge_test_pieces(lines: &[&str]) -> Vec<String> {
 }
 
 /// The body [`plan`] and [`cut`] share: the divided form in `lines`
-/// becomes a plan. One TASK block is enough when `single_ok`; a file
-/// whose folder does not exist in the repo is fine when `!folder_check`,
-/// because a task may create it.
+/// becomes a plan. [`cut`] takes one TASK block freely; [`plan`] takes
+/// one only when its FILES line follows. A file whose folder does not
+/// exist in the repo is fine when `!folder_check`, because a task may
+/// create it.
 fn build(
     lines: &[&str],
     repo: &Path,
@@ -336,8 +337,13 @@ fn build(
         .filter(|&i| task_of(lines[i]).is_some())
         .collect();
     // No TASK line at all: not the divided form, the planner plans it.
-    // [`plan`] needs two TASK blocks; [`cut`] takes one.
-    if tasks.is_empty() || (!single_ok && tasks.len() < 2) {
+    // [`plan`] takes a single TASK block only when its FILES line
+    // follows; one TASK line without it may be plain prose, Ok(None).
+    // [`cut`] takes one TASK block freely.
+    let files_follows = tasks.len() == 1
+        && tasks[0] + 1 < lines.len()
+        && lines[tasks[0] + 1].starts_with("FILES: ");
+    if tasks.is_empty() || (!single_ok && tasks.len() < 2 && !files_follows) {
         return Ok(None);
     }
     // The numbers go 1, 2, 3... in order.
@@ -703,13 +709,16 @@ mod tests {
         assert!(plan(request, t.path()).unwrap().is_some());
     }
 
-    /// "a one-TASK request is not the divided form": Ok(None), the
-    /// planner plans it. The same for no TASK line at all.
+    /// "a one-TASK request with its FILES line is the divided form": it
+    /// plans itself. A single TASK line without its FILES line may be
+    /// plain prose, Ok(None), the planner plans it; the same for no TASK
+    /// line at all.
     #[test]
-    fn a_single_task_and_no_task_go_to_the_planner() {
+    fn a_single_task_with_files_plans_itself_and_a_bare_line_and_no_task_go_to_the_planner() {
         let t = TempRepo::new("single");
         let one = "TASK 1: one\nFILES: a.txt\nWrite a.";
-        assert_eq!(plan(one, t.path()).unwrap(), None);
+        assert!(plan(one, t.path()).unwrap().is_some());
+        assert_eq!(plan("TASK 1: one\nWrite a.", t.path()).unwrap(), None);
         assert_eq!(plan("ship the lamp, no blocks here", t.path()).unwrap(), None);
     }
 
@@ -725,7 +734,7 @@ mod tests {
 
     /// "a TASK line not followed by a FILES line is an Err", and an
     /// indented TASK line does not count: a single real TASK block with
-    /// an indented second one goes to the planner.
+    /// its FILES line and an indented second one plans itself.
     #[test]
     fn a_task_without_its_files_line_is_an_err_and_indented_lines_do_not_count() {
         let t = TempRepo::new("no-files");
@@ -733,7 +742,7 @@ mod tests {
         let err = plan(request, t.path()).unwrap_err();
         assert!(err.contains("FILES"), "the reason does not name the FILES line: {err}");
         let indented = "TASK 1: one\nFILES: a.txt\nWrite a.\n\n  TASK 2: two\nFILES: b.txt\nWrite b.";
-        assert_eq!(plan(indented, t.path()).unwrap(), None);
+        assert!(plan(indented, t.path()).unwrap().is_some());
     }
 
     /// "an empty title and an empty files list are an Err".
