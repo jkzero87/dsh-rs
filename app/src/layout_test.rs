@@ -15142,6 +15142,95 @@ async fn the_two_title_bar_buttons_act_without_a_menu(cx: &mut TestAppContext) {
     );
 }
 
+/// The "+" button task (Juan 2026-12-30): with the sidebar hidden the title
+/// bar carries a third button after the hide button, inside the same brand
+/// cell — 42 x 42, 8 px from it — and a click starts a new session exactly
+/// as Ctrl+N does; with the sidebar open the button is not there.
+#[gpui_kit::test]
+async fn the_title_bar_plus_button_starts_a_new_session_when_the_sidebar_is_hidden(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view.sidebar = false;
+            view
+        })
+    })
+    .await;
+
+    // The button is there, 42 x 42, its left edge 8 px right of the hide
+    // button's right edge.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let (plus, hide) = {
+        let bounds = capture.borrow();
+        (
+            bounds
+                .get("title-new-session")
+                .cloned()
+                .expect("no title-new-session bounds with the sidebar hidden"),
+            bounds
+                .get("sidebar-hide")
+                .cloned()
+                .expect("no sidebar-hide bounds with the sidebar hidden"),
+        )
+    };
+    assert!(
+        (f32::from(plus.size.width) - 42.).abs() <= 1.
+            && (f32::from(plus.size.height) - 42.).abs() <= 1.,
+        "the plus button is not 42 x 42: {plus:?}"
+    );
+    // The hide probe reports its content box, centred in the 42 px hide
+    // square; the square's right edge is that box grown back to 42.
+    let hide_right =
+        f32::from(hide.origin.x) + f32::from(hide.size.width) + (42. - f32::from(hide.size.width)) / 2.;
+    let gap = f32::from(plus.origin.x) - hide_right;
+    assert!(
+        (gap - 8.).abs() <= 1.,
+        "the plus button is not 8 px right of the hide button: hide {hide:?}, \
+         plus {plus:?}"
+    );
+
+    // The click starts a new session exactly as the ctrl-n assertion in the
+    // READ test: the count grows by one and the new session is the one on
+    // screen.
+    let before = cx.update(|app| view.update(app, |v, _| (v.active.clone(), v.sessions.len())));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("title-new-session", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let after = cx.update(|app| view.update(app, |v, _| (v.active.clone(), v.sessions.len())));
+    assert_eq!(
+        after.1,
+        before.1 + 1,
+        "the plus button did not open a new session"
+    );
+    assert_ne!(
+        after.0, before.0,
+        "the plus button did not activate the new session"
+    );
+
+    // With the sidebar open the button is not there.
+    cx.update(|app| view.update(app, |v, _| v.sidebar = true));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("title-new-session").is_none(),
+            "the plus button is there with the sidebar open"
+        );
+    })
+    .unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // The bigger New session button (Juan 2026-12-24): the 56 px button under
 // the neon sign, and Ctrl+N.

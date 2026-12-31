@@ -112,6 +112,53 @@ impl ChatView {
             .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                 window.dispatch_action(Box::new(ToggleSidebar), cx);
             });
+        // The "+" button (Juan 2026-12-30): only with the sidebar hidden, the
+        // New session button left in the sidebar — the same square as the
+        // other two, after the hide button inside the brand cell, 8 px from
+        // it; "+" at 20 px in nn_cyan centred, and it dispatches NewSession
+        // on click, the action Ctrl+N dispatches.
+        // The probe lives on the wrapper, not on the Button: the Button's
+        // own prepaint canvas reports its content box (border and padding
+        // inset), while the wrapper's padding box is the Button's whole
+        // 42 x 42 square.
+        let new_session_button = div()
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("title-new-session".into(), bounds);
+                }
+            })
+            .child(
+                Button::new("title-new-session")
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .text_color(theme::nn_cyan())
+                            .whitespace_nowrap()
+                            .child("+"),
+                    )
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(Hsla::from(rgb(0x22E4F2)))
+                            .foreground(theme::nn_cyan())
+                            .hover(Hsla::from(rgb(0x22E4F2)).alpha(0x1F as f32 / 255.)),
+                    )
+                    .w(px(42.))
+                    .h(px(42.))
+                    .rounded(px(10.))
+                    .bg(Hsla::from(rgb(0x02060A)))
+                    .border_1()
+                    .border_color(Hsla::from(rgb(0x22E4F2)))
+                    .shadow(vec![BoxShadow::new(
+                        px(0.),
+                        px(0.),
+                        Hsla::from(rgb(0x22E4F2)).alpha(0x40 as f32 / 255.),
+                    )
+                    .blur_radius(px(8.))])
+                    .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        window.dispatch_action(Box::new(NewSession), cx);
+                    }),
+            );
         // The brand cell (Rustia name, Juan 2026-12-24): the two text lines
         // are gone — in their place the name artwork, brand_name.svg, 120 x
         // 29 px with no box around it. The cell keeps its width rule and its
@@ -195,7 +242,12 @@ impl ChatView {
                 .flex_shrink_0()
                 .bg(theme::nn_title_left())
                 .child(settings_button)
-                .child(brand_cell.child(brand_name).child(hide_button.ml(px(12.))))
+                .child(
+                    brand_cell
+                        .child(brand_name)
+                        .child(hide_button.ml(px(12.)))
+                        .child(new_session_button.ml(px(8.))),
+                )
         };
         // The title bar's session name and status badges (Juan 2026-12-23):
         // the active session's row label — "New session" while it has no row
@@ -531,8 +583,9 @@ impl ChatView {
         let sidebar_part = if self.sidebar {
             sidebar_width
         } else {
-            // The toggle plus the brand cell (the two lines), closed.
-            150.
+            // The toggle plus the brand cell (the two lines), closed, plus
+            // the "+" button (42 px) and its 8 px margin.
+            200.
         };
         // The project cell: 14 px of padding each side around the 140 px
         // text cap; closed, the session name and the hairline join it.
