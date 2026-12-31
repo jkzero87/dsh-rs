@@ -217,7 +217,7 @@ pub(crate) fn fill_polygon(
 ///    here only, never to `x`. [`needle_angle`] clamps to 0..400.
 ///    The dock task: `needle_b` is the second needle's drawn value
 ///    during a two-agent turn — the same shape over the first, A in the
-///    gauge needle's red and B in the gauge text's white
+///    gauge needle's red and B in the second agent's blue grey
 ///    ([`crate::theme::pair_needle_colors`]); `None` draws today's single
 ///    needle in the gauge needle's colour;
 /// 4. the number, bold 22 px, centred on x=100, baseline y=130 — with a
@@ -262,7 +262,7 @@ pub(crate) fn gauge(
     // only when this gauge draws it; the needle's own view draws it
     // otherwise. The dock task: during a two-agent turn a second needle
     // of the same shape rides over the first — A in the gauge needle's
-    // red, B in the gauge text's white, [`theme::pair_needle_colors`],
+    // red, B in the second agent's blue grey, [`theme::pair_needle_colors`],
     // the one shared source; `needle_b` None keeps today's single
     // needle in the gauge needle's colour.
     let (needle_color, needle_b_color) = theme::pair_needle_colors();

@@ -268,8 +268,8 @@ fn needle_layers(drawn: f32, drawn_b: Option<f32>, number: Option<u32>, window: 
     // Layer 3: the needle's polygon, as gauge.rs builds it — offsets from
     // the centre, rotated by the drawn value's angle, y down. The dock
     // task: during a two-agent turn a second needle of the same shape
-    // rides over the first — A in the gauge needle's red, B in the gauge
-    // text's white, [`theme::pair_needle_colors`], the one shared
+    // rides over the first — A in the gauge needle's red, B in the second
+    // agent's blue grey, [`theme::pair_needle_colors`], the one shared
     // source; `drawn_b` None keeps today's single needle in the gauge
     // needle's colour.
     let (needle_color, needle_b_color) = theme::pair_needle_colors();
