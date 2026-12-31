@@ -936,16 +936,21 @@ pub fn build_final_text(
 
 /// The text a piece left undone: the lines of the answer that start with
 /// "LEFT:", trimmed and joined with "; ". None when there is none to keep:
-/// a line with no text, or with "nothing" or "none" — with or without a
-/// final dot — is not kept.
+/// a line with no text, or whose first word is "nothing" or "none" — in
+/// any case, with or without a final dot — is not kept.
 fn left_undone(answer: &str) -> Option<String> {
     let kept: Vec<String> = answer
         .lines()
         .filter_map(|line| line.strip_prefix("LEFT:").map(str::trim))
         .filter(|text| !text.is_empty())
         .filter(|text| {
-            let bare = text.trim_end_matches('.').to_lowercase();
-            bare != "nothing" && bare != "none"
+            let first = text
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .to_lowercase();
+            first != "nothing" && first != "none"
         })
         .map(String::from)
         .collect();
@@ -1665,8 +1670,8 @@ mod tests {
     use super::*;
 
     /// The LEFT lines of an answer: kept when they say something, joined
-    /// with "; "; none for empty text or "nothing"/"none" with or without a
-    /// final dot.
+    /// with "; "; none for empty text or when the first word is
+    /// "nothing"/"none", in any case, with or without a final dot.
     #[test]
     fn left_undone_reads_the_left_lines() {
         assert_eq!(
@@ -1676,6 +1681,7 @@ mod tests {
         assert_eq!(left_undone("LEFT: a\nLEFT: b"), Some("a; b".to_string()));
         assert_eq!(left_undone("LEFT:  a  "), Some("a".to_string()));
         assert_eq!(left_undone("LEFT:\nLEFT:   \nLEFT: nothing.\nLEFT: none"), None);
+        assert_eq!(left_undone("LEFT: Nothing in this piece is undone"), None);
         assert_eq!(left_undone("no lines here"), None);
     }
 
