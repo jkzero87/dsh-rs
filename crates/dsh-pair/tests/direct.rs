@@ -1,6 +1,6 @@
-//! The direct plan tests: the form of a divided request — CONTRACT, NEEDS
-//! and REVIEW — the plan `direct::plan` builds from it, and the board the
-//! plan drives, reviewed only when a task asks for it.
+//! The direct plan tests: the form of a divided request — CONTRACT, NEEDS,
+//! REVIEW and READ — the plan `direct::plan` builds from it, and the board
+//! the plan drives, reviewed only when a task asks for it.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -201,4 +201,45 @@ Write b.";
     b.start(Agent::B, order).unwrap();
     b.reviewed(0, false).unwrap();
     assert_eq!(b.state(0), State::ToJoin);
+}
+
+/// "a READ line puts its function in the request of its task and not in the
+/// other task": the task with the READ line carries the code of the item
+/// under "CODE YOU NEED", the other task carries none of it.
+#[test]
+fn a_read_line_puts_the_function_in_its_task_only() {
+    let t = TempRepo::new("read-line");
+    std::fs::write(
+        t.path().join("sub/mod.rs"),
+        "fn alpha() -> u32 {\n    1\n}\n\nfn beta() -> u32 {\n    2\n}\n",
+    )
+    .unwrap();
+    let request = "TASK 1: one\n\
+ FILES: a.txt\n\
+ READ: sub/mod.rs#alpha\n\
+ Write a.\n\n\
+ TASK 2: two\n\
+ FILES: b.txt\n\
+ Write b.";
+    let p = plan(request, t.path()).unwrap().expect("no plan");
+    assert!(
+        p.tasks[0].request.contains("fn alpha"),
+        "the read code is not in the request of its task: {}",
+        p.tasks[0].request
+    );
+    assert!(
+        p.tasks[0].request.contains("CODE YOU NEED"),
+        "the block header is not in the request of its task: {}",
+        p.tasks[0].request
+    );
+    assert!(
+        !p.tasks[1].request.contains("fn alpha"),
+        "the read code leaked into the other task: {}",
+        p.tasks[1].request
+    );
+    assert!(
+        !p.tasks[1].request.contains("CODE YOU NEED"),
+        "the block header leaked into the other task: {}",
+        p.tasks[1].request
+    );
 }

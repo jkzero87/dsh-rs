@@ -9,11 +9,15 @@
 //! list are an Err naming the reason. A file whose folder does not exist in
 //! the repo is not direct either: Ok(None), the planner plans it. The
 //! CONTRACT text goes to every task, before the text of the task. After the
-//! FILES line two optional lines may come in any order: "NEEDS: 1, 2", the
+//! FILES line three optional lines may come in any order: "NEEDS: 1, 2", the
 //! numbers of earlier tasks the task cannot start without — they count from
 //! the form's 1, and the plan counts from 0, a number that is not an
-//! earlier task an Err — and "REVIEW: yes", which makes the task reviewed;
-//! every other task is not reviewed. Tasks may share files: they are
+//! earlier task an Err — "REVIEW: yes", which makes the task reviewed, every
+//! other task is not reviewed — and "READ: path#name, path#name", the code
+//! the task needs: [`crate::kit::item`] finds each item in the repo, the
+//! code goes after the text of the task and before the RULES text under
+//! "CODE YOU NEED", and a spec that cannot be read is an Err "TASK n:
+//! <reason>", so a task with missing code never starts. Tasks may share files: they are
 //! pieces of one module, and the board keeps them in order. The built plan
 //! goes through the checks the plan has today: it is serialized to JSON and
 //! [`Plan::parse`] runs on it, keeping its faults as the Err reason. A task
@@ -99,14 +103,15 @@ pub fn plan(request: &str, repo: &Path) -> Result<Option<Plan>, String> {
         if files.is_empty() {
             return Err(format!("TASK {n} has an empty files list"));
         }
-        // The two optional lines after the FILES line, in any order, each
+        // The three optional lines after the FILES line, in any order, each
         // counting only at the start of a line: NEEDS, the numbers of
-        // earlier tasks the task cannot start without, and REVIEW: yes.
-        // The NEEDS numbers count from the form's 1; the plan counts from
-        // 0, so a need is one less. A number that is not an earlier task
-        // is an Err.
+        // earlier tasks the task cannot start without; REVIEW: yes; and
+        // READ, the path#name specs whose code the task needs. The NEEDS
+        // numbers count from the form's 1; the plan counts from 0, so a
+        // need is one less. A number that is not an earlier task is an Err.
         let mut needs: Vec<usize> = Vec::new();
         let mut review = false;
+        let mut reads: Vec<String> = Vec::new();
         let mut j = files_line + 1;
         while j < lines.len() {
             if let Some(rest) = lines[j].strip_prefix("NEEDS:") {
@@ -128,6 +133,14 @@ pub fn plan(request: &str, repo: &Path) -> Result<Option<Plan>, String> {
             } else if let Some(rest) = lines[j].strip_prefix("REVIEW:") {
                 review = rest.trim().eq_ignore_ascii_case("yes");
                 j += 1;
+            } else if let Some(rest) = lines[j].strip_prefix("READ:") {
+                reads.extend(
+                    rest.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
+                );
+                j += 1;
             } else {
                 break;
             }
@@ -137,14 +150,37 @@ pub fn plan(request: &str, repo: &Path) -> Result<Option<Plan>, String> {
             .find(|&k| is_marker(lines[k]))
             .unwrap_or(lines.len());
         let text = lines[j..end].join("\n").trim().to_string();
+        // The code the task needs: each READ spec goes through
+        // [`crate::kit::item`]; an Err of item is an Err of the plan, "TASK
+        // n: <reason>", so a task with missing code never starts. The block
+        // is the line "CODE YOU NEED", the line that tells the agent to read
+        // only those lines again before an edit, then the items, an empty
+        // line between them.
+        let mut code_block = String::new();
+        if !reads.is_empty() {
+            code_block.push_str("CODE YOU NEED\n");
+            code_block.push_str(
+                "This is the code when the run started. Before an edit, read only those \
+                 lines again; do not read the whole file.",
+            );
+            for spec in &reads {
+                let code = crate::kit::item(repo, spec)
+                    .map_err(|reason| format!("TASK {n}: {reason}"))?;
+                code_block.push_str("\n\n");
+                code_block.push_str(&code);
+            }
+        }
         // The request: the CONTRACT text first, then the text of the task,
-        // then the RULES text.
+        // then the code block, then the RULES text.
         let mut parts: Vec<&str> = Vec::new();
         if !contract_text.is_empty() {
             parts.push(&contract_text);
         }
         if !text.is_empty() {
             parts.push(&text);
+        }
+        if !code_block.is_empty() {
+            parts.push(&code_block);
         }
         if !rules_text.is_empty() {
             parts.push(&rules_text);
@@ -234,13 +270,14 @@ fn task_of(line: &str) -> Option<(usize, String)> {
 }
 
 /// A marker line: a TASK line, or the RULES or CONTRACT line alone, or a
-/// NEEDS or REVIEW line, at the start of a line, never indented.
+/// NEEDS, REVIEW or READ line, at the start of a line, never indented.
 fn is_marker(line: &str) -> bool {
     task_of(line).is_some()
         || line.trim_end() == "RULES"
         || line.trim_end() == "CONTRACT"
         || line.starts_with("NEEDS:")
         || line.starts_with("REVIEW:")
+        || line.starts_with("READ:")
 }
 
 #[cfg(test)]
