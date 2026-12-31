@@ -23,9 +23,11 @@ use crate::Agent;
 use crate::checks::sandbox_check;
 use crate::defaults;
 use crate::hands::{Check, Hands, checks_to_run};
+use crate::kit;
 use crate::pair::{Event, Summary, Worker};
 use crate::plan::{Measure, Plan, append_fault};
 use crate::serve_client::{ServeStep, SessionUse, serve_step, serve_step_in};
+use crate::states::States;
 use crate::worker::{
     fix_prompt, prompt_in_copy, resume_block, review_prompt, review_rewrite_prompt, review_verdict,
     write_prompt,
@@ -731,6 +733,8 @@ fn run_phase(
     // The module of every task, for the session of the worker: the tasks
     // that share a file are pieces of one module and go on in one session.
     let modules: Vec<usize> = (0..board.len()).map(|i| board.module(i)).collect();
+    // The table of states: the worker and the join events share it.
+    let states = Arc::new(Mutex::new(States::default()));
     let worker = ServeWorker {
         plan: plan.clone(),
         bin: PathBuf::from(bin),
@@ -743,6 +747,7 @@ fn run_phase(
         user_home: std::env::var("HOME").unwrap_or_default(),
         modules,
         pieces: Mutex::new(HashMap::new()),
+        states: Arc::clone(&states),
     };
     let on_event = |event: &Event| {
         emit(&OutLine::Step {
@@ -752,6 +757,13 @@ fn run_phase(
             step: event.what.word(),
             started: event.started,
         });
+        // The tasks a join has just put in main are ready.
+        for id in &event.joined {
+            states
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ready(*id);
+        }
     };
     crate::pair::run(&hands, board, &worker, &checks, limit, &on_event)
 }
@@ -1145,6 +1157,9 @@ struct ServeWorker {
     /// copy had when its last write or fix ended. The first piece of a
     /// module opens the session, the next pieces and the fixes resume it.
     pieces: Mutex<HashMap<(usize, usize), (String, String)>>,
+    /// The table of states the two agents share: what each took and
+    /// changed, and what is ready.
+    states: Arc<Mutex<States>>,
 }
 
 impl ServeWorker {
@@ -1220,6 +1235,36 @@ impl ServeWorker {
         pieces.insert((agent.index(), module), (session.to_string(), head));
     }
 
+    /// The table of states for a moment: `f` runs with the table, and the
+    /// lock is held only while `f` runs, never across a step or a git
+    /// command.
+    fn with_states<R>(&self, f: impl FnOnce(&mut States) -> R) -> R {
+        f(&mut self.states.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// The prompt with the [`States::block`] of `agent` before it, one empty
+    /// line between them; the prompt as it is when the block is empty.
+    fn prompt_with_block(&self, agent: Agent, prompt: String) -> String {
+        let block = self.with_states(|states| states.block(agent));
+        if block.is_empty() {
+            prompt
+        } else {
+            format!("{block}\n\n{prompt}")
+        }
+    }
+
+    /// After an Ok answer: the changes since `head` go to the table of
+    /// states, each with the files that use its name. The git commands run
+    /// with no lock held.
+    fn record_changes(&self, agent: Agent, task: &crate::Task, copy: &Path, head: &str) {
+        for change in kit::changes_since(copy, head) {
+            let used_in = kit::used_in(copy, &change.name);
+            self.with_states(|states| {
+                states.change(agent, task.id, &change.name, &change.shape, &used_in)
+            });
+        }
+    }
+
     /// A piece of a module — a write or a fix: the first piece opens a new
     /// session, the next pieces and the fixes resume it, with the block of
     /// [`resume_block`] and the files that changed since its last piece
@@ -1268,8 +1313,22 @@ impl ServeWorker {
 
 impl Worker for ServeWorker {
     fn write(&self, agent: Agent, copy: &Path, task: &crate::Task) -> Result<String, String> {
-        let prompt = write_prompt(&self.plan.brief(task.id));
-        self.piece(agent, copy, task, &prompt)
+        // Before the step: the task is taken with its files, and the head
+        // of the copy is kept for the changes since it.
+        self.with_states(|states| states.take(agent, task.id, &task.files));
+        let head = self.head(copy);
+        let prompt = self.prompt_with_block(agent, write_prompt(&self.plan.brief(task.id)));
+        match self.piece(agent, copy, task, &prompt) {
+            Ok(answer) => {
+                self.record_changes(agent, task, copy, &head);
+                Ok(answer)
+            }
+            Err(why) => {
+                // The task is dropped off the table.
+                self.with_states(|states| states.release(task.id));
+                Err(why)
+            }
+        }
     }
 
     fn review(
@@ -1301,8 +1360,17 @@ impl Worker for ServeWorker {
     }
 
     fn fix(&self, agent: Agent, copy: &Path, task: &crate::Task, report: &str) -> Result<String, String> {
-        let prompt = fix_prompt(&self.plan.brief(task.id), report);
-        self.piece(agent, copy, task, &prompt)
+        // Before the step: the head of the copy is kept for the changes
+        // since it. A fix does not take the task; the write already did.
+        let head = self.head(copy);
+        let prompt = self.prompt_with_block(agent, fix_prompt(&self.plan.brief(task.id), report));
+        match self.piece(agent, copy, task, &prompt) {
+            Ok(answer) => {
+                self.record_changes(agent, task, copy, &head);
+                Ok(answer)
+            }
+            Err(why) => Err(why),
+        }
     }
 }
 
