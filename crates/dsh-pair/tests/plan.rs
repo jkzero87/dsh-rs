@@ -66,7 +66,7 @@ fn needs_and_review_take_their_defaults() {
     ]}"#;
     let plan = Plan::parse(text).unwrap();
     assert!(plan.tasks[0].needs.is_empty());
-    assert!(plan.tasks[0].review);
+    assert!(!plan.tasks[0].review);
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn hubs_come_most_first_then_by_name() {
 
 #[test]
 fn a_whole_plan_driven_through_the_board_ends_with_every_task_joined() {
-    // 0 and 1 on their own files; 2 needs 0. All reviewed (the default).
+    // 0 and 1 on their own files; 2 needs 0. None reviewed (the default).
     let text = r#"{"goal": "g", "tasks": [
       {"title": "t0", "request": "r", "files": ["a.rs"], "minutes": 1, "gives": "g"},
       {"title": "t1", "request": "r", "files": ["b.rs"], "minutes": 1},

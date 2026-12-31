@@ -179,28 +179,51 @@ only from a report — and join. When both agents are free, B takes a task
 first.
 
 A goal already divided plans itself — no planner call and no coverage
-check: the form is an introduction, then two or more blocks, each a line
-`TASK <n>: <title>`, the next line `FILES: <path>, <path>` and the text of
+check: the form is an introduction, then an optional `CONTRACT` block —
+the word `CONTRACT` alone at the start of a line, before `TASK 1`, with
+what the modules share: names, signatures, data and an example; its text
+goes before the text of every task — then two or more blocks, each a line
+`TASK <n>: <title>`, the next line `FILES: <path>, <path>`, then two
+optional lines in any order, `NEEDS: 1, 2`, the numbers of the earlier
+tasks the task cannot start without, and `REVIEW: yes`, then the text of
 the task, then an optional line `RULES` alone with the text for every
-task; the numbers go 1, 2, 3 in order, and a TASK, FILES or RULES line
-counts only at the start of a line, never indented. The plan's goal is the
+task; the numbers go 1, 2, 3 in order, and a TASK, FILES, RULES,
+CONTRACT, NEEDS or REVIEW line counts only at the start of a line, never
+indented. The NEEDS numbers count from the form's 1 and the plan counts
+from 0; a number that is not an earlier task is a broken form. A task is
+reviewed only when its block says `REVIEW: yes`, and without it the task
+goes from its write to its join. Tasks may share files: they are pieces
+of one module, and the board keeps them in order. The plan's goal is the
 introduction, or the titles joined with "; " when there is none. No TASK
-line at all, a single TASK block, two tasks sharing a file or a file whose
-folder does not exist in the repo leave the goal to the planner; a broken
-form — numbers out of order, a TASK line not followed by a FILES line, an
-empty title or an empty files list — prints one `dsh-pair: <why>` line on
-stderr and the planner plans it too.
+line at all, a single TASK block or a file whose folder does not exist in
+the repo leave the goal to the planner; a broken form — numbers out of
+order, a TASK line not followed by a FILES line, an empty title, an empty
+files list or a NEEDS number that is not an earlier task — prints one
+`dsh-pair: <why>` line on stderr and the planner plans it too.
 
 ```
 Ship the lamp.
 
-TASK 1: write a
-FILES: a.txt
-Write a.txt with the word a.
+CONTRACT
+pub fn parse(s: &str) -> Vec<Word>
+pub struct Word { pub text: String, pub pos: usize }
+pub fn report(ws: &[Word]) -> String
 
-TASK 2: write b
-FILES: b.txt
-Write b.txt with the word b.
+TASK 1: parse the words
+FILES: src/parse.rs
+Write parse per the contract.
+
+TASK 2: parse the errors
+FILES: src/parse.rs, src/errors.rs
+NEEDS: 1
+
+TASK 3: the report
+FILES: src/report.rs
+Write report per the contract.
+
+TASK 4: join the two modules
+FILES: src/main.rs
+NEEDS: 2, 3
 ```
 
 A plan of two or more tasks that passes all the present checks goes through

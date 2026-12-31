@@ -13,7 +13,7 @@ SCHEMA
 - files: the paths the task touches, plain and relative to the repo root.
 - needs: the ids of the tasks this one cannot start without; may be missing, then empty. In a plan with tasks 0, 1 and 2, a task that needs the first one has "needs": [0].
 - minutes: the writing time of the task, above 0.
-- review: whether the other agent reviews it; may be missing, then true.
+- review: whether the other agent reviews it; may be missing, then false. It is true only when the request asks for a review.
 - gives: the exact signatures the task leaves for the tasks that need it; may be missing, then empty.
 - proves: the id of the task whose code this one tests; may be missing, then none. The proved task must be a lower id, must not be in needs, must not prove another task itself, must not share a file with this one, must be proved by only one task and must say what it gives. When the proved task needs a task that shares a file with it, the proving task needs that task too: it is the task that leaves the signatures of the file they share.
 

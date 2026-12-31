@@ -1,16 +1,24 @@
 //! direct — the plan of a `go` request that is already divided: the same
-//! form as a divided request, an introduction, then two or more TASK
-//! blocks, then an optional RULES. When the request carries the form with
-//! two or more TASK blocks, [`plan`] builds the [`Plan`] itself: no
-//! planner call and no coverage check. No TASK line at all, or a single
-//! TASK block, is not the divided form: Ok(None), the planner plans it. A
-//! TASK line not followed by a FILES line, numbers not 1, 2, 3... in
-//! order, an empty title or an empty files list are an Err naming the
-//! reason. Two tasks that share a file, or a file whose folder does not
-//! exist in the repo, are not direct either: Ok(None), the planner plans
-//! it. The built plan goes through the checks the plan has today: it is
-//! serialized to JSON and [`Plan::parse`] runs on it, keeping its faults
-//! as the Err reason.
+//! form as a divided request, an introduction, an optional CONTRACT block
+//! before TASK 1, then two or more TASK blocks, then an optional RULES.
+//! When the request carries the form with two or more TASK blocks, [`plan`]
+//! builds the [`Plan`] itself: no planner call and no coverage check. No
+//! TASK line at all, or a single TASK block, is not the divided form:
+//! Ok(None), the planner plans it. A TASK line not followed by a FILES
+//! line, numbers not 1, 2, 3... in order, an empty title or an empty files
+//! list are an Err naming the reason. A file whose folder does not exist in
+//! the repo is not direct either: Ok(None), the planner plans it. The
+//! CONTRACT text goes to every task, before the text of the task. After the
+//! FILES line two optional lines may come in any order: "NEEDS: 1, 2", the
+//! numbers of earlier tasks the task cannot start without — they count from
+//! the form's 1, and the plan counts from 0, a number that is not an
+//! earlier task an Err — and "REVIEW: yes", which makes the task reviewed;
+//! every other task is not reviewed. Tasks may share files: they are
+//! pieces of one module, and the board keeps them in order. The built plan
+//! goes through the checks the plan has today: it is serialized to JSON and
+//! [`Plan::parse`] runs on it, keeping its faults as the Err reason. A task
+//! another task needs says what it gives: the CONTRACT text, or the title
+//! of the task when there is no contract.
 
 use std::path::Path;
 
@@ -39,6 +47,23 @@ pub fn plan(request: &str, repo: &Path) -> Result<Option<Plan>, String> {
             return Err("the task numbers are not 1, 2, 3... in order".to_string());
         }
     }
+    // The CONTRACT block: the word alone at the start of a line, before the
+    // first TASK line, with what the modules share. Its text goes to every
+    // task, before the text of the task. A CONTRACT line at or after the
+    // first TASK line is a broken form.
+    let contract_at = (0..tasks[0]).find(|&i| lines[i].trim_end() == "CONTRACT");
+    if lines[tasks[0]..].iter().any(|l| l.trim_end() == "CONTRACT") {
+        return Err("the CONTRACT line must come before the first TASK line".to_string());
+    }
+    let contract_text = match contract_at {
+        None => String::new(),
+        Some(at) => {
+            let end = (at + 1..tasks[0])
+                .find(|&j| is_marker(lines[j]))
+                .unwrap_or(tasks[0]);
+            lines[at + 1..end].join("\n").trim().to_string()
+        }
+    };
     // The RULES line, alone at the start of a line: the text after it, up
     // to the next marker line or the end, is for every task.
     let rules_at = lines.iter().position(|l| l.trim_end() == "RULES");
@@ -74,18 +99,57 @@ pub fn plan(request: &str, repo: &Path) -> Result<Option<Plan>, String> {
         if files.is_empty() {
             return Err(format!("TASK {n} has an empty files list"));
         }
+        // The two optional lines after the FILES line, in any order, each
+        // counting only at the start of a line: NEEDS, the numbers of
+        // earlier tasks the task cannot start without, and REVIEW: yes.
+        // The NEEDS numbers count from the form's 1; the plan counts from
+        // 0, so a need is one less. A number that is not an earlier task
+        // is an Err.
+        let mut needs: Vec<usize> = Vec::new();
+        let mut review = false;
+        let mut j = files_line + 1;
+        while j < lines.len() {
+            if let Some(rest) = lines[j].strip_prefix("NEEDS:") {
+                let mut any = false;
+                for part in rest.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    any = true;
+                    let m: usize = part
+                        .parse()
+                        .map_err(|_| format!("TASK {n}: NEEDS \"{part}\" is not a number"))?;
+                    if m == 0 || m >= n {
+                        return Err(format!("TASK {n}: NEEDS {m} is not an earlier task"));
+                    }
+                    needs.push(m - 1);
+                }
+                if !any {
+                    return Err(format!("TASK {n}: NEEDS has no numbers"));
+                }
+                j += 1;
+            } else if let Some(rest) = lines[j].strip_prefix("REVIEW:") {
+                review = rest.trim().eq_ignore_ascii_case("yes");
+                j += 1;
+            } else {
+                break;
+            }
+        }
         // The text of the task: the lines up to the next marker line.
-        let end = (files_line + 1..lines.len())
-            .find(|&j| is_marker(lines[j]))
+        let end = (j..lines.len())
+            .find(|&k| is_marker(lines[k]))
             .unwrap_or(lines.len());
-        let text = lines[files_line + 1..end].join("\n").trim().to_string();
-        let request = if rules_text.is_empty() {
-            text
-        } else if text.is_empty() {
-            rules_text.clone()
-        } else {
-            format!("{text}\n\n{rules_text}")
-        };
+        let text = lines[j..end].join("\n").trim().to_string();
+        // The request: the CONTRACT text first, then the text of the task,
+        // then the RULES text.
+        let mut parts: Vec<&str> = Vec::new();
+        if !contract_text.is_empty() {
+            parts.push(&contract_text);
+        }
+        if !text.is_empty() {
+            parts.push(&text);
+        }
+        if !rules_text.is_empty() {
+            parts.push(&rules_text);
+        }
+        let request = parts.join("\n\n");
         titles.push(title.clone());
         all_files.push(files.clone());
         built.push(PlanTask {
@@ -93,19 +157,28 @@ pub fn plan(request: &str, repo: &Path) -> Result<Option<Plan>, String> {
             title,
             request,
             files,
-            needs: Vec::new(),
+            needs,
             minutes: 10.0,
-            review: true,
+            review,
             gives: String::new(),
             proves: None,
         });
     }
-    // Two tasks share a file: not direct, the planner plans it.
-    for a in 0..all_files.len() {
-        for b in a + 1..all_files.len() {
-            if all_files[a].iter().any(|f| all_files[b].contains(f)) {
-                return Ok(None);
-            }
+    // A task another task needs must say what it gives: the CONTRACT text,
+    // or the title of the task when there is no contract.
+    let mut needed = vec![false; built.len()];
+    for task in &built {
+        for need in &task.needs {
+            needed[*need] = true;
+        }
+    }
+    for (id, task) in built.iter_mut().enumerate() {
+        if needed[id] {
+            task.gives = if contract_text.is_empty() {
+                task.title.clone()
+            } else {
+                contract_text.clone()
+            };
         }
     }
     // The folder of every file must exist in the repo: a file that does
@@ -125,10 +198,12 @@ pub fn plan(request: &str, repo: &Path) -> Result<Option<Plan>, String> {
     // The goal is the introduction — the lines before the first marker
     // line — or the titles joined with "; " when there is none, so no
     // agent gets the text of the other task.
-    let first_marker = match rules_at {
-        Some(r) if r < tasks[0] => r,
-        _ => tasks[0],
-    };
+    let first_marker = contract_at
+        .into_iter()
+        .chain(rules_at)
+        .filter(|&p| p < tasks[0])
+        .min()
+        .unwrap_or(tasks[0]);
     let intro = lines[..first_marker].join("\n").trim().to_string();
     let goal = if intro.is_empty() {
         titles.join("; ")
@@ -158,10 +233,14 @@ fn task_of(line: &str) -> Option<(usize, String)> {
     Some((number, rest[colon + 1..].trim().to_string()))
 }
 
-/// A marker line: a TASK line, or the RULES line alone, at the start of a
-/// line, never indented.
+/// A marker line: a TASK line, or the RULES or CONTRACT line alone, or a
+/// NEEDS or REVIEW line, at the start of a line, never indented.
 fn is_marker(line: &str) -> bool {
-    task_of(line).is_some() || line.trim_end() == "RULES"
+    task_of(line).is_some()
+        || line.trim_end() == "RULES"
+        || line.trim_end() == "CONTRACT"
+        || line.starts_with("NEEDS:")
+        || line.starts_with("REVIEW:")
 }
 
 #[cfg(test)]
@@ -202,8 +281,8 @@ mod tests {
 
     /// "the divided form with an introduction and RULES plans itself": the
     /// goal is the introduction, each task's request carries the RULES
-    /// text, 10 minutes, review true, no needs, files split on commas and
-    /// trimmed.
+    /// text, 10 minutes, review false (no REVIEW line), no needs, files
+    /// split on commas and trimmed.
     #[test]
     fn the_form_with_an_introduction_and_rules() {
         let t = TempRepo::new("intro-rules");
@@ -226,7 +305,7 @@ mod tests {
         for task in &p.tasks {
             assert_eq!(task.id, None);
             assert_eq!(task.minutes, 10.0);
-            assert!(task.review);
+            assert!(!task.review);
             assert!(task.needs.is_empty());
             assert!(task.gives.is_empty());
             assert_eq!(task.proves, None);
@@ -312,13 +391,16 @@ mod tests {
         assert!(err.contains("files"), "the reason does not name the files: {err}");
     }
 
-    /// "two tasks sharing a file go to the planner": Ok(None), the
-    /// planner plans it.
+    /// "two tasks sharing a file make a direct plan": they are pieces of
+    /// one module, and the board keeps them in order.
     #[test]
-    fn two_tasks_sharing_a_file_go_to_the_planner() {
+    fn two_tasks_sharing_a_file_make_a_direct_plan() {
         let t = TempRepo::new("shared");
         let request = "TASK 1: one\nFILES: a.txt\nWrite a.\n\nTASK 2: two\nFILES: a.txt, b.txt\nWrite b.";
-        assert_eq!(plan(request, t.path()).unwrap(), None);
+        let p = plan(request, t.path()).unwrap().expect("no plan");
+        assert_eq!(p.tasks.len(), 2);
+        assert!(p.tasks[0].files.contains(&"a.txt".to_string()));
+        assert!(p.tasks[1].files.contains(&"a.txt".to_string()));
     }
 
     /// "a file whose folder does not exist goes to the planner": Ok(None);

@@ -10,7 +10,7 @@
 //! repeated or out of order are one fault, and so is a need or prove of 0 in
 //! a plan numbered from 1. After this step every id is None, so the rest of
 //! the code and the written plan.json stay as today. `needs` may be missing
-//! (empty), `review` may be missing (true), `gives` may be missing (empty),
+//! (empty), `review` may be missing (false), `gives` may be missing (empty),
 //! `proves` may be missing (none) and unknown fields are a fault.
 //!
 //! A task may `prove` another one: it writes the tests of the task it proves,
@@ -40,7 +40,7 @@ pub struct PlanTask {
     #[serde(default)]
     pub needs: Vec<usize>,
     pub minutes: f64,
-    /// Whether the other agent reviews it; true when missing.
+    /// Whether the other agent reviews it; false when missing.
     #[serde(default = "default_review")]
     pub review: bool,
     /// The exact names and signatures the task leaves for the tasks that
@@ -53,7 +53,7 @@ pub struct PlanTask {
 }
 
 fn default_review() -> bool {
-    true
+    false
 }
 
 /// One big goal split into tasks.
