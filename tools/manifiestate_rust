@@ -35,6 +35,8 @@
 # file keep the 0,1 view. It waits until neither card has a compute process, and engine_watch.sh does the
 # same before a restart. It also refuses to start if :8095 is listening, since that engine holds GPU 1.
 # Its log is ~/logs/qwen4_both_8094_*.log and its pid file the default one ($RUN/qwen4.pid).
+# ENGINE_RESERVE_MIB feeds --vram-reserve-mib: Basalt's own default is 544 MiB, and on 2026-12-30 the
+# desktop took about 470 MiB at once and the guard stopped the engine.
 # ENGINE_FOLLOW=0 returns when the server is ready instead of following the log.
 # If the server exits during the load, the last 30 lines of the log are printed and the script
 # exits 1.
@@ -63,6 +65,21 @@ if [[ $GPU == both ]]; then
 elif [[ ! $GPU =~ ^[0-9]+$ || ! $PORT =~ ^[0-9]+$ ]]; then
   echo "ENGINE_GPU and ENGINE_PORT must be numbers, or ENGINE_GPU=both (got '$GPU' and '$PORT')" >&2
   exit 1
+fi
+# --vram-reserve-mib for the engine, a bash array beside GPU_MODE: ENGINE_RESERVE_MIB overrides,
+# unset means 1024 when the engine uses GPU 0 (alone or both, the card that draws the desktop)
+# and nothing on GPU 1; a set-but-empty value adds nothing; a non-number fails before anything starts.
+RESERVE=()
+if [[ ${ENGINE_RESERVE_MIB+set} ]]; then
+  if [[ -n $ENGINE_RESERVE_MIB ]]; then
+    if [[ ! $ENGINE_RESERVE_MIB =~ ^[0-9]+$ ]]; then
+      echo "ENGINE_RESERVE_MIB must be a number (got '$ENGINE_RESERVE_MIB')" >&2
+      exit 1
+    fi
+    RESERVE=(--vram-reserve-mib "$ENGINE_RESERVE_MIB")
+  fi
+elif [[ $GPU == 0 || $GPU == 0,1 ]]; then
+  RESERVE=(--vram-reserve-mib 1024)
 fi
 if [[ $GPU == 0,1 ]]; then
   BUSY_PORTS="8092 8093 8094 8095"
@@ -159,7 +176,7 @@ WATCH_GPU=$GPU E5_MODE=serve DSH_TOKENIZER_DIR="$REPO/scratch/e2/tok" \
   -- "$ENGINE_FILE" \
   --serve --model "$MODEL" \
   --max-context $CTX --kv int8 --drafter dflash2 \
-  --max-running 1 --gpu $GPU_ARG "${GPU_MODE[@]}" --grammar on --prompt-cache 0 --vision \
+  --max-running 1 --gpu $GPU_ARG "${GPU_MODE[@]}" "${RESERVE[@]}" --grammar on --prompt-cache 0 --vision \
   >> "$LOG" 2>&1 < /dev/null &
 echo "loading Qwen4 on Rustia (log: $LOG)..."
 
