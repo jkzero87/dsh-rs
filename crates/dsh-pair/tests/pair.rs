@@ -910,6 +910,68 @@ fn the_times_of_a_stopped_run_end_at_the_stop() {
     assert!(any, "no agent carries a time");
 }
 
+/// A worker whose write naps a per-task duration: the piece of the task with
+/// the longer nap carries the longer time, and each piece names its writer.
+struct NapPerTask {
+    naps: [Duration; 2],
+}
+
+impl Worker for NapPerTask {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        std::thread::sleep(self.naps[task.id]);
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn the_pieces_name_each_writer_and_give_the_longer_task_more_time() {
+    let t = Temp::new("pieces");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    // Two free tasks on files of their own, no review: each agent writes one,
+    // and the write of task 1 naps longer than the write of task 0.
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["two.txt".into()], vec![], false).unwrap();
+    let worker = NapPerTask {
+        naps: [Duration::from_millis(30), Duration::from_millis(200)],
+    };
+    let summary = run(&hands, board, &worker, &[], Duration::from_secs(60), |_| {}).unwrap();
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert_eq!(summary.pieces.len(), 2, "one piece per task");
+    // Both tasks started: each piece names the agent that wrote it.
+    for id in 0..2 {
+        let piece = summary.pieces[id].expect("both tasks started");
+        assert_eq!(
+            piece.agent,
+            summary.board.writer(id).expect("a written task has a writer"),
+            "piece {id} names the wrong agent"
+        );
+    }
+    // Task 1 naps longer than task 0, so its piece carries more time.
+    let short = summary.pieces[0].expect("task 0 started").seconds;
+    let long = summary.pieces[1].expect("task 1 started").seconds;
+    assert!(long > short, "task 1 took {long}s, task 0 took {short}s");
+}
+
 #[test]
 fn with_two_free_tasks_b_writes_task_zero_and_a_writes_task_one() {
     let t = Temp::new("b-first-two");

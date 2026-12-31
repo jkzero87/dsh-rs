@@ -113,6 +113,10 @@ pub struct Summary {
     /// agent with no step of any kind; both None when the run emitted no
     /// event.
     pub times: [Option<AgentTime>; 2],
+    /// The time of each piece, one per task in order: the agent that wrote
+    /// the task and the seconds of its write, review and fix steps. None
+    /// for a task that never started.
+    pub pieces: Vec<Option<PieceTime>>,
     /// What each check of the run ended with, in the order pair::run got
     /// them: a check that never ran in any join, one that ran and never
     /// failed, and one that failed in a join.
@@ -142,6 +146,17 @@ pub struct AgentTime {
     pub work: f64,
     /// Minutes waiting: the span of the run minus the work.
     pub waited: f64,
+}
+
+/// The time of one piece: the agent that wrote it, and the seconds of its
+/// write, review and fix steps, from the start to the end of each one. A
+/// join and a build never count.
+#[derive(Debug, Clone, Copy)]
+pub struct PieceTime {
+    /// The agent that wrote the task.
+    pub agent: Agent,
+    /// The seconds of its write, review and fix steps.
+    pub seconds: f64,
 }
 
 /// The state the three threads share, under one Mutex.
@@ -261,12 +276,14 @@ fn word(agent: Agent) -> &'static str {
     }
 }
 
-/// The Instant recorder of a run: the span of the run and the work minutes
-/// of each agent, read off the events the three threads emit. The span runs
-/// from the first started event to the last event seen; an agent's work is
-/// the time in its write, review and fix steps, and its wait is the rest of
-/// the span. A join is never work.
-#[derive(Default)]
+/// The Instant recorder of a run: the span of the run, the work minutes of
+/// each agent and the time of each piece, read off the events the three
+/// threads emit. The span runs from the first started event to the last
+/// event seen; an agent's work is the time in its write, review and fix
+/// steps, and its wait is the rest of the span. A piece is the task an agent
+/// wrote: its time is the sum of the write, review and fix steps of that
+/// task, and its agent is the one that wrote it. A join is never work and
+/// never counts in a piece.
 struct Timer {
     /// The Instant of the first started event, whatever it is.
     start: Option<Instant>,
@@ -279,11 +296,39 @@ struct Timer {
     /// Per agent: the step running now — what, id and start Instant — for
     /// the write, review and fix events; a join leaves it alone.
     current: [Option<(What, usize, Instant)>; 2],
+    /// Per task, in board order: the agent that wrote it and the seconds of
+    /// its write, review and fix steps so far.
+    pieces: Vec<PieceAcc>,
+}
+
+/// The accumulation of one piece while the run goes: the agent that wrote
+/// the task, the seconds of its steps so far, and the Instant of the step
+/// of the task running now. Steps of one task never run at once.
+#[derive(Default, Clone)]
+struct PieceAcc {
+    /// The agent of the task's write step, the last one seen.
+    agent: Option<Agent>,
+    /// The seconds of its write, review and fix steps so far.
+    seconds: f64,
+    /// The Instant of the step of the task running now, if any.
+    current: Option<Instant>,
 }
 
 impl Timer {
-    /// Notes one event: the span, the agent's seen flag, and the work of a
-    /// write, review or fix step at its end.
+    /// A recorder for a board of `tasks` tasks.
+    fn new(tasks: usize) -> Timer {
+        Timer {
+            start: None,
+            end: None,
+            work: [0.0, 0.0],
+            seen: [false, false],
+            current: [None, None],
+            pieces: vec![PieceAcc::default(); tasks],
+        }
+    }
+
+    /// Notes one event: the span, the agent's seen flag, the work of a
+    /// write, review or fix step at its end, and the piece of the task.
     fn note(&mut self, event: &Event) {
         let now = Instant::now();
         let idx = event.agent.index();
@@ -296,14 +341,29 @@ impl Timer {
             }
             if counts {
                 self.current[idx] = Some((event.what, event.id, now));
+                if let Some(piece) = self.pieces.get_mut(event.id) {
+                    if piece.current.is_none() {
+                        piece.current = Some(now);
+                    }
+                    if matches!(event.what, What::Write) {
+                        piece.agent = Some(event.agent);
+                    }
+                }
             }
-        } else if counts
-            && let Some((what, id, start)) = self.current[idx]
-            && what == event.what
-            && id == event.id
-        {
-            self.work[idx] += now.duration_since(start).as_secs_f64();
-            self.current[idx] = None;
+        } else if counts {
+            if let Some((what, id, start)) = self.current[idx]
+                && what == event.what
+                && id == event.id
+            {
+                self.work[idx] += now.duration_since(start).as_secs_f64();
+                self.current[idx] = None;
+            }
+            if let Some(piece) = self.pieces.get_mut(event.id)
+                && let Some(start) = piece.current
+            {
+                piece.seconds += now.duration_since(start).as_secs_f64();
+                piece.current = None;
+            }
         }
     }
 
@@ -327,6 +387,22 @@ impl Timer {
         }
         times
     }
+
+    /// The time of each piece, one per task in order: the writer of the task
+    /// and the seconds of its write, review and fix steps. None for a task
+    /// no step ever named — a task that never started.
+    fn pieces(&self) -> Vec<Option<PieceTime>> {
+        self.pieces
+            .iter()
+            .map(|piece| match piece.agent {
+                Some(agent) => Some(PieceTime {
+                    agent,
+                    seconds: piece.seconds,
+                }),
+                None => None,
+            })
+            .collect()
+    }
 }
 
 /// Runs the pair: one thread for A, one for B and one that joins, tied by
@@ -339,11 +415,12 @@ pub fn run(
     limit: Duration,
     on_event: impl Fn(&Event) + Sync,
 ) -> Result<Summary, String> {
+    let n = board.len();
     let lock = Mutex::new(Shared::new(board, checks.len()));
     let cv = Condvar::new();
     // The on_event of the three threads, wrapped with the Instant recorder:
     // it notes the event, then the caller sees it as before.
-    let timer = Arc::new(Mutex::new(Timer::default()));
+    let timer = Arc::new(Mutex::new(Timer::new(n)));
     let record = {
         let timer = Arc::clone(&timer);
         move |event: &Event| {
@@ -356,7 +433,10 @@ pub fn run(
         s.spawn(|| agent_thread(Agent::B, hands, worker, &lock, &cv, &record));
         s.spawn(|| join_thread(hands, checks, limit, &lock, &cv, &record));
     });
-    let times = timer.lock().unwrap().finish();
+    let (times, pieces) = {
+        let timer = timer.lock().unwrap();
+        (timer.finish(), timer.pieces())
+    };
     // The scope joined all threads: the lock is free and no thread holds it.
     let Shared {
         board,
@@ -388,6 +468,7 @@ pub fn run(
         reviews,
         fixes,
         times,
+        pieces,
         checks,
         stopped: stop,
     })
