@@ -45,6 +45,20 @@ pub struct ServeStep {
     /// escalated calls that point into it are refused before the guard
     /// judge. `None` changes nothing.
     pub protected: Option<std::path::PathBuf>,
+    /// The finish nudge (None sends none): once the step has run for
+    /// `after`, or the context "total" has grown by `tokens`, one steer
+    /// goes to the child — never before the prompt was sent.
+    pub nudge: Option<Nudge>,
+}
+
+/// The finish nudge of a step: once the step has run for `after`, or the
+/// "total" of a `context/parts` event has grown by `tokens` since the first
+/// one of this step, one `session/steer` carries `text` to the child.
+#[derive(Clone)]
+pub struct Nudge {
+    pub after: Duration,
+    pub tokens: u64,
+    pub text: String,
 }
 
 /// Runs one step on a new session: sends `task` as the prompt of the
@@ -188,12 +202,44 @@ pub fn serve_step_in(
     let mut done = false;
     let mut turn_end: Option<String> = None;
     let mut last_assistant: Option<String> = None;
+    // The nudge state: the prompt has gone, the steer was sent once, and
+    // the "total" of the first `context/parts` event is the base the grown
+    // total is measured from.
+    let mut prompt_sent = false;
+    let mut nudged = false;
+    let mut first_total: Option<u64> = None;
+    let mut grown = 0u64;
     'wait: loop {
         if let Some(limit) = step.limit
             && start.elapsed() >= limit
         {
             past_limit = true;
             break;
+        }
+        // The nudge of the step, once per step and never before the prompt
+        // went: [`nudge_due`] decides on the time run and the grown total.
+        if !nudged
+            && prompt_sent
+            && let Some(nudge) = &step.nudge
+            && nudge_due(nudge, start.elapsed(), grown)
+        {
+            nudged = true;
+            if let Err(e) = write_line(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/steer",
+                    "params": {
+                        "sessionId": session_id,
+                        "contentBlocks": [{"type": "text", "text": nudge.text}],
+                    },
+                }),
+            ) {
+                fault = Some(format!("cannot send session/steer: {e}"));
+                break;
+            }
+            eprintln!("nudged the serve child: {}", nudge.text);
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -265,20 +311,23 @@ pub fn serve_step_in(
                     fault = Some(format!("cannot send session/resume: {e}"));
                     break;
                 }
-            } else if let Err(e) = write_line(
-                &mut stdin,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "session/prompt",
-                    "params": {
-                        "sessionId": session_id,
-                        "contentBlocks": [{"type": "text", "text": task}],
-                    },
-                }),
-            ) {
-                fault = Some(format!("cannot send session/prompt: {e}"));
-                break;
+            } else {
+                if let Err(e) = write_line(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "session/prompt",
+                        "params": {
+                            "sessionId": session_id,
+                            "contentBlocks": [{"type": "text", "text": task}],
+                        },
+                    }),
+                ) {
+                    fault = Some(format!("cannot send session/prompt: {e}"));
+                    break;
+                }
+                prompt_sent = true;
             }
             continue;
         }
@@ -312,6 +361,7 @@ pub fn serve_step_in(
                     fault = Some(format!("cannot send session/prompt: {e}"));
                     break;
                 }
+                prompt_sent = true;
             }
             // Otherwise it is the receipt of `session/prompt`: it arrives
             // before the turn runs and does not end the step.
@@ -320,6 +370,11 @@ pub fn serve_step_in(
         // The receipt of the resumed prompt (id 3) likewise does not end the
         // step.
         if method.is_empty() && resume && id == Some(&json!(3)) {
+            continue;
+        }
+        // The answer of the nudge (id 4), an error alike, never ends the
+        // step.
+        if method.is_empty() && id == Some(&json!(4)) {
             continue;
         }
         if method == "session.event" {
@@ -376,6 +431,16 @@ pub fn serve_step_in(
                         last_assistant = Some(texts.join("\n"));
                     }
                 }
+                Some("context/parts") => {
+                    // The "total" of the event: the first one of the step is
+                    // the base the grown total is measured from.
+                    if let Some(total) =
+                        event.get("data").and_then(|d| d.get("total")).and_then(Value::as_u64)
+                    {
+                        let base = *first_total.get_or_insert(total);
+                        grown = total.saturating_sub(base);
+                    }
+                }
                 _ => {}
             }
         }
@@ -430,6 +495,12 @@ pub fn serve_step_in(
     }
 }
 
+/// The nudge decision: true when the step has run for `after` or the
+/// context "total" has grown by `tokens` — either one sends the steer.
+pub fn nudge_due(nudge: &Nudge, elapsed: Duration, grown: u64) -> bool {
+    elapsed >= nudge.after || grown >= nudge.tokens
+}
+
 /// Writes one frame as one line to the child's stdin.
 fn write_line(stdin: &mut impl Write, frame: &Value) -> Result<(), String> {
     let line = serde_json::to_string(frame).map_err(|e| e.to_string())?;
@@ -447,5 +518,25 @@ fn last(text: &str, n: usize) -> String {
         text.to_string()
     } else {
         text.chars().skip(chars - n).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nudge_due_fires_on_the_time_or_the_growth() {
+        let nudge = Nudge {
+            after: Duration::from_secs(30),
+            tokens: 1000,
+            text: "finish the step".to_string(),
+        };
+        // Neither the time nor the growth has come: no nudge.
+        assert!(!nudge_due(&nudge, Duration::from_secs(29), 999));
+        // The time alone fires it.
+        assert!(nudge_due(&nudge, Duration::from_secs(30), 0));
+        // The growth alone fires it.
+        assert!(nudge_due(&nudge, Duration::from_secs(0), 1000));
     }
 }

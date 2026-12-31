@@ -92,6 +92,7 @@ fn step_of(t: &Temp, envs: &[&str], limit: Option<Duration>) -> ServeStep {
         sessions_dir: t.root.join("sessions"),
         limit,
         protected: None,
+        nudge: None,
     }
 }
 

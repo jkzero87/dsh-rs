@@ -414,6 +414,7 @@ fn plan_phase(
             limit: Some(PLANNER_LIMIT),
             // The planner works in the original repo: no protected folder.
             protected: None,
+            nudge: None,
         };
         let answer = serve_step(
             &step,
@@ -648,6 +649,7 @@ fn coverage_check(
         limit: Some(COVER_LIMIT),
         // The check reads the repo only: no protected folder, as the planner.
         protected: None,
+        nudge: None,
     };
     let answer = serve_step(
         &step,
@@ -1189,6 +1191,7 @@ impl ServeWorker {
             limit: self.limit,
             // The serve child must never write in the original repo.
             protected: Some(self.repo.clone()),
+            nudge: None,
         };
         let word = word(agent);
         serve_step_in(
