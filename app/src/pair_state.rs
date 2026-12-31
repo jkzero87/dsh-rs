@@ -18,8 +18,9 @@ use crate::state::{
 };
 
 /// One step of a two-agent turn: the agent, its task, the word of the
-/// step (`write`, `review`, `fix`, `join`, or the implicit `plan` for
-/// the planner and `check` for the checker — [`implicit_step`]), the
+/// step (`write`, `review`, `fix`, `join`, `build`, or the implicit
+/// `plan` for the planner and `check` for the checker —
+/// [`implicit_step`]), the
 /// task title, the turn it opened in, the start and end times in epoch
 /// milliseconds, whether it is still running, and its own inner
 /// session state with the session's cwd.
@@ -310,7 +311,8 @@ impl crate::state::ChatState {
 
     /// One `pair/step`: started opens a step; not started closes it.
     /// A write, review or fix starting puts its task in progress; the
-    /// end of a join puts it completed.
+    /// end of a join puts it completed. A build is not agent work, as a
+    /// join is: it never moves a task's state.
     pub(crate) fn apply_pair_step(&mut self, data: &Value, ch: &mut Changes) {
         let Some(agent) = data
             .get("agent")
@@ -509,9 +511,10 @@ fn pair_agents() -> Vec<String> {
 }
 
 /// The current step of `agent`: the item index and the step of its
-/// latest running step whose word is not `join` — the step the agent
-/// works now — or `None` when it has none. A finished step never
-/// counts, and neither does one the person opened by hand.
+/// latest running step whose word is not `join` nor `build` — the step
+/// the agent works now — or `None` when it has none. A finished step
+/// never counts, and neither does one the person opened by hand; a join
+/// and a build are not agent work, so their steps never count either.
 pub(crate) fn current_agent_step<'a>(
     state: &'a ChatState,
     agent: &str,
@@ -519,7 +522,12 @@ pub(crate) fn current_agent_step<'a>(
     state
         .pair_steps
         .iter()
-        .filter(|(_, step)| step.agent == agent && step.running && step.word != "join")
+        .filter(|(_, step)| {
+            step.agent == agent
+                && step.running
+                && step.word != "join"
+                && step.word != "build"
+        })
         .max_by_key(|(index, _)| *index)
         .map(|(index, step)| (*index, step))
 }
@@ -930,6 +938,29 @@ pub fn join_elapsed(state: &ChatState) -> Option<Duration> {
         .pair_steps
         .values()
         .filter(|step| step.running && step.word == "join")
+        .filter_map(|step| step.start)
+        .min()?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Some(Duration::from_millis(now_ms.saturating_sub(start)))
+}
+
+/// The running build's time: how long the earliest running step whose
+/// word is `build` has been running — a build is not agent work, like a
+/// join ([`join_elapsed`]): the agents' own words never change
+/// ([`agent_now_word`] never sees a build step), and the wide dock's
+/// task line reads "building" and this time while one runs — a join
+/// running at the same time wins. The time is from the build's start
+/// event time (epoch milliseconds, [`AgentStep::start`]) to now. `None`
+/// when no build runs — between two builds and after the turn's end,
+/// which closes every open step.
+pub fn build_elapsed(state: &ChatState) -> Option<Duration> {
+    let start = state
+        .pair_steps
+        .values()
+        .filter(|step| step.running && step.word == "build")
         .filter_map(|step| step.start)
         .min()?;
     let now_ms = std::time::SystemTime::now()
@@ -1940,6 +1971,81 @@ mod tests {
             json!({ "reason": { "kind": "completed" } }),
         )));
         assert_eq!(join_elapsed(&st), None);
+    }
+
+    #[test]
+    fn build_elapsed_reads_the_running_build_and_nothing_moves() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        // A writes task 1, B reviews task 0 and ends it.
+        st.apply(AppMsg::Event(pair_step(200, "A", 1, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "B", 0, "zero", "review", true)));
+        st.apply(AppMsg::Event(pair_step(400, "B", 0, "zero", "review", false)));
+        // A's step carries a rate sample: the average is 200 before any
+        // build, and no build moves it.
+        st.agent_step_mut(0).unwrap().inner.note_rate(1000, Duration::from_secs(5));
+        assert_eq!(agent_avg_rate(&st, "A"), Some(200));
+        // The plan: two tasks, both pending.
+        st.apply(AppMsg::Event(env(
+            450,
+            "pair/plan",
+            json!({
+                "goal": "ship",
+                "tasks": [{ "title": "zero" }, { "title": "one" }],
+                "agent": "",
+                "task": null,
+            }),
+        )));
+        let all_pending = |st: &ChatState| {
+            st.todos.as_ref().unwrap().iter().all(|t| t.status == TodoStatus::Pending)
+        };
+        assert!(all_pending(&st));
+        let now = Instant::now();
+        // No build runs: the task line keeps "tasks joined".
+        assert_eq!(build_elapsed(&st), None);
+        // B builds the last task while A still writes: a build is not
+        // agent work, as a join is — the agents' words never change.
+        st.apply(AppMsg::Event(pair_step(500, "B", 1, "cargo build --release", "build", true)));
+        assert_ne!(agent_now_word(&st, "A", now), "waits");
+        assert_eq!(agent_now_word(&st, "B", now), "waits");
+        // The tasks' state never moves with a build: neither starting
+        // nor ending puts a task in progress or completed.
+        assert!(all_pending(&st));
+        assert_eq!(agent_avg_rate(&st, "A"), Some(200));
+        // The build's start is an epoch millisecond: set it back 42 s, so
+        // the elapsed reads a real build time.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let build_index = st
+            .pair_steps
+            .iter()
+            .find(|(_, step)| step.word == "build")
+            .map(|(index, _)| *index)
+            .expect("the build step is open");
+        st.agent_step_mut(build_index).unwrap().start = Some(now_ms - 42_000);
+        let elapsed = build_elapsed(&st).expect("a build runs");
+        let secs = elapsed.as_secs();
+        assert!(
+            (42..=43).contains(&secs),
+            "the build's time is {elapsed:?}, not 42s"
+        );
+        // The build ends: between builds the line keeps "tasks joined",
+        // the tasks never moved and the average never moved.
+        st.apply(AppMsg::Event(pair_step(600, "B", 1, "cargo build --release", "build", false)));
+        assert_eq!(build_elapsed(&st), None);
+        assert!(all_pending(&st));
+        assert_eq!(agent_avg_rate(&st, "A"), Some(200));
+        // A build running when the turn ends: the end closes every step,
+        // and after the end the line keeps "tasks joined".
+        st.apply(AppMsg::Event(pair_step(700, "B", 1, "cargo build --release", "build", true)));
+        st.apply(AppMsg::Event(env(
+            800,
+            "turn/end",
+            json!({ "reason": { "kind": "completed" } }),
+        )));
+        assert_eq!(build_elapsed(&st), None);
     }
 
     #[test]

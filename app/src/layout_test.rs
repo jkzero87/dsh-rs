@@ -4906,6 +4906,384 @@ async fn the_wide_dock_join_line_longest_texts_stay_inside(
     }
 }
 
+/// The build task: the build on the wide dock's task line. The feed
+/// mirrors the join's: A writes task 0, B reviews task 1; B then builds
+/// the plan's last task (2) — a task of its own that stays open, so both
+/// agents' writing steps and words never change. The build's start (an
+/// epoch millisecond) is set back by `build_age` seconds so the time
+/// reads a real build.
+fn feed_a_running_build(state: &mut super::state::ChatState, build_age: u64, build_time: u64) {
+    state.apply(super::state::AppMsg::Event(agent_pair_step(
+        build_time,
+        "B",
+        2,
+        "cargo build --release",
+        "build",
+        true,
+    )));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_millis() as u64;
+    let build_index = state
+        .pair_steps
+        .iter()
+        .find(|(_, step)| step.word == "build")
+        .map(|(index, _)| *index)
+        .expect("the build step is open");
+    state.agent_step_mut(build_index).unwrap().start = Some(now_ms - build_age * 1000);
+}
+
+fn three_todos_two_joined() -> Vec<TodoEntry> {
+    vec![
+        TodoEntry {
+            content: "one".into(),
+            status: TodoStatus::Completed,
+        },
+        TodoEntry {
+            content: "two".into(),
+            status: TodoStatus::Completed,
+        },
+        TodoEntry {
+            content: "three".into(),
+            status: TodoStatus::InProgress,
+        },
+    ]
+}
+
+/// During a build, at 1000 px and 1700 px: the line reads "building" and
+/// the time ("42s") at the left and the joined count ("2/3") at the
+/// right — nothing is cut, nothing overlaps, everything stays inside
+/// its cell; the agents' word probes still draw (the words never
+/// change: a build is not agent work), and no joining probe draws — no
+/// join runs.
+#[gpui_kit::test]
+async fn the_wide_dock_task_line_shows_the_build_while_one_runs(
+    cx: &mut TestAppContext,
+) {
+    for width in [1000., 1700.] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.reading_width_pref = None;
+                view.sidebar_width_pref = None;
+                {
+                    let state = view.active_state_mut().unwrap();
+                    feed_two_running_agent_steps(state);
+                    feed_a_running_build(state, 42, 300);
+                    state.todos = Some(three_todos_two_joined());
+                }
+                seed_agent_text_states(&mut view, cx);
+                view.scroller.update(cx, |s, cx| s.append(2, cx));
+                view
+            })
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        let get = |name: &str| -> Bounds<Pixels> {
+            bounds
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no bounds captured for `{name}` at {width}"))
+        };
+        let speed = get("cell-speed");
+        let inside = |el: Bounds<Pixels>, name: &str| {
+            assert!(
+                f32::from(el.origin.x) >= f32::from(speed.origin.x)
+                    && f32::from(el.origin.y) >= f32::from(speed.origin.y)
+                    && f32::from(el.origin.x) + f32::from(el.size.width)
+                        <= f32::from(speed.origin.x) + f32::from(speed.size.width)
+                    && f32::from(el.origin.y) + f32::from(el.size.height)
+                        <= f32::from(speed.origin.y) + f32::from(speed.size.height),
+                "{name} is not inside the SPEED cell at {width}: {el:?} vs {speed:?}"
+            );
+        };
+        let row = get("cell-speed-tasks-row");
+        let label = get("cell-speed-tasks-label");
+        let building = get("cell-speed-tasks-building");
+        let build_time = get("cell-speed-tasks-build-time");
+        let value = get("cell-speed-tasks-value");
+        inside(row, "cell-speed-tasks-row");
+        inside(label, "cell-speed-tasks-label");
+        inside(building, "cell-speed-tasks-building");
+        inside(build_time, "cell-speed-tasks-build-time");
+        inside(value, "cell-speed-tasks-value");
+        // No overlap: the left group before the value.
+        assert!(
+            f32::from(label.origin.x) + f32::from(label.size.width)
+                <= f32::from(value.origin.x) + 0.5,
+            "the build label overlaps the value at {width}: {label:?} vs {value:?}"
+        );
+        assert!(
+            f32::from(building.origin.x) + f32::from(building.size.width)
+                <= f32::from(build_time.origin.x) + 0.5,
+            "the building word overlaps its time at {width}"
+        );
+        // The texts draw at their sizes: "building" and "42s" at the
+        // left, the count "2/3" at the right.
+        assert!(
+            f32::from(building.size.width) >= 40.,
+            "the building word is not drawn at {width}: {building:?}"
+        );
+        assert!(
+            f32::from(build_time.size.width) >= 15.,
+            "the build time is not drawn at {width}: {build_time:?}"
+        );
+        assert!(
+            f32::from(value.size.width) >= 12.,
+            "the joined count is not drawn at {width}: {value:?}"
+        );
+        // The row keeps the 22 px height.
+        assert!(
+            (f32::from(row.size.height) - 22.).abs() <= 1.,
+            "the task row is not 22 px tall at {width}: {row:?}"
+        );
+        // The agents' words never change: both word probes still draw.
+        assert!(bounds.contains_key("cell-speed-now-a-word"), "A's word is gone at {width}");
+        assert!(bounds.contains_key("cell-speed-now-b-word"), "B's word is gone at {width}");
+        // No join runs: the joining probe does not draw.
+        assert!(
+            !bounds.contains_key("cell-speed-tasks-joining"),
+            "the joining word is drawn with only a build at {width}"
+        );
+    }
+}
+
+/// After the build ends — and after the turn's end with a build still
+/// running, the end closing every step — the line reads "tasks joined"
+/// with the count, as today: no building probe.
+#[gpui_kit::test]
+async fn the_wide_dock_task_line_after_the_build(
+    cx: &mut TestAppContext,
+) {
+    let width = 1000.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            {
+                let state = view.active_state_mut().unwrap();
+                feed_two_running_agent_steps(state);
+                // The steps carry context parts: after the turn's end the
+                // dock stays only while the last-context memory is kept,
+                // and the memory fills from a step's parts.
+                let parts = ContextParts {
+                    files: 100,
+                    thinking: 50,
+                    actions: 50,
+                    yours: 0,
+                    notes: 0,
+                    rules: 0,
+                    compact_at: 900,
+                    window: 1000,
+                };
+                for index in [0, 1] {
+                    let step = state.agent_step_mut(index).unwrap();
+                    step.inner.context_parts = Some(parts);
+                    step.inner.context_tokens = Some(200);
+                }
+                feed_a_running_build(state, 42, 300);
+                state.todos = Some(three_todos_two_joined());
+            }
+            seed_agent_text_states(&mut view, cx);
+            view.scroller.update(cx, |s, cx| s.append(2, cx));
+            view
+        })
+    })
+    .await;
+    let redraw = |cx: &mut TestAppContext,
+                 handle: gpui_kit::AnyWindowHandle,
+                 capture: &Probe| {
+        capture.borrow_mut().clear();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    // While the build runs the line reads "building".
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(capture.borrow().contains_key("cell-speed-tasks-building"));
+    // The build ends: between builds the line keeps "tasks joined".
+    cx.update(|app| {
+        view.update(app, |view, _| {
+            view.active_state_mut().unwrap().apply(
+                super::state::AppMsg::Event(agent_pair_step(
+                    400,
+                    "B",
+                    2,
+                    "cargo build --release",
+                    "build",
+                    false,
+                )),
+            );
+        });
+    });
+    redraw(cx, handle, &capture);
+    let bounds = capture.borrow();
+    assert!(
+        !bounds.contains_key("cell-speed-tasks-building"),
+        "the building word is drawn between two builds"
+    );
+    assert!(bounds.contains_key("cell-speed-tasks-label"));
+    assert!(bounds.contains_key("cell-speed-tasks-value"));
+    // The turn ends: after the end the line keeps "tasks joined" too.
+    drop(bounds);
+    cx.update(|app| {
+        view.update(app, |view, _| {
+            view.active_state_mut().unwrap().apply(
+                super::state::AppMsg::Event(agent_pair_env(
+                    500,
+                    "turn/end",
+                    serde_json::json!({ "reason": { "kind": "completed" } }),
+                )),
+            );
+        });
+    });
+    redraw(cx, handle, &capture);
+    let bounds = capture.borrow();
+    assert!(
+        !bounds.contains_key("cell-speed-tasks-building"),
+        "the building word is drawn after the turn's end"
+    );
+    assert!(bounds.contains_key("cell-speed-tasks-label"));
+    assert!(bounds.contains_key("cell-speed-tasks-value"));
+}
+
+/// With a join and a build running at once, "joining" wins: the joining
+/// word and its time draw, the building word does not.
+#[gpui_kit::test]
+async fn the_wide_dock_task_line_joining_wins_over_a_running_build(
+    cx: &mut TestAppContext,
+) {
+    let width = 1000.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            {
+                let state = view.active_state_mut().unwrap();
+                feed_two_running_agent_steps(state);
+                feed_a_running_join(state, 42, 300);
+                feed_a_running_build(state, 10, 301);
+                state.todos = Some(three_todos_two_joined());
+            }
+            seed_agent_text_states(&mut view, cx);
+            view.scroller.update(cx, |s, cx| s.append(2, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    assert!(
+        bounds.contains_key("cell-speed-tasks-joining"),
+        "the joining word is gone at {width} while a join runs"
+    );
+    assert!(
+        !bounds.contains_key("cell-speed-tasks-building"),
+        "the building word is drawn at {width} while a join runs too"
+    );
+}
+
+/// The longest texts of the build line at 1000 px and 1700 px:
+/// "building 59m 59s" with "12/12" — the row inside the cell, the value
+/// not cut at the cell's edge, nothing overlapping, as "joining" does.
+#[gpui_kit::test]
+async fn the_wide_dock_build_line_longest_texts_stay_inside(
+    cx: &mut TestAppContext,
+) {
+    for width in [1000., 1700.] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.reading_width_pref = None;
+                view.sidebar_width_pref = None;
+                {
+                    let state = view.active_state_mut().unwrap();
+                    feed_two_running_agent_steps(state);
+                    feed_a_running_build(state, 59 * 60 + 59, 300);
+                    // A task list of twelve, all joined — "12/12".
+                    state.todos = Some(
+                        (0..12)
+                            .map(|_| TodoEntry {
+                                content: "one".into(),
+                                status: TodoStatus::Completed,
+                            })
+                            .collect(),
+                    );
+                }
+                seed_agent_text_states(&mut view, cx);
+                view.scroller.update(cx, |s, cx| s.append(2, cx));
+                view
+            })
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        let get = |name: &str| -> Bounds<Pixels> {
+            bounds
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no bounds captured for `{name}` at {width}"))
+        };
+        let speed = get("cell-speed");
+        let row = get("cell-speed-tasks-row");
+        let label = get("cell-speed-tasks-label");
+        let time = get("cell-speed-tasks-build-time");
+        let value = get("cell-speed-tasks-value");
+        // The row stays inside the cell.
+        assert!(
+            f32::from(row.origin.x) >= f32::from(speed.origin.x)
+                && f32::from(row.origin.x) + f32::from(row.size.width)
+                    <= f32::from(speed.origin.x) + f32::from(speed.size.width),
+            "the build row is not inside the cell at {width}: {row:?} vs {speed:?}"
+        );
+        // The value — "12/12" — stays inside the cell and is not cut.
+        assert!(
+            f32::from(value.origin.x) + f32::from(value.size.width)
+                <= f32::from(speed.origin.x) + f32::from(speed.size.width),
+            "the build value is cut at {width}: {value:?} vs {speed:?}"
+        );
+        assert!(
+            f32::from(time.size.width) >= 60.,
+            "the build time is not \"59m 59s\" at {width}: {time:?}"
+        );
+        assert!(
+            f32::from(value.size.width) >= 50.,
+            "the joined count is not \"12/12\" at {width}: {value:?}"
+        );
+        // No overlap: the left group before the value.
+        assert!(
+            f32::from(label.origin.x) + f32::from(label.size.width)
+                <= f32::from(value.origin.x) + 0.5,
+            "the build label overlaps the value at {width}: {label:?} vs {value:?}"
+        );
+    }
+}
+
 /// Fake server for the sidebar wire tests (piece 10 step 4b): it records
 /// every frame it reads into `record`, answers `initialize`, `session/list`
 /// (the session ids seen in the recorded frames plus `sess-loaded`),
