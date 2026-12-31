@@ -24,6 +24,11 @@ THE LINES
 - NEEDS: only the earlier pieces without which this one cannot compile. Leave the line out when there are none.
 - READ: the Rust items the agent must see to do the piece, each as path#name, where name is a function, struct, enum, trait or const that exists today in that file. The program pastes their code. List every place the piece edits. Never write prose there. Leave the line out for files that are not Rust or do not exist yet.
 
+READ LITTLE
+- You cut the work, you do not solve it. The agent that does a piece reads the code again and finds the details. Stop reading when you know the files, the names and what must change: about ten reads for a small goal.
+- The pictures of the goal are already in this message. Do not look for their files.
+- When every piece would wait for the one before it, there is nothing to share: write one TASK with all the files.
+
 HOW TO CUT
 - One piece does one thing that one agent finishes in 1 to 3 minutes. Two things in one piece are two pieces.
 - Pieces that change the same file go to the same agent, one after the other. So cut first by files, into two groups with about the same work, one for each agent.
