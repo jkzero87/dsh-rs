@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::Agent;
 use crate::checks::sandbox_check;
 use crate::defaults;
-use crate::hands::{Check, Hands};
+use crate::hands::{Check, Hands, checks_to_run};
 use crate::pair::{Event, Summary, Worker};
 use crate::plan::{Measure, Plan, append_fault};
 use crate::serve_client::{ServeStep, serve_step};
@@ -202,7 +202,11 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         ));
     }
     let (file_checks, file_limit) = defaults::read_checks(repo)?;
+    let file_after = defaults::read_after(repo)?;
     let limit_min = file_limit.unwrap_or(defaults::DEFAULT_LIMIT_MIN);
+    // The head main has at the start of the run: the "after" commands choose
+    // by the files between this and main at the end.
+    let main_at_start = git(repo, &["rev-parse", "main"])?;
     // Nothing of the run is spent until the repo is right: the home is made
     // and the lock taken only after the checks above, and still before
     // planning, so a failed go leaves no home behind. One go at a time in a
@@ -274,7 +278,6 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
             return Err(text);
         }
     };
-    let minutes = start.elapsed().as_secs_f64() / 60.0;
     let stopped = if STOPPED.load(Ordering::SeqCst) {
         Some(STOP_REASON.to_string())
     } else {
@@ -283,7 +286,49 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     let joined = (0..summary.board.len())
         .all(|t| summary.board.state(t) == crate::State::Joined);
     let ok = stopped.is_none() && joined;
-    let text = build_final_text(&plan, &summary, &file_checks, minutes, &stopped, &uncovered);
+    // The build: only a run that joined every task and stopped nothing, and
+    // never for an answer without a plan — that one ended above. The changed
+    // files are those between main at the start of the run and main now; the
+    // commands come from the "after" list by the same rule as the checks
+    // ([`checks_to_run`]). A failed build changes nothing of the result: the
+    // work is already joined.
+    let mut builds: Vec<String> = Vec::new();
+    if ok && !file_after.is_empty() {
+        let limit = Duration::from_secs(60 * limit_min);
+        let changed = git(repo, &["diff", "--name-only", main_at_start.trim(), "main"])?;
+        let changed: Vec<String> = changed
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let after: Vec<Check> = file_after
+            .iter()
+            .map(|check| Check {
+                dir: PathBuf::new(),
+                args: vec!["sh".to_string(), "-c".to_string(), check.run.clone()],
+                paths: check.paths.clone(),
+            })
+            .collect();
+        for index in checks_to_run(&after, &changed) {
+            builds.push(run_after_command(
+                repo,
+                &home,
+                &file_after[index].run,
+                limit,
+            ));
+        }
+    }
+    // The minutes include the build.
+    let minutes = start.elapsed().as_secs_f64() / 60.0;
+    let text = build_final_text(
+        &plan,
+        &summary,
+        &file_checks,
+        &builds,
+        minutes,
+        &stopped,
+        &uncovered,
+    );
     emit(&OutLine::Final {
         ok,
         text: text.clone(),
@@ -690,6 +735,7 @@ pub fn build_final_text(
     plan: &crate::plan::Plan,
     summary: &crate::pair::Summary,
     checks: &[defaults::FileCheck],
+    builds: &[String],
     minutes: f64,
     stopped: &Option<String>,
     missing: &[String],
@@ -760,7 +806,12 @@ pub fn build_final_text(
         Some(why) => format!("stopped: {why}"),
         None => "ran to its end".to_string(),
     };
-    let mut parts: Vec<String> = vec![tasks, checks, faults, minutes];
+    // One line per "after" command, after the checks line: built or failed,
+    // as the run reported it.
+    let mut parts: Vec<String> = vec![tasks, checks];
+    parts.extend(builds.iter().cloned());
+    parts.push(faults);
+    parts.push(minutes);
     if let Some(work) = work {
         parts.push(work);
     }
@@ -775,6 +826,88 @@ pub fn build_final_text(
         ));
     }
     text
+}
+
+/// Runs one "after" command in the original repo with `sh -c`, in a process
+/// group of its own so SIGTERM stops it as the other children, with the time
+/// limit of the checks; its output goes to `<home>/build.log`, never to the
+/// wire. The line for the final text: `built: <command> (<seconds> s)` or
+/// `build failed: <command>: <last line of its output>`. A failed build
+/// changes nothing of the run: the line says it and nothing more.
+fn run_after_command(repo: &Path, home: &Path, command: &str, limit: Duration) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::process::CommandExt;
+    let log = home.join("build.log");
+    let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(&log) else {
+        return format!("build failed: {command}: cannot open {}", log.display());
+    };
+    let Ok(out) = file.try_clone() else {
+        return format!("build failed: {command}: cannot clone the log file");
+    };
+    let Ok(err) = file.try_clone() else {
+        return format!("build failed: {command}: cannot clone the log file");
+    };
+    let start = Instant::now();
+    let child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(repo)
+        .env_clear()
+        .envs(dsh_exec::target_env(std::env::vars()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(out))
+        .stderr(std::process::Stdio::from(err))
+        .process_group(0)
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) => return format!("build failed: {command}: cannot run sh: {e}"),
+    };
+    let pid = child.id();
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher_done = done.clone();
+    let killer = thread::spawn(move || {
+        let start = Instant::now();
+        loop {
+            if watcher_done.load(Ordering::Acquire) {
+                return;
+            }
+            let left = limit.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            thread::sleep(left.min(Duration::from_millis(10)));
+        }
+        if !watcher_done.load(Ordering::Acquire) {
+            // The build passed its limit: kill its whole process group.
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .status();
+        }
+    });
+    let status = child.wait();
+    done.store(true, Ordering::Release);
+    let _ = killer.join();
+    let seconds = start.elapsed().as_secs();
+    let passed = matches!(&status, Ok(status) if status.success());
+    if passed {
+        return format!("built: {command} ({seconds} s)");
+    }
+    // The last line of its output, from what this command wrote.
+    let mut buf = Vec::new();
+    if let Ok(mut file) = std::fs::File::open(&log)
+        && file.seek(SeekFrom::Start(from)).is_ok()
+    {
+        let _ = file.read_to_end(&mut buf);
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let last = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("no output");
+    format!("build failed: {command}: {last}")
 }
 
 pub fn go_home(

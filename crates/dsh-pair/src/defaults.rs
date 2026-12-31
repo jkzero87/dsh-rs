@@ -127,28 +127,37 @@ pub struct FileCheck {
     pub paths: Vec<String>,
 }
 
-/// The checks of `.dsh-pair.json` in the repo root `repo`: the checks — a
-/// string is a check that always runs, an object {"run": COMMAND, "paths":
-/// [PATH]} carries its paths — and the limit_min that replaces the default
-/// 60 only when --limit-min is not given, None when the file has none. A
-/// missing file means no checks and no limit. A file that exists but cannot
-/// be read or parsed is an Err naming the file path.
-pub fn read_checks(repo: &Path) -> Result<(Vec<FileCheck>, Option<u64>), String> {
+/// The parsed `.dsh-pair.json` of the repo root `repo`, None when the file
+/// is missing. A file that exists but cannot be read or parsed is an Err
+/// naming the file path.
+fn read_config(repo: &Path) -> Result<Option<serde_json::Value>, String> {
     let path = repo.join(".dsh-pair.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut checks = Vec::new();
-    match value.get("checks") {
-        None => {}
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// One list of `.dsh-pair.json` — "checks" and "after" read it with this
+/// same code: a string is an entry that always runs, an object {"run":
+/// COMMAND, "paths": [PATH]} carries its paths, and a missing list is an
+/// empty one. Every Err names the file path.
+fn read_list(
+    value: &serde_json::Value,
+    key: &str,
+    path: &Path,
+) -> Result<Vec<FileCheck>, String> {
+    match value.get(key) {
+        None => Ok(Vec::new()),
         Some(serde_json::Value::Array(items)) => {
+            let mut entries = Vec::new();
             for item in items {
                 match item {
-                    serde_json::Value::String(command) => checks.push(FileCheck {
+                    serde_json::Value::String(command) => entries.push(FileCheck {
                         run: command.clone(),
                         paths: Vec::new(),
                     }),
@@ -157,7 +166,7 @@ pub fn read_checks(repo: &Path) -> Result<(Vec<FileCheck>, Option<u64>), String>
                             Some(serde_json::Value::String(run)) => run.clone(),
                             _ => {
                                 return Err(format!(
-                                    "{}: a check object needs a run string",
+                                    "{}: a {key} object needs a run string",
                                     path.display()
                                 ));
                             }
@@ -171,7 +180,7 @@ pub fn read_checks(repo: &Path) -> Result<(Vec<FileCheck>, Option<u64>), String>
                                         Some(p) => paths.push(p.to_string()),
                                         None => {
                                             return Err(format!(
-                                                "{}: a check path is not a string",
+                                                "{}: a {key} path is not a string",
                                                 path.display()
                                             ));
                                         }
@@ -181,24 +190,39 @@ pub fn read_checks(repo: &Path) -> Result<(Vec<FileCheck>, Option<u64>), String>
                             }
                             Some(_) => {
                                 return Err(format!(
-                                    "{}: a check paths is not a list",
+                                    "{}: a {key} paths is not a list",
                                     path.display()
                                 ));
                             }
                         };
-                        checks.push(FileCheck { run, paths });
+                        entries.push(FileCheck { run, paths });
                     }
                     _ => {
                         return Err(format!(
-                            "{}: a check is not a string or an object",
+                            "{}: a {key} entry is not a string or an object",
                             path.display()
                         ));
                     }
                 }
             }
+            Ok(entries)
         }
-        Some(_) => return Err(format!("{}: checks is not a list", path.display())),
+        Some(_) => Err(format!("{}: {key} is not a list", path.display())),
     }
+}
+
+/// The checks of `.dsh-pair.json` in the repo root `repo`: the checks — read
+/// with [`read_list`], the same code as the "after" list — and the limit_min
+/// that replaces the default 60 only when --limit-min is not given, None when
+/// the file has none. A missing file means no checks and no limit. A file
+/// that exists but cannot be read or parsed is an Err naming the file path.
+pub fn read_checks(repo: &Path) -> Result<(Vec<FileCheck>, Option<u64>), String> {
+    let path = repo.join(".dsh-pair.json");
+    let value = match read_config(repo)? {
+        Some(value) => value,
+        None => return Ok((Vec::new(), None)),
+    };
+    let checks = read_list(&value, "checks", &path)?;
     let limit_min = match value.get("limit_min") {
         None => None,
         Some(value) => match value.as_u64() {
@@ -207,4 +231,18 @@ pub fn read_checks(repo: &Path) -> Result<(Vec<FileCheck>, Option<u64>), String>
         },
     };
     Ok((checks, limit_min))
+}
+
+/// The "after" list of `.dsh-pair.json` in the repo root `repo`, read with
+/// the same [`read_list`] code as the "checks" list: the commands a `go` run
+/// that joined every task and stopped nothing runs in the original repo at
+/// its end. A missing file or list is an empty one; a file that cannot be
+/// read or parsed is an Err naming the file path.
+pub fn read_after(repo: &Path) -> Result<Vec<FileCheck>, String> {
+    let path = repo.join(".dsh-pair.json");
+    let value = match read_config(repo)? {
+        Some(value) => value,
+        None => return Ok(Vec::new()),
+    };
+    read_list(&value, "after", &path)
 }

@@ -154,6 +154,21 @@ paths runs like a string: always. When a file the join changes is in the
 paths of no check, every check runs, for safety. A check given with
 `run --check` always runs, whatever the file says.
 
+The same file carries an `after` list, read with the same code: the same two
+forms, a string or `{"run": "COMMAND", "paths": ["PATH", ...]}` — the
+commands that build the programs the run changed. When a `go` run joins
+every task and nothing stopped it, go runs the `after` commands in the
+original repo, in order, before the final line: the changed files are those
+between main at the start of the run and main now, and the commands are
+chosen with the same paths rule as the checks. A stopped run and an answer
+without a plan run none. Each command runs with `sh -c`, in a process group
+of its own so SIGTERM stops it as the other children, with the time limit of
+the checks; its output goes to `home/build.log`, never to the wire. The
+final text carries one line per command, after the `checks:` line:
+`built: <command> (<seconds> s)`, or `build failed: <command>: <last line of
+its output>`. A failed build does not change the result of the run — the
+work is already joined — and the minutes include the build.
+
 The pre-checks come first, and nothing is spent before them: both engines
 must answer, and the main repo must be on branch `main` with no changes in
 tracked files. Then the home lock, `go.lock`: a second go in the same home
@@ -279,6 +294,8 @@ speed 1.00x
   starts empty in each run.
 - `home/review-N.diff`: the diff of task N, shown to the reviewing agent.
 - `home/join.log`: the output of the join checks, appended.
+- `home/build.log`: the output of the `after` commands of a finished `go`
+  run, appended.
 
 ## When a run stops
 

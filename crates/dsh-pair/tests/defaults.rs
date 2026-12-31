@@ -267,6 +267,48 @@ fn a_broken_checks_file_names_the_path() {
     assert!(err.contains(&want), "the path is not named: {err}");
 }
 
+/// The "after" list reads with the same code as "checks": the two forms —
+/// the string, which always runs, and the object {"run", "paths"} — a
+/// missing list is an empty one, and the wrong ones Err naming the file
+/// path, as the checks do.
+#[test]
+fn the_after_list_reads_with_the_checks_code() {
+    let t = Temp::new("after-forms");
+    let path = t.repo().join(".dsh-pair.json");
+    std::fs::write(
+        &path,
+        r#"{"after": [
+            "cargo build --release --offline",
+            {"run": "cd app && cargo build --release --offline", "paths": ["app/"]},
+            {"run": "cargo build --release --offline -p dsh-pair"}
+        ]}"#,
+    )
+    .unwrap();
+    let after = dsh_pair::defaults::read_after(t.repo()).unwrap();
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[0].run, "cargo build --release --offline");
+    assert!(after[0].paths.is_empty());
+    assert_eq!(after[1].run, "cd app && cargo build --release --offline");
+    assert_eq!(after[1].paths, vec!["app/"]);
+    assert_eq!(after[2].run, "cargo build --release --offline -p dsh-pair");
+    assert!(after[2].paths.is_empty());
+    // A missing list is an empty one.
+    std::fs::write(&path, r#"{"checks": []}"#).unwrap();
+    assert!(dsh_pair::defaults::read_after(t.repo()).unwrap().is_empty());
+    // The wrong ones Err naming the path.
+    let want = path.display().to_string();
+    for bad in [
+        r#"{"after": [{"paths": ["app/"]}]}"#,
+        r#"{"after": [{"run": 5}]}"#,
+        r#"{"after": [5]}"#,
+        r#"{"after": "no"}"#,
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        let err = dsh_pair::defaults::read_after(t.repo()).unwrap_err();
+        assert!(err.contains(&want), "the path is not named: {err}");
+    }
+}
+
 /// planning.json in the home: ready when the plan is written, with the
 /// goal, the pid of the process, the start time in milliseconds and no
 /// error; the home is made when missing, and the plan itself parses.

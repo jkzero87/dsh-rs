@@ -1196,7 +1196,8 @@ fn the_final_text_lists_a_check_that_never_ran_as_not_needed() {
             paths: vec!["app/".to_string()],
         },
     ];
-    let text = dsh_pair::gocmd::build_final_text(&plan, &summary, &checks, 1.0, &None, &[]);
+    let text =
+        dsh_pair::gocmd::build_final_text(&plan, &summary, &checks, &[], 1.0, &None, &[]);
     let line = text
         .lines()
         .find(|l| l.starts_with("checks:"))
@@ -1212,7 +1213,15 @@ fn the_final_text_lists_a_check_that_never_ran_as_not_needed() {
         stopped: Some("a join conflicted".to_string()),
         ..summary
     };
-    let text = dsh_pair::gocmd::build_final_text(&plan, &summary, &checks, 1.0, &summary.stopped, &[]);
+    let text = dsh_pair::gocmd::build_final_text(
+        &plan,
+        &summary,
+        &checks,
+        &[],
+        1.0,
+        &summary.stopped,
+        &[],
+    );
     let line = text
         .lines()
         .find(|l| l.starts_with("checks:"))
@@ -1222,4 +1231,214 @@ fn the_final_text_lists_a_check_that_never_ran_as_not_needed() {
         "checks: cargo test --offline -p dsh-pair — not needed; \
          cd app && cargo test --offline — passed"
     );
+}
+
+/// The build lines go one after another right after the `checks:` line, in
+/// the order of the commands, and before the rest of the text.
+#[test]
+fn the_build_lines_go_after_the_checks_line() {
+    let plan = dsh_pair::plan::Plan::parse(
+        r#"{"goal": "ship", "tasks": [{"title": "one", "request": "r", "files": ["a.txt"], "minutes": 1, "review": false}]}"#,
+    )
+    .unwrap();
+    let summary = dsh_pair::pair::Summary {
+        board: dsh_pair::Board::new(),
+        joins: 0,
+        reviews: 0,
+        fixes: 0,
+        times: [None, None],
+        checks: vec![],
+        stopped: None,
+    };
+    let builds = vec![
+        "built: cargo build --release --offline -p dsh-pair (2 s)".to_string(),
+        "build failed: false: no output".to_string(),
+    ];
+    let text =
+        dsh_pair::gocmd::build_final_text(&plan, &summary, &[], &builds, 1.0, &None, &[]);
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("checks:"))
+        .unwrap_or_else(|| panic!("no checks line in: {text}"));
+    assert_eq!(lines[at + 1], builds[0], "the first build line: {text}");
+    assert_eq!(lines[at + 2], builds[1], "the second build line: {text}");
+    assert!(
+        lines[at + 3].starts_with("faults found and fixed:"),
+        "the build lines are not after the checks line: {text}"
+    );
+}
+
+/// "an after command whose path changed runs once in the original repo; one
+/// whose path did not change does not run." A one-task plan writes a.txt;
+/// the "after" list carries one command with paths ["a.txt"] that appends to
+/// a counter and one with paths ["b.txt"] that would leave a marker. The run
+/// joins, the first command runs once in the original repo, the second never
+/// runs, and the final text carries one `built:` line for the first.
+#[test]
+fn an_after_command_runs_when_its_path_changed_and_not_otherwise() {
+    let t = Temp::new("after-paths");
+    std::fs::write(
+        t.repo().join(".dsh-pair.json"),
+        r#"{"after": [
+            {"run": "echo ran >> counter.txt", "paths": ["a.txt"]},
+            {"run": "echo ran > nomarker.txt", "paths": ["b.txt"]}
+        ]}"#,
+    )
+    .unwrap();
+    let plan = json!({
+        "goal": "ship",
+        "tasks": [{
+            "title": "one",
+            "request": "write a.txt",
+            "files": ["a.txt"],
+            "minutes": 10,
+            "review": true
+        }]
+    })
+    .to_string();
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .env("FAKE_SERVE_PLAN", plan)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // The command whose path changed ran once in the original repo: the
+    // counter holds one line. The one whose path did not change never ran.
+    let counter = t.repo().join("counter.txt");
+    assert!(counter.exists(), "the after command did not run in the repo");
+    let text_of = std::fs::read_to_string(&counter).unwrap();
+    assert_eq!(
+        text_of.lines().count(),
+        1,
+        "the after command did not run once: {text_of}"
+    );
+    assert!(
+        !t.repo().join("nomarker.txt").exists(),
+        "an after command ran whose path did not change"
+    );
+
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    let text = finals[0]["text"].as_str().unwrap_or_else(|| panic!("no final text"));
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("built: echo ran >> counter.txt")),
+        "no built line for the command that ran: {text}"
+    );
+    assert!(
+        !text.contains("nomarker"),
+        "a line for the command that did not run: {text}"
+    );
+}
+
+/// "a failed after build keeps the run ok and shows its line." The "after"
+/// list is the string "false", which always runs and always fails: the run
+/// still ends ok — the work is already joined — and the final text carries
+/// one `build failed: false:` line.
+#[test]
+fn a_failed_after_build_keeps_the_run_ok_and_shows_its_line() {
+    let t = Temp::new("after-failed");
+    std::fs::write(t.repo().join(".dsh-pair.json"), r#"{"after": ["false"]}"#).unwrap();
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    let text = finals[0]["text"].as_str().unwrap_or_else(|| panic!("no final text"));
+    assert!(
+        text.lines().any(|l| l.starts_with("build failed: false:")),
+        "no build failed line: {text}"
+    );
+    assert!(text.contains("ran to its end"), "the run: {text}");
+}
+
+/// "a stopped run runs none." The "after" list carries a command that would
+/// leave a marker in the repo; SIGTERM stops the run while the planner is
+/// slow, and the marker never appears: a stopped run builds nothing.
+#[test]
+fn a_stopped_run_runs_no_after_command() {
+    let t = Temp::new("after-stopped");
+    std::fs::write(
+        t.repo().join(".dsh-pair.json"),
+        r#"{"after": ["echo ran > stopped-marker.txt"]}"#,
+    )
+    .unwrap();
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "slow")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    // Wait for the lock file: go passed the prechecks and is planning, so a
+    // step runs now — the slow child is asleep in its 30-second answer.
+    let lock = t.home().join("go.lock");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !lock.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(lock.exists(), "go never took the home lock");
+    thread::sleep(Duration::from_millis(500));
+    let out = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "the kill failed");
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    let last = finals[0];
+    assert_eq!(last["ok"], false, "the final is ok: {last}");
+    let text = last["text"].as_str().unwrap_or_else(|| panic!("no final text"));
+    assert!(text.contains("SIGTERM"), "the stop is not named: {text}");
+    assert!(
+        !text.contains("built:") && !text.contains("build failed:"),
+        "a stopped run carries a build line: {text}"
+    );
+    assert!(
+        !t.repo().join("stopped-marker.txt").exists(),
+        "a stopped run ran an after command"
+    );
+    assert_eq!(status.code(), Some(1), "the process did not exit");
 }

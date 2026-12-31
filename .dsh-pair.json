@@ -9,5 +9,15 @@
       "paths": ["app/", "crates/dsh-guard/"]
     }
   ],
+  "after": [
+    {
+      "run": "cargo build --release --offline -p dsh-pair",
+      "paths": ["crates/dsh-pair/", "crates/dsh-exec/", "Cargo.toml", "Cargo.lock"]
+    },
+    {
+      "run": "cd app && cargo build --release --offline",
+      "paths": ["app/"]
+    }
+  ],
   "limit_min": 30
 }

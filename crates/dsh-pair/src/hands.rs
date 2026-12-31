@@ -512,8 +512,9 @@ impl Hands {
 /// The indices of the checks a join of `changed` files runs, in order: a
 /// check with no paths always runs; a check with paths runs only when a
 /// changed file is its path or inside one; and when a changed file is in
-/// the paths of no check, for safety every check runs.
-fn checks_to_run(checks: &[Check], changed: &[String]) -> Vec<usize> {
+/// the paths of no check, for safety every check runs. `go` reuses this for
+/// the "after" list of `.dsh-pair.json`, so only `paths` is read.
+pub fn checks_to_run(checks: &[Check], changed: &[String]) -> Vec<usize> {
     let covers = |file: &str| {
         checks
             .iter()
