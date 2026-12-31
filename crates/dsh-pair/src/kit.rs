@@ -317,6 +317,68 @@ pub fn changes(before: &str, after: &str) -> Vec<Change> {
     out
 }
 
+/// Runs git in `repo` and returns its stdout when it succeeds, or None when
+/// git fails or its output is not UTF-8.
+fn git(repo: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+/// The items that differ between `commit` and HEAD: for each .rs file the
+/// diff names, `changes` of `git show <commit>:<file>` and `git show
+/// HEAD:<file>`. A file missing on one side is an empty text. A git error
+/// gives an empty list.
+pub fn changes_since(copy: &Path, commit: &str) -> Vec<Change> {
+    let listed = match git(copy, &["diff", "--name-only", commit, "HEAD"]) {
+        Some(s) => s,
+        None => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for file in listed.lines().filter(|f| f.ends_with(".rs")) {
+        let before_spec = format!("{commit}:{file}");
+        let after_spec = format!("HEAD:{file}");
+        let before = git(copy, &["show", before_spec.as_str()]).unwrap_or_default();
+        let after = git(copy, &["show", after_spec.as_str()]).unwrap_or_default();
+        out.extend(changes(&before, &after));
+    }
+    out
+}
+
+/// The .rs files where the whole word `name` appears, from `git grep -lw -F
+/// -e <name> -- "*.rs"`, without the file that defines it, at most 8.
+pub fn used_in(copy: &Path, name: &str) -> Vec<String> {
+    let listed = match git(copy, &["grep", "-lw", "-F", "-e", name, "--", "*.rs"]) {
+        Some(s) => s,
+        None => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for file in listed.lines() {
+        if out.len() == 8 {
+            break;
+        }
+        if file_defines(copy, file, name) {
+            continue;
+        }
+        out.push(file.to_string());
+    }
+    out
+}
+
+/// True when the file `rel` of `repo` defines `name` as an item.
+fn file_defines(repo: &Path, rel: &str, name: &str) -> bool {
+    match std::fs::read_to_string(repo.join(rel)) {
+        Ok(text) => text.lines().any(|l| defines(l, name)),
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +423,57 @@ mod tests {
         );
         assert_eq!(got[1].name, "LIMIT");
         assert_eq!(got[1].shape, "removed");
+    }
+
+    #[test]
+    fn changes_since_and_used_in() {
+        let dir = std::env::temp_dir().join("dsh_pair_kit_since_test");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        g(&["init"]);
+        g(&["config", "user.name", "t"]);
+        g(&["config", "user.email", "t@t"]);
+        std::fs::write(
+            dir.join("a.rs"),
+            "pub const MAX: u32 = 1;\n\npub fn half(x: u32) -> u32 {\n    x / 2\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.rs"),
+            "pub fn use_max() -> u32 {\n    MAX\n}\n\npub const MAXIMUM: u32 = 9;\n",
+        )
+        .unwrap();
+        g(&["add", "a.rs", "b.rs"]);
+        g(&["commit", "-m", "one"]);
+        let first = g(&["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(dir.join("a.rs"), "pub const MAX: u32 = 2;\n").unwrap();
+        g(&["add", "a.rs"]);
+        g(&["commit", "-m", "two"]);
+        // MAX has another shape and half is gone; b.rs did not change, so
+        // use_max is not compared.
+        let got = changes_since(&dir, &first);
+        assert_eq!(got.len(), 2, "expected MAX and half only");
+        assert_eq!(got[0].name, "MAX");
+        assert_eq!(got[0].shape, "pub const MAX: u32 = 2;");
+        assert_eq!(got[1].name, "half");
+        assert_eq!(got[1].shape, "removed");
+        // MAXIMUM is not a whole-word match, and a.rs defines MAX.
+        assert_eq!(used_in(&dir, "MAX"), vec!["b.rs".to_string()]);
+        assert!(changes_since(&dir, "nosuchcommit1234567890").is_empty());
+        assert!(used_in(&dir, "nothere").is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
