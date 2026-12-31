@@ -1535,3 +1535,274 @@ fn a_stopped_run_runs_no_after_command() {
     );
     assert_eq!(status.code(), Some(1), "the process did not exit");
 }
+
+/// The (session id, prompt text) of every `session/prompt` the client sent,
+/// in order, read off the record file of the fake serve.
+fn sent_prompts(record: &Path) -> Vec<(String, String)> {
+    let text = std::fs::read_to_string(record).unwrap_or_else(|e| panic!("cannot read the record: {e}"));
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(line).unwrap();
+        if v["method"].as_str() == Some("session/prompt") {
+            let session = v["params"]["sessionId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a prompt has no sessionId: {line}"))
+                .to_string();
+            let text = v["params"]["contentBlocks"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a prompt has no text: {line}"))
+                .to_string();
+            out.push((session, text));
+        }
+    }
+    out
+}
+
+/// The session ids of every `session/resume` the client sent, in order.
+fn sent_resumes(record: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(record).unwrap_or_else(|e| panic!("cannot read the record: {e}"));
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(line).unwrap();
+        if v["method"].as_str() == Some("session/resume") {
+            out.push(
+                v["params"]["sessionId"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("a resume has no sessionId: {line}"))
+                    .to_string(),
+            );
+        }
+    }
+    out
+}
+
+/// The agent write prompts — the prompts whose text holds `YOUR TASK:` — as
+/// (session id, text), in order; the planner and the coverage prompts carry
+/// no `YOUR TASK:` and never pass.
+fn writes(prompts: &[(String, String)]) -> Vec<(String, String)> {
+    prompts
+        .iter()
+        .filter(|(_, text)| text.contains("YOUR TASK:"))
+        .cloned()
+        .collect()
+}
+
+/// The plan of the one-session test: `one` on a.txt is reviewed, `two` on
+/// b.txt and `three` on c.txt are not. B writes `one` (a piece of module 0),
+/// the review finds a fault, and B fixes `one` (the piece that goes on in the
+/// session of the module); the fix lists the file the other agent's task
+/// joined between the two pieces.
+const SESSION_PLAN: &str = r#"{"goal":"ship","tasks":[{"title":"one","request":"write a.txt","files":["a.txt"],"minutes":10,"review":true},{"title":"two","request":"write b.txt","files":["b.txt"],"minutes":10,"review":false},{"title":"three","request":"write c.txt","files":["c.txt"],"minutes":10,"review":false}]}"#;
+
+/// The plan of the failed-resume test: `one` and `three` are pieces of module
+/// 0 (three needs 0), `two` on b.txt is module 1. The same agent writes `one`
+/// then `three`, so `three` resumes the session of `one`.
+const RESUME_PLAN: &str = r#"{"goal":"ship","tasks":[{"title":"one","request":"write a.txt","files":["a.txt"],"minutes":20,"review":false,"gives":"gives one"},{"title":"two","request":"write b.txt","files":["b.txt"],"minutes":20,"review":false},{"title":"three","request":"write a.txt again","files":["a.txt"],"minutes":10,"review":false,"needs":[0]}]}"#;
+
+/// The agent write and fix prompts — the ones that begin with the brief or
+/// with the resume block — in order; the review, the planner and the coverage
+/// prompts begin differently and never pass.
+fn pieces(prompts: &[(String, String)]) -> Vec<(String, String)> {
+    prompts
+        .iter()
+        .filter(|(_, text)| {
+            text.starts_with("GOAL OF THE WHOLE PLAN")
+                || text.starts_with("You go on in the same folder")
+        })
+        .cloned()
+        .collect()
+}
+
+/// "two pieces of one module in one session, with the list of changed
+/// files": B writes `one` and then fixes it — both pieces of module 0 go on
+/// in one session — and the fix carries the block with the files that changed
+/// since the write, the file the other agent's task joined between them.
+#[test]
+fn two_pieces_of_one_module_go_on_in_one_session() {
+    let t = Temp::new("module-one-session");
+    let record = t.home().join("sent.jsonl");
+    let out = t
+        .go()
+        .env("FAKE_SERVE_PLAN", SESSION_PLAN)
+        .env("FAKE_SERVE_RECORD", &record)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "go did not end ok: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let finals: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|v| kind(v) == "final")
+        .collect();
+    assert_eq!(finals.len(), 1, "not one final line");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {}", finals[0]);
+
+    let all = pieces(&sent_prompts(&record));
+    let write = all
+        .iter()
+        .find(|(_, text)| text.starts_with("GOAL OF THE WHOLE PLAN") && text.contains("YOUR TASK: one"))
+        .unwrap_or_else(|| panic!("no write of one: {all:?}"));
+    let fix = all
+        .iter()
+        .find(|(_, text)| text.starts_with("You go on in the same folder"))
+        .unwrap_or_else(|| panic!("no fix of one: {all:?}"));
+    // The write and the fix of the module are in one session.
+    assert_eq!(
+        write.0, fix.0,
+        "the pieces of the module are not in one session: {all:?}"
+    );
+    // The write opens the session with the normal prompt; the fix carries the
+    // block, and the block names the file that changed between the pieces.
+    assert!(
+        !write.1.contains("Read a file again"),
+        "the first piece carries a resume block: {}",
+        write.1
+    );
+    assert!(
+        fix.1.contains("Read a file again only when it is in this list"),
+        "the fix has no list: {}",
+        fix.1
+    );
+    assert!(
+        fix.1.contains("- b.txt") || fix.1.contains("- c.txt"),
+        "the list names no changed file: {}",
+        fix.1
+    );
+    // One resume was sent, under the session of the write.
+    assert_eq!(
+        sent_resumes(&record),
+        vec![write.0.clone()],
+        "the resumes are not one under the first session"
+    );
+}
+
+/// "two modules in two sessions": the two tasks share no file, so each is
+/// a module and each opens its own session; no resume is sent.
+#[test]
+fn two_modules_open_two_sessions() {
+    let t = Temp::new("module-two-sessions");
+    let record = t.home().join("sent.jsonl");
+    let plan = r#"{"goal":"ship","tasks":[{"title":"one","request":"write a.txt","files":["a.txt"],"minutes":10,"review":false},{"title":"two","request":"write b.txt","files":["b.txt"],"minutes":10,"review":false}]}"#;
+    let out = t
+        .go()
+        .env("FAKE_SERVE_PLAN", plan)
+        .env("FAKE_SERVE_RECORD", &record)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "go did not end ok: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let wrote = writes(&sent_prompts(&record));
+    assert_eq!(wrote.len(), 2, "not two write prompts: {wrote:?}");
+    assert_ne!(
+        wrote[0].0, wrote[1].0,
+        "the two modules share a session: {wrote:?}"
+    );
+    assert!(
+        sent_resumes(&record).is_empty(),
+        "a resume was sent for two first pieces: {}",
+        sent_resumes(&record).join(", ")
+    );
+}
+
+/// "a failed resume goes on in a new session": the resume of `three` (the
+/// second piece of module 0) fails; the piece runs again in a new session
+/// with the normal prompt, one line on stderr says the resume failed, and the
+/// run ends ok.
+#[test]
+fn a_failed_resume_goes_on_in_a_new_session() {
+    let t = Temp::new("module-resume-failed");
+    let record = t.home().join("sent.jsonl");
+    let out = t
+        .go()
+        .env("FAKE_SERVE_PLAN", RESUME_PLAN)
+        .env("FAKE_SERVE_RESUME", "error")
+        .env("FAKE_SERVE_RECORD", &record)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "go did not end ok: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let finals: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|v| kind(v) == "final")
+        .collect();
+    assert_eq!(finals.len(), 1, "not one final line");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {}", finals[0]);
+    // One line on stderr says the resume failed and the piece goes on in a
+    // new session, naming the why.
+    let resume_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("goes on in a new session"))
+        .collect();
+    assert_eq!(
+        resume_lines.len(),
+        1,
+        "not one line on stderr names the resume failure: {stderr}"
+    );
+    assert!(
+        resume_lines[0].contains("fake resume boom"),
+        "the line does not name the why: {}",
+        resume_lines[0]
+    );
+    let wrote = writes(&sent_prompts(&record));
+    let find = |title: &str| {
+        wrote
+            .iter()
+            .find(|(_, text)| text.contains(&format!("YOUR TASK: {title}")))
+            .unwrap_or_else(|| panic!("no prompt for {title}: {wrote:?}"))
+    };
+    let one = find("one");
+    // The resume of three was tried (with the block) and failed; the piece
+    // then went on in a new session with the normal prompt — the last prompt
+    // for three, the one without the block.
+    let three = wrote
+        .iter()
+        .rev()
+        .find(|(_, text)| text.contains("YOUR TASK: three"))
+        .unwrap_or_else(|| panic!("no prompt for three: {wrote:?}"));
+    // The piece goes on in a new session, with the normal prompt.
+    assert_ne!(
+        one.0, three.0,
+        "the failed resume kept the session: {wrote:?}"
+    );
+    assert!(
+        !three.1.contains("Read a file again"),
+        "the new session carries a resume block: {}",
+        three.1
+    );
+    // The resume was tried once, under the session of the first piece.
+    assert_eq!(
+        sent_resumes(&record),
+        vec![one.0.clone()],
+        "the resumes are not one under the first session"
+    );
+}

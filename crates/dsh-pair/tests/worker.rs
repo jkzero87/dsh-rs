@@ -2,7 +2,8 @@
 
 use dsh_pair::plan::Plan;
 use dsh_pair::worker::{
-    fix_prompt, prompt_in_copy, review_prompt, review_rewrite_prompt, review_verdict, write_prompt,
+    fix_prompt, prompt_in_copy, resume_block, review_prompt, review_rewrite_prompt, review_verdict,
+    write_prompt,
 };
 use std::path::Path;
 
@@ -32,6 +33,20 @@ fn fix_prompt_has_the_report() {
     assert!(prompt.contains("the brief"));
     assert!(prompt.contains("the review found a fault"));
     assert!(prompt.contains(&write_prompt("the brief")));
+}
+
+/// The block before the prompt of a resumed piece: the one sentence, then
+/// the files that changed as a list, or "nothing changed" when none did.
+#[test]
+fn resume_block_names_the_changed_files_or_says_nothing_changed() {
+    let block = resume_block(&["src/a.rs".to_string(), "src/b.rs".to_string()]);
+    assert!(block.starts_with(
+        "You go on in the same folder with what you already read. Read a file again only when it is in this list, because it changed since your last piece:"
+    ));
+    assert!(block.contains("- src/a.rs\n- src/b.rs"));
+    assert_eq!(resume_block(&[]), format!(
+        "You go on in the same folder with what you already read. Read a file again only when it is in this list, because it changed since your last piece: nothing changed"
+    ));
 }
 
 /// The rewrite replaces the repo path in its three forms — the absolute

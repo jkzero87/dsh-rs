@@ -130,6 +130,25 @@ pub fn fix_prompt(brief: &str, report: &str) -> String {
     format!("{}\n\nREPORT\n{report}", write_prompt(brief))
 }
 
+/// The one block before the prompt of a resumed piece: the agent goes on in
+/// the same folder with what it already read, and `changed` — the files that
+/// differ between the commit its last write or fix ended at and the copy
+/// now — is the only list it must re-read; with nothing in the list the
+/// block says "nothing changed".
+pub fn resume_block(changed: &[String]) -> String {
+    const HEAD: &str = "You go on in the same folder with what you already read. Read a file again only when it is in this list, because it changed since your last piece:";
+    if changed.is_empty() {
+        format!("{HEAD} nothing changed")
+    } else {
+        let list = changed
+            .iter()
+            .map(|file| format!("- {file}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{HEAD}\n{list}")
+    }
+}
+
 /// The rewrite every prompt of a step that works in a copy goes through
 /// before it reaches the agent (the two-agent run): every form of the
 /// original repo path in `prompt` — the absolute path, `~/...` and

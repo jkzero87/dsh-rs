@@ -7,14 +7,14 @@
 //! `explicit` when given, else the default home of `home_env` ($HOME), as
 //! [`crate::defaults::default_go_home`] names it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,9 +25,10 @@ use crate::defaults;
 use crate::hands::{Check, Hands, checks_to_run};
 use crate::pair::{Event, Summary, Worker};
 use crate::plan::{Measure, Plan, append_fault};
-use crate::serve_client::{ServeStep, serve_step};
+use crate::serve_client::{ServeStep, SessionUse, serve_step, serve_step_in};
 use crate::worker::{
-    fix_prompt, prompt_in_copy, review_prompt, review_rewrite_prompt, review_verdict, write_prompt,
+    fix_prompt, prompt_in_copy, resume_block, review_prompt, review_rewrite_prompt, review_verdict,
+    write_prompt,
 };
 use crate::wire::{InLine, OutLine, out_line_json, parse_in_line};
 
@@ -727,6 +728,13 @@ fn run_phase(
             sandboxed
         })
         .collect();
+    // The module of every task, for the session of the worker: the tasks
+    // that share a file are pieces of one module and go on in one session.
+    let modules: Vec<usize> = (0..board.len()).map(|i| board.module(i)).collect();
+    let run = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
     let worker = ServeWorker {
         plan: plan.clone(),
         bin: PathBuf::from(bin),
@@ -737,6 +745,10 @@ fn run_phase(
         approvals: Arc::clone(approvals),
         repo: repo.clone(),
         user_home: std::env::var("HOME").unwrap_or_default(),
+        modules,
+        run,
+        pieces: Mutex::new(HashMap::new()),
+        fallbacks: AtomicUsize::new(0),
     };
     let on_event = |event: &Event| {
         emit(&OutLine::Step {
@@ -1072,13 +1084,33 @@ struct ServeWorker {
     repo: PathBuf,
     /// $HOME, for the `~/...` and `$HOME/...` forms of the repo path.
     user_home: String,
+    /// The module of every task, from [`crate::Board::module`]: the tasks
+    /// that share a file are pieces of one module.
+    modules: Vec<usize>,
+    /// What makes the session ids of this run unique.
+    run: u64,
+    /// Per (agent, module): the session id of the module and the commit its
+    /// copy had when its last write or fix ended. The first piece of a
+    /// module opens the session, the next pieces and the fixes resume it.
+    pieces: Mutex<HashMap<(usize, usize), (String, String)>>,
+    /// The counter of the ids of the pieces a failed resume sent to a new
+    /// session, so those ids stay unique too.
+    fallbacks: AtomicUsize,
 }
 
 impl ServeWorker {
     /// One step of the worker: the serve child of the agent's URL in the
-    /// copy, the prompt as the task, the frames on the wire, the asks from
-    /// the wire. A step refused at once when SIGTERM stopped the run.
-    fn step(&self, agent: Agent, copy: &Path, task_id: usize, prompt: &str) -> Result<String, String> {
+    /// copy, the prompt as the task under the given session, the frames on
+    /// the wire, the asks from the wire. A step refused at once when SIGTERM
+    /// stopped the run.
+    fn step(
+        &self,
+        agent: Agent,
+        copy: &Path,
+        task_id: usize,
+        prompt: &str,
+        session: &SessionUse,
+    ) -> Result<String, String> {
         if STOPPED.load(Ordering::SeqCst) {
             return Err(STOP_REASON.to_string());
         }
@@ -1095,8 +1127,9 @@ impl ServeWorker {
             protected: Some(self.repo.clone()),
         };
         let word = word(agent);
-        serve_step(
+        serve_step_in(
             &step,
+            session,
             &prompt,
             &|_, _, frame| {
                 emit(&OutLine::Frame {
@@ -1108,12 +1141,93 @@ impl ServeWorker {
             &|frame| self.approvals.answer(agent, frame),
         )
     }
+
+    /// The session id of the first piece of a module: unique for the run,
+    /// the agent and the module.
+    fn new_id(&self, agent: Agent, module: usize) -> String {
+        format!("pair-{}-{}-{}", self.run, word(agent), module)
+    }
+
+    /// The head of the copy, "" when it cannot be read.
+    fn head(&self, copy: &Path) -> String {
+        git(copy, &["rev-parse", "HEAD"])
+            .map(|out| out.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// The files that differ between `commit` and the copy now, empty when
+    /// they cannot be told apart.
+    fn changed_files(&self, copy: &Path, commit: &str) -> Vec<String> {
+        git(copy, &["diff", "--name-only", commit, "HEAD"])
+            .map(|out| {
+                out.lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Keeps the session and the head of the copy for the (agent, module):
+    /// the next piece of the module resumes it from there.
+    fn record(&self, agent: Agent, module: usize, copy: &Path, session: &str) {
+        let head = self.head(copy);
+        let mut pieces = self.pieces.lock().unwrap_or_else(|p| p.into_inner());
+        pieces.insert((agent.index(), module), (session.to_string(), head));
+    }
+
+    /// A piece of a module — a write or a fix: the first piece opens a new
+    /// session, the next pieces and the fixes resume it, with the block of
+    /// [`resume_block`] and the files that changed since its last piece
+    /// before the prompt. When the resume fails, the piece runs again in a
+    /// new session with the normal prompt, and one line on stderr says so;
+    /// the run goes on.
+    fn piece(&self, agent: Agent, copy: &Path, task: &crate::Task, prompt: &str) -> Result<String, String> {
+        let module = self.modules[task.id];
+        let known = {
+            let pieces = self.pieces.lock().unwrap_or_else(|p| p.into_inner());
+            pieces.get(&(agent.index(), module)).cloned()
+        };
+        let Some((session, commit)) = known else {
+            let id = self.new_id(agent, module);
+            let answer = self.step(agent, copy, task.id, prompt, &SessionUse::New(id.clone()))?;
+            self.record(agent, module, copy, &id);
+            return Ok(answer);
+        };
+        let changed = self.changed_files(copy, &commit);
+        let resumed = format!("{}\n\n{}", resume_block(&changed), prompt);
+        match self.step(
+            agent,
+            copy,
+            task.id,
+            &resumed,
+            &SessionUse::Resume(session.clone()),
+        ) {
+            Ok(answer) => {
+                self.record(agent, module, copy, &session);
+                Ok(answer)
+            }
+            Err(why) if why.starts_with("resume: ") => {
+                eprintln!(
+                    "dsh-pair: the resume of {} in module {module} failed, the piece goes on in a new session: {why}",
+                    word(agent)
+                );
+                let n = self.fallbacks.fetch_add(1, Ordering::SeqCst);
+                let id = format!("{}-{}", self.new_id(agent, module), n);
+                let answer = self.step(agent, copy, task.id, prompt, &SessionUse::New(id.clone()))?;
+                self.record(agent, module, copy, &id);
+                Ok(answer)
+            }
+            Err(why) => Err(why),
+        }
+    }
 }
 
 impl Worker for ServeWorker {
     fn write(&self, agent: Agent, copy: &Path, task: &crate::Task) -> Result<String, String> {
         let prompt = write_prompt(&self.plan.brief(task.id));
-        self.step(agent, copy, task.id, &prompt)
+        self.piece(agent, copy, task, &prompt)
     }
 
     fn review(
@@ -1126,16 +1240,19 @@ impl Worker for ServeWorker {
         let path = self.home.join(format!("review-{}.diff", task.id));
         std::fs::write(&path, diff).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         let prompt = review_prompt(&self.plan.brief(task.id), &path.display().to_string());
-        let answer = self.step(agent, copy, task.id, &prompt)?;
+        // A review always opens a session of its own.
+        let id = format!("pair-{}-{}-review-{}", self.run, word(agent), task.id);
+        let answer = self.step(agent, copy, task.id, &prompt, &SessionUse::New(id))?;
         match review_verdict(&answer) {
             Ok(verdict) => Ok(verdict),
             Err(why) => {
                 // The answer is not a verdict: it and what is wrong with it
                 // are given back, and the agent is asked only to rewrite it
                 // in the right form; a second bad answer is the Err that
-                // drops the task.
+                // drops the task. The rewrite is a session of its own too.
                 let again = review_rewrite_prompt(&answer, &why);
-                let answer = self.step(agent, copy, task.id, &again)?;
+                let id = format!("pair-{}-{}-review-{}-again", self.run, word(agent), task.id);
+                let answer = self.step(agent, copy, task.id, &again, &SessionUse::New(id))?;
                 review_verdict(&answer)
             }
         }
@@ -1143,7 +1260,7 @@ impl Worker for ServeWorker {
 
     fn fix(&self, agent: Agent, copy: &Path, task: &crate::Task, report: &str) -> Result<String, String> {
         let prompt = fix_prompt(&self.plan.brief(task.id), report);
-        self.step(agent, copy, task.id, &prompt)
+        self.piece(agent, copy, task, &prompt)
     }
 }
 

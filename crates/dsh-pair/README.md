@@ -178,6 +178,14 @@ is guarded. Then the run, exactly as `run` does it: write, review, fix —
 only from a report — and join. When both agents are free, B takes a task
 first.
 
+An agent goes on in the session of its module: the first piece of a module
+opens a new session and the next pieces and the fixes of that agent in that
+module resume it, with a block before the prompt listing the files that
+changed since its last piece, or "nothing changed"; a review always opens a
+session of its own. When the resume fails, the piece runs again in a new
+session with the normal prompt and one line on stderr says so, and the run
+goes on.
+
 A goal already divided plans itself — no planner call and no coverage
 check: the form is an introduction, then an optional `CONTRACT` block —
 the word `CONTRACT` alone at the start of a line, before `TASK 1`, with
