@@ -4975,3 +4975,6 @@ The runs of the two agents. "Speed" is the time both agents worked divided by th
 - Seconds from the start of a piece to its first edit: 35 to 145 before the READ line and the session per module, about 6 to 90 in the first run with them. Different tasks, so this is not yet a fair comparison.
 - On 2026-12-30 20:12:56 the guard stopped the engine of the desktop card: 171 MiB free, limit 300. Desktop programs then used about 1,564 MiB: gnome-shell 641, Firefox 316, Warp 281, Rustia 208. Changing Warp (281) for Ptyxis (54) gave back 227 MiB.
 - Two stops had the same cause: a piece changed something that a test outside its files used.
+- Run of 21:06: 5 pieces, 9.3 minutes, 0 fixes. Run of 21:18: 4 pieces, 3.7 minutes, 0 fixes; A worked 2.7 minutes and B 2.5.
+- With the code of READ in the prompt the first edit came after about 40 s; in the one piece whose READ missed the place to edit, after about 200 s.
+- Reserve of the desktop card from 544 to 1024 MiB: free memory during a read went from 0.64 to 1.12 GiB. The expert cache has 6055 slots instead of 6059, because the desktop also used less memory at that start (11.33 GiB free against 10.87).

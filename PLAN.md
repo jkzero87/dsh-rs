@@ -182,15 +182,14 @@ Second GPU (when it is mounted): measure one card against two, then choose the m
 
 ## Two agents: order of work (2026-12-30)
 
-Done: direct plan of a divided request; the free card starts; no reviews by default; modules; joins that run only the needed checks, builds at the end; one session per module; a red join waits for the piece being written; time of each piece; READ (the code a piece needs, pasted in its prompt); the table of states (TAKEN, CHANGED, READY).
+Done: direct plan of a divided request; the free card starts; no reviews by default; modules; joins that run only the needed checks, builds at the end; one session per module; a red join waits for the piece being written; time of each piece; READ (the code a piece needs, pasted in its prompt); the table of states (TAKEN, CHANGED, READY); the alarm of a piece; the larger reserve of the desktop card; the states without noise.
 
 Next, in this order:
 1. Measure on a real run whether states, session per module and READ help: seconds to the first edit and tokens carried. Keep the session per module only if it helps.
-2. Alarm: stop a piece that passes a limit of time or context, and cut it again.
-3. Cutter: a request written normally in Rustia is divided into small cards by the program.
-4. NEEDS as a state: an agent asks the other for something while both work, with rules so that they never wait for each other.
-5. The engine gives back card memory when the desktop grows, instead of being stopped by the guard.
-6. A divided request with a broken line says so at once, instead of going to the planner, which lost half of a text on 2026-12-30.
+2. Cutter: a request written normally in Rustia is divided into small cards by the program.
+3. NEEDS as a state: an agent asks the other for something while both work, with rules so that they never wait for each other.
+4. The engine gives memory back while it is idle: Basalt shrinks its expert cache only when a request needs room (graph_room and kv_back in kv.cpp), so an idle engine never looks; a new call from the Rust loop must do it.
+5. A divided request with a broken line says so at once, instead of going to the planner, which lost half of a text on 2026-12-30.
 
 How to cut a request: one concern per piece, 1 to 2 minutes; two modules of the same size; the exact code and shapes in the card; FILES also names the tests that use what changes.
 
