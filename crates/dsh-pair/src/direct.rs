@@ -22,7 +22,10 @@
 //! goes through the checks the plan has today: it is serialized to JSON and
 //! [`Plan::parse`] runs on it, keeping its faults as the Err reason. A task
 //! another task needs says what it gives: the CONTRACT text, or the title
-//! of the task when there is no contract.
+//! of the task when there is no contract. [`cut`] reads the same form from
+//! a planner's answer: the lines that start with three backticks are
+//! dropped first, one TASK block is enough, and a file in a folder that
+//! does not exist yet is fine, because a task may create it.
 
 use std::path::Path;
 
@@ -34,14 +37,36 @@ use crate::plan::{Plan, PlanTask};
 /// naming the reason.
 pub fn plan(request: &str, repo: &Path) -> Result<Option<Plan>, String> {
     let lines: Vec<&str> = request.lines().collect();
+    build(&lines, repo, false, true)
+}
+
+/// The plan of a planner's answer written in the divided form: the same
+/// body as [`plan`], with the lines that start with three backticks dropped
+/// first, one TASK block enough, and a file in a folder that does not
+/// exist yet fine, because a task may create it.
+pub fn cut(answer: &str, repo: &Path) -> Result<Option<Plan>, String> {
+    let lines: Vec<&str> = answer.lines().filter(|l| !l.starts_with("```")).collect();
+    build(&lines, repo, true, false)
+}
+
+/// The body [`plan`] and [`cut`] share: the divided form in `lines`
+/// becomes a plan. One TASK block is enough when `single_ok`; a file
+/// whose folder does not exist in the repo is fine when `!folder_check`,
+/// because a task may create it.
+fn build(
+    lines: &[&str],
+    repo: &Path,
+    single_ok: bool,
+    folder_check: bool,
+) -> Result<Option<Plan>, String> {
     // The TASK lines, in order: a line counts only at the start of a line,
     // never indented.
     let tasks: Vec<usize> = (0..lines.len())
         .filter(|&i| task_of(lines[i]).is_some())
         .collect();
-    // No TASK line at all, or a single TASK block: not the divided form,
-    // the planner plans it.
-    if tasks.len() < 2 {
+    // No TASK line at all: not the divided form, the planner plans it.
+    // [`plan`] needs two TASK blocks; [`cut`] takes one.
+    if tasks.is_empty() || (!single_ok && tasks.len() < 2) {
         return Ok(None);
     }
     // The numbers go 1, 2, 3... in order.
@@ -240,15 +265,18 @@ pub fn plan(request: &str, repo: &Path) -> Result<Option<Plan>, String> {
     }
     // The folder of every file must exist in the repo: a file that does
     // not exist yet is fine, only its folder must; a path with no "/"
-    // part has the repo root as folder.
-    for files in &all_files {
-        for file in files {
-            let dir = match file.rsplit_once('/') {
-                Some((dir, _)) => repo.join(dir),
-                None => repo.to_path_buf(),
-            };
-            if !dir.is_dir() {
-                return Ok(None);
+    // part has the repo root as folder. [`cut`] skips this check: a task
+    // may create the folder.
+    if folder_check {
+        for files in &all_files {
+            for file in files {
+                let dir = match file.rsplit_once('/') {
+                    Some((dir, _)) => repo.join(dir),
+                    None => repo.to_path_buf(),
+                };
+                if !dir.is_dir() {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -303,7 +331,7 @@ fn is_marker(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::plan;
+    use super::{cut, plan};
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -468,5 +496,44 @@ mod tests {
         let t = TempRepo::new("no-folder");
         let request = "TASK 1: one\nFILES: missing/a.txt\nWrite a.\n\nTASK 2: two\nFILES: b.txt\nWrite b.";
         assert_eq!(plan(request, t.path()).unwrap(), None);
+    }
+
+    /// "a planner's answer with a sentence before TASK 1, fences around
+    /// it and one single task gives a plan of one task": the fence lines
+    /// are dropped, the introduction is the goal.
+    #[test]
+    fn cut_with_fences_and_a_single_task_gives_a_plan_of_one_task() {
+        let t = TempRepo::new("cut-fences");
+        let answer = "Here is the plan:\n\
+```
+TASK 1: one\n\
+FILES: sub/one.txt\n\
+Write a.\n\
+```\n";
+        let p = cut(answer, t.path()).unwrap().expect("no plan");
+        assert_eq!(p.goal, "Here is the plan:");
+        assert_eq!(p.tasks.len(), 1);
+        assert_eq!(p.tasks[0].title, "one");
+        assert_eq!(p.tasks[0].files, vec!["sub/one.txt".to_string()]);
+        assert_eq!(p.tasks[0].request, "Write a.");
+    }
+
+    /// "a READ with a name that does not exist gives an Err with \"TASK
+    /// 1\"": the item is not found in the repo, and the Err names the
+    /// task.
+    #[test]
+    fn cut_with_a_read_that_cannot_be_found_is_an_err_naming_the_task() {
+        let t = TempRepo::new("cut-bad-read");
+        std::fs::write(
+            t.path().join("sub/mod.rs"),
+            "fn alpha() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        let answer = "TASK 1: one\n\
+ FILES: a.txt\n\
+ READ: sub/mod.rs#gamma\n\
+ Write a.";
+        let err = cut(answer, t.path()).unwrap_err();
+        assert!(err.contains("TASK 1"), "the Err does not name the task: {err}");
     }
 }
