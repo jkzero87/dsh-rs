@@ -145,7 +145,14 @@ usage: dsh-pair go [--repo DIR] [--home DIR] [--agent-bin FILE] [--url-a URL] [-
 | `GOAL` | the one positional: the goal, in words; required |
 
 There is no `--check` and no `--limit-min`: the checks and the limit come
-from the repo's `.dsh-pair.json`, and the limit default is 60.
+from the repo's `.dsh-pair.json`, and the limit default is 60. Each check
+of `.dsh-pair.json` is a string, `"COMMAND"`, which always runs, or an
+object `{"run": "COMMAND", "paths": ["PATH", ...]}`: a join runs it only
+when a file the join changes is that path itself or inside one —
+`"app/"` matches `"app/src/main.rs"`, not `"apple.txt"`. An object with no
+paths runs like a string: always. When a file the join changes is in the
+paths of no check, every check runs, for safety. A check given with
+`run --check` always runs, whatever the file says.
 
 The pre-checks come first, and nothing is spent before them: both engines
 must answer, and the main repo must be on branch `main` with no changes in
@@ -192,6 +199,11 @@ coverage check still finds missing parts, the final text carries the line
 
 The final text also carries a `work:` line with each agent's working and
 waiting minutes, measured from the first step's start to the last join's end.
+
+The `checks:` line of the final text gives each check the verdict of the
+run: `passed` or `failed` only for the checks that ran in some join, and
+`not needed` for a check that never ran — one whose paths no change
+needed.
 
 In a two-agent run the original repo is protected. Every prompt of a copy
 step of go and run — write, review, fix and the review rewrite — goes

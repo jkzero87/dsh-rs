@@ -201,7 +201,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
             changes.join(", ")
         ));
     }
-    let (check_commands, file_limit) = defaults::read_checks(repo)?;
+    let (file_checks, file_limit) = defaults::read_checks(repo)?;
     let limit_min = file_limit.unwrap_or(defaults::DEFAULT_LIMIT_MIN);
     // Nothing of the run is spent until the repo is right: the home is made
     // and the lock taken only after the checks above, and still before
@@ -260,7 +260,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         &bin,
         &url_a,
         &url_b,
-        &check_commands,
+        &file_checks,
         limit_min,
         &approvals,
     ) {
@@ -283,7 +283,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     let joined = (0..summary.board.len())
         .all(|t| summary.board.state(t) == crate::State::Joined);
     let ok = stopped.is_none() && joined;
-    let text = build_final_text(&plan, &summary, &check_commands, minutes, &stopped, &uncovered);
+    let text = build_final_text(&plan, &summary, &file_checks, minutes, &stopped, &uncovered);
     emit(&OutLine::Final {
         ok,
         text: text.clone(),
@@ -628,7 +628,7 @@ fn run_phase(
     bin: &str,
     url_a: &str,
     url_b: &str,
-    check_commands: &[String],
+    file_checks: &[defaults::FileCheck],
     limit_min: u64,
     approvals: &Arc<Approvals>,
 ) -> Result<Summary, String> {
@@ -654,9 +654,14 @@ fn run_phase(
         .board()
         .map_err(|e| format!("the plan does not fit the board: {e:?}"))?;
     let limit = Duration::from_secs(60 * limit_min);
-    let checks: Vec<Check> = check_commands
+    let checks: Vec<Check> = file_checks
         .iter()
-        .map(|command| sandbox_check(home, command, limit))
+        .map(|check| {
+            let mut sandboxed = sandbox_check(home, &check.run, limit);
+            // The paths of the check decide when a join runs it.
+            sandboxed.paths = check.paths.clone();
+            sandboxed
+        })
         .collect();
     let worker = ServeWorker {
         plan: plan.clone(),
@@ -684,7 +689,7 @@ fn run_phase(
 pub fn build_final_text(
     plan: &crate::plan::Plan,
     summary: &crate::pair::Summary,
-    checks: &[String],
+    checks: &[defaults::FileCheck],
     minutes: f64,
     stopped: &Option<String>,
     missing: &[String],
@@ -708,13 +713,25 @@ pub fn build_final_text(
             .collect();
         format!("tasks done: {}", list.join("; "))
     };
-    // A run that ended with no stop has every join Done: its checks passed.
-    // A run that stopped left a join Conflict or Red: its checks failed.
+    // The verdict of each check comes from the run, not from the stop:
+    // passed or failed only for the checks that ran in some join, and one
+    // that never ran in any join is not needed.
     let checks = if checks.is_empty() {
         "checks: none".to_string()
     } else {
-        let result = if stopped.is_none() { "passed" } else { "failed" };
-        format!("checks: {} — {result}", checks.join(", "))
+        let list: Vec<String> = checks
+            .iter()
+            .zip(summary.checks.iter())
+            .map(|(check, end)| {
+                let word = match end {
+                    crate::pair::CheckEnd::Passed => "passed",
+                    crate::pair::CheckEnd::Failed => "failed",
+                    crate::pair::CheckEnd::NotNeeded => "not needed",
+                };
+                format!("{} — {word}", check.run)
+            })
+            .collect();
+        format!("checks: {}", list.join("; "))
     };
     let faults = format!(
         "faults found and fixed: {} reviews, {} fixes",

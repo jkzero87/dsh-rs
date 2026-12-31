@@ -1,7 +1,13 @@
 {
   "checks": [
-    "cargo test --offline -p dsh-pair",
-    "cd app && cargo test --offline"
+    {
+      "run": "cargo test --offline -p dsh-pair",
+      "paths": ["crates/dsh-pair/", "crates/dsh-exec/", "Cargo.toml", "Cargo.lock"]
+    },
+    {
+      "run": "cd app && cargo test --offline",
+      "paths": ["app/", "crates/dsh-guard/"]
+    }
   ],
   "limit_min": 30
 }

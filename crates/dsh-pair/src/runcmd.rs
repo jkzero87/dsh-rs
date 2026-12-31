@@ -10,7 +10,8 @@
 //! user's: it is set in the copies only when git config gives nothing there.
 //! Every option is optional with the default of [`crate::defaults`], and the
 //! positional PLAN is home/plan.json when it is missing: with no --check,
-//! the join checks come from .dsh-pair.json in the repo root.
+//! the join checks come from .dsh-pair.json in the repo root — each a check
+//! that always runs, or one with the paths that decide when a join runs it.
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
@@ -109,7 +110,13 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     let limit = Duration::from_secs(60 * limit_min);
     let checks: Vec<_> = checks
         .iter()
-        .map(|command| sandbox_check(home, command, limit))
+        .map(|check| {
+            let mut sandboxed = sandbox_check(home, &check.run, limit);
+            // A --check value has no paths and always runs; a check of the
+            // file carries its paths.
+            sandboxed.paths = check.paths.clone();
+            sandboxed
+        })
         .collect();
     let worker = PairWorker::new(
         &plan,
@@ -211,10 +218,12 @@ pub(crate) fn write_json_atomic(path: &Path, json: &serde_json::Value, what: &st
 /// [`crate::args`] reads them: an Err naming the second positional when
 /// there are two, an Err naming an unknown option with the usage, and the
 /// usage when a flag's value is missing. The checks: --check given wins and
-/// the file is not read at all; with no --check, the checks of
-/// .dsh-pair.json in the repo root become the join checks, and its
-/// limit_min replaces the default 60 only when --limit-min is not given.
-fn parse(args: &[String]) -> Result<(String, String, String, String, String, Vec<String>, u64, String), String> {
+/// the file is not read at all — those checks have no paths, they always
+/// run; with no --check, the checks of .dsh-pair.json in the repo root
+/// become the join checks, each with the paths of its object when it has
+/// one, and its limit_min replaces the default 60 only when --limit-min is
+/// not given.
+fn parse(args: &[String]) -> Result<(String, String, String, String, String, Vec<crate::defaults::FileCheck>, u64, String), String> {
     let parsed = crate::args::parse_optional(
         args,
         &[
@@ -250,7 +259,18 @@ fn parse(args: &[String]) -> Result<(String, String, String, String, String, Vec
     } else {
         (Vec::new(), None)
     };
-    let checks = if given.is_empty() { file_checks } else { given };
+    let checks = if given.is_empty() {
+        file_checks
+    } else {
+        // A --check value is a check that always runs: no paths.
+        given
+            .into_iter()
+            .map(|run| crate::defaults::FileCheck {
+                run,
+                paths: Vec::new(),
+            })
+            .collect()
+    };
     let limit_min = match crate::args::last_of(&parsed, "--limit-min") {
         Some(v) => v
             .parse()

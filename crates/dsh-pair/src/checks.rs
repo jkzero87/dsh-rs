@@ -29,5 +29,8 @@ pub fn sandbox_check(home: &Path, command: &str, limit: Duration) -> Check {
     Check {
         dir: ".".into(),
         args,
+        // A --check value has no paths: it always runs; the callers of the
+        // checks file set the paths of their checks.
+        paths: Vec::new(),
     }
 }

@@ -97,7 +97,8 @@ pub struct Event {
 }
 
 /// What the run ends with: the board, how many joins, reviews and fixes
-/// ran, the time of each agent, and the reason when the run stopped.
+/// ran, the time of each agent, what each check ended with, and the reason
+/// when the run stopped.
 #[derive(Debug)]
 pub struct Summary {
     /// The board as the run left it.
@@ -112,8 +113,25 @@ pub struct Summary {
     /// agent with no step of any kind; both None when the run emitted no
     /// event.
     pub times: [Option<AgentTime>; 2],
+    /// What each check of the run ended with, in the order pair::run got
+    /// them: a check that never ran in any join, one that ran and never
+    /// failed, and one that failed in a join.
+    pub checks: Vec<CheckEnd>,
     /// The reason when the run stopped; None when it ran to its end.
     pub stopped: Option<String>,
+}
+
+/// What one check of a run ended with: it never ran in any join — a check
+/// with paths the change never needed — it ran and never failed, or it ran
+/// and failed in a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckEnd {
+    /// It never ran in any join.
+    NotNeeded,
+    /// It ran in at least one join and never failed.
+    Passed,
+    /// It failed in at least one join.
+    Failed,
 }
 
 /// The minutes one agent spent in the run: working in write, review and fix
@@ -147,10 +165,14 @@ struct Shared {
     joins: usize,
     reviews: usize,
     fixes: usize,
+    /// Per check, in the order pair::run got them: how many joins ran it,
+    /// and how many of those runs it failed.
+    check_runs: Vec<usize>,
+    check_fails: Vec<usize>,
 }
 
 impl Shared {
-    fn new(board: Board) -> Shared {
+    fn new(board: Board, checks: usize) -> Shared {
         let n = board.len();
         Shared {
             board,
@@ -165,6 +187,8 @@ impl Shared {
             joins: 0,
             reviews: 0,
             fixes: 0,
+            check_runs: vec![0; checks],
+            check_fails: vec![0; checks],
         }
     }
 
@@ -315,7 +339,7 @@ pub fn run(
     limit: Duration,
     on_event: impl Fn(&Event) + Sync,
 ) -> Result<Summary, String> {
-    let lock = Mutex::new(Shared::new(board));
+    let lock = Mutex::new(Shared::new(board, checks.len()));
     let cv = Condvar::new();
     // The on_event of the three threads, wrapped with the Instant recorder:
     // it notes the event, then the caller sees it as before.
@@ -340,14 +364,31 @@ pub fn run(
         reviews,
         fixes,
         stop,
+        check_runs,
+        check_fails,
         ..
     } = lock.into_inner().expect("no thread is left to hold the lock");
+    // What each check ended with: it failed in a join when it failed once;
+    // it passed when it ran in some join and never failed; otherwise it
+    // never ran in any join.
+    let checks = (0..check_runs.len())
+        .map(|i| {
+            if check_fails[i] > 0 {
+                CheckEnd::Failed
+            } else if check_runs[i] > 0 {
+                CheckEnd::Passed
+            } else {
+                CheckEnd::NotNeeded
+            }
+        })
+        .collect();
     Ok(Summary {
         board,
         joins,
         reviews,
         fixes,
         times,
+        checks,
         stopped: stop,
     })
 }
@@ -802,6 +843,16 @@ fn join_thread<E>(
 ) where
     E: Fn(&Event) + Sync,
 {
+    // The report of each check that runs in a join: how many joins ran it
+    // and how many of those runs it failed. The lock is free while the join
+    // runs, so the closure takes it.
+    let report = |index: usize, passed: bool| {
+        let mut st = lock.lock().unwrap();
+        st.check_runs[index] += 1;
+        if !passed {
+            st.check_fails[index] += 1;
+        }
+    };
     loop {
         // Under the lock: check the stop, take the join and turn its line
         // entries into commits. The lock is released before the git runs.
@@ -887,6 +938,7 @@ fn join_thread<E>(
                 .collect::<Vec<Part>>(),
             checks,
             limit,
+            &report,
         );
         {
             let mut st = lock.lock().unwrap();

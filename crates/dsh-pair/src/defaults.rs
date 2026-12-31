@@ -113,12 +113,27 @@ pub const DEFAULT_URL_B: &str = "http://127.0.0.1:8095/v1";
 /// not given and the checks file has no limit_min.
 pub const DEFAULT_LIMIT_MIN: u64 = 60;
 
-/// The checks of `.dsh-pair.json` in the repo root `repo`: the checks,
-/// exactly as --check values would be, and the limit_min that replaces the
-/// default 60 only when --limit-min is not given, None when the file has
-/// none. A missing file means no checks and no limit. A file that exists
-/// but cannot be read or parsed is an Err naming the file path.
-pub fn read_checks(repo: &Path) -> Result<(Vec<String>, Option<u64>), String> {
+/// One check of `.dsh-pair.json`: the command, as a --check value would be,
+/// and the paths of the change that decide when a join runs it. A check
+/// given as a string, and an object with no paths, have none: they always
+/// run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCheck {
+    /// The check command.
+    pub run: String,
+    /// Repo-relative paths: a join runs this check only when a file the join
+    /// changes is the path itself or is inside it ("app/" matches
+    /// "app/src/main.rs", not "apple.txt"). Empty: it always runs.
+    pub paths: Vec<String>,
+}
+
+/// The checks of `.dsh-pair.json` in the repo root `repo`: the checks — a
+/// string is a check that always runs, an object {"run": COMMAND, "paths":
+/// [PATH]} carries its paths — and the limit_min that replaces the default
+/// 60 only when --limit-min is not given, None when the file has none. A
+/// missing file means no checks and no limit. A file that exists but cannot
+/// be read or parsed is an Err naming the file path.
+pub fn read_checks(repo: &Path) -> Result<(Vec<FileCheck>, Option<u64>), String> {
     let path = repo.join(".dsh-pair.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -132,10 +147,52 @@ pub fn read_checks(repo: &Path) -> Result<(Vec<String>, Option<u64>), String> {
         None => {}
         Some(serde_json::Value::Array(items)) => {
             for item in items {
-                match item.as_str() {
-                    Some(command) => checks.push(command.to_string()),
-                    None => {
-                        return Err(format!("{}: a check is not a string", path.display()));
+                match item {
+                    serde_json::Value::String(command) => checks.push(FileCheck {
+                        run: command.clone(),
+                        paths: Vec::new(),
+                    }),
+                    serde_json::Value::Object(_) => {
+                        let run = match item.get("run") {
+                            Some(serde_json::Value::String(run)) => run.clone(),
+                            _ => {
+                                return Err(format!(
+                                    "{}: a check object needs a run string",
+                                    path.display()
+                                ));
+                            }
+                        };
+                        let paths = match item.get("paths") {
+                            None => Vec::new(),
+                            Some(serde_json::Value::Array(items)) => {
+                                let mut paths = Vec::new();
+                                for p in items {
+                                    match p.as_str() {
+                                        Some(p) => paths.push(p.to_string()),
+                                        None => {
+                                            return Err(format!(
+                                                "{}: a check path is not a string",
+                                                path.display()
+                                            ));
+                                        }
+                                    }
+                                }
+                                paths
+                            }
+                            Some(_) => {
+                                return Err(format!(
+                                    "{}: a check paths is not a list",
+                                    path.display()
+                                ));
+                            }
+                        };
+                        checks.push(FileCheck { run, paths });
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{}: a check is not a string or an object",
+                            path.display()
+                        ));
                     }
                 }
             }

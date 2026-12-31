@@ -165,7 +165,7 @@ fn the_defaults_are_pure() {
     assert_eq!(dsh_pair::defaults::DEFAULT_LIMIT_MIN, 60);
 }
 
-/// A good .dsh-pair.json: the checks, exactly as --check values would be,
+/// A good .dsh-pair.json: the checks, each a string check with no paths,
 /// and the limit_min.
 #[test]
 fn the_checks_file_is_read() {
@@ -179,11 +179,60 @@ fn the_checks_file_is_read() {
     assert_eq!(
         checks,
         vec![
-            "cargo test --offline -p dsh-pair".to_string(),
-            "cd app && cargo test --offline".to_string()
+            dsh_pair::defaults::FileCheck {
+                run: "cargo test --offline -p dsh-pair".to_string(),
+                paths: vec![],
+            },
+            dsh_pair::defaults::FileCheck {
+                run: "cd app && cargo test --offline".to_string(),
+                paths: vec![],
+            },
         ]
     );
     assert_eq!(limit, Some(30));
+}
+
+/// The two forms of a check — the string, which always runs, and the object
+/// {"run", "paths"}, whose object with no paths also always runs — and the
+/// wrong ones: an object with no run, a run that is not a string, paths
+/// that are not a list, a path that is not a string, and an item that is
+/// neither a string nor an object. Every Err names the file path.
+#[test]
+fn a_check_is_a_string_or_an_object_with_paths() {
+    let t = Temp::new("checks-forms");
+    let path = t.repo().join(".dsh-pair.json");
+    std::fs::write(
+        &path,
+        r#"{"checks": [
+            "cargo test --offline",
+            {"run": "cd app && cargo test --offline", "paths": ["app/", "crates/dsh-guard/"]},
+            {"run": "cargo test --offline -p dsh-pair"}
+        ]}"#,
+    )
+    .unwrap();
+    let (checks, _) = dsh_pair::defaults::read_checks(t.repo()).unwrap();
+    assert_eq!(checks.len(), 3);
+    // The string: no paths, it always runs.
+    assert_eq!(checks[0].run, "cargo test --offline");
+    assert!(checks[0].paths.is_empty());
+    // The object with paths: its paths, as they are.
+    assert_eq!(checks[1].run, "cd app && cargo test --offline");
+    assert_eq!(checks[1].paths, vec!["app/", "crates/dsh-guard/"]);
+    // The object with no paths: it always runs, its paths are empty.
+    assert_eq!(checks[2].run, "cargo test --offline -p dsh-pair");
+    assert!(checks[2].paths.is_empty());
+    let want = path.display().to_string();
+    for bad in [
+        r#"{"checks": [{"paths": ["app/"]}]}"#,
+        r#"{"checks": [{"run": 5, "paths": ["app/"]}]}"#,
+        r#"{"checks": [{"run": "x", "paths": "app/"}]}"#,
+        r#"{"checks": [{"run": "x", "paths": [5]}]}"#,
+        r#"{"checks": [5]}"#,
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        let err = dsh_pair::defaults::read_checks(t.repo()).unwrap_err();
+        assert!(err.contains(&want), "the path is not named: {err}");
+    }
 }
 
 /// A missing file means no checks and no limit.

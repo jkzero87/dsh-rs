@@ -320,6 +320,7 @@ fn a_check_that_fails_once_gives_its_tail_to_the_fix_then_it_joins() {
                 counter.display()
             ),
         ],
+        paths: vec![],
     };
     let base = git(&main_repo, &["rev-parse", "HEAD"])
         .trim()
@@ -753,6 +754,7 @@ fn a_failed_join_gives_the_note_and_a_review_with_faults_does_not() {
             "if [ -f fail.marker ]; then echo marker present >&2; exit 1; else exit 0; fi"
                 .into(),
         ],
+        paths: vec![],
     };
     let (_saw, on_event) = events();
     let summary = run(

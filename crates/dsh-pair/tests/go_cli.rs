@@ -1165,3 +1165,61 @@ fn sigterm_during_a_step_still_prints_the_final_line_and_exits() {
     // The process exits: the Err of main, exit 1.
     assert_eq!(status.code(), Some(1), "the process did not exit");
 }
+/// The final text of a run: every check carries the verdict of the run —
+/// passed for the check that ran in some join and never failed, not needed
+/// for the check no join ever needed — not one verdict for the whole line.
+#[test]
+fn the_final_text_lists_a_check_that_never_ran_as_not_needed() {
+    let plan = dsh_pair::plan::Plan::parse(
+        r#"{"goal": "ship", "tasks": [{"title": "one", "request": "r", "files": ["a.txt"], "minutes": 1, "review": false}]}"#,
+    )
+    .unwrap();
+    let summary = dsh_pair::pair::Summary {
+        board: dsh_pair::Board::new(),
+        joins: 0,
+        reviews: 0,
+        fixes: 0,
+        times: [None, None],
+        checks: vec![
+            dsh_pair::pair::CheckEnd::NotNeeded,
+            dsh_pair::pair::CheckEnd::Passed,
+        ],
+        stopped: None,
+    };
+    let checks = vec![
+        dsh_pair::defaults::FileCheck {
+            run: "cargo test --offline -p dsh-pair".to_string(),
+            paths: vec!["crates/dsh-pair/".to_string()],
+        },
+        dsh_pair::defaults::FileCheck {
+            run: "cd app && cargo test --offline".to_string(),
+            paths: vec!["app/".to_string()],
+        },
+    ];
+    let text = dsh_pair::gocmd::build_final_text(&plan, &summary, &checks, 1.0, &None, &[]);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("checks:"))
+        .unwrap_or_else(|| panic!("no checks line in: {text}"));
+    assert_eq!(
+        line,
+        "checks: cargo test --offline -p dsh-pair — not needed; \
+         cd app && cargo test --offline — passed"
+    );
+    // A run that stopped does not change the verdict of a check that never
+    // ran: the line still says not needed.
+    let summary = dsh_pair::pair::Summary {
+        stopped: Some("a join conflicted".to_string()),
+        ..summary
+    };
+    let text = dsh_pair::gocmd::build_final_text(&plan, &summary, &checks, 1.0, &summary.stopped, &[]);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("checks:"))
+        .unwrap_or_else(|| panic!("no checks line in: {text}"));
+    assert_eq!(
+        line,
+        "checks: cargo test --offline -p dsh-pair — not needed; \
+         cd app && cargo test --offline — passed"
+    );
+}

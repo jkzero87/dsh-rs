@@ -18,8 +18,9 @@
 //! [`Hands::show`] and [`Hands::hide`] are a review: the reviewer checks out
 //! the other agent's commit detached, reads its diff, then goes back to its
 //! own branch main. [`Hands::join`] cherry-picks the first commits of a line
-//! into the join clone on top of what main has now, runs every check there,
-//! and only then fast-forwards the main repo's branch main.
+//! into the join clone on top of what main has now, runs the checks the
+//! change needs there, and only then fast-forwards the main repo's branch
+//! main.
 //!
 //! Always the other copy's branch main is read, never its HEAD: that agent
 //! may be reviewing, with its copy detached on another commit.
@@ -42,13 +43,18 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// One check a join runs, in order, inside the join copy.
+/// One check a join may run, in order, inside the join copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
     /// Where the check runs; inside the join copy.
     pub dir: PathBuf,
     /// args[0] is the program, the rest its arguments.
     pub args: Vec<String>,
+    /// The paths of the change that decide when a join runs this check: a
+    /// join runs it only when a file the join changes is one of these paths
+    /// or inside one. Empty — a --check value and a string check — always
+    /// runs.
+    pub paths: Vec<String>,
 }
 
 /// How a join ends.
@@ -326,10 +332,15 @@ impl Hands {
     ///    the cherry-pick. `--allow-empty --keep-redundant-commits` keep a
     ///    commit whose change is already in main from stopping the pick as
     ///    empty.
-    /// 3. Run each check in order, its output appended to home/join.log.
-    ///    The first that fails stops with [`Joined::Red`], with the last
-    ///    4000 characters. A check that passes `limit` is Red too: it runs
-    ///    in its own process group, which is killed with
+    /// 3. Run the checks the change needs, in order, their output appended
+    ///    to home/join.log. The change is the files the join changes against
+    ///    main: a check with paths runs only when one of those files is its
+    ///    path or inside it, a check with none always runs, and when a
+    ///    changed file is in the paths of no check every check runs. Each
+    ///    check that runs reports to `report` — its index and whether it
+    ///    passed. The first that fails stops with [`Joined::Red`], with the
+    ///    last 4000 characters. A check that passes `limit` is Red too: it
+    ///    runs in its own process group, which is killed with
     ///    `kill -KILL -- -<pid>`.
     /// 4. The main repo must be on branch main with no uncommitted changes
     ///    in tracked files, else [`Joined::Blocked`]. Then fetch the joined
@@ -344,6 +355,7 @@ impl Hands {
         parts: &[Part],
         checks: &[Check],
         limit: Duration,
+        report: &dyn Fn(usize, bool),
     ) -> Result<Joined, String> {
         let join_dir = self.home.join("join");
         let log = self.home.join("join.log");
@@ -414,13 +426,27 @@ impl Hands {
                 }
             }
             let joined = head(&join_dir)?;
-            // 3. The checks, in order; the first that fails stops.
-            for check in checks {
+            // The files this join changes against main: the diff from what
+            // main had at the start of this attempt to the joined head.
+            let changed = git(&join_dir, &["diff", "--name-only", &base, &joined])?;
+            let changed: Vec<String> = changed
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            // 3. The checks the change needs, in order; the first that fails
+            // stops.
+            let needed = checks_to_run(checks, &changed);
+            for (index, check) in checks.iter().enumerate() {
+                if !needed.contains(&index) {
+                    continue;
+                }
                 if check.args.is_empty() {
                     return Err("a check needs at least its program in args[0]".to_string());
                 }
                 let from = log_len(&log);
                 let passed = run_check(&join_dir, &log, check, limit)?;
+                report(index, passed);
                 if !passed {
                     let tail = tail_of(&log, from);
                     return Ok(Joined::Red {
@@ -467,6 +493,7 @@ impl Hands {
         tip: &str,
         checks: &[Check],
         limit: Duration,
+        report: &dyn Fn(usize, bool),
     ) -> Result<Joined, String> {
         self.join_parts(
             &[Part {
@@ -477,7 +504,45 @@ impl Hands {
             }],
             checks,
             limit,
+            report,
         )
+    }
+}
+
+/// The indices of the checks a join of `changed` files runs, in order: a
+/// check with no paths always runs; a check with paths runs only when a
+/// changed file is its path or inside one; and when a changed file is in
+/// the paths of no check, for safety every check runs.
+fn checks_to_run(checks: &[Check], changed: &[String]) -> Vec<usize> {
+    let covers = |file: &str| {
+        checks
+            .iter()
+            .any(|c| c.paths.iter().any(|p| path_covers(p, file)))
+    };
+    if changed.iter().any(|f| !covers(f)) {
+        return (0..checks.len()).collect();
+    }
+    (0..checks.len())
+        .filter(|&i| {
+            checks[i].paths.is_empty()
+                || checks[i]
+                    .paths
+                    .iter()
+                    .any(|p| changed.iter().any(|f| path_covers(p, f)))
+        })
+        .collect()
+}
+
+/// True when `file` is `pattern` itself or inside it: "app/" matches
+/// "app/src/main.rs", not "apple.txt"; "Cargo.toml" matches "Cargo.toml".
+fn path_covers(pattern: &str, file: &str) -> bool {
+    if file == pattern {
+        return true;
+    }
+    if pattern.ends_with('/') {
+        file.starts_with(pattern)
+    } else {
+        file.starts_with(&format!("{pattern}/"))
     }
 }
 
