@@ -34,6 +34,12 @@ const EYE_R: f32 = 3.6;
 /// One turn every 9 seconds (Juan 2026-12-28).
 pub const TURN_PERIOD: Duration = Duration::from_secs(9);
 
+/// The two temperature limits of the symbol at the right of the digits
+/// (Juan 2026-12-30): at or below [`TEMP_ICE_MAX`] the ice crystal, at or
+/// above [`TEMP_FIRE_MIN`] the flame, the degree sign in between.
+const TEMP_ICE_MAX: u32 = 42;
+const TEMP_FIRE_MIN: u32 = 70;
+
 /// The memory ring's fill fraction for a card: `used / total`, clamped to
 /// 0..1 (0 when the total is 0). The fill starts at the bottom and climbs
 /// to the top by this fraction of its half.
@@ -44,8 +50,8 @@ pub fn ring_fill_fraction(used_mb: u32, total_mb: u32) -> f32 {
     (used_mb as f32 / total_mb as f32).clamp(0.0, 1.0)
 }
 
-/// Whether a card is hot: at or above 80 degrees. The eye turns and the
-/// temperature text takes [`theme::nn_gpu_hot`].
+/// Whether a card is hot: at or above 80 degrees. The eye turns; the
+/// temperature digits take [`theme::temp_color`] whatever the limit.
 pub fn is_hot(temp_c: u32) -> bool {
     temp_c >= 80
 }
@@ -347,17 +353,19 @@ fn paint(window: &mut Window, origin: Point<Pixels>, angle: f32, apart: bool, c1
 }
 
 /// One temperature box of the yin-yang cell (Juan 2026-12-30): 62 px wide,
-/// the full height, at `left`. The digits — 34 px bold, line height 34 px —
-/// are centred both ways in the box; the degree sign hangs at the right of
-/// them, absolutely positioned at their top edge in 20 px, so it never moves
-/// them. The box writes its bounds into the probe under `id`.
+/// the full height, at `left`. The digits — 34 px bold, line height 34 px,
+/// in [`theme::temp_color`] of `temp_c` — are centred both ways in the box;
+/// the symbol hangs at the right of them, absolutely positioned, so it never
+/// moves them (see [`temp_symbol`]). The box writes its bounds into the
+/// probe under `id`.
 fn temp_box(
     left: f32,
-    digits: String,
-    color: Hsla,
+    temp_c: u32,
     id: &'static str,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> gpui::Stateful<Div> {
+    let digits = temp_c.to_string();
+    let color = theme::temp_color(temp_c);
     div()
         .id(id)
         .absolute()
@@ -383,17 +391,54 @@ fn temp_box(
                 .font_weight(FontWeight::BOLD)
                 .text_color(color)
                 .child(digits)
-                .child(
-                    div()
-                        .absolute()
-                        .left_full()
-                        .top_0()
-                        .text_size(px(20.))
-                        .line_height(px(25.))
-                        .text_color(color)
-                        .child("°"),
-                ),
+                .child(temp_symbol(temp_c, color)),
         )
+}
+
+/// The symbol at the right of the digits, absolutely positioned 2 px at
+/// their left so it never moves them (Juan 2026-12-30): the ice crystal at
+/// or below [`TEMP_ICE_MAX`], the flame at or above [`TEMP_FIRE_MIN`], the
+/// degree sign in the colour of the digits in between.
+fn temp_symbol(temp_c: u32, color: Hsla) -> AnyElement {
+    if temp_c <= TEMP_ICE_MAX {
+        div()
+            .absolute()
+            .left_full()
+            .top(px(6.))
+            .ml(px(2.))
+            .child(
+                img("temp_ice.svg")
+                    .w(px(15.))
+                    .h(px(15.))
+                    .object_fit(ObjectFit::Contain)
+                    .with_fallback(|| div().into_any_element()),
+            )
+            .into_any_element()
+    } else if temp_c >= TEMP_FIRE_MIN {
+        div()
+            .absolute()
+            .left_full()
+            .top(px(2.))
+            .ml(px(2.))
+            .child(
+                img("temp_fire.svg")
+                    .w(px(14.))
+                    .h(px(19.))
+                    .object_fit(ObjectFit::Contain)
+                    .with_fallback(|| div().into_any_element()),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .absolute()
+            .left_full()
+            .top_0()
+            .text_size(px(20.))
+            .line_height(px(25.))
+            .text_color(color)
+            .child("°")
+            .into_any_element()
+    }
 }
 
 /// The yin-yang cell (Juan 2026-12-28, text reworked 2026-12-30): 400 x
@@ -408,21 +453,8 @@ pub fn yinyang_cell(
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> gpui::Stateful<Div> {
     // The text values, read from the cards before they move into the canvas
-    // closure.
-    let temp1 = if is_hot(card1.temp_c) {
-        theme::nn_gpu_hot()
-    } else {
-        theme::nn_ink()
-    };
-    let temp2 = if is_hot(card2.temp_c) {
-        theme::nn_gpu_hot()
-    } else {
-        theme::nn_ink()
-    };
-    // The digits alone: the degree sign is a separate absolutely positioned
-    // element of the box, so it cannot move them.
-    let temp1_str = card1.temp_c.to_string();
-    let temp2_str = card2.temp_c.to_string();
+    // closure. The temperature boxes take the cards' temperatures and pick
+    // their own colour and symbol.
     let used1 = format!("{:.1}", f64::from(card1.used_mb) / 1024.0);
     let used2 = format!("{:.1}", f64::from(card2.used_mb) / 1024.0);
     let (agent_a, agent_b) = agent_pair_colors();
@@ -547,8 +579,8 @@ pub fn yinyang_cell(
         .child(canvas_el)
         .child(left_block)
         .child(right_block)
-        .child(temp_box(102., temp1_str, temp1, "gpu-temp-0", probe))
-        .child(temp_box(236., temp2_str, temp2, "gpu-temp-1", probe))
+        .child(temp_box(102., card1.temp_c, "gpu-temp-0", probe))
+        .child(temp_box(236., card2.temp_c, "gpu-temp-1", probe))
 }
 
 #[cfg(test)]
