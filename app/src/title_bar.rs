@@ -408,12 +408,9 @@ impl ChatView {
                 };
                 let used_gb = f64::from(card.used_mb) / 1024.;
                 let total_gb = f64::from(card.total_mb) / 1024.;
-                // A card at or above 80 degrees paints its temperature hot.
-                let temp_color = if card.temp_c >= 80 {
-                    theme::nn_gpu_hot()
-                } else {
-                    theme::nn_ink()
-                };
+                // The temperature paints its own colour along the cold-to-hot
+                // stops (Juan 2026-12-30).
+                let temp_tint = theme::temp_color(card.temp_c);
                 let fill_fraction = if card.total_mb > 0 {
                     card.used_mb as f32 / card.total_mb as f32
                 } else {
@@ -463,7 +460,7 @@ impl ChatView {
                                 div()
                                     .text_size(px(18.))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(temp_color)
+                                    .text_color(temp_tint)
                                     .child(format!("{}°", card.temp_c)),
                             ),
                     )

@@ -206,6 +206,42 @@ pub fn nn_gpu_hot() -> Hsla {
     Hsla::from(rgb(0xD9A441))
 }
 
+/// The temperature of a card paints its colour (Juan 2026-12-30): a straight
+/// line per RGB channel between the stops 35 -> `#4DA3FF`, 50 -> `#5FD3C4`,
+/// 62 -> `#FFD24D`, 72 -> `#FF8A3D`, 82 -> `#FF3B30`. Below 35 the first
+/// colour, above 82 the last one.
+pub fn temp_color(temp_c: u32) -> Hsla {
+    const STOPS: [(u32, u32); 5] = [
+        (35, 0x4DA3FF),
+        (50, 0x5FD3C4),
+        (62, 0xFFD24D),
+        (72, 0xFF8A3D),
+        (82, 0xFF3B30),
+    ];
+    if temp_c <= STOPS[0].0 {
+        return Hsla::from(rgb(STOPS[0].1));
+    }
+    if temp_c >= STOPS[4].0 {
+        return Hsla::from(rgb(STOPS[4].1));
+    }
+    for pair in STOPS.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if temp_c <= t1 {
+            let span = f64::from(t1 - t0);
+            let mix = |shift: u32| {
+                let a = f64::from((c0 >> shift) & 0xFF);
+                let b = f64::from((c1 >> shift) & 0xFF);
+                let f = f64::from(temp_c - t0) / span;
+                (a + (b - a) * f).round() as u32
+            };
+            let mixed = (mix(16) << 16) | (mix(8) << 8) | mix(0);
+            return Hsla::from(rgb(mixed));
+        }
+    }
+    unreachable!()
+}
+
 /// New-session button, the bigger one (Juan 2026-12-24): the fill stays
 /// `#0A0308` at alpha `0xEB` (Neon over darkness — it was the magenta
 /// tint `#FF2E8812` before that). The border goes full `#FF2E88` (it was
@@ -1073,9 +1109,9 @@ mod tests {
         register_embedded_fonts, dock_bg_top, dock_cell_context_color, dock_cell_context_tint,
         dock_cell_muted,
         dock_cell_speed_color, dock_cell_speed_tint, dock_send_bg, dock_stop_bg, dock_tag_bg,
-        dock_tag_text, dock_textbox_bg, DOSSIS_FAMILY, MONO,
+        dock_tag_text, dock_textbox_bg, temp_color, DOSSIS_FAMILY, MONO,
     };
-    use gpui::{font, px, FontWeight, Hsla, TextSystem};
+    use gpui::{font, px, rgb, FontWeight, Hsla, TextSystem};
     use std::sync::OnceLock;
 
     // Design task step 1: the embedded fonts. These need a real text system —
@@ -1413,5 +1449,23 @@ mod tests {
                 ratio
             );
         }
+    }
+
+    // Juan 2026-12-30: `temp_color` walks the stops linearly per RGB channel.
+    // Hsla has no PartialEq, so equality compares the four channels; `rgb`
+    // builds the expected colour from the same hex the stops use.
+    #[test]
+    fn temp_color_walks_the_stops() {
+        let key = |c: Hsla| (c.h, c.s, c.l, c.a);
+        let expect = |hex: u32| key(Hsla::from(rgb(hex)));
+        // Below the first stop and above the last stop clamp.
+        assert_eq!(key(temp_color(20)), expect(0x4DA3FF), "20 clamps cold");
+        assert_eq!(key(temp_color(35)), expect(0x4DA3FF), "35 is the cold stop");
+        assert_eq!(key(temp_color(82)), expect(0xFF3B30), "82 is the hot stop");
+        assert_eq!(key(temp_color(95)), expect(0xFF3B30), "95 clamps hot");
+        // 42 sits between the 35 and 50 stops, so it matches neither.
+        let mid = key(temp_color(42));
+        assert_ne!(mid, expect(0x4DA3FF), "42 equals the 35 stop colour");
+        assert_ne!(mid, expect(0x5FD3C4), "42 equals the 50 stop colour");
     }
 }
