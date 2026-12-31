@@ -111,13 +111,96 @@ fn start_line(lines: &[&str], i: usize) -> usize {
     s
 }
 
+/// True when the line defines a const, static or type: an item without
+/// braces to close, whose end is a ";" and not "}".
+fn is_value_item(line: &str) -> bool {
+    let mut rest = line.trim_start();
+    loop {
+        let mut stripped = false;
+        for m in MODIFIERS {
+            if let Some(r) = strip_word(rest, m) {
+                rest = r.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    ["const", "static", "type"]
+        .iter()
+        .any(|kw| strip_word(rest, kw).is_some())
+}
+
+/// The line that ends a const, static or type: the first line, from the
+/// definition line on, that ends with ";" outside a string; the line that
+/// closes a multi-line string is that line. When none is found, the last
+/// line.
+fn value_end(lines: &[&str], i: usize) -> usize {
+    let mut plain = false;
+    let mut raw: Option<usize> = None;
+    for j in i..lines.len() {
+        let l: Vec<char> = lines[j].chars().collect();
+        let mut k = 0;
+        while k < l.len() {
+            if let Some(n) = raw {
+                if l[k] == '"' {
+                    let mut h = 0;
+                    while k + 1 + h < l.len() && l[k + 1 + h] == '#' {
+                        h += 1;
+                    }
+                    if h == n {
+                        raw = None;
+                        k += 1 + h;
+                        continue;
+                    }
+                }
+                k += 1;
+            } else if plain {
+                if l[k] == '\\' {
+                    k += 2;
+                } else if l[k] == '"' {
+                    plain = false;
+                }
+                k += 1;
+            } else if l[k] == '"' {
+                plain = true;
+                k += 1;
+            } else if l[k] == 'r' {
+                let mut h = 0;
+                while k + 1 + h < l.len() && l[k + 1 + h] == '#' {
+                    h += 1;
+                }
+                if k + 1 + h < l.len() && l[k + 1 + h] == '"' {
+                    raw = Some(h);
+                    k += 2 + h;
+                } else {
+                    k += 1;
+                }
+            } else {
+                k += 1;
+            }
+        }
+        if !plain && raw.is_none() && lines[j].trim_end().ends_with(';') {
+            return j;
+        }
+    }
+    lines.len() - 1
+}
+
 /// The last line of the item: the definition line when it ends with ";" or
-/// closes its own braces, otherwise the first later line that is the same
-/// indentation plus "}" or "};", or the last line when none is found.
+/// closes its own braces; for a const, static or type that does not end on
+/// its definition line, the first line that ends with ";" outside a string;
+/// otherwise the first later line that is the same indentation plus "}" or
+/// "};", or the last line when none is found.
 fn end_line(lines: &[&str], i: usize) -> usize {
     let def = lines[i].trim_end();
     if def.ends_with(';') || def.ends_with('}') {
         return i;
+    }
+    if is_value_item(lines[i]) {
+        return value_end(lines, i);
     }
     let indent = lines[i].len() - lines[i].trim_start().len();
     for j in i + 1..lines.len() {
@@ -132,14 +215,15 @@ fn end_line(lines: &[&str], i: usize) -> usize {
 /// One thing that changed between two texts: the name of the item and its
 /// shape, the signature of a fn or the whole item of a struct, enum, trait,
 /// const, static or type, or "removed" when the item is gone.
+#[derive(Debug)]
 pub struct Change {
     pub name: String,
     pub shape: String,
 }
 
 /// The items one text defines, in the order of their definition lines: the
-/// name and the line of the definition. Items inside a `mod tests` block are
-/// left out.
+/// name and the line of the definition. Items inside a `mod tests` block and
+/// fns with a `#[test]` or `#[...::test]` attribute above them are left out.
 fn items(lines: &[&str]) -> Vec<(String, usize)> {
     let ranges = test_ranges(lines);
     let mut out = Vec::new();
@@ -148,10 +232,43 @@ fn items(lines: &[&str]) -> Vec<(String, usize)> {
             continue;
         }
         if let Some(name) = defined_name(l) {
+            if is_test_fn(lines, i) {
+                continue;
+            }
             out.push((name, i));
         }
     }
     out
+}
+
+/// True when the line at `i` defines a fn with a `#[test]` or
+/// `#[...::test]` attribute among the lines just above it.
+fn is_test_fn(lines: &[&str], i: usize) -> bool {
+    let mut rest = lines[i].trim_start();
+    loop {
+        let mut stripped = false;
+        for m in MODIFIERS {
+            if let Some(r) = strip_word(rest, m) {
+                rest = r.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if strip_word(rest, "fn").is_none() {
+        return false;
+    }
+    let s = start_line(lines, i);
+    (s..i).any(|j| {
+        let Some(inner) = lines[j].trim_start().strip_prefix("#[") else {
+            return false;
+        };
+        let inner = inner.trim_end().trim_end_matches(']');
+        inner == "test" || inner.ends_with("::test")
+    })
 }
 
 /// The line ranges of the `mod tests` blocks, first and last line of each,
@@ -272,8 +389,9 @@ fn shape(lines: &[&str], i: usize) -> String {
 
 /// The items that differ between two texts: the names that are new, that
 /// have another shape or that are gone, in the order of `after`, the gone
-/// ones last. A fn where only the body changed is not in it. A name defined
-/// more than once in one of the two texts is left out.
+/// ones last. A fn where only the body changed is not in it, and neither is
+/// a fn with a `#[test]` attribute above it. A name defined more than once
+/// in one of the two texts is left out.
 pub fn changes(before: &str, after: &str) -> Vec<Change> {
     let bl: Vec<&str> = before.lines().collect();
     let al: Vec<&str> = after.lines().collect();
@@ -332,16 +450,20 @@ fn git(repo: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// The items that differ between `commit` and HEAD: for each .rs file the
-/// diff names, `changes` of `git show <commit>:<file>` and `git show
-/// HEAD:<file>`. A file missing on one side is an empty text. A git error
-/// gives an empty list.
+/// diff names, none of them under a `tests/` folder, `changes` of `git show
+/// <commit>:<file>` and `git show HEAD:<file>`. A file missing on one side
+/// is an empty text. A git error gives an empty list.
 pub fn changes_since(copy: &Path, commit: &str) -> Vec<Change> {
     let listed = match git(copy, &["diff", "--name-only", commit, "HEAD"]) {
         Some(s) => s,
         None => return Vec::new(),
     };
     let mut out = Vec::new();
-    for file in listed.lines().filter(|f| f.ends_with(".rs")) {
+    for file in listed
+        .lines()
+        .filter(|f| f.ends_with(".rs"))
+        .filter(|f| !f.split('/').any(|part| part == "tests"))
+    {
         let before_spec = format!("{commit}:{file}");
         let after_spec = format!("HEAD:{file}");
         let before = git(copy, &["show", before_spec.as_str()]).unwrap_or_default();
@@ -423,6 +545,20 @@ mod tests {
         );
         assert_eq!(got[1].name, "LIMIT");
         assert_eq!(got[1].shape, "removed");
+    }
+
+    #[test]
+    fn a_multi_line_const_and_a_test_fn_carry_no_noise() {
+        // Two constants in a row, the first over several lines, and one
+        // test function: USAGE keeps its own shape and does not take the
+        // next item, LIMIT changes only in its value, and the fn with the
+        // #[test] attribute is left out on both sides.
+        let before = "pub const USAGE: &str = \"first\nsecond\";\npub const LIMIT: u32 = 3;\n\n#[test]\nfn limit_works() {\n    assert_eq!(LIMIT, 3);\n}\n";
+        let after = "pub const USAGE: &str = \"first\nsecond\";\npub const LIMIT: u32 = 4;\n";
+        let got = changes(before, after);
+        assert_eq!(got.len(), 1, "expected LIMIT only, got: {got:?}");
+        assert_eq!(got[0].name, "LIMIT");
+        assert_eq!(got[0].shape, "pub const LIMIT: u32 = 4;");
     }
 
     #[test]
