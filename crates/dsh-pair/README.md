@@ -151,7 +151,8 @@ object `{"run": "COMMAND", "paths": ["PATH", ...]}`: a join runs it only
 when a file the join changes is that path itself or inside one —
 `"app/"` matches `"app/src/main.rs"`, not `"apple.txt"`. An object with no
 paths runs like a string: always. When a file the join changes is in the
-paths of no check, every check runs, for safety. A check given with
+paths of no check, every check runs, for safety — a `.md` file excepted, so
+a change of notes alone runs no test. A check given with
 `run --check` always runs, whatever the file says.
 
 The same file carries an `after` list, read with the same code: the same two

@@ -2,7 +2,7 @@
 //! One test per duty of the hands — the copies, the line on top of main,
 //! the review, the join with its checks.
 
-use dsh_pair::hands::{Check, Hands, Joined, Part};
+use dsh_pair::hands::{Check, Hands, Joined, Part, checks_to_run};
 use dsh_pair::Agent;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -606,6 +606,37 @@ fn a_file_outside_every_path_runs_all_the_checks() {
         "the first check did not run: {log}"
     );
     assert!(!main_repo.join("other").exists());
+}
+
+// A `.md` notes file in the paths of no check runs no test; with a file of
+// a check only that check runs; any other file outside every path runs all.
+#[test]
+fn notes_alone_run_no_test() {
+    let checks = vec![
+        Check {
+            dir: ".".into(),
+            args: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            paths: vec!["app/".into()],
+        },
+        Check {
+            dir: ".".into(),
+            args: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            paths: vec!["crates/dsh-pair/".into()],
+        },
+    ];
+    let changed = |fs: &[&str]| fs.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    // "RESULTS.md" alone: in the paths of no check, but notes run no test.
+    assert!(checks_to_run(&checks, &changed(&["RESULTS.md"])).is_empty());
+    // A note with a file of the first check: only the first check runs.
+    assert_eq!(
+        checks_to_run(&checks, &changed(&["RESULTS.md", "app/x.rs"])),
+        vec![0]
+    );
+    // Any other file outside every path runs every check, for safety.
+    assert_eq!(
+        checks_to_run(&checks, &changed(&["other.txt"])),
+        vec![0, 1]
+    );
 }
 
 #[test]

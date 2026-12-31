@@ -336,7 +336,8 @@ impl Hands {
     ///    to home/join.log. The change is the files the join changes against
     ///    main: a check with paths runs only when one of those files is its
     ///    path or inside it, a check with none always runs, and when a
-    ///    changed file is in the paths of no check every check runs. Each
+    ///    changed file is in the paths of no check every check runs, save a
+    ///    `.md` file, which runs no test. Each
     ///    check that runs reports to `report` — its index and whether it
     ///    passed. The first that fails stops with [`Joined::Red`], with the
     ///    last 4000 characters. A check that passes `limit` is Red too: it
@@ -512,15 +513,16 @@ impl Hands {
 /// The indices of the checks a join of `changed` files runs, in order: a
 /// check with no paths always runs; a check with paths runs only when a
 /// changed file is its path or inside one; and when a changed file is in
-/// the paths of no check, for safety every check runs. `go` reuses this for
-/// the "after" list of `.dsh-pair.json`, so only `paths` is read.
+/// the paths of no check, for safety every check runs, save a `.md` file:
+/// notes alone run no test. `go` reuses this for the "after" list of
+/// `.dsh-pair.json`, so only `paths` is read.
 pub fn checks_to_run(checks: &[Check], changed: &[String]) -> Vec<usize> {
     let covers = |file: &str| {
         checks
             .iter()
             .any(|c| c.paths.iter().any(|p| path_covers(p, file)))
     };
-    if changed.iter().any(|f| !covers(f)) {
+    if changed.iter().any(|f| !covers(f) && !f.ends_with(".md")) {
         return (0..checks.len()).collect();
     }
     (0..checks.len())
