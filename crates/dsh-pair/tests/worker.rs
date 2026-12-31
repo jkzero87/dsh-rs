@@ -21,7 +21,7 @@ fn write_prompt_has_the_brief_and_the_house_rules() {
     let brief = plan().brief(0);
     let prompt = write_prompt(&brief);
     assert!(prompt.contains(&brief));
-    assert!(prompt.contains("Run the tests of what you touch, unless your task says not to run them."));
+    assert!(prompt.contains("Run only the test files of what you changed, with cargo test -p CRATE --test NAME or a test name as filter; never the whole crate and never the whole workspace, because the program runs the checks when it joins your piece."));
     assert!(prompt.contains("Commit your work."));
     assert!(prompt.contains("Do not push."));
 }

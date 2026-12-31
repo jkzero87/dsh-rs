@@ -121,7 +121,7 @@ impl Worker for PairWorker {
 /// The prompt of a write: the brief plus the rules of the house.
 pub fn write_prompt(brief: &str) -> String {
     format!(
-        "{brief}\n\nRULES OF THE HOUSE\nRun the tests of what you touch, unless your task says not to run them. Commit your work. Do not push."
+        "{brief}\n\nRULES OF THE HOUSE\nRun only the test files of what you changed, with cargo test -p CRATE --test NAME or a test name as filter; never the whole crate and never the whole workspace, because the program runs the checks when it joins your piece. Commit your work. Do not push."
     )
 }
 
