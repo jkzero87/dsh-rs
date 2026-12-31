@@ -68,8 +68,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     ClipboardEntry, ClipboardItem, Context, ExternalPaths, FileDropEvent, Hsla, Image, ImageFormat,
-    InputEvent as _, IntoElement, PathBuilder, Point, ParentElement, Render, StyleRefinement,
-    Styled, canvas, div, font, img, point, FontWeight, TextSystem,
+    InputEvent as _, IntoElement, PathBuilder, Point, ParentElement, Render, ScrollDelta,
+    StyleRefinement, Styled, canvas, div, font, img, point, FontWeight, TextSystem,
 };
 use gpui_kit::component::input::Paste as InputPaste;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt, TestWindowExt};
@@ -8772,6 +8772,82 @@ async fn a_click_outside_the_settings_card_closes_it_and_inside_leaves_it_open(
     assert!(
         cx.update(|app| view.update(app, |v, _| v.settings_open)),
         "a click inside the card closed Settings"
+    );
+}
+
+/// Settings fix (Juan 2026-12-30): the title row stays fixed at the top of
+/// the card while only the list of options scrolls under it. At 960x700 with
+/// Settings open, scrolling the inner list to the bottom moves the list's
+/// first section and leaves the header unmoved at the top of the card.
+#[gpui_kit::test]
+async fn the_settings_title_stays_fixed_while_the_list_scrolls(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.settings_open = true;
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let title = bounds
+        .get("settings-title")
+        .cloned()
+        .expect("no settings-title bounds");
+    let panel = bounds
+        .get("settings-panel")
+        .cloned()
+        .expect("no settings-panel bounds");
+    assert!(
+        title.origin.y >= panel.origin.y && title.origin.y <= panel.origin.y + px(40.),
+        "the settings title is not at the top of the card: {title:?}, {panel:?}"
+    );
+    let first_section = bounds
+        .get("settings-first-section")
+        .cloned()
+        .expect("no settings-first-section bounds");
+    drop(bounds);
+
+    // Scroll the inner list down, far past its end: gpui scrolls down with a
+    // negative y delta, and the offset clamps to the content's end.
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll(
+            "settings-scroll",
+            ScrollDelta::Pixels(point(px(0.), px(-10_000.))),
+            cx,
+        );
+    })
+    .unwrap();
+
+    let bounds = capture.borrow();
+    let first_after = bounds
+        .get("settings-first-section")
+        .cloned()
+        .expect("no settings-first-section bounds");
+    assert!(
+        f32::from(first_section.origin.y) - f32::from(first_after.origin.y) >= 100.,
+        "the inner list did not scroll: {} -> {}",
+        first_section.origin.y,
+        first_after.origin.y
+    );
+    let title_after = bounds
+        .get("settings-title")
+        .cloned()
+        .expect("no settings-title bounds");
+    assert!(
+        (f32::from(title_after.origin.y) - f32::from(title.origin.y)).abs() <= 1.
+            && (f32::from(title_after.size.height) - f32::from(title.size.height)).abs() <= 1.,
+        "the settings title moved when the list scrolled: {title:?} -> {title_after:?}"
+    );
+    assert!(
+        title_after.origin.y >= panel.origin.y && title_after.origin.y <= panel.origin.y + px(40.),
+        "the settings title is no longer at the top of the card: {title_after:?}"
     );
 }
 

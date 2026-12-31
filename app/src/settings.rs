@@ -456,8 +456,9 @@ impl Flag {
 }
 
 /// The panel over the chat column: the sidebar and the title bar stay
-/// visible. Centred, at most 860 px wide, 32 px of margin around it; it
-/// scrolls when the window is short. The overlay is a `#02060A` wash at
+/// visible. Centred, at most 860 px wide, 32 px of margin around it; the
+/// card's list of options scrolls when the window is short, under its fixed
+/// title row. The overlay is a `#02060A` wash at
 /// alpha 0.6 that takes the mouse away from what is behind it, and a click
 /// outside the card closes Settings, the way the ✕ does. The overlay and
 /// the card register for UI observation, the way the sidebar rows do, so
@@ -498,7 +499,9 @@ pub fn panel(
 }
 
 /// The card: radius 16, opaque `#02060A`, a 1 px `#124752` border,
-/// a `#22E4F2` alpha `0x2E` shadow with 14 px blur.
+/// a `#22E4F2` alpha `0x2E` shadow with 14 px blur. The title row stays
+/// fixed at the top of the card; only the list of options scrolls under
+/// it, in one div that fills the rest of the card.
 fn card(
     view: &ChatView,
     weak: &WeakEntity<ChatView>,
@@ -541,29 +544,21 @@ fn card(
         (true, Some(started), None) => (format!("running since {}", local_hhmm(*started)), false),
         _ => ("…".to_string(), false),
     };
-    let mut card = div()
-        .id("settings-panel")
-        .max_w(px(860.))
-        .w_full()
-        .flex_shrink_0()
-        // Capped to the chat column's height so a short window scrolls the
-        // rows inside the card instead of the card overflowing the column.
-        .max_h_full()
+    // Settings fix (Juan 2026-12-30): only the list of options scrolls, in
+    // one div under the fixed title row; the header never scrolls.
+    let mut list = div()
+        .id("settings-scroll")
+        .flex_1()
+        .min_h_0()
         .overflow_y_scroll()
-        .rounded(px(16.))
-        .bg(fill)
-        .border_1()
-        .border_color(theme::nn_start_card_border())
-        .shadow(vec![BoxShadow::new(px(0.), px(0.), glow).blur_radius(px(14.))])
-        .p(px(24.))
-        .on_prepaint({
-            let probe = probe.clone();
-            move |bounds, _, _| {
-                probe.borrow_mut().insert("settings-panel".into(), bounds);
-            }
-        })
-        .child(title_row(weak))
-        .child(section_header("New sessions"))
+        .child(
+            section_header("New sessions").on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("settings-first-section".into(), bounds);
+                }
+            }),
+        )
         .child(row(
             weak,
             "Effort",
@@ -583,8 +578,8 @@ fn card(
         "Where a new session starts.",
         folder_choices(weak, view),
     );
-    card = match view.settings.folder.as_deref().filter(|p| !p.is_empty()) {
-        Some(path) => card.child(
+    list = match view.settings.folder.as_deref().filter(|p| !p.is_empty()) {
+        Some(path) => list.child(
             div()
                 .flex()
                 .flex_col()
@@ -599,9 +594,10 @@ fn card(
                         .child(path.to_string()),
                 ),
         ),
-        None => card.child(folder_row),
+        None => list.child(folder_row),
     };
-    card.child(section_header("Look"))
+    let list = list
+        .child(section_header("Look"))
         .child(row(
             weak,
             "Text size",
@@ -774,6 +770,42 @@ fn card(
             engine_value.0,
             engine_value.1,
         ))
+        .test_support();
+    div()
+        .id("settings-panel")
+        .max_w(px(860.))
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        // Capped to the chat column's height: the title row stays fixed at
+        // the top and only the list below it scrolls inside the card.
+        .max_h_full()
+        .rounded(px(16.))
+        .bg(fill)
+        .border_1()
+        .border_color(theme::nn_start_card_border())
+        .shadow(vec![BoxShadow::new(px(0.), px(0.), glow).blur_radius(px(14.))])
+        .p(px(24.))
+        .on_prepaint({
+            let probe = probe.clone();
+            move |bounds, _, _| {
+                probe.borrow_mut().insert("settings-panel".into(), bounds);
+            }
+        })
+        // The fixed header: the card's opaque fill, so the scrolled list
+        // cannot show through it.
+        .child(
+            title_row(weak)
+                .bg(fill)
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("settings-title".into(), bounds);
+                    }
+                }),
+        )
+        .child(list)
         // A click inside the card stops here: it must not reach the
         // overlay's close handler.
         .on_click(|_: &ClickEvent, _: &mut Window, cx: &mut App| {
