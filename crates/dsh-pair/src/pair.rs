@@ -17,7 +17,11 @@
 //! commits (count, open, tip). Done joins the tasks and takes their entries
 //! off the line; Conflict or Red fail the join and the files or the tail
 //! become the report for the fix of the last task of that join; Blocked
-//! stops the run.
+//! stops the run. A join of one part that ends Red, when its agent writes
+//! another piece now or its line has more entries than the join took, holds
+//! its count instead of failing: the join thread waits while the agent
+//! writes and its next join carries no more entries, and the longer join or
+//! the same join then runs.
 //!
 //! A write or a fix updates the line and a join replays it, so the two never
 //! run on the same line at once: an agent marks itself busy when it takes a
@@ -169,6 +173,13 @@ struct Shared {
     joins_running: [usize; 2],
     /// Per agent: true while its thread is in a write or a fix step.
     busy: [bool; 2],
+    /// Per agent: true from the start to the end of a Write step; unlike
+    /// `busy`, it is not lifted when the update leaves the line on top.
+    writing: [bool; 2],
+    /// Per agent: the count of a single-part join that ended Red while the
+    /// agent was writing another piece or its line had more entries; 0 when
+    /// no count is held.
+    held: [usize; 2],
     /// Per task: how many times its worker failed.
     fails: Vec<usize>,
     /// Per task: the report a fix starts from, left by a review or a join.
@@ -195,6 +206,8 @@ impl Shared {
             entries: [Vec::new(), Vec::new()],
             joins_running: [0, 0],
             busy: [false, false],
+            writing: [false, false],
+            held: [0, 0],
             fails: vec![0; n],
             reports: vec![None; n],
             running: 0,
@@ -483,6 +496,22 @@ fn yields_write(agent: Agent, st: &Shared) -> bool {
         && matches!(st.board.next(agent), Order::Write(id) if st.board.next(Agent::B) == Order::Write(id))
 }
 
+/// True when the join thread waits for `agent`: a count is held for it, it
+/// is still writing, and its next join — a join of one part — carries no
+/// more entries than the held count. The wait ends when the line grows
+/// past the held count or the writing ends.
+fn held_wait(agent: Agent, st: &Shared) -> bool {
+    st.writing[agent.index()]
+        && st.held[agent.index()] != 0
+        && st
+            .board
+            .next_joins()
+            .map(|ps| {
+                ps.len() == 1 && ps[0].agent == agent && ps[0].count <= st.held[agent.index()]
+            })
+            .unwrap_or(false)
+}
+
 /// One agent thread: orders from the board, work from the worker.
 fn agent_thread<E>(
     agent: Agent,
@@ -532,8 +561,11 @@ fn agent_thread<E>(
                             .expect("next gave this order");
                         st.running += 1;
                         // The step updates the line: no join of this line
-                        // runs while the step does.
+                        // runs while the step does. Writing runs from the
+                        // start to the end of the step: busy is lifted
+                        // earlier, when the update leaves the line on top.
                         st.busy[agent.index()] = true;
+                        st.writing[agent.index()] = true;
                         cv.notify_all();
                         break Step::Write {
                             id,
@@ -615,6 +647,9 @@ fn agent_thread<E>(
                     let mut st = lock.lock().unwrap();
                     st.running -= 1;
                     st.busy[agent.index()] = false;
+                    // The Write step ends here: the held count of the join
+                    // thread reads writing until now.
+                    st.writing[agent.index()] = false;
                     match outcome {
                         Outcome::Ok {
                             commits,
@@ -957,6 +992,24 @@ fn join_thread<E>(
                             })
                             .expect("a thread panicked while holding the lock");
                     }
+                    // A join of one part whose count was held while its
+                    // agent wrote: the join waits while the agent writes
+                    // and its next join carries no more entries than the
+                    // held count. When the line grows the longer join
+                    // runs; when the writing ends and the line did not
+                    // grow, the same join runs once more.
+                    Some(parts) if parts.len() == 1 && held_wait(parts[0].agent, &st) => {
+                        st = cv
+                            .wait_while(st, |st| {
+                                st.stop.is_none()
+                                    && st
+                                        .board
+                                        .next_joins()
+                                        .map(|ps| ps.len() == 1 && held_wait(ps[0].agent, st))
+                                        .unwrap_or(false)
+                            })
+                            .expect("a thread panicked while holding the lock");
+                    }
                     Some(parts) => {
                         // Mark a join as running on the line of every part.
                         for j in &parts {
@@ -1042,6 +1095,9 @@ fn join_thread<E>(
                         .expect("a ToJoin start joins");
                     for p in &job.parts {
                         st.entries[p.agent.index()].drain(..p.count);
+                        // A join that ends Done clears the held count of
+                        // its agents: their lines are taken.
+                        st.held[p.agent.index()] = 0;
                     }
                     st.joins += 1;
                 }
@@ -1055,13 +1111,30 @@ fn join_thread<E>(
                     st.reports[target] = Some(with_proves_note(&st.board, target, files.join(", ")));
                 }
                 Ok(Joined::Red { tail, .. }) => {
-                    // Only one task takes the failure, and the tail becomes
-                    // its report.
-                    let target = st
-                        .board
-                        .join_failed_parts(&joins)
-                        .expect("a ToJoin start fails the join");
-                    st.reports[target] = Some(with_proves_note(&st.board, target, tail));
+                    // The held count, for a join of one part that ends in
+                    // Red only: when the agent is writing another piece now,
+                    // or its line already has more entries than the join
+                    // took, and this same count was not held before, no fix
+                    // runs — the count is held for that agent and the join
+                    // thread waits for the line to grow or the writing to
+                    // end. The same join then runs once more, and a failure
+                    // of it goes to a fix as today.
+                    let p = &job.parts[0];
+                    let idx = p.agent.index();
+                    let hold = job.parts.len() == 1
+                        && (st.writing[idx] || st.entries[idx].len() > p.count)
+                        && st.held[idx] != p.count;
+                    if hold {
+                        st.held[idx] = p.count;
+                    } else {
+                        // Only one task takes the failure, and the tail
+                        // becomes its report.
+                        let target = st
+                            .board
+                            .join_failed_parts(&joins)
+                            .expect("a ToJoin start fails the join");
+                        st.reports[target] = Some(with_proves_note(&st.board, target, tail));
+                    }
                 }
                 Ok(Joined::Blocked(why)) => {
                     // The main repo could not take the join: stop.

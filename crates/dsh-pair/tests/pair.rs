@@ -1001,6 +1001,102 @@ fn with_two_free_tasks_b_writes_task_zero_and_a_writes_task_one() {
     assert_eq!(writes1[0].0, Agent::A, "writes of task 1: {writes1:?}");
 }
 
+/// The worker of the held-count test: the write of task 1 waits for the
+/// join of task 0 to start, so the join of piece 1 alone ends Red while
+/// the agent writes piece 2. A fix call is counted, never expected.
+struct HeldJoin {
+    join_started: Arc<Gate>,
+    fixes: Mutex<usize>,
+}
+
+impl Worker for HeldJoin {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        if task.id == 1 {
+            // The join of piece 1 has started: the agent is writing piece 2
+            // while the join runs its check.
+            if !self.join_started.wait(Duration::from_secs(60)) {
+                return Err("the join of task 0 did not start in time".into());
+            }
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        *self.fixes.lock().unwrap() += 1;
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_red_join_of_piece_one_holds_its_count_and_the_two_pieces_join_with_no_fix() {
+    let t = Temp::new("held-join");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    // Two tasks on one file: the board keeps them on one agent's line, and
+    // the same agent writes both.
+    board.add("one", vec!["shared.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["shared.txt".into()], vec![], false).unwrap();
+    let join_started = Arc::new(Gate::new());
+    let worker = HeldJoin {
+        join_started: Arc::clone(&join_started),
+        fixes: Mutex::new(0),
+    };
+    let on_event = {
+        let join_started = Arc::clone(&join_started);
+        move |e: &Event| {
+            if e.what == What::Join && e.started && e.id == 0 {
+                join_started.open();
+            }
+        }
+    };
+    // The check is red with only piece 1 and green with both pieces: it
+    // wants the line piece 2 writes.
+    let check = Check {
+        dir: ".".into(),
+        args: vec!["/bin/sh".into(), "-c".into(), "grep -q '1 written' shared.txt".into()],
+        paths: vec![],
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        std::slice::from_ref(&check),
+        Duration::from_secs(60),
+        on_event,
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    // Both pieces are on the same agent's line.
+    let writer = summary.board.writer(0).expect("task 0 has a writer");
+    assert_eq!(
+        summary.board.writer(1),
+        Some(writer),
+        "the two pieces are on different agents"
+    );
+    // Zero fixes: the red join held its count instead of failing.
+    assert_eq!(*worker.fixes.lock().unwrap(), 0, "a fix ran");
+    assert_eq!(summary.fixes, 0, "the summary counts a fix");
+    // Only the longer join ran to Done.
+    assert_eq!(summary.joins, 1, "joins that ran to Done");
+}
+
 #[test]
 fn with_one_task_b_writes_it_and_a_reviews_it() {
     let t = Temp::new("b-first-one");
