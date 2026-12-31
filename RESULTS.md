@@ -4963,3 +4963,15 @@ The runs of the two agents. "Speed" is the time both agents worked divided by th
 - December 29, two Qwen4, 3 tasks: 30.5 min, all joined, 1.71x. The reviews found no fault, and at least one was left.
 - December 29, Qwen4 and Inkling, the same plan: 50.7 min and stopped, 1 of 3 joined. Inkling found 2 real faults in tests that Qwen4 had missed.
 - December 29, two Qwen4, the engine of this feature, 9 tasks: 82.9 min, 4 of 9 joined. The new reviewer found 3 real faults. The other 5 tasks were written and reviewed but did not join, because no task owned two empty functions; one agent finished them in 8 min.
+
+## Two agents, one engine per card (2026-12-30)
+
+- Minutes of each real run, in order: 12.9, 18.7, 12.5, 13.5, 23.3, 7.7 (stopped, 2 of 4 pieces joined), 7.4 (5 pieces), 10.8 (stopped, 6 of 7 pieces joined).
+- Planning with the model: 86 to 235 s, average 174 s in 6 runs. The direct plan of a divided request: 10 ms.
+- Reviews: 8 in one day, 0 fixes, about 4.5 minutes per run. They are now off unless a task says REVIEW: yes.
+- One piece with several concerns took 15m 27s; pieces with one concern took 15 s to 2 min.
+- A join costs 14 to 23 s with only the dsh-pair tests and about 67 s with the app tests.
+- Writing speed on long replies: 164 tok/s on the card that draws the desktop, 215 tok/s on the free one.
+- Seconds from the start of a piece to its first edit: 35 to 145 before the READ line and the session per module, about 6 to 90 in the first run with them. Different tasks, so this is not yet a fair comparison.
+- On 2026-12-30 20:12:56 the guard stopped the engine of the desktop card: 171 MiB free, limit 300. Desktop programs then used about 1,564 MiB: gnome-shell 641, Firefox 316, Warp 281, Rustia 208. Changing Warp (281) for Ptyxis (54) gave back 227 MiB.
+- Two stops had the same cause: a piece changed something that a test outside its files used.

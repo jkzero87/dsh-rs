@@ -180,6 +180,10 @@ Done today, each with its commit:
 
 Second GPU (when it is mounted): measure one card against two, then choose the mode.
 
+## Two agents: order of work (2026-12-30)
+
+Done: direct plan of a divided request; the free card starts; no reviews by default; modules; joins that run only the needed checks, builds at the end; one session per module; a red join waits for the piece being written; time of each piece; READ (the code a piece needs, pasted in its prompt); the table of states (TAKEN, CHANGED, READY).
+
 ## Own engine
 Base: Basalt at 4 bits with an agent-tuned draft model (RESULTS.md, 2026-12-23). Wide copy windows dropped: edits are 4% of the time and Basalt 0.11.0 has them. Order: fix the summary re-read in dsh-rs, own draft model, bridge (E5b) and conversation memory (E5d) on Basalt 0.11.0. Engine A/B: local-llm-lab notes/2026-12-20-engine-ab.md.
 - [x] E1 prompt segments
