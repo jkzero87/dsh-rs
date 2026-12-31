@@ -13,8 +13,10 @@ use serde_json::Value;
 use std::time::Instant;
 
 use crate::state::{
-    AppMsg, Changes, ChatState, ContextParts, DeltaEffect, Item, ItemKind, TodoEntry, TodoStatus,
+    AppMsg, Changes, ChatState, DeltaEffect, Item, ItemKind, TodoEntry, TodoStatus,
 };
+#[cfg(test)]
+use crate::state::ContextParts;
 
 /// One step of a two-agent turn: the agent, its task, the word of the
 /// step (`write`, `review`, `fix`, `join`, `build`, or the implicit
@@ -485,10 +487,12 @@ fn implicit_step(agent: &str) -> (&'static str, &'static str) {
 
 mod dock;
 pub use dock::{
-    NowWordClock, PairAgentRow, PairContextMemory, agent_avg_rate, agent_now_word, build_elapsed,
-    ended_pair_rows, format_duration, join_elapsed, open_agent_dock_values, open_pair_rows,
-    pair_dock_shown, pair_task_count, pair_tooltip_text, piece_time,
+    NowWordClock, PairAgentRow, PairContextMemory, build_elapsed, ended_pair_rows, format_duration,
+    join_elapsed, open_agent_dock_values, open_pair_rows, pair_dock_shown, pair_task_count,
+    pair_tooltip_text, piece_time,
 };
+#[cfg(test)]
+pub use dock::{agent_avg_rate, agent_now_word};
 use dock::pair_agents;
 
 /// The current step of `agent`: the item index and the step of its

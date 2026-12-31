@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 
 mod todos;
 pub use todos::{
-    item_starts_with_step_number, step_count, strip_step_prefix, todo_header,
-    todo_header_not_updated, todo_shown_status, todos_unfinished, StepCount, TodoEntry,
+    step_count, strip_step_prefix, todo_shown_status, todos_unfinished, StepCount, TodoEntry,
     TodoStatus,
 };
+#[cfg(test)]
+pub use todos::{item_starts_with_step_number, todo_header, todo_header_not_updated};
 pub(crate) use todos::parse_todo_entries;
 
 mod tool_args;

@@ -5,10 +5,9 @@ pub(crate) use groups::{SIDEBAR_LIST_OVERDRAW, SidebarGroup, SidebarItem, sideba
 use groups::{RowHeightKey, RowKind, group_header, hits_header};
 
 mod rows;
-pub(crate) use rows::{
-    RowTooltip, clamp_title, end_mark, folder_display, home_tilde, row_tooltip_card,
-    row_tooltip_lines, split_label_prefix,
-};
+pub(crate) use rows::{RowTooltip, folder_display, row_tooltip_card};
+#[cfg(test)]
+pub(crate) use rows::{clamp_title, end_mark, home_tilde, row_tooltip_lines, split_label_prefix};
 use rows::{
     SIDEBAR_TITLE_COLUMN_OFFSET, RunningLive, quick_row_children, row_muted,
     running_row_children, task_row_children,
