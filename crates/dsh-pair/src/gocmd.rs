@@ -235,15 +235,14 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     // The plan: a goal already divided into TASK blocks plans itself in
     // [`crate::direct`] — no planner call and no coverage check — and
     // goes straight to the run below. Ok(None) leaves the goal to
-    // plan_phase; an Err names the reason on one stderr line and the
-    // planner plans it as today.
+    // plan_phase; an Err stops at once — nothing was started — and the
+    // match below ends the run with the fault.
     let planned = match crate::direct::plan(&goal, repo) {
         Ok(Some(plan)) => Ok(Planned::Plan(plan, Vec::new())),
         Ok(None) => plan_phase(repo, &bin, &url_a, &url_b, &home, &goal, &approvals),
-        Err(why) => {
-            eprintln!("dsh-pair: {why}");
-            plan_phase(repo, &bin, &url_a, &url_b, &home, &goal, &approvals)
-        }
+        Err(why) => Err(format!(
+            "the divided request has a broken line, nothing was started: {why}"
+        )),
     };
     let planned = match planned {
         Ok(planned) => planned,

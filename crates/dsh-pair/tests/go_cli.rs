@@ -384,6 +384,64 @@ fn a_divided_goal_plans_itself_and_reaches_its_end() {
     assert!(commits(&t.repo()) > 1, "the run did not commit");
 }
 
+/// "a divided goal with a broken line stops at once: the request with two
+/// tasks whose READ names no spec ends with one final line ok:false, the
+/// text naming the broken line and its reason — and nothing was started:
+/// no plan line and no frame."
+#[test]
+fn a_divided_goal_with_a_broken_line_stops_at_once() {
+    let t = Temp::new("broken-line");
+    let goal = "Ship the lamp.\n\n\
+ TASK 1: write a\n\
+ FILES: a.txt\n\
+ Write a.txt with the word a.\n\n\
+ TASK 2: write b\n\
+ FILES: b.txt\n\
+ READ: nothing here\n\
+ Write b.txt with the word b.";
+    let mut child = t
+        .go_with(goal)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(!status.success(), "go ended Ok on a broken line: {stderr}\n{lines:?}");
+
+    // Nothing was started: no plan line and no frame of any agent.
+    assert!(
+        of_kind(&lines, "plan").is_empty(),
+        "a plan line was emitted for a broken line: {lines:?}"
+    );
+    assert!(
+        of_kind(&lines, "frame").is_empty(),
+        "a frame was emitted for a broken line: {lines:?}"
+    );
+
+    // One final line, ok:false, and its text is the stop naming the
+    // broken line and its reason.
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], false, "the final is ok: {finals:?}");
+    assert_eq!(
+        finals[0]["text"],
+        "the divided request has a broken line, nothing was started: \
+         TASK 2: spec 'nothing here' has no '#', it must be path#name",
+        "the final text does not name the broken line: {finals:?}"
+    );
+}
+
 /// "a planner answer `{"answer":TEXT}` ends with that text and no run."
 #[test]
 fn the_planner_answer_ends_the_run_with_that_text_and_no_run() {
