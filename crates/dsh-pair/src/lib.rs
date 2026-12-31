@@ -64,6 +64,7 @@ pub mod plancmd;
 pub mod reportcmd;
 pub mod runcmd;
 pub mod serve_client;
+pub mod states;
 pub mod step;
 pub mod wire;
 pub mod worker;
