@@ -26,7 +26,6 @@ use crate::state::{
 /// session state with the session's cwd.
 pub struct AgentStep {
     pub agent: String,
-    #[cfg(test)]
     pub task: Option<usize>,
     pub word: String,
     pub title: String,
@@ -968,6 +967,49 @@ pub fn build_elapsed(state: &ChatState) -> Option<Duration> {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     Some(Duration::from_millis(now_ms.saturating_sub(start)))
+}
+
+/// The time of one task's piece: the agent that writes it, its time in the
+/// current turn, and whether a step of it runs now. The time is the sum of
+/// the task's write, review and fix steps of the current turn, each from its
+/// start to its end; a running step counts up to now from its start in epoch
+/// milliseconds, as [`join_elapsed`] does. A join and a build never count.
+/// The agent is the one that writes the task. `None` when the task never
+/// started in this turn.
+pub fn piece_time(state: &ChatState, task: usize) -> Option<(String, Duration, bool)> {
+    let steps: Vec<&AgentStep> = state
+        .pair_steps
+        .values()
+        .filter(|step| {
+            step.task == Some(task)
+                && step.turn == state.current_turn
+                && matches!(step.word.as_str(), "write" | "review" | "fix")
+        })
+        .collect();
+    if steps.is_empty() {
+        return None;
+    }
+    // The agent that writes the task: its write step, or — when no write
+    // step sits here — the earliest step of the task.
+    let agent = steps
+        .iter()
+        .find(|step| step.word == "write")
+        .or_else(|| steps.iter().min_by_key(|step| step.start.unwrap_or(u64::MAX)))
+        .map(|step| step.agent.clone())?;
+    let running = steps.iter().any(|step| step.running);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut ms = 0u64;
+    for step in &steps {
+        match (step.start, step.end) {
+            (Some(start), Some(end)) => ms = ms.saturating_add(end.saturating_sub(start)),
+            (Some(start), None) => ms = ms.saturating_add(now_ms.saturating_sub(start)),
+            (None, _) => {}
+        }
+    }
+    Some((agent, Duration::from_millis(ms), running))
 }
 
 /// The tooltip of one agent's rows — the values out of the main view: the
@@ -2046,6 +2088,28 @@ mod tests {
             json!({ "reason": { "kind": "completed" } }),
         )));
         assert_eq!(build_elapsed(&st), None);
+    }
+
+    #[test]
+    fn piece_time_sums_the_write_and_the_fix_and_not_the_join() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        // A writes task 0 (200-700) and fixes it (800-1100); B joins it
+        // (1200-1400) — the join does not count in the piece's time.
+        st.apply(AppMsg::Event(pair_step(200, "A", 0, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(700, "A", 0, "one", "write", false)));
+        st.apply(AppMsg::Event(pair_step(800, "A", 0, "one", "fix", true)));
+        st.apply(AppMsg::Event(pair_step(1100, "A", 0, "one", "fix", false)));
+        st.apply(AppMsg::Event(pair_step(1200, "B", 0, "one", "join", true)));
+        st.apply(AppMsg::Event(pair_step(1400, "B", 0, "one", "join", false)));
+        // The task never started: None.
+        assert_eq!(piece_time(&st, 5), None);
+        let (agent, time, running) = piece_time(&st, 0).expect("task 0 ran");
+        // A wrote it: write 500 ms + fix 300 ms; the join's 200 ms are
+        // not counted, and nothing runs now.
+        assert_eq!(agent, "A");
+        assert_eq!(time, Duration::from_millis(800));
+        assert!(!running);
     }
 
     #[test]
