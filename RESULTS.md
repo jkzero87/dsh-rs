@@ -4989,3 +4989,18 @@ The cutter: a request written normally is cut into pieces in the divided form. F
 Three stops and their causes: a helper of the tests was not in the files of a piece; a plan of two pieces in a chain was sent back and came back as an answer; the code and its tests were cut into two pieces and each one was red without the other. The three are fixed.
 
 One test file of 16,664 lines made every change of the window fall on one agent: 16.9 minutes with the other one idle. It is now nine files by area.
+
+## Tests of Rustia with optimized dependencies, 2026-12-31
+
+`app/Cargo.toml` gains `[profile.dev.package."*"]` with `opt-level = 2` and
+`debug = false`: the dependencies compile optimized, the app crate stays as
+it was. Measured in app with `cargo test --offline` (511 passed, 0 failed,
+2 ignored in both runs), `cargo clean --profile dev` between the two.
+
+| | before | after |
+|---|---:|---:|
+| compile after `touch src/main.rs` | 4.58 s | 3.11 s |
+| tests (`finished in`) | 36.72 s | 7.96 s |
+| `du -sh app/target/debug` | 19G | 2.7G |
+
+Full build after the change (`cargo clean` then `cargo test --offline`): 4m 05s.
