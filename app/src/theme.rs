@@ -53,11 +53,13 @@ pub fn nn_bar_dim_ink() -> Hsla {
     Hsla::from(rgb(0x8FB9BF))
 }
 
-/// The flat fill of the title bar's cells (title bar clean-up, Juan
-/// 2026-12-31): `#060A12` at alpha `0xEB` — the brand, project, task
-/// cells and the two-card cell all wear it, one colour.
+/// The flat fill of the title bar (one background, Juan 2026-12-31):
+/// `#060A12` at alpha `0xF9` — about what the two old layers gave
+/// together, `nn_title_bar` under the old cell fill. The bar and every
+/// cell wear it, one colour, so the corner without a cell — the window
+/// buttons — no longer looks lighter.
 pub fn nn_title_cell() -> Hsla {
-    nn_hex(0x060A12, 0xEB)
+    nn_hex(0x060A12, 0xF9)
 }
 
 /// `--nn-card`: the composer and user-bubble card, over the wallpaper.

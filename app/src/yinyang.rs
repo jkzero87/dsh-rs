@@ -13,8 +13,6 @@ use title_status::GpuCard;
 /// the two 200 px GPU cells it replaces; title_bar.rs subtracts it from
 /// the task cell's width.
 pub const CELL_W: f32 = 330.0;
-/// The cell's height: the title bar's height.
-pub const CELL_H: f32 = 62.0;
 /// The symbol's centre inside the cell.
 pub const CX: f32 = 165.0;
 pub const CY: f32 = 31.0;
@@ -237,23 +235,11 @@ pub(crate) fn paint_symbol(
     );
 }
 
-/// Paints the whole cell — background, ring and symbol — in window space.
+/// Paints the whole cell — ring and symbol — in window space. One
+/// background (Juan 2026-12-31): the cell paints no background of its
+/// own; the bar's flat colour shows through.
 fn paint(window: &mut Window, origin: Point<Pixels>, angle: f32, apart: bool, c1: &GpuCard, c2: &GpuCard) {
-    // 1. The background (title bar clean-up, Juan 2026-12-31): the flat
-    //    cell colour over the whole cell — no halves, no curve.
-    gauge::fill_polygon(
-        window,
-        &[
-            point(px(0.0), px(0.0)),
-            point(px(CELL_W), px(0.0)),
-            point(px(CELL_W), px(CELL_H)),
-            point(px(0.0), px(CELL_H)),
-        ],
-        origin,
-        theme::nn_title_cell(),
-    );
-
-    // 2. The memory ring. Apart: the left ring 4 px left, the right 4 px
+    // 1. The memory ring. Apart: the left ring 4 px left, the right 4 px
     //    right. Each fill starts at the bottom and climbs to the top. The
     //    fills take the two agents' colours, one per agent.
     let (agent_a, agent_b) = agent_pair_colors();
@@ -297,7 +283,7 @@ fn paint(window: &mut Window, origin: Point<Pixels>, angle: f32, apart: bool, c1
         );
     }
 
-    // 3. The symbol — the shared function, the same one the needle's own
+    // 2. The symbol — the shared function, the same one the needle's own
     //    view paints over this cell while it is on top.
     paint_symbol(window, origin, angle, apart, c1, c2);
 }
@@ -393,8 +379,9 @@ fn temp_symbol(temp_c: u32, color: Hsla) -> AnyElement {
 
 /// The yin-yang cell (Juan 2026-12-28, text reworked 2026-12-30, cell
 /// narrowed 2026-12-31): CELL_W x TITLE_H, one cell replacing the two GPU
-/// cells. The canvas draws the flat background, the ring and the symbol;
-/// over it sit a name/memory column and a temperature box on each side.
+/// cells. The canvas draws the ring and the symbol over the bar's flat
+/// background; over it sit a name/memory column and a temperature box on
+/// each side.
 pub fn yinyang_cell(
     card1: &GpuCard,
     card2: &GpuCard,

@@ -224,9 +224,9 @@ impl ChatView {
         // the hide button the cell's last child 8 px from that border;
         // closed, the cell is as wide as its content — settings button, 16
         // px, the letters, 16 px, the hide button, 8 px, the "+" button, 8
-        // px, the border. The flat nn_title_cell background lives on the
-        // group below, so it also covers the toggle, from the window's left
-        // edge, with no gap.
+        // px, the border. The flat background lives on the bar below
+        // (TitleBar::new), so it also covers the toggle, from the window's
+        // left edge, with no gap.
         // Rustia proportions (Juan 2026-12-31): the letters' width L. Open:
         // the sidebar width less 170 — the settings button's 8 px margin and
         // 42 px, the hide button's 42 px and the cell's 8 px right padding,
@@ -291,7 +291,7 @@ impl ChatView {
             });
         // The toggle plus the brand cell: with the sidebar open the group
         // spans the live sidebar width (the drag resizes it every frame);
-        // closed, the group is as wide as its content. The flat cell
+        // closed, the group is as wide as its content. The bar's flat
         // background covers the group — the toggle included — from the
         // window's left edge, with no gap. Open, the name is an absolute
         // layer over the whole group, so its centre is the centre of the
@@ -306,7 +306,6 @@ impl ChatView {
                 .items_center()
                 .flex_shrink_0()
                 .w(px(sidebar_width))
-                .bg(theme::nn_title_cell())
                 .relative()
                 .child(
                     div()
@@ -327,7 +326,6 @@ impl ChatView {
                 .flex_row()
                 .items_center()
                 .flex_shrink_0()
-                .bg(theme::nn_title_cell())
                 .child(settings_button)
                 .child(
                     brand_cell
@@ -490,7 +488,6 @@ impl ChatView {
             .flex_shrink_0()
             .h(theme::TITLE_H)
             .px(px(14.))
-            .bg(theme::nn_title_cell())
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
@@ -780,7 +777,6 @@ impl ChatView {
             .min_w_0()
             .h(theme::TITLE_H)
             .px(px(14.))
-            .bg(theme::nn_title_cell())
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
@@ -1115,10 +1111,12 @@ impl ChatView {
                     // toggle sits flush with the window edge so the toggle
                     // plus the brand cell span exactly the sidebar's width.
                     .h(theme::TITLE_H)
-                    // Piece 10 step 5: smoked glass `#040E14B3` over the
-                    // wallpaper instead of the kit's mix gradient; the
-                    // bottom hairline is `--nn-line` via the theme token.
-                    .bg(theme::nn_title_bar())
+                    // One background (Juan 2026-12-31): the bar wears
+                    // `nn_title_cell`, the one flat colour under every
+                    // cell, so the corner without a cell — the window
+                    // buttons — no longer looks lighter; the bottom
+                    // hairline is `--nn-line` via the theme token.
+                    .bg(theme::nn_title_cell())
                     .pl(px(0.))
                     .child(left_group)
                     .child(project_cell)
