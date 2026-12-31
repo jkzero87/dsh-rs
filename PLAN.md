@@ -186,14 +186,14 @@ Done: direct plan of a divided request; the free card starts; no reviews by defa
 
 Next, in this order:
 1. Measure on a real run whether states, session per module and READ help: seconds to the first edit and tokens carried. Keep the session per module only if it helps.
-3. NEEDS as a state: an agent asks the other for something while both work, with rules so that they never wait for each other. It waits until a run shows it is needed.
-4. The engine gives memory back while it is idle: Basalt shrinks its expert cache only when a request needs room (graph_room and kv_back in kv.cpp), so an idle engine never looks; a new call from the Rust loop must do it. Built: E5_IDLE_VRAM_MIB is the low mark, checked between commands through the new vram_keep call; built and waits for its first real use.
+2. NEEDS as a state: an agent asks the other for something while both work, with rules so that they never wait for each other. It waits until a run shows it is needed.
+3. The engine gives memory back while it is idle: Basalt shrinks its expert cache only when a request needs room (graph_room and kv_back in kv.cpp), so an idle engine never looks; a new call from the Rust loop must do it. Built: E5_IDLE_VRAM_MIB is the low mark, checked between commands through the new vram_keep call; built and waits for its first real use.
 
 How to cut a request: one concern per piece, 1 to 2 minutes; two modules of the same size; the exact code and shapes in the card; FILES also names the tests that use what changes.
 
 Ideas behind it: kits as in factories, release work only when it is ready as in construction, coordination through the shared work as in ants, one owner per block as in railway signals, a minimum grain size as in work stealing.
 
-Open in Rustia: the red ERROR sentence takes 3 lines; the overlap in a narrow window; look at the dock while A and B both work.
+Open in Rustia: the overlap in a narrow window; look at the dock while A and B both work.
 
 ## Own engine
 Base: Basalt at 4 bits with an agent-tuned draft model (RESULTS.md, 2026-12-23). Wide copy windows dropped: edits are 4% of the time and Basalt 0.11.0 has them. Order: fix the summary re-read in dsh-rs, own draft model, bridge (E5b) and conversation memory (E5d) on Basalt 0.11.0. Engine A/B: local-llm-lab notes/2026-12-20-engine-ab.md.
