@@ -14225,7 +14225,6 @@ async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
             ("project-cell", get("project-cell")),
             ("task-cell", get("task-cell")),
             ("gpu-card-0", get("gpu-card-0")),
-            ("sidebar-hide", get("sidebar-hide")),
         ];
         for (i, (name_a, a)) in cells.iter().enumerate() {
             for (name_b, b) in &cells[i + 1..] {

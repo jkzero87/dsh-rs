@@ -27,9 +27,10 @@ impl ChatView {
         // buttons the kit draws at the end.
         // Rustia split buttons (Juan 2026-12-30): the two jobs split — the
         // left button is settings only and dispatches OpenSettings on
-        // click, and the hide button sits last in the left group, right of
-        // the brand artwork, dispatching ToggleSidebar. Each probe stays on
-        // its button so the layout test keeps its bounds.
+        // click, and the hide button sits last in the brand cell, at its
+        // right end, dispatching ToggleSidebar. Each dispatches on its own
+        // window. Each probe stays on its button so the layout test keeps
+        // its bounds.
         // Rustia name (Juan 2026-12-24): the settings button is a square of
         // its own — 42 x 42 px, 8 px from the window's left edge, centred in
         // height: radius 10, fill #02060A, 1 px #22E4F2 border, the cyan
@@ -69,12 +70,13 @@ impl ChatView {
                     probe.borrow_mut().insert("settings-button".into(), bounds);
                 }
             })
-            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                cx.dispatch_action(&OpenSettings);
+            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                window.dispatch_action(Box::new(OpenSettings), cx);
             });
         // The hide button (Juan 2026-12-30): the same square as the settings
-        // one, last in the left group, right of the brand artwork; ☰ at 20
-        // px in nn_cyan, and it dispatches ToggleSidebar on click.
+        // one, last in the brand cell at its right end, 8 px from the cell's
+        // right border; ☰ at 20 px in nn_cyan, and it dispatches
+        // ToggleSidebar on click.
         let hide_button = Button::new("sidebar-hide")
             .child(
                 div()
@@ -107,18 +109,20 @@ impl ChatView {
                     probe.borrow_mut().insert("sidebar-hide".into(), bounds);
                 }
             })
-            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                cx.dispatch_action(&ToggleSidebar);
+            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                window.dispatch_action(Box::new(ToggleSidebar), cx);
             });
         // The brand cell (Rustia name, Juan 2026-12-24): the two text lines
         // are gone — in their place the name artwork, brand_name.svg, 120 x
         // 29 px with no box around it. The cell keeps its width rule and its
         // 1 px #22E4F2 right border: open, the toggle plus the cell span
         // exactly the sidebar's width — while it is dragged too — and the
-        // border lands on the sidebar's edge; closed, the cell is as wide as
-        // its content and the name follows the button after 12 px. The
-        // nn_title_left background lives on the group below, so it also
-        // covers the toggle, from the window's left edge, with no gap.
+        // border lands on the sidebar's edge, the hide button the cell's
+        // last child 8 px from that border; closed, the cell is as wide as
+        // its content — the name, then a gap of 12 px, then the hide
+        // button. The nn_title_left background lives on the group below, so
+        // it also covers the toggle, from the window's left edge, with no
+        // gap.
         let brand_name = div()
             .w(px(120.))
             .h(px(29.))
@@ -135,12 +139,13 @@ impl ChatView {
                     .object_fit(ObjectFit::Contain)
                     .with_fallback(|| div().into_any_element()),
             );
-        let mut brand_cell = div()
+        let brand_cell = div()
             .id("brand-cell")
             .flex()
             .flex_row()
             .items_center()
-            .px(px(10.))
+            .pl(px(10.))
+            .pr(px(8.))
             .h(theme::TITLE_H)
             .border_r_1()
             .border_color(Hsla::from(rgb(0x22E4F2)))
@@ -150,11 +155,6 @@ impl ChatView {
                     probe.borrow_mut().insert("brand-cell".into(), bounds);
                 }
             });
-        if !self.sidebar {
-            // Closed, the name follows the button after 12 px: the cell's
-            // left padding is the gap.
-            brand_cell = brand_cell.pl(px(12.));
-        }
         // The toggle plus the brand cell: with the sidebar open the group
         // spans the live sidebar width (the drag resizes it every frame);
         // closed, the group is as wide as its content. The brand background
@@ -162,8 +162,9 @@ impl ChatView {
         // edge, with no gap. Open, the name is an absolute layer over the
         // whole group, so its centre is the centre of the whole sidebar
         // width, right above the neon sign: no click handler, and under the
-        // menu button — the layer is the group's first child, the button
-        // the second.
+        // menu button — the layer is the group's first child, the settings
+        // button the second and the brand cell the last, the hide button
+        // its own child at the cell's right end.
         let left_group = if self.sidebar {
             div()
                 .flex()
@@ -185,8 +186,7 @@ impl ChatView {
                         .child(brand_name),
                 )
                 .child(settings_button)
-                .child(brand_cell.flex_1())
-                .child(hide_button)
+                .child(brand_cell.flex_1().justify_end().child(hide_button))
         } else {
             div()
                 .flex()
@@ -195,8 +195,7 @@ impl ChatView {
                 .flex_shrink_0()
                 .bg(theme::nn_title_left())
                 .child(settings_button)
-                .child(brand_cell.child(brand_name))
-                .child(hide_button)
+                .child(brand_cell.child(brand_name).child(hide_button.ml(px(12.))))
         };
         // The title bar's session name and status badges (Juan 2026-12-23):
         // the active session's row label — "New session" while it has no row
