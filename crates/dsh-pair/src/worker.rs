@@ -125,9 +125,14 @@ pub fn write_prompt(brief: &str) -> String {
     )
 }
 
-/// The prompt of a fix: the write prompt plus the report.
+/// The prompt of a fix: the write prompt plus the report, then the paragraph
+/// that lets a fix change a test outside its files that is stale only
+/// because it expects what the task changes on purpose.
 pub fn fix_prompt(brief: &str, report: &str) -> String {
-    format!("{}\n\nREPORT\n{report}", write_prompt(brief))
+    format!(
+        "{}\n\nREPORT\n{report}\n\nIf a test outside your files fails only because it expects what your task changes on purpose, you may change that test: the smallest edit, and say it in your report. Never change it to hide a real fault.",
+        write_prompt(brief)
+    )
 }
 
 /// The one block before the prompt of a resumed piece: the agent goes on in
