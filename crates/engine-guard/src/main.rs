@@ -6,7 +6,7 @@ use engine_guard::stop::stop_engine;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -357,10 +357,15 @@ fn gpu_arg(gpus: &[u32]) -> String {
 
 /// <repo>/tools/engine_return.sh from the path of the guard's own binary:
 /// <repo>/target/release/engine-guard gives <repo>/tools/engine_return.sh.
-fn return_script() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let repo = exe.parent()?.parent()?;
+/// The binary sits under <repo>/target/release, so the repo root is three
+/// parents up from the binary path.
+fn return_script_from(exe: &Path) -> Option<PathBuf> {
+    let repo = exe.parent()?.parent()?.parent()?;
     Some(repo.join("tools").join("engine_return.sh"))
+}
+
+fn return_script() -> Option<PathBuf> {
+    return_script_from(&std::env::current_exe().ok()?)
 }
 
 fn main() {
@@ -529,8 +534,22 @@ fn main() {
                         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                         .unwrap_or_default();
                         match listen_port(&cmdline) {
-                            Some(port) => return_script()
-                                .map(|script| (script, gpu_arg(&eng.gpus), port.to_string())),
+                            Some(port) => match return_script() {
+                                Some(script) => {
+                                    Some((script, gpu_arg(&eng.gpus), port.to_string()))
+                                }
+                                None => {
+                                    append_log(
+                                        &log,
+                                        &format!(
+                                            "{} engine {}: no path for the return script; nothing started",
+                                            now_str(),
+                                            eng.pid_engine
+                                        ),
+                                    );
+                                    None
+                                }
+                            },
                             None => {
                                 append_log(
                                     &log,
@@ -553,7 +572,9 @@ fn main() {
                     stop_stopping.lock().unwrap().remove(&eng.pid_engine);
                     if let Some((script, gpu, port)) = return_cmd {
                         // Detached from the guard: its output goes to the
-                        // guard log and the guard never waits for it.
+                        // guard log and the main loop never waits for it;
+                        // this thread waits for the child, so it never
+                        // stays as a zombie.
                         let open = || {
                             std::fs::OpenOptions::new()
                                 .create(true)
@@ -562,13 +583,35 @@ fn main() {
                         };
                         match (open(), open()) {
                             (Ok(out), Ok(err)) => {
-                                let _ = Command::new(script)
+                                match Command::new(&script)
                                     .args([gpu, port])
                                     .stdout(Stdio::from(out))
                                     .stderr(Stdio::from(err))
-                                    .spawn();
+                                    .spawn()
+                                {
+                                    Ok(mut child) => {
+                                        let _ = child.wait();
+                                    }
+                                    Err(e) => append_log(
+                                        &return_log,
+                                        &format!(
+                                            "{} return {}: spawn failed: {}",
+                                            now_str(),
+                                            script.display(),
+                                            e
+                                        ),
+                                    ),
+                                }
                             }
-                            _ => {}
+                            (Err(e), _) | (_, Err(e)) => append_log(
+                                &return_log,
+                                &format!(
+                                    "{} return {}: the guard log cannot be opened for the script: {}",
+                                    now_str(),
+                                    script.display(),
+                                    e
+                                ),
+                            ),
                         }
                     }
                 });
@@ -620,7 +663,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{listen_port, users_line};
+    use super::{listen_port, return_script_from, users_line};
 
     #[test]
     fn listen_port_reads_the_listen_flag() {
@@ -657,5 +700,16 @@ mod tests {
         // The line starts with the house timestamp.
         let prefix = &line[..line.find(" users:").unwrap()];
         assert_eq!(prefix.len(), 19, "got: {}", line);
+    }
+
+    #[test]
+    fn return_script_from_goes_three_up_from_the_binary() {
+        // /r/target/release/engine-guard: the repo root is three parents up,
+        // so the script is /r/tools/engine_return.sh, never /r/target/tools/.
+        let exe = std::path::Path::new("/r/target/release/engine-guard");
+        assert_eq!(
+            return_script_from(exe),
+            Some(std::path::PathBuf::from("/r/tools/engine_return.sh"))
+        );
     }
 }
