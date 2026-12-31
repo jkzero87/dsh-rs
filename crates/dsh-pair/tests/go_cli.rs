@@ -1674,13 +1674,25 @@ const RESUME_PLAN: &str = r#"{"goal":"ship","tasks":[{"title":"one","request":"w
 /// with the resume block — in order; the review, the planner and the coverage
 /// prompts begin differently and never pass.
 fn pieces(prompts: &[(String, String)]) -> Vec<(String, String)> {
+    // A prompt may begin with a STATES block: its first line starts with
+    // 'STATES ' and the block ends at the first empty line. Drop the block
+    // before the two checks; a prompt without it passes unchanged.
     prompts
         .iter()
-        .filter(|(_, text)| {
-            text.starts_with("GOAL OF THE WHOLE PLAN")
-                || text.starts_with("You go on in the same folder")
+        .filter_map(|(name, text)| {
+            let rest = if text.starts_with("STATES ") {
+                text.split_once("\n\n").map_or(text.as_str(), |(_, rest)| rest)
+            } else {
+                text.as_str()
+            };
+            if rest.starts_with("GOAL OF THE WHOLE PLAN")
+                || rest.starts_with("You go on in the same folder")
+            {
+                Some((name.clone(), rest.to_string()))
+            } else {
+                None
+            }
         })
-        .cloned()
         .collect()
 }
 
