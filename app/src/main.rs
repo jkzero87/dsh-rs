@@ -4081,6 +4081,16 @@ impl AssetSource for AppAssets {
                 "../assets/seal_next.svg"
             ))));
         }
+        if path == "temp_fire.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/temp_fire.svg"
+            ))));
+        }
+        if path == "temp_ice.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/temp_ice.svg"
+            ))));
+        }
         // The title bar's end signs, embedded like the seals.
         if path == "end_finished.svg" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
