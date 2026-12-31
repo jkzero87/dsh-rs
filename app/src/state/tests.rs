@@ -2574,6 +2574,22 @@ fn a_stale_list_darkens_the_half_segment_but_keeps_the_count() {
 }
 
 #[test]
+fn running_counts_the_in_progress_items() {
+    // 5 completed, 2 in progress, 1 pending: two flames burn.
+    let mut todos: Vec<TodoEntry> = (0..5)
+        .map(|i| entry(&format!("item {i}"), TodoStatus::Completed))
+        .collect();
+    todos.push(entry("item six", TodoStatus::InProgress));
+    todos.push(entry("item seven", TodoStatus::InProgress));
+    todos.push(entry("item eight", TodoStatus::Pending));
+    let count = step_count(&todos, false).expect("a list counts");
+    assert_eq!(count.running, 2);
+    // Stale: the turn ended, nothing runs.
+    let stale = step_count(&todos, true).expect("a list counts");
+    assert_eq!(stale.running, 0, "a stale list has nothing running");
+}
+
+#[test]
 fn an_empty_list_has_no_count() {
     assert!(step_count(&[], false).is_none());
 }

@@ -142,9 +142,9 @@ async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
 }
 
 /// The yin-yang task (Juan 2026-12-28): with exactly two cards the two GPU
-/// cells become one taijitu cell — 400 px wide and TITLE_H high, the same
-/// total width as the two cells it replaces. With any other number of cards
-/// the old per-card cells stay.
+/// cells become one taijitu cell — TITLE_H high. Title bar clean-up (Juan
+/// 2026-12-31): the cell is CELL_W (330 px) wide. With any other number of
+/// cards the old per-card cells stay.
 #[gpui_kit::test]
 async fn the_yinyang_cell_replaces_the_two_gpu_cards(cx: &mut TestAppContext) {
     let build = move |cap: Probe, gpus: Vec<crate::title_status::GpuCard>| {
@@ -163,7 +163,7 @@ async fn the_yinyang_cell_replaces_the_two_gpu_cards(cx: &mut TestAppContext) {
             })
         }
     };
-    // Two cards: one yin-yang cell, 400 px wide and TITLE_H high; the old
+    // Two cards: one yin-yang cell, CELL_W wide and TITLE_H high; the old
     // per-card cells are gone.
     let capture = probe();
     let two = vec![
@@ -190,8 +190,8 @@ async fn the_yinyang_cell_replaces_the_two_gpu_cards(cx: &mut TestAppContext) {
             .cloned()
             .expect("no yin-yang cell with two cards");
         assert!(
-            (f32::from(yy.size.width) - 400.).abs() <= 1.,
-            "the yin-yang cell is not 400 px wide: {yy:?}"
+            (f32::from(yy.size.width) - 330.).abs() <= 1.,
+            "the yin-yang cell is not 330 px wide: {yy:?}"
         );
         assert!(
             (f32::from(yy.size.height) - f32::from(crate::theme::TITLE_H)).abs() <= 1.,
@@ -484,11 +484,13 @@ async fn the_end_sign_shrinks_in_a_narrow_window(cx: &mut TestAppContext) {
 /// Big centred flames (Juan 2026-12-24): at 1364x900 with a 357 px
 /// sidebar, one GPU card and a running session with 7 steps and a
 /// "4–20m left" estimate — the real window's room: the seals are at
-/// least 30 px high, the steps group's centre is the task cell's centre
-/// within 1 px on both axes, the group does not touch the time, and the
-/// group ends above the bottom 2 px of the title bar — the neon line —
-/// (Rustia name, Juan 2026-12-24: the 30 px count line and the 18 px
-/// step text keep it clear).
+/// least 30 px high, the steps group's centre is the middle between the
+/// cell's left padding and 12 px before the time column, within 1 px on
+/// both axes, and vertically the cell's centre, the group does not touch
+/// the time, and the group ends above the bottom 2 px of the title bar —
+/// the neon line. Title bar clean-up (Juan 2026-12-31): the group fills
+/// the space from the cell's left padding to 12 px before the time
+/// column; its two lines keep the neon line clear.
 #[gpui_kit::test]
 async fn the_steps_group_centres_and_keeps_clear_of_the_time(cx: &mut TestAppContext) {
     let capture = probe();
@@ -569,14 +571,17 @@ async fn the_steps_group_centres_and_keeps_clear_of_the_time(cx: &mut TestAppCon
         "the seals are too small: {:?}",
         seals.size
     );
-    // The group's centre is the whole cell's centre, 1 px of tolerance.
-    let cell_cx = f32::from(cell.origin.x) + f32::from(cell.size.width) / 2.;
+    // The group's centre: the middle between the cell's left padding
+    // (14 px) and 12 px before the time column, 1 px of tolerance;
+    // vertically the cell's centre, as today.
+    let want_cx =
+        (f32::from(cell.origin.x) + 14. + f32::from(time.origin.x) - 12.) / 2.;
     let cell_cy = f32::from(cell.origin.y) + f32::from(cell.size.height) / 2.;
     let group_cx = f32::from(group.origin.x) + f32::from(group.size.width) / 2.;
     let group_cy = f32::from(group.origin.y) + f32::from(group.size.height) / 2.;
     assert!(
-        (group_cx - cell_cx).abs() <= 1. && (group_cy - cell_cy).abs() <= 1.,
-        "the steps group does not centre over the task cell: group ({group_cx}, {group_cy}) vs cell ({cell_cx}, {cell_cy})"
+        (group_cx - want_cx).abs() <= 1. && (group_cy - cell_cy).abs() <= 1.,
+        "the steps group does not centre in its space: group ({group_cx}, {group_cy}) vs want ({want_cx}, {cell_cy})"
     );
     // The group does not touch the time.
     let group_left = f32::from(group.origin.x);
@@ -602,6 +607,124 @@ async fn the_steps_group_centres_and_keeps_clear_of_the_time(cx: &mut TestAppCon
     assert!(
         group_bottom <= bar_bottom - 2.,
         "the steps group reaches into the neon line: group bottom {group_bottom}, title bar bottom {bar_bottom}"
+    );
+}
+
+/// Title bar clean-up (Juan 2026-12-31): at 1392x1152 with a 324 px
+/// sidebar, two GPU cards, 16 steps — 5 done, 2 in progress — and a
+/// running turn with an estimate: "title-seals" exists, each flame is at
+/// least 18 px, and the group does not touch the time nor leave the task
+/// cell.
+#[gpui_kit::test]
+async fn the_flames_keep_their_place_with_sixteen_steps(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, 1392., 1152., move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = Some(324.);
+            view.sidebar = true;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            // 16 steps: five done, two in progress, the rest pending.
+            let mut todos = Vec::new();
+            for i in 0..16 {
+                todos.push(TodoEntry {
+                    content: format!("the task number {i}"),
+                    status: match i {
+                        0..=4 => TodoStatus::Completed,
+                        5..=6 => TodoStatus::InProgress,
+                        _ => TodoStatus::Pending,
+                    },
+                });
+            }
+            view.active_state_mut().unwrap().todos = Some(todos);
+            // A turn running ten minutes: the estimate shows.
+            view.task_minutes = vec![10., 10., 20., 22., 24.];
+            if let Some(chat) = view.active_chat_mut() {
+                chat.running = true;
+                chat.started = Some(Instant::now() - Duration::from_secs(600));
+            }
+            // Two cards: the yin-yang cell.
+            view.title_status = Some(crate::title_status::TitleStatus {
+                git: None,
+                gpus: vec![
+                    crate::title_status::GpuCard {
+                        used_mb: 8_192,
+                        total_mb: 16_384,
+                        temp_c: 52,
+                    },
+                    crate::title_status::GpuCard {
+                        used_mb: 4_096,
+                        total_mb: 16_384,
+                        temp_c: 61,
+                    },
+                ],
+                model: crate::title_status::ModelState::Off,
+                separate: false,
+            });
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds for `{name}`; captured: {:?}", bounds.keys().collect::<Vec<_>>()))
+    };
+    let cell = get("task-cell");
+    let group = get("steps-group");
+    let seals = get("title-seals");
+    let time = get("task-time");
+    // Every flame is at least 18 px: the flames are square, the row's
+    // height is one flame.
+    assert!(
+        f32::from(seals.size.height) >= 18.,
+        "the flames are smaller than 18 px: {:?}",
+        seals.size
+    );
+    // The group does not touch the time.
+    let group_left = f32::from(group.origin.x);
+    let group_right = f32::from(group.origin.x) + f32::from(group.size.width);
+    let group_top = f32::from(group.origin.y);
+    let group_bottom = f32::from(group.origin.y) + f32::from(group.size.height);
+    let time_left = f32::from(time.origin.x);
+    let time_right = f32::from(time.origin.x) + f32::from(time.size.width);
+    let time_top = f32::from(time.origin.y);
+    let time_bottom = f32::from(time.origin.y) + f32::from(time.size.height);
+    let touches = group_left < time_right
+        && time_left < group_right
+        && group_top < time_bottom
+        && time_top < group_bottom;
+    assert!(
+        !touches,
+        "the steps group touches the time: group ({group_left}, {group_top}..{group_right}, {group_bottom}) vs time ({time_left}, {time_top}..{time_right}, {time_bottom})"
+    );
+    // The group does not leave the task cell.
+    let cell_left = f32::from(cell.origin.x);
+    let cell_right = f32::from(cell.origin.x) + f32::from(cell.size.width);
+    let cell_top = f32::from(cell.origin.y);
+    let cell_bottom = f32::from(cell.origin.y) + f32::from(cell.size.height);
+    assert!(
+        group_left >= cell_left
+            && group_right <= cell_right
+            && group_top >= cell_top
+            && group_bottom <= cell_bottom,
+        "the steps group leaves the task cell: group ({group_left}, {group_top}..{group_right}, {group_bottom}) vs cell ({cell_left}, {cell_top}..{cell_right}, {cell_bottom})"
     );
 }
 

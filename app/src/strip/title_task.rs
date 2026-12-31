@@ -128,6 +128,7 @@ impl ChatView {
             None => step_line.map(|(n, m, line)| state::StepCount {
                 word: "STEP",
                 completed: n - 1,
+                running: 1,
                 total: m,
                 current: n,
                 current_content: Some(line),

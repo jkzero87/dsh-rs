@@ -9,13 +9,14 @@
 use super::*;
 use title_status::GpuCard;
 
-/// The cell's width: the same total width as the two 200 px GPU cells, so
-/// the width sums in title_bar.rs do not change.
-pub const CELL_W: f32 = 400.0;
+/// The cell's width (title bar clean-up, Juan 2026-12-31): narrower than
+/// the two 200 px GPU cells it replaces; title_bar.rs subtracts it from
+/// the task cell's width.
+pub const CELL_W: f32 = 330.0;
 /// The cell's height: the title bar's height.
 pub const CELL_H: f32 = 62.0;
 /// The symbol's centre inside the cell.
-pub const CX: f32 = 200.0;
+pub const CX: f32 = 165.0;
 pub const CY: f32 = 31.0;
 
 /// The memory ring: centre-line radius 26.5, 4 px thick.
@@ -96,49 +97,6 @@ fn ring_sector(cx: f32, cy: f32, r_in: f32, r_out: f32, a0: f32, a1: f32) -> Vec
         let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
         pts.push(polar(cx, cy, r_in, a));
     }
-    pts
-}
-
-/// The cubic Bézier point at `t` for the control points given.
-fn cubic(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), t: f32) -> (f32, f32) {
-    let u = 1.0 - t;
-    (
-        u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0,
-        u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1,
-    )
-}
-
-/// The dividing curve's control points: from (236,0), controls (236,34)
-/// and (164,28), to (164,62).
-const CURVE: ((f32, f32), (f32, f32), (f32, f32), (f32, f32)) = (
-    (236.0, 0.0),
-    (236.0, 34.0),
-    (164.0, 28.0),
-    (164.0, 62.0),
-);
-
-/// The curve sampled as cell-local points, `steps` segments.
-fn curve_points(steps: usize) -> Vec<(f32, f32)> {
-    let (p0, p1, p2, p3) = CURVE;
-    (0..=steps)
-        .map(|i| cubic(p0, p1, p2, p3, i as f32 / steps as f32))
-        .collect()
-}
-
-/// The left background region: the top edge, the curve, the bottom edge.
-fn bg_left() -> Vec<Point<Pixels>> {
-    let mut pts = vec![point(px(0.0), px(0.0))];
-    pts.extend(curve_points(32).into_iter().map(|(x, y)| point(px(x), px(y))));
-    pts.push(point(px(0.0), px(CELL_H)));
-    pts
-}
-
-/// The right background region: the curve, the top edge, the right edge,
-/// the bottom edge.
-fn bg_right() -> Vec<Point<Pixels>> {
-    let mut pts = vec![point(px(CELL_W), px(0.0)), point(px(CELL_W), px(CELL_H))];
-    let curve = curve_points(32);
-    pts.extend(curve.iter().rev().map(|&(x, y)| point(px(x), px(y))));
     pts
 }
 
@@ -225,23 +183,6 @@ fn stroke_polygon(
     }
 }
 
-/// Strokes the dividing curve (1 px #5B3A6B) in window space.
-fn stroke_curve(window: &mut Window, origin: Point<Pixels>) {
-    let ox = f32::from(origin.x);
-    let oy = f32::from(origin.y);
-    let (p0, p1, p2, p3) = CURVE;
-    let mut builder = PathBuilder::stroke(px(1.0));
-    builder.move_to(point(px(ox + p0.0), px(oy + p0.1)));
-    builder.cubic_bezier_to(
-        point(px(ox + p3.0), px(oy + p3.1)),
-        point(px(ox + p1.0), px(oy + p1.1)),
-        point(px(ox + p2.0), px(oy + p2.1)),
-    );
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, Hsla::from(rgb(0x5B3A6B)));
-    }
-}
-
 /// The symbol that turns — the two halves, their 1 px outlines and the
 /// eyes — in window space at `origin`. Apart splits the halves 4 px and the
 /// symbol stays still at angle 0. [`paint`] calls it for ChatView's cell,
@@ -298,10 +239,19 @@ pub(crate) fn paint_symbol(
 
 /// Paints the whole cell — background, ring and symbol — in window space.
 fn paint(window: &mut Window, origin: Point<Pixels>, angle: f32, apart: bool, c1: &GpuCard, c2: &GpuCard) {
-    // 1. The background: left #1C0709, right #12161A, the 1 px curve.
-    gauge::fill_polygon(window, &bg_left(), origin, Hsla::from(rgb(0x1C0709)));
-    gauge::fill_polygon(window, &bg_right(), origin, Hsla::from(rgb(0x12161A)));
-    stroke_curve(window, origin);
+    // 1. The background (title bar clean-up, Juan 2026-12-31): the flat
+    //    cell colour over the whole cell — no halves, no curve.
+    gauge::fill_polygon(
+        window,
+        &[
+            point(px(0.0), px(0.0)),
+            point(px(CELL_W), px(0.0)),
+            point(px(CELL_W), px(CELL_H)),
+            point(px(0.0), px(CELL_H)),
+        ],
+        origin,
+        theme::nn_title_cell(),
+    );
 
     // 2. The memory ring. Apart: the left ring 4 px left, the right 4 px
     //    right. Each fill starts at the bottom and climbs to the top. The
@@ -441,10 +391,10 @@ fn temp_symbol(temp_c: u32, color: Hsla) -> AnyElement {
     }
 }
 
-/// The yin-yang cell (Juan 2026-12-28, text reworked 2026-12-30): 400 x
-/// TITLE_H, one cell replacing the two GPU cells. The canvas draws the
-/// background, the ring and the symbol; over it sit a name/memory column and
-/// a temperature box on each side.
+/// The yin-yang cell (Juan 2026-12-28, text reworked 2026-12-30, cell
+/// narrowed 2026-12-31): CELL_W x TITLE_H, one cell replacing the two GPU
+/// cells. The canvas draws the flat background, the ring and the symbol;
+/// over it sit a name/memory column and a temperature box on each side.
 pub fn yinyang_cell(
     card1: &GpuCard,
     card2: &GpuCard,
@@ -473,17 +423,18 @@ pub fn yinyang_cell(
     .w(px(CELL_W))
     .h(theme::TITLE_H);
 
-    // The name/memory column (Juan 2026-12-30): 84 px wide, the full height,
-    // the two lines centred vertically; the first card's sits at x = 16
-    // aligned to the left, the second's at x = 300 aligned to the right. The
-    // memory line is the used figure in 22 px bold with "GB" in 14 px after
-    // it, on the same baseline; the total is gone, the ring shows it.
+    // The name/memory column (Juan 2026-12-30, places moved 2026-12-31):
+    // 56 px wide, the full height, the two lines centred vertically; the
+    // first card's sits at left 10 aligned to the left, the second's at
+    // left 264 aligned to the right — the boxes do not overlap. The memory
+    // line is the used figure in 22 px bold with "GB" in 14 px after it, on
+    // the same baseline; the total is gone, the ring shows it.
     let left_block = div()
         .absolute()
-        .left(px(16.))
+        .left(px(10.))
         .top_0()
         .h_full()
-        .w(px(84.))
+        .w(px(56.))
         .flex()
         .flex_col()
         .items_start()
@@ -523,10 +474,10 @@ pub fn yinyang_cell(
 
     let right_block = div()
         .absolute()
-        .left(px(300.))
+        .left(px(264.))
         .top_0()
         .h_full()
-        .w(px(84.))
+        .w(px(56.))
         .flex()
         .flex_col()
         .items_end()
@@ -579,8 +530,8 @@ pub fn yinyang_cell(
         .child(canvas_el)
         .child(left_block)
         .child(right_block)
-        .child(temp_box(102., card1.temp_c, "gpu-temp-0", probe))
-        .child(temp_box(236., card2.temp_c, "gpu-temp-1", probe))
+        .child(temp_box(67., card1.temp_c, "gpu-temp-0", probe))
+        .child(temp_box(201., card2.temp_c, "gpu-temp-1", probe))
 }
 
 #[cfg(test)]

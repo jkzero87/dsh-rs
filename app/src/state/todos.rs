@@ -177,13 +177,17 @@ pub fn strip_step_prefix(content: &str) -> String {
 /// when all are done). `progress` is (completed + 0.5) / total, at most
 /// 0.97, and 1 when all are done. `half` is the 0-based index of the
 /// half-lit segment of the bar — the current item's — or `None` when the
-/// list is stale (the turn ended) or all are done.
+/// list is stale (the turn ended) or all are done. `running` is the count
+/// of the in-progress counted items, 0 when stale or all are done.
 pub struct StepCount {
     /// The word the line leads with: "STEP" for a numbered list, "TASK"
     /// otherwise, "DONE" when every counted item is completed.
     pub word: &'static str,
     /// Counted items completed.
     pub completed: usize,
+    /// Counted items in progress — one burning flame per item in the
+    /// title bar; 0 when the list is stale or all are done.
+    pub running: usize,
     /// Counted items: the "STEP <number>" ones when the list has any, else
     /// every item.
     pub total: usize,
@@ -253,6 +257,14 @@ pub fn step_count(todos: &[TodoEntry], stale: bool) -> Option<StepCount> {
     } else {
         Some(current - 1)
     };
+    let running = if stale || all_done {
+        0
+    } else {
+        counted
+            .iter()
+            .filter(|t| t.status == TodoStatus::InProgress)
+            .count()
+    };
     let word = if all_done {
         "DONE"
     } else if numbered {
@@ -263,6 +275,7 @@ pub fn step_count(todos: &[TodoEntry], stale: bool) -> Option<StepCount> {
     Some(StepCount {
         word,
         completed,
+        running,
         total,
         current,
         current_content,

@@ -46,6 +46,20 @@ pub fn nn_dim_ink() -> Hsla {
     Hsla::from(rgb(0xB4CACD))
 }
 
+/// The title bar's one dim ink (title bar clean-up, Juan 2026-12-31):
+/// `#8FB9BF` — the git text in every state, the time detail and the step
+/// text. [`nn_dim_ink`] stays for the rest of the window.
+pub fn nn_bar_dim_ink() -> Hsla {
+    Hsla::from(rgb(0x8FB9BF))
+}
+
+/// The flat fill of the title bar's cells (title bar clean-up, Juan
+/// 2026-12-31): `#060A12` at alpha `0xEB` — the brand, project, task
+/// cells and the two-card cell all wear it, one colour.
+pub fn nn_title_cell() -> Hsla {
+    nn_hex(0x060A12, 0xEB)
+}
+
 /// `--nn-card`: the composer and user-bubble card, over the wallpaper.
 /// Neon over darkness (Juan 2026-12-24): `#03090D` at alpha `0xEB` — the
 /// card sinks into the darkness and only its edges carry colour.
@@ -172,11 +186,15 @@ pub fn nn_title_bar() -> Hsla {
 /// 2026-12-24): the brand cell, the project and task cells and the GPU
 /// cell. Neon over darkness (Juan 2026-12-24): `#03151A`, `#0A0818` and
 /// `#16050E`, each at 92% alpha — almost black, the neon lives in the
-/// lines between them.
+/// lines between them. Title bar clean-up (Juan 2026-12-31): the brand,
+/// project and task cells wear [`nn_title_cell`] instead; only the
+/// per-card GPU cell still uses [`nn_title_right`].
+#[allow(dead_code)]
 pub fn nn_title_left() -> Hsla {
     nn_hex(0x03151A, 0xEB)
 }
 
+#[allow(dead_code)]
 pub fn nn_title_middle() -> Hsla {
     nn_hex(0x0A0818, 0xEB)
 }

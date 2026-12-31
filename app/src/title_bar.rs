@@ -224,9 +224,9 @@ impl ChatView {
         // the hide button the cell's last child 8 px from that border;
         // closed, the cell is as wide as its content — settings button, 16
         // px, the letters, 16 px, the hide button, 8 px, the "+" button, 8
-        // px, the border. The nn_title_left background lives on the group
-        // below, so it also covers the toggle, from the window's left edge,
-        // with no gap.
+        // px, the border. The flat nn_title_cell background lives on the
+        // group below, so it also covers the toggle, from the window's left
+        // edge, with no gap.
         // Rustia proportions (Juan 2026-12-31): the letters' width L. Open:
         // the sidebar width less 170 — the settings button's 8 px margin and
         // 42 px, the hide button's 42 px and the cell's 8 px right padding,
@@ -291,14 +291,14 @@ impl ChatView {
             });
         // The toggle plus the brand cell: with the sidebar open the group
         // spans the live sidebar width (the drag resizes it every frame);
-        // closed, the group is as wide as its content. The brand background
-        // covers the group — the toggle included — from the window's left
-        // edge, with no gap. Open, the name is an absolute layer over the
-        // whole group, so its centre is the centre of the whole sidebar
-        // width, right above the neon sign: no click handler, and under the
-        // menu button — the layer is the group's first child, the settings
-        // button the second and the brand cell the last, the hide button
-        // its own child at the cell's right end.
+        // closed, the group is as wide as its content. The flat cell
+        // background covers the group — the toggle included — from the
+        // window's left edge, with no gap. Open, the name is an absolute
+        // layer over the whole group, so its centre is the centre of the
+        // whole sidebar width, right above the neon sign: no click
+        // handler, and under the menu button — the layer is the group's
+        // first child, the settings button the second, the brand cell the
+        // last and the hide button its own child at the cell's right end.
         let left_group = if self.sidebar {
             div()
                 .flex()
@@ -306,7 +306,7 @@ impl ChatView {
                 .items_center()
                 .flex_shrink_0()
                 .w(px(sidebar_width))
-                .bg(theme::nn_title_left())
+                .bg(theme::nn_title_cell())
                 .relative()
                 .child(
                     div()
@@ -327,7 +327,7 @@ impl ChatView {
                 .flex_row()
                 .items_center()
                 .flex_shrink_0()
-                .bg(theme::nn_title_left())
+                .bg(theme::nn_title_cell())
                 .child(settings_button)
                 .child(
                     brand_cell
@@ -438,41 +438,32 @@ impl ChatView {
         //
         // Rustia redesign 1 point 4: the git text is the project cell's
         // second line — one 16 px line with " · " shown as ", " (example:
-        // "main, 3 changed"), in the state colour of today; without " · "
-        // the branch alone keeps its colour.
+        // "main, 3 changed"). Title bar clean-up (Juan 2026-12-31): the
+        // git text is one dim ink in every state — nn_bar_dim_ink.
         let git_line = self
             .title_status
             .as_ref()
             .and_then(|status| status.git.clone())
             .map(|text| {
-                let color = match text.split_once(" · ") {
-                    Some((_, rest)) if rest.ends_with("up to date") => {
-                        Hsla::from(rgb(0x7FD6DE))
-                    }
-                    Some((_, rest)) if rest.ends_with("changed") => theme::nn_amber(),
-                    Some((_, rest)) if rest.ends_with("to push") => {
-                        Hsla::from(rgb(0xFF6FAE))
-                    }
-                    Some((_, _)) => Hsla::from(rgb(0x9DBDC2)),
-                    None => theme::nn_ink(),
-                };
                 div()
                     .text_size(px(16.))
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_ellipsis()
-                    .text_color(color)
+                    .text_color(theme::nn_bar_dim_ink())
                     .child(text.replace(" · ", ", "))
             });
         // Rustia redesign 1 point 4: the project cell — the folder's last
         // part ("~" for the home folder) at 20 px bold over the git text,
-        // 14 px of side padding and 140 px of text at most, cut with an
-        // ellipsis. With the sidebar closed the session name follows after
-        // the hairline, as today — only with a row label (Juan 2026-12-31):
-        // no row, neither the name nor the hairline. The long name task
-        // (Juan 2026-12-31): the name never passes 140 px — the width
-        // project_w already counts for it — and in a window narrower than
-        // 1500 px neither the name nor the hairline draws.
+        // cut with an ellipsis. With the sidebar closed the session name
+        // follows after the hairline, as today — only with a row label
+        // (Juan 2026-12-31): no row, neither the name nor the hairline.
+        // The long name task (Juan 2026-12-31): the name never passes
+        // 140 px — the width project_w already counts for it — and in a
+        // window narrower than 1500 px neither the name nor the hairline
+        // draws. Title bar clean-up (Juan 2026-12-31): the cell's width is
+        // 28 px of padding plus the larger of 11 px per character of the
+        // folder and 7 px per character of the git text, capped at 140.
         let project_folder = {
             let folder = self.title_status_folder();
             let is_home = std::env::var("HOME").is_ok_and(|home| {
@@ -488,6 +479,9 @@ impl ChatView {
                     .unwrap_or_else(|| ".".into())
             }
         };
+        // The folder's character count, taken before the folder moves into
+        // the cell: project_w below reads it.
+        let project_folder_chars = project_folder.chars().count();
         let project_cell = div()
             .id("project-cell")
             .flex()
@@ -496,7 +490,7 @@ impl ChatView {
             .flex_shrink_0()
             .h(theme::TITLE_H)
             .px(px(14.))
-            .bg(theme::nn_title_middle())
+            .bg(theme::nn_title_cell())
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
@@ -584,8 +578,8 @@ impl ChatView {
         let gpu_cells: Vec<gpui::Stateful<Div>> = if gpu_cards.len() == 2 {
             // The yin-yang task (Juan 2026-12-28): with exactly two cards the
             // two GPU cells become one taijitu cell whose halves are the two
-            // cards — 400 px, the same total width as the two cells it
-            // replaces, so the width sums below do not change.
+            // cards. Title bar clean-up (Juan 2026-12-31): the cell is
+            // yinyang::CELL_W wide; cell_w below subtracts it.
             let apart = self
                 .title_status
                 .as_ref()
@@ -691,12 +685,12 @@ impl ChatView {
                 .collect()
         };
         // Window task: the time and the steps leave the bottom dock for the
-        // title bar. Big centred flames (Juan 2026-12-24): the time column
+        // title bar. Title bar clean-up (Juan 2026-12-31): the time column
         // on the right, its width from the text it holds; the steps group
-        // centred over the whole cell — both ways — in the free width the
-        // two time reserves leave; the end sign centred over the whole cell
-        // when the free width holds it. The time always ends 14 px from the
-        // cell's right edge, as it always has.
+        // fills the space from the cell's left padding to 12 px before the
+        // time column; the end sign keeps its place and its own free
+        // width. The time always ends 14 px from the cell's right edge, as
+        // it always has.
         let title_task = self.title_task();
         let window_w = f32::from(window.bounds().size.width);
         let sidebar_part = if self.sidebar {
@@ -707,11 +701,20 @@ impl ChatView {
             // L + 183 (Juan 2026-12-31).
             letters_w + 183.
         };
-        // The project cell: 14 px of padding each side around the 140 px
-        // text cap; closed, the session name and the hairline join it —
-        // the long name task (Juan 2026-12-31): in a window narrower than
-        // 1500 px neither draws, so the 155 px is not added.
-        let project_w = 168.
+        // The project cell: 28 px of padding around the larger of 11 px
+        // per character of the folder and 7 px per character of the git
+        // text, capped at 140; closed, the session name and the hairline
+        // join it — the long name task (Juan 2026-12-31): in a window
+        // narrower than 1500 px neither draws, so the 155 px is not added.
+        let git_chars = self
+            .title_status
+            .as_ref()
+            .and_then(|status| status.git.as_ref())
+            .map_or(0, |git| git.chars().count());
+        let project_w = 28.
+            + (11. * project_folder_chars as f32)
+                .max(7. * git_chars as f32)
+                .min(140.)
             + if self.sidebar {
                 0.
             } else if window_w >= 1500. {
@@ -726,41 +729,41 @@ impl ChatView {
                 .max(8. * task.time_detail.chars().count() as f32)
         });
         // The task cell's own width: the window width, the sidebar, the
-        // project cell, 200 px per GPU card and 110 px for the window
-        // buttons.
-        let cell_w = window_w - sidebar_part - project_w
-            - 200. * gpu_cards.len() as f32
-            - 110.;
-        // The free width the steps group has: the cell less the two time
-        // reserves — each the 14 px padding, the time column and 12 px
-        // more.
+        // project cell, the GPU cells — CELL_W with two cards, 200 px per
+        // card otherwise — and 110 px for the window buttons.
+        let gpu_w = if gpu_cards.len() == 2 {
+            yinyang::CELL_W
+        } else {
+            200. * gpu_cards.len() as f32
+        };
+        let cell_w = window_w - sidebar_part - project_w - gpu_w - 110.;
+        // The end sign's free width: the cell less the two time reserves —
+        // each the 14 px padding, the time column and 12 px more — the
+        // rule the sign keeps from today.
         let free_w = cell_w - 2. * (14. + time_w + 12.);
-        // The seal size: the largest even size from 38 down to 18 px for
-        // which the count, the 12 px and the seals fit in free_w — 14 px
-        // per character for the count, the gap between seals the size
-        // divided by 8, rounded. When not even 18 px fits the bar takes
-        // the seals' place: the rest of free_w after the count and the
-        // 12 px, at most 220 px. With an end sign the steps hide; with no
-        // counter neither draws.
+        // The steps group's width: the cell less the left padding, the
+        // 12 px before the time column, the time column and the right
+        // padding.
+        let steps_w = cell_w - 14. - 12. - time_w - 14.;
+        // The flame size: the largest whole size from 34 down to 18 px for
+        // which all the flames fit in steps_w, the gap between them the
+        // size divided by 16, rounded. When not even 18 px fits the bar
+        // takes their place, at most 220 px wide. With an end sign the
+        // steps hide; with no counter neither draws.
         let (seal_px, bar_w) = match title_task.as_ref() {
             Some(task) if task.end_sign.is_none() => match task.counter.as_ref() {
                 Some(count) => {
-                    let count_w = 14.
-                        * format!("{}/{}", count.current, count.total)
-                            .chars()
-                            .count() as f32;
                     let total = count.total as f32;
                     let gaps = count.total.saturating_sub(1) as f32;
-                    let mut sizes: Vec<f32> = (18..=38).step_by(2).map(|s| s as f32).collect();
-                    sizes.reverse();
+                    let sizes: Vec<f32> = (18..=34).rev().map(|s| s as f32).collect();
                     match sizes
                         .into_iter()
                         .find(|seal| {
-                            let gap = (seal / 8.).round();
-                            count_w + 12. + total * seal + gaps * gap <= free_w
+                            let gap = (seal / 16.).round();
+                            total * seal + gaps * gap <= steps_w
                         }) {
                         Some(seal) => (Some(seal), 0.),
-                        None => (None, (free_w - count_w - 12.).clamp(0., 220.)),
+                        None => (None, steps_w.clamp(0., 220.)),
                     }
                 }
                 None => (None, 0.),
@@ -777,7 +780,7 @@ impl ChatView {
             .min_w_0()
             .h(theme::TITLE_H)
             .px(px(14.))
-            .bg(theme::nn_title_middle())
+            .bg(theme::nn_title_cell())
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
@@ -846,10 +849,11 @@ impl ChatView {
                 }
             }
             let counter = if has_sign { None } else { task.counter };
-            // Big centred flames (Juan 2026-12-24): the steps group's
-            // second line — the current step's text, and the jobs text of
-            // today after it when background jobs run. With an end sign
-            // the step text hides; the jobs text alone may still show.
+            // Title bar clean-up (Juan 2026-12-31): the steps group's
+            // second line after the count — the current step's text, and
+            // the jobs text of today after it when background jobs run.
+            // With an end sign the step text hides; the jobs text alone
+            // may still show.
             let line2_text = {
                 let step = if has_sign {
                     None
@@ -894,32 +898,38 @@ impl ChatView {
                 time = time.child(
                     div()
                         .text_size(px(16.))
-                        .text_color(theme::nn_dim_ink())
+                        .text_color(theme::nn_bar_dim_ink())
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
                         .child(task.time_detail.clone()),
                 );
             }
-            row = row.child(time);
-            // The steps group (Big centred flames, Juan 2026-12-24): one
-            // group whose centre is the centre of the whole cell, both
-            // ways — the absolute layer below centres it. Line 1: the
-            // count in the amber of today at 26 px bold, 12 px, then the
-            // seals — no joining lines between them — in the size that
-            // fits, or the progress bar when not even 18 px fits. Line 2,
-            // centred under line 1: the current step's text in 15 px dim
-            // ink, one line at most free_w wide, cut with an ellipsis,
-            // the jobs text joining it. A click on the group folds the
-            // todo card, as the step column did.
+            // The steps group (title bar clean-up, Juan 2026-12-31): a
+            // flex child of the row — no absolute layer — filling the
+            // space from the cell's left padding to 12 px before the
+            // time column, its content centred. Line 1: the flames alone,
+            // in the size that fits, or the progress bar when 18 px does
+            // not fit. Line 2, centred under line 1: the count in the
+            // amber of today at 17 px bold, 10 px, then the step text and
+            // the jobs text at 16 px in the bar's dim ink — one line, 20
+            // px of line height, cut with an ellipsis at steps_w; the
+            // count is never cut. 2 px between the lines. A click on the
+            // group folds the todo card, as the step column did.
             let mut group_el = None;
             if counter.is_some() || line2_text.is_some() {
                 let weak_counter = weak.clone();
                 let mut group = div()
                     .id("steps-group")
                     .flex()
+                    .flex_1()
+                    .min_w_0()
                     .flex_col()
                     .items_center()
+                    .gap(px(2.))
+                    // The 12 px before the time column: the row's 10 px
+                    // gap plus these 2 px of margin.
+                    .mr(px(2.))
                     .cursor_pointer()
                     .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                         if let Some(view) = weak_counter.upgrade() {
@@ -938,31 +948,18 @@ impl ChatView {
                         }
                     });
                 if let Some(count) = &counter {
-                    let mut line = div()
-                        .flex()
-                        .flex_row()
-                        .items_center();
-                    line = line.child(
-                        div()
-                            .text_size(px(26.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(Hsla::from(rgb(0xFFB52E)))
-                            .whitespace_nowrap()
-                            // The count's line height (Rustia name, Juan
-                            // 2026-12-24): 30 px, so the group's two lines
-                            // leave the neon line clear.
-                            .line_height(px(30.))
-                            .child(format!("{}/{}", count.current, count.total)),
-                    );
-                    line = line.child(div().w(px(12.)));
                     match seal_px {
                         Some(seal_px) => {
-                            // The burning seals: one seal per step, the
-                            // gap between seals the size divided by 8,
-                            // rounded; no joining lines. The current
-                            // step's seal sits on a round shadow:
-                            // #FFB52E at alpha 0x66 with 10 px blur.
-                            let gap = (seal_px / 8.).round();
+                            // The flames: one per step, the gap between
+                            // them the size divided by 16, rounded; no
+                            // joining lines. The first `completed` are
+                            // done; the next `running` — one when only
+                            // the half segment is lit — burn with the
+                            // glow of today: a round shadow #FFB52E at
+                            // alpha 0x66 with 10 px blur; the rest are
+                            // next. Never more than `total`.
+                            let gap = (seal_px / 16.).round();
+                            let burning = count.running.max(usize::from(count.half.is_some()));
                             let mut seals = div()
                                 .id("title-seals")
                                 .flex_shrink_0()
@@ -977,9 +974,11 @@ impl ChatView {
                                     }
                                 });
                             for i in 0..count.total {
+                                let burning_flame =
+                                    i >= count.completed && i < count.completed + burning;
                                 let src = if i < count.completed {
                                     "seal_done.svg"
-                                } else if count.half == Some(i) {
+                                } else if burning_flame {
                                     "seal_now.svg"
                                 } else {
                                     "seal_next.svg"
@@ -989,7 +988,7 @@ impl ChatView {
                                     .h(px(seal_px))
                                     .object_fit(ObjectFit::Contain)
                                     .with_fallback(|| div().into_any_element());
-                                seals = seals.child(if count.half == Some(i) {
+                                seals = seals.child(if burning_flame {
                                     div()
                                         .w(px(seal_px))
                                         .h(px(seal_px))
@@ -1007,15 +1006,14 @@ impl ChatView {
                                     seal.into_any_element()
                                 });
                             }
-                            line = line.child(seals);
+                            group = group.child(seals);
                         }
                         None => {
-                            // Not even 18 px fits: the rounded bar in
-                            // place of the seals — 8 px high, the rest of
-                            // free_w after the count and the 12 px, at
-                            // most 220 px, track #2A1C0A, fill #FFB52E
-                            // at the progress fraction.
-                            line = line.child(
+                            // 18 px does not fit: the rounded bar takes
+                            // the flames' place — 8 px high, at most
+                            // 220 px of steps_w, track #2A1C0A, fill
+                            // #FFB52E at the progress fraction.
+                            group = group.child(
                                 div()
                                     .w(px(bar_w))
                                     .h(px(8.))
@@ -1032,26 +1030,50 @@ impl ChatView {
                             );
                         }
                     }
-                    group = group.child(line);
+                }
+                // Line 2: the count — 17 px bold in amber, 10 px — then
+                // the step text and the jobs text at 16 px in the bar's
+                // dim ink; the count never shrinks, the text takes the
+                // ellipsis.
+                let mut line2 = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .max_w(px(steps_w.max(0.)))
+                    .whitespace_nowrap();
+                if let Some(count) = &counter {
+                    line2 = line2.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(Hsla::from(rgb(0xFFB52E)))
+                            .whitespace_nowrap()
+                            .line_height(px(20.))
+                            .mr(px(10.))
+                            .child(format!("{}/{}", count.current, count.total)),
+                    );
                 }
                 if let Some(text) = line2_text {
-                    group = group.child(
+                    line2 = line2.child(
                         div()
-                            .max_w(px(free_w.max(0.)))
+                            .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .text_size(px(15.))
-                            .text_color(theme::nn_dim_ink())
+                            .text_size(px(16.))
+                            .text_color(theme::nn_bar_dim_ink())
                             .whitespace_nowrap()
-                            // The step text's line height (Rustia name,
-                            // Juan 2026-12-24): 18 px, the group ends at
-                            // least 2 px above the neon line.
-                            .line_height(px(18.))
+                            .line_height(px(20.))
                             .child(text),
                     );
                 }
+                group = group.child(line2);
                 group_el = Some(group);
             }
+            if let Some(group) = group_el {
+                row = row.child(group);
+            }
+            row = row.child(time);
             let mut cell_el = this.child(row);
             // The sign's centring layer: over the full cell, centring its
             // child, no click handler (Neon over darkness point 4, Juan
@@ -1071,28 +1093,12 @@ impl ChatView {
                     );
                 }
             }
-            // The steps group's layer: over the whole cell, centring the
-            // group both ways.
-            if let Some(group) = group_el {
-                cell_el = cell_el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(group),
-                );
-            }
             cell_el
             });
         // Rustia redesign 1 point 2: the neon line along the bar's bottom
-        // edge, over the full window width — the left half #22E4F2 to
-        // #8A2BE2, the right half #8A2BE2 to #FF2E88. Neon over darkness
-        // (Juan 2026-12-24): both halves glow at alpha 0x40 with an 8 px
-        // blur (neon_half).
+        // edge, over the full window width. Title bar clean-up (Juan
+        // 2026-12-31): one colour, #22E4F2, 2 px, over the full width,
+        // with the glow of today — alpha 0x40 with an 8 px blur.
         let title_bar = div()
             .flex_shrink_0()
             .relative()
@@ -1130,33 +1136,14 @@ impl ChatView {
                     .right_0()
                     .bottom_0()
                     .h(px(2.))
-                    .flex()
-                    .flex_row()
-                    .child(neon_half(0x22E4F2, 0x8A2BE2, 0x22E4F2, 0x40))
-                    .child(neon_half(0x8A2BE2, 0xFF2E88, 0xFF2E88, 0x40)),
+                    .bg(Hsla::from(rgb(0x22E4F2)))
+                    .shadow(vec![BoxShadow::new(
+                        px(0.),
+                        px(0.),
+                        Hsla::from(rgb(0x22E4F2)).alpha(0x40 as f32 / 255.),
+                    )
+                    .blur_radius(px(8.))]),
             );
         title_bar
     }
-}
-
-/// One half of the title bar's neon line (Rustia redesign 1, Juan
-/// 2026-12-24): a horizontal gradient from `from` to `to` with an 8 px
-/// glow of `glow` at `glow_alpha` — Neon over darkness (Juan 2026-12-24):
-/// alpha `0x40` on both halves, 8 px blur — as wide as its share of the
-/// bar.
-fn neon_half(from: u32, to: u32, glow: u32, glow_alpha: u8) -> Div {
-    div()
-        .flex_1()
-        .h(px(2.))
-        .bg(linear_gradient(
-            90.,
-            linear_color_stop(Hsla::from(rgb(from)), 0.),
-            linear_color_stop(Hsla::from(rgb(to)), 1.),
-        ))
-        .shadow(vec![BoxShadow::new(
-            px(0.),
-            px(0.),
-            Hsla::from(rgb(glow)).alpha(f32::from(glow_alpha) / 255.),
-        )
-        .blur_radius(px(8.))])
 }
