@@ -389,6 +389,7 @@ fn temp_box(
                         .left_full()
                         .top_0()
                         .text_size(px(20.))
+                        .line_height(px(25.))
                         .text_color(color)
                         .child("°"),
                 ),
@@ -455,10 +456,12 @@ pub fn yinyang_cell(
         .flex_col()
         .items_start()
         .justify_center()
+        .gap(px(2.))
         .whitespace_nowrap()
         .child(
             div()
                 .text_size(px(16.))
+                .line_height(px(18.))
                 .text_color(agent_a)
                 .child("Prime"),
         )
@@ -466,11 +469,12 @@ pub fn yinyang_cell(
             div()
                 .flex()
                 .flex_row()
-                .items_baseline()
+                .items_end()
                 .whitespace_nowrap()
                 .child(
                     div()
                         .text_size(px(22.))
+                        .line_height(px(24.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::nn_ink())
                         .child(used1),
@@ -478,6 +482,8 @@ pub fn yinyang_cell(
                 .child(
                     div()
                         .text_size(px(14.))
+                        .line_height(px(18.))
+                        .ml(px(4.))
                         .text_color(theme::nn_ink())
                         .child("GB"),
                 ),
@@ -493,10 +499,12 @@ pub fn yinyang_cell(
         .flex_col()
         .items_end()
         .justify_center()
+        .gap(px(2.))
         .whitespace_nowrap()
         .child(
             div()
                 .text_size(px(16.))
+                .line_height(px(18.))
                 .text_color(agent_b)
                 .child("Dual"),
         )
@@ -504,11 +512,12 @@ pub fn yinyang_cell(
             div()
                 .flex()
                 .flex_row()
-                .items_baseline()
+                .items_end()
                 .whitespace_nowrap()
                 .child(
                     div()
                         .text_size(px(22.))
+                        .line_height(px(24.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::nn_ink())
                         .child(used2),
@@ -516,6 +525,8 @@ pub fn yinyang_cell(
                 .child(
                     div()
                         .text_size(px(14.))
+                        .line_height(px(18.))
+                        .ml(px(4.))
                         .text_color(theme::nn_ink())
                         .child("GB"),
                 ),
