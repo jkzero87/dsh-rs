@@ -6,8 +6,8 @@
 //! or a single TASK line whose FILES line does not follow, is not the
 //! divided form: Ok(None), the planner plans it. A TASK line not followed by a FILES
 //! line, numbers not 1, 2, 3... in order, an empty title or an empty files
-//! list are an Err naming the reason. A file whose folder does not exist in
-//! the repo is not direct either: Ok(None), the planner plans it. The
+//! list are an Err naming the reason. A file in a folder that does not
+//! exist yet is fine, because a task may create it. The
 //! CONTRACT text goes to every task, before the text of the task. After the
 //! FILES line three optional lines may come in any order: "NEEDS: 1, 2", the
 //! numbers of earlier tasks the task cannot start without — they count from
@@ -37,7 +37,7 @@ use crate::plan::{Plan, PlanTask};
 /// naming the reason.
 pub fn plan(request: &str, repo: &Path) -> Result<Option<Plan>, String> {
     let lines: Vec<&str> = request.lines().collect();
-    build(&lines, repo, false, true)
+    build(&lines, repo, false)
 }
 
 /// The plan of a planner's answer written in the divided form: the same
@@ -57,7 +57,7 @@ pub fn cut(answer: &str, repo: &Path) -> Result<Option<Plan>, String> {
     let kept_refs: Vec<&str> = kept.iter().map(String::as_str).collect();
     let merged = merge_test_pieces(&kept_refs);
     let merged_refs: Vec<&str> = merged.iter().map(String::as_str).collect();
-    build(&merged_refs, repo, true, false)
+    build(&merged_refs, repo, true)
 }
 
 /// Whether a file is a test file: a folder named tests is in its path, or
@@ -322,14 +322,12 @@ fn merge_test_pieces(lines: &[&str]) -> Vec<String> {
 
 /// The body [`plan`] and [`cut`] share: the divided form in `lines`
 /// becomes a plan. [`cut`] takes one TASK block freely; [`plan`] takes
-/// one only when its FILES line follows. A file whose folder does not
-/// exist in the repo is fine when `!folder_check`, because a task may
-/// create it.
+/// one only when its FILES line follows. A file in a folder that does
+/// not exist yet is fine, because a task may create it.
 fn build(
     lines: &[&str],
     repo: &Path,
     single_ok: bool,
-    folder_check: bool,
 ) -> Result<Option<Plan>, String> {
     // The TASK lines, in order: a line counts only at the start of a line,
     // never indented.
@@ -540,23 +538,6 @@ fn build(
             };
         }
     }
-    // The folder of every file must exist in the repo: a file that does
-    // not exist yet is fine, only its folder must; a path with no "/"
-    // part has the repo root as folder. [`cut`] skips this check: a task
-    // may create the folder.
-    if folder_check {
-        for files in &all_files {
-            for file in files {
-                let dir = match file.rsplit_once('/') {
-                    Some((dir, _)) => repo.join(dir),
-                    None => repo.to_path_buf(),
-                };
-                if !dir.is_dir() {
-                    return Ok(None);
-                }
-            }
-        }
-    }
     // The goal is the introduction — the lines before the first marker
     // line — or the titles joined with "; " when there is none, so no
     // agent gets the text of the other task.
@@ -699,9 +680,9 @@ mod tests {
         assert_eq!(p.tasks[1].request, "Write b.");
     }
 
-    /// "a file that does not exist yet is fine, only its folder must": a
-    /// task on a new file in the repo root and on a new file in an
-    /// existing folder plans itself.
+    /// "a file that does not exist yet is fine": a task on a new file in
+    /// the repo root and on a new file in an existing folder plans
+    /// itself.
     #[test]
     fn a_file_that_does_not_exist_yet_is_fine() {
         let t = TempRepo::new("new-file");
@@ -769,13 +750,13 @@ mod tests {
         assert!(p.tasks[1].files.contains(&"a.txt".to_string()));
     }
 
-    /// "a file whose folder does not exist goes to the planner": Ok(None);
-    /// the same file in an existing folder plans itself.
+    /// "a file in a folder that does not exist yet is fine, as it is in
+    /// cut": a task may create the folder, the plan is built itself.
     #[test]
-    fn a_file_whose_folder_does_not_exist_goes_to_the_planner() {
+    fn a_file_whose_folder_does_not_exist_yet_plans_itself() {
         let t = TempRepo::new("no-folder");
         let request = "TASK 1: one\nFILES: missing/a.txt\nWrite a.\n\nTASK 2: two\nFILES: b.txt\nWrite b.";
-        assert_eq!(plan(request, t.path()).unwrap(), None);
+        assert!(plan(request, t.path()).unwrap().is_some());
     }
 
     /// "a planner's answer with a sentence before TASK 1, fences around
