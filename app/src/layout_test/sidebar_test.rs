@@ -1345,12 +1345,13 @@ async fn the_sidebar_logo_and_cards_line_up_at_357(cx: &mut TestAppContext) {
 /// with a 357 px sidebar its centre is the sidebar's centre within 1 px —
 /// the width's centre, the layer sitting over the title bar's group — and
 /// it does not touch the menu button; at the 240 px minimum the two do not
-/// touch either.
+/// touch either. At 310 px the letters are 140 px wide, within 1 px, with
+/// at least 30 px of air on each side up to the buttons.
 #[gpui_kit::test]
 async fn the_brand_name_centres_over_the_sidebar_and_clears_the_button(
     cx: &mut TestAppContext,
 ) {
-    for sidebar_width in [357., 240.] {
+    for sidebar_width in [357., 310., 240.] {
         let capture = probe();
         let cap = capture.clone();
         let (_view, handle) = open_bare_view(cx, 1364., 900., move |window, cx| {
@@ -1399,6 +1400,23 @@ async fn the_brand_name_centres_over_the_sidebar_and_clears_the_button(
                 "the name touches `{button_name}` at {sidebar_width} px: \
                  name [{name_left}, {name_top}..{name_right}, {name_bottom}] vs \
                  button [{button_left}, {button_top}..{button_right}, {button_bottom}]"
+            );
+        }
+        if sidebar_width == 310. {
+            // At 310 px the letters are 140 px wide and keep at least 30 px
+            // of air on each side up to the two buttons.
+            assert!(
+                (f32::from(name.size.width) - 140.).abs() <= 1.,
+                "the letters are not 140 px wide at 310 px: {name:?}"
+            );
+            let settings_right =
+                f32::from(settings.origin.x) + f32::from(settings.size.width);
+            let air_left = name_left - settings_right;
+            let air_right = f32::from(hide.origin.x) - name_right;
+            assert!(
+                air_left >= 30. && air_right >= 30.,
+                "the letters do not keep 30 px of air at 310 px: \
+                 left {air_left}, right {air_right}"
             );
         }
         if sidebar_width == 357. {

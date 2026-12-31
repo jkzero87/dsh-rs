@@ -228,17 +228,18 @@ impl ChatView {
         // below, so it also covers the toggle, from the window's left edge,
         // with no gap.
         // Rustia proportions (Juan 2026-12-31): the letters' width L. Open:
-        // the sidebar width less 116 — the settings button's 8 px margin and
+        // the sidebar width less 170 — the settings button's 8 px margin and
         // 42 px, the hide button's 42 px and the cell's 8 px right padding,
-        // and 8 px of air on each side — clamped to 103.5..192 px; at 240 px
-        // the letters stay 8 px from both buttons. Hidden: 192 px in a
-        // window of 1300 px or more, 103.5 px narrower. s scales the
-        // artwork: its letters are 103.5 x 13 px of the 120 x 29 px image,
-        // with 8 px of transparent margin on each side for the glow.
+        // and the air on each side up to the buttons — clamped to
+        // 103.5..144 px; at 310 px the letters are 140 px with at least
+        // 30 px of air on each side. Hidden: 144 px in a window of 1300 px
+        // or more, 103.5 px narrower. s scales the artwork: its letters are
+        // 103.5 x 13 px of the 120 x 29 px image, with 8 px of transparent
+        // margin on each side for the glow.
         let letters_w = if self.sidebar {
-            (sidebar_width - 116.).clamp(103.5, 192.)
+            (sidebar_width - 170.).clamp(103.5, 144.)
         } else if f32::from(window.bounds().size.width) >= 1300. {
-            192.
+            144.
         } else {
             103.5
         };
