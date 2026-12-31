@@ -330,6 +330,39 @@ fn notify(body: &str) {
     });
 }
 
+/// The port of "--listen HOST:PORT" in a command line given as
+/// NUL-separated tokens, or None when the flag, the host:port part or the
+/// port number is missing.
+fn listen_port(cmdline: &str) -> Option<u32> {
+    let tokens: Vec<&str> = cmdline.split('\0').collect();
+    for (i, token) in tokens.iter().enumerate() {
+        if *token == "--listen" {
+            let arg = tokens.get(i + 1)?;
+            let (_, port) = arg.rsplit_once(':')?;
+            return port.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// The GPU argument of tools/engine_return.sh: "both" when the engine
+/// uses two cards, the number of the one card otherwise.
+fn gpu_arg(gpus: &[u32]) -> String {
+    if gpus.len() == 1 {
+        gpus[0].to_string()
+    } else {
+        "both".to_string()
+    }
+}
+
+/// <repo>/tools/engine_return.sh from the path of the guard's own binary:
+/// <repo>/target/release/engine-guard gives <repo>/tools/engine_return.sh.
+fn return_script() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let repo = exe.parent()?.parent()?;
+    Some(repo.join("tools").join("engine_return.sh"))
+}
+
 fn main() {
     let limits = limits_from_env();
     let _lock = take_lock();
@@ -481,11 +514,63 @@ fn main() {
                     }
                 };
                 stopping.lock().unwrap().insert(eng.pid_engine);
+                // Only after a card stop the guard brings the engine back:
+                // the stop thread starts tools/engine_return.sh once
+                // stop_engine has returned. The port comes from the server's
+                // cmdline in /proc, read before the stop kills the server;
+                // a RAM stop never starts it, and without a port one log
+                // line says so and nothing is started.
+                let return_cmd: Option<(PathBuf, String, String)> = match &action {
+                    Action::StopRam { .. } => None,
+                    Action::StopCard { .. } => {
+                        let cmdline = std::fs::read(
+                            root.join(eng.pid_server.to_string()).join("cmdline"),
+                        )
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        .unwrap_or_default();
+                        match listen_port(&cmdline) {
+                            Some(port) => return_script()
+                                .map(|script| (script, gpu_arg(&eng.gpus), port.to_string())),
+                            None => {
+                                append_log(
+                                    &log,
+                                    &format!(
+                                        "{} engine {}: no --listen port in the server cmdline; nothing started",
+                                        now_str(),
+                                        eng.pid_engine
+                                    ),
+                                );
+                                None
+                            }
+                        }
+                    }
+                };
                 let stop_root = root.clone();
                 let stop_stopping = stopping.clone();
+                let return_log = log.clone();
                 thread::spawn(move || {
                     stop_engine(&eng, &stop_root);
                     stop_stopping.lock().unwrap().remove(&eng.pid_engine);
+                    if let Some((script, gpu, port)) = return_cmd {
+                        // Detached from the guard: its output goes to the
+                        // guard log and the guard never waits for it.
+                        let open = || {
+                            std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&return_log)
+                        };
+                        match (open(), open()) {
+                            (Ok(out), Ok(err)) => {
+                                let _ = Command::new(script)
+                                    .args([gpu, port])
+                                    .stdout(Stdio::from(out))
+                                    .stderr(Stdio::from(err))
+                                    .spawn();
+                            }
+                            _ => {}
+                        }
+                    }
                 });
                 append_log(&log, &format!("{} stop: {} {}", now_str(), reason, numbers));
                 // Who uses the card after the stop: a thread runs nvidia-smi
@@ -535,7 +620,19 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::users_line;
+    use super::{listen_port, users_line};
+
+    #[test]
+    fn listen_port_reads_the_listen_flag() {
+        // "--listen HOST:PORT" among NUL-separated tokens.
+        let cmdline = "engine-server\0--listen\00.0.0.0:8080\0--model\0x\0";
+        assert_eq!(listen_port(cmdline), Some(8080));
+        // No --listen flag, flag without its argument, argument without a
+        // port: nothing.
+        assert_eq!(listen_port("engine-server\0--model\0x\0"), None);
+        assert_eq!(listen_port("engine-server\0--listen\0"), None);
+        assert_eq!(listen_port("engine-server\0--listen\0localhost\0"), None);
+    }
 
     #[test]
     fn users_line_sorts_caps_and_skips() {
