@@ -14220,11 +14220,12 @@ async fn title_bar_cells_fit_the_window(cx: &mut TestAppContext) {
                 .unwrap_or_else(|| panic!("no bounds for `{name}`; captured: {:?}", bounds.keys().collect::<Vec<_>>()))
         };
         let cells: Vec<(&str, Bounds<Pixels>)> = vec![
-            ("sidebar-toggle", get("sidebar-toggle")),
+            ("settings-button", get("settings-button")),
             ("brand-cell", get("brand-cell")),
             ("project-cell", get("project-cell")),
             ("task-cell", get("task-cell")),
             ("gpu-card-0", get("gpu-card-0")),
+            ("sidebar-hide", get("sidebar-hide")),
         ];
         for (i, (name_a, a)) in cells.iter().enumerate() {
             for (name_b, b) in &cells[i + 1..] {
@@ -14940,25 +14941,32 @@ async fn the_brand_name_centres_over_the_sidebar_and_clears_the_button(
                 .unwrap_or_else(|| panic!("no bounds for `{name}`; captured: {:?}", bounds.keys().collect::<Vec<_>>()))
         };
         let name = get("brand-name");
-        let toggle = get("sidebar-toggle");
+        let settings = get("settings-button");
+        let hide = get("sidebar-hide");
         let name_left = f32::from(name.origin.x);
         let name_right = name_left + f32::from(name.size.width);
         let name_top = f32::from(name.origin.y);
         let name_bottom = name_top + f32::from(name.size.height);
-        let toggle_left = f32::from(toggle.origin.x);
-        let toggle_right = toggle_left + f32::from(toggle.size.width);
-        let toggle_top = f32::from(toggle.origin.y);
-        let toggle_bottom = toggle_top + f32::from(toggle.size.height);
-        let touches = name_left < toggle_right
-            && toggle_left < name_right
-            && name_top < toggle_bottom
-            && toggle_top < name_bottom;
-        assert!(
-            !touches,
-            "the name touches the menu button at {sidebar_width} px: \
-             name [{name_left}, {name_top}..{name_right}, {name_bottom}] vs \
-             button [{toggle_left}, {toggle_top}..{toggle_right}, {toggle_bottom}]"
-        );
+        // The name touches neither of the two title bar buttons.
+        for (button_name, button) in [
+            ("settings-button", &settings),
+            ("sidebar-hide", &hide),
+        ] {
+            let button_left = f32::from(button.origin.x);
+            let button_right = button_left + f32::from(button.size.width);
+            let button_top = f32::from(button.origin.y);
+            let button_bottom = button_top + f32::from(button.size.height);
+            let touches = name_left < button_right
+                && button_left < name_right
+                && name_top < button_bottom
+                && button_top < name_bottom;
+            assert!(
+                !touches,
+                "the name touches `{button_name}` at {sidebar_width} px: \
+                 name [{name_left}, {name_top}..{name_right}, {name_bottom}] vs \
+                 button [{button_left}, {button_top}..{button_right}, {button_bottom}]"
+            );
+        }
         if sidebar_width == 357. {
             // The name's centre is the whole sidebar's width's centre.
             let sidebar = get("sidebar");
@@ -14972,6 +14980,91 @@ async fn the_brand_name_centres_over_the_sidebar_and_clears_the_button(
             );
         }
     }
+}
+
+/// Rustia split buttons (Juan 2026-12-30): the title bar's two buttons each
+/// do their own job and open no menu — a click on "settings-button" leaves
+/// the same state Ctrl+, leaves, the settings panel open; a click on
+/// "sidebar-hide" toggles the sidebar, the way Ctrl+B does.
+#[gpui_kit::test]
+async fn the_two_title_bar_buttons_act_without_a_menu(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view.sidebar = true;
+            view
+        })
+    })
+    .await;
+
+    // The state Ctrl+, leaves: the settings panel open, the sidebar as it
+    // was.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-,", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let via_key = cx.update(|app| {
+        view.update(app, |v, _| (v.settings_open, v.sidebar))
+    });
+    assert!(
+        via_key.0,
+        "Ctrl+, did not open the settings panel"
+    );
+
+    // Close the panel again and click the button: the click must leave the
+    // same state the key leaves.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| v.settings_open = false);
+        window.render_frame(cx);
+        window.click("settings-button", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let via_click = cx.update(|app| {
+        view.update(app, |v, _| (v.settings_open, v.sidebar))
+    });
+    assert_eq!(
+        via_key, via_click,
+        "the settings button must leave the same state Ctrl+, leaves"
+    );
+
+    // No menu: neither of the old menu's items appears.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find_by_label("Hide sidebar").is_none()
+                && window.try_find_by_label("Show sidebar").is_none(),
+            "the settings button opened the old menu"
+        );
+    })
+    .unwrap();
+
+    // The hide button toggles the sidebar, as Ctrl+B does: hide, then show.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-hide", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        !cx.update(|app| view.update(app, |v, _| v.sidebar)),
+        "the hide button did not hide the sidebar"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-hide", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        cx.update(|app| view.update(app, |v, _| v.sidebar)),
+        "the hide button did not show the sidebar again"
+    );
 }
 
 // ---------------------------------------------------------------------------
