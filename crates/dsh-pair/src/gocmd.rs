@@ -7,7 +7,7 @@
 //! `explicit` when given, else the default home of `home_env` ($HOME), as
 //! [`crate::defaults::default_go_home`] names it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::BufRead;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -267,6 +267,9 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     emit(&OutLine::Plan(
         serde_json::to_value(&plan).unwrap_or(Value::Null),
     ));
+    // What the pieces left undone: the LEFT lines of the Ok answers of the
+    // writes and fixes, by task id, shared with the run as `states` is.
+    let lefts: Arc<Mutex<BTreeMap<usize, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
     // The run, exactly as `run` does it.
     let summary = match run_phase(
         &plan,
@@ -278,6 +281,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         &file_checks,
         limit_min,
         &approvals,
+        &lefts,
     ) {
         Ok(summary) => summary,
         Err(e) => {
@@ -350,7 +354,7 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
     }
     // The minutes include the build.
     let minutes = start.elapsed().as_secs_f64() / 60.0;
-    let text = build_final_text(
+    let mut text = build_final_text(
         &plan,
         &summary,
         &file_checks,
@@ -359,6 +363,13 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
         &stopped,
         &uncovered,
     );
+    // One line at the end per task with a LEFT kept: what it left undone.
+    for (id, what) in lefts.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        text.push_str(&format!(
+            "\nleft undone in {}: {}",
+            plan.tasks[*id].title, what
+        ));
+    }
     emit(&OutLine::Final {
         ok,
         text: text.clone(),
@@ -708,6 +719,7 @@ fn run_phase(
     file_checks: &[defaults::FileCheck],
     limit_min: u64,
     approvals: &Arc<Approvals>,
+    lefts: &Arc<Mutex<BTreeMap<usize, String>>>,
 ) -> Result<Summary, String> {
     // The absolute repo: the prompt rewrite and the protected folder of the
     // serve children match the repo path in its absolute form.
@@ -758,6 +770,7 @@ fn run_phase(
         modules,
         pieces: Mutex::new(HashMap::new()),
         states: Arc::clone(&states),
+        lefts: Arc::clone(lefts),
     };
     let on_event = |event: &Event| {
         emit(&OutLine::Step {
@@ -900,6 +913,28 @@ pub fn build_final_text(
         ));
     }
     text
+}
+
+/// The text a piece left undone: the lines of the answer that start with
+/// "LEFT:", trimmed and joined with "; ". None when there is none to keep:
+/// a line with no text, or with "nothing" or "none" — with or without a
+/// final dot — is not kept.
+fn left_undone(answer: &str) -> Option<String> {
+    let kept: Vec<String> = answer
+        .lines()
+        .filter_map(|line| line.strip_prefix("LEFT:").map(str::trim))
+        .filter(|text| !text.is_empty())
+        .filter(|text| {
+            let bare = text.trim_end_matches('.').to_lowercase();
+            bare != "nothing" && bare != "none"
+        })
+        .map(String::from)
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("; "))
+    }
 }
 
 /// How long a piece took, the dock's way: seconds under a minute ("48s"),
@@ -1170,6 +1205,9 @@ struct ServeWorker {
     /// The table of states the two agents share: what each took and
     /// changed, and what is ready.
     states: Arc<Mutex<States>>,
+    /// What the pieces left undone, by task id: the text of the LEFT lines
+    /// of the Ok answers of the writes and fixes.
+    lefts: Arc<Mutex<BTreeMap<usize, String>>>,
 }
 
 impl ServeWorker {
@@ -1273,6 +1311,18 @@ impl ServeWorker {
         }
     }
 
+    /// Keeps the LEFT lines of an Ok answer of a write or a fix with the
+    /// id of the task; a later answer of the same task takes the place of
+    /// the earlier one, and an answer with nothing to keep changes nothing.
+    fn record_left(&self, task: usize, answer: &str) {
+        if let Some(text) = left_undone(answer) {
+            self.lefts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(task, text);
+        }
+    }
+
     /// After an Ok answer: the changes since `head` go to the table of
     /// states, each with the files that use its name. The git commands run
     /// with no lock held.
@@ -1342,6 +1392,7 @@ impl Worker for ServeWorker {
         match self.piece(agent, copy, task, &prompt) {
             Ok(answer) => {
                 self.record_changes(agent, task, copy, &head);
+                self.record_left(task.id, &answer);
                 Ok(answer)
             }
             Err(why) => {
@@ -1388,6 +1439,7 @@ impl Worker for ServeWorker {
         match self.piece(agent, copy, task, &prompt) {
             Ok(answer) => {
                 self.record_changes(agent, task, copy, &head);
+                self.record_left(task.id, &answer);
                 Ok(answer)
             }
             Err(why) => Err(why),
@@ -1592,6 +1644,21 @@ fn connect(target: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The LEFT lines of an answer: kept when they say something, joined
+    /// with "; "; none for empty text or "nothing"/"none" with or without a
+    /// final dot.
+    #[test]
+    fn left_undone_reads_the_left_lines() {
+        assert_eq!(
+            left_undone("done.\nLEFT: the tests of crate x\nnext"),
+            Some("the tests of crate x".to_string())
+        );
+        assert_eq!(left_undone("LEFT: a\nLEFT: b"), Some("a; b".to_string()));
+        assert_eq!(left_undone("LEFT:  a  "), Some("a".to_string()));
+        assert_eq!(left_undone("LEFT:\nLEFT:   \nLEFT: nothing.\nLEFT: none"), None);
+        assert_eq!(left_undone("no lines here"), None);
+    }
 
     /// The id has the form session-8-4-4-4-12 lowercase hex, the version
     /// nibble is 4, the variant nibble 8, 9, a or b, and two calls give
