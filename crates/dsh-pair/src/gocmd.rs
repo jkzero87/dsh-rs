@@ -12,9 +12,9 @@ use std::io::BufRead;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -731,10 +731,6 @@ fn run_phase(
     // The module of every task, for the session of the worker: the tasks
     // that share a file are pieces of one module and go on in one session.
     let modules: Vec<usize> = (0..board.len()).map(|i| board.module(i)).collect();
-    let run = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
     let worker = ServeWorker {
         plan: plan.clone(),
         bin: PathBuf::from(bin),
@@ -746,9 +742,7 @@ fn run_phase(
         repo: repo.clone(),
         user_home: std::env::var("HOME").unwrap_or_default(),
         modules,
-        run,
         pieces: Mutex::new(HashMap::new()),
-        fallbacks: AtomicUsize::new(0),
     };
     let on_event = |event: &Event| {
         emit(&OutLine::Step {
@@ -1104,6 +1098,28 @@ fn stdin_reader(approvals: Arc<Approvals>) {
     approvals.close();
 }
 
+/// A new session id: "session-" plus a uuid v4 — 16 bytes from
+/// /dev/urandom with the version nibble 4 and the variant nibble 8, 9, a or
+/// b — written as 8-4-4-4-12 lowercase hex. It is the only form the session
+/// log keeps; any other id is replaced by a new one.
+fn new_session_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .map_err(|e| format!("cannot read /dev/urandom: {e}"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!(
+        "session-{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
 /// The worker of a pair over the serve client: one serve child per step,
 /// the prompts of [`crate::worker`], the sessions of the home under
 /// `<home>/sessions` so they never show in the user's list, every frame of
@@ -1125,15 +1141,10 @@ struct ServeWorker {
     /// The module of every task, from [`crate::Board::module`]: the tasks
     /// that share a file are pieces of one module.
     modules: Vec<usize>,
-    /// What makes the session ids of this run unique.
-    run: u64,
     /// Per (agent, module): the session id of the module and the commit its
     /// copy had when its last write or fix ended. The first piece of a
     /// module opens the session, the next pieces and the fixes resume it.
     pieces: Mutex<HashMap<(usize, usize), (String, String)>>,
-    /// The counter of the ids of the pieces a failed resume sent to a new
-    /// session, so those ids stay unique too.
-    fallbacks: AtomicUsize,
 }
 
 impl ServeWorker {
@@ -1180,12 +1191,6 @@ impl ServeWorker {
         )
     }
 
-    /// The session id of the first piece of a module: unique for the run,
-    /// the agent and the module.
-    fn new_id(&self, agent: Agent, module: usize) -> String {
-        format!("pair-{}-{}-{}", self.run, word(agent), module)
-    }
-
     /// The head of the copy, "" when it cannot be read.
     fn head(&self, copy: &Path) -> String {
         git(copy, &["rev-parse", "HEAD"])
@@ -1228,7 +1233,7 @@ impl ServeWorker {
             pieces.get(&(agent.index(), module)).cloned()
         };
         let Some((session, commit)) = known else {
-            let id = self.new_id(agent, module);
+            let id = new_session_id()?;
             let answer = self.step(agent, copy, task.id, prompt, &SessionUse::New(id.clone()))?;
             self.record(agent, module, copy, &id);
             return Ok(answer);
@@ -1251,8 +1256,7 @@ impl ServeWorker {
                     "dsh-pair: the resume of {} in module {module} failed, the piece goes on in a new session: {why}",
                     word(agent)
                 );
-                let n = self.fallbacks.fetch_add(1, Ordering::SeqCst);
-                let id = format!("{}-{}", self.new_id(agent, module), n);
+                let id = new_session_id()?;
                 let answer = self.step(agent, copy, task.id, prompt, &SessionUse::New(id.clone()))?;
                 self.record(agent, module, copy, &id);
                 Ok(answer)
@@ -1279,7 +1283,7 @@ impl Worker for ServeWorker {
         std::fs::write(&path, diff).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         let prompt = review_prompt(&self.plan.brief(task.id), &path.display().to_string());
         // A review always opens a session of its own.
-        let id = format!("pair-{}-{}-review-{}", self.run, word(agent), task.id);
+        let id = new_session_id()?;
         let answer = self.step(agent, copy, task.id, &prompt, &SessionUse::New(id))?;
         match review_verdict(&answer) {
             Ok(verdict) => Ok(verdict),
@@ -1289,7 +1293,7 @@ impl Worker for ServeWorker {
                 // in the right form; a second bad answer is the Err that
                 // drops the task. The rewrite is a session of its own too.
                 let again = review_rewrite_prompt(&answer, &why);
-                let id = format!("pair-{}-{}-review-{}-again", self.run, word(agent), task.id);
+                let id = new_session_id()?;
                 let answer = self.step(agent, copy, task.id, &again, &SessionUse::New(id))?;
                 review_verdict(&answer)
             }
@@ -1494,4 +1498,42 @@ fn connect(target: &str) -> Result<(), String> {
         }
     }
     Err(last.unwrap_or_else(|| "no address".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The id has the form session-8-4-4-4-12 lowercase hex, the version
+    /// nibble is 4, the variant nibble 8, 9, a or b, and two calls give
+    /// different ids.
+    #[test]
+    fn new_session_id_has_the_uuid_v4_form_and_is_unique() {
+        let a = new_session_id().unwrap();
+        let b = new_session_id().unwrap();
+        assert_ne!(a, b, "two ids are the same: {a}");
+        for id in [&a, &b] {
+            let rest = id
+                .strip_prefix("session-")
+                .unwrap_or_else(|| panic!("no session- prefix: {id}"));
+            let parts: Vec<&str> = rest.split('-').collect();
+            assert_eq!(parts.len(), 5, "not 8-4-4-4-12: {id}");
+            for (part, len) in parts.iter().zip([8, 4, 4, 4, 12]) {
+                assert_eq!(part.len(), len, "a group has the wrong length: {id}");
+                assert!(
+                    part.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                    "a group is not lowercase hex: {id}"
+                );
+            }
+            assert_eq!(
+                parts[2].chars().next().unwrap(),
+                '4',
+                "the version nibble is not 4: {id}"
+            );
+            assert!(
+                matches!(parts[3].chars().next().unwrap(), '8'..='9' | 'a' | 'b'),
+                "the variant nibble is not 8, 9, a or b: {id}"
+            );
+        }
+    }
 }
