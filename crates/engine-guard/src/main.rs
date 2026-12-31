@@ -258,6 +258,45 @@ fn append_log(log: &std::path::Path, line: &str) {
     }
 }
 
+/// One log line from the text of `nvidia-smi pmon -c 1 -s m`: every card of
+/// the output, its processes the largest first, at most 8 per card. Lines
+/// that start with "#" and rows with "-" as memory are skipped.
+fn users_line(text: &str) -> String {
+    let mut cards: Vec<(u32, Vec<(u64, String)>)> = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // gpu pid type sm mem enc dec command: at least 8 fields; the mem
+        // field ("-" when unknown) must be a number.
+        if fields.len() < 8 || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let (Ok(gpu), Ok(mem)) = (fields[0].parse::<u32>(), fields[4].parse::<u64>()) else {
+            continue;
+        };
+        let name = fields[7..].join(" ");
+        match cards.iter_mut().find(|(index, _)| *index == gpu) {
+            Some((_, procs)) => procs.push((mem, name)),
+            None => cards.push((gpu, vec![(mem, name)])),
+        }
+    }
+    if cards.is_empty() {
+        return format!("{} users: none", now_str());
+    }
+    let parts: Vec<String> = cards
+        .iter_mut()
+        .map(|(gpu, procs)| {
+            procs.sort_by(|a, b| b.0.cmp(&a.0));
+            procs.truncate(8);
+            let list: Vec<String> = procs
+                .iter()
+                .map(|(mem, name)| format!("{} {} MiB", name, mem))
+                .collect();
+            format!("card {}: {}", gpu, list.join(", "))
+        })
+        .collect();
+    format!("{} users: {}", now_str(), parts.join(", "))
+}
+
 /// The one line written when the first samples of a run arrive: every
 /// card, its free MiB and whether it draws a monitor.
 fn cards_first_line(cards: &[CardSample]) -> String {
@@ -449,6 +488,22 @@ fn main() {
                     stop_stopping.lock().unwrap().remove(&eng.pid_engine);
                 });
                 append_log(&log, &format!("{} stop: {} {}", now_str(), reason, numbers));
+                // Who uses the card after the stop: a thread runs nvidia-smi
+                // pmon and logs one line; the stop never waits for it. An
+                // nvidia-smi error writes "users: unknown".
+                let users_log = log.clone();
+                thread::spawn(move || {
+                    let line = match Command::new("nvidia-smi")
+                        .args(["pmon", "-c", "1", "-s", "m"])
+                        .output()
+                    {
+                        Ok(out) if out.status.success() => {
+                            users_line(&String::from_utf8_lossy(&out.stdout))
+                        }
+                        _ => format!("{} users: unknown", now_str()),
+                    };
+                    append_log(&users_log, &line);
+                });
                 notify(&format!("{} {}", reason, numbers));
             }
         }
@@ -476,4 +531,34 @@ fn main() {
         summary.push_str(&format!("; lowest free {}", parts.join(", ")));
     }
     append_log(&log, &summary);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::users_line;
+
+    #[test]
+    fn users_line_sorts_caps_and_skips() {
+        // Nine processes on card 0 (one with "-" memory, one hidden by the
+        // cap of 8) and one on card 1; the header lines start with "#".
+        let mut text = String::from(
+            "# gpu        pid    type   sm   mem    enc    dec    command\n\
+             # Idx        name     g    %      %      %      %    name\n\
+                 0        11     C      0     316     0      0 firefox\n\
+                 0        12     C      0     641     0      0 gnome-shell\n\
+                 0        13     C      0       -     0      0 ghost\n",
+        );
+        for i in 1..=7 {
+            text.push_str(&format!("    0        {}     C      0       {}     0      0 p{}\n", 20 + i, i, i));
+        }
+        text.push_str("    1        40     C      0      12     0      0 small\n");
+        let line = users_line(&text);
+        // Card 0: largest first, at most 8, the "-" row skipped; card 1 last.
+        assert!(line.ends_with(
+            "users: card 0: gnome-shell 641 MiB, firefox 316 MiB, p7 7 MiB, p6 6 MiB, p5 5 MiB, p4 4 MiB, p3 3 MiB, p2 2 MiB, card 1: small 12 MiB"
+        ), "got: {}", line);
+        // The line starts with the house timestamp.
+        let prefix = &line[..line.find(" users:").unwrap()];
+        assert_eq!(prefix.len(), 19, "got: {}", line);
+    }
 }
