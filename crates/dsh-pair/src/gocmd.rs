@@ -26,7 +26,7 @@ use crate::hands::{Check, Hands, checks_to_run};
 use crate::kit;
 use crate::pair::{Event, Summary, Worker};
 use crate::plan::{Measure, Plan, append_fault};
-use crate::serve_client::{ServeStep, SessionUse, serve_step, serve_step_in};
+use crate::serve_client::{Nudge, ServeStep, SessionUse, serve_step, serve_step_in};
 use crate::states::States;
 use crate::worker::{
     fix_prompt, prompt_in_copy, resume_block, review_prompt, review_rewrite_prompt, review_verdict,
@@ -58,6 +58,15 @@ const PLANNER_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// The limit of one coverage check: 3 minutes.
 const COVER_LIMIT: Duration = Duration::from_secs(3 * 60);
+
+/// The alarm of a piece (a write or a fix, never a review): once the step
+/// has run for `NUDGE_AFTER`, or the context "total" of its `context/parts`
+/// events has grown by `NUDGE_TOKENS` since the first one of the step, one
+/// steer carries [`NUDGE_TEXT`] to the agent — once per step, and never
+/// before the prompt was sent.
+const NUDGE_AFTER: Duration = Duration::from_secs(300);
+const NUDGE_TOKENS: u64 = 60_000;
+const NUDGE_TEXT: &str = "This piece has run too long. Finish now: keep what works, make its tests pass, commit it, and end with a line that starts with LEFT: and says what is not done. Start nothing new.";
 
 /// The reason the wire carries when SIGTERM stopped the run.
 const STOP_REASON: &str = "stopped by SIGTERM";
@@ -1167,8 +1176,10 @@ struct ServeWorker {
 impl ServeWorker {
     /// One step of the worker: the serve child of the agent's URL in the
     /// copy, the prompt as the task under the given session, the frames on
-    /// the wire, the asks from the wire. A step refused at once when SIGTERM
-    /// stopped the run.
+    /// the wire, the asks from the wire. The `alarm` is the alarm of a
+    /// piece (a write or a fix): when the step runs too long, one steer
+    /// tells the agent to finish; a review carries none. A step refused at
+    /// once when SIGTERM stopped the run.
     fn step(
         &self,
         agent: Agent,
@@ -1176,6 +1187,7 @@ impl ServeWorker {
         task_id: usize,
         prompt: &str,
         session: &SessionUse,
+        alarm: bool,
     ) -> Result<String, String> {
         if STOPPED.load(Ordering::SeqCst) {
             return Err(STOP_REASON.to_string());
@@ -1191,7 +1203,13 @@ impl ServeWorker {
             limit: self.limit,
             // The serve child must never write in the original repo.
             protected: Some(self.repo.clone()),
-            nudge: None,
+            // The alarm of a piece: a write or a fix that runs too long is
+            // told to finish; a review carries none.
+            nudge: alarm.then(|| Nudge {
+                after: NUDGE_AFTER,
+                tokens: NUDGE_TOKENS,
+                text: NUDGE_TEXT.to_string(),
+            }),
         };
         let word = word(agent);
         serve_step_in(
@@ -1282,7 +1300,7 @@ impl ServeWorker {
         };
         let Some((session, commit)) = known else {
             let id = new_session_id()?;
-            let answer = self.step(agent, copy, task.id, prompt, &SessionUse::New(id.clone()))?;
+            let answer = self.step(agent, copy, task.id, prompt, &SessionUse::New(id.clone()), true)?;
             self.record(agent, module, copy, &id);
             return Ok(answer);
         };
@@ -1294,6 +1312,7 @@ impl ServeWorker {
             task.id,
             &resumed,
             &SessionUse::Resume(session.clone()),
+            true,
         ) {
             Ok(answer) => {
                 self.record(agent, module, copy, &session);
@@ -1305,7 +1324,7 @@ impl ServeWorker {
                     word(agent)
                 );
                 let id = new_session_id()?;
-                let answer = self.step(agent, copy, task.id, prompt, &SessionUse::New(id.clone()))?;
+                let answer = self.step(agent, copy, task.id, prompt, &SessionUse::New(id.clone()), true)?;
                 self.record(agent, module, copy, &id);
                 Ok(answer)
             }
@@ -1346,7 +1365,7 @@ impl Worker for ServeWorker {
         let prompt = review_prompt(&self.plan.brief(task.id), &path.display().to_string());
         // A review always opens a session of its own.
         let id = new_session_id()?;
-        let answer = self.step(agent, copy, task.id, &prompt, &SessionUse::New(id))?;
+        let answer = self.step(agent, copy, task.id, &prompt, &SessionUse::New(id), false)?;
         match review_verdict(&answer) {
             Ok(verdict) => Ok(verdict),
             Err(why) => {
@@ -1356,7 +1375,7 @@ impl Worker for ServeWorker {
                 // drops the task. The rewrite is a session of its own too.
                 let again = review_rewrite_prompt(&answer, &why);
                 let id = new_session_id()?;
-                let answer = self.step(agent, copy, task.id, &again, &SessionUse::New(id))?;
+                let answer = self.step(agent, copy, task.id, &again, &SessionUse::New(id), false)?;
                 review_verdict(&answer)
             }
         }
