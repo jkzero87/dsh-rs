@@ -245,6 +245,8 @@ coverage check still finds missing parts, the final text carries the line
 
 The final text also carries a `work:` line with each agent's working and
 waiting minutes, measured from the first step's start to the last join's end.
+After it, one line per piece, the longest first: `- 15m 27s A: <title>`, or
+`- not started: <title>` for a task that never started.
 
 The `checks:` line of the final text gives each check the verdict of the
 run: `passed` or `failed` only for the checks that ran in some join, and

@@ -1180,6 +1180,7 @@ fn the_final_text_lists_a_check_that_never_ran_as_not_needed() {
         reviews: 0,
         fixes: 0,
         times: [None, None],
+        pieces: vec![],
         checks: vec![
             dsh_pair::pair::CheckEnd::NotNeeded,
             dsh_pair::pair::CheckEnd::Passed,
@@ -1247,6 +1248,7 @@ fn the_build_lines_go_after_the_checks_line() {
         reviews: 0,
         fixes: 0,
         times: [None, None],
+        pieces: vec![],
         checks: vec![],
         stopped: None,
     };
@@ -1266,6 +1268,69 @@ fn the_build_lines_go_after_the_checks_line() {
     assert!(
         lines[at + 3].starts_with("faults found and fixed:"),
         "the build lines are not after the checks line: {text}"
+    );
+}
+
+/// The pieces in the final text: one line per piece after the `work:` line,
+/// the longest first — "- 2m 36s B: one" for 156 seconds, "- 48s A: two"
+/// under a minute — and "- not started: three" for a task that never ran.
+/// The Summary is made by hand; no server runs.
+#[test]
+fn the_final_text_lists_the_pieces_longest_first_after_the_work_line() {
+    let plan = dsh_pair::plan::Plan::parse(
+        r#"{"goal": "ship", "tasks": [
+            {"title": "one", "request": "r", "files": ["a.txt"], "minutes": 1, "review": false},
+            {"title": "two", "request": "r", "files": ["b.txt"], "minutes": 1, "review": false},
+            {"title": "three", "request": "r", "files": ["c.txt"], "minutes": 1, "review": false}
+        ]}"#,
+    )
+    .unwrap();
+    let summary = dsh_pair::pair::Summary {
+        board: dsh_pair::Board::new(),
+        joins: 0,
+        reviews: 0,
+        fixes: 0,
+        times: [
+            Some(dsh_pair::pair::AgentTime {
+                work: 3.4,
+                waited: 0.6,
+            }),
+            Some(dsh_pair::pair::AgentTime {
+                work: 0.8,
+                waited: 3.2,
+            }),
+        ],
+        pieces: vec![
+            Some(dsh_pair::pair::PieceTime {
+                agent: dsh_pair::Agent::B,
+                seconds: 156.0,
+            }),
+            Some(dsh_pair::pair::PieceTime {
+                agent: dsh_pair::Agent::A,
+                seconds: 48.0,
+            }),
+            None,
+        ],
+        checks: vec![],
+        stopped: None,
+    };
+    let text =
+        dsh_pair::gocmd::build_final_text(&plan, &summary, &[], &[], 1.0, &None, &[]);
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("work:"))
+        .unwrap_or_else(|| panic!("no work line in: {text}"));
+    assert_eq!(lines[at + 1], "- 2m 36s B: one", "the longest piece: {text}");
+    assert_eq!(lines[at + 2], "- 48s A: two", "the short piece: {text}");
+    assert_eq!(
+        lines[at + 3],
+        "- not started: three",
+        "the task that never started: {text}"
+    );
+    assert!(
+        lines[at + 4].starts_with("ran to its end"),
+        "the piece lines are not before the end line: {text}"
     );
 }
 

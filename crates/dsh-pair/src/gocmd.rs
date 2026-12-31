@@ -837,6 +837,32 @@ pub fn build_final_text(
         Some(why) => format!("stopped: {why}"),
         None => "ran to its end".to_string(),
     };
+    // One line per piece, after the work line, the longest first:
+    // "- 15m 27s A: <title>", and "- not started: <title>" for a task
+    // that never started. The time of a piece is the sum of its write,
+    // review and fix steps; a join and a build never count, and its agent
+    // is the one that writes it.
+    let mut piece_lines: Vec<(f64, String)> = summary
+        .pieces
+        .iter()
+        .enumerate()
+        .map(|(id, piece)| match piece {
+            Some(piece) => (
+                piece.seconds,
+                format!(
+                    "- {} {}: {}",
+                    piece_time_text(piece.seconds),
+                    word(piece.agent),
+                    plan.tasks[id].title
+                ),
+            ),
+            None => (
+                f64::NEG_INFINITY,
+                format!("- not started: {}", plan.tasks[id].title),
+            ),
+        })
+        .collect();
+    piece_lines.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     // One line per "after" command, after the checks line: built or failed,
     // as the run reported it.
     let mut parts: Vec<String> = vec![tasks, checks];
@@ -846,6 +872,7 @@ pub fn build_final_text(
     if let Some(work) = work {
         parts.push(work);
     }
+    parts.extend(piece_lines.into_iter().map(|(_, line)| line));
     parts.push(why);
     let mut text = parts.join("\n");
     // When the second coverage check still finds missing parts, the final
@@ -857,6 +884,17 @@ pub fn build_final_text(
         ));
     }
     text
+}
+
+/// How long a piece took, the dock's way: seconds under a minute ("48s"),
+/// minutes and seconds from one ("2m 36s").
+fn piece_time_text(seconds: f64) -> String {
+    let secs = seconds as u64;
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
 }
 
 /// Runs one "after" command in the original repo with `sh -c`, in a process
