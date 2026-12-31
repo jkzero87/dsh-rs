@@ -243,3 +243,72 @@ fn a_read_line_puts_the_function_in_its_task_only() {
         p.tasks[1].request
     );
 }
+
+/// "a card says who uses its code": after the code of a READ item, when a
+/// second file uses the name and is not in the FILES of the task, the
+/// request carries the "Also used in" line; a used file inside the FILES
+/// does not appear.
+#[test]
+fn a_card_says_who_uses_its_code() {
+    let t = TempRepo::new("also-used-in");
+    let g = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(t.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    g(&["init"]);
+    g(&["config", "user.name", "t"]);
+    g(&["config", "user.email", "t@t"]);
+    std::fs::write(
+        t.path().join("sub/mod.rs"),
+        "pub fn alpha() -> u32 {\n    1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        t.path().join("sub/other.rs"),
+        "pub fn call() -> u32 {\n    alpha()\n}\n",
+    )
+    .unwrap();
+    g(&["add", "sub/mod.rs", "sub/other.rs"]);
+    g(&["commit", "-m", "one"]);
+    let request = "TASK 1: one\n\
+ FILES: a.txt\n\
+ READ: sub/mod.rs#alpha\n\
+ Write a.\n\n\
+ TASK 2: two\n\
+ FILES: b.txt\n\
+ Write b.";
+    let p = plan(request, t.path()).unwrap().expect("no plan");
+    assert!(
+        p.tasks[0].request.contains(
+            "Also used in: sub/other.rs. If your change breaks one of them on \
+             purpose, make the smallest edit there too, unless STATES says \
+             that the other agent has it."
+        ),
+        "the card does not say who uses the code: {}",
+        p.tasks[0].request
+    );
+    // The other task carries none of it.
+    assert!(!p.tasks[1].request.contains("Also used in"));
+    // A used file inside the FILES of the task is not named.
+    let inside = "TASK 1: one\n\
+ FILES: a.txt, sub/other.rs\n\
+ READ: sub/mod.rs#alpha\n\
+ Write a.\n\n\
+ TASK 2: two\n\
+ FILES: b.txt\n\
+ Write b.";
+    let p = plan(inside, t.path()).unwrap().expect("no plan");
+    assert!(
+        !p.tasks[0].request.contains("Also used in"),
+        "a file of the task is named: {}",
+        p.tasks[0].request
+    );
+}

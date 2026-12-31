@@ -168,6 +168,27 @@ pub fn plan(request: &str, repo: &Path) -> Result<Option<Plan>, String> {
                     .map_err(|reason| format!("TASK {n}: {reason}"))?;
                 code_block.push_str("\n\n");
                 code_block.push_str(&code);
+                // After the code of the item, the card that says who uses
+                // it: the name is the part after "#", and the files of the
+                // repo outside the FILES of this task that use the name go
+                // on one line.
+                if let Some((_, name)) = spec.rsplit_once('#') {
+                    let used = crate::kit::used_in(repo, name);
+                    let others: Vec<&str> = used
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|f| !files.iter().any(|x| x == f))
+                        .collect();
+                    if !others.is_empty() {
+                        code_block.push_str("\nAlso used in: ");
+                        code_block.push_str(&others.join(", "));
+                        code_block.push_str(
+                            ". If your change breaks one of them on purpose, \
+                             make the smallest edit there too, unless STATES \
+                             says that the other agent has it.",
+                        );
+                    }
+                }
             }
         }
         // The request: the CONTRACT text first, then the text of the task,
