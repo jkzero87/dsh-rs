@@ -4574,6 +4574,338 @@ async fn two_agent_dock_zones_stay_inside_their_cells_with_longest_texts(
     }
 }
 
+/// The 2026-12-30 task: the join on the wide dock's task line — while a
+/// join runs, the line reads "joining" (the amber of "asks you") and the
+/// time since the join started at the left, the joined count at the
+/// right ("1/2"), and the agents' words never change: a join is not
+/// agent work. Between joins and after the turn's end the line reads
+/// "tasks joined" with the count, as today. The longest texts —
+/// "joining 59m 59s" with "12/12" — stay inside their cell at 1000 px
+/// and 1700 px of window width.
+///
+/// The feed: A writes task 0, B reviews task 1; A then joins task 1 —
+/// a task of its own that stays open, so A's writing step and both
+/// agents' words never change. The join's start (an epoch millisecond)
+/// is set back by `join_age` seconds so the time reads a real join.
+fn feed_a_running_join(state: &mut super::state::ChatState, join_age: u64, join_time: u64) {
+    state.apply(super::state::AppMsg::Event(agent_pair_step(
+        join_time,
+        "A",
+        1,
+        "Review the thing",
+        "join",
+        true,
+    )));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_millis() as u64;
+    let join_index = state
+        .pair_steps
+        .iter()
+        .find(|(_, step)| step.word == "join")
+        .map(|(index, _)| *index)
+        .expect("the join step is open");
+    state.agent_step_mut(join_index).unwrap().start = Some(now_ms - join_age * 1000);
+}
+
+fn two_todos_one_joined() -> Vec<TodoEntry> {
+    vec![
+        TodoEntry {
+            content: "one".into(),
+            status: TodoStatus::Completed,
+        },
+        TodoEntry {
+            content: "two".into(),
+            status: TodoStatus::InProgress,
+        },
+    ]
+}
+
+/// During a join, at 1000 px and 1700 px: the line reads "joining" and
+/// the time ("42s") at the left and the joined count ("1/2") at the
+/// right — nothing is cut, nothing overlaps, everything stays inside
+/// its cell; the agents' word probes still draw (the words never
+/// change: a join is not agent work).
+#[gpui_kit::test]
+async fn the_wide_dock_task_line_shows_the_join_while_one_runs(
+    cx: &mut TestAppContext,
+) {
+    for width in [1000., 1700.] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.reading_width_pref = None;
+                view.sidebar_width_pref = None;
+                {
+                    let state = view.active_state_mut().unwrap();
+                    feed_two_running_agent_steps(state);
+                    feed_a_running_join(state, 42, 300);
+                    state.todos = Some(two_todos_one_joined());
+                }
+                seed_agent_text_states(&mut view, cx);
+                view.scroller.update(cx, |s, cx| s.append(2, cx));
+                view
+            })
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        let get = |name: &str| -> Bounds<Pixels> {
+            bounds
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no bounds captured for `{name}` at {width}"))
+        };
+        let speed = get("cell-speed");
+        let inside = |el: Bounds<Pixels>, name: &str| {
+            assert!(
+                f32::from(el.origin.x) >= f32::from(speed.origin.x)
+                    && f32::from(el.origin.y) >= f32::from(speed.origin.y)
+                    && f32::from(el.origin.x) + f32::from(el.size.width)
+                        <= f32::from(speed.origin.x) + f32::from(speed.size.width)
+                    && f32::from(el.origin.y) + f32::from(el.size.height)
+                        <= f32::from(speed.origin.y) + f32::from(speed.size.height),
+                "{name} is not inside the SPEED cell at {width}: {el:?} vs {speed:?}"
+            );
+        };
+        let row = get("cell-speed-tasks-row");
+        let label = get("cell-speed-tasks-label");
+        let joining = get("cell-speed-tasks-joining");
+        let join_time = get("cell-speed-tasks-join-time");
+        let value = get("cell-speed-tasks-value");
+        inside(row, "cell-speed-tasks-row");
+        inside(label, "cell-speed-tasks-label");
+        inside(joining, "cell-speed-tasks-joining");
+        inside(join_time, "cell-speed-tasks-join-time");
+        inside(value, "cell-speed-tasks-value");
+        // No overlap: the left group before the value.
+        assert!(
+            f32::from(label.origin.x) + f32::from(label.size.width)
+                <= f32::from(value.origin.x) + 0.5,
+            "the join label overlaps the value at {width}: {label:?} vs {value:?}"
+        );
+        assert!(
+            f32::from(joining.origin.x) + f32::from(joining.size.width)
+                <= f32::from(join_time.origin.x) + 0.5,
+            "the joining word overlaps its time at {width}"
+        );
+        // The texts draw at their sizes: "joining" and "42s" at the left,
+        // the count "1/2" at the right.
+        assert!(
+            f32::from(joining.size.width) >= 40.,
+            "the joining word is not drawn at {width}: {joining:?}"
+        );
+        assert!(
+            f32::from(join_time.size.width) >= 15.,
+            "the join time is not drawn at {width}: {join_time:?}"
+        );
+        assert!(
+            f32::from(value.size.width) >= 12.,
+            "the joined count is not drawn at {width}: {value:?}"
+        );
+        // The row keeps the 22 px height.
+        assert!(
+            (f32::from(row.size.height) - 22.).abs() <= 1.,
+            "the task row is not 22 px tall at {width}: {row:?}"
+        );
+        // The agents' words never change: both word probes still draw.
+        assert!(bounds.contains_key("cell-speed-now-a-word"), "A's word is gone at {width}");
+        assert!(bounds.contains_key("cell-speed-now-b-word"), "B's word is gone at {width}");
+    }
+}
+
+/// Between joins and after the turn's end: the line reads "tasks joined"
+/// with the count, as today — no joining probe, both of them.
+#[gpui_kit::test]
+async fn the_wide_dock_task_line_between_joins_and_after_the_end(
+    cx: &mut TestAppContext,
+) {
+    let width = 1000.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            {
+                let state = view.active_state_mut().unwrap();
+                feed_two_running_agent_steps(state);
+                // The steps carry context parts: after the turn's end the
+                // dock stays only while the last-context memory is kept,
+                // and the memory fills from a step's parts.
+                let parts = ContextParts {
+                    files: 100,
+                    thinking: 50,
+                    actions: 50,
+                    yours: 0,
+                    notes: 0,
+                    rules: 0,
+                    compact_at: 900,
+                    window: 1000,
+                };
+                for index in [0, 1] {
+                    let step = state.agent_step_mut(index).unwrap();
+                    step.inner.context_parts = Some(parts);
+                    step.inner.context_tokens = Some(200);
+                }
+                feed_a_running_join(state, 42, 300);
+                state.todos = Some(two_todos_one_joined());
+            }
+            seed_agent_text_states(&mut view, cx);
+            view.scroller.update(cx, |s, cx| s.append(2, cx));
+            view
+        })
+    })
+    .await;
+    let redraw = |cx: &mut TestAppContext,
+                 handle: gpui_kit::AnyWindowHandle,
+                 capture: &Probe| {
+        capture.borrow_mut().clear();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    // While the join runs the line reads "joining".
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(capture.borrow().contains_key("cell-speed-tasks-joining"));
+    // The join ends: between joins the line keeps "tasks joined".
+    cx.update(|app| {
+        view.update(app, |view, _| {
+            view.active_state_mut().unwrap().apply(
+                super::state::AppMsg::Event(agent_pair_step(
+                    400,
+                    "A",
+                    1,
+                    "Review the thing",
+                    "join",
+                    false,
+                )),
+            );
+        });
+    });
+    redraw(cx, handle, &capture);
+    let bounds = capture.borrow();
+    assert!(
+        !bounds.contains_key("cell-speed-tasks-joining"),
+        "the joining word is drawn between two joins"
+    );
+    assert!(bounds.contains_key("cell-speed-tasks-label"));
+    assert!(bounds.contains_key("cell-speed-tasks-value"));
+    // The turn ends: after the end the line keeps "tasks joined" too.
+    drop(bounds);
+    cx.update(|app| {
+        view.update(app, |view, _| {
+            view.active_state_mut().unwrap().apply(
+                super::state::AppMsg::Event(agent_pair_env(
+                    500,
+                    "turn/end",
+                    serde_json::json!({ "reason": { "kind": "completed" } }),
+                )),
+            );
+        });
+    });
+    redraw(cx, handle, &capture);
+    let bounds = capture.borrow();
+    assert!(
+        !bounds.contains_key("cell-speed-tasks-joining"),
+        "the joining word is drawn after the turn's end"
+    );
+    assert!(bounds.contains_key("cell-speed-tasks-label"));
+    assert!(bounds.contains_key("cell-speed-tasks-value"));
+}
+
+/// The longest texts of the join line at 1000 px and 1700 px:
+/// "joining 59m 59s" with "12/12" — the row inside the cell, the value
+/// not cut at the cell's edge, nothing overlapping.
+#[gpui_kit::test]
+async fn the_wide_dock_join_line_longest_texts_stay_inside(
+    cx: &mut TestAppContext,
+) {
+    for width in [1000., 1700.] {
+        let capture = probe();
+        let cap = capture.clone();
+        let (view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+            cx.new(|cx| {
+                let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                view.reading_width_pref = None;
+                view.sidebar_width_pref = None;
+                {
+                    let state = view.active_state_mut().unwrap();
+                    feed_two_running_agent_steps(state);
+                    feed_a_running_join(state, 59 * 60 + 59, 300);
+                    // A task list of twelve, all joined — "12/12".
+                    state.todos = Some(
+                        (0..12)
+                            .map(|_| TodoEntry {
+                                content: "one".into(),
+                                status: TodoStatus::Completed,
+                            })
+                            .collect(),
+                    );
+                }
+                seed_agent_text_states(&mut view, cx);
+                view.scroller.update(cx, |s, cx| s.append(2, cx));
+                view
+            })
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = capture.borrow();
+        let get = |name: &str| -> Bounds<Pixels> {
+            bounds
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no bounds captured for `{name}` at {width}"))
+        };
+        let speed = get("cell-speed");
+        let row = get("cell-speed-tasks-row");
+        let label = get("cell-speed-tasks-label");
+        let time = get("cell-speed-tasks-join-time");
+        let value = get("cell-speed-tasks-value");
+        // The row stays inside the cell.
+        assert!(
+            f32::from(row.origin.x) >= f32::from(speed.origin.x)
+                && f32::from(row.origin.x) + f32::from(row.size.width)
+                    <= f32::from(speed.origin.x) + f32::from(speed.size.width),
+            "the join row is not inside the cell at {width}: {row:?} vs {speed:?}"
+        );
+        // The value — "12/12" — stays inside the cell and is not cut.
+        assert!(
+            f32::from(value.origin.x) + f32::from(value.size.width)
+                <= f32::from(speed.origin.x) + f32::from(speed.size.width),
+            "the join value is cut at {width}: {value:?} vs {speed:?}"
+        );
+        assert!(
+            f32::from(time.size.width) >= 60.,
+            "the join time is not \"59m 59s\" at {width}: {time:?}"
+        );
+        assert!(
+            f32::from(value.size.width) >= 50.,
+            "the joined count is not \"12/12\" at {width}: {value:?}"
+        );
+        // No overlap: the left group before the value.
+        assert!(
+            f32::from(label.origin.x) + f32::from(label.size.width)
+                <= f32::from(value.origin.x) + 0.5,
+            "the join label overlaps the value at {width}: {label:?} vs {value:?}"
+        );
+    }
+}
+
 /// Fake server for the sidebar wire tests (piece 10 step 4b): it records
 /// every frame it reads into `record`, answers `initialize`, `session/list`
 /// (the session ids seen in the recorded frames plus `sess-loaded`),

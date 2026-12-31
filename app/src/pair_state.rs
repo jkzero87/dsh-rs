@@ -918,6 +918,27 @@ pub fn pair_task_count(state: &ChatState) -> Option<(usize, Option<usize>, usize
     Some((count.completed, count.half, count.total))
 }
 
+/// The running join's time: how long the earliest running step whose word
+/// is `join` has been running — a join is not agent work, the agents' own
+/// words never change ([`agent_now_word`] never sees a join step), and the
+/// wide dock's task line reads "joining" and this time while one runs.
+/// The time is from the join's start event time (epoch milliseconds,
+/// [`AgentStep::start`]) to now. `None` when no join runs — between two
+/// joins and after the turn's end, which closes every open step.
+pub fn join_elapsed(state: &ChatState) -> Option<Duration> {
+    let start = state
+        .pair_steps
+        .values()
+        .filter(|step| step.running && step.word == "join")
+        .filter_map(|step| step.start)
+        .min()?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Some(Duration::from_millis(now_ms.saturating_sub(start)))
+}
+
 /// The tooltip of one agent's rows — the values out of the main view: the
 /// cache share, the step counter, the exact context tokens and the live tok/s.
 pub fn pair_tooltip_text(row: &PairAgentRow) -> String {
@@ -1875,6 +1896,50 @@ mod tests {
             ch.agent_steps_changed
         );
         assert_eq!(agent_step_pair(&st), None);
+    }
+
+    #[test]
+    fn join_elapsed_reads_the_running_join_and_the_words_never_move() {
+        let mut st = ChatState::new("/work");
+        st.apply(AppMsg::Event(env(100, "turn/start", json!({ "turn": 1 }))));
+        // A writes task 1, B reviews task 0 and ends it.
+        st.apply(AppMsg::Event(pair_step(200, "A", 1, "one", "write", true)));
+        st.apply(AppMsg::Event(pair_step(300, "B", 0, "zero", "review", true)));
+        st.apply(AppMsg::Event(pair_step(400, "B", 0, "zero", "review", false)));
+        let now = Instant::now();
+        // No join runs: the task line keeps "tasks joined".
+        assert_eq!(join_elapsed(&st), None);
+        // A joins task 0 while still writing task 1.
+        st.apply(AppMsg::Event(pair_step(500, "A", 0, "zero", "join", true)));
+        // The agents' words never change — a join is not agent work: A
+        // keeps its writing step, B waits.
+        assert_ne!(agent_now_word(&st, "A", now), "waits");
+        assert_eq!(agent_now_word(&st, "B", now), "waits");
+        // The join's start is an epoch millisecond: set it back 42 s, so
+        // the elapsed reads a real join time.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        st.agent_step_mut(2).unwrap().start = Some(now_ms - 42_000);
+        let elapsed = join_elapsed(&st).expect("a join runs");
+        let secs = elapsed.as_secs();
+        assert!(
+            (42..=43).contains(&secs),
+            "the join's time is {elapsed:?}, not 42s"
+        );
+        // The join ends: between joins the line keeps "tasks joined".
+        st.apply(AppMsg::Event(pair_step(600, "A", 0, "zero", "join", false)));
+        assert_eq!(join_elapsed(&st), None);
+        // A join running when the turn ends: the end closes every step,
+        // and after the end the line keeps "tasks joined".
+        st.apply(AppMsg::Event(pair_step(700, "A", 0, "zero", "join", true)));
+        st.apply(AppMsg::Event(env(
+            800,
+            "turn/end",
+            json!({ "reason": { "kind": "completed" } }),
+        )));
+        assert_eq!(join_elapsed(&st), None);
     }
 
     #[test]

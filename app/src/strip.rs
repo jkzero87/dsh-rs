@@ -1081,17 +1081,74 @@ fn pair_now_agent_block(
 /// The pair's task line under the thin line: "tasks joined" 18 px and its
 /// value 18 px ("12/12" at the most). While the plan is not ready: a dash.
 ///
+/// The 2026-12-30 task: while a join runs the line reads "joining" — the
+/// amber of "asks you" — and the time since that join started, muted, at
+/// the left; the joined count stays at the right. `None` keeps "tasks
+/// joined". The sizes, the 22 px height and the value never change.
+///
 /// The two longest texts sum to 183.6 px — over the 166 px column: the
 /// row has no gap left to give (the numbers are 18 px and never shrink),
 /// so the value runs past the column into the cell's 18 px right padding
 /// and ends at the cell's edge.
 fn pair_task_row(
     tasks: Option<(usize, Option<usize>, usize)>,
+    // The 2026-12-30 task: the running join's time; `None` between two
+    // joins and after the turn's end — the line keeps "tasks joined".
+    joining: Option<Duration>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Div {
     let value = match tasks {
         Some((filled, _current, total)) => format!("{filled}/{total}"),
         None => "\u{2014}".to_string(),
+    };
+    // The left text: "tasks joined" muted, or — while a join runs —
+    // "joining" in the amber of "asks you" and the join's time muted
+    // after it, on one line at the same sizes.
+    let label = match joining {
+        Some(joining) => {
+            let time = pair_state::format_duration(joining);
+            div()
+                .on_prepaint(probe_hook(probe, "cell-speed-tasks-label".into()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .min_w_0()
+                .child(
+                    div()
+                        .on_prepaint(probe_hook(probe, "cell-speed-tasks-joining".into()))
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(18.))
+                        .line_height(px(22.))
+                        .text_color(theme::nn_amber())
+                        .child("joining"),
+                )
+                .child(
+                    div()
+                        .on_prepaint(probe_hook(probe, "cell-speed-tasks-join-time".into()))
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .font_family(theme::DOSSIS_FAMILY)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(18.))
+                        .line_height(px(22.))
+                        .text_color(theme::dock_cell_muted())
+                        .child(time),
+                )
+        }
+        None => div()
+            .on_prepaint(probe_hook(probe, "cell-speed-tasks-label".into()))
+            .whitespace_nowrap()
+            .flex_shrink_0()
+            .font_family(theme::DOSSIS_FAMILY)
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(18.))
+            .line_height(px(22.))
+            .text_color(theme::dock_cell_muted())
+            .child("tasks joined"),
     };
     div()
         .on_prepaint(probe_hook(probe, "cell-speed-tasks-row".into()))
@@ -1102,18 +1159,7 @@ fn pair_task_row(
         .w_full()
         .h(px(22.))
         .min_w_0()
-        .child(
-            div()
-                .on_prepaint(probe_hook(probe, "cell-speed-tasks-label".into()))
-                .whitespace_nowrap()
-                .flex_shrink_0()
-                .font_family(theme::DOSSIS_FAMILY)
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(18.))
-                .line_height(px(22.))
-                .text_color(theme::dock_cell_muted())
-                .child("tasks joined"),
-        )
+        .child(label)
         .child(
             div()
                 .on_prepaint(probe_hook(probe, "cell-speed-tasks-value".into()))
@@ -1135,6 +1181,9 @@ fn pair_task_row(
 fn pair_now_column(
     rows: &[pair_state::PairAgentRow],
     tasks: Option<(usize, Option<usize>, usize)>,
+    // The 2026-12-30 task: the running join's time — `Some` while a join
+    // runs, the task line reading "joining" and the time.
+    joining: Option<Duration>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 ) -> Div {
     let mut column = div()
@@ -1148,7 +1197,7 @@ fn pair_now_column(
     }
     column
         .child(div().w_full().h(px(1.)).bg(theme::dock_cell_sep()))
-        .child(pair_task_row(tasks, probe))
+        .child(pair_task_row(tasks, joining, probe))
 }
 
 /// The 2026-12-26 design task: the wide dock's SPEED cell — a row, centred
@@ -1201,9 +1250,14 @@ fn speed_gauge_row(
     tokens_written: u64,
     step_rates: &[u32],
     // The dock task: during a two-agent turn the agents' NOW rows and the
-    // task line — `Some((rows, tasks))`; `None` keeps today's avg/cache
-    // rows and the chart.
-    pair: Option<(&[pair_state::PairAgentRow], Option<(usize, Option<usize>, usize)>)>,
+    // task line, and the 2026-12-30 task the running join's time —
+    // `Some((rows, tasks, joining))`; `None` keeps today's avg/cache rows
+    // and the chart.
+    pair: Option<(
+        &[pair_state::PairAgentRow],
+        Option<(usize, Option<usize>, usize)>,
+        Option<Duration>,
+    )>,
     probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     window: &Window,
     // The 2026-12-26 task: the lamp in the corner beside the dial — the
@@ -1368,8 +1422,8 @@ fn speed_gauge_row(
                         probe,
                     ))
                 })
-                .when_some(pair, |this, (rows, tasks)| {
-                    this.child(pair_now_column(rows, tasks, probe))
+                .when_some(pair, |this, (rows, tasks, joining)| {
+                    this.child(pair_now_column(rows, tasks, joining, probe))
                 }),
         )
         // Block 3: the caption "last 30 steps" — 14 px, line height 18,
@@ -2960,10 +3014,14 @@ impl ChatView {
                         pair_state::open_pair_rows(&mut chat.state, now)
                     };
                     let tasks = pair_state::pair_task_count(&chat.state);
-                    (rows, tasks)
+                    // The 2026-12-30 task: the running join's time — while
+                    // a join runs the task line reads "joining" and this
+                    // time; `None` keeps "tasks joined".
+                    let joining = pair_state::join_elapsed(&chat.state);
+                    (rows, tasks, joining)
                 })
                 // No rows: today's rows, not an empty pair.
-                .filter(|(rows, _)| !rows.is_empty())
+                .filter(|(rows, _, _)| !rows.is_empty())
         };
         // The 2026-12-26 task: the lamp in the SPEED cell — its state comes
         // from the last `session/pulse` answer, its age, the model server's
@@ -3068,7 +3126,7 @@ impl ChatView {
                 // during a two-agent turn; `None` keeps today's rows.
                 pair_now
                     .as_ref()
-                    .map(|(rows, tasks)| (rows.as_slice(), *tasks)),
+                    .map(|(rows, tasks, joining)| (rows.as_slice(), *tasks, *joining)),
                 &probe,
                 window,
                 // The lamp: [`speed_gauge_row`] places it absolute in the
@@ -3104,7 +3162,7 @@ impl ChatView {
         // one row per agent — with no detail block and no click. It keeps the
         // `footer` probe, the part the layout tests read as the dock's
         // bottom, and the full width of the left column.
-        if let Some((rows, _)) = pair_now.as_ref() {
+        if let Some((rows, _, _)) = pair_now.as_ref() {
             let pair_cell = div()
                 .flex()
                 .flex_col()
