@@ -3525,9 +3525,10 @@ impl Render for ChatView {
                 .flex_1()
                 .min_h_0()
                 .relative();
-            // Window task: the reading panel — #050E14 at ~90% — covers the
-            // whole chat area; the text keeps its own width. It ends at the
-            // dock's top edge.
+            // Area outside the reading column (2026-12-30): the chat-panel
+            // layer still covers the whole chat area, now in the lighter
+            // nn_chat_outside, so the text and the area around it no longer
+            // share one tone. It ends at the dock's top edge.
             chat_area = chat_area.child(
                 div()
                     .absolute()
@@ -3536,13 +3537,28 @@ impl Render for ChatView {
                     .left_0()
                     .right_0()
                     .w_full()
-                    .bg(theme::nn_bg().alpha(0.9))
+                    .bg(theme::nn_chat_outside())
                     .on_prepaint({
                         let probe = probe.clone();
                         move |bounds, _, _| {
                             probe.borrow_mut().insert("chat-panel".into(), bounds);
                         }
                     }),
+            );
+            // The reading panel itself: the form of the drag-handles wrapper
+            // below — full height, centred, at most reading_panel_width — so
+            // it follows the width the user drags. It carries no listeners.
+            chat_area = chat_area.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .mx_auto()
+                    .w_full()
+                    .max_w(px(reading_panel_width))
+                    .bg(theme::nn_bg()),
             );
             // Window dock task STEP 2: the stack above the dock — the
             // queue card, the grant line, the notices and the warnings, all

@@ -150,6 +150,13 @@ pub fn nn_chat_wash() -> Hsla {
     nn_hex(0x03090D, 0x78)
 }
 
+/// The area of the chat outside the reading column (2026-12-30):
+/// `#0F2A35` at alpha `0xE6`. Lighter than the reading panel, so the
+/// column of text stands out from the area around it.
+pub fn nn_chat_outside() -> Hsla {
+    nn_hex(0x0F2A35, 0xE6)
+}
+
 /// The wash over the sidebar's pre-blurred photo: `#040E14C7`.
 pub fn nn_sidebar_overlay() -> Hsla {
     nn_hex(0x040E14, 0xC7)
