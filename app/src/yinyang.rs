@@ -346,21 +346,59 @@ fn paint(window: &mut Window, origin: Point<Pixels>, angle: f32, apart: bool, c1
     paint_symbol(window, origin, angle, apart, c1, c2);
 }
 
-/// One line of the cell's text: a left part and a right part, pushed apart.
-fn text_row(left: Div, right: Div) -> Div {
+/// One temperature box of the yin-yang cell (Juan 2026-12-30): 62 px wide,
+/// the full height, at `left`. The digits — 34 px bold, line height 34 px —
+/// are centred both ways in the box; the degree sign hangs at the right of
+/// them, absolutely positioned at their top edge in 20 px, so it never moves
+/// them. The box writes its bounds into the probe under `id`.
+fn temp_box(
+    left: f32,
+    digits: String,
+    color: Hsla,
+    id: &'static str,
+    probe: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+) -> gpui::Stateful<Div> {
     div()
+        .id(id)
+        .absolute()
+        .left(px(left))
+        .top_0()
+        .h_full()
+        .w(px(62.))
         .flex()
-        .flex_row()
         .items_center()
-        .justify_between()
-        .whitespace_nowrap()
-        .child(left)
-        .child(right)
+        .justify_center()
+        .on_prepaint({
+            let probe = probe.clone();
+            move |bounds, _, _| {
+                probe.borrow_mut().insert(id.into(), bounds);
+            }
+        })
+        .child(
+            div()
+                .relative()
+                .whitespace_nowrap()
+                .text_size(px(34.))
+                .line_height(px(34.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(color)
+                .child(digits)
+                .child(
+                    div()
+                        .absolute()
+                        .left_full()
+                        .top_0()
+                        .text_size(px(20.))
+                        .text_color(color)
+                        .child("°"),
+                ),
+        )
 }
 
-/// The yin-yang cell (Juan 2026-12-28): 400 x TITLE_H, one cell replacing
-/// the two GPU cells. The canvas draws the background, the ring and the
-/// symbol; the two text blocks sit over it.
+/// The yin-yang cell (Juan 2026-12-28, text reworked 2026-12-30): 400 x
+/// TITLE_H, one cell replacing the two GPU cells. The canvas draws the
+/// background, the ring and the symbol; over it sit a name/memory column and
+/// a temperature box on each side.
 pub fn yinyang_cell(
     card1: &GpuCard,
     card2: &GpuCard,
@@ -380,12 +418,12 @@ pub fn yinyang_cell(
     } else {
         theme::nn_ink()
     };
-    let temp1_str = format!("{}°", card1.temp_c);
-    let temp2_str = format!("{}°", card2.temp_c);
+    // The digits alone: the degree sign is a separate absolutely positioned
+    // element of the box, so it cannot move them.
+    let temp1_str = card1.temp_c.to_string();
+    let temp2_str = card2.temp_c.to_string();
     let used1 = format!("{:.1}", f64::from(card1.used_mb) / 1024.0);
     let used2 = format!("{:.1}", f64::from(card2.used_mb) / 1024.0);
-    let total1 = format!("{:.0}", f64::from(card1.total_mb) / 1024.0);
-    let total2 = format!("{:.0}", f64::from(card2.total_mb) / 1024.0);
     let (agent_a, agent_b) = agent_pair_colors();
 
     let c1 = card1.clone();
@@ -402,69 +440,86 @@ pub fn yinyang_cell(
     .w(px(CELL_W))
     .h(theme::TITLE_H);
 
+    // The name/memory column (Juan 2026-12-30): 84 px wide, the full height,
+    // the two lines centred vertically; the first card's sits at x = 16
+    // aligned to the left, the second's at x = 300 aligned to the right. The
+    // memory line is the used figure in 22 px bold with "GB" in 14 px after
+    // it, on the same baseline; the total is gone, the ring shows it.
     let left_block = div()
         .absolute()
         .left(px(16.))
         .top_0()
         .h_full()
-        .w(px(138.))
+        .w(px(84.))
         .flex()
         .flex_col()
+        .items_start()
         .justify_center()
-        .child(text_row(
+        .whitespace_nowrap()
+        .child(
             div()
                 .text_size(px(16.))
                 .text_color(agent_a)
                 .child("Prime"),
+        )
+        .child(
             div()
-                .text_size(px(18.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(temp1)
-                .child(temp1_str),
-        ))
-        .child(text_row(
-            div()
-                .text_size(px(21.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme::nn_ink())
-                .child(used1),
-            div()
-                .text_size(px(16.))
-                .text_color(Hsla::from(rgb(0xB8C0C4)))
-                .child(format!("of {total1} GB")),
-        ));
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::nn_ink())
+                        .child(used1),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(theme::nn_ink())
+                        .child("GB"),
+                ),
+        );
 
     let right_block = div()
         .absolute()
-        .left(px(246.))
+        .left(px(300.))
         .top_0()
         .h_full()
-        .w(px(138.))
+        .w(px(84.))
         .flex()
         .flex_col()
+        .items_end()
         .justify_center()
-        .child(text_row(
-            div()
-                .text_size(px(18.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(temp2)
-                .child(temp2_str),
+        .whitespace_nowrap()
+        .child(
             div()
                 .text_size(px(16.))
                 .text_color(agent_b)
                 .child("Dual"),
-        ))
-        .child(text_row(
+        )
+        .child(
             div()
-                .text_size(px(21.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme::nn_ink())
-                .child(used2),
-            div()
-                .text_size(px(16.))
-                .text_color(Hsla::from(rgb(0xB8C0C4)))
-                .child(format!("of {total2} GB")),
-        ));
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::nn_ink())
+                        .child(used2),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(theme::nn_ink())
+                        .child("GB"),
+                ),
+        );
 
     div()
         .id("gpu-yinyang")
@@ -481,6 +536,8 @@ pub fn yinyang_cell(
         .child(canvas_el)
         .child(left_block)
         .child(right_block)
+        .child(temp_box(102., temp1_str, temp1, "gpu-temp-0", probe))
+        .child(temp_box(236., temp2_str, temp2, "gpu-temp-1", probe))
 }
 
 #[cfg(test)]
