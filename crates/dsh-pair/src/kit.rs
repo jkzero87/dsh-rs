@@ -129,6 +129,194 @@ fn end_line(lines: &[&str], i: usize) -> usize {
     lines.len() - 1
 }
 
+/// One thing that changed between two texts: the name of the item and its
+/// shape, the signature of a fn or the whole item of a struct, enum, trait,
+/// const, static or type, or "removed" when the item is gone.
+pub struct Change {
+    pub name: String,
+    pub shape: String,
+}
+
+/// The items one text defines, in the order of their definition lines: the
+/// name and the line of the definition. Items inside a `mod tests` block are
+/// left out.
+fn items(lines: &[&str]) -> Vec<(String, usize)> {
+    let ranges = test_ranges(lines);
+    let mut out = Vec::new();
+    for (i, &l) in lines.iter().enumerate() {
+        if ranges.iter().any(|&(s, e)| s < i && i < e) {
+            continue;
+        }
+        if let Some(name) = defined_name(l) {
+            out.push((name, i));
+        }
+    }
+    out
+}
+
+/// The line ranges of the `mod tests` blocks, first and last line of each,
+/// so the items inside them can be left out.
+fn test_ranges(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (i, &l) in lines.iter().enumerate() {
+        let t = l.trim_start();
+        if t.starts_with("mod tests") && t.trim_end().ends_with('{') {
+            let indent = l.len() - t.len();
+            let mut e = lines.len() - 1;
+            for j in i + 1..lines.len() {
+                let lj = lines[j];
+                let li = lj.len() - lj.trim_start().len();
+                if li == indent && (lj.trim() == "}" || lj.trim() == "};") {
+                    e = j;
+                    break;
+                }
+            }
+            out.push((i, e));
+        }
+    }
+    out
+}
+
+/// The name the line defines, with the same keywords and modifiers as
+/// `defines`, or None when it defines none.
+fn defined_name(line: &str) -> Option<String> {
+    let t = line.trim_start();
+    if t.starts_with("//") {
+        return None;
+    }
+    let mut rest = t;
+    loop {
+        let mut stripped = false;
+        for m in MODIFIERS {
+            if let Some(r) = strip_word(rest, m) {
+                rest = r.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    for kw in KEYWORDS {
+        if let Some(r) = strip_word(rest, kw) {
+            let ident: String = r
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() {
+                return Some(ident);
+            }
+        }
+    }
+    None
+}
+
+/// The shape of the item defined at line `i`: for a fn, its signature, from
+/// the definition line up to its "{" or ";", without them, joined with one
+/// space; for any other item, its lines without comments and attributes,
+/// joined with newlines.
+fn shape(lines: &[&str], i: usize) -> String {
+    let mut rest = lines[i].trim_start();
+    loop {
+        let mut stripped = false;
+        for m in MODIFIERS {
+            if let Some(r) = strip_word(rest, m) {
+                rest = r.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if strip_word(rest, "fn").is_some() {
+        let mut parts: Vec<&str> = Vec::new();
+        for j in i..lines.len() {
+            let l = lines[j];
+            let cut = match (l.find('{'), l.find(';')) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            match cut {
+                Some(p) => {
+                    parts.push(l[..p].trim_end());
+                    break;
+                }
+                None => parts.push(l.trim_end()),
+            }
+        }
+        let sig: Vec<&str> = parts
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return sig.join(" ");
+    }
+    let s = start_line(lines, i);
+    let e = end_line(lines, i);
+    let mut out: Vec<&str> = Vec::new();
+    for j in s..=e {
+        let t = lines[j].trim_start();
+        if t.starts_with("//") || t.starts_with("#[") || t.starts_with("#!") {
+            continue;
+        }
+        out.push(lines[j].trim_end());
+    }
+    out.join("\n")
+}
+
+/// The items that differ between two texts: the names that are new, that
+/// have another shape or that are gone, in the order of `after`, the gone
+/// ones last. A fn where only the body changed is not in it. A name defined
+/// more than once in one of the two texts is left out.
+pub fn changes(before: &str, after: &str) -> Vec<Change> {
+    let bl: Vec<&str> = before.lines().collect();
+    let al: Vec<&str> = after.lines().collect();
+    let bi = items(&bl);
+    let ai = items(&al);
+    let bn: Vec<&str> = bi.iter().map(|(n, _)| n.as_str()).collect();
+    let an: Vec<&str> = ai.iter().map(|(n, _)| n.as_str()).collect();
+    let dup = |names: &[&str], n: &str| names.iter().filter(|x| **x == n).count() > 1;
+    let mut out: Vec<Change> = Vec::new();
+    for (name, i) in ai.iter() {
+        if dup(&bn, name) || dup(&an, name) {
+            continue;
+        }
+        let ashape = shape(&al, *i);
+        match bn.iter().position(|x| *x == name.as_str()) {
+            Some(j) => {
+                if shape(&bl, bi[j].1) != ashape {
+                    out.push(Change {
+                        name: name.clone(),
+                        shape: ashape,
+                    });
+                }
+            }
+            None => out.push(Change {
+                name: name.clone(),
+                shape: ashape,
+            }),
+        }
+    }
+    for (name, _) in bi.iter() {
+        if dup(&bn, name) || dup(&an, name) {
+            continue;
+        }
+        if !an.iter().any(|x| *x == name.as_str()) {
+            out.push(Change {
+                name: name.clone(),
+                shape: "removed".to_string(),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +343,23 @@ mod tests {
         let err = item(&dir, "widget.rs#join").unwrap_err();
         assert!(err.contains("join"), "got: {err}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn changes_between_two_texts() {
+        let before = "pub struct Point {\n    pub x: u32,\n    pub y: u32,\n}\n\npub const LIMIT: u32 = 3;\n\npub fn area(p: &Point) -> u32 {\n    p.x * p.y\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn area_works() {\n        assert_eq!(area(&Point { x: 1, y: 2 }), 2);\n    }\n}\n";
+        let after = "pub struct Point {\n    pub x: u32,\n    pub y: u32,\n    pub z: u32,\n}\n\npub fn area(p: &Point) -> u32 {\n    p.x + p.y + p.z\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn area_works() {\n        assert_eq!(area(&Point { x: 1, y: 2, z: 3 }), 6);\n    }\n}\n";
+        let got = changes(before, after);
+        // The struct has a new field and the const is gone; area has only a
+        // new body, so it is not in the result; the fn of `mod tests` is
+        // left out too.
+        assert_eq!(got.len(), 2, "expected the struct and the const only");
+        assert_eq!(got[0].name, "Point");
+        assert_eq!(
+            got[0].shape,
+            "pub struct Point {\n    pub x: u32,\n    pub y: u32,\n    pub z: u32,\n}"
+        );
+        assert_eq!(got[1].name, "LIMIT");
+        assert_eq!(got[1].shape, "removed");
     }
 }
