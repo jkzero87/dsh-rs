@@ -949,9 +949,33 @@ pub fn build_final_text(
         })
         .collect();
     piece_lines.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    // The pieces that end Stuck: one line right after the tasks line, one
+    // entry per piece — the title and the files of the plan's task — the
+    // entries joined with "; ". No line when no piece ends Stuck.
+    let set_aside = if summary.set_aside.is_empty() {
+        None
+    } else {
+        let list: Vec<String> = summary
+            .set_aside
+            .iter()
+            .map(|(id, title)| {
+                let files = &plan.tasks[*id].files;
+                if files.is_empty() {
+                    title.clone()
+                } else {
+                    format!("{title}: {}", files.join(", "))
+                }
+            })
+            .collect();
+        Some(format!("set aside: {}", list.join("; ")))
+    };
     // One line per "after" command, after the checks line: built or failed,
     // as the run reported it.
-    let mut parts: Vec<String> = vec![tasks, checks];
+    let mut parts: Vec<String> = vec![tasks];
+    if let Some(set_aside) = set_aside {
+        parts.push(set_aside);
+    }
+    parts.push(checks);
     parts.extend(builds.iter().cloned());
     parts.push(faults);
     parts.push(minutes);

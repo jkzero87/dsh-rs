@@ -1380,6 +1380,7 @@ fn the_final_text_lists_a_check_that_never_ran_as_not_needed() {
             dsh_pair::pair::CheckEnd::NotNeeded,
             dsh_pair::pair::CheckEnd::Passed,
         ],
+        set_aside: vec![],
         stopped: None,
     };
     let checks = vec![
@@ -1445,6 +1446,7 @@ fn the_build_lines_go_after_the_checks_line() {
         times: [None, None],
         pieces: vec![],
         checks: vec![],
+        set_aside: vec![],
         stopped: None,
     };
     let builds = vec![
@@ -1507,6 +1509,7 @@ fn the_final_text_lists_the_pieces_longest_first_after_the_work_line() {
             None,
         ],
         checks: vec![],
+        set_aside: vec![],
         stopped: None,
     };
     let text =

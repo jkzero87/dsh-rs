@@ -1150,3 +1150,222 @@ fn with_one_task_b_writes_it_and_a_reviews_it() {
     assert_eq!(reviews.len(), 1, "reviews: {reviews:?}");
     assert_eq!(reviews[0].0, Agent::A, "reviews: {reviews:?}");
 }
+
+/// A worker whose write commits one line and whose fix answers and commits
+/// nothing: the fix found nothing to change. It keeps the report of every
+/// fix call.
+struct FixNothing {
+    reports: Mutex<Vec<String>>,
+}
+
+impl Worker for FixNothing {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, report: &str) -> Result<String, String> {
+        self.reports.lock().unwrap().push(report.to_string());
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_fix_that_leaves_no_commit_goes_to_its_join_again_and_the_checks_decide() {
+    let t = Temp::new("fix-no-commit");
+    let (main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    let worker = FixNothing {
+        reports: Mutex::new(Vec::new()),
+    };
+    // The check fails the first time it runs and passes the second, as the
+    // check-fails-once test: the counter file lives outside the join copy.
+    let counter = t.root.join("counter");
+    let check = Check {
+        dir: ".".into(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "if [ -f {} ]; then echo check passed; exit 0; \
+                 else touch {}; echo 'check failed on purpose' >&2; exit 1; fi",
+                counter.display(),
+                counter.display()
+            ),
+        ],
+        paths: vec![],
+    };
+    let base = git(&main_repo, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        std::slice::from_ref(&check),
+        Duration::from_secs(60),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Joined, "task 0");
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert!(
+        summary.set_aside.is_empty(),
+        "set_aside: {:?}",
+        summary.set_aside
+    );
+    // The fix ran once, got the tail of the failed check and left no
+    // commit: main took the write of the piece only.
+    assert_eq!(summary.fixes, 1, "fixes counted: {}", summary.fixes);
+    let reports = worker.reports.lock().unwrap().clone();
+    assert_eq!(reports.len(), 1, "fix calls: {reports:?}");
+    assert!(
+        reports[0].contains("check failed on purpose"),
+        "report was: {}",
+        reports[0]
+    );
+    let count = git(
+        &main_repo,
+        &["rev-list", "--count", &format!("{base}..HEAD")],
+    )
+    .trim()
+    .parse::<usize>()
+    .unwrap();
+    assert_eq!(count, 1, "main took {count} commits");
+}
+
+/// The worker of the set-aside test: the write of task 0 leaves a marker
+/// the check rejects and its fix commits nothing, so task 0 fails its join
+/// twice and ends Stuck. The write of task 1 — the independent piece —
+/// waits for the end of the second join of task 0: task 1 has not started
+/// when task 0 is Stuck.
+struct SetAsideWorker {
+    stuck: Arc<Gate>,
+}
+
+impl Worker for SetAsideWorker {
+    fn write(&self, agent: Agent, copy: &Path, task: &Task) -> Result<String, String> {
+        if task.id == 1 && !self.stuck.wait(Duration::from_secs(60)) {
+            return Err("the second join of task 0 did not end in time".into());
+        }
+        append(
+            copy,
+            &task.files[0],
+            &format!("{} written by {agent:?}\n", task.id),
+        );
+        if task.id == 0 {
+            append(copy, "fail.marker", "x\n");
+        }
+        Ok(String::new())
+    }
+
+    fn review(
+        &self,
+        _agent: Agent,
+        _copy: &Path,
+        _task: &Task,
+        _diff: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn fix(&self, _agent: Agent, _copy: &Path, _task: &Task, _report: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_piece_stuck_on_its_second_join_failure_does_not_stop_an_independent_piece() {
+    let t = Temp::new("set-aside");
+    let (_main_repo, hands) = setup(&t);
+    let mut board = Board::new();
+    // Two independent tasks, on files of their own.
+    board.add("one", vec!["one.txt".into()], vec![], false).unwrap();
+    board.add("two", vec!["two.txt".into()], vec![], false).unwrap();
+    let stuck = Arc::new(Gate::new());
+    let worker = SetAsideWorker {
+        stuck: Arc::clone(&stuck),
+    };
+    // The gate opens at the end of the second join of task 0.
+    let joins = Arc::new(Mutex::new(0usize));
+    let on_event = {
+        let stuck = Arc::clone(&stuck);
+        let joins = Arc::clone(&joins);
+        move |e: &Event| {
+            if e.what == What::Join && !e.started && e.id == 0 {
+                let mut n = joins.lock().unwrap();
+                *n += 1;
+                if *n >= 2 {
+                    drop(n);
+                    stuck.open();
+                }
+            }
+        }
+    };
+    let check = Check {
+        dir: ".".into(),
+        args: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "if [ -f fail.marker ]; then echo marker present >&2; exit 1; else exit 0; fi"
+                .into(),
+        ],
+        paths: vec![],
+    };
+    let summary = run(
+        &hands,
+        board,
+        &worker,
+        std::slice::from_ref(&check),
+        Duration::from_secs(60),
+        on_event,
+    )
+    .unwrap();
+    assert_eq!(summary.board.state(0), State::Stuck, "task 0");
+    assert_eq!(summary.board.state(1), State::Joined, "task 1");
+    assert!(summary.stopped.is_none(), "stopped: {:?}", summary.stopped);
+    assert_eq!(
+        summary.set_aside,
+        vec![(0, "one".to_string())],
+        "set_aside: {:?}",
+        summary.set_aside
+    );
+    // The final text carries the set-aside line right after the tasks line.
+    let plan = dsh_pair::plan::Plan::parse(
+        r#"{"goal": "ship", "tasks": [
+            {"title": "one", "request": "r", "files": ["one.txt"], "minutes": 1, "review": false},
+            {"title": "two", "request": "r", "files": ["two.txt"], "minutes": 1, "review": false}
+        ]}"#,
+    )
+    .unwrap();
+    let text = dsh_pair::gocmd::build_final_text(
+        &plan,
+        &summary,
+        &[],
+        &[],
+        1.0,
+        &summary.stopped,
+        &[],
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("tasks done:"))
+        .unwrap_or_else(|| panic!("no tasks line in: {text}"));
+    assert_eq!(lines[at + 1], "set aside: one: one.txt", "text was:\n{text}");
+}

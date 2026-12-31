@@ -8,10 +8,11 @@
 //! first, calls the worker, counts the work, pushes the entry, sets the tip
 //! to the new head and tells the board written or fixed. A review shows the
 //! writer's commits at the tip its caller counted and hides always. When the
-//! worker fails, leaves no commit or leaves uncommitted files, the copy is
-//! reset to the commit the step started from and the task is dropped; the
-//! second time for the same task, the run stops. When update gives on_top
-//! false, the run stops: it needs a person.
+//! worker fails, leaves uncommitted files, or a write leaves no commit, the
+//! copy is reset to the commit the step started from and the task is dropped;
+//! a fix that answers and leaves no commit leaves the piece to its join
+//! again, and the checks decide. The second time for the same task, the run
+//! stops. When update gives on_top false, the run stops: it needs a person.
 //!
 //! The join thread takes [`Board::next_join`] and turns its entries into
 //! commits (count, open, tip). Done joins the tasks and takes their entries
@@ -31,7 +32,8 @@
 //!
 //! Stop means: no new orders, let running work end, and return with the
 //! reason. The run also ends when nothing runs and nothing can start: every
-//! task Joined, or some Stuck.
+//! task Joined, or no order and no join is left; a Stuck piece ends the run
+//! only when nothing else can start.
 
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
@@ -128,6 +130,8 @@ pub struct Summary {
     /// them: a check that never ran in any join, one that ran and never
     /// failed, and one that failed in a join.
     pub checks: Vec<CheckEnd>,
+    /// The id and title of each piece that ends Stuck, in board order.
+    pub set_aside: Vec<(usize, String)>,
     /// The reason when the run stopped; None when it ran to its end.
     pub stopped: Option<String>,
 }
@@ -229,15 +233,13 @@ impl Shared {
     }
 
     /// True when the run is over: nothing runs and nothing can start — every
-    /// task Joined, or some Stuck, or no order is left.
+    /// task Joined, or no order is left and no join. A Stuck piece ends the
+    /// run only when nothing else can start.
     fn over(&self) -> bool {
         if self.running > 0 {
             return false;
         }
         if (0..self.board.len()).all(|t| self.board.state(t) == State::Joined) {
-            return true;
-        }
-        if (0..self.board.len()).any(|t| self.board.state(t) == State::Stuck) {
             return true;
         }
         self.board.next(Agent::A) == Order::Wait
@@ -271,14 +273,17 @@ enum Step {
 
 /// What a write or a fix ended with.
 enum Outcome {
-    /// The worker committed: the new tip and what the commits touched.
+    /// The worker committed, or a fix answered and left nothing to change:
+    /// the new tip and what the commits touched — no files and head at the
+    /// start commit for a fix with no commit.
     Ok {
         commits: usize,
         files: Vec<String>,
         head: String,
     },
-    /// The worker failed, left no commit or left uncommitted files: the
-    /// copy was reset to the commit the step started from.
+    /// The worker failed, a write left no commit, or either left
+    /// uncommitted files: the copy was reset to the commit the step started
+    /// from.
     Bad(String),
     /// The hands broke in a way a retry cannot fix: the run stops.
     Fatal(String),
@@ -478,6 +483,11 @@ pub fn run(
             }
         })
         .collect();
+    // The pieces that end Stuck, in board order.
+    let set_aside = (0..board.len())
+        .filter(|&t| board.state(t) == State::Stuck)
+        .map(|t| (t, board.task(t).title.clone()))
+        .collect();
     Ok(Summary {
         board,
         joins,
@@ -486,6 +496,7 @@ pub fn run(
         times,
         pieces,
         checks,
+        set_aside,
         stopped: stop,
     })
 }
@@ -860,7 +871,27 @@ fn write_or_fix(
             return Outcome::Bad(format!("the work after the worker: {e}"));
         }
     };
+    if report.is_some() && !work.left.is_empty() {
+        // A fix that leaves uncommitted files stays Bad; the check runs
+        // before the no-commit case.
+        let _ = hands.reset(agent, &start.commit);
+        return Outcome::Bad(format!(
+            "the worker left uncommitted files: {}",
+            work.left.join(", ")
+        ));
+    }
     if work.commits == 0 {
+        if report.is_some() {
+            // A fix that answers and commits nothing found nothing to
+            // change: the piece is already right. It goes to its join
+            // again, with the commits it had before the fix, and the
+            // checks decide.
+            return Outcome::Ok {
+                commits: 0,
+                files: Vec::new(),
+                head: start.commit,
+            };
+        }
         let _ = hands.reset(agent, &start.commit);
         // The reason names the whole answer the agent gave, when it has
         // one; the answer itself never goes anywhere else.
