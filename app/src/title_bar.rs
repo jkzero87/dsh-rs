@@ -70,8 +70,27 @@ impl ChatView {
                     probe.borrow_mut().insert("settings-button".into(), bounds);
                 }
             })
-            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                window.dispatch_action(Box::new(OpenSettings), cx);
+            // The settings button toggles (Juan 2026-12-31): open, the click
+            // closes the settings; closed, it dispatches OpenSettings as
+            // today. Ctrl+, is untouched.
+            .on_click({
+                let weak = weak.clone();
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    let closed = weak.upgrade().map_or(false, |view| {
+                        view.update(cx, |view, cx| {
+                            if view.settings_open {
+                                view.settings_open = false;
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                    });
+                    if !closed {
+                        window.dispatch_action(Box::new(OpenSettings), cx);
+                    }
+                }
             });
         // The hide button (Juan 2026-12-30): the same square as the settings
         // one, last in the brand cell at its right end, 8 px from the cell's
@@ -250,16 +269,15 @@ impl ChatView {
                 )
         };
         // The title bar's session name and status badges (Juan 2026-12-23):
-        // the active session's row label — "New session" while it has no row
-        // — then the two badges at the right. Each badge hides at zero, and
-        // a click opens the first row of its kind that is not the active
-        // session.
+        // the active session's row label — nothing while it has no row
+        // (Juan 2026-12-31): the "New session" words are gone — then the two
+        // badges at the right. Each badge hides at zero, and a click opens
+        // the first row of its kind that is not the active session.
         let session_label = self
             .active
             .as_deref()
             .and_then(|id| self.rows.iter().find(|row| row.id == id))
-            .map(|row| row.label.clone())
-            .unwrap_or_else(|| "New session".to_string());
+            .map(|row| row.label.clone());
         // The badges count only the other sessions: the active one is on
         // screen, so the sidebar's own view of it is the one that matters.
         let working_count = self
@@ -382,7 +400,8 @@ impl ChatView {
         // part ("~" for the home folder) at 20 px bold over the git text,
         // 14 px of side padding and 140 px of text at most, cut with an
         // ellipsis. With the sidebar closed the session name follows after
-        // the hairline, as today.
+        // the hairline, as today — only with a row label (Juan 2026-12-31):
+        // no row, neither the name nor the hairline.
         let project_folder = {
             let folder = self.title_status_folder();
             let is_home = std::env::var("HOME").is_ok_and(|home| {
@@ -414,28 +433,50 @@ impl ChatView {
                 }
             })
             .when(!self.sidebar, |this| {
-                this
-                    .child(
-                        div()
-                            .ml(px(8.))
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::nn_new_session_text())
-                            .child(session_label),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(1.))
-                            .h(px(14.))
-                            .bg(rgb(0x1F4A54))
-                            .ml(px(12.))
-                            .mr(px(12.)),
-                    )
+                // No row, no words (Juan 2026-12-31): with no row label
+                // neither the name text nor the hairline is added; with one
+                // both show exactly as today.
+                match session_label {
+                    Some(label) => this
+                        .child(
+                            div()
+                                .on_prepaint({
+                                    let probe = probe.clone();
+                                    move |bounds, _, _| {
+                                        probe
+                                            .borrow_mut()
+                                            .insert("title-session-name".into(), bounds);
+                                    }
+                                })
+                                .ml(px(8.))
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::nn_new_session_text())
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .on_prepaint({
+                                    let probe = probe.clone();
+                                    move |bounds, _, _| {
+                                        probe
+                                            .borrow_mut()
+                                            .insert("title-session-hairline".into(), bounds);
+                                    }
+                                })
+                                .flex_shrink_0()
+                                .w(px(1.))
+                                .h(px(14.))
+                                .bg(rgb(0x1F4A54))
+                                .ml(px(12.))
+                                .mr(px(12.)),
+                        ),
+                    None => this,
+                }
             })
             .child(
                 div()

@@ -15142,6 +15142,103 @@ async fn the_two_title_bar_buttons_act_without_a_menu(cx: &mut TestAppContext) {
     );
 }
 
+/// No "New session" label without a name (Juan 2026-12-31): with the
+/// sidebar hidden and no row for the active session the title bar shows
+/// neither the name text nor the hairline; with a named row both are there.
+#[gpui_kit::test]
+async fn the_title_bar_hides_the_session_name_when_the_session_has_no_row(
+    cx: &mut TestAppContext,
+) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view.sidebar = false;
+            view
+        })
+    })
+    .await;
+
+    // No row: the name text and the hairline are both absent.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    {
+        let bounds = capture.borrow();
+        assert!(
+            bounds.get("title-session-name").is_none()
+                && bounds.get("title-session-hairline").is_none(),
+            "the title bar shows the session name without a row"
+        );
+    }
+
+    // A named row for the active session: both are there.
+    let active = cx
+        .update(|app| view.update(app, |v, _| v.active.clone()))
+        .expect("the bare view has an active session");
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            v.rows.push(SessionRow {
+                id: active,
+                label: "Fix the layout".to_string(),
+                cwd: CWD.to_string(),
+                updated: 0,
+                running: false,
+                waiting_approval: false,
+                last_end: "completed".to_string(),
+                worked_ms: 0,
+                turns: 0,
+                files_changed: None,
+                added: None,
+                removed: None,
+                archived: false,
+            });
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    assert!(
+        bounds.get("title-session-name").is_some()
+            && bounds.get("title-session-hairline").is_some(),
+        "the title bar hides the session name with a named row"
+    );
+}
+
+/// The settings button toggles (Juan 2026-12-31): a click on it while the
+/// settings are open closes them.
+#[gpui_kit::test]
+async fn the_settings_button_click_closes_the_open_settings(cx: &mut TestAppContext) {
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view.settings_open = true;
+            view
+        })
+    })
+    .await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-button", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|app| view.update(app, |v, _| v.settings_open)),
+        "the settings button click did not close the open settings"
+    );
+}
+
 /// The "+" button task (Juan 2026-12-30): with the sidebar hidden the title
 /// bar carries a third button after the hide button, inside the same brand
 /// cell — 42 x 42, 8 px from it — and a click starts a new session exactly
