@@ -309,13 +309,32 @@ pub fn cmd(args: Vec<String>) -> Result<(), String> {
                 paths: check.paths.clone(),
             })
             .collect();
+        // The task the build lines carry: the last task of the plan. A plan
+        // is never empty — Plan::parse faults on no tasks — so it cannot
+        // underflow here.
+        let last_task = plan.tasks.len() - 1;
         for index in checks_to_run(&after, &changed) {
-            builds.push(run_after_command(
-                repo,
-                &home,
-                &file_after[index].run,
-                limit,
-            ));
+            let command = &file_after[index].run;
+            // The build on the wire: the two step lines around the command,
+            // started true when it starts and false when it ends, even when
+            // the build fails. Like a join, a build is not agent work: the
+            // lines go on the wire here, not through the pair loop, and no
+            // agent time counts them.
+            emit(&OutLine::Step {
+                agent: "B",
+                task: last_task,
+                title: command.clone(),
+                step: "build",
+                started: true,
+            });
+            builds.push(run_after_command(repo, &home, command, limit));
+            emit(&OutLine::Step {
+                agent: "B",
+                task: last_task,
+                title: command.clone(),
+                step: "build",
+                started: false,
+            });
         }
     }
     // The minutes include the build.

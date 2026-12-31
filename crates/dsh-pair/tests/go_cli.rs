@@ -1389,6 +1389,93 @@ fn a_failed_after_build_keeps_the_run_ok_and_shows_its_line() {
     assert!(text.contains("ran to its end"), "the run: {text}");
 }
 
+/// "the build on the wire: the two step lines around each "after" command,
+/// in order, even when the build fails." The after list carries one command
+/// that works and one that always fails; the run joins and ends ok, and the
+/// wire carries two build lines per command — agent B, the last task of the
+/// plan, the command as the title, started true then false — one pair per
+/// command, after the last join and before the final line.
+#[test]
+fn the_build_step_lines_go_around_each_after_command() {
+    let t = Temp::new("after-build-wire");
+    std::fs::write(
+        t.repo().join(".dsh-pair.json"),
+        r#"{"after": ["echo ran > build-marker.txt", "false"]}"#,
+    )
+    .unwrap();
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // The build lines: agent B, the last task of the plan (the default fake
+    // plan has two tasks, so task 1), the command as the title, and started
+    // true then false — one pair per command, in the order of the commands.
+    let steps = of_kind(&lines, "step");
+    let builds: Vec<&Value> = steps
+        .iter()
+        .copied()
+        .filter(|s| s["step"] == "build")
+        .collect();
+    assert_eq!(
+        builds.len(),
+        4,
+        "the build lines are not two per command: {lines:?}"
+    );
+    for (i, command) in ["echo ran > build-marker.txt", "false"].iter().enumerate() {
+        let (start, end) = (&builds[i * 2], &builds[i * 2 + 1]);
+        for s in [start, end] {
+            assert_eq!(s["agent"], "B", "the build is not agent B: {s}");
+            assert_eq!(s["task"], 1, "the build is not the last task: {s}");
+            assert_eq!(
+                s["title"],
+                *command,
+                "the build does not carry the command: {s}"
+            );
+        }
+        assert_eq!(
+            start["started"], true,
+            "the build start is not started: {start}"
+        );
+        assert_eq!(end["started"], false, "the build end is not ended: {end}");
+    }
+
+    // The pairs go around the commands: after the last join and before the
+    // final line.
+    let last_join = lines
+        .iter()
+        .rposition(|v| kind(v) == "step" && v["step"] == "join")
+        .expect("no join step line");
+    let first_build = lines
+        .iter()
+        .position(|v| kind(v) == "step" && v["step"] == "build")
+        .expect("no build step line");
+    assert!(
+        first_build > last_join,
+        "the build lines come before the joins: {lines:?}"
+    );
+
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+}
+
 /// "a stopped run runs none." The "after" list carries a command that would
 /// leave a marker in the repo; SIGTERM stops the run while the planner is
 /// slow, and the marker never appears: a stopped run builds nothing.
@@ -1435,6 +1522,12 @@ fn a_stopped_run_runs_no_after_command() {
     assert!(
         !text.contains("built:") && !text.contains("build failed:"),
         "a stopped run carries a build line: {text}"
+    );
+    // No build line on the wire either: no command ran, so none of the two
+    // step lines go.
+    assert!(
+        !of_kind(&lines, "step").iter().any(|s| s["step"] == "build"),
+        "a build step line was emitted for a stopped run: {lines:?}"
     );
     assert!(
         !t.repo().join("stopped-marker.txt").exists(),
