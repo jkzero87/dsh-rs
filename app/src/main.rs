@@ -1376,21 +1376,29 @@ impl ChatView {
         state
     }
 
-    /// The 2026-12-26 task: the error text Failed's sentence carries — the
-    /// first line of the error that ended the last turn. It comes from the
-    /// transcript's own line: turn/end pushed "error: <message>" as a
-    /// muted notice (state.rs), so the view reads that notice back — the
-    /// last one, backwards — and takes its first line. A session opened
-    /// from its log folds the same events, so the line reads the same
-    /// wherever the session was opened. `None` when the transcript holds
-    /// no error notice; [`pulse::failed_sentence`] then stands alone.
+    /// The 2026-12-26 task: the error text Failed's sentence carries — a
+    /// line of the error that ended the last turn. The 2026-12-30 task:
+    /// when the text has a line that starts with "stopped: " — the clear
+    /// stop of a broken request — that line wins; without one, the first
+    /// line stands as today. It comes from the transcript's own line:
+    /// turn/end pushed "error: <message>" as a muted notice (state.rs), so
+    /// the view reads that notice back — the last one, backwards. A
+    /// session opened from its log folds the same events, so the line
+    /// reads the same wherever the session was opened. `None` when the
+    /// transcript holds no error notice; [`pulse::failed_sentence`] then
+    /// stands alone.
     fn failed_error_line(&self) -> Option<String> {
         let text = self.active_chat()?.state.items.iter().rev().find_map(|item| {
             (item.kind == ItemKind::Notice && item.text.starts_with("error"))
                 .then_some(item.text.as_str())
         })?;
         let rest = text.strip_prefix("error:").map(str::trim).unwrap_or("");
-        Some(rest.lines().next().unwrap_or("").to_string())
+        let line = rest
+            .lines()
+            .find(|line| line.starts_with("stopped: "))
+            .or_else(|| rest.lines().next())
+            .unwrap_or("");
+        Some(line.to_string())
     }
 
     /// The 2026-12-26 task: note the lamp's state after every answer and

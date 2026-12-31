@@ -1436,6 +1436,95 @@ async fn the_column_keeps_its_height_with_the_bars_and_with_a_three_line_sentenc
     );
 }
 
+/// The 2026-12-30 task: a long error stays one line high in the wide dock
+/// and inside its cell — the sentence the SPEED cell carries is one line
+/// only, cut with an ellipsis at the column's width, and the dock and the
+/// cell keep the height the bars' state gave them.
+#[gpui_kit::test]
+async fn a_long_error_stays_one_line_high_in_the_wide_dock_and_inside_its_cell(
+    cx: &mut TestAppContext,
+) {
+    const W: f32 = 1700.;
+    const H: f32 = 800.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, W, H, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.active_state_mut().unwrap().items.push(Item {
+                kind: ItemKind::User,
+                text: "hola".into(),
+                tool: None,
+                open: false,
+                approval: None,
+                changes: None,
+                time: None,
+            });
+            view.scroller.update(cx, |s, cx| s.append(1, cx));
+            view
+        })
+    })
+    .await;
+    // Idle: no label, the bars stand. The frame also lands the column's
+    // width — the budget the sentence is cut at.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let grab = |name: &str| -> Bounds<Pixels> {
+        capture
+            .borrow()
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no bounds captured for `{name}`"))
+    };
+    let dock_with_bars = f32::from(grab("dock").size.height);
+    let speed_with_bars = f32::from(grab("cell-speed").size.height);
+    // The last turn ended with a long error: Failed, the label, and the
+    // sentence cut to one line in the column.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            if let Some(chat) = v.active_chat_mut() {
+                chat.state.last_turn_failed = true;
+                let _ = chat.state.push_notice(
+                    "error: the engine said something very long indeed, and it goes past one \
+                     line of the column, so the sentence must cut the rest with an ellipsis"
+                        .to_string(),
+                );
+            }
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    // The dock and the cell keep their heights: the one-line sentence
+    // moves nothing.
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.;
+    let dock_with_error = f32::from(grab("dock").size.height);
+    assert!(
+        near(dock_with_bars, dock_with_error),
+        "the dock changed height with the long error: {} -> {}",
+        dock_with_bars,
+        dock_with_error
+    );
+    let speed_with_error = f32::from(grab("cell-speed").size.height);
+    assert!(
+        near(speed_with_bars, speed_with_error),
+        "the speed cell changed height with the long error: {} -> {}",
+        speed_with_bars,
+        speed_with_error
+    );
+    // The sentence itself: one line high — its box is the text's own, one
+    // 18 px line — where three lines would read 54.
+    let sentence_text = f32::from(grab("cell-speed-sentence-text").size.height);
+    assert!(
+        near(sentence_text, 18.),
+        "the long error's sentence is not one line high: {} px",
+        sentence_text
+    );
+}
+
 /// The 2026-12-26 task: Failed after an error, Idle after a stop and
 /// after a normal end, Alive when the next turn starts. The events go
 /// through the production pump — the same `session.status` and

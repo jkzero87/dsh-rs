@@ -1476,9 +1476,10 @@ fn speed_gauge_row(
         // centred in the column — 4 px, then the chart at 38 px, as wide
         // as the column. The 2026-12-26 task: with a label, the caption
         // and the chart give their place to the sentence of the lamp's
-        // tooltip — 14 px, centred, at most three lines, the rest cut with
-        // "...". The block keeps the 60 px the caption and the chart
-        // filled (18 + 4 + 38), so nothing else moves. The dock task:
+        // tooltip — 14 px, centred. The 2026-12-30 task: the sentence the
+        // caller carries takes one line only, cut with a "…" tail before
+        // it comes here. The block keeps the 60 px the caption and the
+        // chart filled (18 + 4 + 38), so nothing else moves. The dock task:
         // during a two-agent turn the block gives its space to the rows
         // above.
         .when(pair.is_none(), |this| {
@@ -1530,6 +1531,13 @@ fn speed_gauge_row(
                             .overflow_hidden()
                             .child(
                                 div()
+                                    // The 2026-12-30 task: the text's own box,
+                                    // probed — the layout tests read its height
+                                    // to tell the one-line sentence from more.
+                                    .on_prepaint(probe_hook(
+                                        probe,
+                                        "cell-speed-sentence-text".into(),
+                                    ))
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .text_center()
@@ -1678,6 +1686,46 @@ fn speed_sentence_red() -> Hsla {
         colour.l = (colour.l + 0.02).min(1.0);
     }
     colour
+}
+
+/// The 2026-12-30 task: the lamp's sentence in the wide dock's SPEED cell
+/// stands one line only — the whole text when it fits `room` pixels at the
+/// sentence's 14 px, and its longest prefix with a "…" tail when it does
+/// not. The window's text system shapes the widths, the same one the cell
+/// renders with. The tooltip keeps the whole sentence; this cuts the one
+/// the cell carries.
+fn one_line_sentence(text: &str, room: f32, window: &Window) -> String {
+    let ts = window.text_system();
+    let style = window.text_style();
+    let width = |s: &str| {
+        f32::from(
+            ts.layout_line(
+                s,
+                px(14.),
+                &[TextRun {
+                    len: s.len(),
+                    font: style.font(),
+                    color: Hsla::transparent_black(),
+                    ..Default::default()
+                }],
+                None,
+            )
+            .width,
+        )
+    };
+    if width(text) <= room {
+        return text.to_string();
+    }
+    let ellipsis_w = width("…");
+    let mut out = String::new();
+    for ch in text.chars() {
+        if width(&format!("{out}{ch}")) + ellipsis_w > room {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
 }
 
 /// The WCAG contrast ratio of two colours, on the sRGB relative luminance
@@ -3106,8 +3154,21 @@ impl ChatView {
             pulse::lamp_tooltip(&pulse_state, pulse_answer, pulse_age, failed_error.as_deref());
         // The label and the sentence it brings: the sentence is the lamp's
         // tooltip, and it stands where the bars stood only with a label.
+        // The 2026-12-30 task: the sentence the cell carries takes one
+        // line only — cut at the column's width with a "…" tail — while
+        // the tooltip keeps the whole sentence. The first frame has no
+        // column width yet: the whole sentence stands until it lands.
         let label = pulse::lamp_label(&pulse_state);
-        let sentence = label.map(|_| pulse_tooltip.clone());
+        let sentence = label.map(|_| {
+            let room = probe
+                .borrow()
+                .get("cell-speed-col")
+                .map(|b| f32::from(b.size.width));
+            match room {
+                Some(room) => one_line_sentence(&pulse_tooltip, room, window),
+                None => pulse_tooltip.clone(),
+            }
+        });
         let pulse_time = if self.active_running() {
             pulse_answer.map(|answer| pulse::phase_text(answer.phase_ms))
         } else {
