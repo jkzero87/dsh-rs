@@ -490,6 +490,33 @@ fn the_no_commit_reason_stays_when_the_answer_has_no_line() {
     );
 }
 
+#[test]
+fn the_no_commit_reason_puts_ask_and_left_lines_first_whole() {
+    // 500 characters of prose: enough to be cut when it comes last, so the
+    // ASK: and LEFT: lines must be moved before it to stay whole.
+    let prose = "word ".repeat(100);
+    let stopped = no_commit_run(
+        format!("{prose}\nASK: may I change the fake server?\nLEFT: the docs\n"),
+        "no-commit-ask-left",
+    );
+    assert!(
+        stopped.contains("ASK: may I change the fake server?"),
+        "reason was: {stopped}"
+    );
+    assert!(
+        stopped.contains("LEFT: the docs"),
+        "reason was: {stopped}"
+    );
+    let ask_at = stopped.find("ASK:").expect("no ASK line in the reason");
+    let prose_at = stopped
+        .find("word word")
+        .expect("no prose in the reason");
+    assert!(
+        ask_at < prose_at,
+        "the ASK line does not come before the rest of the summary: {stopped}"
+    );
+}
+
 /// A gate that opens once: waiters block on the event, never on time; the
 /// limit only keeps a broken run from hanging the test.
 struct Gate {

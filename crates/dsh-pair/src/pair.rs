@@ -883,20 +883,33 @@ fn write_or_fix(
     }
 }
 
-/// The whole answer as one line: its non-empty lines, trimmed, joined with
-/// one space and cut to at most 300 characters; None when the answer has no
-/// non-empty line.
+/// The whole answer as one line: first the non-empty lines whose trimmed
+/// text starts with "ASK:" or "LEFT:", whole and never cut, in the order
+/// they appear in the answer; then the other non-empty lines, trimmed,
+/// joined with one space and cut to at most 300 characters. None when the
+/// answer has no non-empty line.
 fn answer_summary(answer: &str) -> Option<String> {
-    let line = answer
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if line.is_empty() {
+    let mut flagged = Vec::new();
+    let mut rest = Vec::new();
+    for line in answer.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("ASK:") || line.starts_with("LEFT:") {
+            flagged.push(line);
+        } else {
+            rest.push(line);
+        }
+    }
+    if flagged.is_empty() && rest.is_empty() {
         return None;
     }
-    Some(line.chars().take(300).collect())
+    let rest = rest.join(" ").chars().take(300).collect::<String>();
+    let mut parts = flagged;
+    if !rest.is_empty() {
+        parts.push(rest.as_str());
+    }
+    Some(parts.join(" "))
 }
 
 /// A worker failure: drop the task and count it. The second time for the
