@@ -698,17 +698,32 @@ async fn the_two_title_bar_buttons_act_without_a_menu(cx: &mut TestAppContext) {
 /// No "New session" label without a name (Juan 2026-12-31): with the
 /// sidebar hidden and no row for the active session the title bar shows
 /// neither the name text nor the hairline; with a named row both are there.
+/// The long name task (Juan 2026-12-31): with an 80-character label in a
+/// 1920 px window the name stays at most 140 px wide and the last GPU cell
+/// ends inside the window; in a 1400 px window the name is not there.
 #[gpui_kit::test]
 async fn the_title_bar_hides_the_session_name_when_the_session_has_no_row(
     cx: &mut TestAppContext,
 ) {
     let capture = probe();
     let cap = capture.clone();
-    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+    let (view, handle) = open_bare_view(cx, 1920., HEIGHT, move |window, cx| {
         cx.new(|cx| {
             let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
             view.initialized = true;
             view.sidebar = false;
+            // One GPU card: the bar's last cell, to check it ends inside
+            // the window beside the 80-character name.
+            view.title_status = Some(crate::title_status::TitleStatus {
+                git: None,
+                gpus: vec![crate::title_status::GpuCard {
+                    used_mb: 15_155,
+                    total_mb: 16_384,
+                    temp_c: 52,
+                }],
+                model: crate::title_status::ModelState::Off,
+                separate: false,
+            });
             view
         })
     })
@@ -728,15 +743,19 @@ async fn the_title_bar_hides_the_session_name_when_the_session_has_no_row(
         );
     }
 
-    // A named row for the active session: both are there.
+    // A named row of 80 characters for the active session: both are there,
+    // the name is at most 140 px wide and the last GPU cell ends inside the
+    // 1920 px window.
     let active = cx
         .update(|app| view.update(app, |v, _| v.active.clone()))
         .expect("the bare view has an active session");
+    let long_label = "long ".repeat(16);
+    assert_eq!(long_label.chars().count(), 80);
     cx.update(|app| {
         view.update(app, |v, _| {
             v.rows.push(SessionRow {
                 id: active,
-                label: "Fix the layout".to_string(),
+                label: long_label,
                 cwd: CWD.to_string(),
                 updated: 0,
                 running: false,
@@ -755,18 +774,87 @@ async fn the_title_bar_hides_the_session_name_when_the_session_has_no_row(
         window.render_frame(cx);
     })
     .unwrap();
-    let bounds = capture.borrow();
-    assert!(
-        bounds.get("title-session-name").is_some()
-            && bounds.get("title-session-hairline").is_some(),
-        "the title bar hides the session name with a named row"
-    );
+    {
+        let bounds = capture.borrow();
+        assert!(
+            bounds.get("title-session-name").is_some()
+                && bounds.get("title-session-hairline").is_some(),
+            "the title bar hides the session name with a named row"
+        );
+        let name = bounds
+            .get("title-session-name")
+            .cloned()
+            .expect("no title-session-name bounds");
+        assert!(
+            f32::from(name.size.width) <= 140.,
+            "the 80-character name is wider than 140 px: {name:?}"
+        );
+        let gpu = bounds
+            .get("gpu-card-0")
+            .cloned()
+            .expect("no gpu-card-0 bounds");
+        assert!(
+            f32::from(gpu.origin.x) + f32::from(gpu.size.width) <= 1920.,
+            "the last GPU cell ends outside the 1920 px window: {gpu:?}"
+        );
+    }
+    // The view must stay alive until the frame is drawn; drop it so the
+    // second window opens cleanly.
+    drop(view);
+
+    // A window of 1400 px with the same named row: the name is not there.
+    let capture = probe();
+    let cap = capture.clone();
+    let (view2, handle2) = open_bare_view(cx, 1400., HEIGHT, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.initialized = true;
+            view.sidebar = false;
+            view
+        })
+    })
+    .await;
+    let active = cx
+        .update(|app| view2.update(app, |v, _| v.active.clone()))
+        .expect("the bare view has an active session");
+    cx.update(|app| {
+        view2.update(app, |v, _| {
+            v.rows.push(SessionRow {
+                id: active,
+                label: "long ".repeat(16),
+                cwd: CWD.to_string(),
+                updated: 0,
+                running: false,
+                waiting_approval: false,
+                last_end: "completed".to_string(),
+                worked_ms: 0,
+                turns: 0,
+                files_changed: None,
+                added: None,
+                removed: None,
+                archived: false,
+            });
+        })
+    });
+    cx.update_window(handle2, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    {
+        let bounds = capture.borrow();
+        assert!(
+            bounds.get("title-session-name").is_none(),
+            "the title bar shows the session name in a 1400 px window"
+        );
+    }
 }
 
 /// The "+" button task (Juan 2026-12-30): with the sidebar hidden the title
 /// bar carries a third button after the hide button, inside the same brand
 /// cell — 42 x 42, 8 px from it — and a click starts a new session exactly
-/// as Ctrl+N does; with the sidebar open the button is not there.
+/// as Ctrl+N does; with the sidebar open the button is not there. The bars
+/// task (Juan 2026-12-31): the two bars are the wrapper's children, 18 x 2
+/// and 2 x 18, each centred on the plus button within 1 px.
 #[gpui_kit::test]
 async fn the_title_bar_plus_button_starts_a_new_session_when_the_sidebar_is_hidden(
     cx: &mut TestAppContext,
@@ -817,6 +905,41 @@ async fn the_title_bar_plus_button_starts_a_new_session_when_the_sidebar_is_hidd
         "the plus button is not 8 px right of the hide button: hide {hide:?}, \
          plus {plus:?}"
     );
+
+    // The two bars (Juan 2026-12-31): 18 x 2 and 2 x 18, each centred on
+    // the plus button's centre within 1 px.
+    let (bar_h, bar_v) = {
+        let bounds = capture.borrow();
+        (
+            bounds
+                .get("title-plus-h")
+                .cloned()
+                .expect("no title-plus-h bounds with the sidebar hidden"),
+            bounds
+                .get("title-plus-v")
+                .cloned()
+                .expect("no title-plus-v bounds with the sidebar hidden"),
+        )
+    };
+    let plus_cx = f32::from(plus.origin.x) + f32::from(plus.size.width) / 2.;
+    let plus_cy = f32::from(plus.origin.y) + f32::from(plus.size.height) / 2.;
+    for (name, bar, w, h) in [
+        ("title-plus-h", &bar_h, 18., 2.),
+        ("title-plus-v", &bar_v, 2., 18.),
+    ] {
+        assert!(
+            (f32::from(bar.size.width) - w).abs() <= 1.
+                && (f32::from(bar.size.height) - h).abs() <= 1.,
+            "{name} is not {w} x {h}: {bar:?}"
+        );
+        let bar_cx = f32::from(bar.origin.x) + f32::from(bar.size.width) / 2.;
+        let bar_cy = f32::from(bar.origin.y) + f32::from(bar.size.height) / 2.;
+        assert!(
+            (bar_cx - plus_cx).abs() <= 1. && (bar_cy - plus_cy).abs() <= 1.,
+            "{name} is not centred on the plus button: bar ({bar_cx}, {bar_cy}) \
+             vs plus ({plus_cx}, {plus_cy})"
+        );
+    }
 
     // The click starts a new session exactly as the ctrl-n assertion in the
     // READ test: the count grows by one and the new session is the one on

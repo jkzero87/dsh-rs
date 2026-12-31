@@ -138,11 +138,22 @@ impl ChatView {
         // dispatches. The "+" is not text (Juan 2026-12-31): two bars in
         // nn_cyan, 18 x 2 px and 2 x 18 px, radius 1, crossed in the exact
         // centre of the button.
+        // The bars are the wrapper's children, not the Button's (Juan
+        // 2026-12-31): the Button's content box has side padding and cuts
+        // them. The wrapper is relative, 42 x 42 and flex_shrink_0 — the
+        // Button first, with no child of its own, then the two bars drawn
+        // over it, absolute at left 12 top 20 at 18 x 2 px and left 20 top
+        // 12 at 2 x 18 px, the same colour and radius. The bars take no
+        // mouse handler, so the click still reaches the Button.
         // The probe lives on the wrapper, not on the Button: the Button's
         // own prepaint canvas reports its content box (border and padding
         // inset), while the wrapper's padding box is the Button's whole
         // 42 x 42 square.
         let new_session_button = div()
+            .relative()
+            .w(px(42.))
+            .h(px(42.))
+            .flex_shrink_0()
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
@@ -151,31 +162,6 @@ impl ChatView {
             })
             .child(
                 Button::new("title-new-session")
-                    .child(
-                        div()
-                            .relative()
-                            .size_full()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(11.))
-                                    .top(px(19.))
-                                    .w(px(18.))
-                                    .h(px(2.))
-                                    .rounded(px(1.))
-                                    .bg(theme::nn_cyan()),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(19.))
-                                    .top(px(11.))
-                                    .w(px(2.))
-                                    .h(px(18.))
-                                    .rounded(px(1.))
-                                    .bg(theme::nn_cyan()),
-                            ),
-                    )
                     .custom(
                         ButtonCustomVariant::new(cx)
                             .color(Hsla::from(rgb(0x22E4F2)))
@@ -197,6 +183,38 @@ impl ChatView {
                     .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                         window.dispatch_action(Box::new(NewSession), cx);
                     }),
+            )
+            .child(
+                div()
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert("title-plus-h".into(), bounds);
+                        }
+                    })
+                    .absolute()
+                    .left(px(12.))
+                    .top(px(20.))
+                    .w(px(18.))
+                    .h(px(2.))
+                    .rounded(px(1.))
+                    .bg(theme::nn_cyan()),
+            )
+            .child(
+                div()
+                    .on_prepaint({
+                        let probe = probe.clone();
+                        move |bounds, _, _| {
+                            probe.borrow_mut().insert("title-plus-v".into(), bounds);
+                        }
+                    })
+                    .absolute()
+                    .left(px(20.))
+                    .top(px(12.))
+                    .w(px(2.))
+                    .h(px(18.))
+                    .rounded(px(1.))
+                    .bg(theme::nn_cyan()),
             );
         // The brand cell (Rustia name, Juan 2026-12-24): the two text lines
         // are gone — in their place the name artwork, brand_name.svg. The
@@ -450,7 +468,10 @@ impl ChatView {
         // 14 px of side padding and 140 px of text at most, cut with an
         // ellipsis. With the sidebar closed the session name follows after
         // the hairline, as today — only with a row label (Juan 2026-12-31):
-        // no row, neither the name nor the hairline.
+        // no row, neither the name nor the hairline. The long name task
+        // (Juan 2026-12-31): the name never passes 140 px — the width
+        // project_w already counts for it — and in a window narrower than
+        // 1500 px neither the name nor the hairline draws.
         let project_folder = {
             let folder = self.title_status_folder();
             let is_home = std::env::var("HOME").is_ok_and(|home| {
@@ -481,52 +502,59 @@ impl ChatView {
                     probe.borrow_mut().insert("project-cell".into(), bounds);
                 }
             })
-            .when(!self.sidebar, |this| {
-                // No row, no words (Juan 2026-12-31): with no row label
-                // neither the name text nor the hairline is added; with one
-                // both show exactly as today.
-                match session_label {
-                    Some(label) => this
-                        .child(
-                            div()
-                                .on_prepaint({
-                                    let probe = probe.clone();
-                                    move |bounds, _, _| {
-                                        probe
-                                            .borrow_mut()
-                                            .insert("title-session-name".into(), bounds);
-                                    }
-                                })
-                                .ml(px(8.))
-                                .min_w_0()
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_size(px(18.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::nn_new_session_text())
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .on_prepaint({
-                                    let probe = probe.clone();
-                                    move |bounds, _, _| {
-                                        probe
-                                            .borrow_mut()
-                                            .insert("title-session-hairline".into(), bounds);
-                                    }
-                                })
-                                .flex_shrink_0()
-                                .w(px(1.))
-                                .h(px(14.))
-                                .bg(rgb(0x1F4A54))
-                                .ml(px(12.))
-                                .mr(px(12.)),
-                        ),
-                    None => this,
-                }
-            })
+            // The long name task (Juan 2026-12-31): in a window narrower
+            // than 1500 px neither the name nor the hairline draws, and
+            // project_w drops its 155 px.
+            .when(
+                !self.sidebar && f32::from(window.bounds().size.width) >= 1500.,
+                |this| {
+                    // No row, no words (Juan 2026-12-31): with no row label
+                    // neither the name text nor the hairline is added; with
+                    // one both show exactly as today.
+                    match session_label {
+                        Some(label) => this
+                            .child(
+                                div()
+                                    .on_prepaint({
+                                        let probe = probe.clone();
+                                        move |bounds, _, _| {
+                                            probe
+                                                .borrow_mut()
+                                                .insert("title-session-name".into(), bounds);
+                                        }
+                                    })
+                                    .ml(px(8.))
+                                    .min_w_0()
+                                    .max_w(px(140.))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::nn_new_session_text())
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .on_prepaint({
+                                        let probe = probe.clone();
+                                        move |bounds, _, _| {
+                                            probe
+                                                .borrow_mut()
+                                                .insert("title-session-hairline".into(), bounds);
+                                        }
+                                    })
+                                    .flex_shrink_0()
+                                    .w(px(1.))
+                                    .h(px(14.))
+                                    .bg(rgb(0x1F4A54))
+                                    .ml(px(12.))
+                                    .mr(px(12.)),
+                            ),
+                        None => this,
+                    }
+                },
+            )
             .child(
                 div()
                     .flex()
@@ -679,8 +707,17 @@ impl ChatView {
             letters_w + 183.
         };
         // The project cell: 14 px of padding each side around the 140 px
-        // text cap; closed, the session name and the hairline join it.
-        let project_w = 168. + if self.sidebar { 0. } else { 155. };
+        // text cap; closed, the session name and the hairline join it —
+        // the long name task (Juan 2026-12-31): in a window narrower than
+        // 1500 px neither draws, so the 155 px is not added.
+        let project_w = 168.
+            + if self.sidebar {
+                0.
+            } else if window_w >= 1500. {
+                155.
+            } else {
+                0.
+            };
         // The time column's width: the larger of 11 px per character of
         // the time value and 8 px per character of the time detail.
         let time_w = title_task.as_ref().map_or(0., |task| {
