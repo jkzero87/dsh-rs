@@ -372,7 +372,7 @@ pub(crate) fn append_fault(prompt: &str, answer: &str, why: &str) -> String {
     format!(
         "{prompt}\n\nYOUR ANSWER\n{answer}\n\nFAULTS\n{why}\n\n\
          Task numbers in the faults count from 0: task 0 is the first task of the list.\n\
-         Correct the whole plan and answer with the whole plan in JSON again."
+         Correct the whole plan and answer with the whole plan again, in the same form."
     )
 }
 

@@ -763,6 +763,78 @@ fn a_one_task_plan_over_two_files_is_sent_back_once_then_runs() {
     assert!(commits(&t.repo()) > 1, "the run did not commit");
 }
 
+/// "a plan in the divided form wrapped in the answer object runs." The fake
+/// answers the planner with {"answer": TEXT}, TEXT a divided form of two
+/// tasks, a.txt and b.txt, the second with NEEDS: 1: go reads TEXT through
+/// cut as an answer in the divided form — a plan of the divided form is
+/// never sent back for waiting — the planner is asked once, both tasks run
+/// and the final is ok.
+#[test]
+fn a_divided_plan_wrapped_in_an_answer_object_runs() {
+    let t = Temp::new("wrapped-divided");
+    let text = "TASK 1: write a\nFILES: a.txt\nWrite a.txt with the word a.\n\nTASK 2: write b\nFILES: b.txt\nNEEDS: 1\nWrite b.txt with the word b.";
+    let plan = json!({ "answer": text }).to_string();
+    let mut child = t
+        .go()
+        .env("FAKE_SERVE_MODE", "auto")
+        .env("FAKE_SERVE_PLAN", plan)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = wire_lines(BufReader::new(child.stdout.take().unwrap()));
+    let status = child.wait().unwrap();
+    let stderr = String::from_utf8(
+        BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|l| l.unwrap())
+            .collect::<Vec<String>>()
+            .join("\n")
+            .into_bytes(),
+    )
+    .unwrap();
+    assert!(status.success(), "go did not end Ok: {stderr}\n{lines:?}");
+
+    // The plan line carries the two tasks of the divided form, and the
+    // second needs the first.
+    let plans = of_kind(&lines, "plan");
+    assert_eq!(plans.len(), 1, "not one plan line: {lines:?}");
+    let tasks = plans[0]["plan"]["tasks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tasks in the plan line: {}", plans[0]));
+    assert_eq!(tasks.len(), 2, "the plan is not of two tasks: {}", plans[0]);
+    assert_eq!(
+        tasks[1]["needs"],
+        json!([0]),
+        "the second task does not need the first: {}",
+        plans[0]
+    );
+
+    // The planner was asked once: the wrapped divided plan went on as it
+    // is, never sent back for waiting.
+    let replies = planner_replies(&lines);
+    assert_eq!(replies, 1, "the planner was not asked once: {lines:?}");
+
+    // Both tasks ran: a write step for each.
+    let steps = of_kind(&lines, "step");
+    let write_tasks: HashSet<usize> = steps
+        .iter()
+        .filter(|s| s["step"] == "write" && s["started"] == true)
+        .map(|s| s["task"].as_u64().unwrap() as usize)
+        .collect();
+    assert!(
+        write_tasks.contains(&0) && write_tasks.contains(&1),
+        "the two tasks were not both written: {steps:?}"
+    );
+
+    // Exactly one final line, ok, and the run committed into the repo.
+    let finals = of_kind(&lines, "final");
+    assert_eq!(finals.len(), 1, "not one final line: {lines:?}");
+    assert_eq!(finals[0]["ok"], true, "the final is not ok: {finals:?}");
+    assert!(commits(&t.repo()) > 1, "the run did not commit");
+}
+
 /// The planner replies on the wire: one `assistant/message` frame of agent
 /// B with no task per planner call, the run steps carrying a task.
 fn planner_replies(lines: &[Value]) -> usize {

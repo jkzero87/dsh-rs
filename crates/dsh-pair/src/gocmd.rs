@@ -43,15 +43,11 @@ const PROMPT: &str = include_str!("cut_prompt.txt");
 /// whose request says to do it.
 const COVER_PROMPT: &str = include_str!("cover_prompt.txt");
 
-/// The go-only addition to the planner prompt: the question case and the
-/// one-task case. `plan` keeps its prompt as it is; only `go` carries this.
+/// The go-only addition to the planner prompt: the question case. `plan`
+/// keeps its prompt as it is; only `go` carries this.
 const GO_EXTRA: &str = "\
 A QUESTION OR NO WORK
-When the request is a question, or needs no change in files, do not plan:
-read what is needed and answer {\"answer\": TEXT}, where TEXT is the whole
-answer for the person, in the language of the request. Work on separate
-files is split into tasks, one task per file or group of files, documents
-included. When the work cannot be split, answer a plan with one task.";
+When the request is a question, or needs no change in files, do not cut: read what is needed and answer {\"answer\": TEXT}, where TEXT is the whole answer for the person, in the language of the request. Never put TASK lines inside it.";
 
 /// The limit of one planner call: 30 minutes, as [`crate::plancmd`].
 const PLANNER_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -463,11 +459,17 @@ fn plan_phase(
                 changed(&before, &after).join(", ")
             ));
         }
+        // Whether the plan came in the divided form, direct or wrapped in
+        // the answer object: a plan of the divided form is never sent back
+        // for waiting nor for one task over several files; it goes on as it
+        // is. The JSON plans keep both rules.
+        let mut divided = false;
         let parsed: Result<Plan, String> = match crate::direct::cut(&answer, repo) {
             // The answer in the divided form: the plan, with the goal of
             // the request, and the same checks as a JSON plan.
             Ok(Some(mut plan)) => {
                 no_json = 0;
+                divided = true;
                 plan.goal = goal.to_string();
                 Ok(plan)
             }
@@ -476,15 +478,43 @@ fn plan_phase(
             Ok(None) => match json_part(&answer) {
                 Ok(json_text) => {
                     no_json = 0;
-                    // The answer object: go ends with its text, and no run.
-                    if let Ok(value) = serde_json::from_str::<Value>(&json_text)
-                        && let Some(text) = value.get("answer").and_then(Value::as_str)
-                    {
-                        return Ok(Planned::Answer(text.to_string()));
-                    }
-                    match Plan::parse(&json_text) {
-                        Ok(plan) => Ok(plan),
-                        Err(faults) => Err(faults.join("\n")),
+                    // The answer object carries TEXT: when TEXT has a line
+                    // that starts with "TASK 1:", it is a plan in the
+                    // divided form wrapped in the object, and TEXT goes
+                    // through cut as an answer in the divided form;
+                    // otherwise go ends with TEXT, and no run.
+                    let text = serde_json::from_str::<Value>(&json_text)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("answer")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        });
+                    match text {
+                        Some(text) if text.lines().any(|line| line.starts_with("TASK 1:")) => {
+                            match crate::direct::cut(&text, repo) {
+                                Ok(Some(mut plan)) => {
+                                    divided = true;
+                                    plan.goal = goal.to_string();
+                                    Ok(plan)
+                                }
+                                // The text is not the divided form after
+                                // all: the JSON way, Plan::parse.
+                                Ok(None) => match Plan::parse(&json_text) {
+                                    Ok(plan) => Ok(plan),
+                                    Err(faults) => Err(faults.join("\n")),
+                                },
+                                // The divided form with a fault: the fault
+                                // goes back in the same loop.
+                                Err(why) => Err(why),
+                            }
+                        }
+                        Some(text) => return Ok(Planned::Answer(text)),
+                        None => match Plan::parse(&json_text) {
+                            Ok(plan) => Ok(plan),
+                            Err(faults) => Err(faults.join("\n")),
+                        },
                     }
                 }
                 Err(why) => {
@@ -507,18 +537,26 @@ fn plan_phase(
                 let measure = plan.measure();
                 // A plan with one task over several files: one agent would
                 // write everything while the other waits. Sent back once,
-                // kept as it is; the next one-task reply is accepted.
-                if plan.tasks.len() == 1 && plan.tasks[0].files.len() >= 2 && !one_task_asked {
+                // kept as it is; the next one-task reply is accepted. A
+                // plan of the divided form is never sent back for this.
+                if !divided
+                    && plan.tasks.len() == 1
+                    && plan.tasks[0].files.len() >= 2
+                    && !one_task_asked
+                {
                     one_task_asked = true;
                     let fault = single_task_fault(&plan);
                     kept.push((plan, measure));
                     fault
-                } else if plan.tasks.len() < 2
+                } else if divided
+                    || plan.tasks.len() < 2
                     || measure.longest <= 0.0
                     || measure.total / measure.longest >= 1.6
                 {
-                    // The present checks pass. A plan of two or more tasks
-                    // gets the coverage check, at most twice in one run.
+                    // The present checks pass. A plan of the divided form
+                    // comes here always: it goes on as it is, never sent
+                    // back for waiting. A plan of two or more tasks gets
+                    // the coverage check, at most twice in one run.
                     if plan.tasks.len() >= 2 && coverage < 2 {
                         coverage += 1;
                         match coverage_check(repo, bin, url_a, home, goal, &plan, approvals) {
