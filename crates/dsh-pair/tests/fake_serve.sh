@@ -97,7 +97,7 @@ emit() {
 
 # The text as a JSON string: backslash and quote escaped.
 escape() {
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+    printf '%s' "$1" | sed -z -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\n/\\n/g'
 }
 
 # The two turn/end events: the completed one and the error one, as the real
