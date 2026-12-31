@@ -841,6 +841,12 @@ struct ChatView {
     /// background read answers; [`ChatView::start_title_status`] is the
     /// only writer.
     title_status: Option<title_status::TitleStatus>,
+    /// GPU read error task (Juan 2026-12-31): the error text of the last
+    /// graphics-card read that failed; `None` when the last read answered
+    /// cards. While it stands and the cards are empty the title bar shows
+    /// it in place of the yin-yang. [`ChatView::start_title_status`] is
+    /// the only writer.
+    gpu_error: Option<String>,
     /// The yin-yang task (Juan 2026-12-28): the symbol's angle in degrees,
     /// clockwise. It advances while a turn runs — the time comes from the
     /// needle tick — and stops where it is when the work ends. It does not
@@ -1080,6 +1086,8 @@ impl ChatView {
             // tests never start the reads (only `main` calls
             // `start_title_status`).
             title_status: None,
+            // GPU read error task: no error until a read fails.
+            gpu_error: None,
             // The yin-yang task: the symbol starts still at angle 0; the
             // needle tick advances it while a turn runs.
             yinyang_angle: 0.0,
@@ -1283,7 +1291,10 @@ impl ChatView {
     /// thread; the result is stored and `cx.notify()` fires only when it
     /// changed. After every read of the model a [`ModelAction::Failed`]
     /// whose kept state moved on is cleared and the view notifies
-    /// (Juan 2026-12-25). The loop exits when the view goes away.
+    /// (Juan 2026-12-25). A failed graphics read stores its error text in
+    /// [`ChatView::gpu_error`] after every read, before the
+    /// `last == status` check (Juan 2026-12-31). The loop exits when the
+    /// view goes away.
     fn start_title_status(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let mut last: Option<title_status::TitleStatus> = None;
@@ -1334,6 +1345,14 @@ impl ChatView {
                     .background_executor()
                     .spawn(async move { title_status::gpu_cards() })
                     .await;
+                // GPU read error task (Juan 2026-12-31): the read's error
+                // text when it failed — the cards stay empty, as today,
+                // and the title bar shows the error in place of the
+                // yin-yang while it stands.
+                let (gpus, gpu_error) = match gpus {
+                    Ok(cards) => (cards, None),
+                    Err(text) => (Vec::new(), Some(text)),
+                };
                 let model = cx
                     .background_executor()
                     .spawn(async move { title_status::model_state() })
@@ -1361,6 +1380,13 @@ impl ChatView {
                 // skip the rest — the failure can be out of date while
                 // nothing else moved.
                 let _ = this.update(cx, |view, cx| {
+                    // GPU read error: the bar shows it while the cards
+                    // cannot be read; it goes away with a working read,
+                    // and the view notifies only when it changed.
+                    if view.gpu_error != gpu_error {
+                        view.gpu_error = gpu_error.clone();
+                        cx.notify();
+                    }
                     if failed_is_out_of_date(&view.model_action, &status.model) {
                         view.model_action = None;
                         cx.notify();

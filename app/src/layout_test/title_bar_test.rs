@@ -234,6 +234,110 @@ async fn the_yinyang_cell_replaces_the_two_gpu_cards(cx: &mut TestAppContext) {
     }
 }
 
+/// GPU read error task (Juan 2026-12-31): when the read failed and no card
+/// came, one cell of CELL_W (330 px) takes the yin-yang's place — inside
+/// the window and clear of the task cell. With two cards and no error the
+/// cell is not there.
+#[gpui_kit::test]
+async fn the_gpu_error_cell_takes_the_yinyang_place(cx: &mut TestAppContext) {
+    let build =
+        move |cap: Probe, error: Option<String>, gpus: Vec<crate::title_status::GpuCard>| {
+            move |window: &mut Window, cx: &mut App| {
+                cx.new(|cx| {
+                    let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+                    view.reading_width_pref = None;
+                    view.sidebar = true;
+                    view.gpu_error = error;
+                    view.title_status = Some(crate::title_status::TitleStatus {
+                        git: None,
+                        gpus,
+                        model: crate::title_status::ModelState::Off,
+                        separate: false,
+                    });
+                    view
+                })
+            }
+        };
+    // The error, no cards: the cell is there — 330 px wide, ending inside
+    // the window and clear of the task cell.
+    let capture = probe();
+    let (view, handle) = open_bare_view(
+        cx,
+        1364.,
+        900.,
+        build(
+            capture.clone(),
+            Some("Failed to initialize NVML: Driver/library version mismatch".into()),
+            Vec::new(),
+        ),
+    )
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    {
+        let bounds = capture.borrow();
+        let err = bounds
+            .get("gpu-error")
+            .cloned()
+            .expect("no gpu-error cell with an error and no cards");
+        assert!(
+            (f32::from(err.size.width) - 330.).abs() <= 1.,
+            "the gpu-error cell is not 330 px wide: {err:?}"
+        );
+        let right = f32::from(err.origin.x) + f32::from(err.size.width);
+        assert!(
+            right <= 1364.,
+            "the gpu-error cell ends outside the 1364 px window: {err:?}"
+        );
+        let task = bounds
+            .get("task-cell")
+            .cloned()
+            .expect("no task-cell bounds");
+        let task_right = f32::from(task.origin.x) + f32::from(task.size.width);
+        let err_left = f32::from(err.origin.x);
+        assert!(
+            task_right <= err_left,
+            "the gpu-error cell overlaps the task cell: task right {task_right}, cell left {err_left}"
+        );
+    }
+    // The view must stay alive until the frame is drawn; drop it so the
+    // second window opens cleanly.
+    drop(view);
+    // Two cards and no error: the cell is not there — the yin-yang is.
+    let capture = probe();
+    let two = vec![
+        crate::title_status::GpuCard {
+            used_mb: 8_192,
+            total_mb: 16_384,
+            temp_c: 52,
+        },
+        crate::title_status::GpuCard {
+            used_mb: 4_096,
+            total_mb: 16_384,
+            temp_c: 61,
+        },
+    ];
+    let (_view, handle) =
+        open_bare_view(cx, 1364., 900., build(capture.clone(), None, two)).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    {
+        let bounds = capture.borrow();
+        assert!(
+            bounds.get("gpu-error").is_none(),
+            "the gpu-error cell draws with two cards and no error"
+        );
+        assert!(
+            bounds.get("gpu-yinyang").is_some(),
+            "the yin-yang cell is gone with two cards and no error"
+        );
+    }
+}
+
 /// Neon over darkness point 4 (Juan 2026-12-24): at 1364x900 with a 357 px
 /// sidebar, one GPU card — the real window's room — and a session whose
 /// last turn ended "completed", the end sign fills the bar — 58 px high and

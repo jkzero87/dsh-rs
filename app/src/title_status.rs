@@ -126,10 +126,24 @@ pub fn git_status(folder: &str) -> Option<String> {
     }
 }
 
+/// The error text of a failed read: the first non-empty line `nvidia-smi`
+/// printed, stdout first and then stderr; with no output at all,
+/// "nvidia-smi did not answer".
+fn gpu_error_text(stdout: &str, stderr: &str) -> String {
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("nvidia-smi did not answer")
+        .to_string()
+}
+
 /// The graphics cards, one entry per `nvidia-smi` line (two cards give two
-/// entries); an empty list on any error — no `timeout`, no `nvidia-smi`, a
-/// failed exit or an unparseable line.
-pub fn gpu_cards() -> Vec<GpuCard> {
+/// entries); `Err` with [`gpu_error_text`] — the first non-empty line the
+/// command printed — on any error: no `timeout`, no `nvidia-smi`, a failed
+/// exit, an unparseable line or an answer with no card that can be read.
+pub fn gpu_cards() -> Result<Vec<GpuCard>, String> {
     let out = match Command::new(TIMEOUT)
         .arg(TIMEOUT_SECS)
         .arg("nvidia-smi")
@@ -140,16 +154,12 @@ pub fn gpu_cards() -> Vec<GpuCard> {
         .output()
     {
         Ok(out) => out,
-        Err(_) => return Vec::new(),
+        Err(_) => return Err(gpu_error_text("", "")),
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let text = match String::from_utf8(out.stdout) {
-        Ok(text) => text,
-        Err(_) => return Vec::new(),
-    };
-    text.lines()
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let cards: Vec<GpuCard> = stdout
+        .lines()
         .filter_map(|line| {
             let mut fields = line.split(',');
             let used_mb = fields.next()?.trim().parse().ok()?;
@@ -161,7 +171,11 @@ pub fn gpu_cards() -> Vec<GpuCard> {
                 temp_c,
             })
         })
-        .collect()
+        .collect();
+    if !out.status.success() || cards.is_empty() {
+        return Err(gpu_error_text(&stdout, &stderr));
+    }
+    Ok(cards)
 }
 
 /// The model server's address (Juan 2026-12-24): engine-server and Basalt
@@ -364,8 +378,32 @@ pub fn parse_models(reply: &str) -> ModelState {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelState, parse_models, should_read};
+    use super::{ModelState, gpu_error_text, parse_models, should_read};
     use std::time::Duration;
+
+    /// The error text of a failed read: the first non-empty line, stdout
+    /// first and then stderr; empty lines never win, and with no output at
+    /// all the text is "nvidia-smi did not answer".
+    #[test]
+    fn gpu_error_text_takes_the_first_non_empty_line() {
+        // No output at all: the fixed text.
+        assert_eq!(gpu_error_text("", ""), "nvidia-smi did not answer");
+        // Only empty lines: the fixed text too.
+        assert_eq!(gpu_error_text("  \n\t\n", "\r\n"), "nvidia-smi did not answer");
+        // Today's failure: the error stands in stderr, stdout is empty.
+        assert_eq!(
+            gpu_error_text(
+                "",
+                "Failed to initialize NVML: Driver/library version mismatch\n"
+            ),
+            "Failed to initialize NVML: Driver/library version mismatch"
+        );
+        // Both carry lines: stdout wins, the first non-empty one.
+        assert_eq!(
+            gpu_error_text("\nfirst\nsecond", "ignored"),
+            "first"
+        );
+    }
 
     /// The read decision (Juan 2026-12-25): a just-activated window reads
     /// at once; an active window reads on the interval; an inactive window

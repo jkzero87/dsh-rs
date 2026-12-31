@@ -569,6 +569,11 @@ impl ChatView {
             .title_status
             .as_ref()
             .map_or_else(Vec::new, |status| status.gpus.clone());
+        // GPU read error task (Juan 2026-12-31): the last read's error
+        // text, when the read failed — the cards stay empty and the cell
+        // below takes the yin-yang's place. With the read working again
+        // it is `None` and the cards come back by themselves.
+        let gpu_error = self.gpu_error.clone();
         // Rustia redesign 1 point 6: one cell per graphics card — the
         // label, the memory figure and the temperature in one row, the
         // used/total bar below it. The bar at the bottom edge goes away.
@@ -588,6 +593,44 @@ impl ChatView {
                 apart,
                 &probe,
             )]
+        } else if let (Some(error), true) = (gpu_error.as_deref(), gpu_cards.is_empty()) {
+            // GPU read error task (Juan 2026-12-31): the read failed and
+            // no card came — one cell of CELL_W takes the yin-yang's
+            // place: "GPU: no reading" at 16 px in the amber, and under
+            // it the error in the bar's dim ink, one line, cut with an
+            // ellipsis.
+            vec![div()
+                .id("gpu-error")
+                .flex_shrink_0()
+                .w(px(yinyang::CELL_W))
+                .h(theme::TITLE_H)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .on_prepaint({
+                    let probe = probe.clone();
+                    move |bounds, _, _| {
+                        probe.borrow_mut().insert("gpu-error".into(), bounds);
+                    }
+                })
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .text_color(theme::nn_amber())
+                        .child("GPU: no reading"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(yinyang::CELL_W))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(16.))
+                        .text_color(theme::nn_bar_dim_ink())
+                        .child(error.to_string()),
+                )]
         } else {
             gpu_cards
                 .iter()
@@ -729,6 +772,9 @@ impl ChatView {
         // project cell, the GPU cells — CELL_W with two cards, 200 px per
         // card otherwise — and 110 px for the window buttons.
         let gpu_w = if gpu_cards.len() == 2 {
+            yinyang::CELL_W
+        } else if gpu_cards.is_empty() && gpu_error.is_some() {
+            // The error cell (Juan 2026-12-31) counts its width.
             yinyang::CELL_W
         } else {
             200. * gpu_cards.len() as f32
