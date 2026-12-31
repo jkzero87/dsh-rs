@@ -66,7 +66,7 @@ const COVER_LIMIT: Duration = Duration::from_secs(3 * 60);
 /// before the prompt was sent.
 const NUDGE_AFTER: Duration = Duration::from_secs(300);
 const NUDGE_TOKENS: u64 = 60_000;
-const NUDGE_TEXT: &str = "This piece has run too long. Finish now: keep what works, make its tests pass, commit it, and end with a line that starts with LEFT: and says what is not done. Start nothing new.";
+const NUDGE_TEXT: &str = "This piece has run too long. Finish now: keep what works, make its tests pass, commit it, and end with a line that starts with LEFT: and says what is not done, or \"LEFT: nothing\" when all is done. Start nothing new.";
 
 /// The reason the wire carries when SIGTERM stopped the run.
 const STOP_REASON: &str = "stopped by SIGTERM";
