@@ -25,29 +25,24 @@ impl ChatView {
         // window, left to right — the sidebar toggle, the brand, the
         // project, the task, the badges, the GPU cells and the window
         // buttons the kit draws at the end.
-        // Rustia settings part 1 (Juan 2026-12-24): the toggle opens a small
-        // menu — "Settings" (Ctrl+,), "Two agents" (Juan 2026-12-29, no
-        // shortcut) and "Hide/Show sidebar" (Ctrl+B) — made with the same
-        // dropdown code as the effort control. The probe stays on the
-        // button so the layout test keeps its bounds.
-        let sidebar_label = if self.sidebar {
-            "Hide sidebar"
-        } else {
-            "Show sidebar"
-        };
-        // Rustia name (Juan 2026-12-24): the menu button is a square of its
-        // own — 42 x 42 px, 8 px from the window's left edge, centred in
+        // Rustia split buttons (Juan 2026-12-30): the two jobs split — the
+        // left button is settings only and dispatches OpenSettings on
+        // click, and the hide button sits last in the left group, right of
+        // the brand artwork, dispatching ToggleSidebar. Each probe stays on
+        // its button so the layout test keeps its bounds.
+        // Rustia name (Juan 2026-12-24): the settings button is a square of
+        // its own — 42 x 42 px, 8 px from the window's left edge, centred in
         // height: radius 10, fill #02060A, 1 px #22E4F2 border, the cyan
-        // shadow at alpha 0x40 with 8 px blur, the ☰ centred in it at 20 px
+        // shadow at alpha 0x40 with 8 px blur, the ⚙ centred in it at 20 px
         // in nn_cyan. Hover fills #22E4F2 at alpha 0x1F. The probe stays on
         // the button so the layout test keeps its bounds.
-        let sidebar_button = Button::new("sidebar-toggle")
+        let settings_button = Button::new("settings-button")
             .child(
                 div()
                     .text_size(px(20.))
                     .text_color(theme::nn_cyan())
                     .whitespace_nowrap()
-                    .child("☰"),
+                    .child("⚙"),
             )
             .custom(
                 ButtonCustomVariant::new(cx)
@@ -71,14 +66,50 @@ impl ChatView {
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
-                    probe.borrow_mut().insert("sidebar-toggle".into(), bounds);
+                    probe.borrow_mut().insert("settings-button".into(), bounds);
                 }
+            })
+            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                cx.dispatch_action(&OpenSettings);
             });
-        let sidebar_button = sidebar_button.dropdown_menu(move |menu, _, _| {
-            menu
-                .item(PopupMenuItem::new("Settings").action(Box::new(OpenSettings)))
-                .item(PopupMenuItem::new(sidebar_label).action(Box::new(ToggleSidebar)))
-        });
+        // The hide button (Juan 2026-12-30): the same square as the settings
+        // one, last in the left group, right of the brand artwork; ☰ at 20
+        // px in nn_cyan, and it dispatches ToggleSidebar on click.
+        let hide_button = Button::new("sidebar-hide")
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .text_color(theme::nn_cyan())
+                    .whitespace_nowrap()
+                    .child("☰"),
+            )
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(Hsla::from(rgb(0x22E4F2)))
+                    .foreground(theme::nn_cyan())
+                    .hover(Hsla::from(rgb(0x22E4F2)).alpha(0x1F as f32 / 255.)),
+            )
+            .w(px(42.))
+            .h(px(42.))
+            .rounded(px(10.))
+            .bg(Hsla::from(rgb(0x02060A)))
+            .border_1()
+            .border_color(Hsla::from(rgb(0x22E4F2)))
+            .shadow(vec![BoxShadow::new(
+                px(0.),
+                px(0.),
+                Hsla::from(rgb(0x22E4F2)).alpha(0x40 as f32 / 255.),
+            )
+            .blur_radius(px(8.))])
+            .on_prepaint({
+                let probe = probe.clone();
+                move |bounds, _, _| {
+                    probe.borrow_mut().insert("sidebar-hide".into(), bounds);
+                }
+            })
+            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                cx.dispatch_action(&ToggleSidebar);
+            });
         // The brand cell (Rustia name, Juan 2026-12-24): the two text lines
         // are gone — in their place the name artwork, brand_name.svg, 120 x
         // 29 px with no box around it. The cell keeps its width rule and its
@@ -153,8 +184,9 @@ impl ChatView {
                         .justify_center()
                         .child(brand_name),
                 )
-                .child(sidebar_button)
+                .child(settings_button)
                 .child(brand_cell.flex_1())
+                .child(hide_button)
         } else {
             div()
                 .flex()
@@ -162,8 +194,9 @@ impl ChatView {
                 .items_center()
                 .flex_shrink_0()
                 .bg(theme::nn_title_left())
-                .child(sidebar_button)
+                .child(settings_button)
                 .child(brand_cell.child(brand_name))
+                .child(hide_button)
         };
         // The title bar's session name and status badges (Juan 2026-12-23):
         // the active session's row label — "New session" while it has no row
