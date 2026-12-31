@@ -135,6 +135,11 @@ typedef struct E5Api {
                                                      ///< the tokens the session holds from now on, position by
                                                      ///< position: a restored conversation's set_history, the
                                                      ///< last call of session_swap.cpp's swap_in
+    int32_t (*vram_keep)(void*, int32_t slot, int64_t mib, int64_t* expert_slots);
+                                                     ///< the idle engine keeps `mib` MiB of VRAM free on `slot`:
+                                                     ///< below the mark the expert cache shrinks until the
+                                                     ///< startup reserve is free again; *expert_slots the cache's
+                                                     ///< slots after the call
 } E5Api;
 
 /// Drives the generation over the api's sessions. Returns 0 when ok; on an error its text goes to stderr and the

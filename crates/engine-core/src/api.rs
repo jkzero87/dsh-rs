@@ -140,6 +140,9 @@ pub struct E5Api {
     /// The tokens the session holds from now on, position by position: a restored conversation's set_history,
     /// the last call of session_swap.cpp's swap_in, over the last two tokens of the live.
     pub set_history: Option<unsafe extern "C" fn(*mut c_void, i32, *const i32, i64) -> i32>,
+    /// The idle engine keeps `mib` MiB of VRAM free on `slot`: below the mark the expert cache shrinks until the
+    /// startup reserve is free again; `expert_slots` the cache's slots after the call.
+    pub vram_keep: Option<unsafe extern "C" fn(*mut c_void, i32, i64, *mut i64) -> i32>,
 }
 
 /// What `Engine::capture_rows` gave: the rows the drafter's hook collected, their first position and the floats
@@ -512,6 +515,22 @@ impl Engine {
             return Err(self.error_text());
         }
         Ok(())
+    }
+
+    /// The idle engine keeps `mib` MiB of VRAM free on `slot`: below the mark the expert cache shrinks until the
+    /// startup reserve is free again. Returns the expert cache's slots after the call.
+    pub fn vram_keep(&self, slot: i32, mib: i64) -> Result<i64, String> {
+        let vram_keep = self
+            .api
+            .vram_keep
+            .ok_or_else(|| "the engine carries no vram_keep call".to_string())?;
+        let mut expert_slots: i64 = 0;
+        // SAFETY: the call checks the slot itself and catches every C++ exception; ctx stays alive for the call.
+        let code = unsafe { vram_keep(self.api.ctx, slot, mib, &mut expert_slots) };
+        if code != 0 {
+            return Err(self.error_text());
+        }
+        Ok(expert_slots)
     }
 
     /// The running state's size on `slot`; a negative answer from the engine is an error.

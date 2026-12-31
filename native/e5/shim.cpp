@@ -275,6 +275,21 @@ int32_t shim_kv_room_take(void* vctx, int32_t slot) {
     });
 }
 
+int32_t shim_vram_keep(void* vctx, int32_t slot, int64_t mib, int64_t* expert_slots) {
+    ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
+    if (expert_slots == nullptr) {
+        ctx.error.clear();
+        ctx.error = "vram_keep: null expert_slots";
+        return 1;
+    }
+    return on_session(ctx, slot, [mib, expert_slots](basalt::model::ModelSession& s) {
+        int64_t slots = 0;
+        const basalt::model::Result r = s.set_vram_reserve(mib, slots);
+        if (r.ok()) *expert_slots = slots;
+        return r;
+    });
+}
+
 int64_t shim_state_bytes(void* vctx, int32_t slot) {
     ShimCtx& ctx = *static_cast<ShimCtx*>(vctx);
     ctx.error.clear();
@@ -793,6 +808,7 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     api.cells_restore = &shim_cells_restore;
     api.cells_drop = &shim_cells_drop;
     api.set_history = &shim_set_history;
+    api.vram_keep = &shim_vram_keep;
     return e5_main(&api);
 }
 

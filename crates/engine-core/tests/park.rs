@@ -526,6 +526,7 @@ fn fake_api(fake: &mut Fake) -> (E5Api, *mut Fake) {
         cells_restore: Some(fake_cells_restore),
         cells_drop: Some(fake_cells_drop),
         set_history: Some(fake_set_history),
+        vram_keep: None,
     };
     (api, ptr)
 }

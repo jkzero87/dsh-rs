@@ -1,0 +1,27 @@
+diff --git a/src/models/qwen4exp/serve/session_info.cpp b/src/models/qwen4exp/serve/session_info.cpp
+index 03a17ea..d9c218e 100644
+--- a/src/models/qwen4exp/serve/session_info.cpp
++++ b/src/models/qwen4exp/serve/session_info.cpp
+@@ -62,6 +62,22 @@
+ 
+ Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
+     std::string err;
++    // An idle engine without --vram-elastic: mib is a low mark.  Below it the expert cache shrinks until the
++    // startup reserve is free again (the desktop grew); regrow_due_ lets the next room_take map the tail back
++    // when room returns.  graph_room writes its own log line.
++    if (mib >= 0 && !e_.o.vram_elastic && e_.kv_floor > 0 && e_.xcache.segmented()) {
++        const int64_t reserve = ((int64_t) e_.o.vram_reserve_mib << 20);
++        const int64_t room = e_.read_kv_vram_room(0, reserve);   // signed: the free VRAM above the reserve
++        if (room + reserve >= mib << 20 || room >= 0) {
++            expert_slots = e_.xcache.slots();
++            return {};
++        }
++        const bool ok = e_.graph_room((uint64_t) -room, err, "idle, the desktop grew");
++        e_.regrow_due_ = true;
++        expert_slots = e_.xcache.slots();
++        if (!ok) return {Status::Error, err};
++        return {};
++    }
+     if (!e_.vram_reserve(mib, expert_slots, err)) return {Status::Error, err};
+     return {};
+ }

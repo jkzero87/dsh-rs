@@ -414,6 +414,14 @@ where
     let window_log_path: Option<String> = std::env::var("E5_WINDOW_LOG")
         .ok()
         .filter(|raw| !raw.is_empty());
+    // E5_IDLE_VRAM_MIB: the idle engine gives VRAM back when the desktop grows. The mark is read once, when serve
+    // starts: missing, empty, 0 or not a number means off, and then rx.recv() stays exactly as today.
+    let idle_vram_mib: Option<i64> = std::env::var("E5_IDLE_VRAM_MIB")
+        .ok()
+        .and_then(|raw| raw.parse::<i64>().ok())
+        .filter(|mib| *mib > 0);
+    // The check runs only while it has not failed: one line on stderr ends it for this process.
+    let mut idle_check = idle_vram_mib.is_some();
     // The image cache: key -> the rows and the mark of the bytes, in the order of last use.
     let mut cache = ImageCache::new();
     // The <|image_pad|> id is looked up once, when serve starts, not in every request.
@@ -427,10 +435,29 @@ where
     };
 
     while write_ok {
-        let command = match rx.recv() {
-            Ok(command) => command,
-            // The channel is closed: QUIT or end of input set the current flag and dropped the sender.
-            Err(_) => break,
+        let command = match idle_vram_mib {
+            Some(mib) if idle_check => {
+                // Between commands only, on this worker thread: an idle engine gives VRAM back when the desktop
+                // grew, half a second at a time; the check never runs during a run.
+                match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                    Ok(command) => command,
+                    Err(mpsc::RecvTimeoutError::Timeout) => match engine.vram_keep(0, mib) {
+                        Ok(_) => continue,
+                        Err(text) => {
+                            eprintln!("e5: the idle VRAM check ended: {}", oneline(&text));
+                            idle_check = false;
+                            continue;
+                        }
+                    },
+                    // The channel is closed: QUIT or end of input set the current flag and dropped the sender.
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            _ => match rx.recv() {
+                Ok(command) => command,
+                // The channel is closed: QUIT or end of input set the current flag and dropped the sender.
+                Err(_) => break,
+            },
         };
         match command {
             Command::Prompt {

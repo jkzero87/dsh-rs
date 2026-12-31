@@ -37,6 +37,8 @@
 # Its log is ~/logs/qwen4_both_8094_*.log and its pid file the default one ($RUN/qwen4.pid).
 # ENGINE_RESERVE_MIB feeds --vram-reserve-mib: Basalt's own default is 544 MiB, and on 2026-12-30 the
 # desktop took about 470 MiB at once and the guard stopped the engine.
+# E5_IDLE_VRAM_MIB: when the reserve is the desktop card's default 1024, the stack starts with
+# E5_IDLE_VRAM_MIB=768 unless the variable is already set; nothing for GPU 1.
 # ENGINE_FOLLOW=0 returns when the server is ready instead of following the log.
 # If the server exits during the load, the last 30 lines of the log are printed and the script
 # exits 1.
@@ -70,6 +72,7 @@ fi
 # unset means 1024 when the engine uses GPU 0 (alone or both, the card that draws the desktop)
 # and nothing on GPU 1; a set-but-empty value adds nothing; a non-number fails before anything starts.
 RESERVE=()
+RESERVE_IDLE=0   # 1 when RESERVE is the desktop card's default 1024
 if [[ ${ENGINE_RESERVE_MIB+set} ]]; then
   if [[ -n $ENGINE_RESERVE_MIB ]]; then
     if [[ ! $ENGINE_RESERVE_MIB =~ ^[0-9]+$ ]]; then
@@ -80,6 +83,12 @@ if [[ ${ENGINE_RESERVE_MIB+set} ]]; then
   fi
 elif [[ $GPU == 0 || $GPU == 0,1 ]]; then
   RESERVE=(--vram-reserve-mib 1024)
+  RESERVE_IDLE=1
+fi
+# The idle engine's low mark goes with the desktop card's default reserve: 768 MiB unless the caller
+# already set E5_IDLE_VRAM_MIB; GPU 1 (no default reserve) gets nothing.
+if [[ $RESERVE_IDLE == 1 && ! ${E5_IDLE_VRAM_MIB+set} ]]; then
+  export E5_IDLE_VRAM_MIB=768
 fi
 if [[ $GPU == 0,1 ]]; then
   BUSY_PORTS="8092 8093 8094 8095"
