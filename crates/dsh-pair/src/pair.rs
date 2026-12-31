@@ -98,6 +98,9 @@ pub struct Event {
     pub id: usize,
     /// The title of that task.
     pub title: String,
+    /// The tasks that a join has just put in main; empty in every other
+    /// event.
+    pub joined: Vec<usize>,
 }
 
 /// What the run ends with: the board, how many joins, reviews and fixes
@@ -628,6 +631,7 @@ fn agent_thread<E>(
                     started: true,
                     id,
                     title: task.title.clone(),
+                    joined: Vec::new(),
                 });
                 // A join of this line runs to its end and leaves the line
                 // before the update: the update must not replay a commit
@@ -672,6 +676,7 @@ fn agent_thread<E>(
                     started: false,
                     id,
                     title: task.title,
+                    joined: Vec::new(),
                 });
                 cv.notify_all();
             }
@@ -686,6 +691,7 @@ fn agent_thread<E>(
                     started: true,
                     id,
                     title: task.title.clone(),
+                    joined: Vec::new(),
                 });
                 // A join of this line runs to its end and leaves the line
                 // before the update: the update must not replay a commit
@@ -722,6 +728,7 @@ fn agent_thread<E>(
                     started: false,
                     id,
                     title: task.title,
+                    joined: Vec::new(),
                 });
                 cv.notify_all();
             }
@@ -739,6 +746,7 @@ fn agent_thread<E>(
                     started: true,
                     id,
                     title: task.title.clone(),
+                    joined: Vec::new(),
                 });
                 let copy = hands.copy(agent);
                 let verdict = match hands.show(agent, &tip, back, commits) {
@@ -787,6 +795,7 @@ fn agent_thread<E>(
                     started: false,
                     id,
                     title: task.title,
+                    joined: Vec::new(),
                 });
                 cv.notify_all();
             }
@@ -1052,12 +1061,15 @@ fn join_thread<E>(
         };
         // The join runs with the lock released.
         let head = &job.parts[0];
+        // The tasks the join puts in main, read when it ends Done.
+        let mut joined: Vec<usize> = Vec::new();
         on_event(&Event {
             agent: head.agent,
             what: What::Join,
             started: true,
             id: head.head,
             title: head.title.clone(),
+            joined: Vec::new(),
         });
         let result = hands.join_parts(
             &job
@@ -1090,6 +1102,17 @@ fn join_thread<E>(
                 .collect();
             match result {
                 Ok(Joined::Done) => {
+                    // Read the tasks of the join before their entries leave
+                    // the line.
+                    joined = job
+                        .parts
+                        .iter()
+                        .flat_map(|p| {
+                            st.entries[p.agent.index()][..p.count]
+                                .iter()
+                                .map(|(id, _)| *id)
+                        })
+                        .collect();
                     st.board
                         .joined_parts(&joins)
                         .expect("a ToJoin start joins");
@@ -1151,6 +1174,7 @@ fn join_thread<E>(
             started: false,
             id: head.head,
             title: head.title.clone(),
+            joined,
         });
         cv.notify_all();
     }
