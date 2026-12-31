@@ -184,6 +184,20 @@ Second GPU (when it is mounted): measure one card against two, then choose the m
 
 Done: direct plan of a divided request; the free card starts; no reviews by default; modules; joins that run only the needed checks, builds at the end; one session per module; a red join waits for the piece being written; time of each piece; READ (the code a piece needs, pasted in its prompt); the table of states (TAKEN, CHANGED, READY).
 
+Next, in this order:
+1. Measure on a real run whether states, session per module and READ help: seconds to the first edit and tokens carried. Keep the session per module only if it helps.
+2. Alarm: stop a piece that passes a limit of time or context, and cut it again.
+3. Cutter: a request written normally in Rustia is divided into small cards by the program.
+4. NEEDS as a state: an agent asks the other for something while both work, with rules so that they never wait for each other.
+5. The engine gives back card memory when the desktop grows, instead of being stopped by the guard.
+6. A divided request with a broken line says so at once, instead of going to the planner, which lost half of a text on 2026-12-30.
+
+How to cut a request: one concern per piece, 1 to 2 minutes; two modules of the same size; the exact code and shapes in the card; FILES also names the tests that use what changes.
+
+Ideas behind it: kits as in factories, release work only when it is ready as in construction, coordination through the shared work as in ants, one owner per block as in railway signals, a minimum grain size as in work stealing.
+
+Open in Rustia: the red ERROR sentence takes 3 lines; the overlap in a narrow window; look at the dock while A and B both work.
+
 ## Own engine
 Base: Basalt at 4 bits with an agent-tuned draft model (RESULTS.md, 2026-12-23). Wide copy windows dropped: edits are 4% of the time and Basalt 0.11.0 has them. Order: fix the summary re-read in dsh-rs, own draft model, bridge (E5b) and conversation memory (E5d) on Basalt 0.11.0. Engine A/B: local-llm-lab notes/2026-12-20-engine-ab.md.
 - [x] E1 prompt segments
