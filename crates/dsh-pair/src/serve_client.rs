@@ -22,6 +22,15 @@ const MODEL: &str = "qwen4-35b-a3b-nvfp4";
 /// The session id of the step's one prompt.
 const SESSION_ID: &str = "dsh-pair";
 
+/// How the step uses the serve session: [`SessionUse::New`] sends the prompt
+/// under an id that opens a new session; [`SessionUse::Resume`] sends
+/// `session/resume` for the id first — reopening the session its log
+/// carries — and then the prompt under the same id.
+pub enum SessionUse {
+    New(String),
+    Resume(String),
+}
+
 /// One step through `dsh-rs serve`: the binary, the working directory, the
 /// model URL, the session root, and the time limit of the step (None waits
 /// with no time bound), as [`crate::step::agent_step`] takes its limit.
@@ -38,17 +47,44 @@ pub struct ServeStep {
     pub protected: Option<std::path::PathBuf>,
 }
 
-/// Runs one step: sends `task` as the prompt of the session and relays
-/// every frame to `on_frame` (the agent, the task it is about — null while
-/// planning — and the frame JSON) and every approval request to
-/// `on_approval`, whose answer is the JSON sent back. Ok carries the text
-/// the step ends with; Err names the fault.
+/// Runs one step on a new session: sends `task` as the prompt of the
+/// session and relays every frame to `on_frame` (the agent, the task it is
+/// about — null while planning — and the frame JSON) and every approval
+/// request to `on_approval`, whose answer is the JSON sent back. Ok carries
+/// the text the step ends with; Err names the fault.
 pub fn serve_step(
     step: &ServeStep,
     task: &str,
     on_frame: &dyn Fn(&str, Option<usize>, &serde_json::Value),
     on_approval: &dyn Fn(&serde_json::Value) -> serde_json::Value,
 ) -> Result<String, String> {
+    serve_step_in(
+        step,
+        &SessionUse::New(SESSION_ID.to_string()),
+        task,
+        on_frame,
+        on_approval,
+    )
+}
+
+/// Runs one step in the session `session` names: a [`SessionUse::New`] id
+/// takes the prompt and opens the session; a [`SessionUse::Resume`] id first
+/// goes as `session/resume` — the step waits for its answer, and an error
+/// answer ends the step with an Err that starts with `resume: ` — and then
+/// the prompt goes under the same id. The rest is as [`serve_step`]: the
+/// frames relay to `on_frame`, the approval requests to `on_approval`, Ok
+/// carries the text the step ends with, Err names the fault.
+pub fn serve_step_in(
+    step: &ServeStep,
+    session: &SessionUse,
+    task: &str,
+    on_frame: &dyn Fn(&str, Option<usize>, &serde_json::Value),
+    on_approval: &dyn Fn(&serde_json::Value) -> serde_json::Value,
+) -> Result<String, String> {
+    let session_id = match session {
+        SessionUse::New(id) | SessionUse::Resume(id) => id.as_str(),
+    };
+    let resume = matches!(session, SessionUse::Resume(_));
     let mut command = Command::new("setpriv");
     command
         .arg("--pdeathsig")
@@ -121,7 +157,8 @@ pub fn serve_step(
     });
 
     // The route: `initialize` with the folder, the effort, the deltas and
-    // the approval requests on; the prompt goes once its answer arrives.
+    // the approval requests on; the resume (when the session is resumed) or
+    // the prompt goes once its answer arrives.
     if let Err(e) = write_line(
         &mut stdin,
         &json!({
@@ -205,7 +242,7 @@ pub fn serve_step(
         }
         if method.is_empty() && id == Some(&json!(1)) {
             // The answer of `initialize`: its fault ends the step; its
-            // receipt lets the prompt go.
+            // receipt lets the resume or the prompt go.
             if let Some(error) = frame.get("error") {
                 fault = Some(format!(
                     "initialize failed: {}",
@@ -213,14 +250,29 @@ pub fn serve_step(
                 ));
                 break;
             }
-            if let Err(e) = write_line(
+            if resume {
+                // A resumed step reopens the session first: the resume goes
+                // as id 2 and its answer decides the prompt.
+                if let Err(e) = write_line(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "session/resume",
+                        "params": {"sessionId": session_id},
+                    }),
+                ) {
+                    fault = Some(format!("cannot send session/resume: {e}"));
+                    break;
+                }
+            } else if let Err(e) = write_line(
                 &mut stdin,
                 &json!({
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "session/prompt",
                     "params": {
-                        "sessionId": SESSION_ID,
+                        "sessionId": session_id,
                         "contentBlocks": [{"type": "text", "text": task}],
                     },
                 }),
@@ -230,9 +282,44 @@ pub fn serve_step(
             }
             continue;
         }
-        // The receipt of `session/prompt` arrives before the turn runs: it
-        // does not end the step.
         if method.is_empty() && id == Some(&json!(2)) {
+            if resume {
+                // The answer of `session/resume`: an error ends the step
+                // with `resume: `; its result lets the prompt go under the
+                // same session id.
+                if let Some(error) = frame.get("error") {
+                    fault = Some(format!(
+                        "resume: {}",
+                        error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                    ));
+                    break;
+                }
+                if let Err(e) = write_line(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "session/prompt",
+                        "params": {
+                            "sessionId": session_id,
+                            "contentBlocks": [{"type": "text", "text": task}],
+                        },
+                    }),
+                ) {
+                    fault = Some(format!("cannot send session/prompt: {e}"));
+                    break;
+                }
+            }
+            // Otherwise it is the receipt of `session/prompt`: it arrives
+            // before the turn runs and does not end the step.
+            continue;
+        }
+        // The receipt of the resumed prompt (id 3) likewise does not end the
+        // step.
+        if method.is_empty() && resume && id == Some(&json!(3)) {
             continue;
         }
         if method == "session.event" {

@@ -2,15 +2,17 @@
 //! completed turn returns the last assistant message text and forwards every
 //! frame in order, an approval/request is forwarded and the callback's result
 //! is sent back and the turn completes, a turn ending `error` is an Err
-//! naming the reason, a child exiting without a turn end is an Err, and the
-//! limit kills the step.
+//! naming the reason, a child exiting without a turn end is an Err, the
+//! limit kills the step, a new session takes its prompt under its id, a
+//! resumed session sends its resume before the prompt under the same id,
+//! and an error answer to the resume ends the step with `resume: `.
 //!
 //! The client runs the fake through a wrapper script of the test's own
 //! temporary folder: the wrapper sets the fake's environment variables and
 //! execs the fake script, so no test ever calls std::env::set_var — the
 //! tests run at the same time.
 
-use dsh_pair::serve_client::{ServeStep, serve_step};
+use dsh_pair::serve_client::{ServeStep, SessionUse, serve_step, serve_step_in};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::fs;
@@ -315,5 +317,132 @@ fn a_limit_kills_the_step() {
     match result {
         Ok(text) => panic!("the limit ends the step with an Err, got Ok({text})"),
         Err(e) => assert!(e.contains("limit"), "the Err names the limit: {e}"),
+    }
+}
+
+/// The request: "a new session takes its prompt under its id". The step in
+/// a [`SessionUse::New`] id sends the prompt under that id and no resume:
+/// the completed turn ends the step Ok, and the record of the lines the
+/// client sends carries the prompt with the session id and no resume.
+#[test]
+fn a_new_session_sends_its_prompt_under_its_id() {
+    let t = Temp::new("session-new");
+    let record = t.root.join("lines.txt");
+    let envs = vec![
+        "FAKE_SERVE_MODE=complete".to_string(),
+        format!("FAKE_SERVE_RECORD={}", record.display()),
+    ];
+    let env_refs: Vec<&str> = envs.iter().map(String::as_str).collect();
+    let step = step_of(&t, &env_refs, None);
+    let text = serve_step_in(
+        &step,
+        &SessionUse::New("sess-new".to_string()),
+        "write a.txt",
+        &|_, _, _| {},
+        &|_| json!(null),
+    )
+    .expect("the completed turn ends the step");
+    assert_eq!(text, "done", "the text of the last assistant message");
+    let lines = fs::read_to_string(&record).unwrap();
+    assert!(
+        lines.contains(r#""method":"session/prompt""#)
+            && lines.contains(r#""sessionId":"sess-new""#),
+        "the prompt goes under the new session id: {lines}"
+    );
+    assert!(
+        !lines.contains("session/resume"),
+        "a new session sends no resume: {lines}"
+    );
+}
+
+/// The request: "a resumed session sends its resume before the prompt under
+/// the same id". The step in a [`SessionUse::Resume`] id sends
+/// `session/resume` for the id, waits for its answer, and only then sends
+/// the prompt under the same id: the record carries the resume line before
+/// the prompt line, both with the session id, the completed turn ends the
+/// step Ok, and the frames show the resume's answer arriving before the
+/// receipt of the prompt.
+#[test]
+fn a_resumed_session_sends_its_resume_before_the_prompt_under_the_same_id() {
+    let t = Temp::new("session-resume");
+    let record = t.root.join("lines.txt");
+    let envs = vec![
+        "FAKE_SERVE_MODE=complete".to_string(),
+        format!("FAKE_SERVE_RECORD={}", record.display()),
+    ];
+    let env_refs: Vec<&str> = envs.iter().map(String::as_str).collect();
+    let step = step_of(&t, &env_refs, None);
+    let frames = RefCell::new(Vec::new());
+    let text = serve_step_in(
+        &step,
+        &SessionUse::Resume("sess-1".to_string()),
+        "write a.txt",
+        &|_, _, frame| frames.borrow_mut().push(frame.clone()),
+        &|_| json!(null),
+    )
+    .expect("the completed turn ends the step");
+    assert_eq!(text, "done", "the text of the last assistant message");
+    let recorded = fs::read_to_string(&record).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    let resume = lines
+        .iter()
+        .position(|line| line.contains("session/resume"))
+        .expect("the resume line is recorded");
+    let prompt = lines
+        .iter()
+        .position(|line| line.contains("session/prompt"))
+        .expect("the prompt line is recorded");
+    assert!(
+        resume < prompt,
+        "the resume goes before the prompt: {lines:?}"
+    );
+    assert!(
+        lines[resume].contains(r#""sessionId":"sess-1""#),
+        "the resume carries the session id: {}",
+        lines[resume]
+    );
+    assert!(
+        lines[prompt].contains(r#""sessionId":"sess-1""#),
+        "the prompt keeps the resumed session id: {}",
+        lines[prompt]
+    );
+    let frames = frames.into_inner();
+    assert_eq!(
+        frames[1],
+        json!({"jsonrpc":"2.0","id":2,"result":{}}),
+        "the resume's answer arrives before the receipt of the prompt"
+    );
+}
+
+/// The request: "an error answer to the resume ends the step". The fake
+/// answers the resume with an error frame (`FAKE_SERVE_RESUME=error`): the
+/// step ends Err, the message starts with `resume: ` and names the error.
+#[test]
+fn an_error_answer_to_the_resume_ends_the_step_with_resume() {
+    let t = Temp::new("session-resume-error");
+    let step = step_of(
+        &t,
+        &["FAKE_SERVE_MODE=complete", "FAKE_SERVE_RESUME=error"],
+        None,
+    );
+    let result = serve_step_in(
+        &step,
+        &SessionUse::Resume("sess-1".to_string()),
+        "write a.txt",
+        &|_, _, _| {},
+        &|_| json!(null),
+    );
+    match result {
+        Ok(text) => panic!("an error answer to the resume is an Err, got Ok({text})"),
+        Err(e) => {
+            assert!(
+                e.starts_with("resume: "),
+                "the Err starts with `resume: `: {e}"
+            );
+            assert!(
+                e.contains("fake resume boom"),
+                "the Err names the error of the resume: {e}"
+            );
+        }
     }
 }

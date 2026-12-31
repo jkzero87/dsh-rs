@@ -49,6 +49,13 @@
 #             answer `TRIED:` then `- the request => a.txt:1` then
 #             `FAULTS: none`.
 #
+# FAKE_SERVE_RESUME (default `ok`): the answer of `session/resume`. `ok`
+#             answers `{}`; `error` answers an error frame with the message
+#             `fake resume boom`.
+# FAKE_SERVE_RECORD (default empty): when set, every line the client sends
+#             is appended to that file, one per line, before the fake acts
+#             on it.
+#
 # Every turn answers the receipt of `session/prompt` first (the real server
 # sends it before the turn runs, so it does not end the step), then emits,
 # in order: one `session.status` running, one `session.delta` (step 1, kind
@@ -109,6 +116,10 @@ turn_frames() {
 }
 
 while IFS= read -r line; do
+    # The record of every line the client sends, when the test asks for it.
+    if [ -n "${FAKE_SERVE_RECORD:-}" ]; then
+        printf '%s\n' "$line" >>"$FAKE_SERVE_RECORD"
+    fi
     case "$line" in
         *'"method":"initialize"'*)
             # The id of the request: the client's compact line puts it right
@@ -121,6 +132,22 @@ while IFS= read -r line; do
                 # The child exits after initialize with no turn/end.
                 exit 3
             fi
+            ;;
+        *'"method":"session/resume"'*)
+            # The answer of the resume: `{}` when ok, an error frame when
+            # FAKE_SERVE_RESUME says error. The step waits for it before the
+            # prompt goes.
+            rid=${line#*'"id":'}
+            rid=${rid%%,*}
+            case "$rid" in ''|*[!0-9]*) rid=1 ;; esac
+            case "${FAKE_SERVE_RESUME:-ok}" in
+                error)
+                    emit "{\"jsonrpc\":\"2.0\",\"id\":${rid},\"error\":{\"code\":-32603,\"message\":\"fake resume boom\"}}"
+                    ;;
+                *)
+                    emit "{\"jsonrpc\":\"2.0\",\"id\":${rid},\"result\":{}}"
+                    ;;
+            esac
             ;;
         *'"method":"session/prompt"'*)
             pid=${line#*'"id":'}
