@@ -56,6 +56,16 @@ fn find_agent(marker: &str) -> Option<u32> {
         .find(|pid| is_agent(*pid, marker))
 }
 
+/// True while the process `pid` still runs as setpriv: the command line
+/// holds "--pdeathsig" and the death signal is not yet in place. A pid
+/// whose cmdline cannot be read counts as not yet started.
+fn is_setpriv(pid: u32) -> bool {
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return true;
+    };
+    cmdline.split(|b| *b == 0).any(|a| a == b"--pdeathsig")
+}
+
 /// When dsh-pair dies, its agents die too: the agent is started through
 /// `setpriv --pdeathsig KILL`, so a SIGKILL of dsh-pair takes the agent
 /// within 2 s. The child the fake itself leaves behind is outside this test.
@@ -105,12 +115,17 @@ fn the_agent_dies_when_dsh_pair_is_killed() {
         .unwrap();
 
     // Wait for the agent to start; the fake sleeps 10 s, so there is time.
+    // Accept it only once setpriv has execed it: while the process still
+    // runs setpriv the command line holds "--pdeathsig" and the death
+    // signal the SIGKILL below relies on is not yet in place.
     let marker = root.display().to_string();
     let mut agent_pid = None;
     for _ in 0..200 {
         if let Some(pid) = find_agent(&marker) {
-            agent_pid = Some(pid);
-            break;
+            if !is_setpriv(pid) {
+                agent_pid = Some(pid);
+                break;
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     }

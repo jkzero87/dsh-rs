@@ -4981,3 +4981,11 @@ The runs of the two agents. "Speed" is the time both agents worked divided by th
 - Reserve of the desktop card from 544 to 1024 MiB: free memory during a read went from 0.64 to 1.12 GiB. The expert cache has 6055 slots instead of 6059, because the desktop also used less memory at that start (11.33 GiB free against 10.87).
 - One agent on both cards built the idle check of the engine at 21:29 in 4.8 minutes, 63 steps: every 500 ms without work, below 768 MiB free, the expert cache shrinks until 1024 MiB are free again. cmake compiled 2 files. It has not acted in real use yet; its log line begins with "idle, the desktop grew".
 - The guard starts tools/engine_return.sh after it stops an engine for card memory. Not seen in real use yet.
+
+## Two agents, the night of 2026-12-30
+
+The cutter: a request written normally is cut into pieces in the divided form. First run: 82 s of planning, 2 pieces, 7.6 minutes. Second: 47 s, 4 pieces, 2.4 minutes.
+
+Three stops and their causes: a helper of the tests was not in the files of a piece; a plan of two pieces in a chain was sent back and came back as an answer; the code and its tests were cut into two pieces and each one was red without the other. The three are fixed.
+
+One test file of 16,664 lines made every change of the window fall on one agent: 16.9 minutes with the other one idle. It is now nine files by area.
