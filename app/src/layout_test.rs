@@ -5284,6 +5284,146 @@ async fn the_wide_dock_build_line_longest_texts_stay_inside(
     }
 }
 
+/// The 2026-12-30 task: the task list card of a two-agent turn at 1000 px —
+/// every row whose piece ran in this turn carries at its right the writing
+/// agent's letter and the piece's time ("2m 36s" for A's finished write,
+/// "48s" for B's running review), and the long title gives way with an
+/// ellipsis: it never covers the letter and the time, and both draw whole
+/// inside the card.
+#[gpui_kit::test]
+async fn the_task_list_letter_and_time_stay_uncovered_at_1000px(
+    cx: &mut TestAppContext,
+) {
+    let width = 1000.;
+    let capture = probe();
+    let cap = capture.clone();
+    let (_view, handle) = open_bare_view(cx, width, 800., move |window, cx| {
+        cx.new(|cx| {
+            let mut view = ChatView::new(window, cx, None, CWD.into(), cap.clone());
+            view.reading_width_pref = None;
+            view.sidebar_width_pref = None;
+            view.sidebar = false;
+            {
+                let state = view.active_state_mut().unwrap();
+                // A two-agent turn: A writes task 0 and ends it, B reviews
+                // task 1 and it runs.
+                state.apply(super::state::AppMsg::Event(agent_pair_step(
+                    100,
+                    "A",
+                    0,
+                    "Write the thing",
+                    "write",
+                    true,
+                )));
+                state.apply(super::state::AppMsg::Event(agent_pair_step(
+                    200,
+                    "A",
+                    0,
+                    "Write the thing",
+                    "write",
+                    false,
+                )));
+                state.apply(super::state::AppMsg::Event(agent_pair_step(
+                    300,
+                    "B",
+                    1,
+                    "Review the thing",
+                    "review",
+                    true,
+                )));
+                // The piece times from real epoch milliseconds: A's write
+                // 156 s ("2m 36s"), finished; B's review running 48 s
+                // ("48s").
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("the clock is after the epoch")
+                    .as_millis() as u64;
+                let write_index = state
+                    .pair_steps
+                    .iter()
+                    .find(|(_, step)| step.word == "write")
+                    .map(|(index, _)| *index)
+                    .expect("the write step");
+                let write = state.agent_step_mut(write_index).unwrap();
+                write.start = Some(now_ms - 156_000);
+                write.end = Some(now_ms);
+                let review_index = state
+                    .pair_steps
+                    .iter()
+                    .find(|(_, step)| step.word == "review")
+                    .map(|(index, _)| *index)
+                    .expect("the review step");
+                state.agent_step_mut(review_index).unwrap().start =
+                    Some(now_ms - 48_000);
+                state.todos = Some(vec![
+                    TodoEntry {
+                        content: "a very long title that must give way with an ellipsis to the letter and the time at the row's right"
+                            .into(),
+                        status: TodoStatus::InProgress,
+                    },
+                    TodoEntry {
+                        content: "Review the thing".into(),
+                        status: TodoStatus::Pending,
+                    },
+                ]);
+            }
+            // The dock draws the unfolded list only.
+            view.active_chat_mut().unwrap().todo_folded = false;
+            view.scroller.update(cx, |s, cx| s.append(2, cx));
+            view
+        })
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let bounds = capture.borrow();
+    let get = |name: &str| -> Bounds<Pixels> {
+        bounds
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "no bounds captured for `{name}`; captured: {:?}",
+                    bounds.keys().collect::<Vec<_>>()
+                )
+            })
+    };
+    let card = get("todo-card");
+    for row in 0..2 {
+        let title = get(&format!("todo-row-{row}-title"));
+        let letter = get(&format!("todo-row-{row}-letter"));
+        let time = get(&format!("todo-row-{row}-time"));
+        // The title gives way: its right edge stops before the letter's
+        // left edge — it never covers the letter nor the time.
+        assert!(
+            f32::from(title.origin.x) + f32::from(title.size.width)
+                <= f32::from(letter.origin.x) + 0.5,
+            "row {row}: the long title covers the letter at 1000 px: {title:?} vs {letter:?}"
+        );
+        assert!(
+            f32::from(letter.origin.x) + f32::from(letter.size.width)
+                <= f32::from(time.origin.x) + 0.5,
+            "row {row}: the letter covers the time: {letter:?} vs {time:?}"
+        );
+        // The letter and the time are never cut: both draw at a positive
+        // size and sit fully inside the task list card.
+        for (el, name) in [(&letter, "letter"), (&time, "time")] {
+            assert!(
+                f32::from(el.size.width) > 0. && f32::from(el.size.height) > 0.,
+                "row {row}: the {name} collapsed: {el:?}"
+            );
+            assert!(
+                f32::from(el.origin.x) >= f32::from(card.origin.x)
+                    && f32::from(el.origin.x) + f32::from(el.size.width)
+                        <= f32::from(card.origin.x) + f32::from(card.size.width),
+                "row {row}: the {name} is cut by the card: {el:?} vs {card:?}"
+            );
+        }
+    }
+}
+
 /// Fake server for the sidebar wire tests (piece 10 step 4b): it records
 /// every frame it reads into `record`, answers `initialize`, `session/list`
 /// (the session ids seen in the recorded frames plus `sess-loaded`),

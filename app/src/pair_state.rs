@@ -215,7 +215,6 @@ impl crate::state::ChatState {
         );
         let step = AgentStep {
             agent: agent.to_string(),
-            #[cfg(test)]
             task,
             word: word.to_string(),
             title: title.to_string(),

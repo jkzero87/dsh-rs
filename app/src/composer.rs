@@ -365,13 +365,27 @@ impl ChatView {
         let task_section: Option<AnyElement> = self
             .active_chat()
             .map(|chat| {
+                let todos = chat.state.todos.clone();
+                // The 2026-12-30 task: the piece of each task of the list —
+                // the writing agent, its write+review+fix sum of this turn
+                // and whether a step runs now — read off the pair steps that
+                // exist today; a task that never started carries `None`.
+                let pieces = todos
+                    .as_ref()
+                    .map(|todos| {
+                        (0..todos.len())
+                            .map(|index| pair_state::piece_time(&chat.state, index))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
                 (
-                    chat.state.todos.clone(),
+                    todos,
                     chat.todo_folded,
                     chat.state.todos_stale,
+                    pieces,
                 )
             })
-            .and_then(|(todos, folded, stale)| {
+            .and_then(|(todos, folded, stale, pieces)| {
                 let todos = todos?;
                 if todos.is_empty() {
                     return None;
@@ -508,7 +522,7 @@ impl ChatView {
                     section = section.child(task_line);
                 }
                 if !folded {
-                    for entry in &todos {
+                    for (index, entry) in todos.iter().enumerate() {
                         // The 2026-12-21 task: while the list is stale the
                         // in-progress item takes the neutral pending mark —
                         // a turn ended with the list unfinished, so nothing
@@ -519,26 +533,90 @@ impl ChatView {
                             TodoStatus::InProgress => (theme::nn_amber(), theme::nn_ink()),
                             TodoStatus::Pending => (theme::nn_dim_ink(), theme::nn_ink()),
                         };
-                        section = section.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .w_full()
-                                .px_3()
-                                .text_size(theme::TEXT_SMALL)
-                                .child(
-                                    div()
-                                        .w(px(14.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .font_family(theme::MONO)
-                                        .text_color(marker_color)
-                                        .child(shown.marker()),
-                                )
-                                .child(
+                        let mut row = div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .px_3()
+                            .text_size(theme::TEXT_SMALL)
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(theme::MONO)
+                                    .text_color(marker_color)
+                                    .child(shown.marker()),
+                            );
+                        // The 2026-12-30 task: during and after a two-agent
+                        // turn, the row of a task whose piece ran in this turn
+                        // carries at its right the writing agent's letter in
+                        // its needle colour ([`theme::pair_needle_colors`]) and
+                        // the piece's time — a running piece counts up with
+                        // the clock that moves the dock, a finished one reads
+                        // its frozen sum. The title gives way with an
+                        // ellipsis; the letter and the time never shrink. A
+                        // piece that never started — and a one-agent turn,
+                        // where no piece exists — keeps the row as today.
+                        match pieces.get(index).cloned().flatten() {
+                            Some((agent, time, _)) => {
+                                let (needle_a, needle_b) = theme::pair_needle_colors();
+                                let letter_color =
+                                    if agent == "B" { needle_b } else { needle_a };
+                                let time_text = pair_state::format_duration(time);
+                                let title_probe = probe.clone();
+                                let letter_probe = probe.clone();
+                                let time_probe = probe.clone();
+                                row = row
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .text_color(text_color)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .on_prepaint(move |bounds, _, _| {
+                                                title_probe.borrow_mut().insert(
+                                                    format!("todo-row-{index}-title"),
+                                                    bounds,
+                                                );
+                                            })
+                                            .child(entry.content.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .flex_shrink_0()
+                                            .text_color(letter_color)
+                                            .on_prepaint(move |bounds, _, _| {
+                                                letter_probe.borrow_mut().insert(
+                                                    format!("todo-row-{index}-letter"),
+                                                    bounds,
+                                                );
+                                            })
+                                            .child(agent),
+                                    )
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .flex_shrink_0()
+                                            .text_color(theme::nn_dim_ink())
+                                            .on_prepaint(move |bounds, _, _| {
+                                                time_probe.borrow_mut().insert(
+                                                    format!("todo-row-{index}-time"),
+                                                    bounds,
+                                                );
+                                            })
+                                            .child(time_text),
+                                    );
+                            }
+                            None => {
+                                row = row.child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
@@ -549,8 +627,10 @@ impl ChatView {
                                         .text_color(text_color)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(entry.content.clone()),
-                                ),
-                        );
+                                );
+                            }
+                        }
+                        section = section.child(row);
                     }
                 }
                 Some(section.into_any_element())
