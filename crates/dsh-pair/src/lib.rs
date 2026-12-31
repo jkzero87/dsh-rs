@@ -13,17 +13,25 @@
 //! fix adds the id again at the end. The line mirrors that agent's commits
 //! that are not joined yet.
 //!
-//! [`Board::next`] gives one order per agent, the first rule that applies and
-//! within a rule the lowest id:
+//! [`Board::next`] gives one order per agent, the first rule that applies:
 //!
 //! 1. Fix(id): a task this agent wrote is ToFix.
 //! 2. Review(id): a task the other agent wrote is ToReview.
-//! 3. Write(id): a Ready task tied to open tasks, all of them written by this
-//!    agent.
-//! 4. Write(id): a Ready task tied to no open task.
-//! 5. Wait.
+//! 3. Write(id): among the Ready tasks the agent may write — a task tied to
+//!    open tasks, all of them written by this agent, or a task tied to no
+//!    open task — first one of the module where it wrote its last piece, then
+//!    one of a module nobody has started, then any other, and within each the
+//!    lowest id. A task whose proves partner this agent wrote falls to the
+//!    end: it is taken only when nothing else is.
+//! 4. Wait.
 //!
-//! In 3 and 4 a Ready task is skipped when something it needs or proves is
+//! A module is what the pieces share: the tasks that share a declared file,
+//! directly or through other tasks, are one module, counting from 0 in the
+//! order of their first task; the files [`Board::written`] adds later do not
+//! change it. Nobody waits because of the module order: an agent with nothing
+//! better takes a piece of the other's module.
+//!
+//! In 3 a Ready task is skipped when something it needs or proves is
 //! Ready or Stuck, or when an older task that is Ready or Stuck shares a file
 //! with it: tasks on the same file keep their order. The writer of a Stuck
 //! task gets only Review or Wait. An agent that is writing, reviewing or
@@ -178,6 +186,11 @@ pub struct Board {
     lines: [Vec<usize>; 2],
     /// How many times each task failed a join.
     join_fails: Vec<usize>,
+    /// The files each task declared when it was added; [`Board::module`]
+    /// reads them, and [`Board::written`] never touches them.
+    declared: Vec<Vec<String>>,
+    /// The module of every task, recomputed at every add.
+    modules: Vec<usize>,
 }
 
 impl Board {
@@ -201,7 +214,7 @@ impl Board {
         self.tasks.push(Task {
             id,
             title: title.to_string(),
-            files,
+            files: files.clone(),
             needs,
             review,
             proves: None,
@@ -209,7 +222,50 @@ impl Board {
         self.states.push(State::Ready);
         self.writers.push(None);
         self.join_fails.push(0);
+        self.declared.push(files);
+        self.recompute_modules();
         Ok(id)
+    }
+
+    /// The module of a task: the tasks that share a declared file, directly
+    /// or through other tasks, are one module. Modules count from 0, in the
+    /// order of their first task. The files [`Board::written`] adds later
+    /// do not change it.
+    pub fn module(&self, id: usize) -> usize {
+        self.modules[id]
+    }
+
+    /// Recomputes the module of every task from the declared files: a task
+    /// joins the component of a task it shares a file with. The component
+    /// of the lowest id not yet numbered takes the next number, so the
+    /// modules count from 0 in the order of their first task.
+    fn recompute_modules(&mut self) {
+        let n = self.tasks.len();
+        let mut modules = vec![usize::MAX; n];
+        let mut count = 0usize;
+        for start in 0..n {
+            if modules[start] != usize::MAX {
+                continue;
+            }
+            modules[start] = count;
+            let mut stack = vec![start];
+            while let Some(t) = stack.pop() {
+                for u in 0..n {
+                    if modules[u] != usize::MAX {
+                        continue;
+                    }
+                    let shares = self.declared[t]
+                        .iter()
+                        .any(|f| self.declared[u].iter().any(|g| f == g));
+                    if shares {
+                        modules[u] = count;
+                        stack.push(u);
+                    }
+                }
+            }
+            count += 1;
+        }
+        self.modules = modules;
     }
 
     /// Sets the task `id` proves: the id of the task whose code it tests.
@@ -248,8 +304,10 @@ impl Board {
         &self.lines[agent.index()]
     }
 
-    /// The order `agent` takes now: the first rule that applies, and within a
-    /// rule the lowest id. Wait when nothing applies.
+    /// The order `agent` takes now: the first rule that applies; the write
+    /// rule goes by module — the module of the last piece, then a module
+    /// nobody has started, then any other — and within each the lowest id.
+    /// Wait when nothing applies.
     pub fn next(&self, agent: Agent) -> Order {
         // An agent that is writing, reviewing or fixing gets Wait.
         if self.busy(agent) {
@@ -276,16 +334,27 @@ impl Board {
         if stuck {
             return Order::Wait;
         }
-        // 3 then 4 over the Ready tasks in id order: Write a task tied to
-        // open tasks, all written by this agent; else Write a task tied to no
-        // open task. A proves partner never ties a task. The agent that
-        // wrote one side of the proves relation of a task gets that task
-        // only when it has nothing else to write: the first two scans take
-        // the preferred tasks, the last two the ones it wrote for.
-        let mut tied = None;
-        let mut free = None;
-        let mut tied_written = None;
-        let mut free_written = None;
+        // 3 and 4 over the Ready tasks: a task the agent may write is tied to
+        // open tasks, all of them written by this agent, or tied to no open
+        // task. A proves partner never ties a task. The agent that wrote one
+        // side of the proves relation of a task gets that task only when it
+        // has nothing else to write: the last group of the written scan takes
+        // the ones it wrote for. Within the groups the write goes by module:
+        // first the module where this agent wrote its last piece, then a
+        // module nobody has started, then any other — an agent with nothing
+        // better takes a piece of the other's module rather than wait — and
+        // within each the lowest id.
+        let last_module = self.lines[agent.index()]
+            .last()
+            .map(|id| self.modules[*id]);
+        let mut started = vec![false; self.modules.iter().copied().max().map_or(0, |m| m + 1)];
+        for t in 0..self.tasks.len() {
+            if self.writers[t].is_some() {
+                started[self.modules[t]] = true;
+            }
+        }
+        let mut groups: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut written_groups: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         for t in 0..self.tasks.len() {
             if self.states[t] != State::Ready || self.blocked(t) {
                 continue;
@@ -295,32 +364,27 @@ impl Board {
                 .into_iter()
                 .filter(|u| self.states[*u].is_open() && self.proves_partner(t) != Some(*u))
                 .collect();
+            if !open.is_empty() && !open.iter().all(|u| self.writers[*u] == Some(agent)) {
+                continue;
+            }
             let written = self.proves_partner(t).is_some_and(|u| self.writers[u] == Some(agent));
-            if open.is_empty() {
-                if written {
-                    free_written.get_or_insert(t);
-                } else {
-                    free.get_or_insert(t);
-                }
-            } else if open.iter().all(|u| self.writers[*u] == Some(agent)) {
-                if written {
-                    tied_written.get_or_insert(t);
-                } else {
-                    tied.get_or_insert(t);
-                }
+            let group = if last_module == Some(self.modules[t]) {
+                0
+            } else if !started[self.modules[t]] {
+                1
+            } else {
+                2
+            };
+            if written {
+                written_groups[group].push(t);
+            } else {
+                groups[group].push(t);
             }
         }
-        if let Some(id) = tied {
-            return Order::Write(id);
-        }
-        if let Some(id) = free {
-            return Order::Write(id);
-        }
-        if let Some(id) = tied_written {
-            return Order::Write(id);
-        }
-        if let Some(id) = free_written {
-            return Order::Write(id);
+        for g in groups.iter().chain(written_groups.iter()) {
+            if let Some(&id) = g.first() {
+                return Order::Write(id);
+            }
         }
         Order::Wait
     }

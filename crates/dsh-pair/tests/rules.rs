@@ -163,6 +163,28 @@ fn next_always_gives_the_lowest_id_that_applies() {
 }
 
 #[test]
+fn modules_count_from_zero_in_the_order_of_their_first_task() {
+    let mut b = Board::new();
+    add(&mut b, &["a.rs"], vec![], false); // 0
+    add(&mut b, &["b.rs"], vec![], false); // 1
+    assert_eq!(b.module(1), 1); // two modules so far, by their first task
+    add(&mut b, &["a.rs", "b.rs"], vec![], false); // 2, ties 0 and 1
+    add(&mut b, &["c.rs"], vec![], false); // 3
+    // 0 and 1 are one module through 2: it takes the number of its first
+    // task, 0; the module of 3, whose first task is 3, is module 1.
+    assert_eq!(b.module(0), 0);
+    assert_eq!(b.module(1), 0);
+    assert_eq!(b.module(2), 0);
+    assert_eq!(b.module(3), 1);
+    // The files written adds later do not change the modules: 0 touches
+    // b.rs too, which would tie it to 1, but the modules stay.
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    b.written(0, files(&["b.rs"])).unwrap();
+    assert_eq!(b.module(0), 0);
+    assert_eq!(b.module(1), 0);
+}
+
+#[test]
 fn add_rejects_a_need_that_is_not_lower() {
     let mut b = Board::new();
     add(&mut b, &["a.rs"], vec![], true); // 0

@@ -54,6 +54,43 @@ fn a_task_tied_to_open_tasks_of_both_agents_waits_until_one_side_joins() {
 }
 
 #[test]
+fn an_agent_goes_on_with_its_module_when_a_lower_id_of_a_new_module_is_free() {
+    let mut b = Board::new();
+    add(&mut b, &["a.rs"], vec![], false); // 0, module 0
+    add(&mut b, &["b.rs"], vec![], false); // 1, module 1
+    add(&mut b, &["a.rs"], vec![], false); // 2, module 0
+    b.start(Agent::A, Order::Write(0)).unwrap();
+    b.written(0, vec![]).unwrap(); // A's last piece is in module 0
+    // 1 is in a module nobody has started, with a lower id than 2; A goes
+    // on with its own module anyway, and B takes the new one.
+    assert_eq!(b.next(Agent::A), Order::Write(2));
+    assert_eq!(b.next(Agent::B), Order::Write(1));
+}
+
+#[test]
+fn an_agent_takes_a_piece_of_the_other_agent_module_rather_than_wait() {
+    let mut b = Board::new();
+    add(&mut b, &["a.rs"], vec![], false); // 0, module 0
+    add(&mut b, &["a.rs"], vec![], false); // 1, module 0
+    add(&mut b, &["b.rs"], vec![], false); // 2, module 1
+    add(&mut b, &["c.rs"], vec![], false); // 3, module 2
+    // B writes 0 and it joins: module 0 is started by B.
+    b.start(Agent::B, Order::Write(0)).unwrap();
+    b.written(0, vec![]).unwrap();
+    let join = b.next_join().unwrap();
+    b.joined(join).unwrap();
+    // A writes 2 and B writes 3: every module is now started, and A's last
+    // piece is in module 1.
+    b.start(Agent::A, Order::Write(2)).unwrap();
+    b.written(2, vec![]).unwrap();
+    b.start(Agent::B, Order::Write(3)).unwrap();
+    b.written(3, vec![]).unwrap();
+    // A has nothing in its module and no unstarted module; task 1 of B's
+    // module 0 is free, and A takes it rather than wait.
+    assert_eq!(b.next(Agent::A), Order::Write(1));
+}
+
+#[test]
 fn a_fault_found_after_a_second_task_was_written_on_top_joins_both_together() {
     let mut b = Board::new();
     add(&mut b, &["a.rs"], vec![], true); // 0
