@@ -30,6 +30,7 @@ HOW TO CUT
 - Both agents need work from the first moment: at least two pieces without NEEDS, in different files. A long chain of NEEDS leaves one agent waiting.
 - When two groups must meet, the first piece leaves the new name with its exact signature, and the text of the other piece repeats that signature.
 - The agent sees only its own piece. Write in it the exact names, values and texts of the goal. Leave nothing of the goal out, and add nothing the goal does not ask for.
+- When a piece changes a text that already exists, it gives the complete new text once, and never describes the same change in two different ways.
 - Tests: at most one or two small ones for each piece, only where they prove something. No reviews.
 - Small work that has only one thing to do is one TASK.
 - Check every path and every name against the code before you answer.
