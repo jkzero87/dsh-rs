@@ -134,8 +134,10 @@ impl ChatView {
         // The "+" button (Juan 2026-12-30): only with the sidebar hidden, the
         // New session button left in the sidebar — the same square as the
         // other two, after the hide button inside the brand cell, 8 px from
-        // it; "+" at 20 px in nn_cyan centred, and it dispatches NewSession
-        // on click, the action Ctrl+N dispatches.
+        // it; it dispatches NewSession on click, the action Ctrl+N
+        // dispatches. The "+" is not text (Juan 2026-12-31): two bars in
+        // nn_cyan, 18 x 2 px and 2 x 18 px, radius 1, crossed in the exact
+        // centre of the button.
         // The probe lives on the wrapper, not on the Button: the Button's
         // own prepaint canvas reports its content box (border and padding
         // inset), while the wrapper's padding box is the Button's whole
@@ -151,10 +153,28 @@ impl ChatView {
                 Button::new("title-new-session")
                     .child(
                         div()
-                            .text_size(px(20.))
-                            .text_color(theme::nn_cyan())
-                            .whitespace_nowrap()
-                            .child("+"),
+                            .relative()
+                            .size_full()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(11.))
+                                    .top(px(19.))
+                                    .w(px(18.))
+                                    .h(px(2.))
+                                    .rounded(px(1.))
+                                    .bg(theme::nn_cyan()),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(19.))
+                                    .top(px(11.))
+                                    .w(px(2.))
+                                    .h(px(18.))
+                                    .rounded(px(1.))
+                                    .bg(theme::nn_cyan()),
+                            ),
                     )
                     .custom(
                         ButtonCustomVariant::new(cx)
@@ -179,19 +199,40 @@ impl ChatView {
                     }),
             );
         // The brand cell (Rustia name, Juan 2026-12-24): the two text lines
-        // are gone — in their place the name artwork, brand_name.svg, 120 x
-        // 29 px with no box around it. The cell keeps its width rule and its
-        // 1 px #22E4F2 right border: open, the toggle plus the cell span
-        // exactly the sidebar's width — while it is dragged too — and the
-        // border lands on the sidebar's edge, the hide button the cell's
-        // last child 8 px from that border; closed, the cell is as wide as
-        // its content — the name, then a gap of 12 px, then the hide
-        // button. The nn_title_left background lives on the group below, so
-        // it also covers the toggle, from the window's left edge, with no
-        // gap.
+        // are gone — in their place the name artwork, brand_name.svg. The
+        // cell keeps its width rule and its 1 px #22E4F2 right border: open,
+        // the toggle plus the cell span exactly the sidebar's width — while
+        // it is dragged too — and the border lands on the sidebar's edge,
+        // the hide button the cell's last child 8 px from that border;
+        // closed, the cell is as wide as its content — settings button, 16
+        // px, the letters, 16 px, the hide button, 8 px, the "+" button, 8
+        // px, the border. The nn_title_left background lives on the group
+        // below, so it also covers the toggle, from the window's left edge,
+        // with no gap.
+        // Rustia proportions (Juan 2026-12-31): the letters' width L. Open:
+        // the sidebar width less 116 — the settings button's 8 px margin and
+        // 42 px, the hide button's 42 px and the cell's 8 px right padding,
+        // and 8 px of air on each side — clamped to 103.5..192 px; at 240 px
+        // the letters stay 8 px from both buttons. Hidden: 192 px in a
+        // window of 1300 px or more, 103.5 px narrower. s scales the
+        // artwork: its letters are 103.5 x 13 px of the 120 x 29 px image,
+        // with 8 px of transparent margin on each side for the glow.
+        let letters_w = if self.sidebar {
+            (sidebar_width - 116.).clamp(103.5, 192.)
+        } else if f32::from(window.bounds().size.width) >= 1300. {
+            192.
+        } else {
+            103.5
+        };
+        let s = letters_w / 103.5;
+        // The brand_name box is exactly the letters, L x 13*s, relative; the
+        // image inside is absolute at left -8*s and top -8*s, 120*s x 29*s,
+        // so the box is the letters and the glow goes out of it without
+        // being cut.
         let brand_name = div()
-            .w(px(120.))
-            .h(px(29.))
+            .relative()
+            .w(px(letters_w))
+            .h(px(13. * s))
             .on_prepaint({
                 let probe = probe.clone();
                 move |bounds, _, _| {
@@ -199,18 +240,26 @@ impl ChatView {
                 }
             })
             .child(
-                img("brand_name.svg")
-                    .w_full()
-                    .h_full()
-                    .object_fit(ObjectFit::Contain)
-                    .with_fallback(|| div().into_any_element()),
+                div()
+                    .absolute()
+                    .left(px(-8. * s))
+                    .top(px(-8. * s))
+                    .w(px(120. * s))
+                    .h(px(29. * s))
+                    .child(
+                        img("brand_name.svg")
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::Contain)
+                            .with_fallback(|| div().into_any_element()),
+                    ),
             );
         let brand_cell = div()
             .id("brand-cell")
             .flex()
             .flex_row()
             .items_center()
-            .pl(px(10.))
+            .pl(px(16.))
             .pr(px(8.))
             .h(theme::TITLE_H)
             .border_r_1()
@@ -264,7 +313,7 @@ impl ChatView {
                 .child(
                     brand_cell
                         .child(brand_name)
-                        .child(hide_button.ml(px(12.)))
+                        .child(hide_button.ml(px(16.)))
                         .child(new_session_button.ml(px(8.))),
                 )
         };
@@ -624,9 +673,10 @@ impl ChatView {
         let sidebar_part = if self.sidebar {
             sidebar_width
         } else {
-            // The toggle plus the brand cell (the two lines), closed, plus
-            // the "+" button (42 px) and its 8 px margin.
-            200.
+            // The settings button, 16 px, the letters, 16 px, the hide
+            // button, 8 px, the "+" button, 8 px and the 1 px border:
+            // L + 183 (Juan 2026-12-31).
+            letters_w + 183.
         };
         // The project cell: 14 px of padding each side around the 140 px
         // text cap; closed, the session name and the hairline join it.
