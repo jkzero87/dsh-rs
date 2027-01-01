@@ -6,6 +6,20 @@
 //! The command may arrive wrapped in quotes, as in
 //! `run_as_root "reason" "apt install -y nvidia-driver-620"`.
 //!
+//! The text is judged simple command by simple command: it splits at `;`,
+//! `&&`, `||`, `|`, `&` and new lines outside quotes (the `&` of a
+//! redirection such as `2>&1` is not a separator), and each simple command
+//! is judged on its own. A command word is compared by its file name, so
+//! `/usr/bin/apt` is `apt` and `~/.local/bin/run_as_root` is `run_as_root`.
+//! Before the command word, `VAR=value` words and the wrappers `sudo`,
+//! `pkexec`, `env`, `nohup`, `nice`, `ionice`, `timeout` and `time` — with
+//! their options and the values of those options — are skipped. The first
+//! quoted text of `run_as_root` is the reason and is never judged; each
+//! later quoted text is judged as a command text of its own, and the text
+//! of `sh -c`, `bash -c`, `sh -lc` and `bash -lc` likewise. `grep`, `rg`,
+//! `echo` and `printf` skip only their own simple command, not the rest of
+//! the line.
+//!
 //! Rules (contract):
 //! - Driver: apt/apt-get/aptitude with install/reinstall/remove/purge/
 //!   upgrade/full-upgrade/dist-upgrade/autoremove when the command names a
@@ -43,21 +57,16 @@ impl SystemChange {
 
 /// Does this command text change the NVIDIA driver or the kernel?
 pub fn system_change(command: &str) -> Option<SystemChange> {
+    judge_text(command)
+}
+
+/// Judge a whole command text: split it into simple commands and judge each
+/// one. Driver wins when both kinds appear.
+fn judge_text(text: &str) -> Option<SystemChange> {
     let mut driver = false;
     let mut kernel = false;
-    for words in command_segments(command) {
-        if words.is_empty() {
-            continue;
-        }
-        // grep and echo of these words only quote them, they do not run them.
-        if matches!(words[0].to_lowercase().as_str(), "grep" | "echo") {
-            continue;
-        }
-        if words.iter().any(|w| is_nvidia_run_file(w)) {
-            driver = true;
-            continue;
-        }
-        match classify(&words) {
+    for piece in split_simple_commands(text) {
+        match judge_simple(&piece) {
             Some(SystemChange::Driver) => driver = true,
             Some(SystemChange::Kernel) => kernel = true,
             None => {}
@@ -70,38 +79,212 @@ pub fn system_change(command: &str) -> Option<SystemChange> {
     }
 }
 
-/// The command texts worth judging: the whole command, or — when the command
-/// starts with `run_as_root` — each quoted argument after it (the reason and
-/// the real command). A leading `sudo` is skipped.
-fn command_segments(command: &str) -> Vec<Vec<String>> {
-    let groups = tokenize(command);
-    let start = usize::from(!groups.is_empty() && groups[0].words[0] == "sudo");
-    let groups = &groups[start..];
-    if groups.is_empty() {
-        return Vec::new();
+/// Split a command text into simple commands at `;`, `&&`, `||`, `|`, `&`
+/// and new lines, outside quotes. The `&` of a redirection (`2>&1`, `&>`)
+/// is not a separator.
+fn split_simple_commands(text: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut prev: Option<char> = None;
+    let mut it = text.char_indices().peekable();
+    while let Some((_, c)) = it.next() {
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == q {
+                quote = None;
+            }
+            prev = Some(c);
+            continue;
+        }
+        match c {
+            q @ ('"' | '\'') => {
+                quote = Some(q);
+                cur.push(c);
+            }
+            ';' | '\n' => {
+                parts.push(std::mem::take(&mut cur));
+            }
+            '&' => {
+                let next = it.peek().map(|&(_, ch)| ch);
+                if next == Some('&') {
+                    it.next();
+                    parts.push(std::mem::take(&mut cur));
+                } else if prev == Some('>') || next == Some('>') {
+                    // the & of a redirection: 2>&1 or &>file
+                    cur.push('&');
+                } else {
+                    parts.push(std::mem::take(&mut cur));
+                }
+            }
+            '|' => {
+                if it.peek().map(|&(_, ch)| ch) == Some('|') {
+                    it.next();
+                }
+                parts.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+        prev = Some(c);
     }
-    if groups[0].words[0] == "run_as_root" {
-        return groups[1..]
-            .iter()
-            .filter(|g| g.quoted)
-            .map(|g| g.words.clone())
-            .collect();
+    parts.push(cur);
+    parts
+}
+
+/// Judge one simple command text. None when it does not change the system.
+fn judge_simple(text: &str) -> Option<SystemChange> {
+    let groups = tokenize(text);
+    // Skip the prefix words: VAR=value words, and the wrappers with their
+    // options and the values of those options.
+    let mut i = 0;
+    while i < groups.len() {
+        let first = groups[i].words[0].clone();
+        if !groups[i].quoted && is_assignment(&first) {
+            i += 1;
+            continue;
+        }
+        let base = basename(&first);
+        if WRAPPERS.contains(&base.as_str()) {
+            i += 1;
+            while i < groups.len() && !groups[i].quoted && groups[i].words[0].starts_with('-') {
+                let opt = groups[i].words[0].clone();
+                i += 1;
+                if option_takes_value(&base, &opt) && !has_inline_value(&opt) && i < groups.len() {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        break;
     }
-    vec![groups
+    let rest = &groups[i..];
+    if rest.is_empty() {
+        return None;
+    }
+    let words: Vec<String> = rest
         .iter()
         .flat_map(|g| g.words.iter().cloned())
-        .collect()]
+        .collect();
+    let cmd = basename(&words[0]);
+    match cmd.as_str() {
+        "run_as_root" => {
+            let quoted: Vec<&Group> = rest[1..].iter().filter(|g| g.quoted).collect();
+            if !quoted.is_empty() {
+                // The first quoted text is the reason: it is never judged.
+                let mut driver = false;
+                let mut kernel = false;
+                for g in &quoted[1..] {
+                    match judge_text(&g.text) {
+                        Some(SystemChange::Driver) => driver = true,
+                        Some(SystemChange::Kernel) => kernel = true,
+                        None => {}
+                    }
+                }
+                return if driver {
+                    Some(SystemChange::Driver)
+                } else {
+                    kernel.then_some(SystemChange::Kernel)
+                };
+            }
+        }
+        "sh" | "bash" => {
+            // The script of `sh -c` / `bash -c` / `-lc` is a command text.
+            if rest.len() > 2 && matches!(rest[1].words[0].as_str(), "-c" | "-lc") {
+                return judge_text(&rest[2].text);
+            }
+        }
+        "grep" | "rg" | "echo" | "printf" => return None,
+        _ => {}
+    }
+    if words.iter().any(|w| is_nvidia_run_file(w)) {
+        return Some(SystemChange::Driver);
+    }
+    classify(&words)
+}
+
+/// Words before the real command that do not judge: the command word comes
+/// after them.
+const WRAPPERS: &[&str] = &[
+    "sudo",
+    "pkexec",
+    "env",
+    "nohup",
+    "nice",
+    "ionice",
+    "timeout",
+    "time",
+];
+
+/// Does this option of `wrapper` take the next word as its value?
+fn option_takes_value(wrapper: &str, opt: &str) -> bool {
+    if let Some(name) = opt.strip_prefix("--") {
+        let name = name.split('=').next().unwrap_or(name);
+        return match wrapper {
+            "sudo" => matches!(
+                name,
+                "user" | "group" | "host" | "prompt" | "role" | "type" | "command" | "chdir"
+            ),
+            "nice" => name == "adjustment",
+            "ionice" => matches!(name, "class" | "class-data"),
+            "timeout" => matches!(name, "signal" | "kill-after"),
+            "time" => matches!(name, "output" | "format"),
+            _ => false,
+        };
+    }
+    let Some(letter) = opt.strip_prefix('-').and_then(|o| o.chars().next()) else {
+        return false;
+    };
+    match wrapper {
+        "sudo" => matches!(letter, 'u' | 'g' | 'h' | 'p' | 'r' | 'R' | 't' | 'c' | 'a'),
+        "env" => matches!(letter, 'u' | 'C'),
+        "nice" => letter == 'n',
+        "ionice" => matches!(letter, 'c' | 'n'),
+        "timeout" => matches!(letter, 's' | 'k'),
+        "time" => matches!(letter, 'o' | 'f'),
+        _ => false,
+    }
+}
+
+/// Does the option word carry its own value (`-n5`, `--user=root`)?
+fn has_inline_value(opt: &str) -> bool {
+    if let Some(rest) = opt.strip_prefix("--") {
+        return rest.contains('=');
+    }
+    opt.strip_prefix('-')
+        .map(|o| o.chars().count() > 1)
+        .unwrap_or(false)
+}
+
+/// A `VAR=value` word: a name of letters, digits and underscores, then `=`.
+fn is_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The file name of a command word: `/usr/bin/apt` is `apt`, `apt` is `apt`.
+fn basename(word: &str) -> String {
+    std::path::Path::new(word)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| word.to_string())
 }
 
 /// One chunk of words of the command text, quoted or not.
 struct Group {
     words: Vec<String>,
     quoted: bool,
+    /// The raw text of the group: the content of the quotes without the
+    /// quote marks for a quoted group, the word itself for an unquoted one.
+    text: String,
 }
 
 /// Split the command text into word groups: unquoted words become one group
 /// each; each quoted string becomes one group holding its whitespace-
-/// separated words. Unterminated quotes run to the end of the text.
+/// separated words and its raw text. Unterminated quotes run to the end of
+/// the text.
 fn tokenize(command: &str) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     let mut cur = String::new();
@@ -121,7 +304,11 @@ fn tokenize(command: &str) -> Vec<Group> {
                 let words: Vec<String> =
                     quoted.split_whitespace().map(str::to_string).collect();
                 if !words.is_empty() {
-                    groups.push(Group { words, quoted: true });
+                    groups.push(Group {
+                        words,
+                        quoted: true,
+                        text: quoted,
+                    });
                 }
             }
             c if c.is_whitespace() => flush(&mut cur, &mut groups),
@@ -134,9 +321,11 @@ fn tokenize(command: &str) -> Vec<Group> {
 
 fn flush(cur: &mut String, groups: &mut Vec<Group>) {
     if !cur.is_empty() {
+        let word = std::mem::take(cur);
         groups.push(Group {
-            words: vec![std::mem::take(cur)],
+            words: vec![word.clone()],
             quoted: false,
+            text: word,
         });
     }
 }
@@ -159,7 +348,7 @@ const KERNEL_PACKAGES: &[&str] =
     &["linux-image", "linux-headers", "linux-modules", "linux-generic"];
 
 fn classify(words: &[String]) -> Option<SystemChange> {
-    match words[0].to_lowercase().as_str() {
+    match basename(&words[0]).to_lowercase().as_str() {
         "apt" | "apt-get" | "aptitude" => apt_change(words),
         "dpkg" => dpkg_change(words),
         "dkms" => dkms_change(words),
@@ -414,5 +603,32 @@ mod tests {
         is_none("echo \"apt install -y nvidia-driver-620\"");
         is_none("echo apt install nvidia-driver-620");
         is_none("echo NVIDIA-Linux-x86_64-550.90.07.run");
+    }
+
+    #[test]
+    fn the_real_forms_of_the_driver_commands_are_driver() {
+        // The command that really replaced the driver.
+        is_driver(
+            "/home/jkzero/.local/bin/run_as_root \"Instalar driver NVIDIA 620 y reiniciar\" \"apt install -y nvidia-driver-620 2>&1 | tail -30; echo ===VERIFICACION===; dpkg -l | grep nvidia; shutdown -r +2\"",
+        );
+        is_driver("cd /tmp && apt install -y nvidia-driver-620");
+        is_driver("DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-dkms-595-open");
+        is_driver("sudo -n apt install nvidia-driver-620");
+        is_driver("set -o pipefail; /usr/bin/apt install -y nvidia-driver-620 | tail -5");
+        is_driver("bash -c \"dkms remove nvidia/595.112.13 --all\"");
+    }
+
+    #[test]
+    fn the_kernel_command_behind_echo_is_kernel() {
+        is_kernel("echo start; apt purge linux-image-7.0.0-48-generic");
+    }
+
+    #[test]
+    fn the_lookalike_commands_are_none() {
+        is_none("cd /tmp && dpkg -l | grep nvidia");
+        is_none("run_as_root \"apt install nvidia-driver-620\" \"apt install -y vulkan-tools\"");
+        is_none("echo \"apt install nvidia-driver-620\" && ls");
+        is_none("git log | grep \"dkms install nvidia\"");
+        is_none("apt list --installed | grep linux-image");
     }
 }
