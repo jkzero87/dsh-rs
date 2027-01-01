@@ -48,7 +48,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::agent_loop::{
-    ApprovalOutcome, ApprovalRecord, DecidedBy, INTERRUPTED_STARTED, ToolOutcome, Tools,
+    ApprovalAskInfo, ApprovalMoment, ApprovalOutcome, ApprovalRecord, DecidedBy,
+    INTERRUPTED_STARTED, ToolOutcome, Tools,
 };
 use crate::approval::{Approver, AskOutcome};
 use crate::bash_output::{BashResult, Exit, Stream, render_bash};
@@ -1556,7 +1557,25 @@ impl LocalTools {
 
 impl Tools for LocalTools {
     fn call(&mut self, call: &ToolCall) -> ToolOutcome {
-        let (content, is_error, approvals) = self.dispatch(call);
+        let (content, is_error, approvals) = self.dispatch(call, None);
+        ToolOutcome {
+            content,
+            is_error,
+            approvals,
+        }
+    }
+
+    /// This task: the same call with the approval moments reported as they
+    /// happen — [`ApprovalMoment::Asked`] when the question is shown to the
+    /// user, [`ApprovalMoment::Decided`] when the answer arrives — so the
+    /// loop logs `approval/asked` and `approval/decided` at those two
+    /// moments and the wait for the answer is measurable in the log.
+    fn call_with_approval_moments(
+        &mut self,
+        call: &ToolCall,
+        on_moment: &mut dyn FnMut(ApprovalMoment<'_>),
+    ) -> ToolOutcome {
+        let (content, is_error, approvals) = self.dispatch(call, Some(on_moment));
         ToolOutcome {
             content,
             is_error,
@@ -1588,8 +1607,14 @@ impl LocalTools {
     /// One call, dispatched (piece 8 step 12): read/grep/glob run and
     /// report; bash/edit/write validate, pass the escalation gate, and run.
     /// Every failure is text for the model with `is_error` true; a ran call
-    /// is never an error.
-    fn dispatch(&mut self, call: &ToolCall) -> (String, bool, Vec<ApprovalRecord>) {
+    /// is never an error. `on_moment` (this task) reports the approval
+    /// moments as they happen; the non-escalating arms never ask, so they
+    /// ignore it.
+    fn dispatch(
+        &mut self,
+        call: &ToolCall,
+        on_moment: Option<&mut dyn FnMut(ApprovalMoment<'_>)>,
+    ) -> (String, bool, Vec<ApprovalRecord>) {
         match call.name.as_str() {
             "read" => {
                 let (content, is_error) = self.read(&call.arguments);
@@ -1608,7 +1633,7 @@ impl LocalTools {
                 (content, is_error, Vec::new())
             }
             "bash" | "edit" | "write" => match parse_object(&call.arguments) {
-                Ok(args) => self.escalated_tool(call, &args),
+                Ok(args) => self.escalated_tool(call, &args, on_moment),
                 Err(message) => (format!("Error: {message}"), true, Vec::new()),
             },
             // The job tools (piece: background commands): they read the
@@ -1642,6 +1667,7 @@ impl LocalTools {
         &mut self,
         call: &ToolCall,
         args: &Value,
+        mut on_moment: Option<&mut dyn FnMut(ApprovalMoment<'_>)>,
     ) -> (String, bool, Vec<ApprovalRecord>) {
         let plan = match call.name.as_str() {
             "bash" => self.bash_validate(args).map(ValidatedCall::Bash),
@@ -1683,17 +1709,21 @@ impl LocalTools {
                 dir.display(),
                 self.cwd.display()
             );
-            return (
-                text,
-                true,
-                vec![approval_record(
-                    &id,
-                    call,
-                    &reason,
-                    ApprovalOutcome::Rejected,
-                    DecidedBy::Judge("deny.protected-folder".to_string()),
-                )],
+            let record = approval_record(
+                &id,
+                call,
+                &reason,
+                ApprovalOutcome::Rejected,
+                DecidedBy::Judge("deny.protected-folder".to_string()),
             );
+            // No question reaches the user: both moments fire here, in
+            // order — the pair the loop wrote at the call's end before this
+            // task.
+            if let Some(report) = on_moment.as_mut() {
+                report(ApprovalMoment::Asked(&ApprovalAskInfo::from_record(&record)));
+                report(ApprovalMoment::Decided(&record));
+            }
+            return (text, true, vec![record]);
         }
         // The first try (piece: stop the first try): a widened bash call
         // that changes the NVIDIA driver or the kernel is not run, not
@@ -1713,17 +1743,21 @@ impl LocalTools {
                 "{} Not run. Before you ask again: check what is installed now, search the exact versions in English and in Chinese with --zh, and tell the user in your reply why this is needed and how to undo it. If the user already asked for exactly this, send the same command again.",
                 change.warning()
             );
-            return (
-                text,
-                true,
-                vec![approval_record(
-                    &id,
-                    call,
-                    &reason,
-                    ApprovalOutcome::Rejected,
-                    DecidedBy::Judge("deny.system-change-first-try".to_string()),
-                )],
+            let record = approval_record(
+                &id,
+                call,
+                &reason,
+                ApprovalOutcome::Rejected,
+                DecidedBy::Judge("deny.system-change-first-try".to_string()),
             );
+            // No question reaches the user: both moments fire here, in
+            // order — the pair the loop wrote at the call's end before this
+            // task.
+            if let Some(report) = on_moment.as_mut() {
+                report(ApprovalMoment::Asked(&ApprovalAskInfo::from_record(&record)));
+                report(ApprovalMoment::Decided(&record));
+            }
+            return (text, true, vec![record]);
         }
         // A widened request: the guard judge decides first. The reason is
         // dsh's audit format; the judge parses the mode back out of it.
@@ -1741,11 +1775,18 @@ impl LocalTools {
             // without a user ask (dsh's allow rules, e.g. a write inside
             // $HOME), and the record says the judge decided.
             dsh_guard::Verdict::Allow { rule } => {
-                let approvals = vec![approval_record(
+                let record = approval_record(
                     &id, call, &reason, ApprovalOutcome::AllowedOnce, DecidedBy::Judge(rule),
-                )];
+                );
+                // No question reaches the user: both moments fire here, in
+                // order — the pair the loop wrote at the call's end before
+                // this task.
+                if let Some(report) = on_moment.as_mut() {
+                    report(ApprovalMoment::Asked(&ApprovalAskInfo::from_record(&record)));
+                    report(ApprovalMoment::Decided(&record));
+                }
                 let (content, is_error) = self.run_validated(&plan, true, &call.id);
-                (content, is_error, approvals)
+                (content, is_error, vec![record])
             }
             // The judge defers: the approver answers.
             dsh_guard::Verdict::Defer { rule } => {
@@ -1759,6 +1800,18 @@ impl LocalTools {
                     call_id: &call.id,
                     arguments: args,
                 };
+                // This task: the question is about to reach the user —
+                // `approval/asked` rides this moment and the wait for the
+                // answer starts here; `approval/decided` rides the moment
+                // the answer arrives, in every branch below.
+                if let Some(report) = on_moment.as_mut() {
+                    report(ApprovalMoment::Asked(&ApprovalAskInfo {
+                        id: id.clone(),
+                        tool_name: call.name.clone(),
+                        call_id: call.id.clone(),
+                        reason: reason.clone(),
+                    }));
+                }
                 match self.approver.ask(&ask) {
                     // The answerer allowed this call: `allowed-once` over the
                     // wire, `y` at a terminal. An `allowed-turn` answer also
@@ -1766,29 +1819,36 @@ impl LocalTools {
                     // turn grant inside `ask` — and the record of the
                     // creating answer is the user's decision, as dsh's is.
                     AskOutcome::Allowed | AskOutcome::AllowedTurn => {
-                        let approvals = vec![approval_record(
+                        let record = approval_record(
                             &id,
                             call,
                             &reason,
                             ApprovalOutcome::AllowedOnce,
                             DecidedBy::User,
-                        )];
+                        );
+                        // The answer arrived: `approval/decided` rides it.
+                        if let Some(report) = on_moment.as_mut() {
+                            report(ApprovalMoment::Decided(&record));
+                        }
                         let (content, is_error) = self.run_validated(&plan, true, &call.id);
-                        (content, is_error, approvals)
+                        (content, is_error, vec![record])
                     }
                     // An active turn grant covered this ask: no wire request
                     // went out, the call runs, and the pair is still logged —
                     // decided by the grant, not by a new answer.
                     AskOutcome::Covered => {
-                        let approvals = vec![approval_record(
+                        let record = approval_record(
                             &id,
                             call,
                             &reason,
                             ApprovalOutcome::AllowedOnce,
                             DecidedBy::TurnGrant,
-                        )];
+                        );
+                        if let Some(report) = on_moment.as_mut() {
+                            report(ApprovalMoment::Decided(&record));
+                        }
                         let (content, is_error) = self.run_validated(&plan, true, &call.id);
-                        (content, is_error, approvals)
+                        (content, is_error, vec![record])
                     }
                     AskOutcome::Rejected if self.approver_reaches_user => {
                         // dsh's rejection text (escalation.ts): the call stays
@@ -1802,17 +1862,17 @@ impl LocalTools {
                         let text = format!(
                             "Error: the user rejected escalating this {subject} to \"{mode}\"; it stays denied, so stop and explain instead of working around it"
                         );
-                        (
-                            text,
-                            true,
-                            vec![approval_record(
-                                &id,
-                                call,
-                                &reason,
-                                ApprovalOutcome::Rejected,
-                                DecidedBy::User,
-                            )],
-                        )
+                        let record = approval_record(
+                            &id,
+                            call,
+                            &reason,
+                            ApprovalOutcome::Rejected,
+                            DecidedBy::User,
+                        );
+                        if let Some(report) = on_moment.as_mut() {
+                            report(ApprovalMoment::Decided(&record));
+                        }
+                        (text, true, vec![record])
                     }
                     AskOutcome::Rejected => {
                         // dsh's unavailable text (escalation.ts): without an
@@ -1820,17 +1880,17 @@ impl LocalTools {
                         let text = format!(
                             "Error: sandbox escalation to \"{mode}\" requires approval, but no approval channel is available"
                         );
-                        (
-                            text,
-                            true,
-                            vec![approval_record(
-                                &id,
-                                call,
-                                &reason,
-                                ApprovalOutcome::Unavailable,
-                                DecidedBy::NoTerminal,
-                            )],
-                        )
+                        let record = approval_record(
+                            &id,
+                            call,
+                            &reason,
+                            ApprovalOutcome::Unavailable,
+                            DecidedBy::NoTerminal,
+                        );
+                        if let Some(report) = on_moment.as_mut() {
+                            report(ApprovalMoment::Decided(&record));
+                        }
+                        (text, true, vec![record])
                     }
                 }
             }

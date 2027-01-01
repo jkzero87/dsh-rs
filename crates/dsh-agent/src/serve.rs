@@ -161,8 +161,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::agent_loop::{
-    DeltaAttachment, DeltaChannel, Model, RetryRecord, SessionLog, StopState, ToolOutcome, Tools,
-    TurnEnd, run_logged_interruptible,
+    ApprovalMoment, DeltaAttachment, DeltaChannel, Model, RetryRecord, SessionLog, StopState,
+    ToolOutcome, Tools, TurnEnd, run_logged_interruptible,
 };
 use crate::approval::{Approver, AskOutcome, DenyAllApprover, EscalationAsk};
 use crate::compaction::{
@@ -3325,6 +3325,17 @@ struct PulseTools<T: Tools> {
 
 impl<T: Tools> Tools for PulseTools<T> {
     fn call(&mut self, call: &ToolCall) -> ToolOutcome {
+        self.call_with_approval_moments(call, &mut |_| {})
+    }
+
+    /// Forward to the inner tools, so the approval moments of an escalated
+    /// call reach the loop as they happen (this task); the pulse phase still
+    /// rides the whole call.
+    fn call_with_approval_moments(
+        &mut self,
+        call: &ToolCall,
+        on_moment: &mut dyn FnMut(ApprovalMoment<'_>),
+    ) -> ToolOutcome {
         // The detail: the call's name and its description, at most
         // [`PULSE_DETAIL_MAX`] characters. A call without a description
         // carries its name alone.
@@ -3348,7 +3359,7 @@ impl<T: Tools> Tools for PulseTools<T> {
             pulse.enter(PulsePhase::Tool);
             pulse.detail = truncate_chars(&detail, PULSE_DETAIL_MAX);
         }
-        self.inner.call(call)
+        self.inner.call_with_approval_moments(call, on_moment)
     }
 
     fn drain_job_events(&mut self) -> Vec<(String, Value)> {

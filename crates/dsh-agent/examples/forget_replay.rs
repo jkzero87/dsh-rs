@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use dsh_agent::agent_loop::{ApprovalRecord, RetryRecord, SessionLog, TurnEnd};
+use dsh_agent::agent_loop::{ApprovalAskInfo, ApprovalRecord, RetryRecord, SessionLog, TurnEnd};
 use dsh_agent::compaction::{Batch, Compactor, DEFAULT_COMPACT_AT, Summarizer};
 use dsh_agent::conversation::Conversation;
 use dsh_agent::forget::NOTES_MODE;
@@ -84,7 +84,7 @@ impl SessionLog for Fold {
     fn assistant_message(&mut self, _: u64, _: u64, _: &Turn) {}
     fn tool_call(&mut self, _: u64, _: u64, _: &ToolCall) {}
     fn tool_result(&mut self, _: u64, _: u64, _: &str, _: &str, _: bool) {}
-    fn approval_asked(&mut self, _: &ApprovalRecord) {}
+    fn approval_asked(&mut self, _: &ApprovalAskInfo) {}
     fn approval_decided(&mut self, _: &ApprovalRecord) {}
     fn compaction_start(&mut self, _: u64, _: &str) {}
     fn compaction_summary(

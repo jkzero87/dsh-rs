@@ -61,7 +61,7 @@ use dsh_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::agent_loop::{ApprovalRecord, DecidedBy, RetryRecord, SessionLog, TurnEnd};
+use crate::agent_loop::{ApprovalAskInfo, ApprovalRecord, DecidedBy, RetryRecord, SessionLog, TurnEnd};
 use crate::conversation::{split_tokens, ContextParts};
 use crate::ToolCall;
 use crate::compaction::Batch;
@@ -800,17 +800,20 @@ impl SessionLog for SessionWriter {
         );
     }
 
-    fn approval_asked(&mut self, record: &ApprovalRecord) {
+    fn approval_asked(&mut self, ask: &ApprovalAskInfo) {
         // dsh's approval/asked shape (user-approval/src/index.ts): the id,
         // the tool name, the call id the ask attaches to, and the audit
-        // reason. dsh-rs always has a call id and a reason.
+        // reason. dsh-rs always has a call id and a reason. This task: the
+        // event is written at the moment the question is shown to the user,
+        // not at the call's end, so the wait for the answer is the gap to
+        // the `approval/decided` that follows it.
         let keys: Vec<String> =
             ["id", "toolName", "callId", "reason"].iter().map(|k| k.to_string()).collect();
         let data = ApprovalAskedData {
-            id: record.id.clone(),
-            tool_name: record.tool_name.clone(),
-            call_id: Some(record.call_id.clone()),
-            reason: Some(record.reason.clone()),
+            id: ask.id.clone(),
+            tool_name: ask.tool_name.clone(),
+            call_id: Some(ask.call_id.clone()),
+            reason: Some(ask.reason.clone()),
             extra: Extra::new(),
             keys: keys.clone(),
         };

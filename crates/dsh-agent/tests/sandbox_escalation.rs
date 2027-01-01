@@ -16,6 +16,7 @@ use dsh_agent::conversation::Conversation;
 use dsh_agent::live::OpeningMessage;
 use dsh_agent::local_tools::LocalTools;
 use dsh_agent::session_log::{SessionWriter, WriterOptions};
+use dsh_agent::session_store::replay_log;
 use dsh_agent::{Message, RequestHead, ToolCall};
 use dsh_llm::{Block, Turn};
 use dsh_protocol::{EventData, Record, parse_line};
@@ -25,6 +26,8 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A temp folder that removes itself when the test ends, even on failure.
@@ -556,4 +559,281 @@ fn read_log(file: &Path) -> (dsh_protocol::SessionHeader, Vec<dsh_protocol::Even
         })
         .collect();
     (header, events)
+}
+
+/// LocalTools and SessionWriter are not Send (the approver box, the job
+/// registry, the listener box, the notebook Rc); the loop thread of test 7
+/// owns them alone — the wrapper only tells the compiler.
+struct LoopState {
+    tools: LocalTools,
+    writer: SessionWriter,
+}
+unsafe impl Send for LoopState {}
+
+/// The loop run of test 7, as a plain function so the spawned closure
+/// captures the (Send) [`LoopState`] whole, not its !Send fields.
+fn run_held_loop(
+    state: &mut LoopState,
+    conversation: &mut Conversation,
+    model: &mut ScriptedModel,
+    opening: &[OpeningMessage],
+) -> Result<Stop, String> {
+    let outcome = run_logged(conversation, model, &mut state.tools, 10, opening, &mut state.writer);
+    outcome.map(|outcome| outcome.stop)
+}
+
+/// An approver that holds the answer back (this task): it signals the test
+/// thread that the question is shown and blocks until the test answers, so
+/// the loop thread parks inside the ask while the answer waits.
+struct HeldApprover {
+    question_tx: mpsc::Sender<()>,
+    answer_rx: mpsc::Receiver<()>,
+}
+
+impl Approver for HeldApprover {
+    fn ask(&mut self, _ask: &EscalationAsk) -> AskOutcome {
+        // The question is shown now: signal the test, then wait for the
+        // answer. The wait is what `approval/asked` → `approval/decided`
+        // must measure.
+        let _ = self.question_tx.send(());
+        match self.answer_rx.recv() {
+            Ok(()) => AskOutcome::Allowed,
+            Err(_) => AskOutcome::Rejected,
+        }
+    }
+}
+
+/// Test 7 (this task): the answer held back. `approval/asked` is already in
+/// the log when the question is shown and `approval/decided` is not; the
+/// decided event comes after the answer arrives, and the pair still sits
+/// between tool/call and tool/result. The waits are event-driven: the test
+/// waits for the question signal, never for time.
+#[test]
+fn held_answer_leaves_asked_in_the_log_before_the_answer() {
+    let root = tmp_root("held-answer");
+    let dir = workspace("escalation-held-answer");
+    let target = tmp_target("held-answer");
+
+    let (question_tx, question_rx) = mpsc::channel();
+    let (answer_tx, answer_rx) = mpsc::channel();
+    let approver = HeldApprover { question_tx, answer_rx };
+
+    let mut conversation = Conversation::new(&head());
+    let opening = vec![OpeningMessage {
+        text: "write a file outside the workspace".to_string(),
+        kind: "user",
+    }];
+    for message in &opening {
+        let text = &message.text;
+        conversation.push(&Message::User(text.clone()));
+    }
+
+    let arguments = escalation_args(&target, "x");
+    // The model pops from the back: the tool turn first in the list.
+    let mut model = ScriptedModel {
+        turns: vec![
+            turn("end_turn", vec![Block::Text("done".to_string())]),
+            turn("tool_use", vec![Block::ToolCall {
+                id: "w1".to_string(),
+                name: "write".to_string(),
+                arguments: arguments.to_string(),
+            }]),
+        ],
+    };
+
+    let writer = SessionWriter::open(WriterOptions {
+        sessions_root: Some(&root),
+        cwd: Path::new("/home/jkzero/dsh-rs"),
+        model: "qwen4-35b-a3b-nvfp4",
+        reasoning_effort: "low",
+        max_completion_tokens: 32768,
+        session_id: None,
+    });
+    let log_path = writer.path().expect("the log is open").to_path_buf();
+
+    // The wrapper is built here, outside the closure: the closure captures
+    // the (Send) wrapper whole, through the plain function above.
+    let mut state = LoopState {
+        tools: LocalTools::with_scripted_approver(dir.to_path_buf(), Box::new(approver)),
+        writer,
+    };
+    let handle = thread::spawn(move || {
+        run_held_loop(&mut state, &mut conversation, &mut model, &opening)
+    });
+
+    // The question reached the approver: `approval/asked` is in the log
+    // already and `approval/decided` is not — the answer is still held.
+    question_rx.recv().expect("the question was shown");
+    let (_, events) = read_log(&log_path);
+    let kinds: Vec<&str> = events.iter().map(|event| event.ty.as_str()).collect();
+    assert!(
+        kinds.contains(&"tool/call") && kinds.contains(&"approval/asked"),
+        "the call and the ask are in the log before the answer: {kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&"approval/decided") && !kinds.contains(&"tool/result"),
+        "the decided event waits for the answer: {kinds:?}"
+    );
+
+    // The answer arrives: the loop goes on and finishes.
+    answer_tx.send(()).expect("the answer was delivered");
+    let stop = handle.join().expect("the loop thread finished").expect("the loop runs");
+    assert_eq!(stop, Stop::Finished);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "x", "the write ran");
+
+    // The finished log: the pair keeps dsh's order, asked before decided.
+    let (_, events) = read_log(&log_path);
+    let kinds: Vec<&str> = events.iter().map(|event| event.ty.as_str()).collect();
+    let call_at = kinds.iter().position(|kind| *kind == "tool/call").expect("tool/call");
+    let asked_at = kinds
+        .iter()
+        .position(|kind| *kind == "approval/asked")
+        .expect("approval/asked");
+    let decided_at = kinds
+        .iter()
+        .position(|kind| *kind == "approval/decided")
+        .expect("approval/decided");
+    let result_at = kinds.iter().position(|kind| *kind == "tool/result").expect("tool/result");
+    assert!(
+        call_at < asked_at && asked_at < decided_at && decided_at < result_at,
+        "the pair sits between tool/call and tool/result, asked before decided: {kinds:?}"
+    );
+
+    let asked = match &events[asked_at].data {
+        EventData::ApprovalAsked(data) => data,
+        other => panic!("the asked event is not approval/asked: {other:?}"),
+    };
+    let decided = match &events[decided_at].data {
+        EventData::ApprovalDecided(data) => data,
+        other => panic!("the decided event is not approval/decided: {other:?}"),
+    };
+    assert_eq!(asked.id, decided.id, "the pair shares one id");
+    assert_eq!(decided.outcome, "allowed-once");
+    assert_eq!(
+        decided.extra.get("decidedBy").and_then(Value::as_str),
+        Some("user"),
+        "the user decided"
+    );
+    let _ = fs::remove_file(&target);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Writes one hand-crafted session log under `root/<key>/<dir>/`, each line
+/// JSON plus a newline, and returns the path.
+fn write_log(root: &Path, key: &str, dir: &str, lines: &[Value]) -> PathBuf {
+    let dir = root.join(key).join(dir);
+    fs::create_dir_all(&dir).expect("the session directory");
+    let path = dir.join("session.v4.jsonl");
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&serde_json::to_string(line).expect("the line serializes"));
+        text.push('\n');
+    }
+    fs::write(&path, text).expect("the log writes");
+    path
+}
+
+/// The header line of a hand-crafted log.
+fn header_line(id: &str, created_at: u64, cwd: &Path) -> Value {
+    json!({
+        "type": "session", "version": 4, "id": id,
+        "createdAt": created_at, "cwd": cwd.to_string_lossy(),
+        "isSeeded": false, "delegationDepth": 0,
+    })
+}
+
+/// The conversation as a comparable shape: `Message` has no `PartialEq`.
+fn conversation_shape(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .map(|message| match message {
+            Message::User(text) => format!("user:{text}"),
+            Message::Assistant { content, tool_calls, .. } => format!(
+                "assistant:{content:?}:{}",
+                tool_calls
+                    .iter()
+                    .map(|call| call.id.clone())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Message::ToolResult { content, tool_call_id } => {
+                format!("tool:{tool_call_id}:{content}")
+            }
+        })
+        .collect()
+}
+
+/// Test 8 (this task): a session that stopped while its question was open
+/// leaves the log ending in `approval/asked` — no `approval/decided`, no
+/// tool result. Opening and resuming it works as it does today for a call
+/// without a result: the replay rebuilds the same conversation as the twin
+/// log that ends at `tool/call`, and the open tail closes the started call
+/// exactly like it.
+#[test]
+fn a_log_ending_in_approval_asked_resumes_like_a_call_without_a_result() {
+    let root = tmp_root("resume-open-ask");
+    let dir = workspace("escalation-resume-open-ask");
+    let cwd = Path::new("/home/jkzero/dsh-rs");
+    let arguments = "{\"file_path\":\"/tmp/x.txt\",\"content\":\"x\"}";
+    let base = [
+        header_line("session-killed", 1_700_000_000_000, cwd),
+        json!({"type": "turn/start", "seq": 0, "time": 1, "data": {"turn": 1}}),
+        json!({"type": "step/start", "seq": 1, "time": 1, "data": {"turn": 1, "step": 1}}),
+        json!({"type": "user/message", "seq": 2, "time": 1, "data": {
+            "content": [{"type": "text", "text": "hello open ask world"}],
+            "source": {"kind": "user"},
+            "role": "user",
+            "id": "msg-1",
+        }}),
+        json!({"type": "assistant/message", "seq": 3, "time": 1, "data": {
+            "turn": 1, "step": 1,
+            "stream": [],
+            "message": {"role": "assistant", "content": [
+                {"type": "tool-call", "id": "call-9", "name": "write",
+                 "arguments": arguments},
+            ]},
+        }}),
+        json!({"type": "tool/call", "seq": 4, "time": 1, "data": {
+            "turn": 1, "step": 1, "callId": "call-9", "name": "write",
+            "arguments": arguments
+        }}),
+    ];
+    // The twin: the log ends at `tool/call` — the call without a result.
+    let twin = write_log(&root, "proj-key", "session-twin", &base);
+    // The open ask: the same log with `approval/asked` as the last event.
+    let asked = json!({"type": "approval/asked", "seq": 5, "time": 1, "data": {
+        "id": "approval-9", "toolName": "write", "callId": "call-9",
+        "reason": "escalate sandbox to danger-full-access: the test needs a file outside the workspace"
+    }});
+    let mut open_lines = base.to_vec();
+    open_lines.push(asked);
+    let open = write_log(&root, "proj-key", "session-open-ask", &open_lines);
+
+    let twin_replay = replay_log(&twin).expect("the twin log replays");
+    let open_replay = replay_log(&open).expect("a log ending in approval/asked replays");
+
+    // The open tail closes the started call exactly as it does today for a
+    // call without a result.
+    assert_eq!(open_replay.closers.len(), 1, "one dangling call");
+    assert_eq!(open_replay.closers[0].call_id, "call-9");
+    assert!(open_replay.closers[0].started, "the tool/call marked the call started");
+    assert_eq!((open_replay.closers[0].turn, open_replay.closers[0].step), (1, 1));
+    assert_eq!(
+        conversation_shape(&open_replay.messages),
+        conversation_shape(&twin_replay.messages),
+        "the asked event adds nothing to the conversation"
+    );
+    assert_eq!(open_replay.kinds, twin_replay.kinds);
+    assert_eq!(
+        (open_replay.open_turn, open_replay.open_step),
+        (twin_replay.open_turn, twin_replay.open_step),
+        "the log still ends inside the turn"
+    );
+    assert_eq!(open_replay.last_turn, twin_replay.last_turn);
+    // The asked event is a real event: the resumed writer continues after
+    // it, like any other last event of a killed log.
+    assert_eq!(open_replay.last_seq, twin_replay.last_seq + 1);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&root);
 }

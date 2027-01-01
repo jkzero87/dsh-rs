@@ -12,8 +12,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use dsh_agent::agent_loop::{
-    ApprovalRecord, Model, RetryRecord, SessionLog, Stop, ToolOutcome, Tools, TurnEnd, run_logged,
-    run_logged_compacting,
+    ApprovalAskInfo, ApprovalRecord, Model, RetryRecord, SessionLog, Stop, ToolOutcome, Tools,
+    TurnEnd, run_logged, run_logged_compacting,
 };
 use dsh_agent::compaction::{
     CHECKPOINT_PREAMBLE, COMPACTION_RETRIES, Compactor, CompactNow, CONTEXT_WINDOW, MASK_HEAD_CHARS,
@@ -236,7 +236,7 @@ impl SessionLog for CountingLog {
     fn tool_result(&mut self, _turn: u64, _step: u64, _call_id: &str, _content: &str, _is_error: bool) {
         self.events.push("tool/result".to_string());
     }
-    fn approval_asked(&mut self, _record: &ApprovalRecord) {
+    fn approval_asked(&mut self, _ask: &ApprovalAskInfo) {
         self.events.push("approval/asked".to_string());
     }
     fn approval_decided(&mut self, _record: &ApprovalRecord) {

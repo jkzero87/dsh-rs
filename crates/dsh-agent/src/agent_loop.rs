@@ -143,6 +143,27 @@ pub const INTERRUPTED_NOT_STARTED: &str = "The tool call was interrupted before 
 pub trait Tools {
     fn call(&mut self, call: &ToolCall) -> ToolOutcome;
 
+    /// This task: the same call with the escalation approval moments
+    /// reported through `on_moment` as they happen — [`ApprovalMoment::Asked`]
+    /// when the question is shown to the user, [`ApprovalMoment::Decided`]
+    /// when the answer arrives — so the loop logs `approval/asked` and
+    /// `approval/decided` at those two moments and the wait for the answer
+    /// is measurable in the log. The default runs [`Tools::call`] and
+    /// reports every record it returns as one asked/decided pair each, at
+    /// the call's end, as before this task.
+    fn call_with_approval_moments(
+        &mut self,
+        call: &ToolCall,
+        on_moment: &mut dyn FnMut(ApprovalMoment<'_>),
+    ) -> ToolOutcome {
+        let outcome = self.call(call);
+        for record in &outcome.approvals {
+            on_moment(ApprovalMoment::Asked(&ApprovalAskInfo::from_record(record)));
+            on_moment(ApprovalMoment::Decided(record));
+        }
+        outcome
+    }
+
     /// The job lifecycle events the last call queued (piece: background
     /// commands): dsh logs `job/registered` at the start of a job and
     /// `job/settled` at its settlement; an implementation with a job registry
@@ -255,6 +276,50 @@ pub struct ApprovalRecord {
     pub decided_by: DecidedBy,
 }
 
+/// The audit fields of one escalation ask, as they stand when the question
+/// is shown to the user (this task): the id, the tool, the call and the
+/// reason. `approval/asked` carries them; `approval/decided` completes the
+/// pair with the outcome ([`ApprovalRecord`]).
+pub struct ApprovalAskInfo {
+    /// The approval id, a v4 uuid shared by the asked and decided events.
+    pub id: String,
+    /// The tool name the escalation was asked for.
+    pub tool_name: String,
+    /// The tool-call id the approval attaches to.
+    pub call_id: String,
+    /// The audit reason: `escalate sandbox to <mode>: <justification>`.
+    pub reason: String,
+}
+
+impl ApprovalAskInfo {
+    /// The ask fields of a record that already carries them: the loop's
+    /// default reports a record as one asked/decided pair, and a tool's
+    /// no-question branches build the pair from the record they have.
+    pub fn from_record(record: &ApprovalRecord) -> Self {
+        ApprovalAskInfo {
+            id: record.id.clone(),
+            tool_name: record.tool_name.clone(),
+            call_id: record.call_id.clone(),
+            reason: record.reason.clone(),
+        }
+    }
+}
+
+/// The two audit moments of one escalation ask, as a tool reports them to
+/// the loop while its call runs (this task): [`ApprovalMoment::Asked`] when
+/// the question is shown to the user and [`ApprovalMoment::Decided`] when
+/// the answer arrives. The loop logs each where it happens, so the wait for
+/// the answer is the gap between the two events, and a session that stops
+/// while a question is open leaves `approval/asked` with no
+/// `approval/decided`.
+pub enum ApprovalMoment<'a> {
+    /// The question is shown to the user: log `approval/asked`.
+    Asked(&'a ApprovalAskInfo),
+    /// The answer arrived (or the decision was made without a question):
+    /// log `approval/decided`.
+    Decided(&'a ApprovalRecord),
+}
+
 /// The session-log side of the loop: one method per event dsh records while
 /// the loop runs, called at the point dsh records it (agent.ts: turn/start
 /// before the step loop, step/start before each model call, the inbox user
@@ -303,10 +368,12 @@ pub trait SessionLog {
         content: &str,
         is_error: bool,
     );
-    /// The escalation approval pair (piece 8 step 12): called for every
-    /// [`ApprovalRecord`] a tool call produced, asked first, decided second,
-    /// between the call's `tool/call` and `tool/result`.
-    fn approval_asked(&mut self, record: &ApprovalRecord);
+    /// The escalation approval pair (piece 8 step 12, this task): `asked`
+    /// is called at the moment the question is shown to the user and
+    /// `decided` at the moment the answer arrives, both between the call's
+    /// `tool/call` and `tool/result`; a session that stops while a question
+    /// is open leaves `asked` with no `decided`.
+    fn approval_asked(&mut self, ask: &ApprovalAskInfo);
     fn approval_decided(&mut self, record: &ApprovalRecord);
     /// The compaction transaction (piece 9): `compaction/start` before the
     /// summarization call, `compaction/summary` with the checkpoint that
@@ -1262,16 +1329,18 @@ fn run_logged_inner(
                         });
                     }
                     log.tool_call(turn, step, call);
-                    let outcome = tools.call(call);
-                    // The escalation audit pair (piece 8 step 12): dsh logs
-                    // approval/asked before the decision and
-                    // approval/decided after it; both ride the call they
-                    // belong to, so the pair goes between tool/call and
-                    // tool/result.
-                    for approval in &outcome.approvals {
-                        log.approval_asked(approval);
-                        log.approval_decided(approval);
-                    }
+                    // The escalation audit pair (piece 8 step 12, this
+                    // task): the tool reports the ask moments as they
+                    // happen — approval/asked when the question is shown to
+                    // the user, approval/decided when the answer arrives —
+                    // so the pair still goes between tool/call and
+                    // tool/result, and the wait for the answer is the gap
+                    // between the two events.
+                    let mut on_moment = |moment: ApprovalMoment<'_>| match moment {
+                        ApprovalMoment::Asked(info) => log.approval_asked(info),
+                        ApprovalMoment::Decided(record) => log.approval_decided(record),
+                    };
+                    let outcome = tools.call_with_approval_moments(call, &mut on_moment);
                     // Job lifecycle events (piece: background commands): dsh
                     // logs job/registered at the start of a job and
                     // job/settled at its settlement, between the call and
@@ -1475,7 +1544,7 @@ impl SessionLog for SilentLog {
         _is_error: bool,
     ) {
     }
-    fn approval_asked(&mut self, _record: &ApprovalRecord) {}
+    fn approval_asked(&mut self, _ask: &ApprovalAskInfo) {}
     fn approval_decided(&mut self, _record: &ApprovalRecord) {}
     fn compaction_start(&mut self, _turn: u64, _compaction_id: &str) {}
     fn compaction_summary(

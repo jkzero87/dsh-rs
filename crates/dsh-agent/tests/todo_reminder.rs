@@ -12,8 +12,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use dsh_agent::agent_loop::{
-    ApprovalRecord, Model, RetryRecord, SessionLog, Stop, ToolOutcome, Tools, TurnEnd,
-    run_logged, run_logged_compacting,
+    ApprovalAskInfo, ApprovalRecord, Model, RetryRecord, SessionLog, Stop, ToolOutcome, Tools,
+    TurnEnd, run_logged, run_logged_compacting,
 };
 use dsh_agent::compaction::{Compactor, Summarizer};
 use dsh_agent::conversation::Conversation;
@@ -250,7 +250,7 @@ impl SessionLog for TimelineLog {
         _is_error: bool,
     ) {
     }
-    fn approval_asked(&mut self, _record: &ApprovalRecord) {}
+    fn approval_asked(&mut self, _ask: &ApprovalAskInfo) {}
     fn approval_decided(&mut self, _record: &ApprovalRecord) {}
     fn job_event(&mut self, _ty: &str, _data: &Value) {}
     fn compaction_start(&mut self, _turn: u64, _compaction_id: &str) {}

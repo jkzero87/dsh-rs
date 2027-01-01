@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use serde_json::Value;
 
-use crate::agent_loop::{ToolOutcome, Tools};
+use crate::agent_loop::{ApprovalMoment, ToolOutcome, Tools};
 use crate::todo::{
     TodoReminderConfig, parse_todos, render_reminder, todo_write_error, todo_write_result,
     TodoState, TODO_WRITE_NAME,
@@ -91,6 +91,19 @@ impl<T: Tools> Tools for TodoTools<T> {
             return self.todo_write(call);
         }
         self.inner.call(call)
+    }
+
+    /// Forward to the inner tools, so the approval moments of an escalated
+    /// call reach the loop as they happen (this task).
+    fn call_with_approval_moments(
+        &mut self,
+        call: &ToolCall,
+        on_moment: &mut dyn FnMut(ApprovalMoment<'_>),
+    ) -> ToolOutcome {
+        if call.name == TODO_WRITE_NAME {
+            return self.todo_write(call);
+        }
+        self.inner.call_with_approval_moments(call, on_moment)
     }
 
     fn drain_job_events(&mut self) -> Vec<(String, Value)> {

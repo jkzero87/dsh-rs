@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dsh_llm::Turn;
 
-use crate::agent_loop::{DeltaAttachment, Model, RetryRecord, ToolOutcome, Tools};
+use crate::agent_loop::{ApprovalMoment, DeltaAttachment, Model, RetryRecord, ToolOutcome, Tools};
 use crate::compaction::{self, Summarizer};
 use crate::conversation::Conversation;
 use crate::escalation;
@@ -460,6 +460,17 @@ impl TimedTools {
 
 impl Tools for TimedTools {
     fn call(&mut self, call: &ToolCall) -> ToolOutcome {
+        self.call_with_approval_moments(call, &mut |_| {})
+    }
+
+    /// Forward to the inner tools, so the approval moments of an escalated
+    /// call reach the loop as they happen (this task); the step timing still
+    /// rides the whole call.
+    fn call_with_approval_moments(
+        &mut self,
+        call: &ToolCall,
+        on_moment: &mut dyn FnMut(ApprovalMoment<'_>),
+    ) -> ToolOutcome {
         // stdin closed: stop before the next tool step. The call never
         // runs; the text goes back to the model, and the loop's next model
         // call stops the turn with the turn end logged.
@@ -471,7 +482,7 @@ impl Tools for TimedTools {
             };
         }
         let started = Instant::now();
-        let result = self.inner.call(call);
+        let result = self.inner.call_with_approval_moments(call, on_moment);
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.totals.borrow_mut().tool_ms += elapsed_ms;
         let mut state = self.shared.borrow_mut();

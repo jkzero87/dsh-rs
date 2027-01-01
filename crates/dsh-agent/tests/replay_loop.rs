@@ -3,8 +3,8 @@
 //! request the loop produces must equal dsh's recorded request byte for byte.
 
 use dsh_agent::agent_loop::{
-    ApprovalRecord, Model, RetryRecord, SessionLog, Stop, ToolOutcome, Tools, TurnEnd, run,
-    run_logged, run_logged_from,
+    ApprovalAskInfo, ApprovalRecord, Model, RetryRecord, SessionLog, Stop, ToolOutcome, Tools,
+    TurnEnd, run, run_logged, run_logged_from,
 };
 use dsh_agent::conversation::Conversation;
 use dsh_agent::session_log::{SessionWriter, WriterOptions};
@@ -313,7 +313,7 @@ impl SessionLog for CapturingLog {
     }
     fn tool_call(&mut self, _turn: u64, _step: u64, _call: &ToolCall) {}
     fn tool_result(&mut self, _turn: u64, _step: u64, _call_id: &str, _content: &str, _is_error: bool) {}
-    fn approval_asked(&mut self, _record: &ApprovalRecord) {}
+    fn approval_asked(&mut self, _ask: &ApprovalAskInfo) {}
     fn approval_decided(&mut self, _record: &ApprovalRecord) {}
     fn compaction_start(&mut self, _turn: u64, _compaction_id: &str) {}
     fn compaction_summary(
