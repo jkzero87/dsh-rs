@@ -1,4 +1,5 @@
 use super::*;
+use super::pair_test::AgentsHomeLock;
 
 /// Attach-button task (Juan 2026-12-25): the "+ Attach" button wears the
 /// chip — its height equals the effort control's height in both cards, the
@@ -729,6 +730,132 @@ async fn the_model_control_says_which_action_failed(cx: &mut TestAppContext) {
         Some("Could not stop"),
         "a failed stop must say \"Could not stop\", never \"Could not start\""
     );
+}
+
+/// The model menu lines task (Juan 2027-01-01): with a list of two models
+/// and Swift up, the menu offers "Change to Libre"; a click on it calls
+/// the change — seen through the fake scripts and the model file: the
+/// change stops what is mounted (`chao`), writes the chosen path to the
+/// model file and starts. The scripts are the fakes of the agents change,
+/// pointed at by the home override — no real script ever runs.
+#[gpui_kit::test]
+async fn the_menu_click_on_change_to_libre_mounts_the_model(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _lock = AgentsHomeLock::acquire();
+    // The fake home: the scripts, the list and the model files — no real
+    // one runs and no real config is read or written.
+    let dir = std::env::temp_dir().join(format!(
+        "dsh-rs-model-menu-{}-{}",
+        std::process::id(),
+        nanos()
+    ));
+    std::fs::create_dir_all(dir.join("bin")).expect("the fake bin");
+    std::fs::create_dir_all(dir.join("tools")).expect("the fake tools");
+    std::fs::create_dir_all(dir.join("models")).expect("the models folder");
+    std::fs::create_dir_all(dir.join(".config/dsh-rs")).expect("the config folder");
+    let order = dir.join("order");
+    let model = dir.join(".config/dsh-rs/model");
+    let write = |path: std::path::PathBuf, body: &str| {
+        std::fs::write(&path, body).expect("the fake script is written");
+        let mut perms = std::fs::metadata(&path)
+            .expect("the fake script's metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("the exec bit is set");
+    };
+    write(
+        dir.join("bin/chao"),
+        &format!("#!/bin/sh\necho chao >> {}\n", order.display()),
+    );
+    write(
+        dir.join("tools/manifiestate_rust"),
+        &format!(
+            "#!/bin/sh\necho \"rust GPU=${{ENGINE_GPU}} FOLLOW=${{ENGINE_FOLLOW}}\" >> {}\necho \"Qwen4 ready on :8094 (pid 1)\"\nsleep 30\n",
+            order.display()
+        ),
+    );
+    std::os::unix::fs::symlink(
+        dir.join("tools/manifiestate_rust"),
+        dir.join("bin/manifiestate_rust"),
+    )
+    .expect("the fake link is made");
+    let swift = dir.join("models/Swift-35B.gguf");
+    let libre = dir.join("models/mistral-uncensored-7b.gguf");
+    std::fs::write(&swift, b"x").expect("the Swift model file");
+    std::fs::write(&libre, b"x").expect("the Libre model file");
+    std::fs::write(
+        dir.join(".config/dsh-rs/models"),
+        format!("{}\n{}\n", swift.display(), libre.display()),
+    )
+    .expect("the list file");
+    let _home = crate::model_control::HomeOverride::set(&dir);
+
+    let capture = probe();
+    let cap = capture.clone();
+    let (view, handle) = open_bare_view(cx, WIDTH, HEIGHT, move |window, cx| {
+        cx.new(|cx| ChatView::new(window, cx, None, CWD.into(), cap.clone()))
+    })
+    .await;
+    // Swift up, its file the one the list shows — the loaded model keeps
+    // its name, the other offers "Change to NAME".
+    cx.update(|app| {
+        view.update(app, |v, _| {
+            v.title_status = Some(crate::title_status::TitleStatus {
+                git: None,
+                gpus: vec![],
+                model: crate::title_status::ModelState::Up {
+                    model: "Swift-35B".into(),
+                    engine: "Rust engine".into(),
+                    model_file: Some("Swift-35B.gguf".into()),
+                    cards: None,
+                    context: None,
+                },
+                separate: false,
+            });
+        })
+    });
+
+    // Open the menu: the trigger click, then the parked frames until the
+    // line shows — the menu draws in a deferred layer, like the row menu.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("model-control", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        assert!(
+            window.try_find_by_label("Change to Libre").is_some(),
+            "the menu must offer \"Change to Libre\""
+        );
+        // The menu's order: the loaded model keeps its name (0), then
+        // "Change to Libre" (1), then "Stop the model" (2) — the click
+        // lands on the line of the change.
+        window.click(1usize, cx);
+    })
+    .unwrap();
+
+    // The change: the stop first, then the model file carries the chosen
+    // path — the click called the change, seen through the files.
+    pump_view_until(cx, &view, "the menu change", |v| {
+        let _ = v;
+        std::fs::read_to_string(&order).is_ok_and(|f| f.lines().count() >= 2)
+    });
+    let lines: Vec<String> = std::fs::read_to_string(&order)
+        .expect("the order file")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines[0], "chao",
+        "the click must stop what is mounted first"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&model).expect("the model file"),
+        format!("{}\n", libre.display()),
+        "the click must write the chosen model to the model file"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `user/message` event of kind "user" — the shape the engine logs for a

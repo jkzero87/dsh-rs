@@ -698,6 +698,13 @@ impl ChatView {
             // rule — anything else offers the two starts.
             let menu_stop = matches!(model_state, Some(title_status::ModelState::Up { .. }));
             let stop_disabled = any_session_running;
+            // The model menu lines task (Juan 2027-01-01): the file the
+            // loaded model serves — the lines of the list compare their
+            // file name with it, so the loaded model keeps its name.
+            let loaded_file = match model_state {
+                Some(title_status::ModelState::Up { model_file, .. }) => model_file.clone(),
+                _ => None,
+            };
             // The layout tests read the control's text from here, like
             // the folder control's label (Juan 2026-12-25).
             let text_probe = self.text_probe.clone();
@@ -752,7 +759,55 @@ impl ChatView {
             model_button
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
+                    // The model menu lines task (Juan 2027-01-01): the
+                    // list is read when the menu opens, not on every
+                    // frame — one line per model of the list. A blocked
+                    // line is disabled and carries its reason as the
+                    // tooltip, the way the "Start Rust engine" item does;
+                    // a click on the others mounts the model.
+                    let models = model_list::list();
+                    let lines = model_menu::model_lines(
+                        &models,
+                        loaded_file.as_deref(),
+                        menu_stop,
+                        any_session_busy,
+                    );
+                    let has_lines = !lines.is_empty();
+                    for line in lines {
+                        let weak_item = weak_menu.clone();
+                        let path = line.path.clone();
+                        let blocked_text = line.blocked.map(str::to_string);
+                        let is_blocked = blocked_text.is_some();
+                        let item_text = line.label.clone();
+                        let item = PopupMenuItem::element(move |_, _| {
+                            let mut row = div()
+                                .id(format!("model-menu-line-{}", item_text))
+                                .child(item_text.clone());
+                            if let Some(text) = blocked_text.as_ref() {
+                                let text = text.clone();
+                                row = row.opacity(0.5).tooltip(
+                                    move |_: &mut Window, cx: &mut App| {
+                                        let text = text.clone();
+                                        cx.new(|_| PathTooltip { text }).into()
+                                    },
+                                );
+                            }
+                            row
+                        })
+                        .accessibility_label(line.label.clone())
+                        .disabled(is_blocked)
+                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            if let Some(view) = weak_item.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.mount_model(path.clone(), cx);
+                                });
+                            }
+                        });
+                        menu = menu.item(item);
+                    }
                     if menu_stop {
+                        // The lines above come first, then the stop as
+                        // today.
                         let label = if stop_disabled {
                             "Stop the model (a task is running)"
                         } else {
@@ -771,36 +826,43 @@ impl ChatView {
                                 }),
                         );
                     } else {
-                        // "Start Rust engine" (Juan 2026-12-29): it mounts
-                        // the layout of the number shown — the switch's
-                        // change. Basalt stays as it is.
-                        let label = format!("Start {}", model_control::Engine::Rust.label());
-                        let weak_item = weak_menu.clone();
-                        let item_text = label.clone();
-                        // The 2026-12-31 task: disabled while any session
-                        // runs or waits for an approval, with the line over
-                        // it — the same rule as the model's stop.
-                        let item = PopupMenuItem::element(move |_, _| {
-                            let mut row = div().id("start-rust-engine-item").child(item_text.clone());
-                            if any_session_busy {
-                                row = row.opacity(0.5).tooltip(
-                                    move |_: &mut Window, cx: &mut App| {
-                                        let text = "A task is running".to_string();
-                                        cx.new(|_| PathTooltip { text }).into()
-                                    },
-                                );
-                            }
-                            row
-                        })
-                        .disabled(any_session_busy)
-                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                            if let Some(view) = weak_item.upgrade() {
-                                view.update(cx, |view, cx| {
-                                    view.start_rust_layout(cx);
-                                });
-                            }
-                        });
-                        menu = menu.item(item);
+                        // Without lines, "Start Rust engine" stays as
+                        // today; with them, the lines took its place.
+                        if !has_lines {
+                            // "Start Rust engine" (Juan 2026-12-29): it
+                            // mounts the layout of the number shown — the
+                            // switch's change. Basalt stays as it is.
+                            let label =
+                                format!("Start {}", model_control::Engine::Rust.label());
+                            let weak_item = weak_menu.clone();
+                            let item_text = label.clone();
+                            // The 2026-12-31 task: disabled while any
+                            // session runs or waits for an approval, with
+                            // the line over it — the same rule as the
+                            // model's stop.
+                            let item = PopupMenuItem::element(move |_, _| {
+                                let mut row =
+                                    div().id("start-rust-engine-item").child(item_text.clone());
+                                if any_session_busy {
+                                    row = row.opacity(0.5).tooltip(
+                                        move |_: &mut Window, cx: &mut App| {
+                                            let text = "A task is running".to_string();
+                                            cx.new(|_| PathTooltip { text }).into()
+                                        },
+                                    );
+                                }
+                                row
+                            })
+                            .disabled(any_session_busy)
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                if let Some(view) = weak_item.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        view.start_rust_layout(cx);
+                                    });
+                                }
+                            });
+                            menu = menu.item(item);
+                        }
                         let label = format!("Start {}", model_control::Engine::Basalt.label());
                         let weak_item = weak_menu.clone();
                         menu = menu.item(
